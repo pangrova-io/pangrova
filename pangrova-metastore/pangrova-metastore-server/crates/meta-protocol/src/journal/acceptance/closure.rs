@@ -1,7 +1,7 @@
 //! A closed initial reservation retains the original transfer and the selected
 //! successor lease. It never owns an accepted SQL event or a new object.
 use super::*;
-use crate::execution::owner::MaintenanceTerm;
+use crate::execution::owner::LeadershipTerm;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScheduledQualityClosure {
@@ -9,7 +9,7 @@ pub struct ScheduledQualityClosure {
     pub intent_sha256: Hash,
     pub original_epoch: i64,
     pub maintenance_revision: u64,
-    pub maintenance: MaintenanceTerm,
+    pub maintenance: LeadershipTerm,
     pub anchor_expiry: InstantValue,
     pub observed_at: InstantValue,
     pub applied: PersistedLogId,
@@ -33,6 +33,8 @@ impl ScheduledQualityClosure {
             || self.original_epoch <= 0
             || self.original_epoch >= self.maintenance.epoch
             || self.observed_at < self.anchor_expiry
+            || self.maintenance.purpose
+                != crate::execution::owner::LeadershipPurpose::MaintenanceControl
             || self.maintenance.released
             || self.observed_at < self.maintenance.acquired_at
             || self.observed_at >= self.maintenance.expires_at
@@ -53,8 +55,10 @@ impl ScheduledQualityClosure {
         let operation_id = read_frame(c, 128)?;
         let intent_sha256 = hash(c)?;
         let original_epoch = c.u64()? as i64;
-        let (maintenance_revision, term) =
-            MaintenanceTerm::decode_slot(&read_frame(c, MaintenanceTerm::maximum_bytes()?)?)?;
+        let (maintenance_revision, term) = LeadershipTerm::decode_slot(
+            &read_frame(c, LeadershipTerm::maximum_bytes()?)?,
+            crate::execution::owner::LeadershipPurpose::MaintenanceControl,
+        )?;
         Ok(Self {
             operation_id,
             intent_sha256,

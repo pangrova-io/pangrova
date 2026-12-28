@@ -1856,20 +1856,23 @@ file {
     field { name: "domain_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "domainId" }
   }
   message_type {
-    name: "ExecutionAcquireMaintenance"
+    name: "ExecutionAcquireLeadership"
     field { name: "lease_millis" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "leaseMillis" proto3_optional: true }
+    field { name: "purpose" number: 2 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.LeadershipPurpose" json_name: "purpose" }
     oneof_decl { name: "_lease_millis" }
   }
   message_type {
-    name: "ExecutionRenewMaintenance"
+    name: "ExecutionRenewLeadership"
     field { name: "epoch" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "epoch" proto3_optional: true }
     field { name: "lease_millis" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 1 json_name: "leaseMillis" proto3_optional: true }
+    field { name: "purpose" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.LeadershipPurpose" json_name: "purpose" }
     oneof_decl { name: "_epoch" }
     oneof_decl { name: "_lease_millis" }
   }
   message_type {
-    name: "ExecutionReleaseMaintenance"
+    name: "ExecutionReleaseLeadership"
     field { name: "epoch" number: 1 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "epoch" proto3_optional: true }
+    field { name: "purpose" number: 2 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.LeadershipPurpose" json_name: "purpose" }
     oneof_decl { name: "_epoch" }
   }
   message_type {
@@ -1897,12 +1900,13 @@ file {
     field { name: "next" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ScheduledQualityCursor" json_name: "next" }
   }
   message_type {
-    name: "MaintenanceTerm"
+    name: "LeadershipTerm"
     field { name: "holder" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CoordinatorProcessFence" json_name: "holder" }
     field { name: "epoch" number: 2 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 0 json_name: "epoch" proto3_optional: true }
     field { name: "expires_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
     field { name: "released" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 1 json_name: "released" proto3_optional: true }
     field { name: "acquired_at" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "acquiredAt" }
+    field { name: "purpose" number: 6 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.LeadershipPurpose" json_name: "purpose" }
     oneof_decl { name: "_epoch" }
     oneof_decl { name: "_released" }
   }
@@ -1923,9 +1927,9 @@ file {
     field { name: "retire_owner" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionRetireOwner" oneof_index: 0 json_name: "retireOwner" }
     field { name: "reserve_coordinator_work" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionCoordinatorWorkAction" oneof_index: 0 json_name: "reserveCoordinatorWork" }
     field { name: "exit_coordinator_work" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionCoordinatorWorkAction" oneof_index: 0 json_name: "exitCoordinatorWork" }
-    field { name: "acquire_maintenance" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionAcquireMaintenance" oneof_index: 0 json_name: "acquireMaintenance" }
-    field { name: "renew_maintenance" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionRenewMaintenance" oneof_index: 0 json_name: "renewMaintenance" }
-    field { name: "release_maintenance" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionReleaseMaintenance" oneof_index: 0 json_name: "releaseMaintenance" }
+    field { name: "acquire_leadership" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionAcquireLeadership" oneof_index: 0 json_name: "acquireLeadership" }
+    field { name: "renew_leadership" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionRenewLeadership" oneof_index: 0 json_name: "renewLeadership" }
+    field { name: "release_leadership" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionReleaseLeadership" oneof_index: 0 json_name: "releaseLeadership" }
     field { name: "close_expired_scheduled_quality" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionCloseExpiredScheduledQuality" oneof_index: 0 json_name: "closeExpiredScheduledQuality" }
     field { name: "acquire_quality_read" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionAcquireQualityRead" oneof_index: 0 json_name: "acquireQualityRead" }
     oneof_decl { name: "action" }
@@ -1942,7 +1946,7 @@ file {
     field { name: "owned_lease_capacity" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionOwnedLeaseCapacity" oneof_index: 0 json_name: "ownedLeaseCapacity" }
     field { name: "yielded_owned" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionYieldedOwned" oneof_index: 0 json_name: "yieldedOwned" }
     field { name: "claimed_expired" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ExecutionClaimedExpired" oneof_index: 0 json_name: "claimedExpired" }
-    field { name: "maintenance" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaintenanceTerm" oneof_index: 0 json_name: "maintenance" }
+    field { name: "leadership" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LeadershipTerm" oneof_index: 0 json_name: "leadership" }
     field { name: "scheduled_quality" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ScheduledQualityPage" oneof_index: 0 json_name: "scheduledQuality" }
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
@@ -2065,30 +2069,38 @@ file {
     oneof_decl { name: "result" }
   }
   message_type {
-    name: "ReadMaintenanceTermRequest"
+    name: "ReadLeadershipTermRequest"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "purpose" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.LeadershipPurpose" json_name: "purpose" }
   }
   message_type {
-    name: "MaintenanceTermObservation"
+    name: "LeadershipTermObservation"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
     field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
-    field { name: "term" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaintenanceTerm" oneof_index: 0 json_name: "term" }
+    field { name: "term" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LeadershipTerm" oneof_index: 0 json_name: "term" }
     field { name: "missing" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorAbsent" oneof_index: 0 json_name: "missing" }
+    field { name: "purpose" number: 6 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.meta.v1.LeadershipPurpose" json_name: "purpose" }
     oneof_decl { name: "value" }
   }
   message_type {
-    name: "ReadMaintenanceTermResponse"
-    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaintenanceTermObservation" oneof_index: 0 json_name: "observation" }
+    name: "ReadLeadershipTermResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LeadershipTermObservation" oneof_index: 0 json_name: "observation" }
     field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CurrentAnchorUnavailable" oneof_index: 0 json_name: "unavailable" }
     oneof_decl { name: "result" }
+  }
+  enum_type {
+    name: "LeadershipPurpose"
+    value { name: "LEADERSHIP_PURPOSE_UNSPECIFIED" number: 0 }
+    value { name: "MAINTENANCE_CONTROL" number: 1 }
+    value { name: "COORDINATOR_LEADER" number: 2 }
   }
   service {
     name: "ExecutionOwnerService"
     method { name: "ReadWorkerExecutionAuthority" input_type: ".pangrova.protocol.meta.v1.ReadWorkerExecutionAuthorityRequest" output_type: ".pangrova.protocol.meta.v1.ReadWorkerExecutionAuthorityResponse" }
     method { name: "ReadCurrentExecutionAnchor" input_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorRequest" output_type: ".pangrova.protocol.meta.v1.ReadCurrentExecutionAnchorResponse" }
-    method { name: "ReadMaintenanceTerm" input_type: ".pangrova.protocol.meta.v1.ReadMaintenanceTermRequest" output_type: ".pangrova.protocol.meta.v1.ReadMaintenanceTermResponse" }
+    method { name: "ReadLeadershipTerm" input_type: ".pangrova.protocol.meta.v1.ReadLeadershipTermRequest" output_type: ".pangrova.protocol.meta.v1.ReadLeadershipTermResponse" }
     method { name: "ReadExecutionOwnership" input_type: ".pangrova.protocol.meta.v1.ReadExecutionOwnershipRequest" output_type: ".pangrova.protocol.meta.v1.ReadExecutionOwnershipResponse" }
     method { name: "MutateExecutionOwner" input_type: ".pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest" output_type: ".pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse" }
     method { name: "ResolveExecutionOwner" input_type: ".pangrova.protocol.meta.v1.ResolveExecutionOwnerRequest" output_type: ".pangrova.protocol.meta.v1.ResolveExecutionOwnerResponse" }
@@ -4191,7 +4203,9 @@ file {
     field { name: "absolute_deadline" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
     field { name: "expected_journal_provider_certificate_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "expectedJournalProviderCertificateSha256" }
     field { name: "query_id" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "queryId" proto3_optional: true }
+    field { name: "audit_query_id" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 1 json_name: "auditQueryId" proto3_optional: true }
     oneof_decl { name: "_query_id" }
+    oneof_decl { name: "_audit_query_id" }
   }
   message_type {
     name: "QueryJournalAcceptedEvent"
@@ -4327,6 +4341,7 @@ file {
     field { name: "terminal_ref_sha256" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 1 json_name: "terminalRefSha256" proto3_optional: true }
     field { name: "original_replay_valid_through" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "originalReplayValidThrough" }
     field { name: "sealed_token" number: 18 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sealedToken" }
+    field { name: "terminal_audit" number: 19 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "terminalAudit" }
     oneof_decl { name: "_primary_revision" }
     oneof_decl { name: "_terminal_ref_sha256" }
   }

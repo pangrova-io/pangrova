@@ -73,7 +73,7 @@ class MaintenanceLeadershipBootstrapTest {
 
     @Test
     void maintenanceAuthorityCannotServeTableOrFileLeases() {
-        var lease = new MetaMaintenanceLease(workflow -> {
+        var lease = MetaLeadershipLease.maintenance(workflow -> {
             throw new AssertionError("Unexpected execution group lookup");
         });
         for (String key : java.util.List.of("table-maintenance:42", "coordinator_leader")) {

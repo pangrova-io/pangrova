@@ -352,7 +352,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             var owners = coordinator.executionOwner(execution, fence, 8);
             var authority = coordinator.qualityRuleAuthority(source);
             var term = owners.begin(LiveMaintenanceTerm.acquisition("schedule"), deadline())
-                    .submit().getReceipt().getMaintenance();
+                    .submit().getReceipt().getLeadership();
             assertEquals(fence, term.getHolder());
             var first = authority.schedules(fence, term.getEpoch());
             try (var oidc = new org.pangrova.coordinator.testinfra.SignedOidcIssuer();
@@ -412,9 +412,9 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
                 assertEquals(id, selected.rule().ruleId());
                 assertEquals(create, selected.rule().definition());
                 assertTrue(owners.begin(LiveMaintenanceTerm.release("handoff", term), deadline())
-                        .submit().getReceipt().getMaintenance().getReleased());
+                        .submit().getReceipt().getLeadership().getReleased());
                 var next = owners.begin(LiveMaintenanceTerm.acquisition("successor"), deadline())
-                        .submit().getReceipt().getMaintenance();
+                        .submit().getReceipt().getLeadership();
                 assertTrue(next.getEpoch() > term.getEpoch());
                 denied(first);
                 var current = authority.schedules(fence, next.getEpoch());

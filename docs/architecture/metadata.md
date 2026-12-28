@@ -281,7 +281,15 @@ separately from the group's active data.
 
 The `QueryJournalService.ReadQueryJournalAcceptance` RPC accepts exactly one selector.
 Replay supplies both the original idempotency key digest and the scoped
-request digest. Diagnostic history supplies only the ordinary query ID.
+request digest. Receipt history supplies only the ordinary `query_id`.
+The profile reader supplies only `audit_query_id` to retrieve committed
+terminal evidence. The new selection is independent of the receipt replay
+deadline. It requires the same current tenant membership, active routes,
+provider and immutable references. A sealed `terminal_audit` claim binds
+that purpose across the provider read. Its original replay deadline stays
+unchanged and may already be past. The current read still expires at the
+earlier of its own deadline and the selected authority floor. Pending
+admissions and nonterminal queries have no terminal evidence.
 The issuer must prove current enrollment and active membership in the
 selected tenant. From one pinned view the replica compares the primary
 and reverse index, including their revisions. A missing counterpart or
@@ -289,7 +297,7 @@ exhausted read budget cannot establish absence. The response binds the
 original digests, subject, query ID and event references to the retained
 body and the provider claim. This read grants no execution ownership.
 
-Only the query ID selector can return `execution_retired`. The same pinned
+Only the receipt history selector `query_id` can return `execution_retired`. The same pinned
 view checks the execution anchor, owner index, tenant, fencing token and
 retirement revision against the journal. A positive result requires the
 committed terminal event, physical work completion and release of the tenant
@@ -1025,21 +1033,25 @@ if the proposal waited while the signed request and Coordinator lease were
 both valid. The operation ID, canonical intent and archive proof stay
 unchanged. Once dispatched, a missing reply still requires resolution.
 
-The execution group also owns one maintenance leadership term. A Ready
-Coordinator can acquire the term with its registered process fence. The
+The execution group owns separate leadership terms for maintenance
+(`MAINTENANCE_CONTROL`) and Coordinator control (`COORDINATOR_LEADER`).
+A Ready Coordinator can acquire either with its registered process fence.
+An epoch issued for one purpose cannot renew or release the other. The
 Raft apply index of the grant becomes the epoch. Renewal preserves the
 epoch and acquisition time and cannot shorten the grant or extend it past
 the membership lease. Release requires the live holder and the exact epoch.
 A later acquisition gets a higher epoch, including after a restart.
 
-The `ExecutionOwnerClient.readMaintenanceTerm` method distinguishes an empty slot from an unavailable
-read. Released and expired terms remain visible. Check the release flag,
+The `ExecutionOwnerClient.readLeadershipTerm` method requires the exact
+purpose and distinguishes an empty slot from an unavailable read. Released and expired terms remain visible. Check the release flag,
 expiry and full process fence before using a term. The term, execution
 clock and mutation receipt commit in one batch. After a lost reply, resolve
 the original operation. Reading the current term cannot prove the outcome
-of a previous request. An unresolved maintenance mutation blocks another
-term mutation on the same client while execution anchors can still renew.
-This API alone does not authorize a maintenance job to publish a result.
+of a previous request. An unresolved mutation blocks further mutations for that purpose on
+the same client. The other term and execution anchors can still renew.
+Each protected publication must check its own authority at commit.
+Existing database writes that lock a relational leadership row still
+require that row in the same transaction.
 
 A Coordinator configured for Meta membership takes its maintenance term
 only after registration. In a combined deployment, scheduled quality

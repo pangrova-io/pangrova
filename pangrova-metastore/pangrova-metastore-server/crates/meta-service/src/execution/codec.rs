@@ -19,10 +19,19 @@ use meta_protocol::{
 use meta_raft::replica::ReadFailure;
 use prost::Message;
 use tonic::Status;
-pub(super) fn maintenance_term(
-    term: meta_protocol::execution::owner::MaintenanceTerm,
-) -> wire::MaintenanceTerm {
-    wire::MaintenanceTerm {
+pub(super) fn purpose(
+    raw: i32,
+) -> Result<meta_protocol::execution::owner::LeadershipPurpose, Status> {
+    meta_protocol::execution::owner::LeadershipPurpose::decode(
+        u8::try_from(raw).map_err(|_| invalid("leadership purpose"))?,
+    )
+    .map_err(|_| invalid("leadership purpose"))
+}
+pub(super) fn leadership_term(
+    term: meta_protocol::execution::owner::LeadershipTerm,
+) -> wire::LeadershipTerm {
+    wire::LeadershipTerm {
+        purpose: term.purpose as i32,
         holder: Some(wire_coordinator_fence(term.holder)),
         acquired_at: Some(wire_time(term.acquired_at)),
         epoch: Some(term.epoch),
@@ -64,14 +73,17 @@ pub(super) fn mutation(
                 })
                 .transpose()?,
         },
-        A::AcquireMaintenance(v) => ExecutionAction::AcquireMaintenance {
+        A::AcquireLeadership(v) => ExecutionAction::AcquireLeadership {
+            purpose: purpose(v.purpose)?,
             lease_millis: required(v.lease_millis, "maintenance lease")?,
         },
-        A::RenewMaintenance(v) => ExecutionAction::RenewMaintenance {
+        A::RenewLeadership(v) => ExecutionAction::RenewLeadership {
+            purpose: purpose(v.purpose)?,
             epoch: required(v.epoch, "maintenance epoch")?,
             lease_millis: required(v.lease_millis, "maintenance lease")?,
         },
-        A::ReleaseMaintenance(v) => ExecutionAction::ReleaseMaintenance {
+        A::ReleaseLeadership(v) => ExecutionAction::ReleaseLeadership {
+            purpose: purpose(v.purpose)?,
             epoch: required(v.epoch, "maintenance epoch")?,
         },
         A::AcquireQualityRead(v) => ExecutionAction::AcquireQualityRead {
@@ -209,7 +221,7 @@ pub(super) fn receipt(
                 next: next.map(quality_cursor),
             })
         }
-        ExecutionOwnerOutcome::Maintenance { term } => Outcome::Maintenance(maintenance_term(term)),
+        ExecutionOwnerOutcome::Leadership { term } => Outcome::Leadership(leadership_term(term)),
         ExecutionOwnerOutcome::Anchor {
             anchor,
             anchor_version,

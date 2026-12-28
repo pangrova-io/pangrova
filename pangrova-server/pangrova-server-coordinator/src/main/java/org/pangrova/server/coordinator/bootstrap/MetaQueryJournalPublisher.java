@@ -279,7 +279,7 @@ final class MetaQueryJournalPublisher {
             org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm term,
             Optional<MetaScheduledQualityRun> run) {
         var fence = authorities.process().currentProcessFence();
-        if (!MetaMaintenanceLease.holder(fence).equals(term.holder())) {
+        if (!MetaLeadershipLease.maintenanceHolder(fence).equals(term.holder())) {
             throw new SecurityException("Scheduled quality requires its original maintenance process");
         }
         var selected = authorities.tenants().resolve(session.userIdentity(), callTimeout);
@@ -385,25 +385,27 @@ final class MetaQueryJournalPublisher {
     Optional<QueryAuditRecord> profileHistory(String queryId, QueryAccess access) {
         access.requireCurrent();
         var scope = access.tenant().orElseThrow(() -> new SecurityException("Missing tenant-bound profile identity"));
-        return readHistory(queryId, access.principal(), scope.tenantId(), (accepted, actor, selected) -> {
-            var record = accepted.record();
-            if (record.terminal().isEmpty()) return Optional.empty();
-            access.requireCurrent();
-            var workflow = selected.workflow();
-            var frames = redeem(accepted, actor, selected);
-            var content = transfer.readFrame(frames, true, workflow, () -> {
+        return readHistory(queryId, access.principal(), scope.tenantId(), HistoryPurpose.TERMINAL_AUDIT,
+                (accepted, actor, selected) -> {
+                var record = accepted.record();
+                if (record.terminal().isEmpty()) return Optional.empty();
                 access.requireCurrent();
-                selected.requireCurrent().run();
-                authorities.providerJournal().requireProviderActor(actor, workflow);
+                var workflow = selected.workflow();
+                var frames = redeem(accepted, actor, selected);
+                var content = transfer.readFrame(frames, true, workflow, () -> {
+                    access.requireCurrent();
+                    selected.requireCurrent().run();
+                    authorities.providerJournal().requireProviderActor(actor, workflow);
+                });
+                var terminal = MetaQueryReceiptFrame.readTerminal(content,
+                        QueryJournalIntentCodec.terminalBytes(record));
+                var audit = terminal.audit().orElseThrow(
+                        () -> new QueryRejectedException("Query evidence exceeded the retained frame budget"));
+                access.requireCurrent();
+                frames.requireLive(workflow);
+                return Optional.of(audit.record(record.owner().queryId(), record.subject(),
+                        recordedState(record) == QueryState.FINISHED));
             });
-            var terminal = MetaQueryReceiptFrame.readTerminal(content, QueryJournalIntentCodec.terminalBytes(record));
-            var audit = terminal.audit().orElseThrow(
-                    () -> new QueryRejectedException("Query evidence exceeded the retained frame budget"));
-            access.requireCurrent();
-            frames.requireLive(workflow);
-            return Optional.of(audit.record(record.owner().queryId(), record.subject(),
-                    recordedState(record) == QueryState.FINISHED));
-        });
     }
 
     private QueryJournalAuthorityClient.VerifiedAcceptedFrame redeem(VerifiedAcceptance accepted,
@@ -447,27 +449,28 @@ final class MetaQueryJournalPublisher {
      * occurrences cannot be distinguished by an empty public history response. */
     Optional<AcceptedRecord> completedScheduled(String queryId, SourceIssuerIntentCodec.Owner subject,
             QueryAcceptanceRequest request, Optional<ScheduledEvent> original) {
-        return readHistory(queryId, subject.principal(), subject.tenant(), true, (accepted, actor, selected) -> {
-            var record = accepted.record();
-            var workflow = selected.workflow();
-            requireScheduled(record, queryId, subject, request, original,
-                    accepted.executionRetired(workflow).orElse(false));
-            var frames = redeem(accepted, actor, selected);
-            Runnable current = () -> {
-                selected.requireCurrent().run();
-                authorities.providerJournal().requireProviderActor(actor, workflow);
-            };
-            var initial = transfer.readFrame(frames, false, workflow, current);
-            MetaQueryReceiptFrame.requireUnticketed(initial, QueryJournalIntentCodec.acceptedBytes(record));
-            var terminal = transfer.readFrame(frames, true, workflow, current);
-            var outcome = MetaQueryReceiptFrame.outcome(terminal, QueryJournalIntentCodec.terminalBytes(record));
-            if (outcome.error() != null || outcome.branchSelection() != null
-                    || outcome.resultDisposition() != ResultDisposition.UNAVAILABLE) {
-                throw new IOException("Unexpected scheduled query terminal outcome");
-            }
-            frames.requireLive(workflow);
-            return Optional.of(record);
-        });
+        return readHistory(queryId, subject.principal(), subject.tenant(), HistoryPurpose.SCHEDULED,
+                (accepted, actor, selected) -> {
+                var record = accepted.record();
+                var workflow = selected.workflow();
+                requireScheduled(record, queryId, subject, request, original,
+                        accepted.executionRetired(workflow).orElse(false));
+                var frames = redeem(accepted, actor, selected);
+                Runnable current = () -> {
+                    selected.requireCurrent().run();
+                    authorities.providerJournal().requireProviderActor(actor, workflow);
+                };
+                var initial = transfer.readFrame(frames, false, workflow, current);
+                MetaQueryReceiptFrame.requireUnticketed(initial, QueryJournalIntentCodec.acceptedBytes(record));
+                var terminal = transfer.readFrame(frames, true, workflow, current);
+                var outcome = MetaQueryReceiptFrame.outcome(terminal, QueryJournalIntentCodec.terminalBytes(record));
+                if (outcome.error() != null || outcome.branchSelection() != null
+                        || outcome.resultDisposition() != ResultDisposition.UNAVAILABLE) {
+                    throw new IOException("Unexpected scheduled query terminal outcome");
+                }
+                frames.requireLive(workflow);
+                return Optional.of(record);
+            });
     }
 
     static void requireScheduled(AcceptedRecord record, String queryId, SourceIssuerIntentCodec.Owner subject,
@@ -498,12 +501,14 @@ final class MetaQueryJournalPublisher {
                 MetaTenantMembership.Selection selected) throws IOException;
     }
 
+    private enum HistoryPurpose { RETAINED, SCHEDULED, TERMINAL_AUDIT }
+
     private <T> Optional<T> readHistory(String queryId, String principal, String claim, HistoryReader<T> reader) {
-        return readHistory(queryId, principal, claim, false, reader);
+        return readHistory(queryId, principal, claim, HistoryPurpose.RETAINED, reader);
     }
 
     private <T> Optional<T> readHistory(String queryId, String principal, String claim,
-            boolean requireAbsence, HistoryReader<T> reader) {
+            HistoryPurpose purpose, HistoryReader<T> reader) {
         var selected = authorities.tenants().resolve(principal, claim, callTimeout);
         var workflow = selected.workflow();
         var deadline = selected.active().expiresAt();
@@ -513,8 +518,12 @@ final class MetaQueryJournalPublisher {
             var provider = authorities.providerJournal();
             var actor = provider.currentProviderActor(deadline, workflow);
             selected.requireCurrent().run();
-            var result = authorities.issuerJournal().readQueryHistory(authorities.issuer(), subject, queryId,
-                    issuer, provider, actor, deadline, workflow);
+            var journal = authorities.issuerJournal();
+            var result = purpose == HistoryPurpose.TERMINAL_AUDIT
+                    ? journal.readTerminalAudit(authorities.issuer(), subject, queryId,
+                            issuer, provider, actor, deadline, workflow)
+                    : journal.readQueryHistory(authorities.issuer(), subject, queryId,
+                            issuer, provider, actor, deadline, workflow);
             selected.requireCurrent().run();
             if (result instanceof QueryJournalAuthorityClient.VerifiedAcceptance accepted) {
                 accepted.requireLive(workflow);
@@ -524,7 +533,7 @@ final class MetaQueryJournalPublisher {
                 return value;
             }
             if (result instanceof QueryJournalAuthorityClient.RetainedCondition condition
-                    && missingHistory(condition.condition(), requireAbsence)) {
+                    && missingHistory(condition.condition(), purpose != HistoryPurpose.RETAINED)) {
                 return Optional.empty();
             }
             throw new QueryRejectedException("Meta query history is unavailable");

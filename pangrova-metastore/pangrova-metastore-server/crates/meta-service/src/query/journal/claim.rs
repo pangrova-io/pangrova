@@ -94,6 +94,7 @@ pub(super) fn make_claim(
             .map(|f| f.identity.reference_sha256.to_vec()),
         original_replay_valid_through: v.accepted.original_replay_valid_through.map(wire_time),
         sealed_token: Vec::new(),
+        terminal_audit: intent.selector.terminal_audit(),
     }
 }
 pub(super) fn decode_claim(
@@ -144,9 +145,24 @@ pub(super) fn decode_claim(
         None => None,
     };
     let original_replay_valid_through = w.original_replay_valid_through.map(time).transpose()?;
-    if terminal_frame.is_some() != original_replay_valid_through.is_some() {
+    if terminal_frame.is_some() != original_replay_valid_through.is_some()
+        || (w.terminal_audit && terminal_frame.is_none())
+    {
         return Err(invalid("claim terminal retention shape"));
     }
+    let idempotency_key_sha256 = hash(w.original_idempotency_key_sha256)?;
+    let scoped_request_sha256 = hash(w.original_scoped_request_sha256)?;
+    let selector = if w.terminal_audit {
+        QueryJournalAcceptanceSelector::TerminalAuditClaim {
+            idempotency_key_sha256,
+            scoped_request_sha256,
+        }
+    } else {
+        QueryJournalAcceptanceSelector::Original {
+            idempotency_key_sha256,
+            scoped_request_sha256,
+        }
+    };
     Ok(JournalClaimIdentity {
         intent: QueryJournalAcceptanceReadIntent {
             source_route,
@@ -155,10 +171,7 @@ pub(super) fn decode_claim(
                 tenant: w.tenant,
                 principal: w.principal,
             },
-            selector: QueryJournalAcceptanceSelector::Original {
-                idempotency_key_sha256: hash(w.original_idempotency_key_sha256)?,
-                scoped_request_sha256: hash(w.original_scoped_request_sha256)?,
-            },
+            selector,
         },
         issuer,
         provider,

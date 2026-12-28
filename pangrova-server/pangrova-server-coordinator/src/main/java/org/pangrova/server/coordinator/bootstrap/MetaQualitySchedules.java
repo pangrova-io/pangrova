@@ -157,7 +157,7 @@ final class MetaQualitySchedules implements QualityScheduleDiscovery.Source {
         var host = runtime.get();
         host.requireConfirmedReady(budget);
         var holder = host.currentProcessFence();
-        if (!selected.holder().equals(MetaMaintenanceLease.holder(holder))) {
+        if (!selected.holder().equals(MetaLeadershipLease.maintenanceHolder(holder))) {
             throw new IllegalStateException("Quality maintenance holder changed");
         }
         var client = host.qualityRuleAuthority();

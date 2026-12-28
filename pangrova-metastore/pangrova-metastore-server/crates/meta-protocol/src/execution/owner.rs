@@ -3,7 +3,7 @@
 //! OwnerIndex and OperationReceipt. No caller-supplied absence or drain proof.
 pub use super::coordinator_work::CoordinatorWork;
 pub use super::maintenance::{
-    maintenance_key, ClosedScheduledQuality, MaintenanceTerm, ScheduledQualityCursor,
+    ClosedScheduledQuality, LeadershipPurpose, LeadershipTerm, ScheduledQualityCursor,
 };
 use crate::{
     command::{
@@ -1157,14 +1157,17 @@ pub enum ExecutionAction {
         maintenance_epoch: i64,
         after: Option<ScheduledQualityCursor>,
     },
-    AcquireMaintenance {
+    AcquireLeadership {
+        purpose: LeadershipPurpose,
         lease_millis: i64,
     },
-    RenewMaintenance {
+    RenewLeadership {
+        purpose: LeadershipPurpose,
         epoch: i64,
         lease_millis: i64,
     },
-    ReleaseMaintenance {
+    ReleaseLeadership {
+        purpose: LeadershipPurpose,
         epoch: i64,
     },
     AcquireFresh {
@@ -1216,6 +1219,17 @@ pub struct ExecutionOwnerIntent {
     pub absolute_deadline: InstantValue,
     pub action: ExecutionAction,
 }
+impl ExecutionAction {
+    pub fn leadership_purpose(&self) -> Option<LeadershipPurpose> {
+        match self {
+            Self::AcquireLeadership { purpose, .. }
+            | Self::RenewLeadership { purpose, .. }
+            | Self::ReleaseLeadership { purpose, .. } => Some(*purpose),
+            _ => None,
+        }
+    }
+}
+
 impl ExecutionOwnerIntent {
     /// Check all canonical intent fields without exporting the wire encoder.
     pub fn validate(&self) -> Result<(), CodecError> {
@@ -1249,9 +1263,9 @@ impl ExecutionOwnerIntent {
         opaque(&self.operation_id)?;
         if matches!(
             self.action,
-            ExecutionAction::AcquireMaintenance { .. }
-                | ExecutionAction::RenewMaintenance { .. }
-                | ExecutionAction::ReleaseMaintenance { .. }
+            ExecutionAction::AcquireLeadership { .. }
+                | ExecutionAction::RenewLeadership { .. }
+                | ExecutionAction::ReleaseLeadership { .. }
                 | ExecutionAction::CloseExpiredScheduledQuality { .. }
                 | ExecutionAction::RenewOwned { .. }
                 | ExecutionAction::YieldOwned
@@ -1284,29 +1298,33 @@ impl ExecutionOwnerIntent {
                 p.extend(maintenance_epoch.to_be_bytes());
                 ScheduledQualityCursor::append(after, p)?;
             }
-            ExecutionAction::AcquireMaintenance { lease_millis } => {
+            ExecutionAction::AcquireLeadership {
+                purpose,
+                lease_millis,
+            } => {
                 if *lease_millis <= 0 {
                     return Err(bad());
                 }
-                p.push(11);
+                p.push(purpose.action_tag(11));
                 p.extend(lease_millis.to_be_bytes());
             }
-            ExecutionAction::RenewMaintenance {
+            ExecutionAction::RenewLeadership {
+                purpose,
                 epoch,
                 lease_millis,
             } => {
                 if *epoch <= 0 || *lease_millis <= 0 {
                     return Err(bad());
                 }
-                p.push(12);
+                p.push(purpose.action_tag(12));
                 p.extend(epoch.to_be_bytes());
                 p.extend(lease_millis.to_be_bytes());
             }
-            ExecutionAction::ReleaseMaintenance { epoch } => {
+            ExecutionAction::ReleaseLeadership { purpose, epoch } => {
                 if *epoch <= 0 {
                     return Err(bad());
                 }
-                p.push(13);
+                p.push(purpose.action_tag(13));
                 p.extend(epoch.to_be_bytes());
             }
             ExecutionAction::AcquireFresh { lease_millis } => {
@@ -1416,14 +1434,29 @@ impl ExecutionOwnerIntent {
                 maintenance_epoch: c.u64()? as i64,
                 after: ScheduledQualityCursor::read(c)?,
             },
-            11 => ExecutionAction::AcquireMaintenance {
+            tag @ (11 | 16) => ExecutionAction::AcquireLeadership {
+                purpose: if tag == 11 {
+                    LeadershipPurpose::MaintenanceControl
+                } else {
+                    LeadershipPurpose::CoordinatorLeader
+                },
                 lease_millis: c.u64()? as i64,
             },
-            12 => ExecutionAction::RenewMaintenance {
+            tag @ (12 | 17) => ExecutionAction::RenewLeadership {
+                purpose: if tag == 12 {
+                    LeadershipPurpose::MaintenanceControl
+                } else {
+                    LeadershipPurpose::CoordinatorLeader
+                },
                 epoch: c.u64()? as i64,
                 lease_millis: c.u64()? as i64,
             },
-            13 => ExecutionAction::ReleaseMaintenance {
+            tag @ (13 | 18) => ExecutionAction::ReleaseLeadership {
+                purpose: if tag == 13 {
+                    LeadershipPurpose::MaintenanceControl
+                } else {
+                    LeadershipPurpose::CoordinatorLeader
+                },
                 epoch: c.u64()? as i64,
             },
             1 => ExecutionAction::AcquireFresh {
@@ -1600,8 +1633,8 @@ pub enum ExecutionOwnerOutcome {
         closed: Option<ClosedScheduledQuality>,
         next: Option<ScheduledQualityCursor>,
     },
-    Maintenance {
-        term: MaintenanceTerm,
+    Leadership {
+        term: LeadershipTerm,
     },
     Anchor {
         anchor: AnchorReceipt,
@@ -1734,7 +1767,7 @@ impl ExecutionOwnerReceipt {
                 ClosedScheduledQuality::append(closed, &mut p, self.applied_revision)?;
                 ScheduledQualityCursor::append(next, &mut p)?;
             }
-            ExecutionOwnerOutcome::Maintenance { term } => {
+            ExecutionOwnerOutcome::Leadership { term } => {
                 if term.holder != self.owner || term.acquired_at >= self.absolute_deadline {
                     return Err(bad());
                 }
@@ -1803,8 +1836,8 @@ impl ExecutionOwnerReceipt {
                 closed: ClosedScheduledQuality::read(&mut c)?,
                 next: ScheduledQualityCursor::read(&mut c)?,
             },
-            6 => ExecutionOwnerOutcome::Maintenance {
-                term: MaintenanceTerm::read_fields(&mut c, owner.clone())?,
+            6 => ExecutionOwnerOutcome::Leadership {
+                term: LeadershipTerm::read_fields(&mut c, owner.clone())?,
             },
             3 => ExecutionOwnerOutcome::OwnedLeaseCapacity,
             4 => {
@@ -1851,7 +1884,7 @@ impl ExecutionOwnerReceipt {
             {
                 Ok(())
             }
-            (ExecutionOwnerOutcome::Maintenance { term }, action)
+            (ExecutionOwnerOutcome::Leadership { term }, action)
                 if term.holder == self.owner && term.matches(action, self.applied_revision) =>
             {
                 Ok(())
@@ -1985,7 +2018,7 @@ impl ExecutionOwnerReceipt {
                 }
                 Ok(())
             }
-            ExecutionOwnerOutcome::Maintenance { term } => term.validate(self.applied_revision),
+            ExecutionOwnerOutcome::Leadership { term } => term.validate(self.applied_revision),
             ExecutionOwnerOutcome::ScheduledQuality { .. }
             | ExecutionOwnerOutcome::OwnedLeaseCapacity
             | ExecutionOwnerOutcome::YieldedOwned { .. } => Ok(()),
@@ -1994,7 +2027,7 @@ impl ExecutionOwnerReceipt {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExecutionRelativeValue {
-    Maintenance(Option<MaintenanceTerm>),
+    Leadership(LeadershipPurpose, Option<LeadershipTerm>),
     Token(ExecutionTokenHighwater),
     Budget(ExecutionOwnerBudget),
     Protection(ExecutionProtection),
@@ -2029,12 +2062,17 @@ pub fn validate_relative_record(
         require_scope(&scope)?;
     }
     let (canonical, revision, value) = match (tag, auxiliary) {
-        (64, false) => {
-            let (r, term) = MaintenanceTerm::decode_slot(value)?;
+        (64 | 67, false) => {
+            let purpose = if tag == 64 {
+                LeadershipPurpose::MaintenanceControl
+            } else {
+                LeadershipPurpose::CoordinatorLeader
+            };
+            let (r, term) = LeadershipTerm::decode_slot(value, purpose)?;
             (
-                maintenance_key(1)?,
+                purpose.key(1)?,
                 r,
-                ExecutionRelativeValue::Maintenance(term),
+                ExecutionRelativeValue::Leadership(purpose, term),
             )
         }
         (45, false) => {

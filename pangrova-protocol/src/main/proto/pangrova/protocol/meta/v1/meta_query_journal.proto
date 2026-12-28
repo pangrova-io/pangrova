@@ -123,6 +123,9 @@ message ReadQueryJournalAcceptanceRequest {
   // Exactly one selector. History uses a nonempty ordinary execution ID and omits both digests.
   // Explicit receipt lookup requires both original SHA-256 values and omits query_id.
   optional string query_id = 9;
+  // Exact terminal evidence for the current subject, independent of receipt replay.
+  // Excludes both original digests and query_id. Never proves retirement or new admission.
+  optional string audit_query_id = 10;
 }
 
 enum QueryJournalRetainedCondition {
@@ -285,6 +288,8 @@ message QueryJournalAcceptedFrameClaim {
   optional bytes terminal_ref_sha256 = 16;
   AnchorInstant original_replay_valid_through = 17;
   bytes sealed_token = 18;
+  // Signed purpose. Terminal evidence cannot be used to renew an expired replay claim.
+  bool terminal_audit = 19;
 }
 
 message ReadQueryJournalAcceptedFrameRequest {

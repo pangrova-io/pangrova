@@ -3,7 +3,7 @@
 use super::*;
 use meta_protocol::{
     execution::{
-        owner::{MaintenanceTerm, ScheduledQualityCursor},
+        owner::{LeadershipTerm, ScheduledQualityCursor},
         tenant::QuerySlot,
     },
     journal::acceptance::ScheduledQualityClosure,
@@ -39,9 +39,15 @@ pub(super) fn stage(
         applied_revision: applied.index,
         reason,
     };
-    let term_key = model::maintenance_key(g).map_err(err)?;
+    let term_key = meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl
+        .key(g)
+        .map_err(err)?;
     let tv = need(view, Family::State, &term_key)?;
-    let (tr, term) = MaintenanceTerm::decode_slot(&tv).map_err(err)?;
+    let (tr, term) = LeadershipTerm::decode_slot(
+        &tv,
+        meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl,
+    )
+    .map_err(err)?;
     prior(tr, before.index)?;
     batch
         .compare(Family::State, &term_key, Some(&tv))

@@ -3540,18 +3540,28 @@ final class MetaSqlSessionEndToEndTlsTest {
                     out.onCompleted();
                     return;
                 }
-                String queryId = request.hasQueryId() ? request.getQueryId()
+                boolean byId = request.hasQueryId() || request.hasAuditQueryId();
+                if (request.hasQueryId() && request.hasAuditQueryId() || byId
+                        && (!request.getOriginalIdempotencyKeySha256().isEmpty()
+                        || !request.getOriginalScopedRequestSha256().isEmpty())) {
+                    out.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+                    return;
+                }
+                String queryId = request.hasAuditQueryId() ? request.getAuditQueryId()
+                        : request.hasQueryId() ? request.getQueryId()
                         : state.idempotency.get(request.getPrincipal() + ":"
                         + hex(request.getOriginalIdempotencyKeySha256().toByteArray()));
                 var journal = queryId == null ? null : state.journals.get(queryId);
-                if (journal == null || !journal.draft().tenant().equals(request.getTenant())
+                if (journal == null || request.hasAuditQueryId()
+                        && (!journal.accepted || journal.terminal == null || !journal.terminal.accepted)
+                        || !journal.draft().tenant().equals(request.getTenant())
                         || !journal.draft().principal().equals(request.getPrincipal())) {
                     out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setCondition(
                             QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_ABSENT).build());
                     out.onCompleted();
                     return;
                 }
-                if (!request.hasQueryId() && !journal.draft().requestFingerprint()
+                if (!byId && !journal.draft().requestFingerprint()
                         .equals(hex(request.getOriginalScopedRequestSha256().toByteArray()))) {
                     out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setCondition(
                             QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_CONFLICT).build());
@@ -3617,10 +3627,11 @@ final class MetaSqlSessionEndToEndTlsTest {
                                     .setStateValue(event.terminalState()).setEventId(bytes(uuidBytes(event.eventId())))
                                     .setTimestampMs(event.timestampMillis()).setCanonicalImmutableRef(bytes(terminalRef)))
                             .setOriginalReplayValidThrough(horizon)
-                            .setFrameClaim(claim.toBuilder().setOriginalReplayValidThrough(horizon)
+                            .setFrameClaim(claim.toBuilder().setTerminalAudit(request.hasAuditQueryId())
+                                    .setOriginalReplayValidThrough(horizon)
                                     .setTerminalRefSha256(bytes(Sha256Digests.sha256().digest(terminalRef)))).build();
                 }
-                if (request.hasQueryId() && observation.hasTerminal()) {
+                if (byId && observation.hasTerminal()) {
                     claims.put(observation.getFrameClaim(), observation);
                 }
                 out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setObservation(observation).build());

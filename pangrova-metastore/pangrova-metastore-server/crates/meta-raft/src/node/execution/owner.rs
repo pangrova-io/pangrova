@@ -2,9 +2,7 @@
 //! group and original proposal capacity gate as every co-located domain.
 use crate::node::RunningGroup;
 use crate::replica::{
-    execution::owner::{
-        self, ExecutionOperationStatus, ExecutionOwnership, MaintenanceObservation,
-    },
+    execution::owner::{self, ExecutionOperationStatus, ExecutionOwnership, LeadershipObservation},
     read::deadline::ReadDeadline,
     ReadFailure, ReadPublication, TrustedReadClock,
 };
@@ -157,14 +155,15 @@ impl RunningGroup {
         };
         Ok((status, publication, accumulated))
     }
-    pub async fn read_maintenance_term(
+    pub async fn read_leadership_term(
         &self,
         route: MetaScopeRoute,
         certificate: [u8; 32],
+        purpose: meta_protocol::execution::owner::LeadershipPurpose,
         deadline: ReadDeadline,
         clock: Arc<dyn TrustedReadClock>,
-    ) -> Result<(MaintenanceObservation, ReadPublication), ReadFailure> {
-        owner::read_maintenance(&self.raft, route, certificate, deadline, clock).await
+    ) -> Result<(LeadershipObservation, ReadPublication), ReadFailure> {
+        owner::read_leadership(&self.raft, route, certificate, purpose, deadline, clock).await
     }
 
     pub async fn read_execution_ownership(

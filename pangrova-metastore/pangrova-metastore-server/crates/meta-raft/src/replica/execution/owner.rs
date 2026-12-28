@@ -521,20 +521,21 @@ pub(crate) async fn read_ownership(
 /// Exact historical term from one authorized execution cut. Loss of the
 /// current lease does not erase its last fencing epoch.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MaintenanceObservation {
+pub struct LeadershipObservation {
     pub applied: PersistedLogId,
     pub observed: InstantValue,
-    pub term: Option<meta_protocol::execution::owner::MaintenanceTerm>,
+    pub term: Option<meta_protocol::execution::owner::LeadershipTerm>,
 }
 
-pub(crate) async fn read_maintenance(
+pub(crate) async fn read_leadership(
     root: &ActualRaft,
     route: MetaScopeRoute,
     certificate: [u8; 32],
+    purpose: meta_protocol::execution::owner::LeadershipPurpose,
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
-) -> Result<(MaintenanceObservation, ReadPublication), ReadFailure> {
-    use meta_protocol::execution::owner::{maintenance_key, MaintenanceTerm};
+) -> Result<(LeadershipObservation, ReadPublication), ReadFailure> {
+    use meta_protocol::execution::owner::LeadershipTerm;
     let before = authorization(root, &route, certificate, deadline, clock.clone()).await?;
     let ctx = before.clone();
     let r = route.clone();
@@ -548,15 +549,15 @@ pub(crate) async fn read_maintenance(
             )? {
                 return Ok(Err(failure));
             }
-            let key = maintenance_key(selected.generation).map_err(err)?;
+            let key = purpose.key(selected.generation).map_err(err)?;
             let Some(raw) = view.read(Family::State, &key).map_err(err)? else {
-                return inner.corrupt("maintenance term slot absent");
+                return inner.corrupt("leadership term slot absent");
             };
-            let (revision, term) = MaintenanceTerm::decode_slot(&raw).map_err(err)?;
+            let (revision, term) = LeadershipTerm::decode_slot(&raw, purpose).map_err(err)?;
             if revision > applied.index {
-                return inner.corrupt("maintenance term above selected execution cut");
+                return inner.corrupt("leadership term above selected execution cut");
             }
-            Ok(Ok(MaintenanceObservation {
+            Ok(Ok(LeadershipObservation {
                 applied,
                 observed,
                 term,

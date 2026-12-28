@@ -33,7 +33,7 @@ public final class ExecutionOwnerOperation {
 
     boolean isQualityRecovery() { return original.hasCloseExpiredScheduledQuality(); }
 
-    boolean isMaintenance() { return ExecutionOwnerIntentCodec.maintenance(original); }
+    boolean isLeadership() { return ExecutionOwnerIntentCodec.leadership(original); }
 
     boolean isRenewal() { return original.hasRenewOwned(); }
 

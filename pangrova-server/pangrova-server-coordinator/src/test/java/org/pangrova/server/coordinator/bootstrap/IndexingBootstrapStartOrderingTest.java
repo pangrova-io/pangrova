@@ -190,7 +190,7 @@ class IndexingBootstrapStartOrderingTest {
 
     @Test
     void sharedMaintenanceElectionStartsIndexingBeforeRegistrationWithoutAnotherLease() {
-        var lease = new MetaMaintenanceLease(deadline -> {
+        var lease = MetaLeadershipLease.maintenance(deadline -> {
             throw new AssertionError("Index initialization must not call the maintenance authority");
         });
         var election = MaintenanceLeaderElection.afterRegistration(lease, () -> {

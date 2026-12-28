@@ -228,10 +228,19 @@ impl Selected<'_, '_> {
     ) -> io::Result<Option<(InstantValue, QualityTarget)>> {
         use meta_protocol::execution::owner;
         let g = self.generation;
-        let Some(raw) = self.get(owner::maintenance_key(g).map_err(err)?)? else {
+        let Some(raw) = self.get(
+            meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl
+                .key(g)
+                .map_err(err)?,
+        )?
+        else {
             return Ok(None);
         };
-        let (revision, term) = owner::MaintenanceTerm::decode_slot(&raw).map_err(err)?;
+        let (revision, term) = owner::LeadershipTerm::decode_slot(
+            &raw,
+            meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl,
+        )
+        .map_err(err)?;
         prior(revision, self.previous)?;
         let Some(term) = term else {
             return Ok(None);

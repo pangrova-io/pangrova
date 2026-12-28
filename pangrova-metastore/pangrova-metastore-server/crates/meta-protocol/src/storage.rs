@@ -36,7 +36,7 @@ pub enum Kind {
     ExecutionExpiryIndex = 69,
     ExecutionQuerySlot = 79,
     ExecutionQualityChild = 83,
-    MaintenanceTerm = 81,
+    LeadershipTerm = 81,
     QueryJournalAcceptance = 75,
     QueryJournalIdempotency = 76,
     QueryJournalReceipt = 77,

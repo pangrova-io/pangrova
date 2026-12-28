@@ -19,29 +19,22 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.ClosedScheduledQuality;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.protocol.meta.v1.CurrentAnchorAbsent;
 import org.pangrova.protocol.meta.v1.CurrentAnchorUnavailable;
 import org.pangrova.protocol.meta.v1.CurrentExecutionAnchor;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireFresh;
+import org.pangrova.protocol.meta.v1.ExecutionAcquireLeadership;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireQualityRead;
-import org.pangrova.protocol.meta.v1.ExecutionQualityParent;
-import org.pangrova.protocol.meta.v1.ClosedScheduledQuality;
+import org.pangrova.protocol.meta.v1.ExecutionClaimExpired;
+import org.pangrova.protocol.meta.v1.ExecutionClaimedExpired;
 import org.pangrova.protocol.meta.v1.ExecutionCloseExpiredScheduledQuality;
-import org.pangrova.protocol.meta.v1.ScheduledQualityCursor;
-import org.pangrova.protocol.meta.v1.ScheduledQualityPage;
-import org.pangrova.protocol.meta.v1.ScheduledQualityScan;
-import org.pangrova.protocol.meta.v1.ExecutionAcquireMaintenance;
-import org.pangrova.protocol.meta.v1.ExecutionReleaseMaintenance;
-import org.pangrova.protocol.meta.v1.ExecutionRenewMaintenance;
-import org.pangrova.protocol.meta.v1.MaintenanceTerm;
-import org.pangrova.protocol.meta.v1.MaintenanceTermObservation;
-import org.pangrova.protocol.meta.v1.ReadMaintenanceTermRequest;
-import org.pangrova.protocol.meta.v1.ReadMaintenanceTermResponse;
 import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWork;
 import org.pangrova.protocol.meta.v1.ExecutionCoordinatorWorkAction;
 import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
+import org.pangrova.protocol.meta.v1.ExecutionOwnedLeaseCapacity;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMissing;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
@@ -49,23 +42,31 @@ import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerRejected;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerServiceGrpc;
 import org.pangrova.protocol.meta.v1.ExecutionOwnershipObservation;
-import org.pangrova.protocol.meta.v1.ExecutionRenewedOwned;
+import org.pangrova.protocol.meta.v1.ExecutionQualityParent;
+import org.pangrova.protocol.meta.v1.ExecutionReleaseLeadership;
+import org.pangrova.protocol.meta.v1.ExecutionRenewLeadership;
 import org.pangrova.protocol.meta.v1.ExecutionRenewOwned;
-import org.pangrova.protocol.meta.v1.ExecutionOwnedLeaseCapacity;
-import org.pangrova.protocol.meta.v1.ExecutionYieldOwned;
-import org.pangrova.protocol.meta.v1.ExecutionYieldedOwned;
-import org.pangrova.protocol.meta.v1.ExecutionClaimExpired;
-import org.pangrova.protocol.meta.v1.ExecutionClaimedExpired;
+import org.pangrova.protocol.meta.v1.ExecutionRenewedOwned;
 import org.pangrova.protocol.meta.v1.ExecutionReplaceExpired;
 import org.pangrova.protocol.meta.v1.ExecutionRetireOwner;
 import org.pangrova.protocol.meta.v1.ExecutionTenantPermit;
+import org.pangrova.protocol.meta.v1.ExecutionYieldOwned;
 import org.pangrova.protocol.meta.v1.ExecutionYieldOwner;
+import org.pangrova.protocol.meta.v1.ExecutionYieldedOwned;
+import org.pangrova.protocol.meta.v1.LeadershipPurpose;
+import org.pangrova.protocol.meta.v1.LeadershipTerm;
+import org.pangrova.protocol.meta.v1.LeadershipTermObservation;
 import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadExecutionOwnershipRequest;
 import org.pangrova.protocol.meta.v1.ReadExecutionOwnershipResponse;
+import org.pangrova.protocol.meta.v1.ReadLeadershipTermRequest;
+import org.pangrova.protocol.meta.v1.ReadLeadershipTermResponse;
 import org.pangrova.protocol.meta.v1.ResolveExecutionOwnerRequest;
 import org.pangrova.protocol.meta.v1.ResolveExecutionOwnerResponse;
+import org.pangrova.protocol.meta.v1.ScheduledQualityCursor;
+import org.pangrova.protocol.meta.v1.ScheduledQualityPage;
+import org.pangrova.protocol.meta.v1.ScheduledQualityScan;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.net.InetSocketAddress;
@@ -919,7 +920,8 @@ final class ExecutionOwnerClientTlsTest {
             assertThrows(IllegalStateException.class, client.begin(request.build(), deadline())::submit);
             assertTrue(op.resolve(deadline()).hasMissing());
             var renewal = request.setOperationId(ByteString.copyFromUtf8("renew"))
-                    .setRenewMaintenance(ExecutionRenewMaintenance.newBuilder().setEpoch(11).setLeaseMillis(5000));
+                    .setRenewLeadership(ExecutionRenewLeadership.newBuilder()
+                            .setPurpose(LeadershipPurpose.MAINTENANCE_CONTROL).setEpoch(11).setLeaseMillis(5000));
             assertTrue(client.begin(renewal.build(), deadline()).submit().hasReceipt());
             fixture.service.delayed = true;
             assertTrue(op.resolve(deadline()).getReceipt().hasScheduledQuality());
@@ -941,16 +943,20 @@ final class ExecutionOwnerClientTlsTest {
         var request = ExecutionOwnerMutationRequest.newBuilder().setOperationId(ByteString.copyFromUtf8("op"))
                 .setOwner(OWNER).setAbsoluteDeadline(at(Instant.ofEpochSecond(30)));
         assertDigest("dce7211b79c9a2b30f36066ae467a3cb511579f8c681eb7ce1e2ca8bf819ee48",
-                request.setAcquireMaintenance(ExecutionAcquireMaintenance.newBuilder().setLeaseMillis(5000)).build());
+                request.setAcquireLeadership(ExecutionAcquireLeadership.newBuilder()
+                        .setPurpose(LeadershipPurpose.MAINTENANCE_CONTROL).setLeaseMillis(5000)).build());
         assertDigest("e36d88080a8ac294fa6d80c4e2bac4877e260046db25ead7323c9751ef5b595b",
-                request.setRenewMaintenance(ExecutionRenewMaintenance.newBuilder()
+                request.setRenewLeadership(ExecutionRenewLeadership.newBuilder()
+                        .setPurpose(LeadershipPurpose.MAINTENANCE_CONTROL)
                         .setEpoch(7).setLeaseMillis(5000)).build());
         assertDigest("bf1002d56f6e01151b2badc5b5bb650d9052f2ba866a43d9843a07a706fd85ef",
-                request.setReleaseMaintenance(ExecutionReleaseMaintenance.newBuilder().setEpoch(7)).build());
+                request.setReleaseLeadership(ExecutionReleaseLeadership.newBuilder()
+                        .setPurpose(LeadershipPurpose.MAINTENANCE_CONTROL).setEpoch(7)).build());
         assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(
-                request.setReleaseMaintenance(ExecutionReleaseMaintenance.getDefaultInstance()).build()));
+                request.setReleaseLeadership(ExecutionReleaseLeadership.getDefaultInstance()).build()));
         assertThrows(IllegalArgumentException.class, () -> ExecutionOwnerIntentCodec.digest(
-                request.setRenewMaintenance(ExecutionRenewMaintenance.newBuilder().setEpoch(7)).build()));
+                request.setRenewLeadership(ExecutionRenewLeadership.newBuilder()
+                        .setPurpose(LeadershipPurpose.MAINTENANCE_CONTROL).setEpoch(7)).build()));
     }
 
     @Test
@@ -959,7 +965,8 @@ final class ExecutionOwnerClientTlsTest {
             var client = fixture.client.executionOwner(ROUTE, OWNER, 8);
             var request = ExecutionOwnerMutationRequest.newBuilder()
                     .setOperationId(ByteString.copyFromUtf8("maintenance-first"))
-                    .setAcquireMaintenance(ExecutionAcquireMaintenance.newBuilder().setLeaseMillis(5000));
+                    .setAcquireLeadership(ExecutionAcquireLeadership.newBuilder()
+                            .setPurpose(LeadershipPurpose.MAINTENANCE_CONTROL).setLeaseMillis(5000));
             var term = client.begin(request.build(), deadline());
             fixture.service.lose = true;
             assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class, term::submit)
@@ -972,6 +979,15 @@ final class ExecutionOwnerClientTlsTest {
             assertTrue(client.begin(renewal, deadline()).submit().hasReceipt());
             assertTrue(term.unresolved());
             assertEquals(2, fixture.service.mutations);
+            var control = request.setOperationId(ByteString.copyFromUtf8("control"))
+                    .setAcquireLeadership(ExecutionAcquireLeadership.newBuilder()
+                            .setPurpose(LeadershipPurpose.COORDINATOR_LEADER).setLeaseMillis(5000)).build();
+            var grant = client.begin(control, deadline()).submit().getReceipt().getLeadership();
+            assertEquals(LeadershipPurpose.COORDINATOR_LEADER, grant.getPurpose());
+            assertEquals(3, fixture.service.mutations);
+            assertTrue(term.unresolved());
+            assertThrows(IllegalStateException.class, next::submit);
+            assertEquals(3, fixture.service.mutations);
         }
     }
 
@@ -981,7 +997,8 @@ final class ExecutionOwnerClientTlsTest {
             var client = fixture.client.executionOwner(ROUTE, OWNER, 8);
             var builder = ExecutionOwnerMutationRequest.newBuilder()
                     .setOperationId(ByteString.copyFromUtf8("acquire-term"))
-                    .setAcquireMaintenance(ExecutionAcquireMaintenance.newBuilder().setLeaseMillis(5000));
+                    .setAcquireLeadership(ExecutionAcquireLeadership.newBuilder()
+                            .setPurpose(LeadershipPurpose.MAINTENANCE_CONTROL).setLeaseMillis(5000));
             assertThrows(IllegalArgumentException.class,
                     () -> client.begin(builder.clone().setExecutionId("query").build(), deadline()));
             var op = client.begin(builder.build(), deadline());
@@ -991,22 +1008,32 @@ final class ExecutionOwnerClientTlsTest {
             assertThrows(IllegalStateException.class, op::submit);
             assertTrue(op.resolve(deadline()).hasMissing());
             fixture.service.delayed = true;
-            var original = op.resolve(deadline()).getReceipt().getMaintenance();
+            var original = op.resolve(deadline()).getReceipt().getLeadership();
             assertEquals(11, original.getEpoch());
             assertFalse(original.getReleased());
             assertEquals(1, fixture.service.mutations);
-            assertEquals(original, client.readMaintenanceTerm(deadline()).getObservation().getTerm());
+            assertEquals(original, client.readLeadershipTerm(LeadershipPurpose.MAINTENANCE_CONTROL, deadline())
+                    .getObservation().getTerm());
             fixture.service.lose = false;
-            var renewal = builder.setOperationId(ByteString.copyFromUtf8("renew-term")).setRenewMaintenance(
-                    ExecutionRenewMaintenance.newBuilder().setEpoch(11).setLeaseMillis(5000)).build();
-            assertEquals(11, client.begin(renewal, deadline()).submit().getReceipt().getMaintenance().getEpoch());
-            var release = builder.setOperationId(ByteString.copyFromUtf8("release-term")).setReleaseMaintenance(
-                    ExecutionReleaseMaintenance.newBuilder().setEpoch(11)).build();
-            assertTrue(client.begin(release, deadline()).submit().getReceipt().getMaintenance().getReleased());
-            assertTrue(client.readMaintenanceTerm(deadline()).getObservation().getTerm().getReleased());
+            var renewal = builder.setOperationId(ByteString.copyFromUtf8("renew-term")).setRenewLeadership(
+                    ExecutionRenewLeadership.newBuilder().setPurpose(LeadershipPurpose.MAINTENANCE_CONTROL)
+                            .setEpoch(11).setLeaseMillis(5000)).build();
+            assertEquals(11, client.begin(renewal, deadline()).submit().getReceipt().getLeadership().getEpoch());
+            var release = builder.setOperationId(ByteString.copyFromUtf8("release-term")).setReleaseLeadership(
+                    ExecutionReleaseLeadership.newBuilder().setPurpose(LeadershipPurpose.MAINTENANCE_CONTROL)
+                            .setEpoch(11)).build();
+            assertTrue(client.begin(release, deadline()).submit().getReceipt().getLeadership().getReleased());
+            assertTrue(client.readLeadershipTerm(LeadershipPurpose.MAINTENANCE_CONTROL, deadline())
+                    .getObservation().getTerm().getReleased());
+            assertThrows(IllegalArgumentException.class,
+                    () -> client.readLeadershipTerm(LeadershipPurpose.LEADERSHIP_PURPOSE_UNSPECIFIED, deadline()));
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.readLeadershipTerm(LeadershipPurpose.COORDINATOR_LEADER, deadline()))
+                    .getStatus().getCode());
             fixture.service.wrongTerm = true;
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
-                    () -> client.readMaintenanceTerm(deadline())).getStatus().getCode());
+                    () -> client.readLeadershipTerm(LeadershipPurpose.MAINTENANCE_CONTROL, deadline()))
+                            .getStatus().getCode());
             var changed = client.begin(renewal.toBuilder().setOperationId(ByteString.copyFromUtf8("changed")).build(),
                     deadline());
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, changed::submit)
@@ -1054,11 +1081,12 @@ final class ExecutionOwnerClientTlsTest {
         volatile boolean wrongTerm;
         private final Instant acquired = now();
 
-        @Override public void readMaintenanceTerm(ReadMaintenanceTermRequest request,
-                StreamObserver<ReadMaintenanceTermResponse> out) {
-            var term = receipt.getMaintenance().toBuilder();
+        @Override public void readLeadershipTerm(ReadLeadershipTermRequest request,
+                StreamObserver<ReadLeadershipTermResponse> out) {
+            var term = receipt.getLeadership().toBuilder();
             if (wrongTerm) term.setEpoch(15);
-            out.onNext(ReadMaintenanceTermResponse.newBuilder().setObservation(MaintenanceTermObservation.newBuilder()
+            out.onNext(ReadLeadershipTermResponse.newBuilder()
+                    .setObservation(LeadershipTermObservation.newBuilder().setPurpose(request.getPurpose())
                     .setRoute(request.getRoute()).setApplied(log(14)).setObservedAt(at(now())).setTerm(term)).build());
             out.onCompleted();
         }
@@ -1139,10 +1167,12 @@ final class ExecutionOwnerClientTlsTest {
                                 .setVerifiedRevision(9)));
                 recovery = request;
                 recovered = result.build();
-            } else if (ExecutionOwnerIntentCodec.maintenance(request)) {
-                result.setAppliedRevision(request.hasAcquireMaintenance() ? 11 : 13);
-                result.setMaintenance(MaintenanceTerm.newBuilder().setHolder(OWNER).setEpoch(wrongTerm ? 10 : 11)
-                        .setReleased(request.hasReleaseMaintenance()).setAcquiredAt(at(acquired))
+            } else if (ExecutionOwnerIntentCodec.leadership(request)) {
+                result.setAppliedRevision(request.hasAcquireLeadership() ? 11 : 13);
+                result.setLeadership(LeadershipTerm.newBuilder()
+                        .setPurpose(ExecutionOwnerIntentCodec.purpose(request)).setHolder(OWNER)
+                                .setEpoch(wrongTerm ? 10 : 11)
+                        .setReleased(request.hasReleaseLeadership()).setAcquiredAt(at(acquired))
                         .setExpiresAt(at(now().plusSeconds(5))));
             } else if (workReceipt != null) {
                 result.setAnchor(workReceipt);

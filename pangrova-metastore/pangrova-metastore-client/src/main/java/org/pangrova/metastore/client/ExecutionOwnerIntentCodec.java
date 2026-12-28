@@ -5,6 +5,7 @@ import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 import org.pangrova.protocol.meta.v1.ExecutionTenantPermit;
+import org.pangrova.protocol.meta.v1.LeadershipPurpose;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -37,7 +38,7 @@ final class ExecutionOwnerIntentCodec {
         var time = MetaWireCodec.decodeInstant(request.getAbsoluteDeadline());
         requireMicros(time);
         boolean bulk = request.hasRenewOwned() || request.hasYieldOwned() || request.hasClaimExpired()
-                || maintenance(request) || request.hasCloseExpiredScheduledQuality();
+                || leadership(request) || request.hasCloseExpiredScheduledQuality();
         if (bulk) require(request.getExecutionId().isEmpty(), "Bulk operation has no individual execution identity");
         else AnchorIdentity.requireOrdinaryExecution(request.getExecutionId());
         var buffer = new ByteArrayOutputStream();
@@ -50,7 +51,7 @@ final class ExecutionOwnerIntentCodec {
             out.writeInt(time.getNano());
             switch (request.getActionCase()) {
                 case CLOSE_EXPIRED_SCHEDULED_QUALITY -> ScheduledQualityRecoveryCodec.encode(out, request);
-                case ACQUIRE_MAINTENANCE, RENEW_MAINTENANCE, RELEASE_MAINTENANCE -> maintenance(out, request);
+                case ACQUIRE_LEADERSHIP, RENEW_LEADERSHIP, RELEASE_LEADERSHIP -> leadership(out, request);
                 case ACQUIRE_QUALITY_READ -> qualityRead(out, request);
                 case ACQUIRE_FRESH -> {
                     var acquire = request.getAcquireFresh();
@@ -117,24 +118,41 @@ final class ExecutionOwnerIntentCodec {
         out.writeLong(read.getLeaseMillis());
     }
 
-    static boolean maintenance(ExecutionOwnerMutationRequest request) {
-        return request.hasAcquireMaintenance() || request.hasRenewMaintenance() || request.hasReleaseMaintenance();
+    static boolean leadership(ExecutionOwnerMutationRequest request) {
+        return request.hasAcquireLeadership() || request.hasRenewLeadership() || request.hasReleaseLeadership();
     }
 
-    private static void maintenance(DataOutputStream out, ExecutionOwnerMutationRequest request) throws IOException {
-        boolean acquire = request.hasAcquireMaintenance();
-        boolean release = request.hasReleaseMaintenance();
-        out.writeByte(acquire ? MAINTENANCE_ACQUIRE : release ? MAINTENANCE_RELEASE : MAINTENANCE_RENEW);
+    static LeadershipPurpose purpose(ExecutionOwnerMutationRequest request) {
+        var purpose = switch (request.getActionCase()) {
+            case ACQUIRE_LEADERSHIP -> request.getAcquireLeadership().getPurpose();
+            case RENEW_LEADERSHIP -> request.getRenewLeadership().getPurpose();
+            case RELEASE_LEADERSHIP -> request.getReleaseLeadership().getPurpose();
+            default -> throw new IllegalArgumentException("Expected a leadership request");
+        };
+        requirePurpose(purpose);
+        return purpose;
+    }
+
+    static void requirePurpose(LeadershipPurpose purpose) {
+        require(purpose == LeadershipPurpose.MAINTENANCE_CONTROL || purpose == LeadershipPurpose.COORDINATOR_LEADER,
+                "Missing or unknown leadership purpose");
+    }
+
+    private static void leadership(DataOutputStream out, ExecutionOwnerMutationRequest request) throws IOException {
+        boolean acquire = request.hasAcquireLeadership();
+        boolean release = request.hasReleaseLeadership();
+        int action = acquire ? MAINTENANCE_ACQUIRE : release ? MAINTENANCE_RELEASE : MAINTENANCE_RENEW;
+        out.writeByte(purpose(request) == LeadershipPurpose.MAINTENANCE_CONTROL ? action : action + 5);
         if (!acquire) {
-            long epoch = release ? request.getReleaseMaintenance().getEpoch()
-                    : request.getRenewMaintenance().getEpoch();
-            require(epoch > 0, "Missing maintenance predecessor");
+            long epoch = release ? request.getReleaseLeadership().getEpoch()
+                    : request.getRenewLeadership().getEpoch();
+            require(epoch > 0, "Missing leadership predecessor");
             out.writeLong(epoch);
         }
         if (!release) {
-            long millis = acquire ? request.getAcquireMaintenance().getLeaseMillis()
-                    : request.getRenewMaintenance().getLeaseMillis();
-            require(millis > 0, "Invalid maintenance lease");
+            long millis = acquire ? request.getAcquireLeadership().getLeaseMillis()
+                    : request.getRenewLeadership().getLeaseMillis();
+            require(millis > 0, "Invalid leadership lease");
             out.writeLong(millis);
         }
     }

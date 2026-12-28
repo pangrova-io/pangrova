@@ -1,16 +1,16 @@
-//! Only the authenticated, pinned execution apply plan may change maintenance-control.
+//! Only the authenticated, pinned execution apply plan may change either leadership slot.
 //! The singleton slot, clock and exact original receipt share one atomic batch.
 use super::*;
-use model::MaintenanceTerm;
+use model::LeadershipTerm;
 
 fn plan(
-    current: Option<MaintenanceTerm>,
+    current: Option<LeadershipTerm>,
     intent: &ExecutionOwnerIntent,
     revision: u64,
     now: InstantValue,
     member_expiry: InstantValue,
     max_millis: i64,
-) -> Result<MaintenanceTerm, Reject> {
+) -> Result<LeadershipTerm, Reject> {
     if now >= intent.absolute_deadline || now >= member_expiry {
         return Err(Reject::Conflict);
     }
@@ -23,11 +23,15 @@ fn plan(
             .min(member_expiry))
     };
     match &intent.action {
-        ExecutionAction::AcquireMaintenance { lease_millis } => {
+        ExecutionAction::AcquireLeadership {
+            purpose,
+            lease_millis,
+        } => {
             if current.is_some_and(|v| !v.released && v.expires_at > now) {
                 return Err(Reject::Conflict);
             }
-            Ok(MaintenanceTerm {
+            Ok(LeadershipTerm {
+                purpose: *purpose,
                 holder: intent.owner.clone(),
                 epoch: i64::try_from(revision).map_err(|_| Reject::Capacity)?,
                 acquired_at: now,
@@ -35,9 +39,10 @@ fn plan(
                 released: false,
             })
         }
-        ExecutionAction::RenewMaintenance {
+        ExecutionAction::RenewLeadership {
             epoch,
             lease_millis,
+            ..
         } => {
             let mut term = current
                 .filter(|v| v.held_by(&intent.owner, *epoch, now))
@@ -49,7 +54,7 @@ fn plan(
             term.expires_at = until;
             Ok(term)
         }
-        ExecutionAction::ReleaseMaintenance { epoch } => {
+        ExecutionAction::ReleaseLeadership { epoch, .. } => {
             let mut term = current
                 .filter(|v| v.held_by(&intent.owner, *epoch, now))
                 .ok_or(Reject::Conflict)?;
@@ -74,9 +79,13 @@ pub(super) fn stage(
     advance: &impl Fn(&mut AtomicBatch) -> io::Result<()>,
 ) -> io::Result<TypedResponse> {
     let scope = EXECUTION_OWNER_SCOPE;
-    let key = model::maintenance_key(g).map_err(err)?;
+    let purpose = intent
+        .action
+        .leadership_purpose()
+        .ok_or_else(|| err("leadership intent missing purpose"))?;
+    let key = purpose.key(g).map_err(err)?;
     let raw = need(view, Family::State, &key)?;
-    let (last, current) = MaintenanceTerm::decode_slot(&raw).map_err(err)?;
+    let (last, current) = LeadershipTerm::decode_slot(&raw, purpose).map_err(err)?;
     prior(last, prev)?;
     batch
         .compare(Family::State, &key, Some(&raw))
@@ -101,7 +110,7 @@ pub(super) fn stage(
         absolute_deadline: intent.absolute_deadline,
         applied_revision: revision,
         owner: intent.owner.clone(),
-        outcome: ExecutionOwnerOutcome::Maintenance { term },
+        outcome: ExecutionOwnerOutcome::Leadership { term },
     };
     let budget_key = state::receipt_budget_key(g, scope).map_err(err)?;
     let before = need(view, Family::State, &budget_key)?;

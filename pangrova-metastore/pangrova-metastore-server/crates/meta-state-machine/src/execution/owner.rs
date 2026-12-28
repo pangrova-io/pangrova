@@ -407,7 +407,7 @@ pub(crate) fn stage(
         cmd.observed_at,
         matches!(
             &intent.action,
-            ExecutionAction::ReleaseMaintenance { .. }
+            ExecutionAction::ReleaseLeadership { .. }
                 | ExecutionAction::Yield { .. }
                 | ExecutionAction::Retire { .. }
                 | ExecutionAction::ExitCoordinatorWork { .. }
@@ -503,12 +503,12 @@ pub(crate) fn stage(
         .map_err(err)?;
     if matches!(
         intent.action,
-        ExecutionAction::AcquireMaintenance { .. }
-            | ExecutionAction::RenewMaintenance { .. }
-            | ExecutionAction::ReleaseMaintenance { .. }
+        ExecutionAction::AcquireLeadership { .. }
+            | ExecutionAction::RenewLeadership { .. }
+            | ExecutionAction::ReleaseLeadership { .. }
             | ExecutionAction::CloseExpiredScheduledQuality { .. }
     ) {
-        if !matches!(intent.action, ExecutionAction::ReleaseMaintenance { .. })
+        if !matches!(intent.action, ExecutionAction::ReleaseLeadership { .. })
             && (!require_current_catalog(view, g, before, &cmd.route, cmd.observed_at, batch)?
                 || !current_invalidation(view, g, before, &authority, batch)?)
         {

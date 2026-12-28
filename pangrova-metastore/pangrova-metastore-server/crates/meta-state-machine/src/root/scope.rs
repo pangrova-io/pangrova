@@ -745,15 +745,17 @@ pub(crate) fn stage(
                 b.encode(revision).map_err(err)?,
                 None,
             ));
-            rows.push((
-                meta_protocol::execution::owner::maintenance_key(g).map_err(err)?,
-                meta_protocol::execution::owner::MaintenanceTerm::empty_slot(revision)
-                    .map_err(err)?,
-                Some(
-                    meta_protocol::execution::owner::MaintenanceTerm::maximum_bytes()
-                        .map_err(err)?,
-                ),
-            ));
+            use meta_protocol::execution::owner::{LeadershipPurpose, LeadershipTerm};
+            for purpose in [
+                LeadershipPurpose::MaintenanceControl,
+                LeadershipPurpose::CoordinatorLeader,
+            ] {
+                rows.push((
+                    purpose.key(g).map_err(err)?,
+                    LeadershipTerm::empty_slot(revision, purpose).map_err(err)?,
+                    Some(LeadershipTerm::maximum_bytes().map_err(err)?),
+                ));
+            }
             let policy = meta_protocol::journal::provider::QueryJournalProviderAuthority {
                 policy: journal_provider.clone(),
                 scope_policy_sha256: intent.spec.commitment().map_err(err)?,

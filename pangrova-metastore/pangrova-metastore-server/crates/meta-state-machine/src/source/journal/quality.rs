@@ -52,10 +52,19 @@ pub(in crate::source) fn maintenance_until(
     if !current_scope_clock(selected, EXECUTION_OWNER_SCOPE, now)? {
         return Ok(None);
     }
-    let Some(raw) = selected.get(owner::maintenance_key(selected.generation).map_err(err)?)? else {
+    let Some(raw) = selected.get(
+        meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl
+            .key(selected.generation)
+            .map_err(err)?,
+    )?
+    else {
         return Ok(None);
     };
-    let (revision, term) = owner::MaintenanceTerm::decode_slot(&raw).map_err(err)?;
+    let (revision, term) = owner::LeadershipTerm::decode_slot(
+        &raw,
+        meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl,
+    )
+    .map_err(err)?;
     prior(revision, selected.previous)?;
     Ok(term
         .filter(|term| term.held_by(fence, epoch, now))

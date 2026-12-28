@@ -26,7 +26,7 @@ record MetaScheduledQualityHistory(CoordinatorMetaRuntime runtime, MetaQueryJour
         var subject = new SourceIssuerIntentCodec.Owner(scope.tenant(), scope.principal());
         try {
             var fence = runtime.currentProcessFence();
-            if (!run.term().holder().equals(MetaMaintenanceLease.holder(fence))) {
+            if (!run.term().holder().equals(MetaLeadershipLease.maintenanceHolder(fence))) {
                 throw new SecurityException("Scheduled history requires the elected process");
             }
             var origin = run.origin(new SourceIssuerIntentCodec.ScheduledQuality(

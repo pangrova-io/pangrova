@@ -143,7 +143,7 @@ pub use coordinator::catalog::{
 pub use coordinator::membership::{
     CoordinatorOperationStatus, CurrentCoordinatorEndpoint, CurrentCoordinatorEnrollment,
 };
-pub use execution::owner::{ExecutionOperationStatus, ExecutionOwnership, MaintenanceObservation};
+pub use execution::owner::{ExecutionOperationStatus, ExecutionOwnership, LeadershipObservation};
 pub use meta_state_machine::source::{
     CatalogAclCheck, EffectiveCatalogAcl, FileAclCheck, FileAclObject, WorkerExecutionProofIntent,
 };

@@ -1,25 +1,52 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Two independently enrolled processes, one durable maintenance term.
 use super::*;
-use owner::{ExecutionOwnerRejection, MaintenanceTerm};
+use owner::{
+    ExecutionOwnerRejection,
+    LeadershipPurpose::{CoordinatorLeader, MaintenanceControl},
+    LeadershipTerm,
+};
 
 #[tokio::test]
 async fn maintenance_term_excludes_competitors_fences_stale_holders_and_survives_reopen() {
     Box::pin(run_original_query_journal(JournalScenario::Maintenance)).await;
 }
 
-fn observed(db: &GroupDb) -> Option<MaintenanceTerm> {
-    let key = owner::maintenance_key(generation(db)).unwrap();
-    MaintenanceTerm::decode_slot(&value(db, Family::State, &key))
+fn observed(db: &GroupDb) -> Option<LeadershipTerm> {
+    let key = MaintenanceControl.key(generation(db)).unwrap();
+    LeadershipTerm::decode_slot(&value(db, Family::State, &key), MaintenanceControl)
         .unwrap()
         .1
 }
 
-fn committed(response: TypedResponse) -> MaintenanceTerm {
+fn control(db: &GroupDb) -> Option<LeadershipTerm> {
+    let key = CoordinatorLeader.key(generation(db)).unwrap();
+    let raw = value(db, Family::State, &key);
+    assert!(LeadershipTerm::decode_slot(&raw, MaintenanceControl).is_err());
+    LeadershipTerm::decode_slot(&raw, CoordinatorLeader)
+        .unwrap()
+        .1
+}
+
+fn acquire_control() -> ExecutionAction {
+    ExecutionAction::AcquireLeadership {
+        purpose: CoordinatorLeader,
+        lease_millis: 5000,
+    }
+}
+
+fn release_control(epoch: i64) -> ExecutionAction {
+    ExecutionAction::ReleaseLeadership {
+        purpose: CoordinatorLeader,
+        epoch,
+    }
+}
+
+fn committed(response: TypedResponse) -> LeadershipTerm {
     let TypedResponse::ExecutionOwner(receipt) = response else {
         panic!("expected maintenance grant, got {response:?}")
     };
-    let ExecutionOwnerOutcome::Maintenance { term } = receipt.outcome else {
+    let ExecutionOwnerOutcome::Leadership { term } = receipt.outcome else {
         panic!("wrong outcome")
     };
     assert_eq!(receipt.owner, term.holder);
@@ -40,18 +67,23 @@ fn conflict(response: TypedResponse) {
 }
 
 fn acquire() -> ExecutionAction {
-    ExecutionAction::AcquireMaintenance {
+    ExecutionAction::AcquireLeadership {
+        purpose: MaintenanceControl,
         lease_millis: 5_000,
     }
 }
 fn renew(epoch: i64) -> ExecutionAction {
-    ExecutionAction::RenewMaintenance {
+    ExecutionAction::RenewLeadership {
+        purpose: MaintenanceControl,
         epoch,
         lease_millis: 5_000,
     }
 }
 fn release(epoch: i64) -> ExecutionAction {
-    ExecutionAction::ReleaseMaintenance { epoch }
+    ExecutionAction::ReleaseLeadership {
+        purpose: MaintenanceControl,
+        epoch,
+    }
 }
 
 pub(super) async fn transfer(
@@ -59,7 +91,7 @@ pub(super) async fn transfer(
     sm: &RaftReplica,
     mut owner: QualifiedExecutionFixture,
     limits: ApplyLimits,
-) -> (QualifiedExecutionFixture, MaintenanceTerm) {
+) -> (QualifiedExecutionFixture, LeadershipTerm) {
     assert_eq!(observed(db), None);
     let mut peer = qualify_execution_coordinator(
         db,
@@ -90,6 +122,40 @@ pub(super) async fn transfer(
         .operation(db, sm, b"acquire-maintenance", "", acquire(), 5, 40)
         .await;
     let first = committed(original.clone());
+    assert_eq!(first.purpose, MaintenanceControl);
+    assert!(control(db).is_none());
+    let control_grant = committed(
+        peer.operation(db, sm, b"control", "", acquire_control(), 5, 40)
+            .await,
+    );
+    assert_eq!(control_grant.purpose, CoordinatorLeader);
+    assert!(control_grant.epoch > first.epoch);
+    assert_eq!(control(db), Some(control_grant.clone()));
+    conflict(
+        peer.operation(
+            db,
+            sm,
+            b"wrong-purpose-release",
+            "",
+            release_control(first.epoch),
+            5,
+            40,
+        )
+        .await,
+    );
+    conflict(
+        peer.operation(
+            db,
+            sm,
+            b"wrong-purpose-renew",
+            "",
+            renew(control_grant.epoch),
+            5,
+            40,
+        )
+        .await,
+    );
+    assert_eq!(control(db), Some(control_grant.clone()));
     assert_eq!(first.acquired_at, time(&peer.root, 5));
     assert_eq!(first.expires_at, time(&peer.root, 10));
     assert_eq!(observed(db).as_ref(), Some(&first));
@@ -137,6 +203,13 @@ pub(super) async fn transfer(
         peer.operation(db, sm, b"takeover", "", acquire(), 12, 40)
             .await,
     );
+    let next = committed(
+        peer.operation(db, sm, b"control-peer", "", acquire_control(), 12, 40)
+            .await,
+    );
+    assert_ne!(control_grant.holder, next.holder);
+    assert!(next.epoch > control_grant.epoch);
+    assert_eq!(next.purpose, CoordinatorLeader);
     assert!(second.epoch > first.epoch);
     assert_ne!(second.holder, first.holder);
     switch(
@@ -153,6 +226,19 @@ pub(super) async fn transfer(
         peer.operation(db, sm, b"stale-renew", "", renew(first.epoch), 13, 40)
             .await,
     );
+    conflict(
+        peer.operation(
+            db,
+            sm,
+            b"stale-control",
+            "",
+            release_control(control_grant.epoch),
+            13,
+            40,
+        )
+        .await,
+    );
+    assert_eq!(control(db), Some(next.clone()));
     assert_eq!(observed(db), Some(second.clone()));
     switch(
         &mut peer,
@@ -167,8 +253,38 @@ pub(super) async fn after_restart(
     db: &GroupDb,
     sm: &RaftReplica,
     owner: &mut QualifiedExecutionFixture,
-    active: MaintenanceTerm,
+    active: LeadershipTerm,
 ) {
+    assert_eq!(observed(db), Some(active.clone()));
+    let prior = control(db).unwrap();
+    assert_eq!(prior.holder, active.holder);
+    let renewal = ExecutionAction::RenewLeadership {
+        purpose: CoordinatorLeader,
+        epoch: prior.epoch,
+        lease_millis: 5000,
+    };
+    let continued = committed(
+        owner
+            .operation(db, sm, b"control-renew", "", renewal, 14, 40)
+            .await,
+    );
+    assert_eq!(continued.epoch, prior.epoch);
+    assert!(continued.expires_at > prior.expires_at);
+    let released = committed(
+        owner
+            .operation(
+                db,
+                sm,
+                b"control-exit",
+                "",
+                release_control(continued.epoch),
+                14,
+                40,
+            )
+            .await,
+    );
+    assert!(released.released);
+    assert_eq!(control(db), Some(released));
     assert_eq!(observed(db), Some(active.clone()));
     conflict(
         owner

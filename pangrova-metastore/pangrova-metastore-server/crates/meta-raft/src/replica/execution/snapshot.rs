@@ -272,7 +272,7 @@ pub(in crate::replica) struct ExecutionAccounting {
     task_window_rows: u64,
     expected_task_window_rows: u64,
     released_task_records: u64,
-    maintenance_seen: bool,
+    leadership_seen: [bool; 2],
     bytes: u64,
 }
 impl ExecutionAccounting {
@@ -379,7 +379,7 @@ impl ExecutionAccounting {
                 Some(&mut self.owners)
             }
             RelativeValue::ExecutionOwner(row) => match &row.value {
-                ExecutionRelativeValue::Maintenance(term) => {
+                ExecutionRelativeValue::Leadership(purpose, term) => {
                     if let Some(term) = term {
                         let key = state::clock_key(g, EXECUTION_OWNER_SCOPE).map_err(err)?;
                         let (revision, floor) =
@@ -387,12 +387,12 @@ impl ExecutionAccounting {
                         prior(revision, manifest)?;
                         if term.acquired_at > floor || record.revision > revision {
                             return Err(err(
-                                "maintenance term exceeds the committed execution clock",
+                                "leadership term exceeds the committed execution clock",
                             ));
                         }
                     }
-                    if std::mem::replace(&mut self.maintenance_seen, true) {
-                        return Err(err("duplicate maintenance term slot"));
+                    if std::mem::replace(&mut self.leadership_seen[*purpose as usize - 1], true) {
+                        return Err(err("duplicate leadership term slot"));
                     }
                     None
                 }
@@ -607,8 +607,8 @@ impl ExecutionAccounting {
             ));
         }
         if let Some(b) = self.budget {
-            if !self.maintenance_seen {
-                return Err(err("execution scope missing maintenance term slot"));
+            if self.leadership_seen != [true; 2] {
+                return Err(err("execution scope missing leadership term slot"));
             }
             if self.released_task_records != b.released_task_records {
                 return Err(err("released task row count differs from committed budget"));

@@ -471,6 +471,19 @@ public final class QueryJournalAuthorityClient {
                 deadline, workflow);
     }
 
+    /** Current owner evidence only. This cannot return a retirement proof or extend receipt replay. */
+    public AcceptanceRead readTerminalAudit(SourceIssuerAuthorityClient sourceIssuer,
+            SourceIssuerIntentCodec.Owner subject,
+            String queryId, SourceAuthorityActorClient.VerifiedCurrentActor issuer,
+            QueryJournalAuthorityClient dedicatedProvider,
+            SourceAuthorityActorClient.VerifiedCurrentActor intendedProvider,
+            Instant deadline, MetaCallDeadline workflow) throws IOException {
+        AnchorIdentity.requireOrdinaryExecution(queryId);
+        var selector = ReadQueryJournalAcceptanceRequest.newBuilder().setAuditQueryId(queryId);
+        return selectAcceptance(sourceIssuer, subject, selector, issuer, dedicatedProvider, intendedProvider,
+                deadline, workflow);
+    }
+
     private AcceptanceRead selectAcceptance(SourceIssuerAuthorityClient sourceIssuer,
             SourceIssuerIntentCodec.Owner subject,
             ReadQueryJournalAcceptanceRequest.Builder selector,
@@ -510,6 +523,10 @@ public final class QueryJournalAuthorityClient {
 
     private static boolean matchesSelector(ReadQueryJournalAcceptanceRequest request,
             QueryJournalAcceptanceObservation value) {
+        if (request.hasAuditQueryId() != value.getFrameClaim().getTerminalAudit()) return false;
+        if (request.hasAuditQueryId()) {
+            return value.hasTerminal() && request.getAuditQueryId().equals(value.getQueryId());
+        }
         if (request.hasQueryId()) return request.getQueryId().equals(value.getQueryId());
         return value.getOriginalIdempotencyKeySha256().equals(request.getOriginalIdempotencyKeySha256())
                 && value.getOriginalScopedRequestSha256().equals(request.getOriginalScopedRequestSha256());
@@ -546,7 +563,8 @@ public final class QueryJournalAuthorityClient {
                 || record.explicitKey() != value.getExplicitKey()) {
             throw invalid();
         }
-        requireHorizon(record, value.hasOriginalReplayValidThrough(), value.getOriginalReplayValidThrough(), cap);
+        requireHorizon(record, value.hasOriginalReplayValidThrough(), value.getOriginalReplayValidThrough(), cap,
+                request.hasAuditQueryId());
         Optional<QueryJournalTerminalEvent> terminal = value.hasTerminal()
                 ? Optional.of(value.getTerminal()) : Optional.empty();
         QueryJournalAcceptedRecordCodec.requireEvents(record, value.getAccepted(), terminal,
@@ -653,7 +671,7 @@ public final class QueryJournalAuthorityClient {
                 deadline, workflow, started);
         if (cap.wallExpiry().isAfter(original.expiry.wallExpiry())) throw invalid();
         requireHorizon(original.record(), value.hasOriginalReplayValidThrough(), value.getOriginalReplayValidThrough(),
-                cap);
+                cap, claim.getTerminalAudit());
         var policy = value.getProviderPolicy();
         requireProviderPolicy(policy);
         if (policy.getMaximumEventBytes() != expected.getMaximumEventBytes()) throw invalid();
@@ -692,11 +710,11 @@ public final class QueryJournalAuthorityClient {
     }
 
     private static void requireHorizon(QueryJournalAcceptedRecordCodec.AcceptedRecord record, boolean hasHorizon,
-            AnchorInstant horizon, ReadObservationChecks.ProofExpiry cap) {
+            AnchorInstant horizon, ReadObservationChecks.ProofExpiry cap, boolean terminalAudit) {
         var expected = record.replayValidThrough();
         if (hasHorizon != expected.isPresent() || (expected.isPresent()
                 && (!ReadObservationChecks.requireInstant(horizon, INVALID_OBSERVATION).equals(expected.get())
-                || cap.wallExpiry().isAfter(expected.get())))) {
+                || (!terminalAudit && cap.wallExpiry().isAfter(expected.get()))))) {
             throw invalid();
         }
     }

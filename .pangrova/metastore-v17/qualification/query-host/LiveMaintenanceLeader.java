@@ -60,18 +60,18 @@ public final class LiveMaintenanceLeader implements ClientInterceptor {
         return fault;
     }
 
-    static MetaMaintenanceLease lease(ExecutionOwnerClient client, CoordinatorMembershipSession session) {
+    static MetaLeadershipLease lease(ExecutionOwnerClient client, CoordinatorMembershipSession session) {
         var selected = new MetaExecutionAnchorStore.Authority(client, session.expectedPrivatePeerFence(),
                 Optional.of(session), session::requireConfirmedReady);
-        return new MetaMaintenanceLease(budget -> selected);
+        return MetaLeadershipLease.maintenance(budget -> selected);
     }
 
     public void verify(ExecutionOwnerClient first, CoordinatorMembershipSession a,
             ExecutionOwnerClient second, CoordinatorMembershipSession b) {
         var lease = lease(first, a);
         var other = lease(second, b);
-        var owner = MetaMaintenanceLease.holder(a.expectedPrivatePeerFence());
-        var peer = MetaMaintenanceLease.holder(b.expectedPrivatePeerFence());
+        var owner = MetaLeadershipLease.maintenanceHolder(a.expectedPrivatePeerFence());
+        var peer = MetaLeadershipLease.maintenanceHolder(b.expectedPrivatePeerFence());
         var active = new MaintenanceLeaderElection(lease, owner);
         var standby = new MaintenanceLeaderElection(other, peer);
         var duration = active.leaseDuration();
@@ -120,11 +120,11 @@ public final class LiveMaintenanceLeader implements ClientInterceptor {
         int count = sent.size();
         loseReply(() -> lease.tryAcquire(KEY, owner, shortLease));
         var receipt = dropped;
-        var expiry = MetaWireCodec.decodeInstant(receipt.getMaintenance().getExpiresAt());
+        var expiry = MetaWireCodec.decodeInstant(receipt.getLeadership().getExpiresAt());
         await().atMost(Duration.ofSeconds(4)).until(() -> Instant.now().isAfter(expiry));
         assertTrue(other.currentHolder(KEY).isEmpty());
         long replacement = standby.acquireOrRenewEpoch().orElseThrow();
-        assertTrue(replacement > receipt.getMaintenance().getEpoch());
+        assertTrue(replacement > receipt.getLeadership().getEpoch());
         assertTrue(lease.tryAcquire(KEY, owner, shortLease).isEmpty());
         assertEquals(count + 2, sent.size());
         assertEquals(sent.get(count), lookedUp.get(lookedUp.size() - 1));
@@ -135,25 +135,65 @@ public final class LiveMaintenanceLeader implements ClientInterceptor {
         var original = new MetaExecutionAnchorStore.Authority(first, a.expectedPrivatePeerFence(),
                 Optional.of(a), a::requireConfirmedReady);
         var selected = new AtomicReference<>(original);
-        var changing = new MetaMaintenanceLease(budget -> selected.get());
+        var changing = MetaLeadershipLease.maintenance(budget -> selected.get());
         int statuses = lookedUp.size();
         int mutations = sent.size();
         loseReply(() -> changing.tryAcquire(KEY, owner, duration));
         selected.set(new MetaExecutionAnchorStore.Authority(second, b.expectedPrivatePeerFence(),
                 Optional.of(b), b::requireConfirmedReady));
         var failure = assertThrows(IllegalStateException.class, () -> changing.tryAcquire(KEY, peer, duration));
-        assertEquals("Unresolved maintenance operation belongs to another process", failure.getMessage());
+        assertEquals("Unresolved leadership operation belongs to another process", failure.getMessage());
         assertEquals(statuses, lookedUp.size());
         assertEquals(mutations + 1, sent.size());
         selected.set(original);
         var held = changing.tryAcquire(KEY, owner, duration).orElseThrow();
         assertEquals(owner, held.holderId());
-        assertEquals(dropped.getMaintenance().getEpoch(), held.epoch());
+        assertEquals(dropped.getLeadership().getEpoch(), held.epoch());
         assertEquals(sent.get(mutations), lookedUp.get(statuses));
         assertEquals(statuses + 1, lookedUp.size());
         assertEquals(mutations + 1, sent.size());
         assertTrue(changing.release(KEY, owner, held.epoch()));
         System.out.println("PASS only the original admitted process could resolve its pending grant");
+        checkControl(first, a, second, b, duration);
+    }
+
+    private void checkControl(ExecutionOwnerClient first, CoordinatorMembershipSession a,
+                              ExecutionOwnerClient second, CoordinatorMembershipSession b, Duration duration) {
+        var owner = process(a);
+        var peer = process(b);
+        var control = MetaLeadershipLease.control(budget -> new MetaExecutionAnchorStore.Authority(
+                first, a.expectedPrivatePeerFence(), Optional.of(a), a::requireConfirmedReady));
+        var other = MetaLeadershipLease.control(budget -> new MetaExecutionAnchorStore.Authority(
+                second, b.expectedPrivatePeerFence(), Optional.of(b), b::requireConfirmedReady));
+        String key = "coordinator_leader";
+        assertTrue(control.currentHolder(key).isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> control.tryAcquire(KEY, owner, duration));
+        assertThrows(IllegalArgumentException.class, () -> control.tryAcquire(key, peer, duration));
+        lost(() -> control.tryAcquire(key, owner, duration).isPresent(),
+                () -> control.tryAcquire(key, owner, duration).isPresent());
+        var grant = other.currentHolder(key).orElseThrow();
+        assertEquals(owner, grant.holderId());
+        assertTrue(other.tryAcquire(key, peer, duration).isEmpty());
+        var maintenance = lease(second, b);
+        String maintainer = MetaLeadershipLease.maintenanceHolder(b.expectedPrivatePeerFence());
+        var job = maintenance.tryAcquire(KEY, maintainer, duration).orElseThrow();
+        assertFalse(control.release(key, owner, job.epoch()));
+        assertFalse(maintenance.release(KEY, maintainer, grant.epoch()));
+        assertTrue(control.tryRenew(key, owner, grant.epoch(), duration));
+        assertTrue(control.release(key, owner, grant.epoch()));
+        var replacement = other.tryAcquire(key, peer, duration).orElseThrow();
+        assertTrue(replacement.epoch() > grant.epoch());
+        assertFalse(control.release(key, owner, grant.epoch()));
+        assertEquals(job, maintenance.currentHolder(KEY).orElseThrow());
+        assertTrue(other.release(key, peer, replacement.epoch()));
+        assertTrue(maintenance.release(KEY, maintainer, job.epoch()));
+        System.out.println("PASS independent control and maintenance terms, lost reply and stale process rejection");
+    }
+
+    private static String process(CoordinatorMembershipSession session) {
+        var id = session.expectedPrivatePeerFence().getIdentity();
+        return new org.pangrova.execution.api.ownership.ExecutionProcess(
+                id.getCoordinatorId(), id.getIncarnation()).leaseHolderId();
     }
 
     private void lost(java.util.function.BooleanSupplier submit, java.util.function.BooleanSupplier reconcile) {

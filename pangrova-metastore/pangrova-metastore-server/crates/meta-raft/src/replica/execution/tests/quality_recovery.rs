@@ -102,7 +102,8 @@ pub(super) fn recover<'a>(
                 sm,
                 b"quality-recovery-lease",
                 "",
-                ExecutionAction::AcquireMaintenance {
+                ExecutionAction::AcquireLeadership {
+                    purpose: meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl,
                     lease_millis: 12_000,
                 },
                 18,
@@ -112,7 +113,7 @@ pub(super) fn recover<'a>(
         let TypedResponse::ExecutionOwner(grant) = acquired else {
             panic!("recovery leader {acquired:?}")
         };
-        let ExecutionOwnerOutcome::Maintenance { term } = grant.outcome else {
+        let ExecutionOwnerOutcome::Leadership { term } = grant.outcome else {
             panic!("expected recovery lease")
         };
         assert!(term.epoch > epoch);

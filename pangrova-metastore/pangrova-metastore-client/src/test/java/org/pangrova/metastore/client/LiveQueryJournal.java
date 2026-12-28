@@ -143,7 +143,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         var reader = issuer.queryJournalAuthority(execution);
         var publisher = new Publisher(source, sessions, reader, membership, owners, transfer, Optional.empty(), work);
         var initial = owners.begin(LiveMaintenanceTerm.acquisition("quality"), MetaCallDeadline.absoluteAfter(LIMIT))
-                .submit().getReceipt().getMaintenance();
+                .submit().getReceipt().getLeadership();
         assertEquals(fence, initial.getHolder());
         var origin = new ScheduledQuality(initial.getEpoch(), fence.getGeneration(), fence.getToken());
         var valid = publisher.begin("quality-current");
@@ -151,7 +151,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         var read = new FreezeQuery(identity, "quality-current", origin, RAW, List.of());
         var ordinary = new FreezeQuery(identity, read.query(), new SourceIssuerIntentCodec.Ordinary(), RAW, List.of());
         var renewed = owners.begin(LiveMaintenanceTerm.renew("quality-renew", initial), valid.deadline())
-                .submit().getReceipt().getMaintenance();
+                .submit().getReceipt().getLeadership();
         assertEquals(initial.getEpoch(), renewed.getEpoch());
         assertEquals(fence, renewed.getHolder());
         var completed = publisher.publish(valid, new Request(read, hash("quality-current-key"), valid.deadline(),
@@ -178,9 +178,9 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         var prepared = transfer.prepare(fields, 0, stale.deadline(), stale.workflow(), Delivery.DIRECT);
         objects.requireObjectCount(3);
         assertTrue(owners.begin(LiveMaintenanceTerm.release("quality-release", renewed), stale.deadline())
-                .submit().getReceipt().getMaintenance().getReleased());
+                .submit().getReceipt().getLeadership().getReleased());
         var replacement = owners.begin(LiveMaintenanceTerm.acquisition("quality-replace"), stale.deadline())
-                .submit().getReceipt().getMaintenance();
+                .submit().getReceipt().getLeadership();
         assertTrue(replacement.getEpoch() > renewed.getEpoch());
         assertEquals(fence, replacement.getHolder());
         stale.workflow().requireLive();
@@ -200,7 +200,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         var recovery = new LiveScheduledQualityRecovery(owners, sessions, reader, transfer, objects, fields, prepared);
         recovery.requireProtected(renewed, replacement, stale.deadline());
         assertTrue(owners.begin(LiveMaintenanceTerm.release("quality-finish", replacement), stale.deadline())
-                .submit().getReceipt().getMaintenance().getReleased());
+                .submit().getReceipt().getLeadership().getReleased());
         System.out.println("PASS scheduled quality stale QUEUED rejected after verification at "
                 + renewed.getEpoch() + " -> " + replacement.getEpoch() + ", original retained and slot still charged");
         return new QualityHistory(recovery.verifyAfterExpiry(replacement), parent.work(), parent.child().orElseThrow());

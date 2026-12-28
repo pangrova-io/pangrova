@@ -9,9 +9,9 @@ mod tests;
 
 use crate::{
     codec::{invalid, post_commit_failure, required, route, time, wire_log, wire_route, wire_time},
-    transport::{certificate, ReadCursorSeal},
+    transport::{ReadCursorSeal, certificate},
 };
-use claim::{decode_claim, make_claim, FrameProof, DOMAIN};
+use claim::{DOMAIN, FrameProof, decode_claim, make_claim};
 use codec::{event, failure, frames, hash, original_request, policy, receipt, wire_actor};
 use meta_protocol::{
     command::{InstantValue, TypedResponse},
@@ -22,9 +22,9 @@ use meta_protocol::{
 use meta_raft::{
     node::RunningGroup,
     replica::{
-        check_publication, JournalAcceptanceRead, JournalTransferReadPurpose,
-        QueryJournalAcceptanceReadIntent, QueryJournalTransferReadIntent, ReadDeadline,
-        ReadFailure, ReadPublication, TrustedReadClock,
+        JournalAcceptanceRead, JournalTransferReadPurpose, QueryJournalAcceptanceReadIntent,
+        QueryJournalTransferReadIntent, ReadDeadline, ReadFailure, ReadPublication,
+        TrustedReadClock, check_publication,
     },
 };
 use prost::Message;
@@ -135,8 +135,8 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
         &self,
         request: Request<wire::ReadQueryJournalAcceptanceRequest>,
     ) -> Result<Response<wire::ReadQueryJournalAcceptanceResponse>, Status> {
-        use wire::read_query_journal_acceptance_response::Result as R;
         use wire::QueryJournalRetainedCondition as Condition;
+        use wire::read_query_journal_acceptance_response::Result as R;
         let cert = certificate(&request)?;
         let _permit = self
             .admission
@@ -157,6 +157,7 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
             },
             selector: codec::acceptance_selector(
                 w.query_id,
+                w.audit_query_id,
                 w.original_idempotency_key_sha256,
                 w.original_scoped_request_sha256,
             )?,
@@ -183,19 +184,19 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
                     execution_retired,
                 } => (cut, execution_retired),
                 JournalAcceptanceRead::PendingHeld(publication) => {
-                    return condition(Condition::QueryJournalRetainedPendingHeld, publication)
+                    return condition(Condition::QueryJournalRetainedPendingHeld, publication);
                 }
                 JournalAcceptanceRead::Conflict(publication) => {
-                    return condition(Condition::QueryJournalRetainedConflict, publication)
+                    return condition(Condition::QueryJournalRetainedConflict, publication);
                 }
                 JournalAcceptanceRead::ReceiptExpired(publication) => {
-                    return condition(Condition::QueryJournalRetainedReceiptExpired, publication)
+                    return condition(Condition::QueryJournalRetainedReceiptExpired, publication);
                 }
                 JournalAcceptanceRead::Absent(publication) => {
-                    return condition(Condition::QueryJournalRetainedAbsent, publication)
+                    return condition(Condition::QueryJournalRetainedAbsent, publication);
                 }
                 JournalAcceptanceRead::NotAccepted(publication) => {
-                    return condition(Condition::QueryJournalRetainedNotAccepted, publication)
+                    return condition(Condition::QueryJournalRetainedNotAccepted, publication);
                 }
             };
             let mut claim = make_claim(&intent, &cut);

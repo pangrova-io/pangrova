@@ -1855,9 +1855,9 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
             .await,
     );
     expect_mounted(
-        "ExecutionOwnerService/ReadMaintenanceTerm",
+        "ExecutionOwnerService/ReadLeadershipTerm",
         execution
-            .read_maintenance_term(wire::ReadMaintenanceTermRequest::default())
+            .read_leadership_term(wire::ReadLeadershipTermRequest::default())
             .await,
     );
     expect_mounted(

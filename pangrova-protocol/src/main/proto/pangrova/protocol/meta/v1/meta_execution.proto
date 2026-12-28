@@ -100,7 +100,7 @@ message ReadWorkerExecutionAuthorityResponse {
 service ExecutionOwnerService {
   rpc ReadWorkerExecutionAuthority(ReadWorkerExecutionAuthorityRequest) returns (ReadWorkerExecutionAuthorityResponse);
   rpc ReadCurrentExecutionAnchor(ReadCurrentExecutionAnchorRequest) returns (ReadCurrentExecutionAnchorResponse);
-  rpc ReadMaintenanceTerm(ReadMaintenanceTermRequest) returns (ReadMaintenanceTermResponse);
+  rpc ReadLeadershipTerm(ReadLeadershipTermRequest) returns (ReadLeadershipTermResponse);
   rpc ReadExecutionOwnership(ReadExecutionOwnershipRequest) returns (ReadExecutionOwnershipResponse);
   rpc MutateExecutionOwner(ExecutionOwnerMutationRequest) returns (ExecutionOwnerMutationResponse);
   rpc ResolveExecutionOwner(ResolveExecutionOwnerRequest) returns (ResolveExecutionOwnerResponse);
@@ -154,11 +154,26 @@ message ExecutionCoordinatorWorkAction {
   string domain_id = 2;
 }
 
-// One maintenance-control term per execution scope. The authenticated process
-// fence is always the request owner. These actions require an empty execution_id.
-message ExecutionAcquireMaintenance { optional int64 lease_millis = 1; }
-message ExecutionRenewMaintenance { optional int64 epoch = 1; optional int64 lease_millis = 2; }
-message ExecutionReleaseMaintenance { optional int64 epoch = 1; }
+// Two independent singletons in the execution scope. A term can fence only
+// its stated purpose. Every operation requires an empty execution_id.
+enum LeadershipPurpose {
+  LEADERSHIP_PURPOSE_UNSPECIFIED = 0;
+  MAINTENANCE_CONTROL = 1;
+  COORDINATOR_LEADER = 2;
+}
+message ExecutionAcquireLeadership {
+  optional int64 lease_millis = 1;
+  LeadershipPurpose purpose = 2;
+}
+message ExecutionRenewLeadership {
+  optional int64 epoch = 1;
+  optional int64 lease_millis = 2;
+  LeadershipPurpose purpose = 3;
+}
+message ExecutionReleaseLeadership {
+  optional int64 epoch = 1;
+  LeadershipPurpose purpose = 2;
+}
 
 // Resume strictly after the selected expiry key. No authority is conveyed by this cursor.
 message ScheduledQualityCursor {
@@ -185,12 +200,13 @@ message ScheduledQualityPage {
   ScheduledQualityCursor next = 2;
 }
 
-message MaintenanceTerm {
+message LeadershipTerm {
   CoordinatorProcessFence holder = 1;
   optional int64 epoch = 2;
   AnchorInstant expires_at = 3;
   optional bool released = 4;
   AnchorInstant acquired_at = 5;
+  LeadershipPurpose purpose = 6;
 }
 
 message ExecutionOwnerMutationRequest {
@@ -210,9 +226,9 @@ message ExecutionOwnerMutationRequest {
     ExecutionRetireOwner retire_owner = 13;
     ExecutionCoordinatorWorkAction reserve_coordinator_work = 14;
     ExecutionCoordinatorWorkAction exit_coordinator_work = 15;
-    ExecutionAcquireMaintenance acquire_maintenance = 16;
-    ExecutionRenewMaintenance renew_maintenance = 17;
-    ExecutionReleaseMaintenance release_maintenance = 18;
+    ExecutionAcquireLeadership acquire_leadership = 16;
+    ExecutionRenewLeadership renew_leadership = 17;
+    ExecutionReleaseLeadership release_leadership = 18;
     ExecutionCloseExpiredScheduledQuality close_expired_scheduled_quality = 19;
     ExecutionAcquireQualityRead acquire_quality_read = 20;
   }
@@ -230,7 +246,7 @@ message ExecutionOwnerMutationReceipt {
     ExecutionOwnedLeaseCapacity owned_lease_capacity = 8;
     ExecutionYieldedOwned yielded_owned = 9;
     ExecutionClaimedExpired claimed_expired = 10;
-    MaintenanceTerm maintenance = 11;
+    LeadershipTerm leadership = 11;
     ScheduledQualityPage scheduled_quality = 12;
   }
 }
@@ -345,24 +361,26 @@ message ReadExecutionOwnershipResponse {
 
 // A released or expired term remains visible as a fencing high-water mark.
 // Only a current, unexpired, unreleased term can pass a subsequent apply check.
-message ReadMaintenanceTermRequest {
+message ReadLeadershipTermRequest {
   ReadRoute route = 1;
   AnchorInstant absolute_deadline = 2;
+  LeadershipPurpose purpose = 3;
 }
 
-message MaintenanceTermObservation {
+message LeadershipTermObservation {
   ReadRoute route = 1;
   RaftLogId applied = 2;
   AnchorInstant observed_at = 3;
   oneof value {
-    MaintenanceTerm term = 4;
+    LeadershipTerm term = 4;
     CurrentAnchorAbsent missing = 5;
   }
+  LeadershipPurpose purpose = 6;
 }
 
-message ReadMaintenanceTermResponse {
+message ReadLeadershipTermResponse {
   oneof result {
-    MaintenanceTermObservation observation = 1;
+    LeadershipTermObservation observation = 1;
     CurrentAnchorUnavailable unavailable = 2;
   }
 }

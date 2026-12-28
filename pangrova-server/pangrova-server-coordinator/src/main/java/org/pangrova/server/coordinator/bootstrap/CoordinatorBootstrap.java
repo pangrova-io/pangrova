@@ -1078,10 +1078,10 @@ public final class CoordinatorBootstrap {
         org.pangrova.persistence.coordination.api.lease.DistributedLease maintenanceLease = null;
         if (config.role().isMaintenance()) {
             if (metaDeployment != null) {
-                maintenanceLease = new MetaMaintenanceLease(this::metaAuthority);
+                maintenanceLease = MetaLeadershipLease.maintenance(this::metaAuthority);
                 maintenanceLeaderElection = org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection
                         .afterRegistration(maintenanceLease,
-                                () -> MetaMaintenanceLease.holder(metaRuntime.currentProcessFence()));
+                                () -> MetaLeadershipLease.maintenanceHolder(metaRuntime.currentProcessFence()));
             } else {
                 maintenanceLease = ensureDistributedLease();
                 String processOwner = config.coordinatorId() + "/" + java.util.UUID.randomUUID();
@@ -1374,7 +1374,7 @@ public final class CoordinatorBootstrap {
             CoordinatorDeploymentRole role, org.pangrova.persistence.coordination.api.lease.DistributedLease lease,
             org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection election) {
         if (role != CoordinatorDeploymentRole.COMBINED || election == null
-                || !(lease instanceof MetaMaintenanceLease)) {
+                || !(lease instanceof MetaLeadershipLease selected) || !selected.isMaintenance()) {
             return null;
         }
         return verifiedQualityTerm(election);

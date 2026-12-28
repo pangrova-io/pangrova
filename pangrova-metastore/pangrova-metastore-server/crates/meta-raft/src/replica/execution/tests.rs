@@ -8,9 +8,9 @@ use meta_protocol::{
     command::{InstantValue, MetaScopeRoute, TypedCommand, TypedResponse},
     coordinator::cache::CoordinatorCacheBaseline,
     coordinator::{
-        CoordinatorFence, CoordinatorIdentity, CoordinatorLifecycle, CoordinatorMembershipAction,
-        CoordinatorMembershipCommand, CoordinatorMembershipIntent, CoordinatorRegistration,
-        CoordinatorRegistryBudget, COORDINATOR_REGISTRY_SCOPE,
+        COORDINATOR_REGISTRY_SCOPE, CoordinatorFence, CoordinatorIdentity, CoordinatorLifecycle,
+        CoordinatorMembershipAction, CoordinatorMembershipCommand, CoordinatorMembershipIntent,
+        CoordinatorRegistration, CoordinatorRegistryBudget,
     },
     execution::owner::{
         self, ExecutionAction, ExecutionExpiryIndex, ExecutionOwnerBudget, ExecutionOwnerCommand,
@@ -20,16 +20,16 @@ use meta_protocol::{
     journal::provider::QueryJournalProviderPolicy,
     object::ObjectProvider,
     receipt::archive::{
+        ArchiveRoot,
         retention::{ArchiveAdmissionEvidence, ArchiveRetentionPolicy},
         transfer::ArchiveNamespace,
-        ArchiveRoot,
     },
     root::actor::{RootActorChange, RootActorCommand, RootActorIntent},
     root::directory::{
-        RootActorEnrollment, RootActorRole, EXECUTION_OWNER_SCOPE,
+        EXECUTION_OWNER_SCOPE, RootActorEnrollment, RootActorRole,
         SECURITY_SOURCE_PUBLICATION_SCOPE,
     },
-    root::scope::{RegistryProvisionPolicy, RootScopeSpec, MIN_EXECUTION_RECEIPTS},
+    root::scope::{MIN_EXECUTION_RECEIPTS, RegistryProvisionPolicy, RootScopeSpec},
     snapshot::{SnapshotFamily, SnapshotLimits},
     source::bootstrap::command::{SourceBootstrapCommand, SourceBootstrapIntent},
     source::bootstrap::import::{SourceBootstrapAction, SourceBootstrapImportPage},
@@ -168,7 +168,9 @@ async fn apply_replicated(
 /// original pending/cut bytes, never transplanting a signature from another
 /// group/scope/commitment. No deployed key is involved.
 pub(crate) fn fixture_sign(provider: &rustls::crypto::CryptoProvider, bytes: &[u8]) -> [u8; 64] {
-    let raw=hex("302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    let raw = hex(
+        "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    );
     let key =
         rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(raw));
     let signer = provider
@@ -2073,10 +2075,12 @@ async fn check_work_exit_budget(
     assert!(admit(before.bytes).is_none());
     assert!(admit(charged.bytes - 1).is_none());
     let exact = admit(charged.bytes).unwrap();
-    assert!(exact
-        .replace_occupancy(0, 1, false, false)
-        .unwrap()
-        .is_none());
+    assert!(
+        exact
+            .replace_occupancy(0, 1, false, false)
+            .unwrap()
+            .is_none()
+    );
 
     let renewed = f
         .operation(
@@ -2483,7 +2487,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             QueryJournalTerminalDraft, TerminalQueryState,
         },
         journal::command::{JournalEventSelector, QueryJournalReceipt},
-        journal::provider::{query_journal_provider_key, QueryJournalProviderAuthority},
+        journal::provider::{QueryJournalProviderAuthority, query_journal_provider_key},
         object::{ImmutableObjectRef, ImmutableObjectTarget},
         source::input::FrameTransferPhase,
         source::publication::DdlExecutionOwner,
@@ -2493,9 +2497,9 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         },
     };
     use meta_state_machine::source::{
-        read_query_journal_acceptance, QueryJournalAcceptanceReadIntent,
+        QueryJournalAcceptanceReadIntent,
         QueryJournalAcceptanceSelector::{Original, QueryId},
-        SelectedQueryJournalAcceptance as Selection,
+        SelectedQueryJournalAcceptance as Selection, read_query_journal_acceptance,
     };
     use sha2::{Digest, Sha256};
     struct Clock(InstantValue);
@@ -3533,23 +3537,28 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         assert_eq!(custody.valid_through, None);
         let live = transfer(&provider_actor, Purpose::LiveOriginalOwner, apply_limits, 7).unwrap();
         assert_eq!(live.transfer, custody.transfer);
-        assert!(live
-            .valid_through
-            .is_some_and(|expires| expires <= renewed.expires_at));
-        assert!(transfer(
-            &provider_actor,
-            Purpose::LiveOriginalOwner,
-            apply_limits,
-            30
-        )
-        .is_none());
-        assert!(transfer(
-            &provider_actor,
-            Purpose::OriginalStartedCustody,
-            apply_limits,
-            30
-        )
-        .is_some());
+        assert!(
+            live.valid_through
+                .is_some_and(|expires| expires <= renewed.expires_at)
+        );
+        assert!(
+            transfer(
+                &provider_actor,
+                Purpose::LiveOriginalOwner,
+                apply_limits,
+                30
+            )
+            .is_none()
+        );
+        assert!(
+            transfer(
+                &provider_actor,
+                Purpose::OriginalStartedCustody,
+                apply_limits,
+                30
+            )
+            .is_some()
+        );
         let mut foreign = provider_actor.clone();
         foreign.enrollment_revision += 1;
         assert!(transfer(&foreign, Purpose::OriginalStartedCustody, apply_limits, 7).is_none());
@@ -3834,6 +3843,43 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         assert!(by_id.frames(issuer_cert, None).unwrap().is_none());
         assert!(matches!(history_at(replay_end, apply_limits),
             Selection::ReceiptExpired(floor) if floor > replay_end));
+        let verify_terminal_evidence = |selector| {
+            let terminal = QueryJournalAcceptanceReadIntent {
+                selector,
+                ..history.clone()
+            };
+            let Selection::Accepted(evidence) = read_query_journal_acceptance(
+                &view,
+                g,
+                applied_log,
+                &terminal,
+                &actor,
+                replay_end,
+                membership.clone(),
+                apply_limits,
+                &provider,
+            )
+            .unwrap() else {
+                panic!("terminal evidence unavailable at the original replay boundary");
+            };
+            assert_eq!(
+                evidence.observation().original_replay_valid_through,
+                Some(replay_end)
+            );
+            assert!(evidence.observation().valid_through > replay_end);
+            assert_eq!(evidence.execution_retired(), None);
+            let frames = evidence.frames(journal_cert, None).unwrap().unwrap();
+            assert_eq!(frames.terminal_frame, claim.terminal_frame);
+            assert_eq!(frames.canonical_body, claim.canonical_body);
+        };
+        use meta_state_machine::source::QueryJournalAcceptanceSelector::{
+            TerminalAudit, TerminalAuditClaim,
+        };
+        verify_terminal_evidence(TerminalAudit(query.into()));
+        verify_terminal_evidence(TerminalAuditClaim {
+            idempotency_key_sha256: [28; 32],
+            scoped_request_sha256: admission.scoped_request_fingerprint,
+        });
         let mut limited = apply_limits;
         limited.scan_records = 1;
         assert!(matches!(
@@ -3991,10 +4037,12 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     let changed =
         meta_protocol::source::publication::SourceAuthorityReceipt::decode(&encoded, 32768)
             .unwrap();
-    assert!(check(&view, g, &changed)
-        .unwrap_err()
-        .to_string()
-        .contains("retained SET differs"));
+    assert!(
+        check(&view, g, &changed)
+            .unwrap_err()
+            .to_string()
+            .contains("retained SET differs")
+    );
     // Actual selected snapshot proof accepts the genuine original chronology.
     // A checksum-valid alternative with the same exact original semantic event
     // and index cannot transplant a Reserve before original admission.
@@ -4172,12 +4220,12 @@ async fn run_original_query_journal(scenario: JournalScenario) {
 async fn actual_file_space_and_storage_profile_lifecycle_is_atomic_and_exact() {
     use meta_protocol::source::{
         file::{
-            storage_profile_incarnation, FileSpaceAction, FileSpaceIntent, FileSpaceMutation,
-            FileSpaceType, FileStorageType, StorageProfileAction, StorageProfileDefinition,
-            StorageProfileIntent, StorageProfileState, MAX_PROFILE_OPTION_VALUE_BYTES,
+            FileSpaceAction, FileSpaceIntent, FileSpaceMutation, FileSpaceType, FileStorageType,
+            MAX_PROFILE_OPTION_VALUE_BYTES, StorageProfileAction, StorageProfileDefinition,
+            StorageProfileIntent, StorageProfileState, storage_profile_incarnation,
         },
         publication::{
-            SourceAuthorityReceipt, SourceAuthorityRejection, SourceCell, MAX_SOURCE_CELL_BYTES,
+            MAX_SOURCE_CELL_BYTES, SourceAuthorityReceipt, SourceAuthorityRejection, SourceCell,
         },
     };
     let folder = std::env::temp_dir().join(format!(
@@ -4715,13 +4763,14 @@ async fn actual_file_space_and_storage_profile_lifecycle_is_atomic_and_exact() {
             profile: Some(_)
         }
     ));
-    assert!(db
-        .read(
+    assert!(
+        db.read(
             Family::State,
             &meta_protocol::source::file::storage_profile_current_key(g, "media").unwrap()
         )
         .unwrap()
-        .is_none());
+        .is_none()
+    );
     assert!(db.read(Family::State, &revision_key).unwrap().is_some());
     let response = send(
         &db,
@@ -4774,13 +4823,14 @@ async fn actual_file_space_and_storage_profile_lifecycle_is_atomic_and_exact() {
             space: Some(_)
         }
     ));
-    assert!(db
-        .read(
+    assert!(
+        db.read(
             Family::State,
             &meta_protocol::source::file::file_space_key(g, &volume.id).unwrap()
         )
         .unwrap()
-        .is_none());
+        .is_none()
+    );
     let response = send(
         &db,
         &sm,

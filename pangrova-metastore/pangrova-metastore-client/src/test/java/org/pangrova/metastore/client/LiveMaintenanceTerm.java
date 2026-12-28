@@ -1,12 +1,13 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
-import org.pangrova.protocol.meta.v1.ExecutionAcquireMaintenance;
+import org.pangrova.protocol.meta.v1.ExecutionAcquireLeadership;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerRejected;
-import org.pangrova.protocol.meta.v1.ExecutionReleaseMaintenance;
-import org.pangrova.protocol.meta.v1.ExecutionRenewMaintenance;
-import org.pangrova.protocol.meta.v1.MaintenanceTerm;
+import org.pangrova.protocol.meta.v1.ExecutionReleaseLeadership;
+import org.pangrova.protocol.meta.v1.ExecutionRenewLeadership;
+import org.pangrova.protocol.meta.v1.LeadershipPurpose;
+import org.pangrova.protocol.meta.v1.LeadershipTerm;
 
 import java.time.Instant;
 
@@ -15,36 +16,41 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Two independently admitted processes contend for a single execution-group maintenance term. */
-record LiveMaintenanceTerm(MaintenanceTerm released, ExecutionOwnerMutationRequest original) {
+record LiveMaintenanceTerm(LeadershipTerm released, ExecutionOwnerMutationRequest original) {
     static LiveMaintenanceTerm verify(ExecutionOwnerClient first, ExecutionOwnerClient second) {
-        assertTrue(first.readMaintenanceTerm(deadline()).getObservation().hasMissing());
+        assertTrue(first.readLeadershipTerm(LeadershipPurpose.MAINTENANCE_CONTROL, deadline()).getObservation()
+                .hasMissing());
         var acquire = first.begin(acquisition("first"), deadline());
-        var term = acquire.submit().getReceipt().getMaintenance();
+        var term = acquire.submit().getReceipt().getLeadership();
         assertTrue(term.getEpoch() > 0);
-        assertEquals(term, second.readMaintenanceTerm(deadline()).getObservation().getTerm());
+        assertEquals(term, second.readLeadershipTerm(LeadershipPurpose.MAINTENANCE_CONTROL, deadline())
+                .getObservation().getTerm());
         conflict(second, acquisition("competing"));
-        var renewal = first.begin(renew("renew", term), deadline()).submit().getReceipt().getMaintenance();
+        var renewal = first.begin(renew("renew", term), deadline()).submit().getReceipt().getLeadership();
         assertEquals(term.getEpoch(), renewal.getEpoch());
         assertEquals(term.getAcquiredAt(), renewal.getAcquiredAt());
-        assertTrue(first.begin(release("release", term), deadline()).submit().getReceipt().getMaintenance()
+        assertTrue(first.begin(release("release", term), deadline()).submit().getReceipt().getLeadership()
                 .getReleased());
-        var next = second.begin(acquisition("successor"), deadline()).submit().getReceipt().getMaintenance();
+        var next = second.begin(acquisition("successor"), deadline()).submit().getReceipt().getLeadership();
         assertTrue(next.getEpoch() > term.getEpoch());
         assertNotEquals(term.getHolder(), next.getHolder());
         conflict(first, renew("stale", term));
         conflict(first, release("foreign", next));
-        assertEquals(next, first.readMaintenanceTerm(deadline()).getObservation().getTerm());
-        var end = second.begin(release("finish", next), deadline()).submit().getReceipt().getMaintenance();
+        assertEquals(next, first.readLeadershipTerm(LeadershipPurpose.MAINTENANCE_CONTROL, deadline())
+                .getObservation().getTerm());
+        var end = second.begin(release("finish", next), deadline()).submit().getReceipt().getLeadership();
         assertTrue(end.getReleased());
         return new LiveMaintenanceTerm(end, acquire.original());
     }
 
     void requirePersisted(ExecutionOwnerClient first) {
-        assertEquals(released, first.readMaintenanceTerm(deadline()).getObservation().getTerm());
-        var former = first.resolve(original, deadline()).getReceipt().getMaintenance();
+        assertEquals(released, first.readLeadershipTerm(LeadershipPurpose.MAINTENANCE_CONTROL, deadline())
+                .getObservation().getTerm());
+        var former = first.resolve(original, deadline()).getReceipt().getLeadership();
         assertEquals(original.getOwner(), former.getHolder());
         assertTrue(former.getEpoch() > 0 && former.getEpoch() < released.getEpoch());
-        assertEquals(released, first.readMaintenanceTerm(deadline()).getObservation().getTerm());
+        assertEquals(released, first.readLeadershipTerm(LeadershipPurpose.MAINTENANCE_CONTROL, deadline())
+                .getObservation().getTerm());
     }
 
     private static Instant deadline() {
@@ -62,17 +68,20 @@ record LiveMaintenanceTerm(MaintenanceTerm released, ExecutionOwnerMutationReque
     }
 
     static ExecutionOwnerMutationRequest acquisition(String operation) {
-        return action(operation).setAcquireMaintenance(
-                ExecutionAcquireMaintenance.newBuilder().setLeaseMillis(15000)).build();
+        return action(operation).setAcquireLeadership(
+                ExecutionAcquireLeadership.newBuilder().setPurpose(LeadershipPurpose.MAINTENANCE_CONTROL)
+                        .setLeaseMillis(15000)).build();
     }
 
-    static ExecutionOwnerMutationRequest renew(String operation, MaintenanceTerm term) {
-        return action(operation).setRenewMaintenance(
-                ExecutionRenewMaintenance.newBuilder().setEpoch(term.getEpoch()).setLeaseMillis(15000)).build();
+    static ExecutionOwnerMutationRequest renew(String operation, LeadershipTerm term) {
+        return action(operation).setRenewLeadership(
+                ExecutionRenewLeadership.newBuilder().setPurpose(LeadershipPurpose.MAINTENANCE_CONTROL)
+                        .setEpoch(term.getEpoch()).setLeaseMillis(15000)).build();
     }
 
-    static ExecutionOwnerMutationRequest release(String operation, MaintenanceTerm term) {
-        return action(operation).setReleaseMaintenance(
-                ExecutionReleaseMaintenance.newBuilder().setEpoch(term.getEpoch())).build();
+    static ExecutionOwnerMutationRequest release(String operation, LeadershipTerm term) {
+        return action(operation).setReleaseLeadership(
+                ExecutionReleaseLeadership.newBuilder().setPurpose(LeadershipPurpose.MAINTENANCE_CONTROL)
+                        .setEpoch(term.getEpoch())).build();
     }
 }

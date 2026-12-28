@@ -123,9 +123,9 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
         var owners = route.executionOwner(fence, 8);
         var other = route.on(peer).executionOwner(secondFence, 8);
         var owner = new MaintenanceLeaderElection(LiveMaintenanceLeader.lease(owners, first),
-                MetaMaintenanceLease.holder(fence));
+                MetaLeadershipLease.maintenanceHolder(fence));
         var standby = new MaintenanceLeaderElection(LiveMaintenanceLeader.lease(other, second),
-                MetaMaintenanceLease.holder(secondFence));
+                MetaLeadershipLease.maintenanceHolder(secondFence));
         var authority = new MetaExecutionAnchorStore.Authority(owners, fence, Optional.of(first),
                 first::requireConfirmedReady);
         var anchors = new MetaExecutionAnchorStore(budget -> authority, 8,

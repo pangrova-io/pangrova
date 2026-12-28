@@ -239,6 +239,42 @@ final class QueryJournalAuthorityClientTlsTest {
     }
 
     @Test
+    void terminalAuditRequiresItsOwnClaimAndNeverReopensExpiredReplayOrRetirement() throws Exception {
+        try (var f = new Fixture()) {
+            Instant deadline = Instant.now().plusSeconds(20);
+            var workflow = workflow(deadline);
+            var journal = f.issuerClient.queryJournalAuthority(ROUTE);
+            var provider = f.client.queryJournalAuthority(ROUTE);
+            var sessions = f.issuerClient.sourceIssuerAuthority(SOURCE_ROUTE);
+            var issuer = sessions.currentIssuerActor(deadline, workflow);
+            var actor = provider.currentProviderActor(deadline, workflow);
+            var draft = f.service.draft;
+            String queryId = draft.owner().anchor().executionId();
+            f.service.mode = 22;
+            var audit = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptance.class,
+                    journal.readTerminalAudit(sessions, draft.subject(), queryId, issuer, provider, actor,
+                            deadline, workflow));
+            assertTrue(audit.record().replayValidThrough().orElseThrow().isBefore(Instant.now()));
+            assertEquals(Optional.empty(), audit.executionRetired(workflow));
+            var frames = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptedFrame.class,
+                    provider.redeemAcceptedFrame(audit, actor, deadline, workflow));
+            assertTrue(frames.record().terminal().isPresent());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
+                    journal.readQueryHistory(sessions, draft.subject(), queryId, issuer, provider, actor,
+                            deadline, workflow)).getStatus().getCode());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
+                    journal.readTerminalAudit(sessions, draft.subject(), "other", issuer, provider, actor,
+                            deadline, workflow)).getStatus().getCode());
+            for (int mode : new int[] {0, 23, 24}) {
+                f.service.mode = mode;
+                assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
+                        journal.readTerminalAudit(sessions, draft.subject(), queryId, issuer, provider, actor,
+                                deadline, workflow)).getStatus().getCode());
+            }
+        }
+    }
+
+    @Test
     void historyRequiresTheExactQueryAndOriginalDigestsInBothRecordAndClaim() throws Exception {
         try (var f = new Fixture()) {
             Instant deadline = Instant.now().plusSeconds(20);
@@ -426,6 +462,7 @@ final class QueryJournalAuthorityClientTlsTest {
         private final AtomicInteger resolutions = new AtomicInteger();
         private QueryJournalMutationRequest lastMutation;
         private final QueryJournalIntentCodec.Draft draft = draft();
+        private volatile QueryJournalAcceptanceObservation terminalEvidence;
         private String certificate;
         private String issuerCertificate;
         private int mode;
@@ -483,15 +520,16 @@ final class QueryJournalAuthorityClientTlsTest {
             Instant now = Instant.now().minusMillis(5);
             var expires = at(now.plusSeconds(4));
             var acceptance = acceptedEvent();
-            long terminalTimestamp = now.toEpochMilli();
-            ByteString body = mode == 21 ? acceptedBody(terminalTimestamp) : acceptedBody();
-            if (request.hasQueryId() && (!request.getOriginalIdempotencyKeySha256().isEmpty()
+            long terminalTimestamp = mode >= 22 ? draft.timestampMillis() + 1 : now.toEpochMilli();
+            ByteString body = mode >= 21 ? acceptedBody(terminalTimestamp) : acceptedBody();
+            boolean byId = request.hasQueryId() || request.hasAuditQueryId();
+            if (byId && (!request.getOriginalIdempotencyKeySha256().isEmpty()
                     || !request.getOriginalScopedRequestSha256().isEmpty())) {
                 out.onError(Status.INVALID_ARGUMENT.asRuntimeException());
                 return;
             }
-            var key = request.hasQueryId() ? bytes(draft.idempotencySha256()) : request.getOriginalIdempotencyKeySha256();
-            var fingerprint = request.hasQueryId()
+            var key = byId ? bytes(draft.idempotencySha256()) : request.getOriginalIdempotencyKeySha256();
+            var fingerprint = byId
                     ? bytes(draft.requestFingerprint()) : request.getOriginalScopedRequestSha256();
             var claim = QueryJournalAcceptedFrameClaim.newBuilder().setSourceRoute(request.getSourceRoute())
                     .setExecutionRoute(request.getExecutionRoute()).setApplied(log()).setObservedAt(at(now))
@@ -517,7 +555,7 @@ final class QueryJournalAuthorityClientTlsTest {
             if (mode == 17) selected.setOriginalIdempotencyKeySha256(bytes(draft.requestFingerprint()));
             if (mode == 18) selected.setFrameClaim(claim.setOriginalScopedRequestSha256(key));
             if (mode == 19 || mode == 20) selected.setExecutionRetired(mode == 20);
-            if (mode == 21) {
+            if (mode >= 21) {
                 var horizon = at(Instant.ofEpochMilli(terminalTimestamp + draft.retentionMillis()));
                 byte[] reference = SourceCatalogIntentCodec.encode(stream -> ImmutableRootRefCodec.writeObject(stream,
                         new ObjectRef(draft.target().target().acknowledged("original-terminal"), CONTENT)));
@@ -525,8 +563,12 @@ final class QueryJournalAuthorityClientTlsTest {
                         .setEventId(bytes("0000000000000001".repeat(2))).setTimestampMs(terminalTimestamp)
                         .setCanonicalImmutableRef(ByteString.copyFrom(reference));
                 claim.setOriginalReplayValidThrough(horizon).setTerminalRefSha256(bytes(Sha256Digests.sha256Hex(reference)));
-                selected.setTerminal(terminal).setOriginalReplayValidThrough(horizon)
-                        .setFrameClaim(claim).setExecutionRetired(true);
+                claim.setTerminalAudit(mode == 23 != request.hasAuditQueryId());
+                selected.setTerminal(terminal).setOriginalReplayValidThrough(horizon).setFrameClaim(claim);
+                if (mode == 21 || mode == 24) selected.setExecutionRetired(true);
+                if (mode >= 22) {
+                    terminalEvidence = selected.build();
+                }
             }
             out.onNext(ReadQueryJournalAcceptanceResponse.newBuilder().setObservation(selected).build());
             out.onCompleted();
@@ -547,6 +589,12 @@ final class QueryJournalAuthorityClientTlsTest {
                             .setExactKeyPrefix("journal").setSignerSha256(bytes("09".repeat(32)))
                             .setMaximumEventBytes(65536).setProviderPolicySha256(bytes("11".repeat(32)))
                             .setProviderAcceptanceSha256(bytes("12".repeat(32))));
+            if (mode >= 22) {
+                var evidence = terminalEvidence;
+                value.setTerminal(evidence.getTerminal())
+                        .setCanonicalOriginalAcceptedBody(evidence.getCanonicalOriginalAcceptedBody())
+                        .setOriginalReplayValidThrough(evidence.getOriginalReplayValidThrough());
+            }
             if (mode == 15) value.setObservationExpiresAt(at(now).toBuilder().setEpochSecond(Long.MAX_VALUE));
             if (mode == 16) value.setObservationExpiresAt(at(Instant.ofEpochSecond(
                     claim.getExpiresAt().getEpochSecond(), claim.getExpiresAt().getNano() + 1L)));

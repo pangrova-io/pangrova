@@ -12,7 +12,7 @@ import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationReceipt;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerRejected;
 import org.pangrova.protocol.meta.v1.ExecutionRetireOwner;
-import org.pangrova.protocol.meta.v1.MaintenanceTerm;
+import org.pangrova.protocol.meta.v1.LeadershipTerm;
 import org.pangrova.protocol.meta.v1.QueryJournalRetainedCondition;
 
 import java.io.IOException;
@@ -34,7 +34,7 @@ record LiveScheduledQualityRecovery(ExecutionOwnerClient owners, SourceIssuerAut
         EventFields fields, LiveJournalTransfer.Prepared prepared) {
     private static final Duration LIMIT = Duration.ofSeconds(10);
 
-    void requireProtected(MaintenanceTerm old, MaintenanceTerm current, Instant deadline) {
+    void requireProtected(LeadershipTerm old, LeadershipTerm current, Instant deadline) {
         var rejected = close("stale", old, deadline).submit();
         assertEquals(ExecutionOwnerRejected.Reason.PERMISSION_DENIED, rejected.getRejected().getReason(),
                 rejected::toString);
@@ -48,7 +48,7 @@ record LiveScheduledQualityRecovery(ExecutionOwnerClient owners, SourceIssuerAut
         System.out.println("PASS obsolete maintenance epoch refused and early scheduled scan has no durable receipt");
     }
 
-    Closed verifyAfterExpiry(MaintenanceTerm previous) throws InterruptedException, IOException {
+    Closed verifyAfterExpiry(LeadershipTerm previous) throws InterruptedException, IOException {
         var expires = fields.owner().anchor().expiresAt();
         var remaining = Duration.between(Instant.now(), expires).toNanos();
         assertTrue(remaining > 0);
@@ -65,7 +65,7 @@ record LiveScheduledQualityRecovery(ExecutionOwnerClient owners, SourceIssuerAut
         assertFalse(Instant.now().isBefore(expires));
         var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
         var term = owners.begin(LiveMaintenanceTerm.acquisition("quality-sweep"), deadline)
-                .submit().getReceipt().getMaintenance();
+                .submit().getReceipt().getLeadership();
         assertTrue(term.getEpoch() > previous.getEpoch());
         assertEquals(previous.getHolder(), term.getHolder());
         var protectedClaim = claim("protected", deadline);
@@ -93,7 +93,7 @@ record LiveScheduledQualityRecovery(ExecutionOwnerClient owners, SourceIssuerAut
         var next = retireClaim(deadline);
         requireClosed(deadline);
         assertTrue(owners.begin(LiveMaintenanceTerm.release("quality-swept", term), deadline)
-                .submit().getReceipt().getMaintenance().getReleased());
+                .submit().getReceipt().getLeadership().getReleased());
         return new Closed(fields, prepared, operation.original(), receipt, objects, next);
     }
 
@@ -134,7 +134,7 @@ record LiveScheduledQualityRecovery(ExecutionOwnerClient owners, SourceIssuerAut
         objects.requireObjectCount(3);
     }
 
-    private ExecutionOwnerOperation close(String id, MaintenanceTerm term, Instant deadline) {
+    private ExecutionOwnerOperation close(String id, LeadershipTerm term, Instant deadline) {
         return owners.begin(action("close-" + id).setCloseExpiredScheduledQuality(
                 ExecutionCloseExpiredScheduledQuality.newBuilder().setMaintenanceEpoch(term.getEpoch())).build(),
                 deadline);

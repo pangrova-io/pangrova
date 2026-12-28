@@ -26,22 +26,25 @@ pub(super) fn hash(v: Vec<u8>) -> Result<[u8; 32], Status> {
 }
 pub(super) fn acceptance_selector(
     query_id: Option<String>,
+    audit_query_id: Option<String>,
     key: Vec<u8>,
     request: Vec<u8>,
 ) -> Result<QueryJournalAcceptanceSelector, Status> {
-    match query_id {
-        Some(id) => {
-            let selector = QueryJournalAcceptanceSelector::QueryId(id);
-            if !key.is_empty() || !request.is_empty() || !selector.is_valid() {
-                return Err(invalid("query journal requires one exact selector"));
-            }
-            Ok(selector)
+    let selector = match (query_id, audit_query_id) {
+        (Some(id), None) => QueryJournalAcceptanceSelector::QueryId(id),
+        (None, Some(id)) => QueryJournalAcceptanceSelector::TerminalAudit(id),
+        (None, None) => {
+            return Ok(QueryJournalAcceptanceSelector::Original {
+                idempotency_key_sha256: hash(key)?,
+                scoped_request_sha256: hash(request)?,
+            });
         }
-        None => Ok(QueryJournalAcceptanceSelector::Original {
-            idempotency_key_sha256: hash(key)?,
-            scoped_request_sha256: hash(request)?,
-        }),
+        (Some(_), Some(_)) => return Err(invalid("duplicate journal selector")),
+    };
+    if !key.is_empty() || !request.is_empty() || !selector.is_valid() {
+        return Err(invalid("query journal requires one exact selector"));
     }
+    Ok(selector)
 }
 pub(super) fn event(v: Vec<u8>) -> Result<[u8; 16], Status> {
     let id: [u8; 16] = v
@@ -182,13 +185,20 @@ mod tests {
 
     #[test]
     fn journal_history_is_exclusive_with_the_original_request_selector() {
-        use QueryJournalAcceptanceSelector::{Original, QueryId};
+        use QueryJournalAcceptanceSelector::{Original, QueryId, TerminalAudit};
+        let audit = Some("query-1".to_string());
         assert_eq!(
-            acceptance_selector(Some("query-1".into()), vec![], vec![]).unwrap(),
+            acceptance_selector(None, audit.clone(), vec![], vec![]).unwrap(),
+            TerminalAudit("query-1".into())
+        );
+        assert!(acceptance_selector(audit.clone(), audit.clone(), vec![], vec![]).is_err());
+        assert!(acceptance_selector(None, audit, vec![1; 32], vec![2; 32]).is_err());
+        assert_eq!(
+            acceptance_selector(Some("query-1".into()), None, vec![], vec![]).unwrap(),
             QueryId("query-1".into())
         );
         assert_eq!(
-            acceptance_selector(None, vec![1; 32], vec![2; 32]).unwrap(),
+            acceptance_selector(None, None, vec![1; 32], vec![2; 32]).unwrap(),
             Original {
                 idempotency_key_sha256: [1; 32],
                 scoped_request_sha256: [2; 32]
@@ -201,7 +211,8 @@ mod tests {
             meta_protocol::root::anchor::ROOT_RECOVERY_EXECUTION_ID,
             &"x".repeat(129),
         ] {
-            assert!(acceptance_selector(Some(bad.into()), vec![], vec![]).is_err());
+            assert!(acceptance_selector(Some(bad.into()), None, vec![], vec![]).is_err());
+            assert!(acceptance_selector(None, Some(bad.into()), vec![], vec![]).is_err());
         }
         for (key, request) in [
             (vec![1; 32], vec![2; 32]),
@@ -209,7 +220,7 @@ mod tests {
             (vec![], vec![2; 32]),
             (vec![0; 32], vec![1; 31]),
         ] {
-            assert!(acceptance_selector(Some("query-1".into()), key, request).is_err());
+            assert!(acceptance_selector(Some("query-1".into()), None, key, request).is_err());
         }
         for (key, request) in [
             (vec![], vec![]),
@@ -220,7 +231,7 @@ mod tests {
             (vec![1; 31], vec![2; 32]),
             (vec![1; 32], vec![2; 33]),
         ] {
-            assert!(acceptance_selector(None, key, request).is_err());
+            assert!(acceptance_selector(None, None, key, request).is_err());
         }
     }
 

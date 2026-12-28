@@ -1,4 +1,4 @@
-//! The maintenance-control lease is a single execution-scope record. Its epoch
+//! Execution-scope singleton leases use separate slots. Each epoch
 //! is the committed acquisition index, independent of query fencing tokens.
 use super::owner::{self, ExecutionAction, EXECUTION_OWNER_FEATURE};
 use crate::{
@@ -9,14 +9,42 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-const MAX_PAYLOAD: usize = 2 + 512 + 2 + 256 + 16 + 8 + 12 + 12 + 1;
+const MAX_PAYLOAD: usize = 1 + 2 + 512 + 2 + 256 + 16 + 8 + 12 + 12 + 1;
 
-pub fn maintenance_key(generation: u64) -> Result<Vec<u8>, CodecError> {
-    owner::key(generation, 64, EXECUTION_OWNER_SCOPE, &[])
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum LeadershipPurpose {
+    MaintenanceControl = 1,
+    CoordinatorLeader = 2,
+}
+impl LeadershipPurpose {
+    pub fn key(self, generation: u64) -> Result<Vec<u8>, CodecError> {
+        let tag = match self {
+            Self::MaintenanceControl => 64,
+            Self::CoordinatorLeader => 67,
+        };
+        owner::key(generation, tag, EXECUTION_OWNER_SCOPE, &[])
+    }
+
+    pub fn decode(value: u8) -> Result<Self, CodecError> {
+        match value {
+            1 => Ok(Self::MaintenanceControl),
+            2 => Ok(Self::CoordinatorLeader),
+            _ => Err(CodecError::NonCanonical),
+        }
+    }
+
+    pub(super) fn action_tag(self, original: u8) -> u8 {
+        match self {
+            Self::MaintenanceControl => original,
+            Self::CoordinatorLeader => original + 5,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct MaintenanceTerm {
+pub struct LeadershipTerm {
+    pub purpose: LeadershipPurpose,
     pub holder: CoordinatorFence,
     pub epoch: i64,
     pub acquired_at: InstantValue,
@@ -24,7 +52,7 @@ pub struct MaintenanceTerm {
     pub released: bool,
 }
 
-impl MaintenanceTerm {
+impl LeadershipTerm {
     pub fn held_by(&self, holder: &CoordinatorFence, epoch: i64, now: InstantValue) -> bool {
         !self.released
             && self.acquired_at <= now
@@ -46,23 +74,26 @@ impl MaintenanceTerm {
     }
 
     pub(super) fn matches(&self, action: &ExecutionAction, revision: u64) -> bool {
-        if self.validate(revision).is_err() {
+        if self.validate(revision).is_err() || action.leadership_purpose() != Some(self.purpose) {
             return false;
         }
         match action {
-            ExecutionAction::AcquireMaintenance { .. } => {
+            ExecutionAction::AcquireLeadership { .. } => {
                 self.epoch as u64 == revision && !self.released
             }
-            ExecutionAction::RenewMaintenance { epoch, .. } => {
+            ExecutionAction::RenewLeadership { epoch, .. } => {
                 self.epoch == *epoch && (self.epoch as u64) < revision && !self.released
             }
-            ExecutionAction::ReleaseMaintenance { epoch } => self.epoch == *epoch && self.released,
+            ExecutionAction::ReleaseLeadership { epoch, .. } => {
+                self.epoch == *epoch && self.released
+            }
             _ => false,
         }
     }
 
     pub(super) fn append_fields(&self, p: &mut Vec<u8>, revision: u64) -> Result<(), CodecError> {
         self.validate(revision)?;
+        p.push(self.purpose as u8);
         p.extend(self.epoch.to_be_bytes());
         self.acquired_at.append(p);
         self.expires_at.append(p);
@@ -76,6 +107,7 @@ impl MaintenanceTerm {
     ) -> Result<Self, CodecError> {
         Ok(Self {
             holder,
+            purpose: LeadershipPurpose::decode(c.u8()?)?,
             epoch: c.u64()? as i64,
             acquired_at: InstantValue::read(c)?,
             expires_at: InstantValue::read(c)?,
@@ -92,12 +124,12 @@ impl MaintenanceTerm {
     }
 
     /// Provision exactly one slot. A missing slot is corruption, never permission to reacquire.
-    pub fn empty_slot(revision: u64) -> Result<Vec<u8>, CodecError> {
+    pub fn empty_slot(revision: u64, purpose: LeadershipPurpose) -> Result<Vec<u8>, CodecError> {
         encode(
-            Kind::MaintenanceTerm,
+            Kind::LeadershipTerm,
             revision,
             EXECUTION_OWNER_FEATURE,
-            &[],
+            &[purpose as u8],
             MAX_PAYLOAD,
         )
     }
@@ -107,7 +139,7 @@ impl MaintenanceTerm {
         coordinator::append_fence(&self.holder, &mut p)?;
         self.append_fields(&mut p, revision)?;
         encode(
-            Kind::MaintenanceTerm,
+            Kind::LeadershipTerm,
             revision,
             EXECUTION_OWNER_FEATURE,
             &p,
@@ -115,9 +147,12 @@ impl MaintenanceTerm {
         )
     }
 
-    pub fn decode_slot(raw: &[u8]) -> Result<(u64, Option<Self>), CodecError> {
+    pub fn decode_slot(
+        raw: &[u8],
+        purpose: LeadershipPurpose,
+    ) -> Result<(u64, Option<Self>), CodecError> {
         let (revision, features, p) = decode(
-            Kind::MaintenanceTerm,
+            Kind::LeadershipTerm,
             raw,
             EXECUTION_OWNER_FEATURE,
             MAX_PAYLOAD,
@@ -128,14 +163,14 @@ impl MaintenanceTerm {
         if revision == 0 {
             return Err(CodecError::Inconsistent);
         }
-        if p.is_empty() {
+        if p == [purpose as u8] {
             return Ok((revision, None));
         }
         let mut c = Cursor::new(p);
         let holder = coordinator::read_fence(&mut c)?;
         let value = Self::read_fields(&mut c, holder)?;
         c.finish()?;
-        if value.encode(revision)? != raw {
+        if value.purpose != purpose || value.encode(revision)? != raw {
             return Err(CodecError::NonCanonical);
         }
         Ok((revision, Some(value)))
@@ -274,18 +309,25 @@ mod tests {
                 "3ebe8577bbd9a2f2a9f75b0bf133688830c75065b8f62377546a92d6909702bd",
             ),
             (
-                ExecutionAction::AcquireMaintenance { lease_millis: 5000 },
+                ExecutionAction::AcquireLeadership {
+                    purpose: LeadershipPurpose::MaintenanceControl,
+                    lease_millis: 5000,
+                },
                 "dce7211b79c9a2b30f36066ae467a3cb511579f8c681eb7ce1e2ca8bf819ee48",
             ),
             (
-                ExecutionAction::RenewMaintenance {
+                ExecutionAction::RenewLeadership {
+                    purpose: LeadershipPurpose::MaintenanceControl,
                     epoch: 7,
                     lease_millis: 5000,
                 },
                 "e36d88080a8ac294fa6d80c4e2bac4877e260046db25ead7323c9751ef5b595b",
             ),
             (
-                ExecutionAction::ReleaseMaintenance { epoch: 7 },
+                ExecutionAction::ReleaseLeadership {
+                    purpose: LeadershipPurpose::MaintenanceControl,
+                    epoch: 7,
+                },
                 "bf1002d56f6e01151b2badc5b5bb650d9052f2ba866a43d9843a07a706fd85ef",
             ),
         ] {
@@ -308,16 +350,24 @@ mod tests {
             assert!(v.validate().is_err());
         }
         for action in [
-            ExecutionAction::AcquireMaintenance { lease_millis: 0 },
-            ExecutionAction::RenewMaintenance {
+            ExecutionAction::AcquireLeadership {
+                purpose: LeadershipPurpose::MaintenanceControl,
+                lease_millis: 0,
+            },
+            ExecutionAction::RenewLeadership {
+                purpose: LeadershipPurpose::MaintenanceControl,
                 epoch: 0,
                 lease_millis: 1,
             },
-            ExecutionAction::RenewMaintenance {
+            ExecutionAction::RenewLeadership {
+                purpose: LeadershipPurpose::MaintenanceControl,
                 epoch: 7,
                 lease_millis: -1,
             },
-            ExecutionAction::ReleaseMaintenance { epoch: -1 },
+            ExecutionAction::ReleaseLeadership {
+                purpose: LeadershipPurpose::MaintenanceControl,
+                epoch: -1,
+            },
         ] {
             assert!(intent(action).validate().is_err());
         }
@@ -325,9 +375,13 @@ mod tests {
 
     #[test]
     fn maintenance_slot_and_receipts_are_canonical_and_cannot_grant_from_release() {
-        let empty = MaintenanceTerm::empty_slot(3).unwrap();
-        assert_eq!(MaintenanceTerm::decode_slot(&empty).unwrap(), (3, None));
-        let mut lease = MaintenanceTerm {
+        let empty = LeadershipTerm::empty_slot(3, LeadershipPurpose::MaintenanceControl).unwrap();
+        assert_eq!(
+            LeadershipTerm::decode_slot(&empty, LeadershipPurpose::MaintenanceControl).unwrap(),
+            (3, None)
+        );
+        let mut lease = LeadershipTerm {
+            purpose: LeadershipPurpose::MaintenanceControl,
             holder: holder(),
             epoch: 7,
             acquired_at: instant(10),
@@ -349,19 +403,22 @@ mod tests {
         assert!(lease.encode(7).is_err());
         let mut raw = lease.encode(9).unwrap();
         assert_eq!(
-            MaintenanceTerm::decode_slot(&raw).unwrap(),
+            LeadershipTerm::decode_slot(&raw, LeadershipPurpose::MaintenanceControl).unwrap(),
             (9, Some(lease.clone()))
         );
         raw.pop();
-        assert!(MaintenanceTerm::decode_slot(&raw).is_err());
-        let release = intent(ExecutionAction::ReleaseMaintenance { epoch: 7 });
+        assert!(LeadershipTerm::decode_slot(&raw, LeadershipPurpose::MaintenanceControl).is_err());
+        let release = intent(ExecutionAction::ReleaseLeadership {
+            purpose: LeadershipPurpose::MaintenanceControl,
+            epoch: 7,
+        });
         let mut receipt = ExecutionOwnerReceipt {
             operation_id: release.operation_id.clone(),
             intent_sha256: release.digest().unwrap(),
             absolute_deadline: release.absolute_deadline,
             applied_revision: 9,
             owner: holder(),
-            outcome: ExecutionOwnerOutcome::Maintenance { term: lease },
+            outcome: ExecutionOwnerOutcome::Leadership { term: lease },
         };
         receipt.require_replay(&release).unwrap();
         let encoded = receipt.encode(8192).unwrap();
@@ -369,7 +426,8 @@ mod tests {
             ExecutionOwnerReceipt::decode(&encoded, 8192, 1).unwrap(),
             receipt
         );
-        let wrong = intent(ExecutionAction::RenewMaintenance {
+        let wrong = intent(ExecutionAction::RenewLeadership {
+            purpose: LeadershipPurpose::MaintenanceControl,
             epoch: 7,
             lease_millis: 5000,
         });

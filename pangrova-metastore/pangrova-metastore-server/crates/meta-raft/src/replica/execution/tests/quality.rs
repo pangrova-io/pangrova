@@ -48,12 +48,12 @@ async fn term(
     op: &[u8],
     action: ExecutionAction,
     now: i64,
-) -> owner::MaintenanceTerm {
+) -> owner::LeadershipTerm {
     let response = f.operation(db, sm, op, "", action, now, 40).await;
     let TypedResponse::ExecutionOwner(receipt) = response else {
         panic!("quality maintenance lease rejected {response:?}");
     };
-    let ExecutionOwnerOutcome::Maintenance { term } = receipt.outcome else {
+    let ExecutionOwnerOutcome::Leadership { term } = receipt.outcome else {
         panic!("expected maintenance lease");
     };
     term
@@ -70,7 +70,8 @@ pub(super) async fn begin(
         sm,
         f,
         b"quality-begin",
-        ExecutionAction::AcquireMaintenance {
+        ExecutionAction::AcquireLeadership {
+            purpose: meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl,
             lease_millis: 12_000,
         },
         4,
@@ -102,7 +103,8 @@ pub(super) async fn before_commit(
                 sm,
                 f,
                 b"quality-renew",
-                ExecutionAction::RenewMaintenance {
+                ExecutionAction::RenewLeadership {
+                    purpose: meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl,
                     epoch,
                     lease_millis: 12_000,
                 },
@@ -118,7 +120,10 @@ pub(super) async fn before_commit(
                 sm,
                 f,
                 b"quality-release",
-                ExecutionAction::ReleaseMaintenance { epoch },
+                ExecutionAction::ReleaseLeadership {
+                    purpose: meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl,
+                    epoch,
+                },
                 5,
             )
             .await;
@@ -128,7 +133,8 @@ pub(super) async fn before_commit(
                 sm,
                 f,
                 b"quality-again",
-                ExecutionAction::AcquireMaintenance {
+                ExecutionAction::AcquireLeadership {
+                    purpose: meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl,
                     lease_millis: 12_000,
                 },
                 5,

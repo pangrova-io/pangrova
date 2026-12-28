@@ -47,12 +47,12 @@ impl Discovery<'_> {
         f: &mut QualifiedExecutionFixture,
         op: &[u8],
         action: ExecutionAction,
-    ) -> owner::MaintenanceTerm {
+    ) -> owner::LeadershipTerm {
         let result = f.operation(self.db, sm, op, "", action, 5, 40).await;
         let TypedResponse::ExecutionOwner(receipt) = result else {
             panic!("maintenance command failed: {result:?}")
         };
-        let ExecutionOwnerOutcome::Maintenance { term } = receipt.outcome else {
+        let ExecutionOwnerOutcome::Leadership { term } = receipt.outcome else {
             panic!("missing maintenance receipt")
         };
         term
@@ -78,7 +78,8 @@ impl Discovery<'_> {
                 sm,
                 f,
                 b"discover",
-                ExecutionAction::AcquireMaintenance {
+                ExecutionAction::AcquireLeadership {
+                    purpose: meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl,
                     lease_millis: 12_000,
                 },
             )
@@ -160,7 +161,10 @@ impl Discovery<'_> {
             sm,
             f,
             b"release-discovery",
-            ExecutionAction::ReleaseMaintenance { epoch: query.epoch },
+            ExecutionAction::ReleaseLeadership {
+                purpose: meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl,
+                epoch: query.epoch,
+            },
         )
         .await;
         assert!(self.read(f, &query, 5, self.limits).is_none());
@@ -169,7 +173,8 @@ impl Discovery<'_> {
                 sm,
                 f,
                 b"new-discovery",
-                ExecutionAction::AcquireMaintenance {
+                ExecutionAction::AcquireLeadership {
+                    purpose: meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl,
                     lease_millis: 12_000,
                 },
             )

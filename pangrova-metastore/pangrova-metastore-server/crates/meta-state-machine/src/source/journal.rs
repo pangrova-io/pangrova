@@ -11,7 +11,7 @@ use meta_protocol::{
         JournalTransportRole, QueryJournalCommand, QueryJournalIntent, QueryJournalOutcome,
         QueryJournalReceipt,
     },
-    journal::provider::{query_journal_provider_key, QueryJournalProviderAuthority},
+    journal::provider::{QueryJournalProviderAuthority, query_journal_provider_key},
     root::directory::EXECUTION_OWNER_SCOPE,
     storage::{PersistedLogId, PersistedStoredMembership},
 };
@@ -22,7 +22,7 @@ pub(super) use quality::maintenance_until;
 pub(super) use quality::quality_observation;
 mod read_task;
 pub(super) use read_task::quality_expiry;
-pub use read_task::{read_accepted_task_authority, ReadTaskApproval};
+pub use read_task::{ReadTaskApproval, read_accepted_task_authority};
 
 fn owner_and_subject(
     record: &QueryJournalRecord,
@@ -397,7 +397,7 @@ pub fn stage_query_journal(
             return Ok(TypedResponse::QueryJournal(receipt));
         }
         AdmissionDecision::ExactReplay(_) => {
-            return Err(err("query journal replay wrong receipt kind"))
+            return Err(err("query journal replay wrong receipt kind"));
         }
         AdmissionDecision::Conflict | AdmissionDecision::NotAdmittedUnavailable => {
             deny!()
@@ -710,7 +710,7 @@ pub fn stage_pending_qualification(
 ) -> io::Result<TypedResponse> {
     use crate::root::admin;
     use meta_protocol::{
-        root::genesis::{RootGenesisCommitment, ROOT_GENESIS_KEY},
+        root::genesis::{ROOT_GENESIS_KEY, RootGenesisCommitment},
         root::scope::scope_recovery_pending_key,
     };
     let unavailable = || TypedResponse::ArchiveUnavailable {
@@ -865,7 +865,7 @@ pub fn stage_pending_qualification(
             return Ok(TypedResponse::QueryJournal(receipt));
         }
         AdmissionDecision::ExactReplay(_) => {
-            return Err(err("query journal qualification receipt wrong kind"))
+            return Err(err("query journal qualification receipt wrong kind"));
         }
         AdmissionDecision::ProvenNewOperation => (),
         _ => return Ok(unavailable()),
@@ -942,17 +942,37 @@ pub enum QueryJournalAcceptanceSelector {
         scoped_request_sha256: [u8; 32],
     },
     QueryId(String),
+    /// Read only the terminal evidence of an exact owned query. Never a receipt replay.
+    TerminalAudit(String),
+    /// Independently select the signed original request again on provider redemption.
+    TerminalAuditClaim {
+        idempotency_key_sha256: [u8; 32],
+        scoped_request_sha256: [u8; 32],
+    },
 }
 
 impl QueryJournalAcceptanceSelector {
+    pub fn terminal_audit(&self) -> bool {
+        matches!(
+            self,
+            Self::TerminalAudit(_) | Self::TerminalAuditClaim { .. }
+        )
+    }
+
     pub fn is_valid(&self) -> bool {
         match self {
             Self::Original {
                 idempotency_key_sha256,
                 scoped_request_sha256,
+            }
+            | Self::TerminalAuditClaim {
+                idempotency_key_sha256,
+                scoped_request_sha256,
             } => *idempotency_key_sha256 != [0; 32] && *scoped_request_sha256 != [0; 32],
-            Self::QueryId(query) => state::execution_owner_scope(query)
-                .is_ok_and(|scope| scope == EXECUTION_OWNER_SCOPE),
+            Self::QueryId(query) | Self::TerminalAudit(query) => {
+                state::execution_owner_scope(query)
+                    .is_ok_and(|scope| scope == EXECUTION_OWNER_SCOPE)
+            }
         }
     }
 }
@@ -1225,6 +1245,10 @@ pub fn read_query_journal_acceptance<'view, 'db>(
         QueryJournalAcceptanceSelector::Original {
             idempotency_key_sha256,
             scoped_request_sha256,
+        }
+        | QueryJournalAcceptanceSelector::TerminalAuditClaim {
+            idempotency_key_sha256,
+            scoped_request_sha256,
         } => {
             let Some(pair) = selected_index(
                 &mut selected,
@@ -1244,7 +1268,8 @@ pub fn read_query_journal_acceptance<'view, 'db>(
                 Some(*scoped_request_sha256),
             )
         }
-        QueryJournalAcceptanceSelector::QueryId(id) => (id.clone(), None, None),
+        QueryJournalAcceptanceSelector::QueryId(id)
+        | QueryJournalAcceptanceSelector::TerminalAudit(id) => (id.clone(), None, None),
     };
     let Some((pr, record)) = selected_record(&mut selected, &query, max)? else {
         if selected.exhausted {
@@ -1285,6 +1310,14 @@ pub fn read_query_journal_acceptance<'view, 'db>(
     if subject != &intent.owner || selected.exhausted {
         return Ok(Unavailable);
     }
+    let audit = intent.selector.terminal_audit();
+    if audit
+        && record
+            .accepted()
+            .is_none_or(|value| value.terminal.is_none())
+    {
+        return Ok(Absent(floor));
+    }
     let Some(acceptance) = record.accepted() else {
         if let QueryJournalRecord::Closed { original, .. } = &record {
             return Ok(
@@ -1306,11 +1339,17 @@ pub fn read_query_journal_acceptance<'view, 'db>(
             },
         );
     };
-    if !record.require_retained_at(now).map_err(err)? {
+    if !audit && !record.require_retained_at(now).map_err(err)? {
         return Ok(ReceiptExpired(floor));
     }
     let original_replay_valid_through = acceptance.replay_valid_through().map_err(err)?;
-    let valid_through = original_replay_valid_through.map_or(floor, |expiry| expiry.min(floor));
+    // Replay lifetime is immutable. A fresh audit observation is limited by the
+    // current floor and call deadline, even when that lifetime is already over.
+    let valid_through = if audit {
+        floor
+    } else {
+        original_replay_valid_through.map_or(floor, |expiry| expiry.min(floor))
+    };
     if now >= valid_through {
         return Ok(Unavailable);
     }
@@ -1323,7 +1362,9 @@ pub fn read_query_journal_acceptance<'view, 'db>(
         QueryJournalAcceptanceSelector::QueryId(_) => {
             selected_retirement(&mut selected, acceptance, pr, now)?
         }
-        QueryJournalAcceptanceSelector::Original { .. } => None,
+        QueryJournalAcceptanceSelector::Original { .. }
+        | QueryJournalAcceptanceSelector::TerminalAudit(_)
+        | QueryJournalAcceptanceSelector::TerminalAuditClaim { .. } => None,
     };
     // The provider selection has always had its own bounded read allowance.
     // Start it empty on this same pin. Issuer reads cannot consume its budget
