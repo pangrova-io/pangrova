@@ -76,10 +76,56 @@ class ZooKeeperCoordinatorRegistryTest {
     }
 
     @Test
+    void controlLeaseDoesNotInstallAnUnselectedMembershipAuthority() throws Exception {
+        var endpoint = "127.0.0.1:" + cnxnFactory.getLocalPort();
+        var factory = new ZooKeeperCoordinationProviderFactory();
+        try (var provider = factory.open(null, setting -> switch (setting) {
+            case "connectString" -> endpoint;
+            case "basePath" -> "/control/leases";
+            default -> throw new AssertionError("Unexpected setting " + setting);
+        })) {
+            var lease = provider.lease();
+            var term = lease.tryAcquire("coordinator_leader", "control", Duration.ofSeconds(30)).orElseThrow();
+            assertThat(client.checkExists().forPath("/control/coordinators")).isNull();
+            var selected = provider.registry();
+            var member = snap("control", "LEADER", System.currentTimeMillis());
+            selected.register(member);
+            assertThat(client.checkExists().forPath("/control/coordinators/control")).isNotNull();
+            assertThat(selected.getCoordinator("control")).contains(member);
+            assertThat(lease.release(term.leaseKey(), term.holderId(), term.epoch())).isTrue();
+        }
+    }
+
+    @Test
+    void registrationMutationsAreConditionalOnTheCallerIncarnation() {
+        long now = System.currentTimeMillis();
+        registry.register(new CoordinatorSnapshot("node", "a", 8080, "LEADER", 7, now, now, -1, "first"));
+        assertThat(registry.updateLastProcessedInvalidationId("node", "first", 72)).isTrue();
+        var next = new CoordinatorSnapshot("node", "b", 9090, "STANDBY", 8, now - 5000, now, -1, "second");
+        registry.register(next);
+        assertThat(registry.heartbeat("node", "first")).isFalse();
+        assertThat(registry.updateRole("node", "first", CoordinatorRole.LEADER, 9)).isFalse();
+        assertThat(registry.updateLastProcessedInvalidationId("node", "first", 73)).isFalse();
+        assertThat(registry.unregister("node", "first")).isFalse();
+        assertThat(registry.unregister("node", null)).isFalse();
+        assertThat(registry.getCoordinator("node")).contains(next.withInvalidationProgress(72));
+        assertThat(registry.heartbeat("node", "second")).isTrue();
+        assertThat(registry.updateRole("node", "second", CoordinatorRole.LEADER, 10)).isTrue();
+        var current = registry.getCoordinator("node").orElseThrow();
+        assertThat(current.epoch()).isEqualTo(10);
+        assertThat(current.role()).isEqualTo("LEADER");
+        assertThat(current.registeredAtMs()).isEqualTo(now);
+        assertThat(current.lastHeartbeatMs()).isGreaterThan(next.lastHeartbeatMs());
+        assertThat(current.lastProcessedInvalidationId()).isEqualTo(72);
+        assertThat(registry.unregister("node", "second")).isTrue();
+        assertThat(registry.unregister("node", "second")).isFalse();
+    }
+
+    @Test
     void reregisterUpdatesMembershipAndRetainsTheLastReportedWatermark() {
         long now = System.currentTimeMillis();
         registry.register(new CoordinatorSnapshot("self", "old-host", 8080, "STANDBY", 1, now, now));
-        registry.updateLastProcessedInvalidationId("self", 181);
+        registry.updateLastProcessedInvalidationId("self", null, 181);
         registry.register(new CoordinatorSnapshot("self", "new-host", 9090, "STANDBY", 2, now + 1, now + 1));
         var current = registry.getCoordinator("self").orElseThrow();
         assertThat(current.host()).isEqualTo("new-host");
@@ -97,7 +143,7 @@ class ZooKeeperCoordinatorRegistryTest {
         assertThat(previous.incarnation()).isNull();
         assertThat(previous.lastProcessedInvalidationId()).isEqualTo(181L);
         assertThat(registry.getAllCoordinators(Duration.ofSeconds(30))).containsExactly(previous);
-        registry.heartbeat("legacy");
+        registry.heartbeat("legacy", null);
         assertThat(registry.getCoordinator("legacy").orElseThrow().incarnation()).isNull();
 
         registry.register(snap("legacy", "STANDBY", now));
@@ -127,7 +173,7 @@ class ZooKeeperCoordinatorRegistryTest {
     void heartbeatRefreshesLiveness() {
         registry.register(snap("A", "STANDBY", System.currentTimeMillis() - 60_000)); // stale
         assertThat(registry.getAllCoordinators(Duration.ofSeconds(5))).isEmpty();
-        registry.heartbeat("A");
+        registry.heartbeat("A", "instance-A");
         assertThat(registry.getAllCoordinators(Duration.ofSeconds(5)))
                 .singleElement().satisfies(snapshot -> {
                     assertThat(snapshot.coordinatorId()).isEqualTo("A");
@@ -139,7 +185,7 @@ class ZooKeeperCoordinatorRegistryTest {
     void updateRoleThenGetLeaderFindsIt() {
         registry.register(snap("A", "STANDBY", System.currentTimeMillis()));
         assertThat(registry.getLeader()).as("no leader while A is STANDBY").isEmpty();
-        registry.updateRole("A", CoordinatorRole.LEADER);
+        registry.updateRole("A", "instance-A", CoordinatorRole.LEADER, 1L);
         CoordinatorSnapshot leader = registry.getLeader().orElseThrow();
         assertThat(leader.coordinatorId()).isEqualTo("A");
         assertThat(leader.incarnation()).isEqualTo("instance-A");
@@ -162,9 +208,9 @@ class ZooKeeperCoordinatorRegistryTest {
     @Test
     void unregisterRemovesCoordinator() {
         registry.register(snap("A", "STANDBY", System.currentTimeMillis()));
-        registry.unregister("A");
+        registry.unregister("A", "instance-A");
         assertThat(registry.getCoordinator("A")).isEmpty();
-        registry.unregister("A"); // idempotent — must not throw
+        registry.unregister("A", "instance-A"); // idempotent — must not throw
     }
 
     @Test

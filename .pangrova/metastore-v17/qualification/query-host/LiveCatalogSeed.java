@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
@@ -13,8 +14,10 @@ import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogDraft;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.CatalogProjection;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DraftIntent;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.meta.v1.CoordinatorMemberLifecycle;
+import org.pangrova.server.coordinator.bootstrap.LiveScheduledRule;
 import org.pangrova.server.coordinator.bootstrap.catalog.CatalogInstallationFixtures;
 
 import java.io.ByteArrayInputStream;
@@ -28,10 +31,12 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Publish a first revision with the real SDK before a separately enrolled SQL process alters it. */
-record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<VersionedTestBucket> warehouse) implements LiveQueryHostScenario.CatalogSeed {
+record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<VersionedTestBucket> warehouse,
+        Optional<Schedule> schedule) implements LiveQueryHostScenario.CatalogSeed {
     private static final String QUERY = "catalog-create";
     private static final Duration LIMIT = Duration.ofSeconds(10);
     private static final HexFormat HEX = HexFormat.of();
@@ -170,7 +175,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<Versi
 
     @Override
     public void verifyRestart(CoordinatorMembershipSession reader, MetaClient coordinator, MetaRoute source,
-            Runnable revokeReader) throws IOException {
+            Runnable revokeReader) throws Exception {
         var end = MetaCallDeadline.absoluteAfter(LIMIT);
         reader.register(end);
         var baseline = reader.readCatalogBaseline(
@@ -201,7 +206,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<Versi
         }
         reader.markReady(baseline, end);
         if (warehouse.isPresent()) {
-            verifyRevocation(coordinator, source, revokeReader);
+            verifyRevocation(reader, coordinator, source, revokeReader);
         } else {
             reader.beginDrain(end);
             assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, reader.retire(end).getLifecycle());
@@ -209,7 +214,8 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<Versi
         System.out.println("PASS independent restart observed revision " + lastRevision + " and every exact MinIO version");
     }
 
-    private void verifyRevocation(MetaClient coordinator, MetaRoute source, Runnable revokeReader) {
+    private void verifyRevocation(CoordinatorMembershipSession reader, MetaClient coordinator, MetaRoute source,
+            Runnable revokeReader) throws Exception {
         var end = MetaCallDeadline.absoluteAfter(LIMIT);
         var acl = coordinator.sourceCatalogAuthority(source).readCatalogAcl("tenant-a", "lake-owner",
                 Optional.empty(), java.util.OptionalLong.empty(), end, MetaCallDeadline.start(end, LIMIT));
@@ -229,11 +235,146 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<Versi
         var rules = ((QualityRuleAuthorityClient.Page) result).rows();
         assertEquals(1, rules.size());
         assertEquals("positive", rules.get(0).definition().name());
+        var active = schedule.orElseThrow().verify(coordinator, reader, source, scope, rules.get(0).ruleId());
         revokeReader.run();
+        Schedule.denied(active);
+        end = MetaCallDeadline.absoluteAfter(LIMIT);
         var denied = client.read(scope, 1, Optional.empty(), 1, end, MetaCallDeadline.start(end, LIMIT));
         assertEquals(new QualityRuleAuthorityClient.Unavailable(
                 org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason.PERMISSION_DENIED), denied);
         System.out.println("PASS Rust quality read rejected the same Ready Coordinator after enrollment revocation");
+    }
+
+
+    /** Only post-restart SDK work has access to these two additional query pairs. */
+    static final class Schedule {
+        private final VersionedTestBucket journal;
+        private LiveQueryHostScenario.Deployment deployment;
+        private MetaRoute registry;
+        private MetaRoute execution;
+        private List<ExactObjectRevision> versions = List.of();
+
+        Schedule(VersionedTestBucket journal) {
+            this.journal = journal;
+        }
+
+        void observe(LiveQueryHostScenario.Deployment deployment, LiveQueryHostScenario.Observation observed) {
+            this.deployment = deployment;
+            registry = observed.registry();
+            execution = observed.execution();
+        }
+
+        List<ExactObjectRevision> versions() {
+            assertEquals(4, versions.size());
+            return versions;
+        }
+
+        QualityScheduleReader verify(MetaClient coordinator, CoordinatorMembershipSession reader,
+                MetaRoute source, QualityRuleAuthorityClient.Scope scope, long ordinaryId) throws Exception {
+            var initial = journal.versions();
+            assertEquals(18, initial.size());
+            var fence = reader.expectedPrivatePeerFence();
+            var owners = coordinator.executionOwner(execution, fence, 8);
+            var authority = coordinator.qualityRuleAuthority(source);
+            var term = owners.begin(LiveMaintenanceTerm.acquisition("schedule"), deadline())
+                    .submit().getReceipt().getMaintenance();
+            assertEquals(fence, term.getHolder());
+            var first = authority.schedules(fence, term.getEpoch());
+            try (var oidc = new org.pangrova.coordinator.testinfra.SignedOidcIssuer();
+                 var issuer = deployment.connect(deployment.issuer());
+                 var provider = deployment.connect(deployment.provider());
+                 var access = journal.newProvider()) {
+                var writer = new LiveScheduledRule(
+                        SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(registry)),
+                        SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(source)),
+                        SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(execution)),
+                        reader, issuer, provider, journal.location(), access);
+                var create = new QualityRuleAuthorityClient.Create("nightly", "id > 0",
+                        QualityRuleAuthorityClient.Severity.WARNING, Optional.empty(), Optional.of("0 0 * * *"));
+                long id = writer.mutate(scope, create,
+                        "CREATE DATA QUALITY RULE nightly ON lake.sales.orders CHECK (id > 0)"
+                                + " SEVERITY WARNING SCHEDULE '0 0 * * *'", oidc);
+                assertTrue(id > ordinaryId);
+                var cut = horizon(first);
+                assertTrue(cut.horizon() >= id);
+                var ordinary = page(first, 0, cut.horizon());
+                assertEquals(List.of(ordinaryId), ordinary.observedIds());
+                assertTrue(ordinary.rows().isEmpty());
+                var scheduled = page(first, ordinary.lastVisited(), cut.horizon());
+                assertEquals(List.of(id), scheduled.observedIds());
+                assertEquals(1, scheduled.rows().size());
+                var selected = scheduled.rows().get(0);
+                assertEquals(scope, selected.scope());
+                assertEquals(1, selected.catalogRevision());
+                assertEquals(id, selected.rule().ruleId());
+                assertEquals(create, selected.rule().definition());
+                assertTrue(owners.begin(LiveMaintenanceTerm.release("handoff", term), deadline())
+                        .submit().getReceipt().getMaintenance().getReleased());
+                var next = owners.begin(LiveMaintenanceTerm.acquisition("successor"), deadline())
+                        .submit().getReceipt().getMaintenance();
+                assertTrue(next.getEpoch() > term.getEpoch());
+                denied(first);
+                var current = authority.schedules(fence, next.getEpoch());
+                assertEquals(scheduled.rows(), page(current, id - 1, id).rows());
+                assertEquals(id, writer.mutate(scope, new QualityRuleAuthorityClient.Drop("nightly", id),
+                        "DROP DATA QUALITY RULE nightly ON lake.sales.orders", oidc));
+                var after = page(current, id - 1, id);
+                assertTrue(after.rows().isEmpty() && after.observedIds().isEmpty());
+                assertEquals(id, after.lastVisited());
+                var retained = journal.versions();
+                assertTrue(retained.containsAll(initial));
+                versions = retained.stream().filter(item -> !initial.contains(item)).toList();
+                var recorded = new java.util.HashSet<ExactObjectRevision>();
+                for (var tag : List.of(create.tag(), new QualityRuleAuthorityClient.Drop("nightly", id).tag())) {
+                    var end = deadline();
+                    var guard = MetaCallDeadline.start(end, LIMIT);
+                    var signer = issuer.sourceIssuerAuthority(source);
+                    var custody = provider.queryJournalAuthority(execution);
+                    var history = issuer.queryJournalAuthority(execution).readQueryHistory(signer,
+                            new SourceIssuerIntentCodec.Owner(scope.tenant(), scope.principal()), "schedule-rule-" + tag,
+                            signer.currentIssuerActor(end, guard), custody, custody.currentProviderActor(end, guard),
+                            end, guard);
+                    var proof = assertInstanceOf(QueryJournalAuthorityClient.VerifiedAcceptance.class, history);
+                    assertEquals(Optional.of(true), proof.executionRetired(guard));
+                    var record = proof.record();
+                    var last = record.terminal().orElseThrow();
+                    assertEquals(QueryJournalIntentCodec.TerminalState.FINISHED.tag(), last.state());
+                    for (var ref : List.of(record.accepted().reference(), last.reference())) {
+                        assertTrue(recorded.add(ref.revision()));
+                        assertEquals(ref.contentSha256(), Sha256Digests.sha256Hex(journal.readExact(ref.revision(), LIMIT)));
+                    }
+                    proof.requireLive(guard);
+                }
+                assertEquals(Set.copyOf(versions()), recorded);
+                System.out.println("PASS scheduled rule horizon=" + cut.horizon() + " id=" + id
+                        + " epoch=" + term.getEpoch() + "->" + next.getEpoch()
+                        + " old epoch rejected, exact lookup and DROP, four exact MinIO journal versions");
+                return current;
+            }
+        }
+
+        static void denied(QualityScheduleReader scan) {
+            var end = deadline();
+            assertEquals(new QualityScheduleReader.Unavailable(
+                    org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason.PERMISSION_DENIED),
+                    scan.horizon(end, MetaCallDeadline.start(end, LIMIT)));
+        }
+
+        private static QualityScheduleReader.Page horizon(QualityScheduleReader scan) {
+            var end = deadline();
+            return assertInstanceOf(QualityScheduleReader.Page.class,
+                    scan.horizon(end, MetaCallDeadline.start(end, LIMIT)));
+        }
+
+        private static QualityScheduleReader.Page page(QualityScheduleReader scan, long after, long through) {
+            var end = deadline();
+            return assertInstanceOf(QualityScheduleReader.Page.class,
+                    scan.page(after, through, 1, end, MetaCallDeadline.start(end, LIMIT)));
+        }
+
+        private static java.time.Instant deadline() {
+            return MetaCallDeadline.absoluteAfter(LIMIT);
+        }
     }
 
     static MetaDeploymentSettings.CoordinatorIdentity selectWriter(LiveQueryHostScenario.Deployment deployment) {

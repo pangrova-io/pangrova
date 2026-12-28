@@ -185,3 +185,12 @@ revokes the audit Coordinator's enrollment and checks the same read is denied.
 A separately enrolled JVM then lists the replacement through SQL. This covers
 Coordinator revocation and persistence of rule definitions. It does not
 measure row checks, change a user's ACL, or exercise scheduled execution.
+
+The same run exercises maintenance discovery separately through the SDK.
+With an authenticated foreground request and a live Coordinator work grant,
+it creates a scheduled rule, captures the scan bound and verifies the page
+skips the ordinary definition. After a change of term the previous holder
+loses access. The new holder reads the same rule by ID and confirms its
+absence after DROP. The four additional immutable journal versions are
+checked separately against the accepted requests and terminal events.
+SQL scheduling and manual RUN remain unavailable on this endpoint.

@@ -33,6 +33,19 @@ pub struct BatchLimits {
     max_total_bytes: usize,
 }
 
+/// Physical sizes supplied by the log codec. The storage layer validates
+/// capacity without decoding Raft records or selecting the codec.
+#[derive(Clone, Copy)]
+pub struct LogRecordLayout<'a> {
+    pub encoded_entry: usize,
+    pub encoded_id: usize,
+    pub encoded_vote: usize,
+    /// Vote, committed, purged, first present and last present, in that order.
+    pub marker_keys: [&'a [u8]; 5],
+    pub log_key_bytes: usize,
+    pub log_end_bytes: usize,
+}
+
 impl BatchLimits {
     /// Limits come from the frozen caller/admission contract, not an RPC.
     pub fn new(entries: usize, key: usize, value: usize, total: usize) -> Result<Self, BatchError> {
@@ -47,7 +60,7 @@ impl BatchLimits {
         })
     }
 
-    /// Check a typed state adapter's precomputed worst-case physical
+    /// Check a typed state machine's precomputed worst-case physical
     /// compare/mutation count and byte bounds before it claims ownership.
     /// Does not reserve or mutate any data.
     pub fn covers(
@@ -68,20 +81,22 @@ impl BatchLimits {
 
     /// Validate the complete worst-case actual log write (including canonical
     /// hard-state markers) and the full encoded record/read-page boundary.
-    /// Marker order: vote, committed, purged, first-present, last-present.
-    pub fn validate_log_adapter_limits(
+    pub fn validate_log_store(
         &self,
-        encoded_entry: usize,
-        encoded_id: usize,
-        encoded_vote: usize,
-        keys: [&[u8]; 5],
-        log_key_bytes: usize,
-        log_end_bytes: usize,
+        layout: LogRecordLayout<'_>,
         max_entries: usize,
         max_bytes: usize,
         page_entries: usize,
         page_bytes: usize,
     ) -> Result<(), BatchError> {
+        let LogRecordLayout {
+            encoded_entry,
+            encoded_id,
+            encoded_vote,
+            marker_keys: keys,
+            log_key_bytes,
+            log_end_bytes,
+        } = layout;
         if encoded_entry == 0
             || encoded_id == 0
             || encoded_vote == 0
@@ -314,7 +329,7 @@ impl AtomicBatch {
     }
 
     /// Exact opaque half-open range in the physical log CF only. The
-    /// original typed log adapter supplies both encoded boundaries and
+    /// typed log store supplies both encoded boundaries and
     /// verifies monotonic indexes/purge/truncate authority. Do not mix this
     /// tombstone with point-log or domain mutations; hard-state metadata
     /// can be co-committed in the same synchronous batch.
@@ -479,8 +494,25 @@ mod tests {
     fn actual_log_entry_bound_fits_native_page_and_anchor_capacity() {
         let keys = [b"vote".as_slice(), b"comm", b"purge", b"first", b"last"];
         let limits = BatchLimits::new(10, 9, 100, 1033).unwrap();
+        let layout = LogRecordLayout {
+            encoded_entry: 100,
+            encoded_id: 12,
+            encoded_vote: 10,
+            marker_keys: keys,
+            log_key_bytes: 8,
+            log_end_bytes: 9,
+        };
         let check = |limits: BatchLimits, entry, count, bytes, page| {
-            limits.validate_log_adapter_limits(entry, 12, 10, keys, 8, 9, count, bytes, 1, page)
+            limits.validate_log_store(
+                LogRecordLayout {
+                    encoded_entry: entry,
+                    ..layout
+                },
+                count,
+                bytes,
+                1,
+                page,
+            )
         };
         assert!(check(limits, 100, 8, 1000, 108).is_ok());
         assert!(check(limits, 100, 9, 1000, 108).is_err());
@@ -521,13 +553,33 @@ mod tests {
             b"last",
         ];
         assert!(limits
-            .validate_log_adapter_limits(100, 12, 10, oversized_key, 8, 9, 8, 1000, 1, 108)
+            .validate_log_store(
+                LogRecordLayout {
+                    marker_keys: oversized_key,
+                    ..layout
+                },
+                8,
+                1000,
+                1,
+                108
+            )
             .is_err());
         // A low append payload budget still needs room for the full purge
         // range and all three independently encoded full IDs.
         let tight = BatchLimits::new(4, 9, 40, 80).unwrap();
         assert!(tight
-            .validate_log_adapter_limits(20, 20, 20, keys, 8, 9, 1, 28, 1, 28)
+            .validate_log_store(
+                LogRecordLayout {
+                    encoded_entry: 20,
+                    encoded_id: 20,
+                    encoded_vote: 20,
+                    ..layout
+                },
+                1,
+                28,
+                1,
+                28
+            )
             .is_err());
     }
 

@@ -55,10 +55,10 @@ class ZooKeeperFailureSemanticsTest {
         long epoch = lease.tryAcquire("key", "node", TTL).orElseThrow().epoch();
         client.close();
         List<Runnable> operations = List.of(
-                () -> registry.register(snapshot()), () -> registry.heartbeat("node"),
-                () -> registry.updateRole("node", CoordinatorRole.LEADER),
-                () -> registry.updateLastProcessedInvalidationId("node", 20),
-                () -> registry.unregister("node"), () -> registry.getCoordinator("node"),
+                () -> registry.register(snapshot()), () -> registry.heartbeat("node", null),
+                () -> registry.updateRole("node", null, CoordinatorRole.LEADER, 1L),
+                () -> registry.updateLastProcessedInvalidationId("node", null, 20),
+                () -> registry.unregister("node", null), () -> registry.getCoordinator("node"),
                 () -> registry.getLeader(), () -> registry.getAllCoordinators(TTL),
                 () -> registry.expireStale(TTL), () -> lease.tryAcquire("key", "node", TTL),
                 () -> lease.tryRenew("key", "node", epoch, TTL),
@@ -107,13 +107,29 @@ class ZooKeeperFailureSemanticsTest {
         registry.register(snapshot());
         var attempts = new AtomicInteger();
         var faulty = new ZooKeeperCoordinatorRegistry(inject((op, path, invocation) -> {
-            if (op.equals("setData")) { attempts.incrementAndGet(); throw new KeeperException.BadVersionException(); }
+            if (op.equals("transaction")) { attempts.incrementAndGet(); throw new KeeperException.BadVersionException(); }
             return invocation.call();
         }), "/registry");
-        assertThatThrownBy(() -> faulty.updateLastProcessedInvalidationId("node", 99))
+        assertThatThrownBy(() -> faulty.updateLastProcessedInvalidationId("node", null, 99))
                 .isInstanceOf(CoordinationStorageException.class).hasCauseInstanceOf(ConcurrentModificationException.class);
         assertThat(attempts).hasValue(3);
         assertThat(registry.getCoordinator("node").orElseThrow().lastProcessedInvalidationId()).isZero();
+    }
+    @Test void recreatedVersionZeroCannotAcceptAnOldMutation() {
+        registry.register(snapshot());
+        long now = System.currentTimeMillis();
+        var replacement = new CoordinatorSnapshot("node", "new", 9000, "LEADER", 2, now, now, 80, "replacement");
+        var attempts = new AtomicInteger();
+        var faulty = new ZooKeeperCoordinatorRegistry(inject((op, path, invocation) -> {
+            if (op.equals("transaction") && attempts.incrementAndGet() == 1) {
+                assertThat(registry.unregister("node", null)).isTrue();
+                registry.register(replacement);
+            }
+            return invocation.call();
+        }), "/registry");
+        assertThat(faulty.updateLastProcessedInvalidationId("node", null, 99)).isFalse();
+        assertThat(attempts).hasValue(1);
+        assertThat(registry.getCoordinator("node")).contains(replacement);
     }
     @Test void interruptedReadPreservesInterruptAndFailure() {
         var faulty = new ZooKeeperCoordinatorRegistry(inject((op, path, invocation) -> {
@@ -142,6 +158,8 @@ class ZooKeeperFailureSemanticsTest {
                         try { return method.invoke(target, args); }
                         catch (InvocationTargetException failure) { throw failure.getCause(); }
                     };
+                    if (method.getName().equals("forOperations")) return fault.apply(op, "", invoke);
+                    if (method.getName().equals("transactionOp")) return invoke.call();
                     Object result = method.getName().equals("forPath")
                             ? fault.apply(op, (String) args[0], invoke) : invoke.call();
                     if (result != null && result.getClass().getName().startsWith("org.apache.curator.framework.imps."))

@@ -543,7 +543,7 @@ public final class CoordinatorBootstrap {
         boolean externalQueryOwner = dedicatedMetaQuery();
         ha = new HighAvailabilityBootstrap(config,
                 externalQueryOwner ? java.util.Optional.empty() : java.util.Optional.of(ensureDistributedLease()),
-                metaDeployment == null ? coordinatorRegistry : null,
+                metaDeployment == null ? java.util.Optional.of(coordinatorRegistry) : java.util.Optional.empty(),
                 metadataDataSource, executionAuthority, jdbcStores == null ? null : jdbcStores.models(),
                 metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry(),
                 observability.metricsProvider());
@@ -1098,7 +1098,8 @@ public final class CoordinatorBootstrap {
                     ? PostgresInvalidationPoller.projectionReader(metadataDataSource, metadataBootstrap.metadataCache())
                     : CoordinatorInvalidationProgress.createPoller(metadataDataSource,
                             metadataBootstrap.metadataCache(),
-                            coordinatorRegistry, config.role(), config.coordinatorId(), this::reconcileCatalog);
+                            coordinatorRegistry, config.role(), config.coordinatorId(),
+                            executionAuthority.incarnation(), this::reconcileCatalog);
             moduleBootstrap.catalogMaintenance().setInvalidationPoller(invalidationPoller);
             invalidationPoller.validateSchema();
             if (!config.role().isQuery()) {

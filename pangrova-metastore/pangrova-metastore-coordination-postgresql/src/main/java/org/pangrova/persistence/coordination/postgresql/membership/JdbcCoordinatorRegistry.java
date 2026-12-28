@@ -48,14 +48,17 @@ public final class JdbcCoordinatorRegistry implements CoordinatorRegistry {
                     + "epoch=EXCLUDED.epoch, last_heartbeat_ms=EXCLUDED.last_heartbeat_ms, "
                     + "registered_at_ms=EXCLUDED.registered_at_ms, incarnation=EXCLUDED.incarnation";
 
+    private static final String OWN_REGISTRATION =
+            " WHERE coordinator_id=? AND incarnation IS NOT DISTINCT FROM ?";
+
     private static final String SQL_HEARTBEAT =
-            "UPDATE coordinator_registry SET last_heartbeat_ms=? WHERE coordinator_id=?";
+            "UPDATE coordinator_registry SET last_heartbeat_ms=?" + OWN_REGISTRATION;
 
     private static final String SQL_UNREGISTER =
-            "DELETE FROM coordinator_registry WHERE coordinator_id=?";
+            "DELETE FROM coordinator_registry" + OWN_REGISTRATION;
 
     private static final String SQL_UPDATE_ROLE =
-            "UPDATE coordinator_registry SET role=? WHERE coordinator_id=?";
+            "UPDATE coordinator_registry SET role=?, epoch=?" + OWN_REGISTRATION;
 
     private static final String SQL_GET_LEADER =
             "SELECT * FROM coordinator_registry WHERE role='LEADER' AND last_heartbeat_ms > ? LIMIT 1";
@@ -70,7 +73,7 @@ public final class JdbcCoordinatorRegistry implements CoordinatorRegistry {
             "DELETE FROM coordinator_registry WHERE last_heartbeat_ms < ?";
 
     private static final String SQL_UPDATE_LAST_PROCESSED_INVALIDATION =
-            "UPDATE coordinator_registry SET last_processed_invalidation_id=? WHERE coordinator_id=?";
+            "UPDATE coordinator_registry SET last_processed_invalidation_id=?" + OWN_REGISTRATION;
 
     private final DataSource dataSource;
 
@@ -102,14 +105,14 @@ public final class JdbcCoordinatorRegistry implements CoordinatorRegistry {
     }
 
     @Override
-    public void heartbeat(String coordinatorId) {
+    public boolean heartbeat(String coordinatorId, String incarnation) {
         Objects.requireNonNull(coordinatorId, "coordinatorId must not be null");
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(SQL_HEARTBEAT)) {
             ps.setLong(1, System.currentTimeMillis());
             ps.setString(2, coordinatorId);
-            ps.executeUpdate();
-            LOG.debug("event=coordinator_heartbeat coordinatorId={}", coordinatorId);
+            ps.setString(3, incarnation);
+            return ps.executeUpdate() == 1;
         } catch (SQLException e) {
             LOG.error("event=coordinator_heartbeat_error coordinatorId={} error={}",
                     coordinatorId, e.getMessage(), e);
@@ -118,15 +121,17 @@ public final class JdbcCoordinatorRegistry implements CoordinatorRegistry {
     }
 
     @Override
-    public void unregister(String coordinatorId) {
+    public boolean unregister(String coordinatorId, String incarnation) {
         Objects.requireNonNull(coordinatorId, "coordinatorId must not be null");
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(SQL_UNREGISTER)) {
             ps.setString(1, coordinatorId);
+            ps.setString(2, incarnation);
             int deleted = ps.executeUpdate();
             if (deleted > 0) {
                 LOG.info("event=coordinator_unregistered coordinatorId={}", coordinatorId);
             }
+            return deleted == 1;
         } catch (SQLException e) {
             LOG.error("event=coordinator_unregister_error coordinatorId={} error={}",
                     coordinatorId, e.getMessage(), e);
@@ -135,15 +140,18 @@ public final class JdbcCoordinatorRegistry implements CoordinatorRegistry {
     }
 
     @Override
-    public void updateRole(String coordinatorId, CoordinatorRole role) {
+    public boolean updateRole(String coordinatorId, String incarnation, CoordinatorRole role, long epoch) {
         Objects.requireNonNull(coordinatorId, "coordinatorId must not be null");
         Objects.requireNonNull(role, "role must not be null");
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(SQL_UPDATE_ROLE)) {
             ps.setString(1, role.name());
-            ps.setString(2, coordinatorId);
-            ps.executeUpdate();
+            ps.setLong(2, epoch);
+            ps.setString(3, coordinatorId);
+            ps.setString(4, incarnation);
+            if (ps.executeUpdate() != 1) return false;
             LOG.info("event=coordinator_role_updated coordinatorId={} role={}", coordinatorId, role);
+            return true;
         } catch (SQLException e) {
             LOG.error("event=coordinator_update_role_error coordinatorId={} role={} error={}",
                     coordinatorId, role, e.getMessage(), e);
@@ -243,13 +251,14 @@ public final class JdbcCoordinatorRegistry implements CoordinatorRegistry {
     }
 
     @Override
-    public void updateLastProcessedInvalidationId(String coordinatorId, long lastProcessedId) {
+    public boolean updateLastProcessedInvalidationId(String coordinatorId, String incarnation, long lastProcessedId) {
         Objects.requireNonNull(coordinatorId, "coordinatorId must not be null");
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(SQL_UPDATE_LAST_PROCESSED_INVALIDATION)) {
             ps.setLong(1, lastProcessedId);
             ps.setString(2, coordinatorId);
-            ps.executeUpdate();
+            ps.setString(3, incarnation);
+            return ps.executeUpdate() == 1;
         } catch (SQLException e) {
             throw new CoordinationStorageException(
                     "Failed to update invalidation progress for coordinator: " + coordinatorId, e);

@@ -17,6 +17,7 @@ import org.pangrova.observability.api.metrics.MetricAttributes;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry;
 import org.pangrova.coordination.api.enums.CoordinatorRole;
+import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
@@ -90,8 +91,8 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
     private final AtomicReference<String> localIncarnation = new AtomicReference<>();
     private final AtomicReference<String> knownLeaderId = new AtomicReference<>();
     private volatile ElectionScheduler electionScheduler;
-    private final CoordinatorRegistryClient registryClient = new CoordinatorRegistryClient();
-    private volatile CoordinatorRegistry coordinatorRegistryRef;
+    private final boolean externalMembership;
+    private volatile CoordinatorRegistryClient registryClient;
     private volatile CoordinatorExecutionAuthority processAuthority;
 
     public HighAvailabilityCoordinationService(DistributedLease lease, ExecutionAnchorStore anchors) {
@@ -108,27 +109,29 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
     public HighAvailabilityCoordinationService(DistributedLease lease, CoordinationConfig config,
             ExecutionAnchorStore anchors, MetricsProvider metrics) {
         this(config, anchors, metrics, new LeaseBackedLeaderElection(
-                Objects.requireNonNull(lease, "lease must not be null")));
+                Objects.requireNonNull(lease, "lease must not be null")), false);
     }
 
     /**
-     * Opens query ownership under the external process authority without participating
-     * in singleton control. The bound process already owns renewal and membership.
+     * Opens query ownership under the external process registration. A selected
+     * control lease still fences recovery but never installs a second membership.
      * @param authority durable execution grants for this exact coordinator process
+     * @param controlLease control election backend, absent for a dedicated query host
      * @param metrics optional retirement counters
-     * @return query coordination that can never issue a singleton control term
+     * @return coordination with membership owned by the external process authority
      */
-    public static HighAvailabilityCoordinationService queryOnly(CoordinatorExecutionAuthority authority,
-            MetricsProvider metrics) {
+    public static HighAvailabilityCoordinationService withExternalMembership(CoordinatorExecutionAuthority authority,
+            Optional<DistributedLease> controlLease, MetricsProvider metrics) {
         Objects.requireNonNull(authority, "authority");
-        var service = new HighAvailabilityCoordinationService(
-                CoordinationConfig.defaults(), authority.backend(), metrics, null);
+        var service = new HighAvailabilityCoordinationService(CoordinationConfig.defaults(), authority.backend(),
+                metrics, controlLease.map(LeaseBackedLeaderElection::new).orElse(null), true);
         service.bindExecutionAuthority(authority);
         return service;
     }
 
     private HighAvailabilityCoordinationService(CoordinationConfig config, ExecutionAnchorStore anchors,
-            MetricsProvider metrics, LeaseBackedLeaderElection election) {
+            MetricsProvider metrics, LeaseBackedLeaderElection election, boolean externalMembership) {
+        this.externalMembership = externalMembership;
         this.leaseElection = election;
         this.config = Objects.requireNonNull(config, "config must not be null");
         this.ownership = new QueryOwnershipRegistry(
@@ -154,24 +157,25 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
     }
 
     /** Configures registry self-registration, heartbeats, role updates and shutdown. */
-    public void setCoordinatorRegistry(CoordinatorRegistry registry, String host, int httpPort) {
-        if (leaseElection == null) throw new IllegalStateException("Query membership is externally managed");
-        this.coordinatorRegistryRef = Objects.requireNonNull(registry, "registry must not be null");
-        registryClient.configure(
-                registry,
-                Objects.requireNonNull(host, "host must not be null"),
-                httpPort);
+    public synchronized void setCoordinatorRegistry(CoordinatorRegistry registry, String host, int httpPort) {
+        if (externalMembership) throw new IllegalStateException("Query membership is externally managed");
+        if (registryClient != null || running.get() || localNodeId.get() != null) {
+            throw new IllegalStateException("Coordinator registration must be selected once before HA starts");
+        }
+        registryClient = new CoordinatorRegistryClient(registry, host, httpPort);
     }
 
-    /** Returns the coordinator registry, or null if not configured. */
-    public CoordinatorRegistry coordinatorRegistry() {
-        return coordinatorRegistryRef;
+    /** Returns an observed redirect destination only while the selected term remains current. */
+    public Optional<CoordinatorSnapshot> currentLeaderRegistration() {
+        var selected = registryClient;
+        return selected == null ? Optional.empty() : selected.currentLeader(leaseElection);
     }
 
     /** Acquires the singleton control term independently of query ownership. */
     public boolean tryBecomeLeader(String coordinatorId) {
         Objects.requireNonNull(coordinatorId, "coordinatorId must not be null");
         if (leaseElection == null) return false;
+        if (registryClient != null && (!running.get() || !coordinatorId.equals(localNodeId.get()))) return false;
         Optional<LeaseEntry> acquired = leaseElection.tryAcquire(
                 coordinatorId, config.leaseTimeoutMs());
         if (acquired.isEmpty()) {
@@ -204,10 +208,13 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
         String coordinatorId = acquired.holderId();
         localLease.set(acquired);
         epoch.set(acquired.epoch());
+        if (registryClient != null && !registryClient.registry().updateRole(
+                coordinatorId, requireLocalIncarnation(), CoordinatorRole.LEADER, acquired.epoch())) {
+            throw new IllegalStateException("Coordinator registration lost before promotion");
+        }
         String previousLeader = knownLeaderId.getAndSet(coordinatorId);
         role.set(CoordinatorRole.LEADER);
         localNodeId.set(coordinatorId);
-        updateRegistryRole(coordinatorId, CoordinatorRole.LEADER);
         // G-HA-05 fix: fire failover on ANY new leader acquisition
         // (first-time, standby promotion, leader switchover) except same-leader re-acquire.
         if (!coordinatorId.equals(previousLeader)) {
@@ -247,7 +254,7 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
                 failure.addSuppressed(releaseFailure);
             }
         }
-        failure = cleanup(failure, () -> updateRegistryRole(coordinatorId, CoordinatorRole.STANDBY));
+        failure = cleanup(failure, () -> publishStandby(coordinatorId, held.epoch()));
         if (failure instanceof RuntimeException runtime) throw runtime;
         if (failure instanceof Error error) throw error;
         LOG.info("event=leader_step_down leader={} epoch={} released={}", coordinatorId, epoch.get(), released);
@@ -497,6 +504,10 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
         this.demotionCallback.set(callback);
     }
 
+    private synchronized boolean beginStartup() {
+        return running.compareAndSet(false, true);
+    }
+
     /**
      * Starts the HA lifecycle for the given node. On startup, the node
      * attempts to become leader. If successful, it starts periodic lease
@@ -509,7 +520,7 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
         if (authority != null && !authority.coordinatorId().equals(coordinatorId)) {
             throw new IllegalArgumentException("HA node differs from bound process authority");
         }
-        if (!running.compareAndSet(false, true)) {
+        if (!beginStartup()) {
             LOG.warn("event=ha_start_ignored coordinatorId={} reason=already_running", coordinatorId);
             return;
         }
@@ -524,7 +535,9 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
             electionScheduler = new ElectionScheduler(config, running, createSchedulerCallback());
             electionScheduler.start();
             syncEpochFromLease();
-            registerWithRegistry(coordinatorId);
+            if (registryClient != null) {
+                registryClient.register(coordinatorId, requireLocalIncarnation(), epoch.get());
+            }
             if (tryBecomeLeader(coordinatorId)) {
                 role.set(CoordinatorRole.LEADER);
                 electionScheduler.scheduleLeaseRenewal(coordinatorId);
@@ -573,11 +586,11 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
 
         @Override
         public void onLeaseRenewalFailed(String coordinatorId) {
-            localLease.set(null);
+            LeaseEntry held = localLease.getAndSet(null);
             role.set(CoordinatorRole.STANDBY);
             knownLeaderId.set(null);
             Throwable failure = cleanup(null, HighAvailabilityCoordinationService.this::notifyDemotion);
-            failure = cleanup(failure, () -> updateRegistryRole(coordinatorId, CoordinatorRole.STANDBY));
+            if (held != null) failure = cleanup(failure, () -> publishStandby(coordinatorId, held.epoch()));
             if (failure instanceof RuntimeException runtime) throw runtime;
             if (failure instanceof Error error) throw error;
             LOG.info("event=lease_renewal_failed coordinator={} epoch={} queryOwnershipRetained=true",
@@ -617,7 +630,9 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
             if (held != null && nodeId.equals(held.holderId())) {
                 failure = cleanup(failure, () -> leaseElection.release(nodeId, held.epoch()));
             }
-            failure = cleanup(failure, () -> unregisterFromRegistry(nodeId));
+            if (registryClient != null && incarnation != null) {
+                failure = cleanup(failure, () -> registryClient.registry().unregister(nodeId, incarnation));
+            }
         }
         failure = cleanup(failure, ownership::clear);
         CoordinatorExecutionAuthority authority = processAuthority;
@@ -654,7 +669,9 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
      * Refreshes the coordinator registry heartbeat timestamp.
      */
     private void refreshRegistryHeartbeat(String coordinatorId) {
-        registryClient.heartbeat(coordinatorId);
+        if (registryClient != null && !registryClient.registry().heartbeat(coordinatorId, requireLocalIncarnation())) {
+            throw new IllegalStateException("Coordinator registration lost before heartbeat");
+        }
     }
 
     private void renewExecutionAnchors(String coordinatorId) {
@@ -677,16 +694,11 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
         return incarnation;
     }
 
-    private void registerWithRegistry(String coordinatorId) {
-        registryClient.register(coordinatorId, requireLocalIncarnation(), epoch.get());
-    }
-
-    private void updateRegistryRole(String coordinatorId, CoordinatorRole newRole) {
-        registryClient.updateRole(coordinatorId, newRole);
-    }
-
-    private void unregisterFromRegistry(String coordinatorId) {
-        registryClient.unregister(coordinatorId);
+    private void publishStandby(String coordinatorId, long term) {
+        if (registryClient != null) {
+            registryClient.registry().updateRole(
+                    coordinatorId, requireLocalIncarnation(), CoordinatorRole.STANDBY, term);
+        }
     }
 
     /**

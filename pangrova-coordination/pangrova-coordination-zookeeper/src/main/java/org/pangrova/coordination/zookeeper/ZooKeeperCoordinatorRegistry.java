@@ -17,6 +17,7 @@ import org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry;
 import org.pangrova.coordination.api.enums.CoordinatorRole;
 import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
 import org.apache.curator.framework.CuratorFramework;
+import org.apache.curator.framework.api.transaction.CuratorOp;
 import org.apache.zookeeper.KeeperException;
 import org.apache.zookeeper.data.Stat;
 import org.slf4j.Logger;
@@ -70,13 +71,16 @@ public final class ZooKeeperCoordinatorRegistry implements CoordinatorRegistry {
         for (int attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
             try {
                 try {
-                    client.create().creatingParentsIfNeeded().forPath(path, data);
+                    client.create().forPath(path, data);
                 } catch (KeeperException.NodeExistsException exists) {
+                    CuratorOp generation = deletionFence(false);
                     Stat stat = new Stat();
                     CoordinatorSnapshot current = parse(client.getData().storingStatIn(stat).forPath(path));
                     byte[] registration = serialize(coordinator.withInvalidationProgress(
                             current.lastProcessedInvalidationId()));
-                    client.setData().withVersion(stat.getVersion()).forPath(path, registration);
+                    client.transaction().forOperations(generation,
+                            client.transactionOp().setData().withVersion(stat.getVersion())
+                                    .forPath(path, registration));
                 }
                 LOG.info("event=coordinator_registered coordinatorId={} role={} epoch={}",
                         coordinator.coordinatorId(), coordinator.role(), coordinator.epoch());
@@ -92,39 +96,31 @@ public final class ZooKeeperCoordinatorRegistry implements CoordinatorRegistry {
     }
 
     @Override
-    public void heartbeat(String coordinatorId) {
+    public boolean heartbeat(String coordinatorId, String incarnation) {
         long now = System.currentTimeMillis();
-        mutate(coordinatorId, s -> new CoordinatorSnapshot(s.coordinatorId(), s.host(), s.httpPort(),
+        return mutate(coordinatorId, incarnation, false, s -> new CoordinatorSnapshot(
+                s.coordinatorId(), s.host(), s.httpPort(),
                 s.role(), s.epoch(), now, s.registeredAtMs(), s.lastProcessedInvalidationId(), s.incarnation()));
     }
 
     @Override
-    public void updateRole(String coordinatorId, CoordinatorRole role) {
+    public boolean updateRole(String coordinatorId, String incarnation, CoordinatorRole role, long epoch) {
         Objects.requireNonNull(role, "role must not be null");
-        mutate(coordinatorId, s -> new CoordinatorSnapshot(s.coordinatorId(), s.host(), s.httpPort(),
-                role.name(), s.epoch(), s.lastHeartbeatMs(), s.registeredAtMs(),
+        return mutate(coordinatorId, incarnation, false, s -> new CoordinatorSnapshot(
+                s.coordinatorId(), s.host(), s.httpPort(),
+                role.name(), epoch, s.lastHeartbeatMs(), s.registeredAtMs(),
                 s.lastProcessedInvalidationId(), s.incarnation()));
-        LOG.info("event=coordinator_role_updated coordinatorId={} role={}", coordinatorId, role);
     }
 
     @Override
-    public void updateLastProcessedInvalidationId(String coordinatorId, long lastProcessedId) {
-        mutate(coordinatorId, snapshot -> snapshot.withInvalidationProgress(lastProcessedId));
+    public boolean updateLastProcessedInvalidationId(String coordinatorId, String incarnation, long lastProcessedId) {
+        return mutate(coordinatorId, incarnation, false,
+                snapshot -> snapshot.withInvalidationProgress(lastProcessedId));
     }
 
     @Override
-    public void unregister(String coordinatorId) {
-        Objects.requireNonNull(coordinatorId, "coordinatorId must not be null");
-        try {
-            client.delete().forPath(coordinatorPath(coordinatorId));
-            LOG.info("event=coordinator_unregistered coordinatorId={}", coordinatorId);
-        } catch (KeeperException.NoNodeException absent) {
-            // idempotent no-op
-        } catch (Exception e) {
-            LOG.error("event=coordinator_unregister_error coordinatorId={} error={}",
-                    coordinatorId, e.toString(), e);
-            throw ZooKeeperFailures.storageFailure("unregister", coordinatorId, e);
-        }
+    public boolean unregister(String coordinatorId, String incarnation) {
+        return mutate(coordinatorId, incarnation, true, UnaryOperator.identity());
     }
 
     @Override
@@ -201,13 +197,15 @@ public final class ZooKeeperCoordinatorRegistry implements CoordinatorRegistry {
      * @return {@code true} only when this call actually deleted the node
      */
     private boolean expireIfStale(String path, long now, long thresholdMs) throws Exception {
+        CuratorOp generation = deletionFence(true);
         try {
             Stat stat = new Stat();
             CoordinatorSnapshot snapshot = parse(client.getData().storingStatIn(stat).forPath(path));
             if (now - snapshot.lastHeartbeatMs() < thresholdMs) {
                 return false;
             }
-            client.delete().withVersion(stat.getVersion()).forPath(path);
+            client.transaction().forOperations(generation,
+                    client.transactionOp().delete().withVersion(stat.getVersion()).forPath(path));
             return true;
         } catch (KeeperException.BadVersionException | KeeperException.NoNodeException concurrent) {
             // heartbeated, or removed by another coordinator, between read and delete
@@ -215,18 +213,44 @@ public final class ZooKeeperCoordinatorRegistry implements CoordinatorRegistry {
         }
     }
 
-    /** Read-modify-write a single coordinator record with version CAS + bounded retry. */
-    private void mutate(String coordinatorId, UnaryOperator<CoordinatorSnapshot> op) {
+    /**
+     * A recreated child can have the same data version as its predecessor. Sample the root
+     * before reading the child and advance its version on every successful deletion in the
+     * same transaction. This avoids treating a replacement as the version just read.
+     */
+    private CuratorOp deletionFence(boolean removing) throws Exception {
+        Stat root = new Stat();
+        try {
+            byte[] data = client.getData().storingStatIn(root).forPath(basePath);
+            return removing
+                    ? client.transactionOp().setData().withVersion(root.getVersion()).forPath(basePath, data)
+                    : client.transactionOp().check().withVersion(root.getVersion()).forPath(basePath);
+        } catch (KeeperException.NoNodeException missing) {
+            throw ZooKeeperFailures.storageFailure("missing registry root", basePath, missing);
+        }
+    }
+
+    private boolean mutate(String coordinatorId, String incarnation,
+            boolean removing, UnaryOperator<CoordinatorSnapshot> op) {
         Objects.requireNonNull(coordinatorId, "coordinatorId must not be null");
         String path = coordinatorPath(coordinatorId);
         for (int attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
             try {
+                CuratorOp generation = deletionFence(removing);
                 Stat stat = new Stat();
                 CoordinatorSnapshot current = parse(client.getData().storingStatIn(stat).forPath(path));
-                client.setData().withVersion(stat.getVersion()).forPath(path, serialize(op.apply(current)));
-                return;
+                if (!coordinatorId.equals(current.coordinatorId())) {
+                    throw new IllegalStateException("Coordinator ID differs from its registry key");
+                }
+                if (!Objects.equals(incarnation, current.incarnation())) return false;
+                CuratorOp write = removing
+                        ? client.transactionOp().delete().withVersion(stat.getVersion()).forPath(path)
+                        : client.transactionOp().setData().withVersion(stat.getVersion())
+                                .forPath(path, serialize(op.apply(current)));
+                client.transaction().forOperations(generation, write);
+                return true;
             } catch (KeeperException.NoNodeException absent) {
-                return; // not registered — implementation-defined no-op (mirror: silently ignore)
+                return false;
             } catch (KeeperException.BadVersionException race) {
                 // concurrent update — retry
             } catch (Exception e) {

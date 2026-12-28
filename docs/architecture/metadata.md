@@ -56,7 +56,10 @@ For a proposed operation, the log reader supplies the retained entries in
 index order under a single scan deadline. The state machine checks unresolved
 commands and accounts for repair slots from the same pinned view. The
 command limit includes the two-byte action tag. Physical log accounting
-also includes the surrounding entry and its key.
+also includes the surrounding entry and its key. Before claiming write
+ownership, the log store supplies the codec's record sizes, range bounds
+and five marker keys. Storage checks that one record fits a read page and
+that both append and purge batches fit with their required markers.
 
 The replica's private local reader supplies startup, admission and retention
 facts. Client reads still require a quorum barrier.

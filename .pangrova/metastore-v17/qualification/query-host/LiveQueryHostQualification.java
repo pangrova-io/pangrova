@@ -54,8 +54,9 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var routes = new Routes(location, bucket::newProvider, VersionedTestBucket::unusedProvider,
                     Optional.ofNullable(frames).map(VersionedTestBucket::location),
                     Optional.ofNullable(catalog).map(VersionedTestBucket::location), quality);
+            var schedule = quality ? Optional.of(new LiveCatalogSeed.Schedule(bucket)) : Optional.<LiveCatalogSeed.Schedule>empty();
             Optional<LiveQueryHostScenario.CatalogSeed> seed =
-                    Optional.ofNullable(catalog).map(seedBucket -> new LiveCatalogSeed(seedBucket, alter, Optional.ofNullable(warehouse)));
+                    Optional.ofNullable(catalog).map(seedBucket -> new LiveCatalogSeed(seedBucket, alter, Optional.ofNullable(warehouse), schedule));
             var worker = new LiveWorkerMembership();
             var process = remote ? new LiveWorkerProcess() : null;
             var scenario = new LiveQueryHostScenario<Journals>(
@@ -64,7 +65,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                     location.revisionScopeSha256(), location.baseKey(), semantic, remote, seed,
                     remote ? process::start : fixture -> worker.register(fixture.directory(), fixture.root(), fixture.registry(), fixture.worker(),
                             fixture.leafSha256(), fixture.fixtureInventory(), fixture.enroll()),
-                    deployment -> start(deployment, routes, storage, bucket, worker, process, unresolved));
+                    deployment -> start(deployment, routes, storage, bucket, worker, process, unresolved, schedule));
             if (unresolved) {
                 var refusal = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
                         () -> RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario)));
@@ -170,7 +171,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
     private static LiveQueryHostScenario.Publication<Journals> start(
             LiveQueryHostScenario.Deployment deployment, Routes routes, JournalStorage storage,
             VersionedTestBucket bucket, LiveWorkerMembership worker, LiveWorkerProcess process,
-            boolean unresolved) throws Exception {
+            boolean unresolved, Optional<LiveCatalogSeed.Schedule> schedule) throws Exception {
         var published = process == null
                 ? LiveMetaQueryHost.verify(configuration(deployment, routes), storage, 0,
                         java.util.UUID.randomUUID().toString(), false,
@@ -178,6 +179,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 : LiveMetaQueryHost.verify(configuration(deployment, routes), storage,
                         process.coordinatorPort(), process.internalKey(), unresolved, process::verify);
         return new LiveQueryHostScenario.Publication<>(published.identity(), observation -> {
+            schedule.ifPresent(value -> value.observe(deployment, observation));
             var source = observation.issuer().sourceIssuerAuthority(observation.source());
             var reader = observation.issuer().queryJournalAuthority(observation.execution());
             var provider = observation.provider().queryJournalAuthority(observation.execution());
@@ -194,11 +196,15 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var terminal = journals.show().record().terminal().orElseThrow();
             assertEquals(published.journal().terminal().eventId(), terminal.eventId());
             var missing = terminal.reference().revision();
-            var all = published.journal().versions();
+            var original = published.journal().versions();
+            var extra = schedule.map(LiveCatalogSeed.Schedule::versions).orElseGet(java.util.List::of);
+            var all = bucket.versions();
+            assertEquals(original, all.stream().filter(item -> !extra.contains(item)).toList());
+            assertEquals(original.size() + extra.size(), all.size());
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
             boolean semantic = routes.semantic();
             int expected = process != null || routes.catalog().isPresent() ? 6 : 4;
-            assertEquals(routes.quality() ? 18 : semantic ? 16 : expected, all.size());
+            assertEquals(routes.quality() ? 18 : semantic ? 16 : expected, original.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {
                 assertEquals(all, bucket.versions());

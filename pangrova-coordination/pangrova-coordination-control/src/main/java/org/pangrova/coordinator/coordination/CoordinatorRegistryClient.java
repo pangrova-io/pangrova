@@ -6,60 +6,37 @@ import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/**
- * Bridges HA lifecycle events to the optional {@link CoordinatorRegistry}.
- * All calls are null-safe: if no registry is configured, operations are no-ops.
- */
-final class CoordinatorRegistryClient {
+import java.util.Objects;
+import java.util.Optional;
 
+/** Registers one control-plane endpoint only when HA owns its membership. */
+record CoordinatorRegistryClient(CoordinatorRegistry registry, String host, int httpPort) {
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorRegistryClient.class);
 
-    private volatile CoordinatorRegistry registry;
-    private volatile String host;
-    private volatile int httpPort;
-
-    void configure(CoordinatorRegistry configuredRegistry, String advertisedHost, int advertisedHttpPort) {
-        this.registry = configuredRegistry;
-        this.host = advertisedHost;
-        this.httpPort = advertisedHttpPort;
-    }
-
-    void heartbeat(String coordinatorId) {
-        CoordinatorRegistry reg = registry;
-        if (reg == null) {
-            return;
-        }
-        reg.heartbeat(coordinatorId);
+    CoordinatorRegistryClient {
+        Objects.requireNonNull(registry, "registry");
+        Objects.requireNonNull(host, "host");
     }
 
     void register(String coordinatorId, String incarnation, long epoch) {
-        CoordinatorRegistry reg = registry;
-        if (reg == null) {
-            return;
-        }
         long now = System.currentTimeMillis();
-        reg.register(new CoordinatorSnapshot(
-                coordinatorId, host, httpPort,
-                "STANDBY", epoch, now, now, -1, incarnation));
-        LOG.debug("event=coordinator_registered coordinatorId={} host={} httpPort={}",
-                coordinatorId, host, httpPort);
+        registry.register(new CoordinatorSnapshot(coordinatorId, host, httpPort, CoordinatorRole.STANDBY.name(),
+                epoch, now, now, -1, Objects.requireNonNull(incarnation, "incarnation")));
+        LOG.debug("event=coordinator_registered coordinatorId={} host={} httpPort={} epoch={}",
+                coordinatorId, host, httpPort, epoch);
     }
 
-    void updateRole(String coordinatorId, CoordinatorRole newRole) {
-        CoordinatorRegistry reg = registry;
-        if (reg == null) {
-            return;
-        }
-        reg.updateRole(coordinatorId, newRole);
-        LOG.debug("event=coordinator_role_updated coordinatorId={} role={}", coordinatorId, newRole);
-    }
-
-    void unregister(String coordinatorId) {
-        CoordinatorRegistry reg = registry;
-        if (reg == null) {
-            return;
-        }
-        reg.unregister(coordinatorId);
-        LOG.debug("event=coordinator_unregistered coordinatorId={}", coordinatorId);
+    Optional<CoordinatorSnapshot> currentLeader(LeaseBackedLeaderElection election) {
+        var before = election.currentLeaderEntry();
+        if (before.isEmpty()) return Optional.empty();
+        var lease = before.orElseThrow();
+        var registered = registry.getLeader()
+                .filter(member -> CoordinatorRole.LEADER.name().equals(member.role()))
+                .filter(member -> lease.holderId().equals(member.coordinatorId()) && lease.epoch() == member.epoch());
+        if (registered.isEmpty()) return Optional.empty();
+        // The same logical ID can reacquire after a release while the registry read is in flight.
+        return election.currentLeaderEntry()
+                .filter(current -> current.holderId().equals(lease.holderId()) && current.epoch() == lease.epoch())
+                .flatMap(current -> registered);
     }
 }

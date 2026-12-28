@@ -26,6 +26,10 @@ import java.util.Optional;
  * <p>Use cases: coordinator self-registration, leader discovery, role
  * transition tracking, stale coordinator expiration.</p>
  *
+ * <p>Every per-process mutation after registration atomically matches both the coordinator
+ * ID and the exact incarnation. A missing incarnation never matches a named process.
+ * The caller must use its own bound identity, never discover another process's from a read.</p>
+ *
  * <p>Backend failures must propagate, never masquerade as absence, contention or success.
  * Mutation acknowledgement loss may leave the outcome unknown; confirm current authority
  * before retrying. Invalid persisted data is a failure, not a missing record.</p>
@@ -45,44 +49,22 @@ public interface CoordinatorRegistry {
     void register(CoordinatorSnapshot coordinator);
 
     /**
-     * Refreshes the heartbeat timestamp for a registered coordinator.
-     *
-     * <p>Only the last-heartbeat timestamp is updated; identity fields
-     * (host, port, role, epoch) remain unchanged.</p>
-     *
-     * <p>If the given {@code coordinatorId} is not currently registered,
-     * the behavior is implementation-defined (implementations may silently
-     * ignore or throw).</p>
-     *
-     * @param coordinatorId identifier of the coordinator to update
+     * Refreshes only the heartbeat of the exact registration.
+     * @return false when the registration is absent or another process owns it
      */
-    void heartbeat(String coordinatorId);
+    boolean heartbeat(String coordinatorId, String incarnation);
 
     /**
-     * Removes a coordinator from the registry.
-     *
-     * <p>This operation is idempotent: unregistering an unknown or
-     * already-removed {@code coordinatorId} is a no-op.</p>
-     *
-     * @param coordinatorId identifier of the coordinator to remove
+     * Removes only the exact registration.
+     * @return false when the registration is absent or another process owns it
      */
-    void unregister(String coordinatorId);
+    boolean unregister(String coordinatorId, String incarnation);
 
     /**
-     * Updates the HA role for a registered coordinator.
-     *
-     * <p>This method is called from leader-election callbacks:
-     * {@code updateRole(id, CoordinatorRole.LEADER)} on promotion,
-     * {@code updateRole(id, CoordinatorRole.STANDBY)} on demotion.</p>
-     *
-     * <p>If the given {@code coordinatorId} is not currently registered,
-     * the behavior is implementation-defined (implementations may silently
-     * ignore or throw).</p>
-     *
-     * @param coordinatorId identifier of the coordinator to update
-     * @param role          the new role (must not be null)
+     * Publishes the role and the actual election term together for this process.
+     * @return false when the registration is absent or another process owns it
      */
-    void updateRole(String coordinatorId, CoordinatorRole role);
+    boolean updateRole(String coordinatorId, String incarnation, CoordinatorRole role, long epoch);
 
     /**
      * Returns the current active leader, if one exists.
@@ -141,7 +123,9 @@ public interface CoordinatorRegistry {
      * silently acknowledging an unsupported update is forbidden.</p>
      *
      * @param coordinatorId identifier of the coordinator
+     * @param incarnation process identity bound to this poller
      * @param lastProcessedId highest invalidation_log ID processed
+     * @return false when the registration is absent or another process owns it
      */
-    void updateLastProcessedInvalidationId(String coordinatorId, long lastProcessedId);
+    boolean updateLastProcessedInvalidationId(String coordinatorId, String incarnation, long lastProcessedId);
 }

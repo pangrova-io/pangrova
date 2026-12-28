@@ -22,28 +22,32 @@ final class CoordinatorInvalidationProgress implements InvalidationProgressRegis
 
     private final CoordinatorRegistry registry;
     private final Duration livenessWindow;
+    private final String incarnation;
 
     CoordinatorInvalidationProgress(
-            CoordinatorRegistry registry, Duration livenessWindow) {
+            CoordinatorRegistry registry, Duration livenessWindow, String incarnation) {
         if (livenessWindow == null || livenessWindow.isZero() || livenessWindow.isNegative()) {
             throw new IllegalArgumentException("livenessWindow must be positive");
         }
         this.registry = Objects.requireNonNull(registry, "registry");
         this.livenessWindow = livenessWindow;
+        this.incarnation = Objects.requireNonNull(incarnation, "incarnation");
     }
 
     static PostgresInvalidationPoller createPoller(
             DataSource source, MetadataCache cache,
             CoordinatorRegistry registry, CoordinatorDeploymentRole role, String coordinatorId,
-            CatalogInvalidationListener catalogListener) {
-        var progress = new CoordinatorInvalidationProgress(registry, DEFAULT_LIVENESS_WINDOW);
+            String incarnation, CatalogInvalidationListener catalogListener) {
+        var progress = new CoordinatorInvalidationProgress(registry, DEFAULT_LIVENESS_WINDOW, incarnation);
         return new PostgresInvalidationPoller(source, cache, progress,
                 role.isQuery() ? Optional.of(coordinatorId) : Optional.empty(), catalogListener);
     }
 
     @Override
     public void updateLastProcessedInvalidationId(String coordinatorId, long invalidationId) {
-        registry.updateLastProcessedInvalidationId(coordinatorId, invalidationId);
+        if (!registry.updateLastProcessedInvalidationId(coordinatorId, incarnation, invalidationId)) {
+            throw new IllegalStateException("Coordinator registration lost before invalidation checkpoint");
+        }
     }
 
     @Override

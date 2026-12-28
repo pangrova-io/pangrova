@@ -6,7 +6,7 @@ mod group;
 mod identity;
 mod snapshot;
 
-pub use batch::{AtomicBatch, BatchError, BatchLimits, Family};
+pub use batch::{AtomicBatch, BatchError, BatchLimits, Family, LogRecordLayout};
 pub use group::{
     CommitOutcome, GroupDb, GroupError, OrderedCursor, ReadView, ScanPage, ScanRecord, ScanStart,
     StateFamily,

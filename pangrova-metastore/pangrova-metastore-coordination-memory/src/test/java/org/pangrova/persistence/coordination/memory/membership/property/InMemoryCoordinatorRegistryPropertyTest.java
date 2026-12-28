@@ -63,7 +63,7 @@ class InMemoryCoordinatorRegistryPropertyTest {
         var registry = new InMemoryCoordinatorRegistry();
         registry.register(coordinator);
 
-        registry.updateRole(coordinator.coordinatorId(), newRole);
+        registry.updateRole(coordinator.coordinatorId(), coordinator.incarnation(), newRole, coordinator.epoch());
 
         var updated = registry.getCoordinator(coordinator.coordinatorId()).orElseThrow();
         assertThat(updated.role()).isEqualTo(newRole.name());

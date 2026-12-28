@@ -11,7 +11,9 @@ mod startup;
 mod writer;
 
 pub use codec::CanonicalLogCodec;
-use meta_storage::{AtomicBatch, BatchLimits, CommitOutcome, Family, GroupDb, ReadView, ScanStart};
+use meta_storage::{
+    AtomicBatch, BatchLimits, CommitOutcome, Family, GroupDb, LogRecordLayout, ReadView, ScanStart,
+};
 use openraft::{
     entry::RaftEntry,
     type_config::alias::{LogIdOf, VoteOf},
@@ -879,13 +881,15 @@ impl<C: RaftTypeConfig, K: LogCodec<C>> RaftLogStore<C, K> {
         db.require_limits(limits.batch).map_err(ioerr)?;
         limits
             .batch
-            .validate_log_adapter_limits(
-                codec.max_encoded_entry_bytes()?,
-                codec.max_encoded_id_bytes()?,
-                codec.max_encoded_vote_bytes()?,
-                markers.map(|m| codec.marker_key(m)),
-                codec.log_key(0).len(),
-                codec.log_end().len(),
+            .validate_log_store(
+                LogRecordLayout {
+                    encoded_entry: codec.max_encoded_entry_bytes()?,
+                    encoded_id: codec.max_encoded_id_bytes()?,
+                    encoded_vote: codec.max_encoded_vote_bytes()?,
+                    marker_keys: markers.map(|m| codec.marker_key(m)),
+                    log_key_bytes: codec.log_key(0).len(),
+                    log_end_bytes: codec.log_end().len(),
+                },
                 limits.max_entries,
                 limits.max_bytes,
                 limits.page_entries,

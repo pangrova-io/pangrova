@@ -10,9 +10,11 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
+import org.pangrova.persistence.coordination.memory.membership.InMemoryCoordinatorRegistry;
 import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -44,9 +46,11 @@ class HighAvailabilityCoordinationServiceTest {
         var shared = new InMemoryExecutionAnchorStore();
         try (var a = new CoordinatorExecutionAuthority(shared, "a", "a1", Duration.ofSeconds(30));
                 var b = new CoordinatorExecutionAuthority(shared, "b", "b1", Duration.ofSeconds(30));
-                var first = HighAvailabilityCoordinationService.queryOnly(a, null);
-                var second = HighAvailabilityCoordinationService.queryOnly(b, null)) {
+                var first = HighAvailabilityCoordinationService.withExternalMembership(a, Optional.empty(), null);
+                var second = HighAvailabilityCoordinationService.withExternalMembership(b, Optional.empty(), null)) {
             assertThatThrownBy(() -> first.start("b")).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> first.setCoordinatorRegistry(new InMemoryCoordinatorRegistry(), "a", 8080))
+                    .isInstanceOf(IllegalStateException.class);
             first.start("a");
             second.start("b");
             assertThat(first.getRole()).isEqualTo(CoordinatorRole.STANDBY);
@@ -65,6 +69,64 @@ class HighAvailabilityCoordinationServiceTest {
             assertThat(first.releaseQueryOwnership("x", "a")).isTrue();
             assertThat(second.releaseQueryOwnership("y", "b")).isTrue();
         }
+    }
+
+    @Test
+    void externalMembershipCanFenceRecoveryWithoutRegisteringInTheControlBackend() {
+        var lease = new InMemoryDistributedLease();
+        var unused = new InMemoryCoordinatorRegistry();
+        try (var authority = new CoordinatorExecutionAuthority(new InMemoryExecutionAnchorStore(),
+                     "node", "incarnation", Duration.ofSeconds(30));
+                var control = HighAvailabilityCoordinationService.withExternalMembership(
+                        authority, Optional.of(lease), null)) {
+            assertThatThrownBy(() -> control.setCoordinatorRegistry(unused, "host", 8080))
+                    .isInstanceOf(IllegalStateException.class);
+            control.start("node");
+            assertThat(control.isLeader("node")).isTrue();
+            assertThat(control.getActiveLeaderEpoch()).isPositive();
+            assertThat(control.currentLeaderRegistration()).isEmpty();
+            assertThat(control.renewLease("node")).isTrue();
+            assertThat(control.acquireQueryOwnership("query", "node")).isTrue();
+            assertThat(control.releaseQueryOwnership("query", "node")).isTrue();
+            assertThat(unused.coordinatorCount()).isZero();
+        }
+        assertThat(lease.currentHolder("coordinator_leader")).isEmpty();
+    }
+
+    @Test
+    void supersededProcessCannotDemoteOrUnregisterTheReplacement() {
+        var registry = new InMemoryCoordinatorRegistry();
+        haService.setCoordinatorRegistry(registry, "host", 8080);
+        haService.start("node");
+        var original = registry.getCoordinator("node").orElseThrow();
+        long now = System.currentTimeMillis();
+        var replacement = new org.pangrova.coordination.api.membership.CoordinatorSnapshot(
+                "node", "replacement", 9090, "LEADER", original.epoch() + 1, now, now, -1, "replacement");
+        registry.register(replacement);
+        haService.stepDown("node");
+        assertThat(registry.getCoordinator("node")).contains(replacement);
+        haService.close();
+        assertThat(registry.getCoordinator("node")).contains(replacement);
+    }
+
+    @Test
+    void registrationPublishesTheAcquiredTermAndPreservesTheInvalidationWatermark() {
+        var registry = new InMemoryCoordinatorRegistry();
+        haService.setCoordinatorRegistry(registry, "host", 8080);
+        assertThatThrownBy(() -> haService.setCoordinatorRegistry(new InMemoryCoordinatorRegistry(), "other", 9000))
+                .isInstanceOf(IllegalStateException.class);
+        haService.start("node");
+        var leader = haService.currentLeaderRegistration().orElseThrow();
+        assertThat(leader.epoch()).isEqualTo(haService.getActiveLeaderEpoch());
+        assertThat(leader.host()).isEqualTo("host");
+        registry.updateLastProcessedInvalidationId("node", leader.incarnation(), 72);
+        haService.stepDown("node");
+        assertThat(haService.currentLeaderRegistration()).isEmpty();
+        assertThat(haService.tryBecomeLeader("node")).isTrue();
+        var promoted = haService.currentLeaderRegistration().orElseThrow();
+        assertThat(promoted.epoch()).isEqualTo(haService.getActiveLeaderEpoch()).isGreaterThan(leader.epoch());
+        assertThat(promoted.incarnation()).isEqualTo(leader.incarnation());
+        assertThat(promoted.lastProcessedInvalidationId()).isEqualTo(72);
     }
 
     @Test

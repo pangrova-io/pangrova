@@ -50,7 +50,7 @@ public final class ZooKeeperLeaseProvider implements CoordinationProvider {
 
     private final CuratorFramework client;
     private final ZooKeeperDistributedLease lease;
-    private final ZooKeeperCoordinatorRegistry registry;
+    private final String registryPath;
 
     public ZooKeeperLeaseProvider(String connectString, String basePath) {
         this(connectString, basePath, DEFAULT_SESSION_TIMEOUT, DEFAULT_CONNECTION_TIMEOUT);
@@ -81,7 +81,7 @@ public final class ZooKeeperLeaseProvider implements CoordinationProvider {
                         "Timed out connecting to ZooKeeper for distributed lease: " + connectString);
             }
             this.lease = new ZooKeeperDistributedLease(client, basePath);
-            this.registry = new ZooKeeperCoordinatorRegistry(client, siblingPath(basePath, "coordinators"));
+            this.registryPath = siblingPath(basePath, "coordinators");
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             var failure = new IllegalStateException("Interrupted connecting to ZooKeeper: " + connectString,
@@ -110,10 +110,10 @@ public final class ZooKeeperLeaseProvider implements CoordinationProvider {
         return lease;
     }
 
-    /** The quorum-backed coordinator registry, sharing this provider's single ZooKeeper client. */
+    /** Only open the membership namespace when this backend owns Coordinator registration. */
     @Override
     public CoordinatorRegistry registry() {
-        return registry;
+        return new ZooKeeperCoordinatorRegistry(client, registryPath);
     }
 
     /** Resolves a sibling znode of {@code basePath}, preserving its parent path. */

@@ -11,6 +11,7 @@ import java.util.Optional;
 import javax.sql.DataSource;
 
 import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
+import org.pangrova.coordination.api.enums.CoordinatorRole;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -32,6 +33,31 @@ class JdbcCoordinatorRegistryIntegrationTest extends ContainerTestBase {
     void setUp() throws Exception {
         dataSource = org.pangrova.testing.testkit.postgres.MigratedPostgres.create();
         registry = new JdbcCoordinatorRegistry(dataSource);
+    }
+
+    @Test
+    void registrationMutationsAreConditionalOnTheCallerIncarnation() {
+        long now = System.currentTimeMillis();
+        registry.register(new CoordinatorSnapshot("node", "a", 8080, "LEADER", 7, now, now, -1, "first"));
+        assertThat(registry.updateLastProcessedInvalidationId("node", "first", 72)).isTrue();
+        var next = new CoordinatorSnapshot("node", "b", 9090, "STANDBY", 8, now - 5000, now, -1, "second");
+        registry.register(next);
+        assertThat(registry.heartbeat("node", "first")).isFalse();
+        assertThat(registry.updateRole("node", "first", CoordinatorRole.LEADER, 9)).isFalse();
+        assertThat(registry.updateLastProcessedInvalidationId("node", "first", 73)).isFalse();
+        assertThat(registry.unregister("node", "first")).isFalse();
+        assertThat(registry.unregister("node", null)).isFalse();
+        assertThat(registry.getCoordinator("node")).contains(next.withInvalidationProgress(72));
+        assertThat(registry.heartbeat("node", "second")).isTrue();
+        assertThat(registry.updateRole("node", "second", CoordinatorRole.LEADER, 10)).isTrue();
+        var current = registry.getCoordinator("node").orElseThrow();
+        assertThat(current.epoch()).isEqualTo(10);
+        assertThat(current.role()).isEqualTo("LEADER");
+        assertThat(current.registeredAtMs()).isEqualTo(now);
+        assertThat(current.lastHeartbeatMs()).isGreaterThan(next.lastHeartbeatMs());
+        assertThat(current.lastProcessedInvalidationId()).isEqualTo(72);
+        assertThat(registry.unregister("node", "second")).isTrue();
+        assertThat(registry.unregister("node", "second")).isFalse();
     }
 
     @Test
@@ -88,7 +114,7 @@ class JdbcCoordinatorRegistryIntegrationTest extends ContainerTestBase {
         CoordinatorSnapshot coordinator = newCoordinator("c-hb", "STANDBY", now);
         registry.register(coordinator);
 
-        registry.heartbeat("c-hb");
+        registry.heartbeat("c-hb", null);
 
         CoordinatorSnapshot got = registry.getCoordinator("c-hb").orElseThrow();
         assertThat(got.lastHeartbeatMs()).isGreaterThanOrEqualTo(now);
@@ -106,7 +132,7 @@ class JdbcCoordinatorRegistryIntegrationTest extends ContainerTestBase {
         CoordinatorSnapshot coordinator = newCoordinator("c-role", "STANDBY", now);
         registry.register(coordinator);
 
-        registry.updateRole("c-role", org.pangrova.coordination.api.enums.CoordinatorRole.LEADER);
+        registry.updateRole("c-role", null, CoordinatorRole.LEADER, 1L);
 
         CoordinatorSnapshot got = registry.getCoordinator("c-role").orElseThrow();
         assertThat(got.role()).isEqualTo("LEADER");
@@ -202,7 +228,7 @@ class JdbcCoordinatorRegistryIntegrationTest extends ContainerTestBase {
         registry.register(newCoordinator("c-rm", "STANDBY", now));
         assertThat(registry.getCoordinator("c-rm")).isPresent();
 
-        registry.unregister("c-rm");
+        registry.unregister("c-rm", null);
         assertThat(registry.getCoordinator("c-rm")).isEmpty();
     }
 

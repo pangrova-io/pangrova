@@ -159,6 +159,31 @@ class CoordinationFailureLifecycleTest {
             failed.set(false); service.onDemotion(() -> {}); service.close();
         }
     }
+    @Test void leadershipChangeDuringRegistryReadInvalidatesTheRedirectEvenForTheSameId() {
+        var lease = new InMemoryDistributedLease();
+        var registry = new InMemoryCoordinatorRegistry();
+        var owner = lease.tryAcquire("coordinator_leader", "owner", Duration.ofSeconds(30)).orElseThrow();
+        long now = System.currentTimeMillis();
+        registry.register(new org.pangrova.coordination.api.membership.CoordinatorSnapshot(
+                "owner", "host", 8080, "LEADER", owner.epoch(), now, now));
+        try (var service = new HighAvailabilityCoordinationService(lease,
+                new org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore())) {
+            var first = new AtomicBoolean(true);
+            service.setCoordinatorRegistry(proxy(CoordinatorRegistry.class, registry, (name, call) -> {
+                Object result = call.call();
+                if (name.equals("getLeader") && first.compareAndSet(true, false)) {
+                    assertThat(lease.release(owner.leaseKey(), owner.holderId(), owner.epoch())).isTrue();
+                    var next = lease.tryAcquire(owner.leaseKey(), owner.holderId(), Duration.ofSeconds(30));
+                    assertThat(next.orElseThrow().epoch()).isGreaterThan(owner.epoch());
+                }
+                return result;
+            }), "standby", 8081);
+            assertThat(service.currentLeaderRegistration()).isEmpty();
+            assertThat(lease.currentHolder(owner.leaseKey()).orElseThrow().epoch()).isGreaterThan(owner.epoch());
+            assertThat(service.currentLeaderRegistration()).isEmpty();
+        }
+    }
+
     interface Invocation { Object call() throws Throwable; }
     interface Fault { Object apply(String name, Invocation invocation) throws Throwable; }
     static <T> T proxy(Class<T> type, T target, Fault fault) {

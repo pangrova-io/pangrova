@@ -9,7 +9,9 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 
 /**
  * In-memory coordinator registry for single-node deployments and testing.
@@ -37,9 +39,8 @@ public final class InMemoryCoordinatorRegistry implements CoordinatorRegistry {
     }
 
     @Override
-    public void heartbeat(String coordinatorId) {
-        Objects.requireNonNull(coordinatorId, "coordinatorId must not be null");
-        coordinators.computeIfPresent(coordinatorId, (id, existing) -> new CoordinatorSnapshot(
+    public boolean heartbeat(String coordinatorId, String incarnation) {
+        return mutate(coordinatorId, incarnation, existing -> new CoordinatorSnapshot(
                 existing.coordinatorId(),
                 existing.host(),
                 existing.httpPort(),
@@ -53,21 +54,19 @@ public final class InMemoryCoordinatorRegistry implements CoordinatorRegistry {
     }
 
     @Override
-    public void unregister(String coordinatorId) {
-        Objects.requireNonNull(coordinatorId, "coordinatorId must not be null");
-        coordinators.remove(coordinatorId);
+    public boolean unregister(String coordinatorId, String incarnation) {
+        return mutate(coordinatorId, incarnation, existing -> null);
     }
 
     @Override
-    public void updateRole(String coordinatorId, CoordinatorRole role) {
-        Objects.requireNonNull(coordinatorId, "coordinatorId must not be null");
+    public boolean updateRole(String coordinatorId, String incarnation, CoordinatorRole role, long epoch) {
         Objects.requireNonNull(role, "role must not be null");
-        coordinators.computeIfPresent(coordinatorId, (id, existing) -> new CoordinatorSnapshot(
+        return mutate(coordinatorId, incarnation, existing -> new CoordinatorSnapshot(
                 existing.coordinatorId(),
                 existing.host(),
                 existing.httpPort(),
                 role.name(),
-                existing.epoch(),
+                epoch,
                 existing.lastHeartbeatMs(),
                 existing.registeredAtMs(),
                 existing.lastProcessedInvalidationId(),
@@ -76,10 +75,19 @@ public final class InMemoryCoordinatorRegistry implements CoordinatorRegistry {
     }
 
     @Override
-    public void updateLastProcessedInvalidationId(String coordinatorId, long lastProcessedId) {
+    public boolean updateLastProcessedInvalidationId(String coordinatorId, String incarnation, long lastProcessedId) {
+        return mutate(coordinatorId, incarnation, existing -> existing.withInvalidationProgress(lastProcessedId));
+    }
+
+    private boolean mutate(String coordinatorId, String incarnation, UnaryOperator<CoordinatorSnapshot> operation) {
         Objects.requireNonNull(coordinatorId, "coordinatorId must not be null");
-        coordinators.computeIfPresent(coordinatorId, (id, existing) -> existing.withInvalidationProgress(
-                lastProcessedId));
+        var changed = new AtomicBoolean();
+        coordinators.computeIfPresent(coordinatorId, (id, existing) -> {
+            if (!Objects.equals(incarnation, existing.incarnation())) return existing;
+            changed.set(true);
+            return operation.apply(existing);
+        });
+        return changed.get();
     }
 
     @Override

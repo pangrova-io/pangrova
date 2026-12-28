@@ -2,12 +2,10 @@ package org.pangrova.coordinator.query.execution.dispatch;
 import org.pangrova.query.exception.DdlNotOnLeaderException;
 
 import java.util.Objects;
-import java.util.Optional;
 
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.query.statement.StatementClassifier;
 import org.pangrova.parser.api.ast.Statement;
-import org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -64,19 +62,11 @@ public final class DdlLeadershipGuard {
             return;
         }
         // This node is not the leader — resolve the leader endpoint for redirect
-        Optional<String> leaderEndpoint = resolveLeaderEndpoint();
+        var leaderEndpoint = haService.currentLeaderRegistration()
+                .filter(member -> !localCoordinatorId.equals(member.coordinatorId()))
+                .map(member -> "http://" + member.host() + ":" + member.httpPort());
         LOG.warn("event=ddl_rejected_not_leader localNode={} leaderEndpoint={} statementType={}",
                 localCoordinatorId, leaderEndpoint.orElse("unknown"), stmt.getClass().getSimpleName());
         throw new DdlNotOnLeaderException(leaderEndpoint.orElse(null));
-    }
-
-    private Optional<String> resolveLeaderEndpoint() {
-        CoordinatorRegistry registry = haService.coordinatorRegistry();
-        if (registry == null) {
-            return Optional.empty();
-        }
-        return registry.getLeader().map(snapshot ->
-                "http://" + snapshot.host() + ":" + snapshot.httpPort()
-        );
     }
 }

@@ -1062,7 +1062,23 @@ separate HA database and no `coordinator.ha.jdbc-url` config option.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `coordinator.ha.enabled` | bool | `false` | Declared in `CoordinatorOptions`; not read by the current production bootstrap |
-| `coordinator.ha.ddl-leader-routing` | bool | `false` | When `true`, DDL statements are routed exclusively to the leader coordinator (HTTP 307 redirect) |
+| `coordinator.ha.ddl-leader-routing` | bool | `false` | When enabled, a non-leader rejects DDL that requires leader routing. |
+
+A rejected statement can include the leader address only if the registry
+identifies the holder of the active lease and its epoch. The Coordinator
+checks the lease before and after reading the registration. A stale entry
+or a change of term leaves the rejection without an address.
+
+For registry-managed membership, a heartbeat, change of role, invalidation
+checkpoint or removal must identify the registered process incarnation.
+An earlier process that reuses the logical Coordinator ID cannot update
+the replacement registration. These checks protect registration. The
+control lease still fences writes separately.
+
+When Meta owns membership, the Coordinator does not register a second
+endpoint with the SQL coordination provider. A mixed deployment can retain
+its control lease but cannot offer a remote leader address from that provider.
+A dedicated Meta QUERY process rejects this option at startup.
 
 ### Distributed lease backend (JVM system properties)
 

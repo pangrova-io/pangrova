@@ -20,7 +20,7 @@ class JdbcCoordinatorRegistryFailureTest extends ContainerTestBase {
         }
         for (Runnable operation : java.util.List.<Runnable>of(() -> registry.getCoordinator("node"),
                 registry::getLeader, () -> registry.getAllCoordinators(Duration.ofSeconds(30)),
-                () -> registry.updateLastProcessedInvalidationId("node", 1))) {
+                () -> registry.updateLastProcessedInvalidationId("node", null, 1))) {
             assertThatThrownBy(operation::run).isInstanceOf(CoordinationStorageException.class)
                     .hasCauseInstanceOf(SQLException.class);
         }

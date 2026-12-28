@@ -46,7 +46,7 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
             Optional<TestTlsAuthority.Identity> catalogProvider,
             Optional<TestTlsAuthority.Identity> semanticProvider,
             Consumer<CoordinatorProcessIdentity> enroll) {
-        private MetaClient connect(TestTlsAuthority.Identity account) {
+        MetaClient connect(TestTlsAuthority.Identity account) {
             return new MetaClient(new MetaClientConfig(coordinator.hostname(), coordinator.port(),
                     coordinator.tlsServerName(), coordinator.clusterIncarnation(), coordinator.groupId(),
                     coordinator.rootCa(), account.certificateChain(), account.privateKey(),
@@ -54,7 +54,7 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
         }
     }
 
-    record Observation(MetaRoute source, MetaRoute execution, CurrentCoordinatorEnrollment enrollment,
+    record Observation(MetaRoute registry, MetaRoute source, MetaRoute execution, CurrentCoordinatorEnrollment enrollment,
             MetaClient issuer, MetaClient provider) {}
 
     record Witness<T>(CoordinatorProcessFence member, ByteString certificate, long enrollmentRevision, T journal) {}
@@ -72,7 +72,7 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
                 assertTrue(enrollment.hasMemberFence());
                 assertEquals(identity, enrollment.getMemberFence().getIdentity());
                 observer.requireLocalLeafSha256(HexFormat.of().formatHex(enrollment.getCertificateSha256().toByteArray()));
-                var journal = read.verify(new Observation(source, execution, enrollment, issuer, provider));
+                var journal = read.verify(new Observation(registry, source, execution, enrollment, issuer, provider));
                 assertNotNull(journal);
                 return new Witness<>(enrollment.getMemberFence(), enrollment.getCertificateSha256(),
                         enrollment.getEnrollmentRevision(), journal);

@@ -33,7 +33,7 @@ class CoordinatorInvalidationProgressTest {
             String id, long lastHeartbeatMs, long lastProcessedInvalidationId) {
         return new CoordinatorSnapshot(
                 id, "host-" + id, 8080, "COMBINED", 1L,
-                lastHeartbeatMs, lastHeartbeatMs - 1000, lastProcessedInvalidationId);
+                lastHeartbeatMs, lastHeartbeatMs - 1000, lastProcessedInvalidationId, "instance-" + id);
     }
 
     @Test
@@ -45,7 +45,7 @@ class CoordinatorInvalidationProgressTest {
         registry.register(coordinator("dead", now - Duration.ofHours(2).toMillis(), 0));
 
         var adapter = new CoordinatorInvalidationProgress(
-                registry, CoordinatorInvalidationProgress.DEFAULT_LIVENESS_WINDOW);
+                registry, CoordinatorInvalidationProgress.DEFAULT_LIVENESS_WINDOW, "instance-self");
 
         assertThat(adapter.minimumReportedInvalidationId()).isEqualTo(500);
     }
@@ -58,7 +58,7 @@ class CoordinatorInvalidationProgressTest {
         registry.register(coordinator("slow", now, 400));
 
         var adapter = new CoordinatorInvalidationProgress(
-                registry, CoordinatorInvalidationProgress.DEFAULT_LIVENESS_WINDOW);
+                registry, CoordinatorInvalidationProgress.DEFAULT_LIVENESS_WINDOW, "instance-self");
 
         assertThat(adapter.minimumReportedInvalidationId()).isEqualTo(400);
     }
@@ -68,7 +68,7 @@ class CoordinatorInvalidationProgressTest {
         var registry = new InMemoryCoordinatorRegistry();
         // Nothing bounds the floor, which the poller treats as "no constraint".
         assertThat(new CoordinatorInvalidationProgress(
-                registry, CoordinatorInvalidationProgress.DEFAULT_LIVENESS_WINDOW)
+                registry, CoordinatorInvalidationProgress.DEFAULT_LIVENESS_WINDOW, "instance-self")
                 .minimumReportedInvalidationId())
                 .isEqualTo(Long.MAX_VALUE);
     }
@@ -80,19 +80,30 @@ class CoordinatorInvalidationProgressTest {
         registry.register(coordinator("self", now, 700));
 
         var adapter = new CoordinatorInvalidationProgress(
-                registry, CoordinatorInvalidationProgress.DEFAULT_LIVENESS_WINDOW);
+                registry, CoordinatorInvalidationProgress.DEFAULT_LIVENESS_WINDOW, "instance-self");
 
         assertThat(adapter.lastProcessedInvalidationId("self")).isEqualTo(700);
         assertThat(adapter.lastProcessedInvalidationId("unknown")).isEqualTo(-1L);
     }
 
     @Test
+    void oldPollerCannotAdvanceTheNewProcessCheckpoint() {
+        var registry = new InMemoryCoordinatorRegistry();
+        var stale = new CoordinatorInvalidationProgress(
+                registry, CoordinatorInvalidationProgress.DEFAULT_LIVENESS_WINDOW, "previous");
+        registry.register(coordinator("self", System.currentTimeMillis(), 71));
+        assertThatThrownBy(() -> stale.updateLastProcessedInvalidationId("self", 72))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("registration lost");
+        assertThat(registry.getCoordinator("self").orElseThrow().lastProcessedInvalidationId()).isEqualTo(71);
+    }
+
+    @Test
     void nonPositiveLivenessWindowIsRejected() {
         var registry = new InMemoryCoordinatorRegistry();
-        assertThatThrownBy(() -> new CoordinatorInvalidationProgress(registry, Duration.ZERO))
+        assertThatThrownBy(() -> new CoordinatorInvalidationProgress(registry, Duration.ZERO, "instance-self"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("livenessWindow");
-        assertThatThrownBy(() -> new CoordinatorInvalidationProgress(registry, null))
+        assertThatThrownBy(() -> new CoordinatorInvalidationProgress(registry, null, "instance-self"))
                 .isInstanceOf(IllegalArgumentException.class);
     }
     @Test
@@ -102,7 +113,7 @@ class CoordinatorInvalidationProgressTest {
         var registry = new JdbcCoordinatorRegistry(source);
         var registration = coordinator("query", System.currentTimeMillis(), -1);
         registry.register(registration);
-        registry.updateLastProcessedInvalidationId("query", 1);
+        registry.updateLastProcessedInvalidationId("query", "instance-query", 1);
         registry.register(registration);
         var cache = new TieredMetadataCache();
         for (String catalog : List.of("first", "second")) {
@@ -110,7 +121,7 @@ class CoordinatorInvalidationProgressTest {
                     catalog, "schema", "marker", List.of(), null, null, null, null, null));
         }
         try (var reader = CoordinatorInvalidationProgress.createPoller(
-                source, cache, registry, CoordinatorDeploymentRole.QUERY, "query", null)) {
+                source, cache, registry, CoordinatorDeploymentRole.QUERY, "query", "instance-query", null)) {
             reader.start();
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                     assertThat(registry.getCoordinator("query").orElseThrow().lastProcessedInvalidationId()).isEqualTo(2));
@@ -131,7 +142,7 @@ class CoordinatorInvalidationProgressTest {
         }
         var registry = new JdbcCoordinatorRegistry(source);
         registry.register(coordinator("query", System.currentTimeMillis(), -1));
-        registry.updateLastProcessedInvalidationId("query", 1);
+        registry.updateLastProcessedInvalidationId("query", "instance-query", 1);
         var cache = new TieredMetadataCache();
         for (String catalog : List.of("first", "second", "third")) {
             cache.putTable(catalog, "schema", "marker", new org.pangrova.metadata.api.object.TableMetadata(
@@ -166,7 +177,8 @@ class CoordinatorInvalidationProgressTest {
         registry.register(coordinator("query", System.currentTimeMillis(), -1));
         var lease = new JdbcDistributedLease(source);
         try (var poller = CoordinatorInvalidationProgress.createPoller(
-                source, new TieredMetadataCache(), registry, CoordinatorDeploymentRole.MAINTENANCE, "maintenance", null)) {
+                source, new TieredMetadataCache(), registry, CoordinatorDeploymentRole.MAINTENANCE,
+                "maintenance", "instance-maintenance", null)) {
             poller.start();
             await().atMost(Duration.ofSeconds(5)).until(() -> poller.getLastProcessedId() == 2);
             assertThat(registry.getCoordinator("maintenance")).isEmpty();
@@ -185,12 +197,12 @@ class CoordinatorInvalidationProgressTest {
                 assertThat(peer.tryAcquireOrRenew()).isTrue();
                 leadership.poll();
                 assertThat(leadership.isLeader()).isFalse();
-                registry.updateLastProcessedInvalidationId("query", 1);
+                registry.updateLastProcessedInvalidationId("query", "instance-query", 1);
                 assertThat(peer.release()).isTrue();
                 leadership.poll();
                 assertThat(leadership.activeEpoch()).isGreaterThan(initialEpoch);
                 assertThat(removed).containsExactly(0, 1);
-                registry.updateLastProcessedInvalidationId("query", 2);
+                registry.updateLastProcessedInvalidationId("query", "instance-query", 2);
                 assertThat(poller.cleanup()).isEqualTo(1);
             } finally {
                 peer.release();

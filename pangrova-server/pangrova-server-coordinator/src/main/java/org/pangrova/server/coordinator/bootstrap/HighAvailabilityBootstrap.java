@@ -20,6 +20,7 @@ import org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -54,7 +55,7 @@ final class HighAvailabilityBootstrap {
     private final CoordinatorBootstrapConfig config;
     private final HighAvailabilityCoordinationService haService;
     private final boolean queryOnly;
-    private final CoordinatorRegistry coordinatorRegistry;
+    private final Optional<CoordinatorRegistry> coordinatorRegistry;
     private final CatalogRegistry catalogRegistry;
     private final boolean durableExecutionAnchors;
     private final org.pangrova.persistence.generation.api.job.GenerationJobStore artifactExecutions;
@@ -71,7 +72,7 @@ final class HighAvailabilityBootstrap {
     private volatile java.util.concurrent.ScheduledFuture<?> taskTimeoutFuture;
 
     HighAvailabilityBootstrap(CoordinatorBootstrapConfig config,
-            java.util.Optional<DistributedLease> controlLease, CoordinatorRegistry coordinatorRegistry,
+            Optional<DistributedLease> controlLease, Optional<CoordinatorRegistry> coordinatorRegistry,
             DataSource dataSource,
             CoordinatorExecutionAuthority executionAuthority, CurrentModelAuthority modelAuthority,
             CatalogRegistry catalogRegistry, MetricsProvider metrics) {
@@ -89,12 +90,13 @@ final class HighAvailabilityBootstrap {
                         .builds(dataSource)
                 : null;
         queryOnly = controlLease.isEmpty();
-        if (queryOnly) {
-            if (!durableExecutionAnchors || coordinatorRegistry != null || dataSource != null
-                    || !config.role().isQuery() || config.role().isMaintenance()) {
-                throw new IllegalStateException("External membership requires a dedicated durable query process");
-            }
-            haService = HighAvailabilityCoordinationService.queryOnly(executionAuthority, metrics);
+        if (queryOnly && (!durableExecutionAnchors || coordinatorRegistry.isPresent() || dataSource != null
+                || !config.role().isQuery() || config.role().isMaintenance())) {
+            throw new IllegalStateException("External membership requires a dedicated durable query process");
+        }
+        if (coordinatorRegistry.isEmpty()) {
+            haService = HighAvailabilityCoordinationService.withExternalMembership(
+                    executionAuthority, controlLease, metrics);
         } else {
             haService = new HighAvailabilityCoordinationService(controlLease.orElseThrow(),
                     HighAvailabilityCoordinationService.CoordinationConfig.defaults(),
@@ -109,10 +111,8 @@ final class HighAvailabilityBootstrap {
         workerManager = queryBootstrap.workerManager();
         taskTracker = queryBootstrap.taskTracker();
         schedulerExecutor = queryBootstrap.schedulerExecutor();
-        if (coordinatorRegistry != null) {
-            haService.setCoordinatorRegistry(
-                    coordinatorRegistry, config.coordinatorTransportAdvertisedHost(), httpPort);
-        }
+        coordinatorRegistry.ifPresent(registry -> haService.setCoordinatorRegistry(
+                registry, config.coordinatorTransportAdvertisedHost(), httpPort));
         startHealthScheduler();
         startHA();
     }
