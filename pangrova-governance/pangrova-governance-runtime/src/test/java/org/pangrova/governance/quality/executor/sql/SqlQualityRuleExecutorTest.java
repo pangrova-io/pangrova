@@ -43,6 +43,7 @@ class SqlQualityRuleExecutorTest {
         assertThat(result.measurement().sources()).isEqualTo(SOURCES);
         assertThat(result.measurement().definitionSha256()).matches("[a-f0-9]{64}");
         assertThat(result.measurement().includesAppend()).isFalse();
+        assertThat(calls).extracting(QualityReadRequest::ruleId).containsExactly(rule.ruleId(), rule.ruleId());
         assertThat(calls.get(0).sources()).isEmpty();
         assertThat(calls.get(1).sources()).isEqualTo(SOURCES);
         assertThat(calls).hasSize(2).allSatisfy(request -> {

@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.governance;
+package org.pangrova.server.coordinator.governance;
 
 import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.governance.api.exception.GovernanceQueryException;
@@ -36,7 +36,8 @@ class QualityPredicateSqlIntegrationTest extends ContainerTestBase {
             statement.execute("CREATE TABLE " + schema + ".rows (id BIGINT, amount BIGINT)");
             statement.execute("INSERT INTO " + schema + ".rows VALUES (1, 1), (2, -1), (3, 0), (4, NULL)");
             var samples = new ArrayList<List<String>>();
-            var executor = new SqlQualityRuleExecutor((request, identity) -> executeSql(connection, QualityReadSql.render(request), samples));
+            var executor = new SqlQualityRuleExecutor((request, identity) ->
+                    executeSql(connection, QualityReadSql.render(request), samples));
             var now = Instant.now();
             var rule = new DataQualityRule(1, "positive_amount", connection.getCatalog(), schema,
                     "rows", "amount > 0", Severity.WARNING, "must be positive", true, null, now, now,

@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.governance;
+package org.pangrova.server.coordinator.governance;
 
 import org.pangrova.governance.api.enums.QualityQueryType;
 import org.pangrova.governance.api.quality.DataQualityRule;
@@ -201,7 +201,8 @@ class QualityReadSqlIntegrationTest extends ContainerTestBase {
     }
 
     private static QualityReadRequest request(String expression, QualityQueryType type) {
-        return new QualityReadRequest("catalog", "schema", "test_table", TABLE_ID, expression, type, java.util.Map.of());
+        return new QualityReadRequest(17L, "catalog", "schema", "test_table", TABLE_ID,
+                expression, type, java.util.Map.of());
     }
 
     private static void executeSql(String sql) throws SQLException {

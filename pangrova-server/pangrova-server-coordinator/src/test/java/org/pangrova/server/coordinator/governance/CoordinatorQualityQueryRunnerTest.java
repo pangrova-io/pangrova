@@ -216,9 +216,15 @@ class CoordinatorQualityQueryRunnerTest {
             assertThatThrownBy(() -> CoordinatorQualityQueryRunner.requireScheduledRead(original, id, sql, changed))
                     .isInstanceOf(IllegalArgumentException.class);
         }
-        var replacement = new QualityReadRequest(request.catalog(), request.schema(), request.table(),
+        var otherRule = new QualityReadRequest(request.ruleId() + 1, request.catalog(), request.schema(),
+                request.table(), request.tableId(), request.expression(), request.type(), request.sources());
+        assertThat(ScheduledQualityFingerprint.of(term, otherRule, sql, session)).isNotEqualTo(raw);
+        assertThatThrownBy(() -> new QualityReadRequest(0, request.catalog(), request.schema(), request.table(),
+                request.tableId(), request.expression(), request.type(), request.sources()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var replacement = new QualityReadRequest(17L, request.catalog(), request.schema(), request.table(),
                 new UUID(0, 2), request.expression(), request.type(), request.sources());
-        var changedSource = new QualityReadRequest(request.catalog(), request.schema(), request.table(),
+        var changedSource = new QualityReadRequest(17L, request.catalog(), request.schema(), request.table(),
                 TABLE_ID, request.expression(), request.type(),
                 Map.of("catalog.schema.orders", new SourceSnapshot("paimon", "71")));
         assertThat(ScheduledQualityFingerprint.of(term, replacement, sql, session)).isNotEqualTo(raw);
@@ -296,7 +302,7 @@ class CoordinatorQualityQueryRunnerTest {
         for (var sources : List.of(Map.<String, SourceSnapshot>of(),
                 Map.of("catalog.schema.orders", new SourceSnapshot("iceberg", "current")),
                 Map.of("catalog.schema.other", new SourceSnapshot("iceberg", "71")))) {
-            var sample = new QualityReadRequest("catalog", "schema", "orders", TABLE_ID, "amount > 0",
+            var sample = new QualityReadRequest(17L, "catalog", "schema", "orders", TABLE_ID, "amount > 0",
                     QualityQueryType.SAMPLES, sources);
             assertThatThrownBy(() -> runner.execute(sample, new QualityExecutionIdentity("quality-user", TENANT)))
                     .isInstanceOf(GovernanceQueryException.class);
@@ -427,7 +433,7 @@ class CoordinatorQualityQueryRunnerTest {
     }
 
     private static QualityReadRequest request(String expression, QualityQueryType type) {
-        return new QualityReadRequest("catalog", "schema", "orders", TABLE_ID, expression, type,
+        return new QualityReadRequest(17L, "catalog", "schema", "orders", TABLE_ID, expression, type,
                 type == QualityQueryType.SAMPLES ? SOURCES : Map.of());
     }
 

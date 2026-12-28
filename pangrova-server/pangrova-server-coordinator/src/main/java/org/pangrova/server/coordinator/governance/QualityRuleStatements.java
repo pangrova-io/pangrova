@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.governance;
 
-import org.pangrova.governance.api.enums.QualityQueryType;
 import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.governance.api.quality.QualityReadRequest;
 import org.pangrova.parser.api.ast.statement.DataQualityStatement;
@@ -30,8 +29,8 @@ public final class QualityRuleStatements {
     public static String expression(DataQualityStatement.Create statement, String catalog,
             String schema, String table, UUID tableId) {
         String expression = new AstPrinter().print(statement.predicate());
-        QualityReadSql.render(new QualityReadRequest(catalog, schema, table,
-                tableId, expression, QualityQueryType.COUNTS, Map.of()));
+        QualityReadRequest.requireTarget(catalog, schema, table, tableId);
+        QualityReadSql.validateDefinition(catalog, schema, table, expression);
         return expression;
     }
 

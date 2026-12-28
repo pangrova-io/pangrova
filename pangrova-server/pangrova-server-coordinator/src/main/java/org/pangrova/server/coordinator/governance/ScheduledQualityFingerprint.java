@@ -16,12 +16,13 @@ final class ScheduledQualityFingerprint {
 
     static String of(ScheduledQualityTerm term, QualityReadRequest request, String sql, QuerySession session) {
         MessageDigest digest = Sha256Digests.sha256();
-        field(digest, "pangrova-scheduled-quality-read-v1");
+        field(digest, "pangrova-scheduled-quality-read-v2");
         field(digest, term.holder());
         field(digest, Long.toString(term.epoch()));
         field(digest, session.queryId());
         field(digest, session.tenantId());
         field(digest, session.userIdentity().principal());
+        field(digest, Long.toString(request.ruleId()));
         field(digest, request.catalog());
         field(digest, request.schema());
         field(digest, request.table());

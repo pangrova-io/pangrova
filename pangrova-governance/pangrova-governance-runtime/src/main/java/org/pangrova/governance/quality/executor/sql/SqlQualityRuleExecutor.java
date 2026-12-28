@@ -110,8 +110,8 @@ public final class SqlQualityRuleExecutor implements QualityRuleExecutor {
 
     private static QualityReadRequest request(DataQualityRule rule, QualityQueryType type,
             Map<String, SourceSnapshot> sources) {
-        return new QualityReadRequest(rule.catalogName(), rule.schemaName(), rule.tableName(), rule.tableId(),
-                rule.checkExpression(), type, sources);
+        return new QualityReadRequest(rule.ruleId(), rule.catalogName(), rule.schemaName(), rule.tableName(),
+                rule.tableId(), rule.checkExpression(), type, sources);
     }
 
     private String buildErrorMessage(DataQualityRule rule, QualityQueryResult result,

@@ -18,7 +18,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class QualityReadSnapshotsTest {
-    private static final QualityReadRequest COUNT = new QualityReadRequest("Catalog", "schema", "a.b",
+    private static final QualityReadRequest COUNT = new QualityReadRequest(17L, "Catalog", "schema", "a.b",
             UUID.randomUUID(), "id > 0", QualityQueryType.COUNTS, Map.of());
     private static final Dataset TARGET = new Dataset("pangrova", "Catalog.schema.a.b", List.of(),
             new SourceSnapshot("iceberg", "19"));
@@ -28,7 +28,7 @@ class QualityReadSnapshotsTest {
     @Test
     void canonicalSelectorsRetainQuotedTargetAndAllAdditionalInputVersions() {
         var revisions = QualityReadSnapshots.observed("query", COUNT, completed(TARGET, OTHER));
-        var request = new QualityReadRequest(COUNT.catalog(), COUNT.schema(), COUNT.table(), COUNT.tableId(),
+        var request = new QualityReadRequest(17L, COUNT.catalog(), COUNT.schema(), COUNT.table(), COUNT.tableId(),
                 COUNT.expression(), QualityQueryType.SAMPLES, revisions);
         assertThat(QualityReadSnapshots.selectors(request))
                 .containsExactlyInAnyOrderEntriesOf(Map.of("catalog.schema.\"a.b\"", 19L, "aux.schema.lookup", 24L));

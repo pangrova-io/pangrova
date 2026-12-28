@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.governance;
+package org.pangrova.server.coordinator.governance;
 
 import org.testcontainers.containers.PostgreSQLContainer;
 

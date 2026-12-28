@@ -507,6 +507,11 @@ the caller can release the child. This reservation alone grants no table
 access. The dedicated QUERY endpoint supports rule management only. It does
 not yet execute checks or scheduled evaluations.
 
+Count and sample reads carry the positive ID of the persisted rule. Scheduled
+admission includes that ID in the original read fingerprint. Recreating a
+rule with identical SQL against the same table produces a distinct identity.
+CREATE validates the predicate before a rule ID exists.
+
 When the committed read passes, the write gate also checks a provable literal
 append. An eligible INSERT has one elected connector PageSink task, one closed
 output manifest and a source-free literal input. The coordinator verifies the
