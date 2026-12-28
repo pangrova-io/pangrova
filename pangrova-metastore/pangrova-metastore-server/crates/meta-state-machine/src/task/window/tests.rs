@@ -225,13 +225,11 @@ fn sparse_slot_preserves_lease_expiry_and_requires_drain_before_quota_release() 
                 batch
                     .compare(Family::State, &slot.key, slot.old.as_deref())
                     .unwrap();
-                batch
-                    .put(
-                        Family::State,
-                        &slot.key,
-                        &slot.new.encode(revision).unwrap(),
-                    )
-                    .unwrap();
+                if let Some(new) = slot.new {
+                    batch
+                        .put(Family::State, &slot.key, &new.encode(revision).unwrap())
+                        .unwrap();
+                }
             }
             assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
             Ok((

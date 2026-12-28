@@ -411,3 +411,385 @@ async fn positive_queue_and_daily_limits_are_not_concurrent_slot_counts() {
         .await;
     assert!(granted(&retired).2);
 }
+
+#[tokio::test]
+async fn failed_drained_attempt_closes_only_the_window_and_preserves_the_original_report() {
+    use meta_protocol::task::window::task_window_slot_key;
+
+    let fixture = Fixture::new();
+    let (db, sm, mut f) = fixture.qualified().await;
+    let grant = f
+        .operation(&db, &sm, b"grant", "query-a", request("tenant-a"), 4, 90)
+        .await;
+    let (anchor, old, _) = granted(&grant);
+    let owner = owner_fence(&anchor);
+    let id = open_window(&mut f, &db, &sm, &owner, "query-a", "win", 1, 1, 4, 10, 5).await;
+    let attempt = [37; 16];
+    let reserve = reserve_action(
+        &owner,
+        0,
+        TaskWindowSinkContract::ExternalWrites,
+        attempt,
+        3,
+    );
+    receipt(submit(&mut f, &db, &sm, b"reserve", id.clone(), reserve, 6, 90).await);
+    let dispatch = dispatch_action(&owner, 0, 1, attempt);
+    receipt(submit(&mut f, &db, &sm, b"dispatch", id.clone(), dispatch, 7, 90).await);
+    let failure = complete_action(
+        &id,
+        &owner,
+        0,
+        1,
+        attempt,
+        TaskWindowOutcome::Failed,
+        vec![],
+        TaskWindowDrainState::Drained,
+        None,
+        Some(manifest("task-window/failure")),
+    );
+    let completed = receipt(
+        submit(
+            &mut f,
+            &db,
+            &sm,
+            b"failed",
+            id.clone(),
+            failure.clone(),
+            8,
+            90,
+        )
+        .await,
+    );
+    assert_eq!(completed.state, TaskWindowState::Open);
+    assert_eq!(completed.credits_used, 0);
+    assert!(!completed.released);
+    let key = task_window_slot_key(generation(&db), &id, 0).unwrap();
+    let raw = db.read(Family::State, &key).unwrap().unwrap();
+    let held = budget_from_db(&db);
+    assert_eq!(held.task_window_credits, 4);
+    assert_eq!(held.released_task_records, 0);
+
+    // Neither expiry nor an unbound cancellation authorizes retirement.
+    let close = |attempt_id, request_checksum, cancel_window, proof: Option<[u8; 32]>| {
+        TaskWindowAction::Cancel {
+            owner_fence: owner.clone(),
+            slot_index: 0,
+            attempt_number: 1,
+            attempt_id,
+            request_checksum,
+            cancel_window,
+            proven_drain: proof.is_some(),
+            drain_proof_sha256: proof,
+        }
+    };
+    let TaskWindowAction::Complete { report_sha256, .. } = &failure else {
+        unreachable!()
+    };
+    let proof = Some(*report_sha256);
+    let checksum = super::request(0);
+    for (op, action, reason) in [
+        (
+            "foreign",
+            close([41; 16], checksum, true, proof),
+            TaskWindowRejection::StaleAttempt,
+        ),
+        (
+            "changed",
+            close(attempt, [42; 32], true, proof),
+            TaskWindowRejection::Conflict,
+        ),
+        (
+            "duplicate",
+            close(attempt, checksum, false, proof),
+            TaskWindowRejection::Conflict,
+        ),
+        (
+            "changed-proof",
+            close(attempt, checksum, true, Some([99; 32])),
+            TaskWindowRejection::Conflict,
+        ),
+        (
+            "unproven",
+            close(attempt, checksum, true, None),
+            TaskWindowRejection::Conflict,
+        ),
+    ] {
+        let response = submit(&mut f, &db, &sm, op.as_bytes(), id.clone(), action, 11, 90).await;
+        assert_eq!(rejected(response), reason);
+        assert_eq!(budget_from_db(&db), held);
+        assert_eq!(db.read(Family::State, &key).unwrap().unwrap(), raw);
+        assert!(!ready(&db, &f, "query-a", 11));
+    }
+
+    let cancel = close(attempt, checksum, true, proof);
+    let result = receipt(
+        submit(
+            &mut f,
+            &db,
+            &sm,
+            b"close",
+            id.clone(),
+            cancel.clone(),
+            12,
+            90,
+        )
+        .await,
+    );
+    assert_eq!(result.state, TaskWindowState::Cancelled);
+    assert!(result.released);
+    assert_eq!(result.credits_used, 0);
+    assert_eq!(result.coverage, TaskWindowCoverage::EMPTY);
+    let budget = budget_from_db(&db);
+    assert_eq!(
+        (
+            budget.task_windows,
+            budget.task_window_slots,
+            budget.task_window_credits
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(budget.released_task_records, 2);
+    assert_eq!(budget.bytes, held.bytes);
+    assert_eq!(db.read(Family::State, &key).unwrap().unwrap(), raw);
+    sm.qualification_records().await.unwrap();
+
+    drop(sm);
+    drop(db);
+    let (db, sm) = fixture.reopen().await;
+    let sm = sm.unwrap();
+    assert_eq!(
+        receipt(
+            submit(
+                &mut f,
+                &db,
+                &sm,
+                b"close",
+                id.clone(),
+                cancel.clone(),
+                13,
+                90
+            )
+            .await
+        ),
+        result
+    );
+    assert_eq!(
+        receipt(submit(&mut f, &db, &sm, b"failed", id.clone(), failure, 13, 90).await),
+        completed
+    );
+    let changed = close(attempt, checksum, true, Some([99; 32]));
+    assert_eq!(
+        rejected(submit(&mut f, &db, &sm, b"close", id.clone(), changed, 13, 90).await),
+        TaskWindowRejection::Conflict
+    );
+    assert_eq!(
+        rejected(submit(&mut f, &db, &sm, b"again", id, cancel, 13, 90).await),
+        TaskWindowRejection::WindowClosed
+    );
+    assert_eq!(budget_from_db(&db), budget);
+    assert_eq!(db.read(Family::State, &key).unwrap().unwrap(), raw);
+    assert!(ready(&db, &f, "query-a", 13));
+    let done = f
+        .operation(
+            &db,
+            &sm,
+            b"retire",
+            "query-a",
+            ExecutionAction::Retire { old },
+            14,
+            90,
+        )
+        .await;
+    assert!(granted(&done).2);
+    let next = f
+        .operation(&db, &sm, b"next", "query-b", request("tenant-a"), 15, 90)
+        .await;
+    assert!(!granted(&next).2);
+    sm.qualification_records().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_drained_attempt_cannot_close_over_other_work_or_rewrite_success() {
+    use meta_protocol::task::window::task_window_slot_key;
+
+    let fixture = Fixture::new();
+    let (db, sm, mut f) = fixture.qualified().await;
+    let grant = f
+        .operation(&db, &sm, b"grant", "query-a", request("tenant-a"), 4, 90)
+        .await;
+    let (anchor, _, _) = granted(&grant);
+    let owner = owner_fence(&anchor);
+    let id = open_window(&mut f, &db, &sm, &owner, "query-a", "win", 2, 2, 4, 10, 5).await;
+    for slot in 0..2 {
+        let attempt = [37 + slot as u8; 16];
+        let reserve = reserve_action(
+            &owner,
+            slot,
+            TaskWindowSinkContract::ExternalWrites,
+            attempt,
+            2,
+        );
+        receipt(
+            submit(
+                &mut f,
+                &db,
+                &sm,
+                format!("reserve-{slot}").as_bytes(),
+                id.clone(),
+                reserve,
+                7,
+                90,
+            )
+            .await,
+        );
+        let dispatch = dispatch_action(&owner, slot, 1, attempt);
+        receipt(
+            submit(
+                &mut f,
+                &db,
+                &sm,
+                format!("dispatch-{slot}").as_bytes(),
+                id.clone(),
+                dispatch,
+                7,
+                90,
+            )
+            .await,
+        );
+    }
+    let failure = complete_action(
+        &id,
+        &owner,
+        1,
+        1,
+        [38; 16],
+        TaskWindowOutcome::Failed,
+        vec![],
+        TaskWindowDrainState::Drained,
+        None,
+        None,
+    );
+    let TaskWindowAction::Complete { report_sha256, .. } = failure else {
+        unreachable!()
+    };
+    let failed = receipt(submit(&mut f, &db, &sm, b"failed", id.clone(), failure, 8, 90).await);
+    assert_eq!(failed.credits_used, 2);
+    let close = TaskWindowAction::Cancel {
+        owner_fence: owner.clone(),
+        slot_index: 1,
+        attempt_number: 1,
+        attempt_id: [38; 16],
+        request_checksum: super::request(1),
+        cancel_window: true,
+        proven_drain: true,
+        drain_proof_sha256: Some(report_sha256),
+    };
+    assert_eq!(
+        rejected(
+            submit(
+                &mut f,
+                &db,
+                &sm,
+                b"too-early",
+                id.clone(),
+                close.clone(),
+                11,
+                90
+            )
+            .await
+        ),
+        TaskWindowRejection::DrainUnproven
+    );
+    assert_eq!(budget_from_db(&db).task_window_credits, 4);
+    assert_eq!(root_from_db(&db, &id).credits_used, 2);
+    assert!(!ready(&db, &f, "query-a", 11));
+
+    let success = complete_action(
+        &id,
+        &owner,
+        0,
+        1,
+        [37; 16],
+        TaskWindowOutcome::Finished,
+        interval(0, 0),
+        TaskWindowDrainState::Draining,
+        Some(1),
+        Some(manifest("task-window/output")),
+    );
+    let TaskWindowAction::Complete {
+        report_sha256: initial_report,
+        ..
+    } = success
+    else {
+        unreachable!()
+    };
+    let done = receipt(submit(&mut f, &db, &sm, b"success", id.clone(), success, 12, 90).await);
+    assert_eq!(done.state, TaskWindowState::Open);
+    assert_eq!(done.confirmed_frontier, 1);
+    assert_eq!(done.credits_used, 2);
+    // A later drain settles the credit, but does not change the originally
+    // committed report's digest. The report itself never attested drain.
+    let settle = |cancel_window, proof| TaskWindowAction::Cancel {
+        owner_fence: owner.clone(),
+        slot_index: 0,
+        attempt_number: 1,
+        attempt_id: [37; 16],
+        request_checksum: super::request(0),
+        cancel_window,
+        proven_drain: true,
+        drain_proof_sha256: Some(proof),
+    };
+    let settled = receipt(
+        submit(
+            &mut f,
+            &db,
+            &sm,
+            b"settle",
+            id.clone(),
+            settle(false, [47; 32]),
+            12,
+            90,
+        )
+        .await,
+    );
+    assert_eq!(settled.credits_used, 0);
+    assert!(!settled.released);
+    for (key, proof) in [
+        ("old-report", initial_report),
+        ("borrowed", report_sha256),
+        ("independent", [47; 32]),
+    ] {
+        let attempt = settle(true, proof);
+        let denied = submit(
+            &mut f,
+            &db,
+            &sm,
+            key.as_bytes(),
+            id.clone(),
+            attempt,
+            12,
+            90,
+        )
+        .await;
+        assert_eq!(rejected(denied), TaskWindowRejection::Conflict);
+        assert!(!ready(&db, &f, "query-a", 12));
+    }
+    let rows = || {
+        [0, 1].map(|n| {
+            let key = task_window_slot_key(generation(&db), &id, n).unwrap();
+            db.read(Family::State, &key).unwrap().unwrap()
+        })
+    };
+    let before = rows();
+    let closed = receipt(submit(&mut f, &db, &sm, b"close", id.clone(), close, 13, 90).await);
+    assert!(closed.released);
+    assert_eq!(closed.state, TaskWindowState::Cancelled);
+    assert_eq!(closed.coverage, done.coverage);
+    assert_eq!(closed.confirmed_frontier, done.confirmed_frontier);
+    assert_eq!(rows(), before);
+    let budget = budget_from_db(&db);
+    assert_eq!(budget.task_window_credits, 0);
+    assert_eq!(budget.released_task_records, 3);
+    assert!(ready(&db, &f, "query-a", 13));
+    sm.qualification_records().await.unwrap();
+}

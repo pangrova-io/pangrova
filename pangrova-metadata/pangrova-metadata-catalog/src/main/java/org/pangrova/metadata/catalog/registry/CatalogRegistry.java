@@ -442,12 +442,12 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
     }
 
     @Override
-    void onHandleOpening(CatalogHandle handle) {
+    synchronized void onHandleOpening(CatalogHandle handle) {
         if (commitSubscription != null) commitSubscription.attach(handle);
     }
 
     @Override
-    void onHandleRetired(CatalogHandle handle) {
+    synchronized void onHandleRetired(CatalogHandle handle) {
         if (commitSubscription != null) commitSubscription.attached.remove(handle);
     }
 

@@ -136,6 +136,15 @@ pub(super) fn finish(
             let Some(attempt) = select(&mut slot.attempts, *attempt_number, *attempt_id) else {
                 return Ok(Err(Reject::StaleAttempt));
             };
+            let cancelled = Outcome::Cancelled {
+                owner_fence: owner_fence.clone(),
+                slot_index: *slot_index,
+                attempt_number: *attempt_number,
+                attempt_id: *attempt_id,
+                request_checksum: *request_checksum,
+                cancel_window: *cancel_window,
+                proven_drain: *proven_drain,
+            };
             match attempt.state {
                 State::Reserved => {
                     if *request_checksum != [0; 32] {
@@ -143,15 +152,42 @@ pub(super) fn finish(
                     }
                 }
                 State::Dispatched | State::Superseded | State::Completed => {
-                    if attempt.credit_released {
+                    if attempt.credit_released
+                        && (attempt.state != State::Completed || !*cancel_window || !*proven_drain)
+                    {
                         return Ok(Err(Reject::Conflict));
                     }
                     let dispatch = attempt
                         .dispatch
                         .as_ref()
-                        .ok_or_else(|| err("outstanding attempt lacks dispatch binding"))?;
+                        .ok_or_else(|| err("issued attempt lacks dispatch binding"))?;
                     if dispatch.request_checksum != *request_checksum {
                         return Ok(Err(Reject::Conflict));
+                    }
+                    if attempt.credit_released {
+                        // This action closes the window only. Bind it to a report that
+                        // originally proved drain, never to a later custody update.
+                        let terminal = attempt
+                            .terminal
+                            .as_ref()
+                            .ok_or_else(|| err("completed attempt lacks terminal"))?;
+                        let original = completion_report_digest(
+                            &root.identity,
+                            *slot_index,
+                            *attempt_number,
+                            *attempt_id,
+                            *request_checksum,
+                            &slot.task_id,
+                            terminal,
+                        )
+                        .map_err(err)?;
+                        if terminal.drain_state != TaskWindowDrainState::Drained
+                            || original != terminal.report_sha256
+                            || *drain_proof_sha256 != Some(original)
+                        {
+                            return Ok(Err(Reject::Conflict));
+                        }
+                        return Ok(Ok(cancelled));
                     }
                     if !*proven_drain || drain_proof_sha256.is_none() {
                         return Ok(Err(Reject::DrainUnproven));
@@ -182,15 +218,7 @@ pub(super) fn finish(
             }
             release(root, attempt.credit_cost)?;
             attempt.credit_released = true;
-            Ok(Ok(Outcome::Cancelled {
-                owner_fence: owner_fence.clone(),
-                slot_index: *slot_index,
-                attempt_number: *attempt_number,
-                attempt_id: *attempt_id,
-                request_checksum: *request_checksum,
-                cancel_window: *cancel_window,
-                proven_drain: *proven_drain,
-            }))
+            Ok(Ok(cancelled))
         }
         _ => Err(err("unexpected task window custody action")),
     }

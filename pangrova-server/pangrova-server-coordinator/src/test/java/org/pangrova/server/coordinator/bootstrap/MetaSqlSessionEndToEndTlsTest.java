@@ -959,6 +959,12 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertThat(retained).isEqualTo(accepted.acceptance());
             assertThat(retained.receipt().queryId()).isEqualTo(queryId).isNotEqualTo(retryId);
 
+            var original = fixture.state.currentFence;
+            fixture.state.currentFence = original.toBuilder()
+                    .setIdentity(original.getIdentity().toBuilder().setIncarnation("restarted")).build();
+            assertThatThrownBy(retry::retained).isInstanceOf(QueryRejectedException.class)
+                    .hasMessageContaining("Original Meta query owner is unavailable");
+
             var changed = ordinaryRequest(fixture, "SELECT 2");
             String changedId = UUID.randomUUID().toString();
             var changedProof = proof(issuer, fixture.authentication, changedId, changed.requestFingerprint());

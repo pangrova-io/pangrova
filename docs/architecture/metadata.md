@@ -870,6 +870,14 @@ checksum and independently obtained drain evidence to release the hold.
 A caller must retain the original evidence. The service checks the proof
 digest's presence and encoding and does not inspect the Worker process.
 
+If a failed task reported that it had already drained, its credit has
+already been returned. To close an open window in this case, submit Cancel
+for that exact attempt with the original request checksum, set both
+`cancel_window` and `proven_drain`, and supply the original completion
+report digest. All attempts must have proven drain. This closes the window
+without changing the stored report or returning the same credit twice.
+A later drain update cannot serve as the original report.
+
 A window covers between one and 64 slots. Completion requires exactly the
 declared slots. Empty windows, excess coverage bits and out-of-range widths
 cannot signal completion. Each slot retains at most four attempts. Replacing

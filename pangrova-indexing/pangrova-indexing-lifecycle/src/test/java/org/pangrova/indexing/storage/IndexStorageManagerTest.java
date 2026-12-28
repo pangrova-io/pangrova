@@ -10,6 +10,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.connector.api.index.predicate.EqualTo;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.iceberg.IcebergConnector;
 import org.pangrova.indexing.api.data.hash.HashIndexData;
 import org.pangrova.indexing.api.enums.IndexType;
@@ -24,6 +26,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.LongStream;
 import java.util.zip.CRC32;
@@ -89,9 +92,7 @@ class IndexStorageManagerTest {
         var connector = new IcebergConnector("index",
                 new HadoopCatalog(configuration, directory.resolve("warehouse").toString()), io, Set.of());
         try {
-            var scoped = org.pangrova.metadata.connector.DefaultConnectorSession.fromSessionContext(
-                    new org.pangrova.metadata.api.session.MetadataSessionContext("index-test", "index", "db",
-                            "UTC", "en", Map.of(), "test-tenant", "", "index-storage-test"));
+            var scoped = new IndexStorageSession();
             var support = connector.getMetadata(scoped).getScopedIndexSupport(scoped).orElseThrow();
             try (var writer = support.getFileSystemAccessor().orElseThrow()) {
                 var receipt = storage.writeIndex(writer, path, prepared);
@@ -121,6 +122,33 @@ class IndexStorageManagerTest {
             }
         } finally {
             connector.shutdown();
+        }
+    }
+
+    private static final class IndexStorageSession implements ConnectorSession {
+        @Override
+        public String getUser() {
+            return "index-test";
+        }
+
+        @Override
+        public Optional<String> getCatalog() {
+            return Optional.of("index");
+        }
+
+        @Override
+        public Optional<String> getSchema() {
+            return Optional.of("db");
+        }
+
+        @Override
+        public Map<String, String> getProperties() {
+            return Map.of("tenant_id", "test-tenant", "timezone", "UTC", "locale", "en");
+        }
+
+        @Override
+        public Optional<ConnectorQueryAuthority> getQueryAuthority() {
+            return Optional.empty();
         }
     }
 }

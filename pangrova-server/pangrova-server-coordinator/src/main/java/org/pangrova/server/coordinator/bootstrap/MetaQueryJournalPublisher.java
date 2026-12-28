@@ -406,7 +406,10 @@ final class MetaQueryJournalPublisher {
                         || !record.assignmentStatementSha256().equals(assignment)) {
                     throw new IdempotencyConflictException();
                 }
-                var endpoint = replayOwner(record.owner(), deadline, workflow);
+                var endpoint = replayOwner(record.owner(), deadline, workflow)
+                        .orElseThrow(() -> sessionSql.isEmpty()
+                                ? new QueryRejectedException("Original Meta query owner is unavailable")
+                                : new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
                 accepted.requireLive(workflow);
                 var receipt = new QuerySubmissionResult(record.owner().queryId(), QueryState.QUEUED,
                         ResultDisposition.PENDING, null, List.of(), null, endpoint);
@@ -473,7 +476,8 @@ final class MetaQueryJournalPublisher {
 
     // The retained owner has no HTTP coordinates. The enrollment RPC proves the selected
     // channel's own process only. Never borrow the submitter's endpoint or routing ticket.
-    private QueryOwnerEndpoint replayOwner(HistoricalOwner original, Instant deadline, MetaCallDeadline workflow) {
+    private Optional<QueryOwnerEndpoint> replayOwner(HistoricalOwner original, Instant deadline,
+            MetaCallDeadline workflow) {
         var process = authorities.process();
         try {
             var fence = process.currentProcessFence();
@@ -481,7 +485,7 @@ final class MetaQueryJournalPublisher {
             if (!fence.hasGeneration() || fence.getGeneration() == 0 || !fence.hasToken() || fence.getToken() <= 0
                     || !original.coordinatorId().equals(identity.getCoordinatorId())
                     || !original.coordinatorIncarnation().equals(identity.getIncarnation())) {
-                throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+                return Optional.empty();
             }
             Instant remaining = Instant.now().plusNanos(workflow.remainingNanos()).truncatedTo(ChronoUnit.MICROS);
             var selected = process.readEnrollment(remaining.isBefore(deadline) ? remaining : deadline);
@@ -490,19 +494,19 @@ final class MetaQueryJournalPublisher {
                     || selected.getEnrollmentRevision() != original.originalEnrollmentRevision()
                     || !original.originalCertificateSha256().equals(
                             HexFormat.of().formatHex(selected.getCertificateSha256().toByteArray()))) {
-                throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+                return Optional.empty();
             }
             var endpoint = authorities.readyOwner().get();
             if (endpoint == null || endpoint.routeTicket() != null
                     || !endpoint.coordinatorId().equals(identity.getCoordinatorId())
                     || !endpoint.incarnation().equals(identity.getIncarnation())
                     || !fence.equals(process.currentProcessFence())) {
-                throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+                return Optional.empty();
             }
             authorities.requireReady().run();
-            return endpoint;
+            return Optional.of(endpoint);
         } catch (IllegalStateException unavailable) {
-            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+            return Optional.empty();
         }
     }
 

@@ -706,9 +706,12 @@ handle. The submit receipt contains `owner_endpoint` with `coordinator_id`,
 `incarnation`, `host`, and the bound HTTP `port`. An idempotent replay returns
 the original receipt and owner. For a Meta foreground query, the
 Coordinator can return an owner address only while the original process
-can prove its current registration. A different process returns an
-unavailable result. Retain the original key and query ID. A new key
-would request a different execution.
+can prove its current registration. If a matching ordinary submission
+without a SQL session reaches a different process, the Coordinator returns
+HTTP 503 with `COORDINATOR-0002`. It does not start another execution or
+issue a replacement owner address. Keep the original key and query ID.
+If you saved the signed route ticket, use it for receipt recovery. A new
+key would request a different execution.
 
 The SDK sends status and cancellation to that
 origin when it matches an endpoint configured for the client. It uses the

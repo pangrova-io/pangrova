@@ -172,13 +172,18 @@ pub(crate) fn stage(
         .as_ref()
         .map_or(Ok(0), |raw| byte_count(&prepared.root_key, raw))?;
     let mut new_bytes = byte_count(&prepared.root_key, &root_value)?;
-    let slot_write = if let Some(slot) = prepared.slot {
-        let value = slot.new.encode(revision).map_err(err)?;
-        if let Some(old) = &slot.old {
-            old_bytes = sum(old_bytes, byte_count(&slot.key, old)?)?;
+    let slot_write = if let Some(transition::SlotWrite {
+        key,
+        old,
+        new: Some(new),
+    }) = &prepared.slot
+    {
+        let value = new.encode(revision).map_err(err)?;
+        if let Some(old) = old {
+            old_bytes = sum(old_bytes, byte_count(key, old)?)?;
         }
-        new_bytes = sum(new_bytes, byte_count(&slot.key, &value)?)?;
-        Some((slot.key, slot.old, value))
+        new_bytes = sum(new_bytes, byte_count(key, &value)?)?;
+        Some((key, value))
     } else {
         None
     };
@@ -245,16 +250,16 @@ pub(crate) fn stage(
         .compare(Family::Auxiliary, &receipt_key, None)
         .map_err(err)?;
 
-    if let Some((key, old, _)) = &slot_write {
+    if let Some(slot) = &prepared.slot {
         batch
-            .compare(Family::State, key, old.as_deref())
+            .compare(Family::State, &slot.key, slot.old.as_deref())
             .map_err(err)?;
     }
     batch
         .put(Family::State, &prepared.root_key, &root_value)
         .map_err(err)?;
-    if let Some((key, _, value)) = &slot_write {
-        batch.put(Family::State, key, value).map_err(err)?;
+    if let Some((key, value)) = slot_write {
+        batch.put(Family::State, key, &value).map_err(err)?;
     }
     batch
         .put(

@@ -33,7 +33,7 @@ pub(super) struct Prepared {
 pub(super) struct SlotWrite {
     pub(super) key: Vec<u8>,
     pub(super) old: Option<Vec<u8>>,
-    pub(super) new: TaskWindowSlot,
+    pub(super) new: Option<TaskWindowSlot>,
 }
 
 fn delta(value: u64) -> io::Result<i64> {
@@ -207,6 +207,16 @@ fn plan_existing(g: u64, window: LoadedWindow, action: &TaskWindowAction) -> Pla
         return Ok(Err(TaskWindowRejection::WindowClosed));
     }
     let was_released = root.released;
+    let cancelling = matches!(
+        action,
+        TaskWindowAction::Cancel {
+            cancel_window: true,
+            ..
+        }
+    );
+    // With no outstanding credit a successful Cancel can only close the
+    // root. It must still prove custody and compare the original report.
+    let close_only = cancelling && root.credits_used == 0;
     let (position, key, old, outcome) = match action {
         TaskWindowAction::Reserve {
             owner_fence,
@@ -291,13 +301,6 @@ fn plan_existing(g: u64, window: LoadedWindow, action: &TaskWindowAction) -> Pla
                 Ok(outcome) => outcome,
                 Err(reason) => return Ok(Err(reason)),
             };
-            let cancelling = matches!(
-                action,
-                TaskWindowAction::Cancel {
-                    cancel_window: true,
-                    ..
-                }
-            );
             if cancelling || root.state == TaskWindowState::Complete {
                 let all_custody = slots
                     .iter()
@@ -323,7 +326,7 @@ fn plan_existing(g: u64, window: LoadedWindow, action: &TaskWindowAction) -> Pla
         slot: Some(SlotWrite {
             key,
             old,
-            new: slots.swap_remove(position),
+            new: (!close_only).then(|| slots.swap_remove(position)),
         }),
         outcome,
         windows_delta: if released { -1 } else { 0 },
