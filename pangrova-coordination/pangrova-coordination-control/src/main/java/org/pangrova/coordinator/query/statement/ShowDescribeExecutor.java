@@ -103,20 +103,16 @@ public final class ShowDescribeExecutor {
         ConnectorMetadata metadata = ConnectorTableLookup.getMetadata(
                 catalogRegistry, catalog, session);
         List<String> schemas = metadata.listSchemaNames(session);
-        schemas = schemas.stream()
-                .filter(s -> !InternalNamespace.isReservedSchema(s))
-                .toList();
-        if (authority != null) {
-            schemas = schemas.stream()
-                    .filter(s -> authority.canAccessSchema(catalog, s))
-                    .toList();
-        } else if (accessControl != null && user != null) {
-            schemas = schemas.stream()
-                    .filter(s -> canAccessSchema(user, catalog, s))
-                    .toList();
-        }
-        var rows = schemas.stream().map(s -> TypedRow.builder().putString("schema_name", s).build()).toList();
+        var rows = schemaRows(schemas, schema -> authority != null
+                ? authority.canAccessSchema(catalog, schema)
+                : accessControl == null || user == null || canAccessSchema(user, catalog, schema));
         return checkedRows(authority, catalog, context.tenantId(), rows);
+    }
+
+    /** Keep connector order and omit internal names before applying per-schema visibility. */
+    public static List<TypedRow> schemaRows(List<String> schemas, java.util.function.Predicate<String> visible) {
+        return schemas.stream().filter(name -> !InternalNamespace.isReservedSchema(name)).filter(visible)
+                .map(name -> TypedRow.builder().putString("schema_name", name).build()).toList();
     }
 
     private boolean canAccessSchema(UserIdentity user, String catalog, String schema) {

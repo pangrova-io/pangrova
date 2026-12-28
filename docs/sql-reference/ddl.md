@@ -96,6 +96,17 @@ SHOW SCHEMAS;
 SHOW SCHEMAS IN prod;
 ```
 
+The dedicated Meta QUERY endpoint lists schemas in an active Meta-managed
+Iceberg catalog. Use `IN` or `FROM` to select the catalog. An unqualified
+request uses `default`. The result has one column, `schema_name`, in ascending
+UTF-8 byte order.
+
+The caller needs `SHOW_SCHEMAS` on the catalog. Each returned schema must
+also be allowed for the tenant and covered by a `SELECT` grant for the
+schema or a broader scope. A grant on a single table does not qualify.
+A permitted request can return zero names. Missing authorization or an
+unavailable metadata service fails the request.
+
 ---
 
 ## Table DDL

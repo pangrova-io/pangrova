@@ -14,6 +14,7 @@ import org.pangrova.protocol.meta.v1.ManagedIcebergCatalogObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergProperty;
 import org.pangrova.protocol.meta.v1.ManagedIcebergTableObservation;
+import org.pangrova.protocol.meta.v1.ManagedIcebergVisibleNamespaces;
 import org.pangrova.protocol.meta.v1.ReadManagedIcebergCatalogRequest;
 import org.pangrova.protocol.meta.v1.ReadManagedIcebergCatalogResponse;
 import org.pangrova.protocol.meta.v1.ReadRoute;
@@ -74,7 +75,18 @@ public final class ManagedIcebergCatalogAuthorityClient {
 
     public record Observation(ManagedObservation value, Instant expiresAt) implements ReadResult {}
 
-    public record ReadUnavailable(SourceAuthorityUnavailable.Reason reason) implements ReadResult {}
+    public sealed interface VisibleNamespacesResult permits VisibleNamespaces, ReadUnavailable {}
+
+    /** Names visible at the requested ACL revision, without any namespace properties or table locations. */
+    public record VisibleNamespaces(List<String> names, Instant expiresAt) implements VisibleNamespacesResult {
+        public VisibleNamespaces {
+            names = List.copyOf(names);
+            Objects.requireNonNull(expiresAt, "expiresAt");
+        }
+    }
+
+    public record ReadUnavailable(SourceAuthorityUnavailable.Reason reason)
+            implements ReadResult, VisibleNamespacesResult {}
 
     /** Bounded observation returned by the server after cut/expiry verification. */
     public record ManagedObservation(boolean present, List<Namespace> namespaces, List<Table> tables) {
@@ -147,35 +159,18 @@ public final class ManagedIcebergCatalogAuthorityClient {
     public ReadResult read(String tenant, String principal, String catalog, String catalogIncarnation,
                            long catalogRevision, Query query,
                            Instant absoluteDeadline, MetaCallDeadline workflow) {
-        requireIdentifier(tenant, "tenant");
-        requireIdentifier(principal, "principal");
-        requireIdentifier(catalog, "catalog");
-        requireIdentifier(catalogIncarnation, "catalog incarnation");
-        if (catalogRevision <= 0) throw new IllegalArgumentException("Invalid managed Iceberg catalog revision");
         Objects.requireNonNull(query, "query");
-        Objects.requireNonNull(absoluteDeadline, "absoluteDeadline");
-        Objects.requireNonNull(workflow, "workflow");
-        workflow.limit(absoluteDeadline);
-        var request = readRequest(tenant, principal, catalog, query, absoluteDeadline);
-        var response = MetaClient.unary(channel, READ, request, MAX_REQUEST_FRAME, workflow);
+        var builder = readRequest(tenant, principal, catalog, catalogIncarnation, catalogRevision,
+                absoluteDeadline, workflow);
+        select(builder, query);
+        var response = MetaClient.unary(channel, READ, builder.build(), MAX_REQUEST_FRAME, workflow);
         if (response.hasUnavailable()) return unavailableRead(response.getUnavailable());
-        if (!response.hasObservation()) throw invalid("Missing managed Iceberg catalog observation");
+        Instant expires = requireObservation(response, catalog, catalogIncarnation, catalogRevision, absoluteDeadline);
         var value = response.getObservation();
-        if (!value.hasRoute() || !value.hasApplied() || !value.hasObservedAt()
-                || !value.hasObservationExpiresAt()) {
-            throw invalid("Incomplete managed Iceberg catalog observation");
+        if (value.hasVisibleNamespaces() || !shapeMatches(query, value)) {
+            throw invalid("Managed Iceberg catalog observation purpose mismatch");
         }
-        Instant observed = ReadObservationChecks.requireReadCut(route, value.getRoute(), value.getApplied(),
-                value.getObservedAt(), absoluteDeadline);
-        Instant expires = ReadObservationChecks.requireExpiry(observed, value.getObservationExpiresAt(),
-                absoluteDeadline, "Invalid managed Iceberg catalog observation lifetime");
         try {
-            if (!catalog.equals(value.getCatalog())
-                    || !catalogIncarnation.equals(value.getCatalogIncarnation())
-                    || value.getCatalogRevision() != catalogRevision
-                    || !shapeMatches(query, value)) {
-                throw invalid("Managed Iceberg catalog observation identity or purpose mismatch");
-            }
             var decoded = decode(value);
             workflow.limit(expires);
             return new Observation(decoded, expires);
@@ -185,11 +180,70 @@ public final class ManagedIcebergCatalogAuthorityClient {
         }
     }
 
-    private ReadManagedIcebergCatalogRequest readRequest(String tenant, String principal, String catalog,
-                                                         Query query, Instant absoluteDeadline) {
-        var builder = ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)
+    /** Read only SQL-visible namespace names at the caller's exact catalog and authorization revisions. */
+    public VisibleNamespacesResult visibleNamespaces(String tenant, String principal, String catalog,
+            String incarnation, long catalogRevision, long authorizationRevision,
+            Instant deadline, MetaCallDeadline workflow) {
+        if (authorizationRevision <= 0) throw new IllegalArgumentException("Invalid authorization revision");
+        var request = readRequest(tenant, principal, catalog, incarnation, catalogRevision, deadline, workflow)
+                .setVisibleNamespaces(ManagedIcebergVisibleNamespaces.newBuilder()
+                        .setAuthorizationRevision(authorizationRevision)).build();
+        var response = MetaClient.unary(channel, READ, request, MAX_REQUEST_FRAME, workflow);
+        if (response.hasUnavailable()) return unavailableRead(response.getUnavailable());
+        Instant expires = requireObservation(response, catalog, incarnation, catalogRevision, deadline);
+        var value = response.getObservation();
+        var visible = value.getVisibleNamespaces();
+        if (!value.getPresent() || value.getNamespacesCount() != 0 || value.getTablesCount() != 0
+                || !value.hasVisibleNamespaces() || !visible.hasAuthorizationRevision()
+                || visible.getAuthorizationRevision() != authorizationRevision
+                || visible.getNamesCount() > MAX_LIST_RECORDS) {
+            throw invalid("Invalid managed Iceberg namespace projection");
+        }
+        String previous = null;
+        for (String name : visible.getNamesList()) {
+            requireNamespaceOrder(previous, name);
+            if ("__pangrova_materializations".equals(name)) throw invalid("Reserved Iceberg namespace");
+            previous = name;
+        }
+        var selected = new VisibleNamespaces(visible.getNamesList(), expires);
+        workflow.limit(expires);
+        return selected;
+    }
+
+    private Instant requireObservation(ReadManagedIcebergCatalogResponse response, String catalog,
+            String incarnation, long catalogRevision, Instant deadline) {
+        if (!response.hasObservation()) throw invalid("Missing managed Iceberg catalog observation");
+        var value = response.getObservation();
+        if (!value.hasRoute() || !value.hasApplied() || !value.hasObservedAt()
+                || !value.hasObservationExpiresAt()) {
+            throw invalid("Incomplete managed Iceberg catalog observation");
+        }
+        if (!catalog.equals(value.getCatalog()) || !incarnation.equals(value.getCatalogIncarnation())
+                || value.getCatalogRevision() != catalogRevision) {
+            throw invalid("Managed Iceberg catalog observation identity mismatch");
+        }
+        Instant observed = ReadObservationChecks.requireReadCut(route, value.getRoute(), value.getApplied(),
+                value.getObservedAt(), deadline);
+        return ReadObservationChecks.requireExpiry(observed, value.getObservationExpiresAt(),
+                deadline, "Invalid managed Iceberg catalog observation lifetime");
+    }
+
+    private ReadManagedIcebergCatalogRequest.Builder readRequest(String tenant, String principal, String catalog,
+            String catalogIncarnation, long catalogRevision, Instant deadline, MetaCallDeadline workflow) {
+        requireIdentifier(tenant, "tenant");
+        requireIdentifier(principal, "principal");
+        requireIdentifier(catalog, "catalog");
+        requireIdentifier(catalogIncarnation, "catalog incarnation");
+        if (catalogRevision <= 0) throw new IllegalArgumentException("Invalid managed Iceberg catalog revision");
+        Objects.requireNonNull(deadline, "deadline");
+        Objects.requireNonNull(workflow, "workflow");
+        workflow.limit(deadline);
+        return ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)
                 .setTenant(tenant).setPrincipal(principal).setCatalog(catalog)
-                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline));
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
+    }
+
+    private static void select(ReadManagedIcebergCatalogRequest.Builder builder, Query query) {
         if (query instanceof ListNamespaces) {
             builder.setListNamespaces(org.pangrova.protocol.meta.v1.ManagedIcebergListNamespaces.getDefaultInstance());
         } else if (query instanceof NamespaceName value) {
@@ -207,7 +261,6 @@ public final class ManagedIcebergCatalogAuthorityClient {
         } else {
             throw new IllegalArgumentException("Unsupported managed Iceberg catalog read query");
         }
-        return builder.build();
     }
 
     public sealed interface Query permits ListNamespaces, NamespaceName, ListTables, LoadTable, TableById {}
@@ -340,7 +393,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         };
     }
 
-    private static ReadResult unavailableRead(SourceAuthorityUnavailable value) {
+    private static ReadUnavailable unavailableRead(SourceAuthorityUnavailable value) {
         var reason = value.getReason();
         if (reason == SourceAuthorityUnavailable.Reason.REASON_UNSPECIFIED
                 || reason == SourceAuthorityUnavailable.Reason.UNRECOGNIZED) {
@@ -379,6 +432,14 @@ public final class ManagedIcebergCatalogAuthorityClient {
         return false;
     }
 
+    private static void requireNamespaceOrder(String previous, String name) {
+        requireIdentifier(name, "namespace");
+        if (previous != null && Arrays.compareUnsigned(previous.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                name.getBytes(java.nio.charset.StandardCharsets.UTF_8)) >= 0) {
+            throw invalid("Noncanonical namespace roster");
+        }
+    }
+
     private static ManagedObservation decode(ManagedIcebergCatalogObservation value) {
         if (value.getNamespacesCount() + value.getTablesCount() > MAX_LIST_RECORDS) {
             throw invalid("Oversized managed Iceberg catalog roster");
@@ -386,11 +447,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
         List<Namespace> namespaces = new ArrayList<>(value.getNamespacesCount());
         String previous = null;
         for (ManagedIcebergNamespaceObservation item : value.getNamespacesList()) {
-            requireIdentifier(item.getNamespace(), "namespace");
-            if (previous != null && Arrays.compareUnsigned(previous.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                    item.getNamespace().getBytes(java.nio.charset.StandardCharsets.UTF_8)) >= 0) {
-                throw invalid("Noncanonical namespace roster");
-            }
+            requireNamespaceOrder(previous, item.getNamespace());
             previous = item.getNamespace();
             var properties = decodeProperties(item);
             namespaces.add(new Namespace(item.getNamespace(), properties, item.getRevision()));

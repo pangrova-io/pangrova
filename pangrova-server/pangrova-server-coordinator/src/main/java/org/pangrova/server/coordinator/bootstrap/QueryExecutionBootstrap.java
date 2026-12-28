@@ -27,6 +27,10 @@ import org.pangrova.coordinator.query.execution.dispatch.dag.binding.CopySourceT
 import org.pangrova.coordinator.query.execution.dispatch.task.catalog.CatalogStatementTasks;
 import org.pangrova.coordinator.query.execution.dispatch.task.catalog.CreateSchemaTask;
 import org.pangrova.coordinator.query.execution.dispatch.task.catalog.ShowCatalogsTask;
+import org.pangrova.coordinator.query.execution.dispatch.task.catalog.ShowSchemasTask;
+import org.pangrova.coordinator.query.statement.ShowDescribeExecutor;
+import org.pangrova.metadata.api.exception.CatalogBackendException;
+import org.pangrova.parser.api.ast.ShowSchemasStatement;
 import org.pangrova.coordinator.scheduler.placement.CacheAffinityAssigner;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.result.CoordinatorResultService;
@@ -319,6 +323,7 @@ final class QueryExecutionBootstrap {
             var tasks = new java.util.HashMap<>(metaSessionTasks(
                     metaCatalogAuthority, metaCatalogProjection, sqlSessions));
             if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
+                tasks.put(ShowSchemasStatement.class, managedSchemas(authority, metaCatalogProjection));
                 tasks.put(org.pangrova.parser.api.ast.statement.AlterCatalogStatement.class,
                         new MetaAlterCatalogTask(authority, metaCatalogProjection));
             }
@@ -424,6 +429,25 @@ final class QueryExecutionBootstrap {
                 () -> compilerSnapshot, securityApplier::updateCompiler);
         return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory, planFactory),
                 List.of(schemaListener));
+    }
+
+    static ShowSchemasTask managedSchemas(CoordinatorMetaCatalogAuthority catalogs,
+            MetaCatalogDeploymentProjection projection) {
+        return new ShowSchemasTask((statement, session) -> {
+            var name = statement.catalogName();
+            var tenant = session.tenantId();
+            var access = catalogs.schemaAccess(session.userIdentity(), tenant, name);
+            var catalog = access.catalog(name).orElseThrow(() -> new CatalogBackendException("Catalog unavailable"));
+            projection.requireCurrent(tenant, List.of(catalog));
+            projection.getCatalogDescriptor(name).filter(catalog::matches)
+                    .filter(MetaCatalogDeploymentProjection::managedIceberg)
+                    .orElseThrow(() -> new CatalogBackendException("Expected a managed Meta Iceberg catalog"));
+            var rows = ShowDescribeExecutor.schemaRows(access.visibleNamespaces(catalog),
+                    schema -> access.canAccessSchema(name, schema));
+            projection.requireCurrent(tenant, List.of(catalog));
+            access.requireLive();
+            return rows;
+        });
     }
 
     /** Statements whose full authorities do not require the connector or table metadata graph. */
@@ -567,9 +591,7 @@ final class QueryExecutionBootstrap {
         // CTAS: create table from derived schema, then INSERT SELECT via native DML pipeline
         tasks.put(org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement.class, ctas);
         // SHOW / DESCRIBE
-        tasks.put(org.pangrova.parser.api.ast.ShowSchemasStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.catalog.ShowSchemasTask(
-                        showDescribeExecutor));
+        tasks.put(ShowSchemasStatement.class, new ShowSchemasTask(showDescribeExecutor));
         tasks.put(org.pangrova.parser.api.ast.statement.ShowTablesStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.ShowTablesTask(showDescribeExecutor));
         tasks.put(org.pangrova.parser.api.ast.statement.ShowTableControlsStatement.class,

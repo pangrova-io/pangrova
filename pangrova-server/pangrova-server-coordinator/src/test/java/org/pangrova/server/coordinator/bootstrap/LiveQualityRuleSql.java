@@ -37,6 +37,7 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
         var state = directory.resolve("quality-owner-binding");
         if (restart) {
             assertEquals(Files.readString(state), sql.executeRule("restart", SHOW, null));
+            assertEquals("sales", sql.executeRule("schemas-restart", "SHOW SCHEMAS IN lake", null));
             System.out.println("PASS quality SHOW after Rust and Coordinator restart retained the second rule");
             return;
         }
@@ -50,6 +51,7 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
         var replacement = sql.executeRule("replace", CREATE, session);
         assertEquals(rule.split("/")[0], replacement.split("/")[0]);
         assertTrue(Long.parseLong(replacement.split("/")[1]) > Long.parseLong(rule.split("/")[1]));
+        assertEquals("sales", sql.executeRule("schemas", "SHOW SCHEMAS FROM lake", session));
         Files.writeString(state, replacement);
         execute(sql.client, bearer(HttpRequest.newBuilder(URI.create(uri + "/" + session.sessionId()))
                 .DELETE(), sql.member), 204);
@@ -87,18 +89,26 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
             try (var fetcher = new FlightResultFetcher();
                     var cursor = fetcher.open(ready.resultEndpoint(), System.currentTimeMillis() + 10_000)) {
                 assertTrue(cursor.next());
-                long rule = Long.parseLong(cursor.value(0).toString());
-                assertTrue(rule > 0);
-                assertEquals("positive", cursor.value(1).toString());
-                var table = UUID.fromString(cursor.value(2).toString());
-                assertEquals("WARNING", cursor.value(4).toString());
+                if (key.startsWith("schemas")) {
+                    assertThat(cursor.columns()).hasSize(1);
+                    assertEquals("schema_name", cursor.columns().get(0).name());
+                    binding = cursor.value(0).toString();
+                } else {
+                    long rule = Long.parseLong(cursor.value(0).toString());
+                    assertTrue(rule > 0);
+                    assertEquals("positive", cursor.value(1).toString());
+                    var table = UUID.fromString(cursor.value(2).toString());
+                    assertEquals("WARNING", cursor.value(4).toString());
+                    binding = table + "/" + rule;
+                }
                 assertThat(cursor.next()).isFalse();
-                binding = table + "/" + rule;
                 System.out.println("QUALITY " + key + " binding=" + binding);
             }
         }
-        await().pollInterval(Duration.ofMillis(250)).atMost(Duration.ofSeconds(20))
-                .until(() -> Boolean.TRUE.equals(readState(client, path, member).drained()));
+        // Use the bounded owner drain wait to preserve the HTTP request budget.
+        var drain = path + "?afterVersion=0&waitMs=5000&until=DRAINED";
+        await().pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(250)).atMost(Duration.ofSeconds(20))
+                .until(() -> Boolean.TRUE.equals(readState(client, drain, member).drained()));
         assertEquals(denied ? "FAILED" : "FINISHED", readState(client, path, member).state());
         assertEquals(accepted, json.readValue(execute(client, original, 200), SubmitQueryResponse.class));
         return binding;

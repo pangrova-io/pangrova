@@ -206,10 +206,39 @@ impl ManagedIcebergCatalogIntent {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagedIcebergCatalogQuery {
     ListNamespaces,
+    VisibleNamespaces { authorization_revision: u64 },
     Namespace { namespace: String },
     ListTables { namespace: String },
     Table { namespace: String, table: String },
     TableById { table_uuid: [u8; 16] },
+}
+
+/// A SQL projection contains only schema names authorized at this exact revision.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VisibleNamespaces {
+    pub authorization_revision: u64,
+    pub names: Vec<String>,
+}
+
+impl VisibleNamespaces {
+    pub const RESERVED: &'static str = "__pangrova_materializations";
+
+    fn validate(&self) -> Result<(), CodecError> {
+        revision(self.authorization_revision)?;
+        if self.names.len() > MAX_LIST_RECORDS {
+            return Err(CodecError::Bounds);
+        }
+        if self.names.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(CodecError::NonCanonical);
+        }
+        for name in &self.names {
+            require_name(name)?;
+            if name == Self::RESERVED {
+                return Err(CodecError::Inconsistent);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Complete bounded observation for one read purpose; no cross-cut cache.
@@ -219,6 +248,7 @@ pub struct ManagedIcebergCatalogRead {
     pub catalog_incarnation: String,
     pub catalog_revision: u64,
     pub present: bool,
+    pub visible_namespaces: Option<VisibleNamespaces>,
     pub namespaces: Vec<ManagedIcebergNamespace>,
     pub tables: Vec<ManagedIcebergTable>,
 }
@@ -228,6 +258,12 @@ impl ManagedIcebergCatalogRead {
         require_name(&self.catalog)?;
         require_name(&self.catalog_incarnation)?;
         revision(self.catalog_revision)?;
+        if let Some(projection) = &self.visible_namespaces {
+            if !self.present || !self.namespaces.is_empty() || !self.tables.is_empty() {
+                return Err(CodecError::Inconsistent);
+            }
+            return projection.validate();
+        }
         if self.namespaces.len() > MAX_LIST_RECORDS || self.tables.len() > MAX_LIST_RECORDS {
             return Err(CodecError::Bounds);
         }

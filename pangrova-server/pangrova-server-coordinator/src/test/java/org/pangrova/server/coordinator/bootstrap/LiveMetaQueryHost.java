@@ -158,7 +158,7 @@ public final class LiveMetaQueryHost {
             if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
             if (setup.routes().quality()) LiveQualityRuleSql.verify(issuer, port, setup.directory(), false);
             var witnessed = storage.versions();
-            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? 10 : 0)).containsAll(versions);
+            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? 12 : 0)).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
                     journal.originalEndpoint(), journal.outcome(), witnessed, journal.selection());

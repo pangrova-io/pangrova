@@ -184,11 +184,15 @@ final class CatalogDescriptorMaterializer {
     }
 
     static boolean selectsMetaCatalogType(Map<String, String> properties) {
-        for (String key : List.of("type", "catalog-type")) {
-            String value = properties.get(key);
-            if (value != null && "meta".equalsIgnoreCase(value.trim())) return true;
+        String type = properties.get("type");
+        String alias = properties.get("catalog-type");
+        boolean managed = type != null && "meta".equalsIgnoreCase(type.trim())
+                || alias != null && "meta".equalsIgnoreCase(alias.trim());
+        if (managed && (properties.containsKey("catalog-impl")
+                || type != null && alias != null && !type.trim().equalsIgnoreCase(alias.trim()))) {
+            throw new IllegalArgumentException("Conflicting Meta catalog ownership properties");
         }
-        return false;
+        return managed;
     }
 
     private static IOException invalid() {

@@ -52,6 +52,10 @@ import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
+import org.pangrova.protocol.meta.v1.ManagedIcebergCatalogObservation;
+import org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceNames;
+import org.pangrova.protocol.meta.v1.ReadManagedIcebergCatalogRequest;
+import org.pangrova.protocol.meta.v1.ReadManagedIcebergCatalogResponse;
 import org.pangrova.protocol.meta.v1.ReadSourceCatalogAclRequest;
 import org.pangrova.protocol.meta.v1.ReadSourceCatalogAclResponse;
 import org.pangrova.protocol.meta.v1.SourceCatalogAclCatalog;
@@ -1426,6 +1430,33 @@ final class CoordinatorMetaRuntimeTlsTest {
             out.onCompleted();
         }
 
+        volatile ReadManagedIcebergCatalogRequest namespaceRequest;
+        volatile List<String> visibleSchemas = List.of("mixed", "raw");
+        volatile Runnable beforeNamespaceReply = () -> {};
+        volatile SourceAuthorityUnavailable.Reason namespaceFailure;
+
+        @Override
+        public void readManagedIcebergCatalog(ReadManagedIcebergCatalogRequest request,
+                StreamObserver<ReadManagedIcebergCatalogResponse> out) {
+            namespaceRequest = request;
+            beforeNamespaceReply.run();
+            var response = ReadManagedIcebergCatalogResponse.newBuilder();
+            if (namespaceFailure != null) {
+                response.setUnavailable(SourceAuthorityUnavailable.newBuilder().setReason(namespaceFailure));
+            } else {
+                var now = Instant.now().minusMillis(10);
+                var projection = ManagedIcebergNamespaceNames.newBuilder()
+                        .setAuthorizationRevision(catalogAclRevision).addAllNames(visibleSchemas);
+                response.setObservation(ManagedIcebergCatalogObservation.newBuilder()
+                        .setRoute(request.getRoute()).setApplied(log(101))
+                        .setObservedAt(at(now)).setObservationExpiresAt(at(now.plusSeconds(2)))
+                        .setCatalog("lake").setCatalogIncarnation("catalog-inc").setCatalogRevision(7)
+                        .setPresent(true).setVisibleNamespaces(projection));
+            }
+            out.onNext(response.build());
+            out.onCompleted();
+        }
+
         volatile boolean selectedSchemaAuthorized;
         volatile List<SourceCatalogAclGrant> catalogAclGrants = List.of();
         volatile SourceCatalogAclCatalog catalogAclCatalog = SourceCatalogAclCatalog.newBuilder()
@@ -1980,6 +2011,86 @@ final class CoordinatorMetaRuntimeTlsTest {
                     registry.shutdown();
                 }
             }
+        }
+    }
+
+    private static MetaCatalogDeploymentProjection schemaProjection(SourceAuthorityTaskService source, String type) {
+        var projection = new MetaCatalogDeploymentProjection();
+        var descriptor = new org.pangrova.metadata.api.catalog.CatalogDescriptor(
+                "lake", org.pangrova.metadata.api.enums.CatalogType.CONNECTOR, "iceberg",
+                org.pangrova.metadata.api.enums.CatalogState.ACTIVE, Map.of("type", type), "",
+                java.util.Set.of("tenant-a"), "catalog-inc", 7, org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING);
+        assertThat(CatalogInstallationFixtures.prepare(projection, List.of(descriptor), 8).publish()).isTrue();
+        var digest = CatalogInstallationFixtures.inventoryDigest(descriptor);
+        source.catalogAclCatalog = source.catalogAclCatalog.toBuilder().setProvider("iceberg")
+                .setDescriptorSha256(ByteString.copyFrom(HexFormat.of().parseHex(digest))).build();
+        var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        source.catalogAclGrants = List.of(catalogGrant(1, "SHOW_SCHEMAS", "CATALOG", "lake", null, null, now),
+                catalogGrant(2, "SELECT", "SCHEMA", "lake", "raw", null, now),
+                catalogGrant(3, "SELECT", "TABLE", "lake", "mixed", "events", now));
+        source.catalogAclRevision = 11;
+        source.selectedSchemaAuthorized = true;
+        return projection;
+    }
+
+    @Test
+    void managedSchemasPinTheActorRevisionAndNeverExposeAnUnselectedName() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var source = fixture.sourceAuthority;
+            var projection = schemaProjection(source, "meta");
+            var task = QueryExecutionBootstrap.managedSchemas(
+                    new CoordinatorMetaCatalogAuthority(fixture.runtime), projection);
+            var session = metadataSession("tenant-a");
+            var context = new StatementExecutionContext(new QueryStateMachine(), session.queryId(), session);
+            var sql = new org.pangrova.parser.api.ast.ShowSchemasStatement("lake");
+            var rows = task.execute(sql, context);
+            assertThat(rows.columnNames()).containsExactly("schema_name");
+            assertThat(rows.rows()).extracting(row -> row.getString("schema_name")).containsExactly("raw");
+            assertThat(source.aclReads).hasValue(1);
+            assertThat(source.lastCatalogAcl.getPrivilege())
+                    .isEqualTo(SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_SHOW_SCHEMAS);
+            assertThat(source.lastCatalogAcl.getCatalog()).isEqualTo("lake");
+            var read = source.namespaceRequest;
+            assertThat(read.getTenant()).isEqualTo("tenant-a");
+            assertThat(read.getPrincipal()).isEqualTo("alice");
+            assertThat(read.getCatalog()).isEqualTo("lake");
+            assertThat(read.getVisibleNamespaces().getAuthorizationRevision()).isEqualTo(11);
+            source.visibleSchemas = List.of();
+            assertThat(task.execute(sql, context).rows()).isEmpty();
+            source.namespaceFailure = SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
+            assertThatThrownBy(() -> task.execute(sql, context)).isInstanceOf(AccessDeniedException.class);
+            source.namespaceFailure = SourceAuthorityUnavailable.Reason.UNAVAILABLE;
+            assertThatThrownBy(() -> task.execute(sql, context)).isInstanceOf(CatalogBackendException.class);
+            source.namespaceFailure = null;
+            source.beforeNamespaceReply = () -> source.catalogAclRevision++;
+            assertThatThrownBy(() -> task.execute(sql, context)).isInstanceOf(CatalogBackendException.class);
+            source.beforeNamespaceReply = () -> CatalogInstallationFixtures.prepare(projection, List.of(), 8).publish();
+            assertThatThrownBy(() -> task.execute(sql, context)).isInstanceOf(CatalogBackendException.class);
+        }
+    }
+
+    @Test
+    void managedSchemasDenyMissingScopeAndExternalDeploymentsBeforeListing() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var source = fixture.sourceAuthority;
+            var authority = new CoordinatorMetaCatalogAuthority(fixture.runtime);
+            var projection = schemaProjection(source, "rest");
+            var task = QueryExecutionBootstrap.managedSchemas(authority, projection);
+            var session = metadataSession("tenant-a");
+            var context = new StatementExecutionContext(new QueryStateMachine(), session.queryId(), session);
+            var sql = new org.pangrova.parser.api.ast.ShowSchemasStatement("lake");
+            var foreign = new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-b"), Instant.EPOCH);
+            assertThatThrownBy(() -> authority.schemaAccess(foreign, "tenant-a", "lake"))
+                    .isInstanceOf(AccessDeniedException.class);
+            assertThat(source.aclReads).hasValue(0);
+            assertThatThrownBy(() -> task.execute(sql, context)).isInstanceOf(CatalogBackendException.class);
+            source.selectedSchemaAuthorized = false;
+            source.catalogAclGrants = source.catalogAclGrants.subList(1, 3);
+            source.catalogAclRevision++;
+            assertThatThrownBy(() -> task.execute(sql, context)).isInstanceOf(AccessDeniedException.class);
+            assertThat(source.namespaceRequest).isNull();
         }
     }
 

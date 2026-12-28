@@ -762,12 +762,23 @@ message ReadManagedIcebergCatalogRequest {
     ManagedIcebergListTables list_tables = 8;
     ManagedIcebergTableQuery table = 9;
     ManagedIcebergTableByIdQuery table_by_id = 10;
+    ManagedIcebergVisibleNamespaces visible_namespaces = 11;
   }
 }
 
 message ManagedIcebergTableByIdQuery { bytes table_uuid = 1; }
 
 message ManagedIcebergListNamespaces {}
+
+// SQL name projection. The catalog SDK's full namespace records are a separate purpose.
+message ManagedIcebergVisibleNamespaces {
+  optional uint64 authorization_revision = 1;
+}
+
+message ManagedIcebergNamespaceNames {
+  optional uint64 authorization_revision = 1;
+  repeated string names = 2;
+}
 
 message ManagedIcebergNamespaceQuery { string namespace = 1; }
 
@@ -805,6 +816,7 @@ message ManagedIcebergCatalogObservation {
   bool present = 8;
   repeated ManagedIcebergNamespaceObservation namespaces = 9;
   repeated ManagedIcebergTableObservation tables = 10;
+  ManagedIcebergNamespaceNames visible_namespaces = 11;
 }
 
 message ReadManagedIcebergCatalogResponse {

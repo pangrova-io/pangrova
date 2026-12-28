@@ -3423,6 +3423,7 @@ file {
     field { name: "list_tables" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergListTables" oneof_index: 0 json_name: "listTables" }
     field { name: "table" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableQuery" oneof_index: 0 json_name: "table" }
     field { name: "table_by_id" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableByIdQuery" oneof_index: 0 json_name: "tableById" }
+    field { name: "visible_namespaces" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergVisibleNamespaces" oneof_index: 0 json_name: "visibleNamespaces" }
     oneof_decl { name: "query" }
   }
   message_type {
@@ -3430,6 +3431,17 @@ file {
     field { name: "table_uuid" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableUuid" }
   }
   message_type { name: "ManagedIcebergListNamespaces" }
+  message_type {
+    name: "ManagedIcebergVisibleNamespaces"
+    field { name: "authorization_revision" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "authorizationRevision" proto3_optional: true }
+    oneof_decl { name: "_authorization_revision" }
+  }
+  message_type {
+    name: "ManagedIcebergNamespaceNames"
+    field { name: "authorization_revision" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "authorizationRevision" proto3_optional: true }
+    field { name: "names" number: 2 label: LABEL_REPEATED type: TYPE_STRING json_name: "names" }
+    oneof_decl { name: "_authorization_revision" }
+  }
   message_type {
     name: "ManagedIcebergNamespaceQuery"
     field { name: "namespace" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
@@ -3478,6 +3490,7 @@ file {
     field { name: "present" number: 8 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "present" }
     field { name: "namespaces" number: 9 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergNamespaceObservation" json_name: "namespaces" }
     field { name: "tables" number: 10 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableObservation" json_name: "tables" }
+    field { name: "visible_namespaces" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergNamespaceNames" json_name: "visibleNamespaces" }
   }
   message_type {
     name: "ReadManagedIcebergCatalogResponse"

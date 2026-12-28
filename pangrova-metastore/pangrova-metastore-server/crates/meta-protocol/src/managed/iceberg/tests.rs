@@ -384,6 +384,7 @@ fn catalog_revision_never_wraps_or_exceeds_signed_long_range() {
         catalog_incarnation: "inc".into(),
         catalog_revision: max,
         present: false,
+        visible_namespaces: None,
         namespaces: Vec::new(),
         tables: Vec::new(),
     };
@@ -650,4 +651,44 @@ fn rename_and_drop_commit_the_expected_uuid_in_intent_and_receipt() {
             digest(SourceIntent::ManagedIcebergCatalog(changed))
         );
     }
+}
+
+#[test]
+fn visible_names_are_canonical_and_cannot_be_mixed_with_catalog_records() {
+    let mut view = ManagedIcebergCatalogRead {
+        catalog: "lake".into(),
+        catalog_incarnation: "inc".into(),
+        catalog_revision: 2,
+        present: true,
+        visible_namespaces: Some(VisibleNamespaces {
+            authorization_revision: 3,
+            names: vec!["a".into(), "aa".into(), "雪".into()],
+        }),
+        namespaces: vec![],
+        tables: vec![],
+    };
+    view.require_bounds().unwrap();
+    view.tables.push(binding());
+    assert!(view.require_bounds().is_err());
+    view.tables.clear();
+    for names in [
+        vec!["aa".into(), "a".into()],
+        vec!["a".into(), "a".into()],
+        vec![VisibleNamespaces::RESERVED.into()],
+        vec!["*".into()],
+        (0..=MAX_LIST_RECORDS).map(|i| format!("s{i:04}")).collect(),
+    ] {
+        view.visible_namespaces.as_mut().unwrap().names = names;
+        assert!(view.require_bounds().is_err());
+    }
+    let projection = view.visible_namespaces.as_mut().unwrap();
+    projection.names.pop();
+    view.require_bounds().unwrap();
+    view.visible_namespaces.as_mut().unwrap().names.clear();
+    view.require_bounds().unwrap();
+    view.visible_namespaces
+        .as_mut()
+        .unwrap()
+        .authorization_revision = 0;
+    assert!(view.require_bounds().is_err());
 }

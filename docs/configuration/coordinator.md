@@ -308,7 +308,20 @@ returns an exact operation receipt; unknown acknowledgements are reconciled by
 the original operation id, without a cache, retry that reissues the mutation, or
 PostgreSQL `iceberg_tables` lookup. External Iceberg JDBC/REST/Hadoop catalogs
 keep their existing catalog authority. Baseline materialization rejects a
-management-owner/config-type mismatch.
+management-owner/config-type mismatch. If either `type` or `catalog-type`
+selects `meta`, both settings must agree when present. Combining `meta`
+with a custom `catalog-impl` is rejected.
+
+On the dedicated QUERY endpoint, `SHOW SCHEMAS` selects the requested
+catalog and calls `ReadManagedIcebergCatalog` with the authorization revision
+from that selection. Meta checks the revision and filters the namespace
+records in one consistent view. The response contains only authorized
+names. The internal materialization schema and namespace properties stay
+out of the response. The Coordinator verifies the catalog incarnation,
+deployment revision and observation expiry before returning rows. The
+current limit is 1,024 namespace records per catalog before filtering.
+Exceeding the scan or response budget fails the request without returning
+a partial list.
 
 Worker discovery in Meta mode starts with a complete `ListWorkers` at one
 revision. The Coordinator follows the returned cursor with `WatchWorkers`

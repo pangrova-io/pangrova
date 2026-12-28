@@ -1967,3 +1967,78 @@ async fn actual_managed_iceberg_identity_is_exclusive_across_restart_and_recreat
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn visible_namespaces_pin_acl_and_project_only_selectable_names_after_reopen() {
+    let fixture = Fixture::new();
+    let (db, sm, mut f) = fixture.qualified().await;
+    let (route, activation) = source_route(&db);
+    install_managed_catalog(&db, &fixture);
+    install_grants(
+        &db,
+        &fixture,
+        vec![original_grant(1, "ALL", "CATALOG", "lake")],
+    );
+    for name in ["raw", "private", "__pangrova_materializations"] {
+        let create = intent(
+            &f,
+            ManagedIcebergCatalogAction::CreateNamespace {
+                namespace: name.into(),
+                properties: vec![("owner".into(), "sensitive".into())],
+            },
+        );
+        let reply = apply_intent(
+            &sm,
+            &mut f,
+            &db,
+            &route,
+            activation,
+            create,
+            name.as_bytes(),
+            4,
+        )
+        .await;
+        assert!(
+            matches!(reply, TypedResponse::SourceAuthority(_)),
+            "{reply:?}"
+        );
+    }
+    drop((sm, db));
+    let (db, _reopened) = fixture.reopen().await.unwrap();
+    let visible = |authorization_revision| {
+        read_state(
+            &db,
+            &fixture,
+            &f,
+            &route,
+            ManagedIcebergCatalogQuery::VisibleNamespaces {
+                authorization_revision,
+            },
+        )
+    };
+    assert!(visible(1).is_none());
+    assert!(visible(3).is_none());
+    let current = visible(2).expect("authorized SQL projection");
+    assert!(current.present && current.tables.is_empty() && current.namespaces.is_empty());
+    let projection = current.visible_namespaces.unwrap();
+    assert_eq!(projection.authorization_revision, 2);
+    // The tenant allows only raw even with a catalog-wide SELECT.
+    assert_eq!(projection.names, ["raw"]);
+    let show = original_grant(2, "SHOW_SCHEMAS", "CATALOG", "lake");
+    let mut one_table = original_grant(3, "SELECT", "TABLE", "lake");
+    one_table.schema = Some("raw".into());
+    one_table.table = Some("events".into());
+    install_grants(&db, &fixture, vec![show, one_table]);
+    assert!(visible(2)
+        .unwrap()
+        .visible_namespaces
+        .unwrap()
+        .names
+        .is_empty());
+    install_grants(
+        &db,
+        &fixture,
+        vec![original_grant(4, "SELECT", "CATALOG", "lake")],
+    );
+    assert!(visible(2).is_none());
+}

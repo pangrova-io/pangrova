@@ -173,6 +173,21 @@ class CatalogDescriptorMaterializerTest {
     }
 
     @Test
+    void ambiguousCatalogAliasesCannotSelectManagedAuthority() {
+        assertThat(CatalogDescriptorMaterializer.selectsMetaCatalogType(
+                Map.of("type", "meta", "catalog-type", " Meta "))).isTrue();
+        assertThat(CatalogDescriptorMaterializer.selectsMetaCatalogType(Map.of("catalog-type", "meta"))).isTrue();
+        for (var conflicting : java.util.List.of(
+                Map.of("type", "jdbc", "catalog-type", "meta"),
+                Map.of("type", "meta", "catalog-type", "rest"),
+                Map.of("type", "meta", "catalog-impl", "custom"),
+                Map.of("catalog-type", "meta", "type", " "))) {
+            assertThatThrownBy(() -> CatalogDescriptorMaterializer.selectsMetaCatalogType(conflicting))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void nativeOwnerAndMetaCatalogTypeMustMatchVerifiedDescriptor() throws Exception {
         var location = ObjectLocation.forRoot("catalog-config", StorageType.S3, "s3://bucket/private/config",
                 "https://fixture.invalid", "region", Map.of(), Map.of());

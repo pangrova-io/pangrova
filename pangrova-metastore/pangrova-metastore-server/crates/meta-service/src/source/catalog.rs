@@ -127,6 +127,16 @@ pub(super) async fn read_managed_iceberg(
     }
     let query = match required(w.query, "exact managed Iceberg read query")? {
         Query::ListNamespaces(_) => Q::ListNamespaces,
+        Query::VisibleNamespaces(v) => {
+            let authorization_revision =
+                required(v.authorization_revision, "namespace authorization revision")?;
+            if authorization_revision == 0 || authorization_revision > i64::MAX as u64 {
+                return Err(invalid("namespace authorization revision"));
+            }
+            Q::VisibleNamespaces {
+                authorization_revision,
+            }
+        }
         Query::Namespace(v) => {
             if v.namespace.is_empty()
                 || v.namespace.len() > identifier
@@ -232,6 +242,12 @@ pub(super) async fn read_managed_iceberg(
                 catalog_incarnation: value.catalog_incarnation.clone(),
                 catalog_revision: value.catalog_revision,
                 present: value.present,
+                visible_namespaces: value.visible_namespaces.as_ref().map(|projection| {
+                    wire::ManagedIcebergNamespaceNames {
+                        authorization_revision: Some(projection.authorization_revision),
+                        names: projection.names.clone(),
+                    }
+                }),
                 namespaces,
                 tables,
             })),

@@ -6,6 +6,8 @@ import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogProjection;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metastore.client.CoordinatorMembershipSession.CatalogPublication;
@@ -112,6 +114,15 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
     private Entry revision(Map<String, Entry> roster, CatalogDeploymentIdentity identity) {
         var active = roster.get(identity.catalogName());
         return active != null && identity.equals(active.descriptor().identity()) ? active : history.get(identity);
+    }
+
+    /** Only an active internal Meta Iceberg deployment may use the managed authority. */
+    public static boolean managedIceberg(CatalogDescriptor descriptor) {
+        return "iceberg".equals(descriptor.provider()) && descriptor.type() == CatalogType.CONNECTOR
+                && descriptor.state() == CatalogState.ACTIVE
+                && descriptor.deploymentUse() == CatalogDeploymentUse.SERVING
+                && descriptor.revision() > 0
+                && CatalogDescriptorMaterializer.selectsMetaCatalogType(descriptor.properties());
     }
 
     /** Validate the entire authorized listing against a single acknowledged roster, never the archive. */

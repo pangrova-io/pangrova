@@ -198,7 +198,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
             boolean semantic = routes.semantic();
             int expected = process != null || routes.catalog().isPresent() ? 6 : 4;
-            assertEquals(routes.quality() ? 14 : semantic ? 16 : expected, all.size());
+            assertEquals(routes.quality() || semantic ? 16 : expected, all.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {
                 assertEquals(all, bucket.versions());
@@ -207,7 +207,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             });
             if (semantic || routes.quality()) {
                 org.assertj.core.api.Assertions.assertThat(bucket.versions())
-                        .containsAll(remaining).hasSize(remaining.size() + 2);
+                        .containsAll(remaining).hasSize(remaining.size() + (routes.quality() ? 4 : 2));
             } else {
                 assertEquals(remaining, bucket.versions());
             }

@@ -19,6 +19,7 @@ import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.Intent;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.ManagedIcebergCatalogObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergCatalogOutcome;
+import org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceNames;
 import org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergProperty;
 import org.pangrova.protocol.meta.v1.ManagedIcebergTableObservation;
@@ -337,6 +338,109 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
     }
 
     @Test
+    void catalogSdkReadRejectsInjectedNameProjectionEvenOnAnOtherwiseValidRoster() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(20);
+            f.service.projected = ManagedIcebergNamespaceNames.newBuilder()
+                    .setAuthorizationRevision(7).addNames("raw").build();
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.read("tenant-a", "alice", "lake", "inc", 3,
+                            new ManagedIcebergCatalogAuthorityClient.ListNamespaces(),
+                            deadline, workflow(deadline))).getStatus().getCode());
+        }
+    }
+
+    @Test
+    void visibleNamesBindTheAclAndCatalogWithoutReturningPropertiesOrTableLocations() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(20);
+            var boundary = java.util.stream.IntStream.range(0, 1024).mapToObj(i -> "n" + (1000 + i)).toList();
+            for (var names : List.of(List.<String>of(), List.of("a", "é", "雪", "\uE000", "🌱"), boundary)) {
+                f.service.projected = ManagedIcebergNamespaceNames.newBuilder()
+                        .setAuthorizationRevision(7).addAllNames(names).build();
+                var budget = workflow(deadline);
+                var result = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.VisibleNamespaces.class,
+                        client.visibleNamespaces("tenant-a", "alice", "lake", "inc", 3, 7, deadline, budget));
+                assertEquals(names, result.names());
+                assertThrows(UnsupportedOperationException.class, () -> result.names().add("another"));
+                assertTrue(result.expiresAt().isAfter(Instant.now()));
+                assertTrue(budget.remainingNanos() <= Duration.ofSeconds(4).toNanos());
+                var request = f.service.lastRead;
+                assertEquals("tenant-a", request.getTenant());
+                assertEquals("alice", request.getPrincipal());
+                assertEquals("lake", request.getCatalog());
+                assertEquals(at(deadline), request.getAbsoluteDeadline());
+                assertTrue(request.hasVisibleNamespaces());
+                assertTrue(request.getVisibleNamespaces().hasAuthorizationRevision());
+                assertEquals(7, request.getVisibleNamespaces().getAuthorizationRevision());
+            }
+            f.service.readMode = FixtureService.READ_DENIED;
+            var denied = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.ReadUnavailable.class,
+                    client.visibleNamespaces("tenant-a", "alice", "lake", "inc", 3, 7, deadline, workflow(deadline)));
+            assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED, denied.reason());
+            assertEquals(4, f.service.reads.get());
+        }
+    }
+
+    @Test
+    void visibleNamesRejectMissingOrChangedAuthorityAndMixedReadPurposes() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(20);
+            for (long revision : List.of(0L, -1L)) {
+                assertThrows(IllegalArgumentException.class, () -> client.visibleNamespaces(
+                        "tenant-a", "alice", "lake", "inc", 3, revision, deadline, workflow(deadline)));
+            }
+            assertEquals(0, f.service.reads.get());
+            assertInvalidProjection(client, deadline);
+            f.service.projected = ManagedIcebergNamespaceNames.getDefaultInstance();
+            assertInvalidProjection(client, deadline);
+            for (long revision : List.of(0L, 6L, 8L)) {
+                f.service.projected = ManagedIcebergNamespaceNames.newBuilder()
+                        .setAuthorizationRevision(revision).build();
+                assertInvalidProjection(client, deadline);
+            }
+            f.service.projected = ManagedIcebergNamespaceNames.newBuilder().setAuthorizationRevision(7).build();
+            f.service.absentRoster = true;
+            assertInvalidProjection(client, deadline);
+            f.service.absentRoster = false;
+            f.service.namespaceNames = List.of("raw");
+            assertInvalidProjection(client, deadline);
+            f.service.namespaceNames = List.of();
+            for (int mode : List.of(FixtureService.READ_WRONG_SHAPE, FixtureService.READ_WRONG_TENANT,
+                    FixtureService.READ_WRONG_INCARNATION, FixtureService.READ_WRONG_REVISION,
+                    FixtureService.READ_BAD_TIME, FixtureService.READ_EXPIRY_TOO_LONG, FixtureService.READ_EXPIRED)) {
+                f.service.readMode = mode;
+                assertInvalidProjection(client, deadline);
+            }
+        }
+    }
+
+    @Test
+    void visibleNamesRejectReservedInvalidOversizedAndNoncanonicalUtf8Rosters() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(20);
+            var oversized = java.util.stream.IntStream.range(0, 1025).mapToObj(i -> "n" + (1000 + i)).toList();
+            for (var names : List.of(List.of("__pangrova_materializations"), List.of(""), List.of("*"),
+                    List.of("é".repeat(129)), List.of("z", "aa"), List.of("🌱", "\uE000"), List.of("a", "a"),
+                    oversized)) {
+                f.service.projected = ManagedIcebergNamespaceNames.newBuilder()
+                        .setAuthorizationRevision(7).addAllNames(names).build();
+                assertInvalidProjection(client, deadline);
+            }
+        }
+    }
+
+    private static void assertInvalidProjection(ManagedIcebergCatalogAuthorityClient client, Instant deadline) {
+        assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                () -> client.visibleNamespaces("tenant-a", "alice", "lake", "inc", 3, 7, deadline,
+                        workflow(deadline))).getStatus().getCode());
+    }
+
+    @Test
     void unicodeRosterUsesUnsignedUtf8AndEnforcesItemLimit() throws Exception {
         try (var f = new Fixture()) {
             var client = f.client.managedIcebergCatalogAuthority(ROUTE);
@@ -465,6 +569,8 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
         static final int READ_WRONG_REVISION = 6;
         static final int READ_WRONG_SHAPE = 7;
         static final int READ_BAD_TIME = 8;
+        static final int READ_EXPIRED = 9;
+        volatile ManagedIcebergNamespaceNames projected;
         volatile String previousLocation;
         volatile boolean absentRoster;
         volatile List<String> namespaceNames = List.of();
@@ -566,7 +672,11 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             if (readMode == READ_BAD_TIME) {
                 observation.setObservationExpiresAt(at(now).toBuilder().setEpochSecond(Long.MAX_VALUE));
             }
-            if (!namespaceNames.isEmpty()) {
+            if (readMode == READ_EXPIRED) observation.setObservationExpiresAt(at(now.plusMillis(1)));
+            if (projected != null) observation.setVisibleNamespaces(projected);
+            if (request.hasVisibleNamespaces() && readMode != READ_WRONG_SHAPE && namespaceNames.isEmpty()) {
+                observation.setPresent(!absentRoster);
+            } else if (!namespaceNames.isEmpty()) {
                 observation.setPresent(!absentRoster);
                 for (String name : namespaceNames) {
                     observation.addNamespaces(ManagedIcebergNamespaceObservation.newBuilder()

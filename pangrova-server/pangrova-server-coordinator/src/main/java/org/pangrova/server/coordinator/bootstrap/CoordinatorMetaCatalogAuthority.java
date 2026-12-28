@@ -6,6 +6,8 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
+import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ReadUnavailable;
+import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.VisibleNamespaces;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
 import org.pangrova.metastore.client.SourceCatalogAclView;
@@ -64,6 +66,24 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
                     "Authenticated tenant and principal are required for catalog metadata");
         }
         return load(Optional.of(tenantId), principal, tenantId);
+    }
+
+    /** Select a target-only ACL. A SHOW grant does not imply SELECT on any of its schemas. */
+    Access schemaAccess(UserIdentity user, String tenant, String catalog) {
+        if (user == null || user.principal() == null || user.principal().isBlank()
+                || tenant == null || tenant.isBlank() || catalog == null || catalog.isBlank()) {
+            throw new AccessDeniedException("SHOW SCHEMAS requires a tenant, principal and catalog");
+        }
+        String claim = user.attributes().get("tenant_id");
+        if (claim != null && !claim.equals(tenant)) {
+            throw new AccessDeniedException("SHOW SCHEMAS requires the authenticated tenant");
+        }
+        var check = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SHOW_SCHEMAS, catalog, null, null);
+        var access = load(Optional.of(tenant), user.principal(), tenant, Optional.of(check));
+        if (!access.evaluate(SourceCatalogAclView.Observation::authorized) || !access.canShowSchemas(catalog)) {
+            throw new AccessDeniedException("SHOW_SCHEMAS privilege required");
+        }
+        return access;
     }
 
     /** Resolve just the selected catalog. Unversioned grants must cover the schema. */
@@ -219,6 +239,33 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         Instant deadline() { return evaluate(SourceCatalogAclView.Observation::expiresAt); }
         MetaCallDeadline workflow() { return workflow; }
         String tenant() { return evaluate(SourceCatalogAclView.Observation::tenant); }
+
+        List<String> visibleNamespaces(CatalogSnapshot catalog) {
+            requireLive();
+            try {
+                var result = runtime.managedIcebergCatalogAuthority().visibleNamespaces(tenant(),
+                        verified.observation().principal(), catalog.name(), catalog.incarnationId(), catalog.revision(),
+                        revision(), deadline(), workflow);
+                if (result instanceof ReadUnavailable error) {
+                    if (error.reason() == Reason.PERMISSION_DENIED) {
+                        throw new AccessDeniedException("Managed schema listing denied");
+                    }
+                    throw new CatalogBackendException("Managed schema listing unavailable: " + error.reason());
+                }
+                var names = (VisibleNamespaces) result;
+                workflow.limit(names.expiresAt());
+                requireLive();
+                return names.names();
+            } catch (StatusRuntimeException rpc) {
+                var code = rpc.getStatus().getCode();
+                if (code == Status.Code.PERMISSION_DENIED || code == Status.Code.UNAUTHENTICATED) {
+                    throw new AccessDeniedException("Managed schema listing denied");
+                }
+                throw new CatalogBackendException("Managed schema listing unavailable", rpc);
+            } catch (IllegalStateException unavailable) {
+                throw new CatalogBackendException("Managed schema listing unavailable", unavailable);
+            }
+        }
 
         private final CoordinatorMetaRuntime runtime;
         private final SourceCatalogAuthorityClient.VerifiedCatalogAcl verified;
