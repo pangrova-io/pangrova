@@ -114,7 +114,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     MetaExecutionAnchorStore(Function<MetaCallDeadline, Authority> authority, int maxAnchors,
             ProcessIncarnationStore.Identity process) {
         this.authority = Objects.requireNonNull(authority, "authority");
-        this.coordinatorWork = new MetaCoordinatorWork(process);
+        this.coordinatorWork = new MetaCoordinatorWork(process, maxAnchors);
         if (maxAnchors <= 0) throw new IllegalArgumentException("Invalid Meta execution anchor bound");
         this.maxAnchors = maxAnchors;
     }
@@ -175,6 +175,8 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             Authority current = authority(budget);
             MetaExecutionGrants.requireOwnProcess(current.fence(), parent.ownerId(), parent.ownerIncarnation());
             requireSettled(parent.executionId());
+            var deadline = coordinatorWork.dispatchDeadline(parent, absolute);
+            budget.limit(deadline);
             // The server checks the live original parent, its accepted query and its one active child
             // atomically. A renewed parent can still have the same fence as the caller's initial grant.
             var child = ExecutionAcquireQualityRead.newBuilder().setParentExecutionId(parent.executionId())
@@ -182,7 +184,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                     .setLeaseMillis(leaseDuration.toMillis());
             var action = ExecutionOwnerMutationRequest.newBuilder().setOperationId(operationId())
                     .setExecutionId(executionId).setAcquireQualityRead(child).build();
-            return grant(current, current.client().begin(action, absolute), budget, leaseDuration, Optional.empty())
+            return grant(current, current.client().begin(action, deadline), budget, leaseDuration, Optional.empty())
                     .stream().findFirst().map(anchor -> new QueryAcquisition(anchor, OptionalLong.empty()));
         });
     }
@@ -271,6 +273,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                 }
                 MetaCoordinatorWork.requireCommitted(response, observed);
                 requireReady(current, budget);
+                coordinatorWork.reserved(grant, admissionExpiry);
                 return true;
             } finally {
                 synchronized (this) {
@@ -318,8 +321,10 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         if (!coordinatorWork.matches(grant, persisted) || !coordinatorWork.ownsMarker(persisted)) {
             return Optional.empty();
         }
-        return Optional.of(persisted.getCoordinatorWork().getExited()
-                ? new DrainedOwnership(observed, grant) : confirmLocalExit(current, grant, observed, absolute, budget));
+        var joined = persisted.getCoordinatorWork().getExited()
+                ? new DrainedOwnership(observed, grant) : confirmLocalExit(current, grant, observed, absolute, budget);
+        coordinatorWork.exited(grant);
+        return Optional.of(joined);
     }
 
     private boolean finish(ExecutionAnchor anchor, Release release) {
@@ -371,6 +376,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                         "Meta execution release rejected: " + response.getRejected().getReason());
             }
             MetaExecutionGrants.requireReleased(response, persisted);
+            coordinatorWork.exited(anchor);
             return true;
         });
     }
@@ -478,6 +484,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             if (!receipt.hasYieldedOwned() || !receipt.getYieldedOwned().hasCount()) {
                 throw new IllegalStateException("Unexpected Meta owned execution yield result");
             }
+            coordinatorWork.yieldedAll();
             return Math.toIntExact(receipt.getYieldedOwned().getCount());
         });
     }

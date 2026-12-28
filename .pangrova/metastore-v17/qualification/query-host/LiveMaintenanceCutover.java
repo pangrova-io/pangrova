@@ -1,0 +1,290 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
+import io.grpc.ForwardingClientCall.SimpleForwardingClientCall;
+import io.grpc.ForwardingClientCallListener.SimpleForwardingClientCallListener;
+import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.ResultDisposition;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.lifecycle.ProcessIncarnationStore;
+import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.filesystem.s3.object.VersionedTestBucket;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.CoordinatorMembershipSession;
+import org.pangrova.metastore.client.ExecutionOwnerClient;
+import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.MetaClient;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient;
+import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalState;
+import org.pangrova.metastore.client.SelectedMetaScope;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
+import org.pangrova.protocol.meta.v1.ExecutionOwnerRejected;
+import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
+import org.pangrova.protocol.meta.v1.QueryJournalMutationRequest;
+import org.pangrova.protocol.meta.v1.QueryJournalMutationResponse;
+import org.pangrova.protocol.meta.v1.QueryJournalRetainedCondition;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
+import org.pangrova.query.api.exception.SqlSessionException;
+import org.pangrova.query.api.journal.QueryAcceptanceRequest;
+import org.pangrova.query.api.journal.QueryTerminalOutcome;
+import org.pangrova.server.coordinator.governance.LiveScheduledRequest;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ScheduledQualityTerm;
+import org.pangrova.security.api.identity.UserIdentity;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Pause an already encoded Coordinator request while its independently registered peer takes over. */
+public final class LiveMaintenanceCutover implements ClientInterceptor {
+    private static final Duration LIMIT = Duration.ofSeconds(5);
+    private static final String TENANT = "tenant-a";
+    private static final String USER = "lake-owner";
+    private static final String CHILD = "quality-delayed-child";
+    private final AtomicReference<Runnable> handover = new AtomicReference<>();
+    private final List<Object> rejected = new CopyOnWriteArrayList<>();
+
+    @Override
+    public <Q, S> ClientCall<Q, S> interceptCall(MethodDescriptor<Q, S> method, CallOptions options, Channel next) {
+        return new SimpleForwardingClientCall<>(next.newCall(method, options)) {
+            private volatile boolean paused;
+
+            @Override
+            public void sendMessage(Q request) {
+                if (request instanceof QueryJournalMutationRequest mutation && mutation.hasCommit()
+                        || request instanceof ExecutionOwnerMutationRequest grant && grant.hasAcquireQualityRead()) {
+                    var action = handover.getAndSet(null);
+                    if (action != null) {
+                        paused = true;
+                        action.run();
+                    }
+                }
+                super.sendMessage(request);
+            }
+
+            @Override
+            public void start(Listener<S> listener, Metadata headers) {
+                super.start(new SimpleForwardingClientCallListener<>(listener) {
+                    @Override
+                    public void onMessage(S message) {
+                        if (paused) rejected.add(message);
+                        super.onMessage(message);
+                    }
+                }, headers);
+            }
+        };
+    }
+
+    private ScheduledQualityTerm pause(MaintenanceLeaderElection owner, MaintenanceLeaderElection peer) {
+        var epoch = owner.acquireOrRenewEpoch().orElseThrow();
+        assertTrue(owner.holdsEpoch(epoch));
+        assertTrue(handover.compareAndSet(null, () -> {
+            assertTrue(owner.release());
+            long next = peer.acquireOrRenewEpoch().orElseThrow();
+            assertTrue(next > epoch && peer.holdsEpoch(next));
+            System.out.println("PASS frozen request, maintenance changed owner at " + epoch + " -> " + next);
+        }));
+        return new ScheduledQualityTerm(owner.holderId(), epoch);
+    }
+
+    public Pending verify(VersionedTestBucket bucket, MetaRoute registry, MetaRoute source, MetaRoute execution,
+            MetaClient coordinator, CoordinatorMembershipSession first, MetaClient peer,
+            CoordinatorMembershipSession second, MetaClient issuer, MetaClient provider,
+            ExecutionAnchor anchor) throws Exception {
+        var fence = first.expectedPrivatePeerFence();
+        var identity = fence.getIdentity();
+        var secondFence = second.expectedPrivatePeerFence();
+        var route = SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(execution));
+        var owners = route.executionOwner(fence, 8);
+        var other = route.on(peer).executionOwner(secondFence, 8);
+        var owner = new MaintenanceLeaderElection(LiveMaintenanceLeader.lease(owners, first),
+                MetaMaintenanceLease.holder(fence));
+        var standby = new MaintenanceLeaderElection(LiveMaintenanceLeader.lease(other, second),
+                MetaMaintenanceLease.holder(secondFence));
+        var authority = new MetaExecutionAnchorStore.Authority(owners, fence, Optional.of(first),
+                first::requireConfirmedReady);
+        var anchors = new MetaExecutionAnchorStore(budget -> authority, 8,
+                new ProcessIncarnationStore.Identity(UUID.randomUUID().toString(), identity.getIncarnation()));
+        var member = SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(registry))
+                .coordinatorMembershipClient(identity);
+        var process = new MetaQueryOwner() {
+            @Override public CoordinatorProcessFence currentProcessFence() { return first.expectedPrivatePeerFence(); }
+            @Override public CurrentCoordinatorEnrollment readEnrollment(Instant deadline) {
+                var response = member.readEnrollment(deadline);
+                assertTrue(response.hasEnrollment());
+                assertEquals(fence, response.getEnrollment().getMemberFence());
+                return response.getEnrollment();
+            }
+        };
+        var catalog = SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(source));
+        var sessions = catalog.on(issuer).sourceIssuerAuthority();
+        var reader = route.on(issuer).queryJournalAuthority();
+        var storage = route.on(provider).queryJournalAuthority();
+        var authorities = new MetaQueryJournalPublisher.Authorities(process, first::requireConfirmedReady,
+                first::requireConfirmedRegistration, workflow -> {
+                    throw new AssertionError("A scheduled read cannot redirect the client");
+                }, sessions, new MetaTenantMembership(catalog.sourceCatalogAuthority(), first::requireConfirmedReady),
+                route.queryJournalAuthority(), reader, storage);
+
+        try (var access = bucket.newProvider()) {
+            var publisher = new MetaQueryJournalPublisher(authorities, bucket.location(), access, LIMIT);
+            // Use the slot granted by the preceding retirement proof without changing the execution limits.
+            String parent = anchor.executionId();
+            assertEquals(TENANT, current(owners, parent).getQueryTenant());
+            long epoch = owner.acquireOrRenewEpoch().orElseThrow();
+            var session = session(parent);
+            var scheduled = new ScheduledQualityTerm(owner.holderId(), epoch);
+            var accepted = publisher.publishScheduled(session, LiveScheduledRequest.fingerprint(scheduled, session),
+                    anchor, scheduled);
+            assertTrue(anchors.reserveCoordinatorStatement(anchor, accepted.initial().admissionExpiry()));
+            var before = current(owners, parent);
+            assertTrue(before.hasCoordinatorWork() && !before.getCoordinatorWork().getExited());
+            assertEquals(epoch, pause(owner, standby).epoch());
+            var denied = assertThrows(IllegalStateException.class, () -> anchors.tryAcquireQualityRead(CHILD, anchor,
+                    Duration.ofSeconds(30), TENANT));
+            assertTrue(denied.getMessage().contains("PERMISSION_DENIED"), denied::toString);
+            assertEquals(1, rejected.size());
+            var refusal = assertInstanceOf(ExecutionOwnerMutationResponse.class, rejected.get(0));
+            assertEquals(ExecutionOwnerRejected.Reason.PERMISSION_DENIED, refusal.getRejected().getReason());
+            assertEquals(before, current(owners, parent));
+            var absent = owners.read(CHILD, MetaCallDeadline.absoluteAfter(LIMIT));
+            assertTrue(absent.hasObservation() && absent.getObservation().hasMissing(), absent::toString);
+            assertEquals(1, bucket.versions().size());
+            System.out.println("PASS scheduled parent with live Work cannot lend a child after takeover, "
+                    + "no new owner, parent unchanged");
+            publisher.terminal(accepted.initial(), anchor, TerminalState.CANCELLED, UUID.randomUUID(),
+                    Instant.now().toEpochMilli(), new QueryTerminalOutcome(ResultDisposition.NONE, null, null),
+                    new QueryJournalAuthorityClient.ReservationAttempt());
+            anchors.recordCoordinatorExit(anchor);
+            assertTrue(anchors.releaseLocallyDrainedQuery(anchor));
+            assertTrue(current(owners, parent).getRetired());
+            assertTrue(standby.release());
+            assertEquals(2, bucket.versions().size());
+
+            String ordinary = "quality-ordinary-parent";
+            var active = anchors.tryAcquireLimitedQuery(ordinary, identity.getCoordinatorId(), identity.getIncarnation(),
+                    Duration.ofSeconds(60), TENANT, 1).orElseThrow().anchor();
+            var subject = new SourceIssuerIntentCodec.Owner(TENANT, USER);
+            var statement = Sha256Digests.sha256Hex("RUN DATA QUALITY CHECK ON lake.sales.orders");
+            var scoped = SourceIssuerIntentCodec.scopedRequestCommitment(
+                    subject, new SourceIssuerIntentCodec.Ordinary(), statement);
+            var ticket = new QueryAcceptanceRequest(USER, Sha256Digests.sha256Hex(ordinary), scoped, null, false);
+            var guard = MetaCallDeadline.start(MetaCallDeadline.absoluteAfter(LIMIT), LIMIT);
+            var receipt = publisher.publishOrdinary(subject, statement, ticket, active, 600_000L,
+                    () -> first.requireConfirmedReady(guard));
+            assertTrue(anchors.reserveCoordinatorStatement(active, receipt.admissionExpiry()));
+            var child = anchors.tryAcquireQualityRead("quality-ordinary-child", active, Duration.ofSeconds(30),
+                    TENANT).orElseThrow().anchor();
+            assertEquals(active.fencingToken(), current(owners, child.executionId()).getQualityParent().getFencingToken());
+            publisher.terminal(receipt, active, TerminalState.CANCELLED, UUID.randomUUID(),
+                    Instant.now().toEpochMilli(), new QueryTerminalOutcome(ResultDisposition.NONE, null, null),
+                    new QueryJournalAuthorityClient.ReservationAttempt());
+            anchors.recordCoordinatorExit(active);
+            assertFalse(anchors.releaseLocallyDrainedQuery(active));
+            assertFalse(current(owners, ordinary).getRetired());
+            assertTrue(anchors.releaseLocallyDrainedQuery(child));
+            assertTrue(current(owners, child.executionId()).getRetired());
+            // The original protected retirement belongs to the roster reconciler. Never resubmit it.
+            var visible = anchors.renewOwned(identity.getCoordinatorId(), identity.getIncarnation(),
+                    Duration.ofSeconds(60));
+            assertTrue(visible.stream().noneMatch(grant -> ordinary.equals(grant.executionId())));
+            assertTrue(current(owners, ordinary).getRetired());
+            var prior = bucket.versions();
+            assertEquals(4, prior.size());
+            System.out.println("PASS ordinary 5s admission allowed one Coordinator quality child with its own 30s "
+                    + "lease, parent protected until physical retirement");
+
+            String query = "quality-delayed-commit";
+            var pending = anchors.tryAcquireLimitedQuery(query, identity.getCoordinatorId(), identity.getIncarnation(),
+                    Duration.ofSeconds(60), TENANT, 1).orElseThrow().anchor();
+            var grant = current(owners, query);
+            var term = pause(owner, standby);
+            var delayed = session(query);
+            var raw = LiveScheduledRequest.fingerprint(term, delayed);
+            assertThrows(SqlSessionException.class, () -> publisher.publishScheduled(delayed, raw, pending, term));
+            assertEquals(2, rejected.size());
+            var failure = assertInstanceOf(QueryJournalMutationResponse.class, rejected.get(1));
+            assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED, failure.getUnavailable().getReason());
+            assertEquals(grant, current(owners, query));
+            assertFalse(grant.hasCoordinatorWork());
+            var origin = new SourceIssuerIntentCodec.ScheduledQuality(term.epoch(), fence.getGeneration(), fence.getToken());
+            var key = Sha256Digests.sha256Hex("scheduled-quality-v1\0" + query);
+            var request = SourceIssuerIntentCodec.scopedRequestCommitment(subject, origin, raw);
+            var versions = bucket.versions();
+            assertEquals(5, versions.size());
+            assertTrue(versions.containsAll(prior));
+            var exact = versions.stream().filter(version -> !prior.contains(version)).findFirst().orElseThrow();
+            var retained = new Pending(bucket, exact, Sha256Digests.sha256Hex(bucket.readExact(exact, LIMIT)),
+                    source, execution, fence, grant, subject, key, request);
+            retained.verify(coordinator, issuer, provider);
+            assertTrue(standby.release());
+            System.out.println("PASS delayed Coordinator COMMIT rejected by Rust after cross-process takeover, "
+                    + "PENDING_HELD without QUEUED, unchanged anchor, no Work, one physical original");
+            return retained;
+        }
+    }
+
+    public record Pending(VersionedTestBucket bucket, ExactObjectRevision original, String digest,
+            MetaRoute source, MetaRoute execution, CoordinatorProcessFence fence, PersistedExecutionOwnership grant,
+            SourceIssuerIntentCodec.Owner subject, String key, String request) {
+        public void verify(MetaClient coordinator, MetaClient issuer, MetaClient provider) throws Exception {
+            var route = SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(execution));
+            var owners = route.executionOwner(fence, 8);
+            var child = owners.read(CHILD, MetaCallDeadline.absoluteAfter(LIMIT));
+            assertTrue(child.hasObservation() && child.getObservation().hasMissing(), child::toString);
+            assertEquals(grant, current(owners, grant.getAnchor().getExecutionId()));
+            var sessions = SelectedMetaScope.bind(issuer, MetaWireCodec.encodeRoute(source)).sourceIssuerAuthority();
+            var reader = route.on(issuer).queryJournalAuthority();
+            var storage = route.on(provider).queryJournalAuthority();
+            var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
+            var budget = MetaCallDeadline.start(deadline, LIMIT);
+            var read = reader.readAcceptance(sessions, subject, key, request,
+                    sessions.currentIssuerActor(deadline, budget), storage,
+                    storage.currentProviderActor(deadline, budget), deadline, budget);
+            assertEquals(QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_PENDING_HELD,
+                    assertInstanceOf(QueryJournalAuthorityClient.RetainedCondition.class, read, read::toString).condition());
+            assertEquals(5, bucket.versions().size());
+            assertEquals(digest, Sha256Digests.sha256Hex(bucket.readExact(original, LIMIT)));
+            System.out.println("PASS exact MinIO version and retained draft confirmed, delayed child absent");
+        }
+    }
+
+    private static PersistedExecutionOwnership current(ExecutionOwnerClient owners, String query) {
+        var response = owners.read(query, MetaCallDeadline.absoluteAfter(LIMIT));
+        assertTrue(response.hasObservation() && response.getObservation().hasOwner(), response::toString);
+        return response.getObservation().getOwner();
+    }
+
+    private static QuerySession session(String query) {
+        return new QuerySession(query, Map.of(), new UserIdentity(USER, Set.of(), Map.of(), Instant.now()),
+                TENANT, Optional.empty(),
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+                new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
+                OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+    }
+}

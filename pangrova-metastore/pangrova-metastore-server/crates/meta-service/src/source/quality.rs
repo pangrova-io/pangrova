@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Coordinator-only reads of the selected principal's rule definitions.
+pub(super) mod schedule;
 use super::{codec::failure, transport::QUALITY_RESPONSE_BYTES, SourceAuthorityService};
 use crate::codec::{invalid, required, route, time, wire_log, wire_route, wire_time};
 use meta_protocol::{
     rpc::{self as wire, read_quality_rules_response::Result as Reply},
-    source::quality::{QualityPageQuery, QualityRead, QualityScope, QualityTarget},
+    source::quality::{QualityPageQuery, QualityRead, QualityRule, QualityScope, QualityTarget},
 };
 use meta_raft::replica::{ReadDeadline, ReadFailure};
 use tonic::{Response, Status};
@@ -41,6 +42,19 @@ fn decode(
     Ok((scope, query))
 }
 
+fn wire_rule(row: QualityRule) -> wire::QualityRuleObservation {
+    let definition = row.definition;
+    wire::QualityRuleObservation {
+        rule_id: row.owner.rule_id,
+        rule_name: definition.name,
+        expression: definition.expression,
+        severity: definition.severity as u32,
+        message: definition.message,
+        schedule: definition.schedule,
+        created_at: Some(wire_time(row.created_at)),
+    }
+}
+
 fn project(
     scope: &QualityScope,
     page: QualityRead,
@@ -51,16 +65,7 @@ fn project(
             if row.principal != scope.principal || !row.owner.matches(&scope.target) {
                 return Err(ReadFailure::PermissionDenied);
             }
-            let definition = row.definition;
-            Ok(wire::QualityRuleObservation {
-                rule_id: row.owner.rule_id,
-                rule_name: definition.name,
-                expression: definition.expression,
-                severity: definition.severity as u32,
-                message: definition.message,
-                schedule: definition.schedule,
-                created_at: Some(wire_time(row.created_at)),
-            })
+            Ok(wire_rule(row))
         })
         .collect()
 }

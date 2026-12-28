@@ -189,13 +189,33 @@ impl Selected<'_, '_> {
         prefix: &[u8],
         after: Option<&[u8]>,
         limit: usize,
+        consume: impl FnMut(&mut Self, TablePage<C>) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        self.table_interval(prefix, after, None, limit, consume)
+    }
+
+    /// A pinned inclusive end avoids charging rows outside the caller's finite sweep.
+    pub(super) fn table_interval<C: TableCell>(
+        &mut self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        through: Option<&[u8]>,
+        limit: usize,
         mut consume: impl FnMut(&mut Self, TablePage<C>) -> io::Result<()>,
     ) -> io::Result<bool> {
         use meta_storage::{Family, ScanStart, StateFamily};
         if prefix.is_empty() || limit == 0 {
             return Err(err("invalid logical range"));
         }
-        let end = meta_protocol::state::prefix_upper_bound(prefix).map_err(err)?;
+        let end = match through {
+            None => meta_protocol::state::prefix_upper_bound(prefix).map_err(err)?,
+            Some(last) if last.starts_with(prefix) && after.is_none_or(|k| k < last) => {
+                let mut end = last.to_owned();
+                end.push(0);
+                end
+            }
+            Some(_) => return Err(err("logical upper bound outside selected range")),
+        };
         let start = match after {
             Some(key) if key.starts_with(prefix) => ScanStart::Exclusive(key),
             Some(_) => return Err(err("logical cursor outside selected prefix")),

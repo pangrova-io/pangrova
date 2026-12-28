@@ -9,14 +9,56 @@ import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationResponse;
 import org.pangrova.protocol.meta.v1.ExecutionOwnershipObservation;
 import org.pangrova.protocol.meta.v1.PersistedExecutionOwnership;
 
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 
 /** Exact local process and grant evidence shared by statement reservation and physical exit. */
 final class MetaCoordinatorWork {
     private final ProcessIncarnationStore.Identity process;
+    private final int maxAnchors;
+    private final Map<String, Admission> deadlines = new HashMap<>();
 
-    MetaCoordinatorWork(ProcessIncarnationStore.Identity process) {
+    // Local deadlines can only shorten a request. The execution group verifies Work, the journal and
+    // the original issuer admission together in the transaction that acquires the quality child.
+    private record Admission(ExecutionAnchor grant, Instant expiry) {}
+
+    MetaCoordinatorWork(ProcessIncarnationStore.Identity process, int maxAnchors) {
         this.process = Objects.requireNonNull(process, "Coordinator process identity");
+        this.maxAnchors = maxAnchors;
+    }
+
+    synchronized void reserved(ExecutionAnchor grant, Instant admissionExpiry) {
+        if (deadlines.size() >= maxAnchors && !deadlines.containsKey(grant.executionId())) {
+            var now = Instant.now();
+            deadlines.values().removeIf(value -> !value.expiry().isAfter(now));
+            if (deadlines.size() >= maxAnchors) {
+                throw new IllegalStateException("Coordinator work exceeds the execution roster");
+            }
+        }
+        deadlines.put(grant.executionId(), new Admission(grant, admissionExpiry));
+    }
+
+    synchronized Instant dispatchDeadline(ExecutionAnchor parent, Instant operationDeadline) {
+        var entry = deadlines.get(parent.executionId());
+        Instant limit = parent.expiresAt();
+        if (entry != null && MetaExecutionGrants.sameGrant(parent, entry.grant())
+                && entry.expiry().isBefore(limit)) {
+            limit = entry.expiry();
+        }
+        return limit.isBefore(operationDeadline) ? limit : operationDeadline;
+    }
+
+    synchronized void exited(ExecutionAnchor grant) {
+        var entry = deadlines.get(grant.executionId());
+        if (entry != null && MetaExecutionGrants.sameGrant(grant, entry.grant())) {
+            deadlines.remove(grant.executionId());
+        }
+    }
+
+    synchronized void yieldedAll() {
+        deadlines.clear();
     }
 
     ExecutionCoordinatorWorkAction action(ExecutionExpectedOwner expected) {

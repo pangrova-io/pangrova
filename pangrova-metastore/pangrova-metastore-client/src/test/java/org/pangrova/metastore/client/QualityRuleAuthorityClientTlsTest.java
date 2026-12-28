@@ -23,6 +23,12 @@ import org.pangrova.metastore.client.QualityRuleAuthorityClient.Severity;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Unavailable;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
+import org.pangrova.protocol.meta.v1.ReadScheduledQualityRulesRequest;
+import org.pangrova.protocol.meta.v1.ReadScheduledQualityRulesResponse;
+import org.pangrova.protocol.meta.v1.ScheduledQualityRule;
+import org.pangrova.protocol.meta.v1.ScheduledQualityRulesObservation;
 import org.pangrova.protocol.meta.v1.QualityRuleObservation;
 import org.pangrova.protocol.meta.v1.QualityRulesObservation;
 import org.pangrova.protocol.meta.v1.RaftLogId;
@@ -65,6 +71,77 @@ final class QualityRuleAuthorityClientTlsTest {
     private static final Scope SCOPE = new Scope("tenant", "alice", 7, "lake", "inc", "sales", "orders",
             UUID.fromString("01234567-89ab-cdef-0123-456789abcdef"));
     private static final Instant CREATED = Instant.now().minusSeconds(1).truncatedTo(ChronoUnit.MICROS);
+
+    private static final CoordinatorProcessFence HOLDER = CoordinatorProcessFence.newBuilder()
+            .setIdentity(CoordinatorProcessIdentity.newBuilder().setCoordinatorId("maint").setIncarnation("one"))
+            .setGeneration(3).setToken(7).build();
+
+    @Test
+    void scheduledPagesBindTheTermAndNeverPassMissingRowsOffAsDeleted() throws Exception {
+        try (var fixture = new Fixture()) {
+            var source = fixture.service;
+            var reader = fixture.api().schedules(HOLDER, 8);
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(15));
+            var horizon = assertInstanceOf(QualityScheduleReader.Page.class, reader.horizon(end, workflow(end)));
+            assertEquals(12, horizon.horizon());
+            assertEquals(0, horizon.lastVisited());
+            assertFalse(source.discovery.hasThrough());
+            assertTrue(source.discovery.hasAfter() && source.discovery.hasLimit());
+            source.schedule = page -> page.addObservedIds(4).addObservedIds(7)
+                    .addRows(scheduled(7)).setLastVisited(7);
+            var found = assertInstanceOf(QualityScheduleReader.Page.class, reader.page(1, 10, 2, end, workflow(end)));
+            assertEquals(List.of(4L, 7L), found.observedIds());
+            assertEquals(7, found.lastVisited());
+            assertEquals(1, found.rows().size());
+            assertEquals(SCOPE, found.rows().get(0).scope());
+            assertEquals(7, found.rows().get(0).rule().ruleId());
+            assertEquals(HOLDER, source.discovery.getHolder());
+            assertEquals(8, source.discovery.getEpoch());
+            source.schedule = page -> page.addObservedIds(7).addRows(scheduled(7));
+            var exact = assertInstanceOf(QualityScheduleReader.Page.class, reader.page(6, 7, 1, end, workflow(end)));
+            assertEquals(found.rows(), exact.rows());
+            source.schedule = page -> {};
+            var empty = assertInstanceOf(QualityScheduleReader.Page.class, reader.page(7, 10, 2, end, workflow(end)));
+            assertEquals(10, empty.lastVisited());
+            source.unavailable = SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
+            assertInstanceOf(QualityScheduleReader.Unavailable.class, reader.page(7, 10, 2, end, workflow(end)));
+            assertThrows(IllegalArgumentException.class, () -> reader.page(0, 10, 17, end, workflow(end)));
+            assertThrows(IllegalArgumentException.class, () -> reader.page(7, 7, 1, end, workflow(end)));
+        }
+    }
+
+    @Test
+    void rejectsChangedTermForgedProgressAndInvalidScheduleRows() throws Exception {
+        try (var fixture = new Fixture()) {
+            var reader = fixture.api().schedules(HOLDER, 8);
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(15));
+            for (var corrupt : List.<Consumer<ScheduledQualityRulesObservation.Builder>>of(
+                    page -> page.clearAfter(), page -> page.setEpoch(9),
+                    page -> page.setHolder(HOLDER.toBuilder().setToken(8)), page -> page.setHorizon(11),
+                    page -> page.clearAuthorizationRevision(), page -> page.setLastVisited(8),
+                    page -> page.addObservedIds(1), page -> page.addObservedIds(11),
+                    page -> page.addObservedIds(4).addObservedIds(4),
+                    page -> page.addObservedIds(3).addObservedIds(7),
+                    page -> page.addRows(scheduled(7)),
+                    page -> page.addObservedIds(4).addRows(scheduled(5)),
+                    page -> page.addObservedIds(4).addRows(scheduled(4).clearTableUuid()),
+                    page -> page.addObservedIds(4).addRows(scheduled(4).setRule(row("check", 4))),
+                    page -> page.addObservedIds(4).addObservedIds(10).addRows(scheduled(10)).addRows(scheduled(4)))) {
+                fixture.service.schedule = corrupt;
+                var failure = assertThrows(StatusRuntimeException.class,
+                        () -> reader.page(1, 10, 2, end, workflow(end)));
+                assertEquals(Status.Code.DATA_LOSS, failure.getStatus().getCode());
+            }
+        }
+    }
+
+    private static ScheduledQualityRule.Builder scheduled(long id) {
+        return ScheduledQualityRule.newBuilder().setTenant(SCOPE.tenant()).setPrincipal(SCOPE.principal())
+                .setCatalog(SCOPE.catalog()).setCatalogIncarnation(SCOPE.catalogIncarnation()).setCatalogRevision(3)
+                .setSchema(SCOPE.schema()).setTable(SCOPE.table())
+                .setTableUuid(ByteString.copyFrom(java.util.HexFormat.of().parseHex("0123456789abcdef0123456789abcdef")))
+                .setRule(row("check", id).setSchedule("0 * * * *"));
+    }
 
     @Test
     void exactLookupDoesNotAcceptNeighboursOrPagination() throws Exception {
@@ -194,6 +271,32 @@ final class QualityRuleAuthorityClientTlsTest {
         volatile SourceAuthorityMutationRequest original;
         volatile ResolveSourceAuthorityRequest lookup;
         final AtomicInteger mutations = new AtomicInteger();
+
+        volatile Consumer<ScheduledQualityRulesObservation.Builder> schedule = page -> {};
+        volatile ReadScheduledQualityRulesRequest discovery;
+
+        @Override
+        public void readScheduledQualityRules(ReadScheduledQualityRulesRequest request,
+                StreamObserver<ReadScheduledQualityRulesResponse> out) {
+            discovery = request;
+            var now = Instant.now();
+            var result = ReadScheduledQualityRulesResponse.newBuilder();
+            if (unavailable != null) {
+                result.setUnavailable(SourceAuthorityUnavailable.newBuilder().setReason(unavailable));
+            } else {
+                var page = ScheduledQualityRulesObservation.newBuilder().setRoute(request.getRoute())
+                        .setApplied(RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(12))
+                        .setObservedAt(MetaWireCodec.encodeInstant(now.minusMillis(1)))
+                        .setObservationExpiresAt(MetaWireCodec.encodeInstant(now.plusSeconds(3)))
+                        .setHolder(request.getHolder()).setEpoch(request.getEpoch()).setAfter(request.getAfter())
+                        .setHorizon(request.hasThrough() ? request.getThrough() : 12)
+                        .setLastVisited(request.getThrough()).setAuthorizationRevision(7);
+                schedule.accept(page);
+                result.setObservation(page);
+            }
+            out.onNext(result.build());
+            out.onCompleted();
+        }
 
         @Override
         public void readQualityRules(ReadQualityRulesRequest request, StreamObserver<ReadQualityRulesResponse> out) {

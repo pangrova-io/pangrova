@@ -1391,6 +1391,42 @@ impl<T> CoordinatorMetadataRead<T> {
     }
 }
 
+/// Pin the exact Ready Coordinator, original maintenance term and immutable rule
+/// cut in one ReadIndex view. The scheduling result grants no execution authority.
+pub(crate) async fn read_scheduled_quality_rules(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    query: meta_protocol::source::quality::QualityScheduleQuery,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::source::quality::QualityScheduleRead>, ReadFailure>
+{
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_scheduled_quality_rules(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &query,
+                actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+            )
+        },
+    )
+    .await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
 /// Select all data and grants from the same view and retain the shorter recovery floor.
 pub(crate) async fn read_quality_rules(
     root: &ActualRaft,

@@ -1,6 +1,8 @@
 use super::*;
 mod quality;
+mod schedule;
 pub use quality::read_quality_rules;
+pub use schedule::read_scheduled_quality_rules;
 pub(super) mod semantic;
 pub use semantic::read_semantic_view;
 
@@ -697,12 +699,28 @@ pub(super) fn selected_reader_deadline(
     transport: &meta_protocol::source::transport::SourceTransportActor,
     now: meta_protocol::command::InstantValue,
 ) -> io::Result<Option<meta_protocol::command::InstantValue>> {
+    reader_deadline(selected, target, transport, now, None)
+}
+
+fn reader_deadline(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+    expected: Option<&coordinator::CoordinatorIdentity>,
+) -> io::Result<Option<meta_protocol::command::InstantValue>> {
     if !selected_acl_reader(selected, target, transport, now)? {
         return Ok(None);
     }
     let Some(lease) = selected.coordinator_lease(
         transport.certificate_sha256,
-        None,
+        expected.map(|id| {
+            (
+                transport.enrollment_revision,
+                id.coordinator_id.as_str(),
+                id.incarnation.as_str(),
+            )
+        }),
         target,
         now,
         CoordinatorPurpose::NewQuery,

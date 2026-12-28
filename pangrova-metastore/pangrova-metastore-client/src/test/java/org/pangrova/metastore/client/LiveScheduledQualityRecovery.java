@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.RetainedCondition;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.EventFields;
@@ -51,7 +52,16 @@ record LiveScheduledQualityRecovery(ExecutionOwnerClient owners, SourceIssuerAut
         var expires = fields.owner().anchor().expiresAt();
         var remaining = Duration.between(Instant.now(), expires).toNanos();
         assertTrue(remaining > 0);
-        assertFalse(new CountDownLatch(1).await(remaining, TimeUnit.NANOSECONDS));
+        // A relative timeout uses the monotonic clock. The lease uses wall time, which can drift
+        // during the minute-long wait. Require both clocks to stay within the original test budget.
+        long limit = System.nanoTime() + remaining + LIMIT.toNanos();
+        var timer = new CountDownLatch(1);
+        do {
+            long budget = limit - System.nanoTime();
+            assertTrue(budget > 0, "Wall clock did not reach the original execution expiry");
+            assertFalse(timer.await(Math.min(remaining, budget), TimeUnit.NANOSECONDS));
+            remaining = Duration.between(Instant.now(), expires).toNanos();
+        } while (remaining > 0);
         assertFalse(Instant.now().isBefore(expires));
         var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
         var term = owners.begin(LiveMaintenanceTerm.acquisition("quality-sweep"), deadline)
@@ -80,15 +90,15 @@ record LiveScheduledQualityRecovery(ExecutionOwnerClient owners, SourceIssuerAut
         System.out.println("PASS scheduled closure at epoch " + term.getEpoch() + " matched VERIFIED revision "
                 + prepared.verified() + " and exact Resolve receipt at " + receipt.getAppliedRevision()
                 + ", original NOT_ACCEPTED, conflicting fingerprint rejected and tenant slot retained");
-        retireClaim(deadline);
+        var next = retireClaim(deadline);
         requireClosed(deadline);
         assertTrue(owners.begin(LiveMaintenanceTerm.release("quality-swept", term), deadline)
                 .submit().getReceipt().getMaintenance().getReleased());
-        return new Closed(fields, prepared, operation.original(), receipt, objects);
+        return new Closed(fields, prepared, operation.original(), receipt, objects, next);
     }
 
     record Closed(EventFields fields, LiveJournalTransfer.Prepared prepared, ExecutionOwnerMutationRequest original,
-            ExecutionOwnerMutationReceipt receipt, LocalJournalObjects objects) {
+            ExecutionOwnerMutationReceipt receipt, LocalJournalObjects objects, ExecutionAnchor next) {
         void verifyRestart(MetaRoute source, MetaRoute execution, MetaClient coordinator, MetaClient issuer,
                 MetaClient provider) throws IOException {
             var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
@@ -135,7 +145,7 @@ record LiveScheduledQualityRecovery(ExecutionOwnerClient owners, SourceIssuerAut
                 .setLeaseMillis(15000).setMaxBatch(1)).build(), deadline).submit().getReceipt();
     }
 
-    private void retireClaim(Instant deadline) {
+    private ExecutionAnchor retireClaim(Instant deadline) {
         var claim = claim("recovered", deadline);
         assertEquals(1, claim.getClaimedExpired().getAnchorsCount(), claim::toString);
         var anchor = claim.getClaimedExpired().getAnchors(0);
@@ -155,6 +165,7 @@ record LiveScheduledQualityRecovery(ExecutionOwnerClient owners, SourceIssuerAut
         assertTrue(next.fencingToken() > anchor.getFencingToken());
         System.out.println("PASS expired claim blocked before closure, re-fenced after closure and retired, "
                 + "tenant admitted " + next.executionId());
+        return next;
     }
 
     private static ExecutionOwnerMutationRequest.Builder action(String id) {

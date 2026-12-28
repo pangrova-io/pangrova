@@ -34,16 +34,27 @@ pub(super) fn initial_expiry(
         || fence.generation != holder_generation
         || fence.token != holder_token
         || current.anchor.recovery_drain_state != 0
-        || !current_scope_clock(selected, EXECUTION_OWNER_SCOPE, now)?
     {
         return Ok(None);
     }
-    let Some(raw) = selected.get(owner::maintenance_key(g).map_err(err)?)? else {
+    Ok(maintenance_until(selected, &fence, epoch, now)?.map(|expiry| until.min(expiry)))
+}
+
+pub(in crate::source) fn maintenance_until(
+    selected: &mut Selected<'_, '_>,
+    fence: &coordinator::CoordinatorFence,
+    epoch: i64,
+    now: InstantValue,
+) -> io::Result<Option<InstantValue>> {
+    if !current_scope_clock(selected, EXECUTION_OWNER_SCOPE, now)? {
+        return Ok(None);
+    }
+    let Some(raw) = selected.get(owner::maintenance_key(selected.generation).map_err(err)?)? else {
         return Ok(None);
     };
     let (revision, term) = owner::MaintenanceTerm::decode_slot(&raw).map_err(err)?;
     prior(revision, selected.previous)?;
     Ok(term
-        .filter(|term| term.held_by(&fence, epoch, now))
-        .map(|term| until.min(term.expires_at)))
+        .filter(|term| term.held_by(fence, epoch, now))
+        .map(|term| term.expires_at))
 }

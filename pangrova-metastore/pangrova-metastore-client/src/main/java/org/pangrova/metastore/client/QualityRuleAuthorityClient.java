@@ -7,6 +7,8 @@ import io.grpc.Status;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.QualityRuleObservation;
 import org.pangrova.protocol.meta.v1.QualityRulesObservation;
 import org.pangrova.protocol.meta.v1.ReadQualityRulesRequest;
 import org.pangrova.protocol.meta.v1.ReadQualityRulesResponse;
@@ -235,18 +237,7 @@ public final class QualityRuleAuthorityClient {
                     row.getRuleNameBytes().toByteArray()) >= 0) {
                 throw invalid("Invalid quality rule identity or ordering");
             }
-            var severity = switch (row.getSeverity()) {
-                case 1 -> Severity.INFO;
-                case 2 -> Severity.WARNING;
-                case 3 -> Severity.ERROR;
-                default -> throw invalid("Unknown quality severity");
-            };
-            var created = ReadObservationChecks.requireInstant(row.getCreatedAt(), "Invalid quality rule creation");
-            if (created.isAfter(at) || created.getNano() % 1000 != 0) throw invalid("Invalid quality rule timestamp");
-            var definition = new Create(row.getRuleName(), row.getExpression(), severity,
-                    row.hasMessage() ? Optional.of(row.getMessage()) : Optional.empty(),
-                    row.hasSchedule() ? Optional.of(row.getSchedule()) : Optional.empty());
-            rows.add(new Rule(row.getRuleId(), definition, created));
+            rows.add(decodeRule(row, at));
             previous = row.getRuleName();
         }
         if (page.hasNextName() && !previous.equals(page.getNextName())) {
@@ -254,6 +245,26 @@ public final class QualityRuleAuthorityClient {
         }
         return new Page(revision, rows, page.hasNextName() ? Optional.of(new Cursor(previous, revision))
                 : Optional.empty(), expiry);
+    }
+
+    static Rule decodeRule(QualityRuleObservation row, Instant at) {
+        var severity = switch (row.getSeverity()) {
+            case 1 -> Severity.INFO;
+            case 2 -> Severity.WARNING;
+            case 3 -> Severity.ERROR;
+            default -> throw invalid("Unknown quality severity");
+        };
+        var created = ReadObservationChecks.requireInstant(row.getCreatedAt(), "Invalid quality rule creation");
+        if (created.isAfter(at) || created.getNano() % 1000 != 0) throw invalid("Invalid quality rule timestamp");
+        var definition = new Create(row.getRuleName(), row.getExpression(), severity,
+                row.hasMessage() ? Optional.of(row.getMessage()) : Optional.empty(),
+                row.hasSchedule() ? Optional.of(row.getSchedule()) : Optional.empty());
+        return new Rule(row.getRuleId(), definition, created);
+    }
+
+    /** Bind internal discovery to the original registered process and elected maintenance term. */
+    public QualityScheduleReader schedules(CoordinatorProcessFence holder, long epoch) {
+        return new QualityScheduleReader(channel, route, holder, epoch);
     }
 
     private void requireChannel(Intent intent) {

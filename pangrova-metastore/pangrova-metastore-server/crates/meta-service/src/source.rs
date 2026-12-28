@@ -118,6 +118,14 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
         let (certificate, _permit) = self.admit(&request)?;
         file::read(self, certificate, request.into_inner()).await
     }
+    async fn read_scheduled_quality_rules(
+        &self,
+        request: Request<wire::ReadScheduledQualityRulesRequest>,
+    ) -> Result<Response<wire::ReadScheduledQualityRulesResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        quality::schedule::read(self, certificate, request.into_inner()).await
+    }
+
     async fn read_quality_rules(
         &self,
         request: Request<wire::ReadQualityRulesRequest>,

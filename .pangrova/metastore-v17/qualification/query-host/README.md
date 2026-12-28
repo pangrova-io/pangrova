@@ -120,8 +120,9 @@ must retain the original admission lock. The standalone qualification JVM
 then exits after closing the external fixtures. Process termination does
 not prove recovery, takeover or release of the unresolved slot.
 
-Run with `--maintenance` to check maintenance leadership without starting
-a query or a Native Worker. Two Coordinators register over mTLS, install a
+Run with `--maintenance` to check maintenance leadership, query admission
+and retirement without a Native Worker. Docker provides an isolated
+versioned MinIO bucket. Two Coordinators register over mTLS, install a
 catalog baseline and become Ready. A standalone test interceptor withholds
 the real Rust mutation reply and then the first status reply for each of
 acquire, renew and release. The actual election must recover the exact
@@ -154,6 +155,22 @@ reports a conflict. Closing alone does not release capacity. Only a fenced
 claim and retirement make the tenant slot available again.
 After a Rust process restart, fresh mTLS clients resolve the original
 closure receipt and confirm both key outcomes and the retired owner.
+
+The final cutover checks use the Coordinator journal publisher and anchor
+store against the live execution group. A test interceptor pauses an
+encoded request while the first Coordinator releases leadership and the
+second takes over. A scheduled parent cannot lend a child, even with live
+Coordinator work. The attempted child must remain absent and the parent
+must be unchanged. An ordinary parent under a five-second admission can
+lend one child with its own thirty-second lease. The parent cannot retire
+until its child drains.
+
+For the delayed initial COMMIT, MinIO already holds the verified original.
+Rust must reject the old term without publishing QUEUED or dispatching work.
+The pending reservation and its tenant charge are intentionally retained.
+Fresh clients verify the same pending key, execution grant, absent child
+and exact MinIO version after a Rust restart. These checks exercise journal
+admission and cancellation, without executing the generated SQL.
 
 Run with `--quality` to exercise caller-owned rule definitions without a JDBC
 data source. The test publishes a managed Iceberg catalog using the source

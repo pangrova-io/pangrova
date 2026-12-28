@@ -537,6 +537,45 @@ final class MetaExecutionAnchorStoreTest {
     }
 
     @Test
+    void aQualityChildCannotOutliveTheOriginalAdmissionInItsDispatchDeadline() {
+        var parent = limitedQuery();
+        var expiry = Instant.now().plusSeconds(4).truncatedTo(ChronoUnit.MICROS);
+        service.renewBeforeReservation = true;
+        assertTrue(store.reserveCoordinatorStatement(parent, expiry));
+        service.denial = ExecutionOwnerRejected.Reason.PROTECTED;
+        assertTrue(store.tryAcquireQualityRead("child", parent, LEASE, "tenant").isEmpty());
+        assertTrue(service.original.hasAcquireQualityRead());
+        assertEquals(OwnerService.at(expiry), service.original.getAbsoluteDeadline());
+        assertEquals(LEASE.toMillis(), service.original.getAcquireQualityRead().getLeaseMillis());
+    }
+
+    @Test
+    void qualityDeadlineTracksOnlyTheReservedGrantAcrossRenewalExitAndReuse() {
+        var work = new MetaCoordinatorWork(PROCESS, 1);
+        var original = qualityParent("one");
+        var expiry = Instant.now().plusSeconds(4);
+        var call = expiry.plusSeconds(4);
+        work.reserved(original, expiry);
+        var renewal = new ExecutionAnchor(original.executionId(), original.ownerId(), original.ownerIncarnation(),
+                original.fencingToken(), original.acquiredAt(), original.expiresAt().plusSeconds(30));
+        assertEquals(expiry, work.dispatchDeadline(renewal, call));
+        assertEquals(expiry.minusSeconds(1), work.dispatchDeadline(renewal, expiry.minusSeconds(1)));
+        assertEquals(call, work.dispatchDeadline(qualityParent("other"), call));
+        var successor = new ExecutionAnchor(original.executionId(), original.ownerId(), original.ownerIncarnation(),
+                original.fencingToken() + 1, original.acquiredAt(), original.expiresAt());
+        assertEquals(call, work.dispatchDeadline(successor, call));
+        work.exited(successor);
+        assertEquals(expiry, work.dispatchDeadline(renewal, call));
+        work.exited(renewal);
+        assertEquals(call, work.dispatchDeadline(original, call));
+        work.reserved(successor, expiry);
+        work.exited(original);
+        assertEquals(expiry, work.dispatchDeadline(successor, call));
+        work.yieldedAll();
+        assertEquals(call, work.dispatchDeadline(successor, call));
+    }
+
+    @Test
     void expiredAdmissionRefusesReservationBeforeAnyOwnershipRpc() {
         var grant = limitedQuery();
         int reads = service.reads.get();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Real foreground journal, signed issuer and managed Iceberg catalog in one group.
+mod schedule;
 use super::{ddl::*, *};
 use meta_protocol::{
     journal::acceptance::JournalProviderActor,
@@ -258,7 +259,7 @@ pub(super) async fn exercise(
             expression: "id > 0".into(),
             severity: QualitySeverity::Error,
             message: None,
-            schedule: None,
+            schedule: Some("0 0 1 * * ?".into()),
         }),
     };
     let create = quality(f, &intent);
@@ -297,8 +298,16 @@ pub(super) async fn exercise(
         }
     )
     .is_none());
+    let discovery = schedule::Discovery {
+        db,
+        route,
+        member,
+        limits,
+    };
+    let page = Box::pin(discovery.acquire(sm, f, &scope, &rows.rows[0])).await;
     snapshot(sm, f).await;
     assert_eq!(observed(f, &scope).unwrap(), rows);
+    let page = Box::pin(discovery.takeover(sm, f, page)).await;
     let session = Foreground {
         db,
         route,
@@ -333,6 +342,7 @@ pub(super) async fn exercise(
     let empty = observed(f, &scope).unwrap();
     assert_eq!(empty.rule_revision, removed.applied_revision);
     assert!(empty.rows.is_empty());
+    discovery.removed(f, &page);
     let erase = managed(
         f,
         Action::DropTable {

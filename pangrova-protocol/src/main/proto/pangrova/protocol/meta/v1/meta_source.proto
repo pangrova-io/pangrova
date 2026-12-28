@@ -117,6 +117,7 @@ service SourceAuthorityService {
   // Bounded current namespace/table bindings and metadata-location pointer for
   // one authenticated Coordinator actor. No native metadata or manifest bytes.
   rpc ReadManagedIcebergCatalog(ReadManagedIcebergCatalogRequest) returns (ReadManagedIcebergCatalogResponse);
+  rpc ReadScheduledQualityRules(ReadScheduledQualityRulesRequest) returns (ReadScheduledQualityRulesResponse);
   rpc ReadQualityRules(ReadQualityRulesRequest) returns (ReadQualityRulesResponse);
   rpc ReadSemanticView(ReadSemanticViewRequest) returns (ReadSemanticViewResponse);
   // Exact original task admission selection for one canonical network TaskRequest
@@ -1067,6 +1068,51 @@ message QualityRulesObservation {
 message ReadQualityRulesResponse {
   oneof result {
     QualityRulesObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// Internal maintenance discovery. No query, execution or publication authority.
+message ReadScheduledQualityRulesRequest {
+  ReadRoute route = 1;
+  CoordinatorProcessFence holder = 2;
+  optional int64 epoch = 3;
+  optional uint64 after = 4;
+  optional uint64 through = 5;
+  optional uint32 limit = 6;
+  AnchorInstant absolute_deadline = 7;
+}
+
+message ScheduledQualityRule {
+  string tenant = 1;
+  string principal = 2;
+  string catalog = 3;
+  string catalog_incarnation = 4;
+  uint64 catalog_revision = 5;
+  string schema = 6;
+  string table = 7;
+  bytes table_uuid = 8;
+  QualityRuleObservation rule = 9;
+}
+
+message ScheduledQualityRulesObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  CoordinatorProcessFence holder = 5;
+  optional int64 epoch = 6;
+  optional uint64 after = 7;
+  optional uint64 horizon = 8;
+  optional uint64 last_visited = 9;
+  repeated uint64 observed_ids = 10;
+  repeated ScheduledQualityRule rows = 11;
+  optional uint64 authorization_revision = 12;
+}
+
+message ReadScheduledQualityRulesResponse {
+  oneof result {
+    ScheduledQualityRulesObservation observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
   }
 }

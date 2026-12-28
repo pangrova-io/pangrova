@@ -21,7 +21,8 @@ trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/classes" "$tmp/data"
 if [[ "${1:-}" == "--maintenance" ]]; then
     "$JAVA_HOME/bin/javac" -encoding UTF-8 -proc:none --release 17 -cp "$cp" \
-        -d "$tmp/classes" "$here/LiveMaintenanceElection.java" "$here/LiveMaintenanceLeader.java"
+        -d "$tmp/classes" "$here/LiveMaintenanceElection.java" "$here/LiveMaintenanceLeader.java" \
+        "$here/LiveMaintenanceCutover.java" "$here/LiveScheduledRequest.java"
     export PANGROVA_REQUIRE_META_INTEROP=1
     "$JAVA_HOME/bin/java" -Djava.io.tmpdir="$tmp" -Dpangrova.meta.server.bin="$META_SERVER_BIN" \
         -cp "$tmp/classes:$cp" org.pangrova.metastore.client.LiveMaintenanceElection "$tmp/data"

@@ -22,6 +22,16 @@ pub(super) fn binding(
     let Some(owned) = load_acl(selected, &t.tenant, principal)? else {
         return Ok(None);
     };
+    binding_with_acl(selected, t, principal, mutation, &owned)
+}
+
+pub(super) fn binding_with_acl(
+    selected: &mut Selected<'_, '_>,
+    t: &QualityTarget,
+    principal: &str,
+    mutation: bool,
+    owned: &OwnedAcl,
+) -> io::Result<Option<VerifiedTableRoot>> {
     let refs = owned.refs();
     let Ok(acl) = owned.view(&refs).scope_privileges(principal, &t.tenant) else {
         return Ok(None);

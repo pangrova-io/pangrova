@@ -18,6 +18,7 @@ use meta_protocol::{
 use sha2::{Digest, Sha256};
 pub(crate) mod closure;
 mod quality;
+pub(super) use quality::maintenance_until;
 mod read_task;
 pub use read_task::{read_accepted_task_authority, ReadTaskApproval};
 

@@ -9,6 +9,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.RegistryDiscovery;
 import org.pangrova.metastore.client.RootRecoveryAuthorityClient.ActiveScope;
@@ -182,12 +183,26 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 ExecutionOwnerClient second, CoordinatorMembershipSession b);
     }
 
-    static void qualifyElection(Path directory, MaintenanceElection election) throws Exception {
+    @FunctionalInterface
+    interface CutoverRestart {
+        void verify(MetaClient coordinator, MetaClient issuer, MetaClient provider) throws Exception;
+    }
+
+    @FunctionalInterface
+    interface MaintenanceCutover {
+        CutoverRestart verify(MetaRoute registry, MetaRoute source, MetaRoute execution, MetaClient coordinator,
+                CoordinatorMembershipSession first, MetaClient peer, CoordinatorMembershipSession second,
+                MetaClient issuer, MetaClient provider, ExecutionAnchor next) throws Exception;
+    }
+
+    record Election(String scope, String prefix, MaintenanceElection lease, MaintenanceCutover turnover) {}
+
+    static void qualifyElection(Path directory, Election election) throws Exception {
         qualify(directory, Optional.empty(), Scenario.REGISTRY, Optional.of(election));
     }
 
     private static <T> void qualify(Path temporary, Optional<LiveQueryHostScenario<T>> host, Scenario workload,
-            Optional<MaintenanceElection> election) throws Exception {
+            Optional<Election> election) throws Exception {
         Path binary = locateMetaServerBinary();
         if (binary == null || !Files.isExecutable(binary)) {
             if (host.isPresent() || "1".equals(System.getenv("PANGROVA_REQUIRE_META_INTEROP"))) {
@@ -554,14 +569,19 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var journalSigner = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
             var executionPolicy = LiveTaskWindowRecovery.policy(
                     Sha256Digests.sha256().digest(rawPublic(journalSigner)));
-            if (host.isPresent()) {
-                var policy = host.orElseThrow();
+            if (host.isPresent() || election.isPresent()) {
+                var scope = host.map(LiveQueryHostScenario::journalScope)
+                        .orElseGet(() -> election.orElseThrow().scope());
+                var prefix = host.map(LiveQueryHostScenario::journalPrefix)
+                        .orElseGet(() -> election.orElseThrow().prefix());
                 var provider = executionPolicy.getJournalProvider().toBuilder()
-                        .setProviderScopeSha256(ByteString.copyFrom(HexFormat.of().parseHex(policy.journalScope())))
-                        .setExactKeyPrefix(policy.journalPrefix());
-                executionPolicy = executionPolicy.toBuilder().setMaxAnchors(16)
-                        .setMaxJournalRecords(64).setMaxJournalBytes(2 * 1024 * 1024)
-                        .setJournalProvider(provider).build();
+                        .setProviderScopeSha256(ByteString.copyFrom(HexFormat.of().parseHex(scope)))
+                        .setExactKeyPrefix(prefix);
+                var configured = executionPolicy.toBuilder().setJournalProvider(provider);
+                if (host.isPresent()) {
+                    configured.setMaxAnchors(16).setMaxJournalRecords(64).setMaxJournalBytes(2 * 1024 * 1024);
+                }
+                executionPolicy = configured.build();
             }
             var executionSpec = scopeSpec(executionPolicy, fill(24), "archive/execution");
             var execution = provisionScope(rootAdmin, "provision-execution", executionSpec).provisionedRoute();
@@ -747,17 +767,22 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             }
             var coordSessionB = readyCoordinator(coordBClient, coordRoute, workload, "coordinator-b", "inc-two");
             if (election.isPresent()) {
-                election.get().verify(
+                election.get().lease().verify(
                         coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8), coordSessionA,
                         coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8), coordSessionB);
                 var closed = LiveQueryJournal.verifyQuality(work,
                         executionSpec.getExecutionOwner().getJournalProvider(), sourceRoute, execution,
                         coordAClient, coordSessionA, issuerClient, journalClient);
+                var pending = election.orElseThrow().turnover().verify(coordRoute, sourceRoute, execution,
+                        coordAClient, coordSessionA, coordBClient, coordSessionB, issuerClient, journalClient,
+                        closed.scheduled().next());
                 for (var active : clients) active.close();
                 var restarted = restartRegistryServer(binary, configPath, processes, server);
-                closed.verifyRestart(sourceRoute, execution, client(clients, authority, coordAId, userPort, userLeafHex),
-                        client(clients, authority, issuerId, userPort, userLeafHex),
-                        client(clients, authority, journalId, userPort, userLeafHex));
+                var auditClient = client(clients, authority, coordAId, userPort, userLeafHex);
+                var signer = client(clients, authority, issuerId, userPort, userLeafHex);
+                var custody = client(clients, authority, journalId, userPort, userLeafHex);
+                closed.verifyRestart(sourceRoute, execution, auditClient, signer, custody);
+                pending.verify(auditClient, signer, custody);
                 restarted.stopGracefully();
                 return;
             }

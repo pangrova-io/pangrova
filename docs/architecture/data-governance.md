@@ -38,6 +38,22 @@ execute `RUN DATA QUALITY CHECK` or enforce writes. Do not rely on these
 definitions for enforcement in a separate deployment. The dedicated endpoint
 does not read rules or results from the PostgreSQL governance store.
 
+### Maintenance discovery on Meta
+
+Only the elected maintenance process can read scheduled rules through
+the `QualityScheduleReader` client. It captures the applied log index as an upper
+bound and visits at most 16 rule IDs per page in ascending order. Each page
+checks the current process identity and term, resolves the table UUID to
+its current name and checks the owner's access in the same read view.
+A rename preserves the binding. Reusing a name cannot transfer the rule.
+
+The scan cursor counts visited IDs, including rules that cannot currently
+run. These IDs are private to maintenance. A failed read cannot be treated
+as an empty page. Start a new scan after a leadership change. Discovery
+does not grant execution rights. A scheduled query must still present its
+original term at admission and journal commit. A successor cannot use a
+previous holder's pending admission to launch a second query.
+
 ### Governance service with a controlled table registry
 
 Production rule reads and saves use a stable controlled-table UUID. Catalog, schema

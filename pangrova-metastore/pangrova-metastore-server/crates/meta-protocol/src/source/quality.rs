@@ -3,7 +3,9 @@
 //! the authenticated issuer. Measurements and diagnostic history are not state cells.
 mod cell;
 mod read;
+mod schedule;
 pub use read::*;
+pub use schedule::*;
 mod write;
 pub use cell::*;
 pub use write::*;

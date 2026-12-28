@@ -304,3 +304,106 @@ fn exact_lookup_touches_five_preimages_independent_of_roster_length_and_fails_cl
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn schedule_interval_bounds_even_sparse_work_and_never_authorizes_by_id_alone() {
+    use meta_protocol::{
+        coordinator::{CoordinatorFence, CoordinatorIdentity},
+        source::acl::TenantQueryLimits,
+    };
+    let (path, db, bounds) = source_test_db("quality-schedule-pages");
+    let (scope, table, now) = fixture();
+    let mut batch = AtomicBatch::new(bounds);
+    for id in [3, 4, 6, 8] {
+        let mut rule = definition(&scope.target, &table, now, id, &format!("r{id}"), "alex");
+        if id >= 6 {
+            rule.definition.schedule = Some("0 0 1 * * ?".into());
+        }
+        if id == 6 {
+            // The same principal in another tenant does not authorize this lookup.
+            rule.owner.tenant = "other".into();
+            rule.owner.table_uuid = [18; 16];
+        }
+        for cell in rule.records() {
+            batch
+                .put(
+                    Family::State,
+                    &cell.key(2).unwrap(),
+                    &cell.encode(id).unwrap(),
+                )
+                .unwrap();
+        }
+    }
+    // No direct-role roster. An active principal with incomplete ACL cannot
+    // turn the final row into a successful empty or partial page.
+    for acl in [
+        AclCell::Tenant(TenantAuthority {
+            tenant: scope.target.tenant.clone(),
+            active: true,
+            allowed_catalogs: vec![],
+            allowed_schemas: vec![],
+            query_limits: TenantQueryLimits {
+                max_concurrent_queries: 1,
+                max_queued_queries: 1,
+                max_daily_query_count: 10,
+                max_daily_scan_bytes: 1024,
+            },
+        }),
+        AclCell::Membership(TenantMembership {
+            tenant: scope.target.tenant.clone(),
+            principal: "alex".into(),
+            role: "reader".into(),
+        }),
+    ] {
+        batch
+            .put(
+                Family::State,
+                &acl.identity().key(2).unwrap(),
+                &acl.encode(1).unwrap(),
+            )
+            .unwrap();
+    }
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    let read = |after, through, limit, records, bytes| {
+        let pinned = db.read_view().unwrap();
+        let mut selected = cut(&pinned, 10, records);
+        selected.max_bytes = bytes;
+        let q = QualityScheduleQuery {
+            holder: CoordinatorFence {
+                identity: CoordinatorIdentity {
+                    coordinator_id: "h".into(),
+                    incarnation: "i".into(),
+                },
+                generation: 1,
+                token: 1,
+            },
+            epoch: 2,
+            after,
+            through: Some(through),
+            limit,
+        };
+        let mut result = QualityScheduleRead {
+            horizon: through,
+            last_visited: 0,
+            observed_ids: vec![],
+            rows: vec![],
+            authorization_revision: 1,
+            valid_through: now,
+        };
+        let complete = super::super::schedule::page(&mut selected, &q, &mut result).unwrap();
+        assert!(result.rows.is_empty());
+        complete.then_some((result.observed_ids, result.last_visited, selected.raw.len()))
+    };
+    // Four charged originals per rule. No row after the inclusive bound is selected.
+    assert_eq!(read(0, 3, 16, 4, 65536), Some((vec![3], 3, 4)));
+    assert_eq!(read(0, 8, 2, 8, 65536), Some((vec![3, 4], 4, 8)));
+    assert_eq!(read(4, 5, 2, 1, 1024), Some((vec![], 5, 0)));
+    let resumed = read(4, 7, 2, 12, 65536).unwrap();
+    assert_eq!(resumed.0, [6]);
+    assert_eq!(resumed.1, 7);
+    assert!(read(0, 8, 16, 64, 65536).is_none());
+    assert!(read(0, 7, 16, 7, 65536).is_none());
+    assert!(read(0, 7, 16, 64, 1).is_none());
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}

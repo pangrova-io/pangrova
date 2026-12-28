@@ -78,6 +78,22 @@ impl SourceRpc for Probe {
             result: None,
         }))
     }
+    async fn read_scheduled_quality_rules(
+        &self,
+        request: Request<wire::ReadScheduledQualityRulesRequest>,
+    ) -> Result<Response<wire::ReadScheduledQualityRulesResponse>, Status> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let observation = wire::ScheduledQualityRulesObservation {
+            holder: request.into_inner().holder,
+            observed_ids: vec![1; ORDINARY_BYTES + 1],
+            ..Default::default()
+        };
+        Ok(Response::new(wire::ReadScheduledQualityRulesResponse {
+            result: Some(
+                wire::read_scheduled_quality_rules_response::Result::Observation(observation),
+            ),
+        }))
+    }
     async fn read_quality_rules(
         &self,
         _: Request<wire::ReadQualityRulesRequest>,
@@ -508,4 +524,33 @@ fn file_acl_check_requires_exact_original_target_shapes() {
             "unexpected accepted file ACL check: {bad:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn scheduled_quality_uses_bounded_request_and_quality_response_limits() {
+    let entered = Arc::new(AtomicUsize::new(0));
+    let (mut client, stop, task) =
+        serve_probe(&entered, Default::default(), ORDINARY_BYTES * 2).await;
+    let request = |size| wire::ReadScheduledQualityRulesRequest {
+        route: Some(wire::ReadRoute {
+            group_id: vec![1; size],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let reply = client
+        .read_scheduled_quality_rules(request(1))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reply.encoded_len() > ORDINARY_BYTES);
+    let oversized = client
+        .read_scheduled_quality_rules(request(ORDINARY_BYTES))
+        .await
+        .unwrap_err();
+    assert_eq!(oversized.code(), tonic::Code::OutOfRange);
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    drop(client);
+    let _ = stop.send(());
+    task.await.unwrap().unwrap();
 }

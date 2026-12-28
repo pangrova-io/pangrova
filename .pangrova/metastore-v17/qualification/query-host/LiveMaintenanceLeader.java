@@ -49,18 +49,18 @@ public final class LiveMaintenanceLeader implements ClientInterceptor {
 
     private LiveMaintenanceLeader() {}
 
-    public static LiveMaintenanceLeader install() {
+    public static LiveMaintenanceLeader install(ClientInterceptor turnover) {
         var fault = new LiveMaintenanceLeader();
         InternalConfiguratorRegistry.setConfigurators(List.of(new InternalConfigurator() {
             @Override
             public void configureChannelBuilder(ManagedChannelBuilder<?> builder) {
-                builder.intercept(fault);
+                builder.intercept(fault, turnover);
             }
         }));
         return fault;
     }
 
-    private static MetaMaintenanceLease lease(ExecutionOwnerClient client, CoordinatorMembershipSession session) {
+    static MetaMaintenanceLease lease(ExecutionOwnerClient client, CoordinatorMembershipSession session) {
         var selected = new MetaExecutionAnchorStore.Authority(client, session.expectedPrivatePeerFence(),
                 Optional.of(session), session::requireConfirmedReady);
         return new MetaMaintenanceLease(budget -> selected);

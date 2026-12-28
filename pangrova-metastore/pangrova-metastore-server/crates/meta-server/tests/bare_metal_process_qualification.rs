@@ -1855,6 +1855,12 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
             .await,
     );
     expect_mounted(
+        "ExecutionOwnerService/ReadMaintenanceTerm",
+        execution
+            .read_maintenance_term(wire::ReadMaintenanceTermRequest::default())
+            .await,
+    );
+    expect_mounted(
         "ExecutionOwnerService/ReadExecutionOwnership",
         execution
             .read_execution_ownership(wire::ReadExecutionOwnershipRequest::default())
@@ -2200,6 +2206,12 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
             .await,
     );
 
+    expect_mounted(
+        "SourceAuthorityService/ReadScheduledQualityRules",
+        source
+            .read_scheduled_quality_rules(wire::ReadScheduledQualityRulesRequest::default())
+            .await,
+    );
     expect_mounted(
         "SourceAuthorityService/ReadQualityRules",
         source
