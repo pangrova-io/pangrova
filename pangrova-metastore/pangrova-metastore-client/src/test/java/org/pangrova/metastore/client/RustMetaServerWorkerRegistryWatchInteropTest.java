@@ -398,7 +398,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var summary = SourceBootstrapCodec.rosterSummary(sourceRows);
             var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(64, 1_048_576, 128, 64, 262_144,
                     new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame",
-                            host.filter(LiveQueryHostScenario::semantic).isPresent() ? 31 : 15),
+                            15 | (host.filter(LiveQueryHostScenario::semantic).isPresent() ? 16 : 0)
+                                    | (workload == Scenario.READ_TASK
+                                            || host.filter(LiveQueryHostScenario::taskWindows).isPresent() ? 32 : 0)),
                     new SourceBootstrapCodec.CatalogConfigPolicy(1, configScope, "private/catalog-config"),
                     Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(sourcePub),
                     Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(catalogPub),

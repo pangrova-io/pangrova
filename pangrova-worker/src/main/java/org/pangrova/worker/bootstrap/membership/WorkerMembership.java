@@ -21,6 +21,9 @@ public interface WorkerMembership extends TaskAdmissionAuthority, AutoCloseable 
 
     boolean admissionOpen();
 
+    /** May wait for an in-flight renewal. Only the independent soft telemetry sender may use this snapshot. */
+    Optional<WorkerLease> sampleLease();
+
     /** Exact current Ready lease/fence, or throws when not Ready/live. */
     WorkerLease currentReadyLease();
 

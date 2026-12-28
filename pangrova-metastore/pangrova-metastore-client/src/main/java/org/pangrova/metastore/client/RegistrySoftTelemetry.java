@@ -34,7 +34,7 @@ final class RegistrySoftTelemetry {
     private record Latest(WorkerRegistryWatchProjection.Fence fence, long sequence, boolean direct) {}
 
     private record Sample(HeartbeatRequest value, Cut cut, Lease lease,
-                          MetaCallDeadline budget, long weight) {}
+                          MetaCallDeadline budget, long weight, boolean polled) {}
 
     RegistrySoftTelemetry(int maxWorkers) { this.maxWorkers = Math.min(maxWorkers, MAX_WORKERS); }
 
@@ -71,6 +71,12 @@ final class RegistrySoftTelemetry {
     }
 
     void retain(Snapshot view) {
+        // A member may disappear and reappear between two placement reads. Revoke on publication.
+        samples.entrySet().removeIf(entry -> {
+            if (valid(entry.getKey(), entry.getValue(), view)) return false;
+            retainedWeight -= entry.getValue().weight();
+            return true;
+        });
         latest.entrySet().removeIf(entry -> {
             var member = view.members().get(entry.getKey());
             return member == null || !member.lease().fence().equals(entry.getValue().fence());
@@ -79,7 +85,10 @@ final class RegistrySoftTelemetry {
 
     boolean pulled(String id, Lease lease, long workerSequence) {
         var previous = latest(id, lease);
-        if (previous != null && previous.sequence() > workerSequence) return false;
+        if (previous != null && (previous.sequence() > workerSequence
+                || previous.sequence() == workerSequence && previous.direct())) {
+            return false;
+        }
         latest.put(id, new Latest(lease.fence(), workerSequence, false));
         var sample = samples.remove(id);
         if (sample != null) retainedWeight -= sample.weight();
@@ -91,16 +100,54 @@ final class RegistrySoftTelemetry {
         return selected != null && selected.direct();
     }
 
+    // One poll can only invalidate the exact observation it started with. The Worker may
+    // legitimately return the same sequence on two distinct authenticated reads.
+    record Pull(String id, long generation, Sample previous) {}
+
+    Pull beginPull(String id) {
+        return new Pull(id, generation, samples.get(id));
+    }
+
+    void discardPull(Pull poll) {
+        String id = poll.id();
+        var sample = samples.get(id);
+        if (poll.generation() == generation && sample != null && sample == poll.previous() && sample.polled()) {
+            retainedWeight -= sample.weight();
+            samples.remove(id);
+        }
+    }
+
+    boolean publishPull(HeartbeatRequest value, long originalGeneration, long workerSequence,
+            Cut cut, Lease lease, Snapshot view, MetaCallDeadline budget) {
+        if (originalGeneration != generation) return false;
+        return store(value, workerSequence, new Sample(value, cut, lease, budget, weight(value), true), view);
+    }
+
     boolean publish(HeartbeatRequest value, long originalGeneration, long workerSequence, long weight,
             Cut cut, Lease lease, Snapshot view,
             MetaCallDeadline budget) {
         if (originalGeneration != generation) return false;
-        var candidate = new Sample(value, cut, lease, budget, weight);
+        var candidate = new Sample(value, cut, lease, budget, weight, false);
+        return store(value, workerSequence, candidate, view);
+    }
+
+    private boolean store(HeartbeatRequest value, long workerSequence, Sample candidate, Snapshot view) {
+        Lease lease = candidate.lease();
+        long weight = candidate.weight();
         String id = value.workerId();
         if (!valid(id, candidate, view)) return false;
         var highest = latest(id, lease);
-        if (workerSequence <= 0 || highest != null && workerSequence <= highest.sequence()) return false;
+        if (workerSequence <= 0 || !candidate.polled() && highest != null
+                && workerSequence <= highest.sequence()) {
+            return false;
+        }
         var previous = samples.get(id);
+        if (previous != null && previous.polled() && candidate.polled()
+                && previous.lease().equals(lease)
+                && (!WorkerRegistryWatchProjection.covers(previous.cut().applied(), candidate.cut().applied())
+                || candidate.cut().observedAt().isBefore(previous.cut().observedAt()))) {
+            return false;
+        }
         long delta = weight - (previous == null ? 0 : previous.weight());
         if ((previous == null && samples.size() >= maxWorkers) || retainedWeight + delta > MAX_TOTAL_WEIGHT) {
             // Bound lock hold on every request, even with a large selected roster.
@@ -121,10 +168,17 @@ final class RegistrySoftTelemetry {
                 return false;
             }
         }
-        budget.requireLive();
-        latest.put(id, new Latest(lease.fence(), workerSequence, true));
+        candidate.budget().requireLive();
+        // Do not remove a newer sample before the replacement has passed every validity and capacity check.
+        if (candidate.polled()) {
+            if (!pulled(id, lease, workerSequence)) return false;
+            // pulled() already deducted the old sample's weight.
+            retainedWeight += weight;
+        } else {
+            latest.put(id, new Latest(lease.fence(), workerSequence, true));
+            retainedWeight += delta;
+        }
         samples.put(id, candidate);
-        retainedWeight += delta;
         return true;
     }
 
@@ -156,6 +210,7 @@ final class RegistrySoftTelemetry {
         var now = Instant.now();
         return now.isBefore(observed.expiresAt()) && now.isBefore(cut.expiresAt())
                 && current != null && !member.transportFenced() && current.lifecycle() == Lifecycle.READY
+                && (!sample.polled() || current.equals(observed))
                 && observed.lifecycle() == Lifecycle.READY && current.fence().equals(observed.fence())
                 && current.staticRevision() == observed.staticRevision()
                 && current.staticSha256().equals(observed.staticSha256())

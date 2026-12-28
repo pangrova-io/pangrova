@@ -3,6 +3,10 @@ package org.pangrova.metastore.client;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.GetWorkerRequest;
+import org.pangrova.protocol.meta.v1.WorkerLease;
+import org.pangrova.protocol.meta.v1.WorkerLifecycle;
 import org.pangrova.protocol.meta.v1.WorkerProcessIdentity;
 
 import java.io.IOException;
@@ -35,6 +39,7 @@ final class LiveWorkerProcess {
     private final int workerPort;
     private ProcessIncarnationStore.Identity identity;
     private Process child;
+    private LiveQueryHostScenario.WorkerDeployment original;
 
     LiveWorkerProcess() throws IOException {
         try (var coordinator = new ServerSocket(0, 1, InetAddress.getByName(HOST));
@@ -48,6 +53,7 @@ final class LiveWorkerProcess {
     String internalKey() { return internalKey; }
 
     AutoCloseable start(LiveQueryHostScenario.WorkerDeployment deployment) throws Exception {
+        original = deployment;
         Path work = Files.createDirectory(deployment.directory().resolve("worker"),
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))).toRealPath();
         Path ledger = work.resolve("admission");
@@ -144,7 +150,39 @@ final class LiveWorkerProcess {
         assertTrue(member.transportPort() > 0);
         assertEquals(identity.ownershipDomainId(), member.workerExecutionIdentity().admissionDomainId());
         assertEquals(identity.incarnationId(), member.workerExecutionIdentity().incarnationId());
+        // Observe a complete hard renewal before exercising the single admission. A rejected read
+        // stops the run. Never retry SQL or submit while an authority operation is unresolved.
+        try (var observer = new MetaClient(original.worker())) {
+            var before = readLease(observer);
+            var after = await().atMost(Duration.ofSeconds(20)).pollInterval(Duration.ofMillis(250))
+                    .until(() -> readLease(observer), lease -> Long.compareUnsigned(
+                            lease.getRevision(), before.getRevision()) > 0);
+            assertEquals(before.getFence(), after.getFence());
+            assertEquals(before.getRegistrationRevision(), after.getRegistrationRevision());
+            assertEquals(before.getRegistrationRecordSha256(), after.getRegistrationRecordSha256());
+            var expiry = MetaWireCodec.decodeInstant(after.getCommittedExpiresAt());
+            assertTrue(expiry.isAfter(MetaWireCodec.decodeInstant(before.getCommittedExpiresAt())));
+            System.out.println("Worker original revision=" + before.getRevision() + " renewed="
+                    + after.getRevision() + " expires=" + expiry);
+        }
         System.out.println("PASS Worker process, Native health and exact Rust Ready member pid=" + child.pid());
+    }
+
+    private WorkerLease readLease(MetaClient observer) {
+        assertTrue(child.isAlive());
+        var route = original.registry();
+        var reply = observer.getWorker(route, GetWorkerRequest.newBuilder().setRoute(MetaWireCodec.encodeRoute(route))
+                .setWorkerId(ID).setAbsoluteDeadline(MetaWireCodec.encodeInstant(
+                        MetaCallDeadline.absoluteAfter(Duration.ofSeconds(3)))).build());
+        assertTrue(reply.hasObservation() && reply.getObservation().hasMember(), "Missing original Worker");
+        var member = reply.getObservation().getMember();
+        assertTrue(!member.getTransportFenced());
+        var lease = member.getLease();
+        assertEquals(WorkerLifecycle.WORKER_READY, lease.getLifecycle());
+        assertEquals(ID, lease.getFence().getIdentity().getWorkerId());
+        assertEquals(identity.ownershipDomainId(), lease.getFence().getIdentity().getAdmissionDomainId());
+        assertEquals(identity.incarnationId(), lease.getFence().getIdentity().getIncarnationId());
+        return lease;
     }
 
     private Map<String, String> settings(LiveQueryHostScenario.WorkerDeployment deployment, Path work, Path ledger) {

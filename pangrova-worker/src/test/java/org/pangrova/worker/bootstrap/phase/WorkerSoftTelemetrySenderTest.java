@@ -192,6 +192,11 @@ class WorkerSoftTelemetrySenderTest {
         }
 
         @Override
+        public Optional<WorkerLease> sampleLease() {
+            return admissionOpen() ? Optional.ofNullable(currentReadyLease()) : Optional.empty();
+        }
+
+        @Override
         public WorkerLease currentReadyLease() {
             WorkerLease current = ready;
             if (current == null) {

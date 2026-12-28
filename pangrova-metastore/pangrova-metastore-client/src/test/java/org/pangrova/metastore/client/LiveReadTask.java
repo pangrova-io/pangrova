@@ -73,12 +73,8 @@ record LiveReadTask(MetaRoute root, MetaRoute execution, WorkerLease lease, Work
         }
     }
 
-    void requireSessionDenied(EventFields fields, Instant end) {
-        approval(fields, end).requireDenied();
-    }
-
-    private Active approval(EventFields fields, Instant end) {
-        return approval(fields, end, worker, lease);
+    Active approval(EventFields fields, Instant end, boolean forBeta) {
+        return forBeta ? approval(fields, end, other, beta) : approval(fields, end, worker, lease);
     }
 
     private Active approval(EventFields fields, Instant end, WorkerExecutionAuthorityClient worker, WorkerLease lease) {
@@ -89,8 +85,7 @@ record LiveReadTask(MetaRoute root, MetaRoute execution, WorkerLease lease, Work
         return new Active(worker, lease, seal, approval);
     }
 
-    Active verifyOpen(MetaRoute source, EventFields fields, Instant end) {
-        var active = approval(fields, end);
+    void verifyOpen(MetaRoute source, EventFields fields, Instant end, Active active) {
         var seal = active.seal();
         var approval = active.approval();
         var subject = fields.subject();
@@ -108,16 +103,24 @@ record LiveReadTask(MetaRoute root, MetaRoute execution, WorkerLease lease, Work
         new Active(worker, lease, seal, ByteString.copyFrom(bytes)).requireDenied();
         var changed = seal.toBuilder().setDeadlineEpochMs(seal.getDeadlineEpochMs() - 1).build();
         new Active(worker, lease, changed, approval).requireDenied();
+        // The enrolled signer may shorten approval, but cannot replace the roster seal.
+        var signedChange = TableFreeTaskApproval.sign(root, changed, subject.tenant(), subject.principal(),
+                fields.acceptanceSha256(), workerId, fields.owner().enrollmentRevision(),
+                Instant.ofEpochMilli(changed.getDeadlineEpochMs()), leaf, key);
+        new Active(worker, lease, changed, signedChange).requireDenied();
         var wrongEvent = TableFreeTaskApproval.sign(root, seal, subject.tenant(), subject.principal(),
                 "22".repeat(32), workerId, fields.owner().enrollmentRevision(), end, leaf, key);
         new Active(worker, lease, seal, wrongEvent).requireDenied();
         requireExpired(fields, active);
-        var second = approval(fields, end, other, beta);
+        approval(fields, end, other, beta).requireDenied();
+        worker.read(seal, lease, LIMIT, approval).requireFresh();
+    }
+
+    void verifyRevocation(EventFields fields, Instant deadline, Active second) {
         other.read(second.seal(), beta, LIMIT, second.approval()).requireFresh();
+        approval(fields, deadline, worker, lease).requireDenied();
         revoke.run();
         second.requireDenied();
-        worker.read(seal, lease, LIMIT, approval).requireFresh();
-        return active;
     }
 
     private void requireExpired(EventFields fields, Active active) {

@@ -586,11 +586,23 @@ replaced owner prevents signing. Meta validates the signature against the origin
 enrolled Coordinator leaf. It checks the Worker transport identity and Ready
 lease, the execution owner, active tenant membership, the original SQL
 admission and its receipt, and the matching open journal record and index in
-the same view. A terminal transfer, local statement reservation, conflicting
-write authority or task window closes this path. The proof revision refers
-to the journal acceptance. Its reply echoes the SHA-256 digest of the exact
-approval. The complete proof request remains bounded to 4 KiB and the
-approval to 3 KiB.
+the same view. A terminal transfer, local statement reservation or
+conflicting write authority closes this path.
+
+That view must contain exactly one open, unexpired `table-free-output/v1`
+window for the execution. The original owner opens attempt 1 after journal
+acceptance. Its one credit covers slot 0 and the first, still dispatched
+`PURE_IDEMPOTENT` attempt. The roster and its immutable manifest both bind
+the SHA-256 digest of the canonical admission seal. The slot binds the
+complete attempt digest and uses its first 16 bytes as the attempt ID.
+The dispatch binds the original request checksum and the digest of the
+serialized Worker execution identity. Missing or competing windows, a
+reservation without dispatch, replacement, terminal state or returned
+credit prevent admission.
+
+The proof cites the dispatch revision, expires no later than the window,
+and echoes the SHA-256 digest of the signed approval. The complete proof
+request remains bounded to 4 KiB and the approval to 3 KiB.
 
 An empty approval selects the existing source task path. A nonempty approval
 never grants access to tables or writes. Invalid or expired approval cannot
@@ -806,8 +818,22 @@ process. Its identity alone never confers access.
 
 After Watch acknowledges a complete cut, the Coordinator can use its Ready
 Workers while telemetry is still in flight. It applies the new membership
-and transport fences immediately and never copies telemetry from the old
-cut. An incomplete or expired cut cannot supply placement candidates.
+and transport fences immediately. During the next poll, the registry can
+still use its own verified observation for the exact same Ready lease,
+route, generation and activation. The original observation and deadline
+must remain live. A changed lease, absent result or failed poll discards
+the exact polled value present when the read began. A delayed failure
+cannot discard a later successful poll, even at the same Worker sequence.
+A poll at the same sequence cannot replace a direct report. Poll replies
+must not regress the applied log position or observation time. Removing or
+fencing a member discards its sample when the new view is published. An incomplete
+or expired cut cannot supply placement candidates.
+
+When a Worker telemetry tick coincides with hard lease renewal, only the
+independent sampler waits for that operation. It reads the confirmed Ready
+lease and releases the renewal lock before collecting load or sending an
+RPC. A missing, unresolved or draining lease supplies no new capacity.
+Task admission remains closed throughout an unresolved renewal.
 
 A soft telemetry sample cannot extend a Worker lease. Publication checks
 the current authorization deadline after acquiring the sample lock. After
@@ -876,8 +902,36 @@ Before signing a table-free output task the Coordinator reads window
 different Worker or task ID cannot reset this identity. An existing
 window (including a released one), an unavailable authority or a missing
 answer stops issuance. Only explicit absence allows the remaining checks
-to proceed. This read does not reserve a slot. The Worker independently
-checks for competing work at its own selected revision.
+to proceed. This read does not reserve a slot.
+
+The source policy must explicitly enable task-window objects with bit 32.
+The four source-frame purposes require mask 15. A site can add semantic
+definitions (16), task-window objects (32), or both, producing masks 31,
+47 or 63 respectively. Under the configured, versioned source root,
+the Coordinator stores each original at
+`task-window/<tenant-sha256>/<execution-sha256>/<purpose>/<content-sha256>.pb`.
+The roster contains the canonical admission seal. The report contains the
+full retained Worker report. The Worker authorization read checks the
+selected policy, exact tenant and execution namespace, scope, provider and
+roster digest. A catalog, SQL journal or source-write grant cannot grant it.
+
+Before sending the only request the Coordinator uses `tableFree` to open,
+reserve and dispatch one idempotent slot. Each operation has a distinct ID
+and an original request saved in the protected process admission directory.
+Each original object has a single PUT following its durable START. The
+Coordinator records its acknowledged version before reading and verifying
+that exact version. Keep this directory with the original process ledger
+and restrict access to the owning service account. A new process cannot
+adopt its predecessor's operation. Transport uncertainty permits only an
+exact status lookup. A missing receipt or uncertain upload holds the work
+for reconciliation and never permits retransmission.
+
+The drain listener requires the same attempt and original seal. A successful
+Native report must prove physical owner release and complete one of one
+work units. Complete binds the exact verified report version. Cancel accepts
+only independent drain evidence for a failed or cancelled attempt. Unknown
+delivery or a disconnected Worker never establishes release. Retirement
+requires a released receipt with zero outstanding credit.
 
 Before sending task bytes, `taskWindows().dispatch(draft)` prepares the
 transition for the exact slot, attempt, Worker incarnation, task, plan

@@ -95,3 +95,27 @@ FRAMES bucket. This mode checks authenticated CREATE, PUBLISH and SHOW, same-key
 two publishers racing on one epoch, independent restart, and the exact retained definition.
 The catalog seed remains at revision one. The `--catalog-alter` and `--native-worker` modes
 exercise their own deployments independently.
+
+The Native Worker run uses a separate versioned source-frame bucket. It checks
+the selected Worker identity and live capacity before one remote query. The
+test reads back exactly one canonical roster and one physically drained Native
+report, checks their immutable versions against the original Open and Complete
+records, and verifies the same attempt and checksum through Reserve and Dispatch.
+
+Run `bash .pangrova/metastore-v17/qualification/query-host/run.sh --native-worker-lost-replies`
+with the same Native Worker environment to exercise lost task window receipts.
+The isolated qualification JVM withholds each decoded Rust OK for Open,
+Reserve, Dispatch and Complete and delivers gRPC UNAVAILABLE to the Coordinator.
+Each submission must be followed by exactly one ResolveTaskWindow for the saved
+original, with the same deadline and an identical recovered receipt. A duplicate
+submission, different operation identity, or missing receipt fails the check.
+
+Run with `--native-worker-unresolved` to lose both the Dispatch reply and
+the reply to the Coordinator's single ResolveTaskWindow. Rust still holds
+one charged slot. The SELECT must fail without a result endpoint and
+without reporting physical drain. The check compares each request with
+its saved original and checks that no Complete, Cancel or output report
+appears. The Coordinator's normal shutdown must refuse to retire and
+must retain the original admission lock. The standalone qualification JVM
+then exits after closing the external fixtures. Process termination does
+not prove recovery, takeover or release of the unresolved slot.

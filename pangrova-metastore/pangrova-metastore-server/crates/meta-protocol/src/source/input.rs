@@ -410,9 +410,41 @@ pub struct FrameProviderPolicy {
     pub purpose_mask: u8,
 }
 impl FrameProviderPolicy {
+    /// Only explicit source policy can opt into task-window originals.
+    pub const TASK_WINDOW_PURPOSE: u8 = 32;
+    pub(crate) fn allowed_purposes(mask: u8) -> bool {
+        mask & !(15 | super::semantic::DEFINITION_PURPOSE | Self::TASK_WINDOW_PURPOSE) == 0
+    }
+    pub fn require_task_roster(
+        &self,
+        tenant: &str,
+        execution: &str,
+        roster: &crate::object::ImmutableObjectRef,
+    ) -> Result<(), CodecError> {
+        use crate::source::publication::hex;
+        use sha2::{Digest, Sha256};
+        self.append(&mut Vec::new())?;
+        roster.validate(64 * 1024)?;
+        let key = format!(
+            "{}/task-window/{}/{}/roster/{}.pb",
+            self.key_prefix,
+            hex(&Sha256::digest(tenant.as_bytes()).into()),
+            hex(&Sha256::digest(execution.as_bytes()).into()),
+            hex(&roster.content_sha256)
+        );
+        if self.purpose_mask & Self::TASK_WINDOW_PURPOSE == 0
+            || self.provider != roster.provider
+            || self.scope_sha256 != roster.scope_sha256
+            || roster.object_key != key
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(())
+    }
+
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         if self.purpose_mask == 0
-            || self.purpose_mask & !(15 | super::semantic::DEFINITION_PURPOSE) != 0
+            || !Self::allowed_purposes(self.purpose_mask)
             || self.key_prefix.is_empty()
             || self.key_prefix.len() > 800
             || self

@@ -562,7 +562,8 @@ public final class CoordinatorBootstrap {
                     anchors::reserveCoordinatorStatement, anchors::recordCoordinatorExit));
             query.configureMetaTaskAuthority(metaRuntime::executionAuthorityEpoch,
                     (tasks, writes) -> metaTaskSelectionEmitter(() -> metaRuntime, meta.sourceFrames(),
-                            metaSourceFrameAccessor, tasks, writes, id -> query.queryManager().getStateMachine(id)));
+                            metaSourceFrameAccessor, tasks, writes, id -> query.queryManager().getStateMachine(id),
+                            admissionStateDirectory));
         }
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (nativeIndexOutput != null) query.configureNativeIndexOutput(nativeIndexOutput);
@@ -1202,10 +1203,12 @@ public final class CoordinatorBootstrap {
             ObjectLocation frameLocation, ObjectStoreAccessorProvider frameAccessor,
             org.pangrova.coordinator.task.CoordinatorTaskTracker taskTracker,
             org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeTracker,
-            java.util.function.Function<String, org.pangrova.query.lifecycle.QueryStateMachine> states) {
+            java.util.function.Function<String, org.pangrova.query.lifecycle.QueryStateMachine> states,
+            Path admission) {
         return new CoordinatorMetaTaskSelectionEmitter(runtime,
                 new CoordinatorMetaOriginalSourceTaskRegistrar(frameLocation, frameAccessor, taskTracker, writeTracker),
-                new CoordinatorReadTaskApproval(taskTracker, states));
+                new CoordinatorReadTaskApproval(taskTracker, states, new CoordinatorReadTaskWindows(
+                        new TaskWindowObjects(frameLocation, frameAccessor), admission, taskTracker)));
     }
 
     private void requireMetaSqlSessionConfiguration(MetaStartup meta) {

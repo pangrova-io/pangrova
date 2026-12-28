@@ -7,10 +7,15 @@ import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.metastore.client.task.ExternalWriteReservation;
 import org.pangrova.metastore.client.task.TaskWindowChecks;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
@@ -38,6 +43,19 @@ import org.pangrova.protocol.meta.v1.TaskWindowServiceGrpc;
 import org.pangrova.protocol.meta.v1.TaskWindowSinkContract;
 import org.pangrova.protocol.meta.v1.TaskWindowSlotObservation;
 import org.pangrova.protocol.meta.v1.TaskWindowState;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.CompletionState;
+import org.pangrova.protocol.v2.CoverageReport;
+import org.pangrova.protocol.v2.ErrorClass;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.ExecutionError;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 
 import java.nio.ByteBuffer;
 import java.time.Instant;
@@ -66,6 +84,125 @@ final class TaskWindowRecoveryTest {
     private static final RaftLogId APPLIED = RaftLogId.newBuilder().setTerm(1).setNodeId(0).setIndex(8).build();
 
     private static Instant now() { return Instant.now().truncatedTo(ChronoUnit.MICROS); }
+
+    private static TaskAdmissionSealRequest originalSeal(Instant deadline) {
+        var attempt = TaskAttemptId.newBuilder().setTaskId("task").setQueryOrJobId("query")
+                .setPlanEpoch(1).setControlEpoch(1).setFencingToken(4_294_967_297L)
+                .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder()
+                        .setAdmissionDomainId("12345678-1234-4234-9234-123456789000")
+                        .setIncarnationId("12345678-1234-4234-9234-123456789001"))
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder()
+                        .setOwnerId("coord").setOwnerIncarnation("inc").setFencingToken(8));
+        return TaskAdmissionSealRequest.newBuilder().setAttempt(attempt)
+                .setDeadlineEpochMs(deadline.toEpochMilli()).setProtocol(CanonicalProtocolIdentity.current())
+                .setCanonicalRequestChecksum(Checksum.newBuilder()
+                        .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFromUtf8("x".repeat(32)))).build();
+    }
+
+    private static ExactObjectRevision object(String key, int size) {
+        return new ExactObjectRevision(StorageType.S3, "ab".repeat(32), "private/" + key, "v1", size);
+    }
+
+    private static TaskReport finished(TaskAdmissionSealRequest seal) {
+        return TaskReport.newBuilder().setAttempt(seal.getAttempt()).setState(TaskState.TASK_STATE_FINISHED)
+                .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE)
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED)
+                .setCoverage(CoverageReport.newBuilder().setCompletionState(CompletionState.COMPLETION_STATE_COMPLETE)
+                        .setExpectedWorkUnits(1).setCompletedWorkUnits(1).setCoverageRatio(1.0)).build();
+    }
+
+    private static TableFreeTaskWindow output(Fixture f, TaskAdmissionSealRequest seal) {
+        return f.recovery.tableFree(seal, object("roster", seal.getSerializedSize()),
+                Sha256Digests.sha256Hex(seal.toByteArray()), Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
+    }
+
+    @Test
+    void completeRequiresOriginalNativeReportWithExactObjectAndWinner() throws Exception {
+        try (var f = new Fixture()) {
+            var deadline = now().plusSeconds(5);
+            var seal = originalSeal(deadline);
+            var window = output(f, seal);
+            var report = finished(seal);
+            var revision = object("output", report.getSerializedSize());
+            var digest = Sha256Digests.sha256Hex(report.toByteArray());
+            var request = window.complete(OP, deadline, seal, report, revision, digest).original();
+            TaskWindowCompletion.requireReport(request, seal.getAttempt().getTaskId());
+            var action = request.getComplete();
+            assertEquals(1, action.getWinningAttemptNumber());
+            assertEquals(1, action.getCoverageCount());
+            assertEquals(0, action.getCoverage(0).getStart());
+            assertEquals(0, action.getCoverage(0).getEnd());
+            assertEquals(seal.getCanonicalRequestChecksum().getDigest(), action.getRequestChecksum());
+            assertEquals(window.dispatch(NEXT, deadline).original().getDispatch().getAttemptId(), action.getAttemptId());
+            assertThrows(IllegalArgumentException.class, () -> window.cancel(OP, deadline, seal, report));
+            assertThrows(IllegalArgumentException.class, () -> window.complete(OP, deadline, seal, report, revision,
+                    "ab".repeat(32)));
+            assertThrows(IllegalArgumentException.class, () -> window.complete(OP, deadline, seal, report,
+                    object("output", report.getSerializedSize() + 1), digest));
+            var other = seal.toBuilder().setDeadlineEpochMs(seal.getDeadlineEpochMs() - 1).build();
+            assertThrows(IllegalArgumentException.class, () -> window.complete(OP, deadline, other, report,
+                    revision, digest));
+        }
+    }
+
+    @Test
+    void unknownDrainConflictingAttemptAndPartialCoverageNeverReleaseOutput() throws Exception {
+        try (var f = new Fixture()) {
+            var deadline = now().plusSeconds(5);
+            var seal = originalSeal(deadline);
+            var window = output(f, seal);
+            var good = finished(seal);
+            for (var bad : java.util.List.of(
+                    good.toBuilder().clearExecutionDrainState().build(),
+                    good.toBuilder().setState(TaskState.TASK_STATE_RUNNING).build(),
+                    good.toBuilder().setAttempt(seal.getAttempt().toBuilder().setAttemptId(1)).build(),
+                    good.toBuilder().setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_RECONCILED).build(),
+                    good.toBuilder().clearCoverage().build(),
+                    good.toBuilder().setCoverage(good.getCoverage().toBuilder().setCompletedWorkUnits(0)).build(),
+                    good.toBuilder().setCoverage(good.getCoverage().toBuilder().setCoverageRatio(Double.NaN)).build(),
+                    good.toBuilder().setCoverage(good.getCoverage().toBuilder()
+                            .setCompletionState(CompletionState.COMPLETION_STATE_PARTIAL)).build())) {
+                assertThrows(IllegalArgumentException.class, () -> window.complete(OP, deadline, seal, bad,
+                        object("output", bad.getSerializedSize()), Sha256Digests.sha256Hex(bad.toByteArray())));
+                assertThrows(IllegalArgumentException.class, () -> window.cancel(OP, deadline, seal, bad));
+            }
+            var exit = CanonicalTaskAdmissionSeals.closedWithoutOwner(seal);
+            var cancelled = window.cancel(OP, deadline, seal, exit).original().getCancel();
+            assertTrue(cancelled.getProvenDrain());
+            assertTrue(cancelled.getCancelWindow());
+            assertEquals(WorkerRegistryIntentCodec.sha256(exit.toByteString()), cancelled.getDrainProofSha256());
+            assertThrows(IllegalArgumentException.class, () -> window.cancel(OP, deadline, seal,
+                    exit.toBuilder().clearExecutionDrainState().build()));
+            assertThrows(IllegalArgumentException.class, () -> window.cancel(OP, deadline, seal,
+                    exit.toBuilder().setAttempt(seal.getAttempt().toBuilder().setPlanEpoch(3)).build()));
+            assertThrows(IllegalArgumentException.class, () -> window.complete(OP, deadline, seal, exit,
+                    object("output", exit.getSerializedSize()), Sha256Digests.sha256Hex(exit.toByteArray())));
+        }
+    }
+
+    @Test
+    void failedOutputRequiresTheDrainedAttemptAndNoSuccessfulCoverage() throws Exception {
+        try (var f = new Fixture()) {
+            var deadline = now().plusSeconds(5);
+            var seal = originalSeal(deadline);
+            var window = output(f, seal);
+            var failure = finished(seal).toBuilder().setState(TaskState.TASK_STATE_FAILED)
+                    .setCoverage(CoverageReport.newBuilder().setExpectedWorkUnits(1).addFailedWorkUnitIds("task")
+                            .setCompletionState(CompletionState.COMPLETION_STATE_PARTIAL))
+                    .setError(ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_INTERNAL)
+                            .setMessage("Read failed").setCode("FAILED").setFailedComponent("output")).build();
+            var cancelled = window.cancel(OP, deadline, seal, failure).original().getCancel();
+            assertEquals(WorkerRegistryIntentCodec.sha256(failure.toByteString()), cancelled.getDrainProofSha256());
+            for (var invalid : java.util.List.of(failure.toBuilder().clearError().build(),
+                    failure.toBuilder().setCoverage(finished(seal).getCoverage()).build(),
+                    failure.toBuilder().setCoverage(failure.getCoverage().toBuilder()
+                            .setFailedWorkUnitIds(0, "foreign")).build(),
+                    failure.toBuilder().clearExecutionDrainState().build())) {
+                assertThrows(IllegalArgumentException.class, () -> window.cancel(OP, deadline, seal, invalid));
+            }
+        }
+    }
 
     @Test
     void closeEmptyHasTheSameCanonicalCommitmentAsRust() {
@@ -322,6 +459,40 @@ final class TaskWindowRecoveryTest {
                 assertThrows(IllegalArgumentException.class, () -> f.recovery.resolve(altered, now().plusSeconds(4)));
             }
             f.requireNoCalls();
+        }
+    }
+
+    @Test
+    void lostReadWindowMutationsOnlyResolveTheirExactSavedOriginal() throws Exception {
+        try (var f = new Fixture()) {
+            var deadline = now().plusSeconds(5);
+            var seal = originalSeal(deadline);
+            var window = output(f, seal);
+            var success = finished(seal);
+            var output = object("output", success.getSerializedSize());
+            var cancelled = CanonicalTaskAdmissionSeals.closedWithoutOwner(seal);
+            int count = 0;
+            for (var pending : java.util.List.of(
+                    window.open(ByteString.copyFromUtf8("open"), deadline),
+                    window.reserve(ByteString.copyFromUtf8("reserve"), deadline),
+                    window.dispatch(ByteString.copyFromUtf8("dispatch"), deadline),
+                    window.complete(ByteString.copyFromUtf8("complete"), deadline, seal, success, output,
+                            Sha256Digests.sha256Hex(success.toByteArray())),
+                    window.cancel(ByteString.copyFromUtf8("cancel"), deadline, seal, cancelled))) {
+                byte[] saved = pending.original().toByteArray();
+                assertEquals(Status.Code.UNAVAILABLE,
+                        assertThrows(StatusRuntimeException.class, pending::submit).getStatus().getCode());
+                var exact = TaskWindowMutationRequest.parseFrom(saved);
+                assertEquals(exact, f.service.entered.get());
+                assertTrue(f.recovery.resolve(exact, now().plusSeconds(4)).hasMissing());
+                assertThrows(IllegalStateException.class, pending::submit);
+                var changed = exact.toBuilder().setOperationId(ByteString.copyFromUtf8("resend")).build();
+                assertThrows(IllegalArgumentException.class, () -> f.recovery.resolve(changed, deadline));
+                count++;
+                assertEquals(count, f.service.mutations.get());
+                assertEquals(count, f.service.resolutions.get());
+            }
+            assertEquals(0, f.service.reads.get());
         }
     }
 

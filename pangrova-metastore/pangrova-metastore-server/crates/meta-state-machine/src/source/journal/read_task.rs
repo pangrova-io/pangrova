@@ -8,9 +8,10 @@ use meta_protocol::{
         task::{decode_canonical_attempt, TaskFrameRole},
         transport::SourceTransportActor,
     },
-    task::window::execution_roots_range,
     worker::{WorkerIdentity, WorkerLifecycle},
 };
+
+mod window;
 
 /// Additional signed fields. The same signature must cover every field of
 /// WorkerExecutionProofIntent and the table-free purpose, including all three digests.
@@ -46,17 +47,17 @@ impl ReadTaskApproval {
     }
 }
 
-fn attempt_matches(intent: &WorkerExecutionProofIntent, identity: &WorkerIdentity) -> bool {
+fn participant(intent: &WorkerExecutionProofIntent, identity: &WorkerIdentity) -> Option<[u8; 32]> {
     let Ok(attempt) =
         decode_canonical_attempt(&intent.canonical_attempt_body, &intent.attempt_sha256)
     else {
-        return false;
+        return None;
     };
     let (Some(worker), Some(owner)) = (attempt.worker_execution_identity, attempt.execution_owner)
     else {
-        return false;
+        return None;
     };
-    attempt.query_or_job_id == intent.execution
+    (attempt.query_or_job_id == intent.execution
         && attempt.task_id == intent.task_id
         && attempt.control_epoch == intent.original_control_epoch
         && attempt.stage_id >= 0
@@ -67,7 +68,8 @@ fn attempt_matches(intent: &WorkerExecutionProofIntent, identity: &WorkerIdentit
         && owner.owner_incarnation == intent.owner_incarnation
         && owner.fencing_token == intent.fencing_token as u64
         && worker.admission_domain_id == identity.admission_domain_id
-        && worker.incarnation_id == identity.incarnation_id
+        && worker.incarnation_id == identity.incarnation_id)
+        .then(|| meta_protocol::source::task::frames::worker_execution_sha256(&worker))
 }
 
 fn ready_worker(
@@ -77,7 +79,7 @@ fn ready_worker(
     intent: &WorkerExecutionProofIntent,
     worker_id: &str,
     now: InstantValue,
-) -> io::Result<Option<WorkerMember>> {
+) -> io::Result<Option<(WorkerMember, [u8; 32])>> {
     let cert = transport.certificate_sha256;
     if !selected.require_transport_subject(
         &RootActorRole::Worker,
@@ -97,12 +99,12 @@ fn ready_worker(
     let (revision, actor) = RootActorEnrollment::decode(&raw).map_err(err)?;
     prior(revision, selected.previous)?;
     let identity = actor.worker_identity().map_err(err)?;
-    if revision != transport.enrollment_revision
-        || identity.worker_id != worker_id
-        || !attempt_matches(intent, &identity)
-    {
+    if revision != transport.enrollment_revision || identity.worker_id != worker_id {
         return Ok(None);
     }
+    let Some(worker_sha256) = participant(intent, &identity) else {
+        return Ok(None);
+    };
     let Some(member) = selected.registered_worker(&identity, now)? else {
         return Ok(None);
     };
@@ -115,11 +117,10 @@ fn ready_worker(
     {
         return Ok(None);
     }
-    Ok(Some(member))
+    Ok(Some((member, worker_sha256)))
 }
 
-/// Deny competing work even when only its reservation exists. A window is
-/// detected by a single bounded lookup, without loading a plan or its slots.
+/// Local execution and source writes cannot coexist with this read.
 fn no_other_work(
     selected: &mut Selected<'_, '_>,
     anchor: &AnchorState,
@@ -151,18 +152,7 @@ fn no_other_work(
     {
         return Ok(false);
     }
-    let remaining = selected.max_bytes.saturating_sub(selected.bytes);
-    if remaining == 0 {
-        return Ok(false);
-    }
-    let (lo, hi) = execution_roots_range(g, query).map_err(err)?;
-    let page = selected
-        .view
-        .state_cursor(StateFamily::State, ScanStart::Inclusive(&lo), Some(&hi))
-        .map_err(err)?
-        .next_page(1, remaining)
-        .map_err(err)?;
-    Ok(page.records.is_empty() && !page.has_more)
+    Ok(true)
 }
 
 /// Check an already authenticated table-free approval against one applied view.
@@ -205,7 +195,7 @@ pub fn read_accepted_task_authority(
     let Some(floor) = selected_floor_deadline(&mut selected, &execution, now, applied)? else {
         return Ok(None);
     };
-    let Some(worker) = ready_worker(
+    let Some((worker, worker_sha256)) = ready_worker(
         &mut selected,
         transport,
         &source,
@@ -255,6 +245,32 @@ pub fn read_accepted_task_authority(
     {
         return Ok(None);
     }
+    let Some(dispatch) = window::select(
+        &mut selected,
+        &owner.anchor,
+        &execution,
+        intent,
+        worker_sha256,
+        revision,
+        now,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(source_policy) = selected.source_policy()? else {
+        return Ok(None);
+    };
+    if source_policy
+        .frame_provider
+        .require_task_roster(
+            &accepted.subject.tenant,
+            &intent.execution,
+            &dispatch.roster,
+        )
+        .is_err()
+    {
+        return Ok(None);
+    }
     let Some(admission) = current_admission(
         &mut selected,
         &execution,
@@ -267,6 +283,7 @@ pub fn read_accepted_task_authority(
         return Ok(None);
     };
     let expires_at = owner_expiry(&owner, Some(&admission))
+        .min(dispatch.expiry)
         .min(worker.expires_at)
         .min(approval.expires_at)
         .min(floor);
@@ -279,8 +296,7 @@ pub fn read_accepted_task_authority(
     }
     Ok(Some(SelectedWorkerExecutionProof {
         expires_at,
-        // There is no separate task mutation. This is the original committed acceptance revision.
-        task_revision: revision,
+        task_revision: dispatch.revision,
         worker_enrollment_revision: transport.enrollment_revision,
         worker_registration_revision: worker.registration_revision,
         execution_route: execution,

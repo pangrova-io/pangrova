@@ -85,6 +85,12 @@ public final class WorkerHardMembership implements AutoCloseable {
         return !draining.get() && !permanentlyFenced.get() && session.admissionOpen();
     }
 
+    /** A soft sample may join the bounded hard renewal. The nonblocking admission gate stays independent. */
+    public synchronized Optional<WorkerLease> sampleLease() {
+        if (draining.get() || permanentlyFenced.get()) return Optional.empty();
+        return session.admissionReadyLease();
+    }
+
     /** The exact currently committed Ready lease, never a startup-only copy. */
     public WorkerLease currentReadyLease() {
         requireLive();

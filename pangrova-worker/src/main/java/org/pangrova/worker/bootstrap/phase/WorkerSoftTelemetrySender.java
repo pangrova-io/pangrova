@@ -59,9 +59,8 @@ final class WorkerSoftTelemetrySender implements AutoCloseable {
     private void tick() {
         if (closed) return;
         try {
-            if (!membership.admissionOpen()) return;
-            WorkerLease lease = membership.currentReadyLease();
-            if (lease == null || lease.getLifecycle() != WorkerLifecycle.WORKER_READY) return;
+            WorkerLease lease = membership.sampleLease().orElse(null);
+            if (closed || lease == null || lease.getLifecycle() != WorkerLifecycle.WORKER_READY) return;
             HeartbeatRequest heartbeat = WorkerHeartbeatBootstrap.collectHeartbeatRequest(config, refs);
             var report = membership.reportSoftTelemetry(lease, sample(heartbeat, nextSequence()));
             if (membership.admissionOpen() && lease.equals(membership.currentReadyLease())) {

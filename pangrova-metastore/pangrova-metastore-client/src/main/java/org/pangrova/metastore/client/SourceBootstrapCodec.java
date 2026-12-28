@@ -61,6 +61,7 @@ public final class SourceBootstrapCodec {
     private static final int PROVIDER_OSS = 2;
     private static final int REQUIRED_FRAME_PURPOSES = 15;
     private static final int SEMANTIC_DEFINITIONS = 16;
+    private static final int TASK_WINDOW_ORIGINALS = 32;
     private static final int MAX_OBJECT_KEY_BYTES = 2048;
     private static final int MAX_VERSION_BYTES = 1024;
     private static final int MAX_NAME_BYTES = 1024;
@@ -153,8 +154,7 @@ public final class SourceBootstrapCodec {
             requireProvider(provider);
             scopeSha256 = copyDigest(scopeSha256, "frame scope");
             requirePrefix(keyPrefix);
-            if (purposeMask != REQUIRED_FRAME_PURPOSES
-                    && purposeMask != (REQUIRED_FRAME_PURPOSES | SEMANTIC_DEFINITIONS)) {
+            if ((purposeMask & ~(SEMANTIC_DEFINITIONS | TASK_WINDOW_ORIGINALS)) != REQUIRED_FRAME_PURPOSES) {
                 throw new IllegalArgumentException("Invalid source frame purposes");
             }
         }

@@ -57,6 +57,11 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     }
 
     @Override
+    public Optional<WorkerLease> sampleLease() {
+        return membership.sampleLease();
+    }
+
+    @Override
     public WorkerLease currentReadyLease() {
         return membership.currentReadyLease();
     }

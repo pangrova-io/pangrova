@@ -275,10 +275,30 @@ public final class RegistryDiscovery implements AutoCloseable {
             Member member, Instant deadline) {
         Objects.requireNonNull(member);
         Objects.requireNonNull(deadline);
+        final RegistrySoftTelemetry.Pull original;
         synchronized (this) {
             requireOpen();
             if (selected().isEmpty()) return Optional.empty();
+            original = soft.beginPull(member.workerId());
         }
+        // Never replace the original deadline with a fresh budget on Watch publication.
+        var budget = MetaCallDeadline.start(deadline, Duration.ofSeconds(5));
+        boolean published = false;
+        try {
+            var result = poll(member, deadline, original.generation(), budget);
+            published = result.isPresent();
+            return result;
+        } finally {
+            if (!published) {
+                synchronized (this) {
+                    soft.discardPull(original);
+                }
+            }
+        }
+    }
+
+    private Optional<org.pangrova.protocol.rest.worker.HeartbeatRequest> poll(
+            Member member, Instant deadline, long generation, MetaCallDeadline budget) {
         var response = client.readWorkerSoftTelemetry(route, ReadWorkerSoftTelemetryRequest.newBuilder()
                 .setRoute(MetaWireCodec.encodeRoute(route)).setWorkerId(member.workerId())
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build());
@@ -314,23 +334,27 @@ public final class RegistryDiscovery implements AutoCloseable {
             var sample = WorkerSoftTelemetryCodec.toHeartbeat(observation.getSample(),
                     member.workerId(), registration.getIdentity().getAdmissionDomainId(),
                     registration.getIdentity().getIncarnationId());
-            return soft.pulled(member.workerId(), lease, observation.getSample().getSampleSequence())
+            return soft.publishPull(sample, generation, observation.getSample().getSampleSequence(),
+                    cut, lease, view, budget)
                     ? Optional.of(sample) : Optional.empty();
         }
     }
 
-    /** A newer direct report hides the prior polled value even after it expires. */
+    /** The selected member and the sample's original proof must both still be live. */
     public synchronized Optional<org.pangrova.protocol.rest.worker.HeartbeatRequest> placementTelemetry(
-            Member member, Optional<org.pangrova.protocol.rest.worker.HeartbeatRequest> polled) {
+            Member member) {
         var view = selected().orElse(null);
         if (view == null || !member.equals(view.members().get(member.workerId()))) return Optional.empty();
-        return soft.supersedesPull(member.workerId(), member.lease()) ? soft.current(member.workerId(), view) : polled;
+        return soft.current(member.workerId(), view);
     }
 
     /** Latest local, advisory sample only if its hard topology and original time budget still match. */
     public synchronized Optional<org.pangrova.protocol.rest.worker.HeartbeatRequest> currentWorkerTelemetry(
             String workerId) {
-        return selected().flatMap(view -> soft.current(workerId, view));
+        var view = selected().orElse(null);
+        var member = view == null ? null : view.members().get(workerId);
+        return member != null && soft.supersedesPull(workerId, member.lease())
+                ? soft.current(workerId, view) : Optional.empty();
     }
 
     /** Actual private identity read from the same selected channel; no soft roster or local cache grant. */

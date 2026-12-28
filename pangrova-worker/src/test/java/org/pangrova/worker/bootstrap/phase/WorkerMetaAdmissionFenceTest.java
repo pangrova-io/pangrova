@@ -103,6 +103,11 @@ class WorkerMetaAdmissionFenceTest {
         }
 
         @Override
+        public Optional<WorkerLease> sampleLease() {
+            return admissionOpen() ? Optional.ofNullable(currentReadyLease()) : Optional.empty();
+        }
+
+        @Override
         public WorkerLease currentReadyLease() {
             throw new IllegalStateException("not ready in admission fence fixture");
         }

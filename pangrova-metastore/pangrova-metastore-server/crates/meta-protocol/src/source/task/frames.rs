@@ -103,3 +103,10 @@ pub fn encode_write_output_binding(value: &WriteOutputBinding) -> Vec<u8> {
 pub fn encode_original_arrow_input_allocation(value: &OriginalArrowInputAllocation) -> Vec<u8> {
     value.encode_to_vec()
 }
+
+/// Identity commitment used by the Coordinator's single-participant task roster.
+pub fn worker_execution_sha256(
+    worker: &meta_capability::original_v2::pangrova::protocol::v2::WorkerExecutionIdentity,
+) -> Hash {
+    sha(&worker.encode_to_vec())
+}

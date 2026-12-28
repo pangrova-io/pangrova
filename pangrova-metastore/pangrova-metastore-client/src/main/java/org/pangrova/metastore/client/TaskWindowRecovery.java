@@ -70,8 +70,16 @@ public final class TaskWindowRecovery {
     /** Prepare one initial window mutation. Replacement always requires a fresh reservation read. */
     public Operation begin(TaskWindowMutationRequest draft) {
         var copy = unsigned(draft);
-        require(copy.hasOpen() || copy.hasReserve(), "Expected an Open or Reserve");
+        require(copy.hasOpen() || copy.hasReserve() && copy.getReserve().getSink()
+                == org.pangrova.protocol.meta.v1.TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES,
+                "Expected an Open or external write Reserve");
         return operation(copy);
+    }
+
+    /** One sealed, single-output query. Never derive a read reservation from a write draft. */
+    public TableFreeTaskWindow tableFree(org.pangrova.protocol.v2.TaskAdmissionSealRequest seal,
+            org.pangrova.common.file.ExactObjectRevision revision, String verifiedSha256, Instant expiry) {
+        return new TableFreeTaskWindow(route, owner, seal, revision, verifiedSha256, expiry, this::operation);
     }
 
     /** Record the exact reserved attempt before sending any task bytes to its bound Worker. */

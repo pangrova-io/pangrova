@@ -204,7 +204,7 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority, WorkerManage
         List<WorkerInfo> result = new ArrayList<>(active.size());
         for (CachedWorker cached : active) {
             if (cached.member().lease().expiresAt().isAfter(now)) {
-                var latest = discovery.placementTelemetry(cached.member(), cached.polled());
+                var latest = discovery.placementTelemetry(cached.member());
                 result.add(cached.placement(latest));
             }
         }

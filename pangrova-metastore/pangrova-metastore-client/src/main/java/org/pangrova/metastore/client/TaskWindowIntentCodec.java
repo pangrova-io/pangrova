@@ -129,9 +129,10 @@ final class TaskWindowIntentCodec {
                 && action.getCreditCost() > 0 && action.getCreditCost() <= TaskWindowChecks.MAX_CREDITS
                 && TaskWindowChecks.validAttemptId(action.getAttemptId())
                 && TaskWindowChecks.validDigest(action.getRosterEntrySha256())
-                && action.getSink() == TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES
+                && (action.getSink() == TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES
+                    || action.getSink() == TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_PURE_IDEMPOTENT)
                 && validTask(action.getTaskId()),
-                "Invalid external write reservation");
+                "Invalid task reservation");
         out.writeInt(action.getSlotIndex());
         frame(out, action.getTaskIdBytes());
         out.writeByte(action.getSinkValue());

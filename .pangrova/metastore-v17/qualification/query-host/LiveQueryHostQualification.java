@@ -1,5 +1,15 @@
 package org.pangrova.metastore.client;
 
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
+import org.pangrova.protocol.v2.CompletionState;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.config.MetaSqlSessionSettings;
 import org.pangrova.filesystem.s3.object.VersionedTestBucket;
@@ -10,7 +20,9 @@ import org.pangrova.server.coordinator.bootstrap.LiveQueryJournalReadback;
 import org.pangrova.server.worker.bootstrap.LiveWorkerMembership;
 import org.pangrova.testing.testkit.ContainerTestBase;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -23,14 +35,17 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             Optional<LiveQueryJournalReadback.Journal> alteration) {}
 
     public static void main(String[] args) throws Exception {
-        boolean remote = args.length == 2 && args[1].equals("--native-worker");
+        boolean unresolved = args.length == 2 && args[1].equals("--native-worker-unresolved");
+        boolean loss = unresolved || args.length == 2 && args[1].equals("--native-worker-lost-replies");
+        var fault = loss ? LostTaskWindowReplies.install(unresolved) : null;
+        boolean remote = loss || args.length == 2 && args[1].equals("--native-worker");
         boolean alter = args.length == 2 && args[1].equals("--catalog-alter");
         boolean semantic = args.length == 2 && args[1].equals("--semantic");
         if (!remote && !alter && !semantic && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
         LiveMetaQueryHost.verifyDedicatedStoreSelection();
         ensureDockerAvailable();
         try (var bucket = VersionedTestBucket.start("query-journal");
-             var frames = semantic ? VersionedTestBucket.start("source-frame") : null;
+             var frames = semantic || remote ? VersionedTestBucket.start("source-frame") : null;
              var catalog = alter || semantic ? VersionedTestBucket.start("catalog-config") : null) {
             var location = bucket.location();
             var storage = new JournalStorage(location, bucket::versions, bucket::readExact);
@@ -44,11 +59,19 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var scenario = new LiveQueryHostScenario<Journals>(
                     routes.frames().orElse(LiveMetaQueryHost.FRAMES).revisionScopeSha256(),
                     routes.catalog().orElse(LiveMetaQueryHost.CATALOG).revisionScopeSha256(),
-                    location.revisionScopeSha256(), location.baseKey(), semantic, seed,
+                    location.revisionScopeSha256(), location.baseKey(), semantic, remote, seed,
                     remote ? process::start : fixture -> worker.register(fixture.directory(), fixture.root(), fixture.registry(), fixture.worker(),
                             fixture.leafSha256(), fixture.fixtureInventory(), fixture.enroll()),
-                    deployment -> start(deployment, routes, storage, bucket, worker, process));
-            RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario));
+                    deployment -> start(deployment, routes, storage, bucket, worker, process, unresolved));
+            if (unresolved) {
+                var refusal = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                        () -> RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario)));
+                assertEquals("Queries still own execution or publication resources", refusal.getMessage());
+                assertEquals(0, refusal.getSuppressed().length);
+            } else {
+                RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario));
+            }
+            if (remote) verifyTaskWindow(Path.of(args[0]), frames, fault, unresolved);
             if (semantic) {
                 var definitions = frames.versions();
                 assertEquals(1, definitions.size());
@@ -65,24 +88,88 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 System.out.println("SEMANTIC exactly one retained original MinIO definition and exact canonical content");
             }
         }
+        if (unresolved) {
+            // This standalone fixture deliberately owns an undrained Coordinator. All external fixtures
+            // have closed and the original ledger is still locked. Terminate this process without retirement.
+            System.out.println("PASS Coordinator shutdown refused an unresolved dispatch and kept ownership");
+            System.exit(0);
+        }
         System.out.println("PASS original session, owner, journal and MinIO bytes verified before isolated version loss");
         System.out.println("PASS independent Coordinator returned only the authenticated terminal history");
     }
 
+    private static void verifyTaskWindow(Path directory, VersionedTestBucket frames,
+            LostTaskWindowReplies fault, boolean unresolved) throws Exception {
+        var versions = frames.versions();
+        assertEquals(unresolved ? 1 : 2, versions.size());
+        var sealRef = versions.stream().filter(it -> it.objectKey().contains("/roster/")).findFirst().orElseThrow();
+        var original = frames.readExact(sealRef, Duration.ofSeconds(5));
+        var seal = TaskAdmissionSealRequest.parseFrom(original);
+        var attempt = seal.getAttempt();
+        CanonicalTaskAdmissionSeals.validate(seal, attempt.getTaskId());
+        var execution = Sha256Digests.sha256Hex(attempt.getQueryOrJobId());
+        var root = frames.location().baseKey() + "/task-window/" + Sha256Digests.sha256Hex("tenant-a")
+                + "/" + execution + "/";
+        assertEquals(root + "roster/" + Sha256Digests.sha256Hex(original) + ".pb", sealRef.objectKey());
+        var path = directory.resolve(attempt.getExecutionOwner().getOwnerId()).resolve("task-window-" + execution);
+        var open = TaskWindowMutationRequest.parseFrom(Files.readAllBytes(path.resolve("open")));
+        var reserve = TaskWindowMutationRequest.parseFrom(Files.readAllBytes(path.resolve("reserve")));
+        var dispatch = TaskWindowMutationRequest.parseFrom(Files.readAllBytes(path.resolve("dispatch")));
+        assertEquals(sealRef.versionId(), Files.readString(path.resolve("roster-ack")));
+        assertEquals(attempt.getTaskId(), reserve.getReserve().getTaskId());
+        assertEquals(reserve.getReserve().getAttemptId(), dispatch.getDispatch().getAttemptId());
+        assertEquals(seal.getCanonicalRequestChecksum().getDigest(), dispatch.getDispatch().getRequestChecksum());
+        var roster = open.getOpen().getCanonicalRosterManifestRef();
+        assertEquals(new ObjectRef(sealRef, Sha256Digests.sha256Hex(original)),
+                ImmutableRootRefCodec.decodeObject(roster.toByteArray(), 64 * 1024));
+        if (unresolved) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    org.pangrova.common.lifecycle.ProcessIncarnationStore.open(path.getParent()))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("already owned");
+            try (var files = Files.list(path)) {
+                org.assertj.core.api.Assertions.assertThat(files.map(file -> file.getFileName().toString()))
+                        .doesNotContain("cancel", "complete", "report-start", "report-ack");
+            }
+            fault.verify(java.util.List.of(open, reserve, dispatch));
+            return;
+        }
+
+        var outputRef = versions.stream().filter(it -> it.objectKey().contains("/report/")).findFirst().orElseThrow();
+        var report = frames.readExact(outputRef, Duration.ofSeconds(5));
+        assertEquals(root + "report/" + Sha256Digests.sha256Hex(report) + ".pb", outputRef.objectKey());
+        var actual = TaskReport.parseFrom(report);
+        assertEquals(attempt, actual.getAttempt());
+        assertEquals(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE, actual.getReportOrigin());
+        assertEquals(TaskState.TASK_STATE_FINISHED, actual.getState());
+        assertEquals(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED, actual.getExecutionDrainState());
+        assertEquals(CompletionState.COMPLETION_STATE_COMPLETE, actual.getCoverage().getCompletionState());
+        assertEquals(1, actual.getCoverage().getCompletedWorkUnits());
+        assertEquals(1, actual.getCoverage().getExpectedWorkUnits());
+        var complete = TaskWindowMutationRequest.parseFrom(Files.readAllBytes(path.resolve("complete")));
+        assertEquals(outputRef.versionId(), Files.readString(path.resolve("report-ack")));
+        assertEquals(dispatch.getDispatch().getAttemptId(), complete.getComplete().getAttemptId());
+        var output = complete.getComplete().getCanonicalOutputManifestRef();
+        assertEquals(new ObjectRef(outputRef, Sha256Digests.sha256Hex(report)),
+                ImmutableRootRefCodec.decodeObject(output.toByteArray(), 4 * 1024 * 1024));
+        if (fault != null) fault.verify(java.util.List.of(open, reserve, dispatch, complete));
+        System.out.println("PASS verified single Open, Reserve, Dispatch and Complete with both exact MinIO originals");
+    }
+
     private static LiveQueryHostScenario.Publication<Journals> start(
             LiveQueryHostScenario.Deployment deployment, Routes routes, JournalStorage storage,
-            VersionedTestBucket bucket, LiveWorkerMembership worker, LiveWorkerProcess process) throws Exception {
+            VersionedTestBucket bucket, LiveWorkerMembership worker, LiveWorkerProcess process,
+            boolean unresolved) throws Exception {
         var published = process == null
                 ? LiveMetaQueryHost.verify(configuration(deployment, routes), storage, 0,
-                        java.util.UUID.randomUUID().toString(),
+                        java.util.UUID.randomUUID().toString(), false,
                         member -> assertEquals(worker.identity(), member.workerExecutionIdentity()))
                 : LiveMetaQueryHost.verify(configuration(deployment, routes), storage,
-                        process.coordinatorPort(), process.internalKey(), process::verify);
+                        process.coordinatorPort(), process.internalKey(), unresolved, process::verify);
         return new LiveQueryHostScenario.Publication<>(published.identity(), observation -> {
             published.requireClosed(observation.issuer(), observation.source());
             var show = published.journal().verify(observation.source(), observation.execution(),
                     observation.enrollment(), observation.issuer(), observation.provider(), storage);
-            assertEquals(routes.catalog().isPresent() && routes.frames().isEmpty(), published.alteration().isPresent());
+            assertEquals(routes.catalog().isPresent() && !routes.semantic(), published.alteration().isPresent());
             if (published.alteration().isEmpty()) return new Journals(show, Optional.empty());
             var alteration = published.alteration().orElseThrow().verify(observation.source(), observation.execution(),
                     observation.enrollment(), observation.issuer(), observation.provider(), storage);
@@ -94,7 +181,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var missing = terminal.reference().revision();
             var all = published.journal().versions();
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
-            boolean semantic = routes.frames().isPresent();
+            boolean semantic = routes.semantic();
             int expected = process != null || routes.catalog().isPresent() ? 6 : 4;
             assertEquals(semantic ? 16 : expected, all.size());
             assertEquals(all.size() - 1, remaining.size());

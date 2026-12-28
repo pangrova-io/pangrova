@@ -67,6 +67,11 @@ public final class WorkerMetaSession implements AutoCloseable {
         return membership.admissionOpen();
     }
 
+    /** Observe the committed lease for advisory sampling after an in-flight renewal. */
+    public Optional<WorkerLease> sampleLease() {
+        return membership.sampleLease();
+    }
+
     /** Return the current Ready lease or reject admission. */
     public WorkerLease currentReadyLease() {
         return membership.currentReadyLease();

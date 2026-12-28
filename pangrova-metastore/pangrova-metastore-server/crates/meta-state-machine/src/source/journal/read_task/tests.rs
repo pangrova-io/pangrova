@@ -10,7 +10,7 @@ use meta_protocol::{
     object::{ImmutableObjectRef, ObjectProvider},
     source::task::canonical_attempt,
     storage::PersistedMembership,
-    task::window::{task_window_root_key, TaskWindowIdentity},
+    task::window::*,
 };
 use meta_storage::CommitOutcome;
 
@@ -60,10 +60,10 @@ fn intent() -> WorkerExecutionProofIntent {
 fn exact_attempt_binds_both_processes_owner_and_epoch() {
     let task = intent();
     let id = worker();
-    assert!(attempt_matches(&task, &id));
+    assert!(participant(&task, &id).is_some());
     let mut other = id.clone();
     other.incarnation_id = id.admission_domain_id.clone();
-    assert!(!attempt_matches(&task, &other));
+    assert!(participant(&task, &other).is_none());
     let mut extra = task.clone();
     // Unknown protobuf field with an otherwise valid hash is not canonical.
     extra.canonical_attempt_body.extend([0x78, 1]);
@@ -95,7 +95,7 @@ fn exact_attempt_binds_both_processes_owner_and_epoch() {
             ..task.clone()
         },
     ] {
-        assert!(!attempt_matches(&changed, &id));
+        assert!(participant(&changed, &id).is_none());
     }
 }
 
@@ -194,6 +194,19 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
         nano: 0,
     });
     anchor.query_tenant = Some("tenant".into());
+    let at = |epoch_second| InstantValue {
+        epoch_second,
+        nano: 0,
+    };
+    let route = MetaScopeRoute {
+        cluster_incarnation: b"cluster".to_vec(),
+        group_id: b"group".to_vec(),
+        scope_id: EXECUTION_OWNER_SCOPE.to_vec(),
+        owner_epoch: 1,
+        directory_revision: 1,
+        authority_epoch: task.original_control_epoch,
+    };
+    let participant = participant(&task, &worker()).unwrap();
     let check = |view: &ReadView<'_>, anchor: &AnchorState, scan_records: usize| {
         let mut selected = selected_for_read(
             view,
@@ -217,8 +230,41 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
                 scan_bytes: 1024 * 1024,
             },
         );
-        no_other_work(&mut selected, anchor, &task).unwrap()
+        if !no_other_work(&mut selected, anchor, &task).unwrap() {
+            return false;
+        }
+        let dispatch =
+            window::select(&mut selected, anchor, &route, &task, participant, 3, at(10)).unwrap();
+        if let Some(dispatch) = dispatch {
+            assert_eq!(dispatch.revision, 9);
+            assert_eq!(dispatch.expiry, at(50));
+            true
+        } else {
+            false
+        }
     };
+    let (window_root, slot) = dispatched(&anchor, &route, &task, participant);
+    let identity = window_root.identity.clone();
+    let install = |root: &TaskWindowRoot, slot: &TaskWindowSlot| {
+        root.validate_with_slots(std::slice::from_ref(slot))
+            .unwrap();
+        let mut put = AtomicBatch::new(limits);
+        put.put(
+            Family::State,
+            &task_window_root_key(1, &identity).unwrap(),
+            &root.encode(9).unwrap(),
+        )
+        .unwrap();
+        put.put(
+            Family::State,
+            &task_window_slot_key(1, &identity, 0).unwrap(),
+            &slot.encode(9).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(db.commit(put).unwrap(), CommitOutcome::Applied);
+    };
+    assert!(!check(&db.read_view().unwrap(), &anchor, 64));
+    install(&window_root, &slot);
     let pinned = db.read_view().unwrap();
     assert!(check(&pinned, &anchor, 64));
     assert!(!check(&pinned, &anchor, 1));
@@ -254,6 +300,7 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
         published::original_task_key(1, "query", "task").unwrap(),
         published::original_task_frame_key(1, "query", &TaskFrameRole::Logical).unwrap(),
         task_window_root_key(1, &window).unwrap(),
+        task_window_slot_key(1, &identity, 1).unwrap(),
     ] {
         let mut put = AtomicBatch::new(limits);
         put.put(Family::State, &key, &[1]).unwrap();
@@ -264,7 +311,192 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
         delete.delete(Family::State, &key).unwrap();
         assert_eq!(db.commit(delete).unwrap(), CommitOutcome::Applied);
     }
+    let deny = |mutate: fn(&mut TaskWindowRoot, &mut TaskWindowSlot)| {
+        let (mut changed, mut different) = (window_root.clone(), slot.clone());
+        mutate(&mut changed, &mut different);
+        install(&changed, &different);
+        assert!(!check(&db.read_view().unwrap(), &anchor, 64));
+        assert!(check(&pinned, &anchor, 64));
+    };
+    reject_nonmatching_dispatches(deny);
     drop(pinned);
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn dispatched(
+    anchor: &AnchorState,
+    route: &MetaScopeRoute,
+    task: &WorkerExecutionProofIntent,
+    participant: [u8; 32],
+) -> (TaskWindowRoot, TaskWindowSlot) {
+    let identity = TaskWindowIdentity {
+        execution_id: task.execution.clone(),
+        window_id: b"table-free-output/v1".to_vec(),
+        attempt_number: 1,
+    };
+    let window_root = TaskWindowRoot {
+        identity: identity.clone(),
+        owner_fence: TaskWindowOwnerFence::from_anchor(anchor).unwrap(),
+        quota: TaskWindowQuotaEnvelope {
+            reserved_credits: 1,
+            slot_count: 1,
+            scope_fence: TaskWindowScopeFence::from_route(route).unwrap(),
+        },
+        roster: TaskWindowRosterRoot {
+            plan_roster_sha256: task.seal_sha256,
+            participant_set_sha256: participant,
+            manifest: ImmutableObjectRef {
+                provider: ObjectProvider::S3,
+                scope_sha256: [9; 32],
+                object_key: "private/roster".into(),
+                version_id: "original".into(),
+                size_bytes: 112,
+                content_sha256: task.seal_sha256,
+            },
+            expected_slots: 1,
+        },
+        expiry: InstantValue {
+            epoch_second: 50,
+            nano: 0,
+        },
+        state: TaskWindowState::Open,
+        coverage: TaskWindowCoverage::EMPTY,
+        confirmed_frontier: 0,
+        slots_reserved: 1,
+        credits_used: 1,
+        released: false,
+        opened_revision: 4,
+    };
+    let slot = TaskWindowSlot {
+        identity: identity.clone(),
+        slot_index: 0,
+        task_id: task.task_id.clone(),
+        sink: TaskWindowSinkContract::PureIdempotent,
+        roster_entry_sha256: task.attempt_sha256,
+        attempts: vec![TaskWindowAttempt {
+            attempt_number: 1,
+            attempt_id: task.attempt_sha256[..16].try_into().unwrap(),
+            credit_cost: 1,
+            state: TaskWindowAttemptState::Dispatched,
+            credit_released: false,
+            supersedes: None,
+            terminal: None,
+            dispatch: Some(TaskWindowDispatch {
+                worker_incarnation_sha256: participant,
+                task_id: task.task_id.clone(),
+                plan_roster_sha256: task.seal_sha256,
+                request_checksum: task.request_sha256,
+            }),
+        }],
+    };
+    (window_root, slot)
+}
+
+fn reject_nonmatching_dispatches(deny: impl Fn(fn(&mut TaskWindowRoot, &mut TaskWindowSlot))) {
+    deny(|r, _| r.expiry.epoch_second = 10);
+    deny(|r, _| r.opened_revision = 3);
+    deny(|r, _| r.owner_fence.fencing_token += 1);
+    deny(|r, _| r.quota.scope_fence.authority_epoch += 1);
+    deny(|r, _| r.roster.manifest.content_sha256[1] ^= 1);
+    deny(|r, s| {
+        r.roster.plan_roster_sha256[1] ^= 1;
+        s.attempts[0].dispatch.as_mut().unwrap().plan_roster_sha256 = r.roster.plan_roster_sha256;
+    });
+    deny(|r, _| r.roster.participant_set_sha256[0] ^= 1);
+    deny(|_, s| s.sink = TaskWindowSinkContract::ExternalWrites);
+    deny(|_, s| s.roster_entry_sha256[31] ^= 1);
+    deny(|_, s| s.attempts[0].attempt_id[0] ^= 1);
+    deny(|_, s| {
+        s.attempts[0]
+            .dispatch
+            .as_mut()
+            .unwrap()
+            .worker_incarnation_sha256[1] ^= 1
+    });
+    deny(|_, s| s.attempts[0].dispatch.as_mut().unwrap().request_checksum[1] ^= 1);
+    deny(|_, s| {
+        s.attempts[0].state = TaskWindowAttemptState::Reserved;
+        s.attempts[0].dispatch = None;
+    });
+    deny(|r, s| {
+        r.state = TaskWindowState::Cancelled;
+        r.credits_used = 0;
+        r.released = true;
+        s.attempts[0].state = TaskWindowAttemptState::Cancelled;
+        s.attempts[0].credit_released = true;
+        s.attempts[0].terminal = Some(TaskWindowAttemptTerminal {
+            outcome: TaskWindowOutcome::Cancelled,
+            drain_state: TaskWindowDrainState::Drained,
+            winning_attempt_number: None,
+            coverage: TaskWindowCoverage::EMPTY,
+            output_manifest: None,
+            report_sha256: [0; 32],
+        });
+    });
+    deny(|_, s| {
+        let mut replacement = s.attempts[0].clone();
+        replacement.attempt_number = 2;
+        replacement.attempt_id[15] ^= 1;
+        replacement.supersedes = Some((1, s.attempts[0].attempt_id));
+        s.attempts[0].state = TaskWindowAttemptState::Superseded;
+        s.attempts[0].dispatch = None;
+        s.attempts[0].credit_released = true;
+        s.attempts.push(replacement);
+    });
+    deny(|_, s| {
+        s.attempts[0].state = TaskWindowAttemptState::Unknown;
+        s.attempts[0].terminal = Some(TaskWindowAttemptTerminal {
+            outcome: TaskWindowOutcome::Unknown,
+            drain_state: TaskWindowDrainState::Draining,
+            winning_attempt_number: None,
+            coverage: TaskWindowCoverage::EMPTY,
+            output_manifest: None,
+            report_sha256: [24; 32],
+        });
+    });
+}
+
+#[test]
+fn roster_requires_explicit_purpose_and_selected_tenant_scope() {
+    use meta_protocol::source::input::FrameProviderPolicy;
+    let mut policy = FrameProviderPolicy {
+        provider: ObjectProvider::S3,
+        scope_sha256: [1; 32],
+        key_prefix: "private".into(),
+        purpose_mask: 47,
+    };
+    let mut roster = ImmutableObjectRef {
+        provider: ObjectProvider::S3,
+        scope_sha256: [1; 32],
+        object_key: format!(
+            "private/task-window/{:x}/{:x}/roster/{}.pb",
+            Sha256::digest(b"tenant"),
+            Sha256::digest(b"execution"),
+            "03".repeat(32)
+        ),
+        version_id: "v1".into(),
+        size_bytes: 123,
+        content_sha256: [3; 32],
+    };
+    for mask in [15, 31, 47, 63, 79, 127] {
+        policy.purpose_mask = mask;
+        assert_eq!(
+            policy
+                .require_task_roster("tenant", "execution", &roster)
+                .is_ok(),
+            matches!(mask, 47 | 63)
+        );
+    }
+    policy.purpose_mask = 63;
+    assert!(policy
+        .require_task_roster("other", "execution", &roster)
+        .is_err());
+    assert!(policy
+        .require_task_roster("tenant", "foreign", &roster)
+        .is_err());
+    roster.scope_sha256 = [2; 32];
+    assert!(policy
+        .require_task_roster("tenant", "execution", &roster)
+        .is_err());
 }

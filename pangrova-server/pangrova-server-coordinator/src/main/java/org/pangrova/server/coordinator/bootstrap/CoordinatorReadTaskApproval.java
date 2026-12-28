@@ -7,6 +7,7 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.TableFreeTaskApproval;
+import org.pangrova.metastore.client.TableFreeTaskWindow;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.query.lifecycle.QueryStateMachine;
@@ -22,11 +23,8 @@ import java.time.Instant;
 import java.util.function.Function;
 
 /** Issue a short-lived selection only for a retained read on the original Coordinator. */
-record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String, QueryStateMachine> states) {
-    // The original ordinary execution admits exactly one table-free output.
-    // Changing a Worker, task id or scheduler retry must not manufacture a new window.
-    private static final ByteString OUTPUT_WINDOW = ByteString.copyFromUtf8("table-free-output/v1");
-
+record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String, QueryStateMachine> states,
+        CoordinatorReadTaskWindows windows) {
     ByteString issue(CoordinatorMetaRuntime runtime, SubmitTaskRequest request, TaskAdmissionSealRequest seal,
             WorkerInfo worker) {
         var limit = Instant.ofEpochMilli(Math.min(seal.getDeadlineEpochMs(), Instant.now().plusSeconds(5)
@@ -40,8 +38,8 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String
         var current = runtime.currentReadOwner(original.executionId(), limit, workflow);
         var expires = approvalExpiry(original, current, limit);
         workflow.limit(expires);
-        runtime.executionOwner(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS).taskWindows()
-                .requireUnopened(original.executionId(), OUTPUT_WINDOW, 1, expires);
+        var recovery = runtime.executionOwner(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS).taskWindows();
+        recovery.requireUnopened(original.executionId(), TableFreeTaskWindow.ID, 1, expires);
         runtime.requireConfirmedReady(workflow);
         var enrollment = runtime.readCoordinatorEnrollment(expires);
         var settings = runtime.settings();
@@ -60,9 +58,16 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, Function<String
                     || !Instant.now().isBefore(expires)) {
                 throw new IllegalStateException("Original read admission expired during selection");
             }
+            var expiry = approvalExpiry(original, current, Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
+            windows.issue(runtime, recovery, seal, subject.getTenantId(), expiry, expires, workflow);
+            runtime.requireConfirmedReady(workflow);
+            if (!state.journalAcceptanceSha256(MetaTableFreeReadTask.requireOriginal(state, tasks, request, seal))
+                    .equals(commitment)) {
+                throw new IllegalStateException("Lost original read acceptance before send");
+            }
             return approval;
         } catch (IOException | GeneralSecurityException failure) {
-            throw new IllegalStateException("Cannot load the enrolled Coordinator signing identity", failure);
+            throw new IllegalStateException("Cannot prepare original Coordinator read approval", failure);
         }
     }
 

@@ -1,0 +1,195 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.metastore.client.task.TaskWindowChecks;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.TaskWindowCancelAction;
+import org.pangrova.protocol.meta.v1.TaskWindowCompleteAction;
+import org.pangrova.protocol.meta.v1.TaskWindowDispatchAction;
+import org.pangrova.protocol.meta.v1.TaskWindowDrainState;
+import org.pangrova.protocol.meta.v1.TaskWindowInterval;
+import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
+import org.pangrova.protocol.meta.v1.TaskWindowOpenAction;
+import org.pangrova.protocol.meta.v1.TaskWindowOutcome;
+import org.pangrova.protocol.meta.v1.TaskWindowOwnerFence;
+import org.pangrova.protocol.meta.v1.TaskWindowReserveAction;
+import org.pangrova.protocol.meta.v1.TaskWindowSinkContract;
+import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
+import org.pangrova.protocol.v2.CompletionState;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.protocol.v2.TaskState;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.function.Function;
+
+import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
+import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.sha256;
+
+/** Exact single-output window for an already selected table-free admission. */
+@Internal
+public final class TableFreeTaskWindow {
+    public static final ByteString ID = ByteString.copyFromUtf8("table-free-output/v1");
+    private final TaskWindowMutationRequest identity;
+    private final TaskWindowOwnerFence fence;
+    private final TaskAdmissionSealRequest originalSeal;
+    private final TaskWindowOpenAction open;
+    private final ByteString attempt;
+    private final ByteString checksum;
+    private final String task;
+    private final Function<TaskWindowMutationRequest, TaskWindowRecovery.Operation> prepare;
+
+    TableFreeTaskWindow(ReadRoute route, CoordinatorProcessFence process, TaskAdmissionSealRequest input,
+            ExactObjectRevision revision, String verifiedSha256, Instant expiry,
+            Function<TaskWindowMutationRequest, TaskWindowRecovery.Operation> prepare) {
+        require(input.getSerializedSize() <= 64 * 1024, "Oversized task seal");
+        var seal = MetaWireCodec.snapshot(input, TaskAdmissionSealRequest.parser());
+        originalSeal = seal;
+        var original = seal.getAttempt();
+        task = original.getTaskId();
+        CanonicalTaskAdmissionSeals.validate(seal, task);
+        var owner = original.getExecutionOwner();
+        require(original.hasWorkerExecutionIdentity() && owner.getFencingToken() > 0
+                && original.getControlEpoch() == route.getAuthorityEpoch()
+                && original.getControlEpoch() > 0 && original.getPlanEpoch() > 0
+                && owner.getOwnerId().equals(process.getIdentity().getCoordinatorId())
+                && owner.getOwnerIncarnation().equals(process.getIdentity().getIncarnation())
+                && !expiry.isAfter(Instant.ofEpochMilli(seal.getDeadlineEpochMs())),
+                "Foreign table-free window");
+        var roster = sha256(seal.toByteString());
+        require(revision.sizeBytes() == seal.getSerializedSize()
+                && HexFormat.of().formatHex(roster.toByteArray()).equals(verifiedSha256),
+                "Roster object is not the original task seal");
+        var execution = original.getQueryOrJobId();
+        identity = TaskWindowMutationRequest.newBuilder().setRoute(route).setOwner(process)
+                .setExecutionId(execution).setWindowId(ID).setWindowAttemptNumber(1).build();
+        fence = TaskWindowOwnerFence.newBuilder().setExecutionId(execution).setOwnerId(owner.getOwnerId())
+                .setOwnerIncarnation(owner.getOwnerIncarnation()).setFencingToken(owner.getFencingToken()).build();
+        attempt = sha256(original.toByteString());
+        checksum = seal.getCanonicalRequestChecksum().getDigest();
+        open = TaskWindowOpenAction.newBuilder().setOwnerFence(fence).setScopeFence(TaskWindowChecks.scopeOf(identity))
+                .setExpectedSlots(1).setSlotCount(1).setReservedCredits(1).setPlanRosterSha256(roster)
+                .setParticipantSetSha256(sha256(original.getWorkerExecutionIdentity().toByteString()))
+                .setExpiresAt(MetaWireCodec.encodeInstant(expiry))
+                .setCanonicalRosterManifestRef(reference(new ObjectRef(revision, verifiedSha256))).build();
+        this.prepare = prepare;
+    }
+
+    private static ByteString reference(ObjectRef ref) {
+        var bytes = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(bytes)) {
+            ImmutableRootRefCodec.writeObject(out, ref);
+            return ByteString.copyFrom(bytes.toByteArray());
+        } catch (IOException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    private TaskWindowMutationRequest.Builder request(ByteString operation, Instant deadline) {
+        return identity.toBuilder().setOperationId(MetaWireCodec.snapshot(operation))
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
+    }
+
+    /** Prepare the single-slot manifest bound to the original signed request. */
+    public TaskWindowRecovery.Operation open(ByteString operation, Instant deadline) {
+        return prepare.apply(request(operation, deadline).setOpen(open).build());
+    }
+
+    /** Reserve exactly one credit for the original idempotent attempt. */
+    public TaskWindowRecovery.Operation reserve(ByteString operation, Instant deadline) {
+        var reserve = TaskWindowReserveAction.newBuilder().setOwnerFence(fence).setSlotIndex(0).setTaskId(task)
+                .setSink(TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_PURE_IDEMPOTENT)
+                .setRosterEntrySha256(attempt).setCreditCost(1).setAttemptId(attempt.substring(0, 16));
+        return prepare.apply(request(operation, deadline).setReserve(reserve).build());
+    }
+
+    /** Bind the first dispatch to the selected Worker incarnation and request checksum. */
+    public TaskWindowRecovery.Operation dispatch(ByteString operation, Instant deadline) {
+        var dispatch = TaskWindowDispatchAction.newBuilder().setOwnerFence(fence).setSlotIndex(0)
+                .setAttemptNumber(1).setAttemptId(attempt.substring(0, 16)).setTaskId(task)
+                .setWorkerIncarnationSha256(open.getParticipantSetSha256())
+                .setPlanRosterSha256(open.getPlanRosterSha256()).setRequestChecksum(checksum);
+        return prepare.apply(request(operation, deadline).setDispatch(dispatch).build());
+    }
+
+    /** Commit one finished and drained Native output with the verified exact version of its full report. */
+    public TaskWindowRecovery.Operation complete(ByteString operation, Instant deadline, TaskAdmissionSealRequest seal,
+            TaskReport report, ExactObjectRevision outputManifest, String verifiedSha256) {
+        var actual = requireDrained(seal, report);
+        require(actual.getState() == TaskState.TASK_STATE_FINISHED
+                && actual.getReportOrigin() == TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE
+                && actual.getExecutionDrainState() == ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED,
+                "Expected a finished Native output");
+        var coverage = actual.getCoverage();
+        require(coverage.getCompletionState() == CompletionState.COMPLETION_STATE_COMPLETE
+                && coverage.getExpectedWorkUnits() == 1 && coverage.getCompletedWorkUnits() == 1
+                && coverage.getCoverageRatio() == 1.0 && coverage.getFailedWorkUnitIdsCount() == 0
+                && !coverage.getAllWorkUnitsFailed(), "Incomplete table-free task coverage");
+        var exact = new ObjectRef(outputManifest, verifiedSha256);
+        require(outputManifest.sizeBytes() == actual.getSerializedSize()
+                && HexFormat.of().formatHex(sha256(actual.toByteString()).toByteArray()).equals(verifiedSha256),
+                "Output manifest differs from the complete task report");
+        var completion = TaskWindowCompleteAction.newBuilder().setOwnerFence(fence)
+                .setSlotIndex(0).setAttemptNumber(1).setAttemptId(attempt.substring(0, 16))
+                .setRequestChecksum(checksum).setOutcome(TaskWindowOutcome.TASK_WINDOW_OUTCOME_FINISHED)
+                .setDrainState(TaskWindowDrainState.TASK_WINDOW_DRAIN_STATE_DRAINED)
+                .setWinningAttemptNumber(1).setCanonicalOutputManifestRef(reference(exact))
+                .addCoverage(TaskWindowInterval.newBuilder().setStart(0).setEnd(0));
+        var draft = request(operation, deadline).setComplete(completion);
+        var digest = TaskWindowCompletion.reportDigest(draft.build(), task);
+        return prepare.apply(draft.setComplete(completion.setReportSha256(digest)).build());
+    }
+
+    /** Close a failed or cancelled dispatch only after the selected attempt has independently drained. */
+    public TaskWindowRecovery.Operation cancel(ByteString operation, Instant deadline, TaskAdmissionSealRequest seal,
+            TaskReport report) {
+        var actual = requireDrained(seal, report);
+        require(actual.getState() == TaskState.TASK_STATE_CANCELLED || actual.getState() == TaskState.TASK_STATE_FAILED,
+                "Only a failed or cancelled dispatch can be withdrawn");
+        if (actual.hasCoverage()) {
+            var coverage = actual.getCoverage();
+            require(coverage.getCompletionState() == CompletionState.COMPLETION_STATE_PARTIAL
+                    && coverage.getExpectedWorkUnits() == 1 && coverage.getCompletedWorkUnits() == 0
+                    && coverage.getCoverageRatio() == 0.0
+                    && (coverage.getAllWorkUnitsFailed() ? coverage.getFailedWorkUnitIdsCount() == 0
+                            : coverage.getFailedWorkUnitIdsCount() == 1
+                                    && task.equals(coverage.getFailedWorkUnitIds(0))),
+                    "Inconsistent table-free task failure evidence");
+        }
+        var cancellation = TaskWindowCancelAction.newBuilder().setOwnerFence(fence)
+                .setSlotIndex(0).setAttemptNumber(1).setAttemptId(attempt.substring(0, 16))
+                .setRequestChecksum(checksum).setCancelWindow(true).setProvenDrain(true)
+                .setDrainProofSha256(sha256(actual.toByteString()));
+        return prepare.apply(request(operation, deadline).setCancel(cancellation).build());
+    }
+
+    private TaskReport requireDrained(TaskAdmissionSealRequest selected, TaskReport report) {
+        require(originalSeal.equals(selected)
+                && report.getSerializedSize() <= CanonicalExecutionDrainReports.MAX_CANONICAL_BYTES,
+                "Foreign task seal or oversized drain report");
+        var actual = MetaWireCodec.snapshot(report, TaskReport.parser());
+        require(actual.getAttempt().equals(originalSeal.getAttempt()) && !actual.hasCdcEventTime()
+                && !actual.hasCompactionStageReceipt() && !actual.hasArtifactWork()
+                && !actual.hasOutputManifestChecksum() && actual.getWinningAttemptId().isEmpty()
+                && actual.getCoverage().getUnknownFields().asMap().isEmpty()
+                && actual.getCoverage().getSourceSnapshotsCount() == 0
+                && actual.getCoverage().getArtifactsCount() == 0
+                && actual.getCoverage().getExactFallbacksCount() == 0,
+                "Foreign attempt or non-table-free task report");
+        var receipt = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(actual);
+        CanonicalExecutionDrainReports.decode(receipt.toByteArray(), originalSeal.getAttempt());
+        return actual;
+    }
+}

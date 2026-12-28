@@ -79,7 +79,7 @@ pub fn table_root_key(generation: u64, location: &str) -> Result<Vec<u8>, CodecE
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct IcebergBinding {
+pub struct IcebergTableAddress {
     pub tenant: String,
     pub catalog: String,
     pub catalog_incarnation: String,
@@ -92,7 +92,7 @@ pub struct IcebergBinding {
 pub enum IcebergIdentity {
     Current {
         table_uuid: [u8; 16],
-        binding: Box<IcebergBinding>,
+        binding: Box<IcebergTableAddress>,
     },
     Retained {
         table_uuid: [u8; 16],
@@ -104,7 +104,7 @@ impl ManagedIcebergTable {
     pub fn identity(&self) -> IcebergIdentity {
         IcebergIdentity::Current {
             table_uuid: self.table_uuid,
-            binding: Box::new(IcebergBinding {
+            binding: Box::new(IcebergTableAddress {
                 tenant: self.tenant.clone(),
                 catalog: self.catalog.clone(),
                 catalog_incarnation: self.catalog_incarnation.clone(),
@@ -169,7 +169,7 @@ impl IcebergIdentity {
         match r.u8()? {
             1 => Ok(Self::Current {
                 table_uuid,
-                binding: Box::new(IcebergBinding {
+                binding: Box::new(IcebergTableAddress {
                     tenant: read_name(r)?,
                     catalog: read_name(r)?,
                     catalog_incarnation: read_name(r)?,

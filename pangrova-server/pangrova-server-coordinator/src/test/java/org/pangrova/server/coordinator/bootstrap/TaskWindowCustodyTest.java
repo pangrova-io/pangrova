@@ -1,0 +1,72 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import com.google.protobuf.ByteString;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.lifecycle.ProcessIncarnationStore;
+import org.pangrova.protocol.meta.v1.TaskWindowDispatchAction;
+import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
+
+import java.io.IOException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+final class TaskWindowCustodyTest {
+    @TempDir Path root;
+
+    @Test
+    void oneExecutionOneOriginalEvenAcrossRestartOrDifferentTaskId() throws Exception {
+        TaskWindowCustody custody;
+        var process = ProcessIncarnationStore.open(root);
+        try (AutoCloseable release = () -> process.closeAfterDrain(() -> {})) {
+            var identity = process.identity().incarnationId();
+            assertThatThrownBy(() -> TaskWindowCustody.begin(root, "other", "q")).isInstanceOf(IOException.class);
+            custody = TaskWindowCustody.begin(root, identity, "q");
+            assertThatThrownBy(() -> TaskWindowCustody.begin(root, identity, "q"))
+                    .isInstanceOf(FileAlreadyExistsException.class);
+            var request = TaskWindowMutationRequest.newBuilder().setExecutionId("q")
+                    .setDispatch(TaskWindowDispatchAction.newBuilder().setTaskId("task-a"))
+                    .setOperationId(ByteString.copyFromUtf8("operation")).build();
+            var action = TaskWindowCustody.action(request);
+            assertThatThrownBy(() -> custody.original(request)).isInstanceOf(IOException.class);
+            custody.save(action, request.toByteArray());
+            assertThatThrownBy(() -> custody.save(action, request.toByteArray()))
+                    .isInstanceOf(FileAlreadyExistsException.class);
+            assertThat(custody.original(request)).isEqualTo(request);
+            var changed = request.toBuilder().setDispatch(request.getDispatch().toBuilder().setTaskId("task-b"));
+            assertThatThrownBy(() -> custody.original(changed.build())).isInstanceOf(IOException.class);
+            Files.write(custody.directory().resolve(action), new byte[] {1});
+            assertThatThrownBy(() -> custody.original(request)).isInstanceOf(IOException.class);
+        }
+        var successor = ProcessIncarnationStore.open(root);
+        try (AutoCloseable release = () -> successor.closeAfterDrain(() -> {})) {
+            assertThatThrownBy(custody::requireCurrent).isInstanceOf(IOException.class);
+            assertThatThrownBy(() -> TaskWindowCustody.begin(root, successor.identity().incarnationId(), "q"))
+                    .isInstanceOf(FileAlreadyExistsException.class);
+        }
+    }
+
+    @Test
+    void wrongPermissionsReplacementOrAliasedDirectoryNeverRecoverAnIntent() throws Exception {
+        var process = ProcessIncarnationStore.open(root);
+        try (AutoCloseable release = () -> process.closeAfterDrain(() -> {})) {
+            var identity = process.identity().incarnationId();
+            var custody = TaskWindowCustody.begin(root, identity, "q");
+            Files.setPosixFilePermissions(custody.directory(), PosixFilePermissions.fromString("rwxr-x---"));
+            assertThatThrownBy(custody::requireCurrent).isInstanceOf(IOException.class);
+            Files.setPosixFilePermissions(custody.directory(), PosixFilePermissions.fromString("rwx------"));
+            Path moved = Files.move(custody.directory(), root.resolve("moved"));
+            Files.createSymbolicLink(custody.directory(), moved);
+            assertThatThrownBy(() -> custody.save("dispatch", new byte[] {1})).isInstanceOf(IOException.class);
+            Files.delete(custody.directory());
+            Files.createDirectory(custody.directory(),
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+            assertThatThrownBy(custody::requireCurrent).isInstanceOf(IOException.class);
+        }
+    }
+}

@@ -43,6 +43,12 @@ public final class TaskWindowCompletion {
 
     /** The stored dispatch supplies taskId on the server. Never mint a missing report or infer drain. */
     static void requireReport(TaskWindowMutationRequest draft, String taskId) {
+        var digest = reportDigest(draft, taskId);
+        require(CoordinatorMembershipIntentCodec.digestEquals(digest, draft.getComplete().getReportSha256()),
+                "Task window report does not match the original dispatch");
+    }
+
+    static ByteString reportDigest(TaskWindowMutationRequest draft, String taskId) {
         require(draft.hasComplete() && TaskWindowIntentCodec.validTask(taskId), "Missing original dispatch task");
         var action = draft.getComplete();
         long claim = coverage(action.getCoverageList(), false);
@@ -61,9 +67,7 @@ public final class TaskWindowCompletion {
         } catch (IOException impossible) {
             throw new AssertionError(impossible);
         }
-        var digest = WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(bytes.toByteArray()));
-        require(CoordinatorMembershipIntentCodec.digestEquals(digest, action.getReportSha256()),
-                "Task window report does not match the original dispatch");
+        return WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(bytes.toByteArray()));
     }
 
     private static void attempt(DataOutputStream out, TaskWindowCompleteAction action) throws IOException {

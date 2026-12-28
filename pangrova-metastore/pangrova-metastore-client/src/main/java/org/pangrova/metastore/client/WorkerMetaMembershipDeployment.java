@@ -189,6 +189,9 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
     }
 
     public void startRenewal(Runnable permanentFence) { requireHard().startRenewal(permanentFence); }
+    /** Snapshot under the renewal owner, releasing it before sampling resources or calling the provider. */
+    public Optional<WorkerLease> sampleLease() { return requireHard().sampleLease(); }
+
     public boolean admissionOpen() {
         var value = hard;
         return value != null && value.admissionOpen();

@@ -18,6 +18,20 @@ class ProcessIncarnationStoreTest {
     @TempDir Path directory;
 
     @Test
+    void firstPublicationIncludesTheFirstIdentityAfterDiscardingAnIncompletePreparation() throws Exception {
+        var pending = directory.resolve("incarnations.pending");
+        Files.write(pending, new byte[] {1, 2, 3});
+        var process = ProcessIncarnationStore.open(directory);
+        try {
+            assertThat(pending).doesNotExist();
+            assertThat(ProcessIncarnationStore.readPublishedIdentity(directory)).isEqualTo(process.identity());
+            assertThat(process.retiredIncarnations()).isEmpty();
+        } finally {
+            process.closeAfterDrain(() -> {});
+        }
+    }
+
+    @Test
     void joinedShutdownRetiresOnlyKnownIncarnations() throws Exception {
         var first = ProcessIncarnationStore.open(directory);
         var old = first.identity();

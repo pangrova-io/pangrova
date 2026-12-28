@@ -216,8 +216,10 @@ final class RegistryClientTlsTest {
         final AtomicInteger softReports = new AtomicInteger();
         final AtomicInteger softReads = new AtomicInteger();
         volatile WorkerSoftTelemetry softSample;
+        final AnchorInstant softLeaseExpiry = at(Instant.now().plusSeconds(30).truncatedTo(ChronoUnit.MICROS));
         volatile int softReportMode;
         volatile int softReadMode;
+        volatile java.util.concurrent.CompletableFuture<Runnable> holdSoftReply;
 
         @Override
         public void mutateWorkerRegistration(WorkerMutationRequest request,
@@ -432,7 +434,8 @@ final class RegistryClientTlsTest {
                         .setCut(cut).setWorkerId(request.getWorkerId()));
             } else {
                 var r = registration(request.getWorkerId(), 2);
-                var ready = lease(r, registered, 8, 1, WorkerLifecycle.WORKER_READY);
+                var ready = lease(r, registered, 8, 1, WorkerLifecycle.WORKER_READY).toBuilder()
+                        .setCommittedExpiresAt(softLeaseExpiry).build();
                 if (softReadMode == 3) {
                     r = registration("foreign", 2);
                     ready = lease(r, registered, 8, 1, WorkerLifecycle.WORKER_READY);
@@ -452,7 +455,16 @@ final class RegistryClientTlsTest {
                 }
                 response.setObservation(observation);
             }
-            out.onNext(response.build());
+            var held = holdSoftReply;
+            var reply = response.build();
+            if (held != null) {
+                held.complete(() -> {
+                    out.onNext(reply);
+                    out.onCompleted();
+                });
+                return;
+            }
+            out.onNext(reply);
             out.onCompleted();
         }
 
@@ -497,7 +509,8 @@ final class RegistryClientTlsTest {
                 listCut = observedCut(request.getAbsoluteDeadline(), 10);
                 var r = registration("a", 2);
                 page.setCut(listCut).addMembers(WorkerMemberObservation.newBuilder().setTransportFenced(false).setRegistration(r)
-                        .setRegisteredAt(registered).setLease(lease(r, registered, 8, 1, WorkerLifecycle.WORKER_READY)))
+                        .setRegisteredAt(registered).setLease(lease(r, registered, 8, 1, WorkerLifecycle.WORKER_READY)
+                                .toBuilder().setCommittedExpiresAt(softLeaseExpiry)))
                         .setNextPageToken(ByteString.copyFromUtf8("fixture-page-2"));
             } else {
                 assertEquals(ByteString.copyFromUtf8("fixture-page-2"), request.getPageToken());
@@ -1529,10 +1542,29 @@ final class RegistryClientTlsTest {
                 host.startRenewal(() -> {});
                 assertTrue(f.service.renewEntered.await(2, TimeUnit.SECONDS));
                 assertFalse(host.admissionOpen());
-                f.service.releaseRenew.countDown();
-                f.service.blockRenew = false;
+                var sampling = Executors.newSingleThreadExecutor();
+                try {
+                    var entered = new CountDownLatch(1);
+                    var sample = sampling.submit(() -> {
+                        entered.countDown();
+                        return host.sampleLease();
+                    });
+                    assertTrue(entered.await(1, TimeUnit.SECONDS));
+                    assertThrows(java.util.concurrent.TimeoutException.class,
+                            () -> sample.get(100, TimeUnit.MILLISECONDS));
+                    assertFalse(host.admissionOpen());
+                    f.service.releaseRenew.countDown();
+                    f.service.blockRenew = false;
+                    var renewed = sample.get(2, TimeUnit.SECONDS).orElseThrow();
+                    assertEquals(WorkerLifecycle.WORKER_READY, renewed.getLifecycle());
+                    assertTrue(renewed.getRevision() > 2);
+                } finally {
+                    sampling.shutdownNow();
+                    assertTrue(sampling.awaitTermination(5, TimeUnit.SECONDS));
+                }
                 host.beginDrain();
                 assertFalse(host.admissionOpen());
+                assertTrue(host.sampleLease().isEmpty());
                 host.unregisterAfterDrain();
                 assertTrue(session.terminal());
                 assertEquals(1, f.service.registrationMutations.get());
@@ -1700,11 +1732,38 @@ final class RegistryClientTlsTest {
             assertFalse(state.publish(old, earlier, 1, RegistrySoftTelemetry.weight(old),
                     view.cut(), member.lease(), view, budget));
             assertFalse(state.pulled("a", member.lease(), 1));
+            assertFalse(state.pulled("a", member.lease(), 2));
             assertTrue(state.supersedesPull("a", member.lease()));
             assertTrue(state.publish(current, earlier, 3, RegistrySoftTelemetry.weight(current),
                     view.cut(), member.lease(), view, budget));
             assertTrue(state.pulled("a", member.lease(), 4));
             assertFalse(state.supersedesPull("a", member.lease()));
+            assertTrue(state.current("a", view).isEmpty());
+            var lease = member.lease();
+            assertTrue(state.publishPull(current, state.generation(), 4, view.cut(), lease, view, budget));
+            assertEquals(Optional.of(current), state.current("a", view));
+            assertFalse(state.publishPull(old, state.generation(), 4, view.cut(), lease, view, shorter));
+            assertEquals(Optional.of(current), state.current("a", view));
+            var renewed = new WorkerRegistryWatchProjection.Lease(lease.fence(), lease.revision() + 1,
+                    lease.staticRevision(), lease.staticSha256(), lease.lifecycle(), lease.expiresAt().plusSeconds(1));
+            var next = new WorkerRegistryWatchProjection.Member(member.registration(), renewed, false);
+            assertTrue(state.current("a", new WorkerRegistryWatchProjection.Snapshot(
+                    view.cut(), view.cursor(), Map.of("a", next))).isEmpty());
+            assertTrue(state.current("a", view).isEmpty());
+            assertTrue(state.publishPull(current, state.generation(), 4, view.cut(), lease, view, budget));
+            var fenced = new WorkerRegistryWatchProjection.Member(member.registration(), lease, true);
+            assertTrue(state.current("a", new WorkerRegistryWatchProjection.Snapshot(
+                    view.cut(), view.cursor(), Map.of("a", fenced))).isEmpty());
+            assertTrue(state.current("a", view).isEmpty());
+            assertTrue(state.publishPull(current, state.generation(), 4, view.cut(), lease, view, budget));
+            state.retain(view);
+            assertEquals(Optional.of(current), state.current("a", view));
+            state.retain(new WorkerRegistryWatchProjection.Snapshot(view.cut(), view.cursor(), Map.of()));
+            state.retain(view);
+            assertTrue(state.current("a", view).isEmpty());
+            assertTrue(state.publishPull(current, state.generation(), 4, view.cut(), lease, view, budget));
+            state.retain(new WorkerRegistryWatchProjection.Snapshot(view.cut(), view.cursor(), Map.of("a", fenced)));
+            state.retain(view);
             assertTrue(state.current("a", view).isEmpty());
             long beforeResync = state.generation();
             state.clear();
@@ -1872,6 +1931,44 @@ final class RegistryClientTlsTest {
         }
     }
 
+    @Test void latePollCannotEraseAConcurrentPublicationEvenAtTheSameWorkerSequence() throws Exception {
+        try (var f = new Fixture(); var discovery = f.client.registryDiscovery(ROUTE, 1, 1024 * 1024, 4,
+                8 * 1024 * 1024, Duration.ofSeconds(4))) {
+            var member = discovery.resync(Instant.now().plusSeconds(4)).members().get("a");
+            var sample = WorkerSoftTelemetry.newBuilder()
+                    .setMemoryPressure(org.pangrova.protocol.meta.v1.WorkerMemoryPressure.WORKER_MEMORY_PRESSURE_LOW)
+                    .setCpuUtilization(0.25).setAvailableMemoryBytes(123456).setSampleSequence(3).build();
+            f.service.softSample = sample;
+            var initial = discovery.readWorkerTelemetry(member, Instant.now().plusSeconds(4)).orElseThrow();
+            var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                for (int mode : new int[]{2, 1, 0, 9}) {
+                    // Hold A after choosing absence, unavailability, an older sequence or a valid older cut.
+                    var held = new java.util.concurrent.CompletableFuture<Runnable>();
+                    f.service.holdSoftReply = held;
+                    f.service.softSample = mode == 9 ? sample : sample.toBuilder().setSampleSequence(2).build();
+                    f.service.softReadMode = mode;
+                    var slow = executor.submit(() -> discovery.readWorkerTelemetry(member, Instant.now().plusSeconds(4)));
+                    var release = held.get(2, TimeUnit.SECONDS);
+                    f.service.holdSoftReply = null;
+                    f.service.softReadMode = 0;
+                    f.service.softSample = sample;
+                    var fresh = discovery.readWorkerTelemetry(member, Instant.now().plusSeconds(4)).orElseThrow();
+                    assertEquals(initial, fresh);
+                    release.run();
+                    assertTrue(slow.get(2, TimeUnit.SECONDS).isEmpty());
+                    assertEquals(Optional.of(fresh), discovery.placementTelemetry(member));
+                    assertTrue(discovery.currentWorkerTelemetry("a").isEmpty());
+                }
+                f.service.softReadMode = 2;
+                assertTrue(discovery.readWorkerTelemetry(member, Instant.now().plusSeconds(4)).isEmpty());
+                assertTrue(discovery.placementTelemetry(member).isEmpty());
+            } finally {
+                executor.shutdownNow();
+            }
+        }
+    }
+
     @Test void softTelemetryReportAndCoordinatorReadStayOnTheSelectedMetaChannel() throws Exception {
         try (var f = new Fixture(); var discovery = f.client.registryDiscovery(ROUTE, 1, 1024 * 1024, 4,
                 8 * 1024 * 1024, Duration.ofSeconds(4))) {
@@ -1891,6 +1988,8 @@ final class RegistryClientTlsTest {
             assertEquals(1, f.service.softReports.get());
             assertEquals(sample, f.service.softSample);
             var heartbeat = discovery.readWorkerTelemetry(member, Instant.now().plusSeconds(4)).orElseThrow();
+            assertEquals(Optional.of(heartbeat), discovery.placementTelemetry(member));
+            assertTrue(discovery.currentWorkerTelemetry("a").isEmpty());
             assertEquals("a", heartbeat.workerId());
             assertEquals("LOW", heartbeat.memoryPressure());
             assertEquals(0.25, heartbeat.cpuUtilization());
@@ -1902,6 +2001,7 @@ final class RegistryClientTlsTest {
             // Absence and unavailable are explicit empty samples, never synthetic data.
             f.service.softReadMode = 2;
             assertTrue(discovery.readWorkerTelemetry(member, Instant.now().plusSeconds(4)).isEmpty());
+            assertTrue(discovery.placementTelemetry(member).isEmpty());
             f.service.softReadMode = 1;
             assertTrue(discovery.readWorkerTelemetry(member, Instant.now().plusSeconds(4)).isEmpty());
             f.service.softReadMode = 0;

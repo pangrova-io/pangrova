@@ -54,12 +54,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Live Rust journal and fenced retirement. Only the provider's physical storage is test-local. */
 record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjects objects,
-        Completed session, Completed ordinary, Completed assignment, LiveSessionAssignment retained) {
+        Completed session, Completed ordinary, Completed assignment, LiveSessionAssignment retained,
+        Optional<Completed> revoked) {
     private static final Duration LIMIT = Duration.ofSeconds(10);
     private static final String QUERY = "journal-query";
     private static final Owner SUBJECT = new Owner("tenant-a", "lake-owner");
     private static final String KEY = hash("journal-idempotency-key");
     private static final String ORDINARY = "journal-ordinary";
+    private static final String REVOKED = "journal-revoked";
     private static final String ORDINARY_KEY = hash("journal-ordinary-key");
     private static final String RAW = hash("SELECT 1");
 
@@ -71,7 +73,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         var transfer = new LiveJournalTransfer(execution, coordinator, provider, objects);
         var sessions = issuer.sourceIssuerAuthority(source);
         var publisher = new Publisher(source, sessions, issuer.queryJournalAuthority(execution),
-                membership, owners, transfer, readTask);
+                membership, owners, transfer, readTask, work);
 
         var first = publisher.begin(QUERY);
         var identity = sessions.requireIssuerActor(SUBJECT, first.actor(), first.workflow());
@@ -87,12 +89,24 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
                 0, Delivery.DIRECT);
 
         // The same tenant has only one permit. This grant requires the SQL journal's actual retirement.
+        // A different Worker needs its own admitted query. It cannot claim the first window.
+        Optional<Completed> revoked = Optional.empty();
+        if (readTask.isPresent()) {
+            var extra = publisher.begin(REVOKED);
+            var actor = sessions.requireIssuerActor(SUBJECT, extra.actor(), extra.workflow());
+            var independent = new FreezeQuery(actor, REVOKED, withoutSession, RAW, List.of());
+            revoked = Optional.of(publisher.publish(extra, new Request(independent, hash("revoked-key"), extra.deadline(),
+                    new FreezeQuery(actor, REVOKED, selected, RAW, session.properties()), ExitOrder.AFTER_TERMINAL),
+                    2, Delivery.DIRECT));
+        }
+        // The original Worker remains eligible for its own output after the peer revocation.
+        int published = revoked.isPresent() ? 4 : 2;
         var next = publisher.begin(ORDINARY);
         var current = sessions.requireIssuerActor(SUBJECT, next.actor(), next.workflow());
         var plain = new FreezeQuery(current, ORDINARY, withoutSession, RAW, List.of());
         var ordinary = publisher.publish(next, new Request(plain, ORDINARY_KEY, next.deadline(),
                 new FreezeQuery(current, ORDINARY, selected, RAW, session.properties()), ExitOrder.AFTER_TERMINAL),
-                2, Delivery.DROP_RECEIPT);
+                published, Delivery.DROP_RECEIPT);
         assertNotEquals(sql.accepted().requestFingerprint(), ordinary.accepted().requestFingerprint());
         assertNotEquals(sql.accepted().admissionSha256(), ordinary.accepted().admissionSha256());
 
@@ -107,9 +121,9 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
         var retained = new LiveSessionAssignment(initial, set, head.expiresAt());
         var assignment = publisher.publish(setting, new Request(set, hash("set-operation"), head.expiresAt(),
                 new FreezeQuery(writer, set.query(), withoutSession, statement, List.of()), ExitOrder.AFTER_TERMINAL,
-                Optional.of(retained)), 4, Delivery.DIRECT);
+                Optional.of(retained)), published + 2, Delivery.DIRECT);
 
-        var journal = new LiveQueryJournal(source, execution, objects, sql, ordinary, assignment, retained);
+        var journal = new LiveQueryJournal(source, execution, objects, sql, ordinary, assignment, retained, revoked);
         journal.verifyRecords(owners, issuer, provider);
         return journal;
     }
@@ -133,7 +147,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
 
     private record Publisher(MetaRoute source, SourceIssuerAuthorityClient issuer, QueryJournalAuthorityClient reader,
             CoordinatorMembershipSession membership, ExecutionOwnerClient owners, LiveJournalTransfer transfer,
-            Optional<LiveReadTask> readTask) {
+            Optional<LiveReadTask> readTask, Path directory) {
         Attempt begin(String id) {
             var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
             var workflow = MetaCallDeadline.start(deadline, LIMIT);
@@ -188,11 +202,22 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             var grant = work.requireMissingJournalDenied(query.query());
             var initial = transfer.publish(fields, 0, deadline, workflow, delivery);
             objects.requireObjectCount(previousObjects + 1);
-            if (QUERY.equals(query.query())) {
-                readTask.ifPresent(task -> task.requireSessionDenied(fields, deadline));
+            Optional<LiveReadTask.Active> active = Optional.empty();
+            if (readTask.isPresent() && request.assignment().isEmpty()) {
+                var task = readTask.orElseThrow();
+                var current = task.approval(fields, deadline, REVOKED.equals(query.query()));
+                current.requireDenied();
+                var window = LiveReadWindow.open(directory, owners.taskWindows(), current, deadline);
+                switch (query.query()) {
+                    case QUERY -> current.requireDenied();
+                    case ORDINARY -> task.verifyOpen(source, fields, deadline, current);
+                    case REVOKED -> task.verifyRevocation(fields, deadline, current);
+                    default -> throw new AssertionError("Unexpected read task");
+                }
+                window.closeUnsent(current);
+                current.requireDenied();
+                active = Optional.of(current);
             }
-            var active = readTask.filter(task -> ORDINARY.equals(query.query()))
-                    .map(task -> task.verifyOpen(source, fields, deadline));
             var reservation = work.reserve(grant, initial.revision());
             active.ifPresent(LiveReadTask.Active::requireDenied);
             assertEquals(owner, membership.requireExistingExecutionOwner(owners, owner.anchor(), workflow).owner());
@@ -255,7 +280,9 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
     private void verifyRecords(ExecutionOwnerClient owners, MetaClient issuer, MetaClient provider) throws IOException {
         var reader = issuer.queryJournalAuthority(execution);
         var storage = provider.queryJournalAuthority(execution);
-        for (var completed : List.of(session, ordinary, assignment)) {
+        var records = new java.util.ArrayList<>(List.of(session, ordinary, assignment));
+        revoked.ifPresent(records::add);
+        for (var completed : records) {
             var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
             var workflow = MetaCallDeadline.start(deadline, LIMIT);
             var accepted = completed.accepted();
@@ -286,7 +313,7 @@ record LiveQueryJournal(MetaRoute source, MetaRoute execution, LocalJournalObjec
             frame.requireLive(workflow);
             verifyHistory(issuer, reader, storage, completed);
         }
-        objects.requireObjectCount(6);
+        objects.requireObjectCount(records.size() * 2L);
     }
 
     private void verifyHistory(MetaClient issuer, QueryJournalAuthorityClient reader,

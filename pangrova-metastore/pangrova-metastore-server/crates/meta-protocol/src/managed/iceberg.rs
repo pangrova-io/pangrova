@@ -16,7 +16,7 @@ pub use catalog::{
     managed_iceberg_prefix, namespace_key, namespace_prefix, next_revision, table_key,
     table_prefix, MAX_IDENTIFIER_BYTES,
 };
-pub use identity::{table_root_key, table_uuid_key, IcebergBinding, IcebergIdentity};
+pub use identity::{table_root_key, table_uuid_key, IcebergIdentity, IcebergTableAddress};
 pub use namespace::{
     require_property_budget, ManagedIcebergNamespace, MAX_PROPERTIES, MAX_PROPERTY_BYTES,
     MAX_PROPERTY_TOTAL_BYTES,

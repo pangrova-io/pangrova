@@ -776,20 +776,29 @@ final class CoordinatorMetaRuntimeTlsTest {
         try (var fixture = manualWorkerRefresh()) {
             fixture.runtime.start(18080);
             var registry = fixture.runtime.workerRegistry();
+            fixture.workers.softSample = WorkerSoftTelemetry.newBuilder()
+                    .setMemoryPressure(WorkerMemoryPressure.WORKER_MEMORY_PRESSURE_LOW)
+                    .setCpuUtilization(0.25).setAvailableMemoryBytes(123456).setSampleSequence(1).build();
+            // The poll under test must not spend its observation lifetime on cold host startup.
+            registry.refresh(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(5)));
             var original = registry.activeWorkerInfos();
             assertThat(original).hasSize(1);
+            assertThat(original.get(0).availableMemoryBytes()).isEqualTo(123456);
             var service = fixture.workers;
+            service.softSample = null;
             var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
             service.blockTelemetry = new java.util.concurrent.CountDownLatch(1);
             try {
                 var refresh = executor.submit(() -> registry.refresh(MetaCallDeadline.absoluteAfter(Duration.ofSeconds(5))));
                 assertThat(service.telemetryEntered.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
-                assertThat(service.watches).hasValue(1);
+                assertThat(service.watches).hasValue(2);
                 assertThat(registry.activeWorkerInfos()).extracting(WorkerInfo::workerId).containsExactly("worker-a");
+                assertThat(registry.activeWorkerInfos().get(0).availableMemoryBytes()).isEqualTo(123456);
                 assertThat(refresh.isDone()).isFalse();
                 service.blockTelemetry.countDown();
                 refresh.get(3, java.util.concurrent.TimeUnit.SECONDS);
                 assertThat(registry.activeWorkerInfos()).extracting(WorkerInfo::workerId).containsExactly("worker-a");
+                assertThat(registry.activeWorkerInfos().get(0).availableMemoryBytes()).isZero();
                 assertThat(service.lists).hasValue(1);
             } finally {
                 service.blockTelemetry.countDown();
@@ -919,7 +928,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             fixture.runtime.start(18080);
             var harness = OriginalTaskHarness.create(fixture.runtime);
             var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
-                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null);
+                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null, temporary);
             emitter.emit(harness.request, harness.worker);
             assertThat(fixture.sourceAuthority.registrations).hasValue(1);
             var first = fixture.sourceAuthority.last;
@@ -961,7 +970,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             fixture.runtime.start(18080);
             var harness = OriginalTaskHarness.create(fixture.runtime);
             var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
-                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null);
+                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null, temporary);
             var foreignWorker = new WorkerInfo("worker-a", "worker.example", 8090, 8091, 0,
                     org.pangrova.scheduler.api.enums.HealthState.ACTIVE,
                     org.pangrova.common.enums.MemoryPressure.NONE, 0.1, 0, 4L * 1024 * 1024 * 1024,
@@ -1008,7 +1017,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThat(fixture.sourceAuthority.registrations).hasValue(2);
 
             var missingRoute = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
-                    null, null, harness.tasks, harness.writes, id -> null);
+                    null, null, harness.tasks, harness.writes, id -> null, temporary);
             assertThatThrownBy(() -> missingRoute.emit(harness.request, harness.worker))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("meta.source-frame-provider.storage.*");
@@ -1068,7 +1077,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             fixture.runtime.start(18080);
             var harness = new OriginalTaskHarness(fixture.runtime, 1, generation, matchingManifest, namingScheme);
             var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
-                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null);
+                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null, temporary);
             assertThatThrownBy(() -> emitter.emit(harness.request, harness.worker))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining(reason);
@@ -1084,7 +1093,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             fixture.runtime.start(18080);
             var harness = new OriginalTaskHarness(fixture.runtime, 257);
             var emitter = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> fixture.runtime,
-                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null);
+                    harness.location, harness.accessor, harness.tasks, harness.writes, id -> null, temporary);
             assertThatThrownBy(() -> emitter.emit(harness.request, harness.worker))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("registration inputs")
@@ -4594,6 +4603,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         volatile boolean includeWorker = true;
         volatile WorkerSoftTelemetry softSample;
         final AnchorInstant memberRegisteredAt = at(Instant.now().minusMillis(20));
+        final AnchorInstant memberExpiry = at(Instant.now().plusSeconds(30).truncatedTo(ChronoUnit.MICROS));
 
         final AtomicInteger telemetryChecks = new AtomicInteger();
 
@@ -4770,7 +4780,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             WorkerLease lease = WorkerLease.newBuilder().setFence(fence).setRevision(5)
                     .setRegistrationRevision(5).setRegistrationRecordSha256(digest)
                     .setLifecycle(WorkerLifecycle.WORKER_READY)
-                    .setCommittedExpiresAt(at(now.plusSeconds(30).truncatedTo(ChronoUnit.MICROS))).build();
+                    .setCommittedExpiresAt(memberExpiry).build();
             return WorkerMemberObservation.newBuilder().setRegistration(registration).setLease(lease)
                     .setRegisteredAt(registeredAt).setTransportFenced(false).build();
         }
