@@ -95,7 +95,7 @@ final class IcebergDdlOperations {
                 && metadata.statisticsFiles().isEmpty() && metadata.partitionStatisticsFiles().isEmpty();
     }
 
-    /** Drops the table, purging its underlying data. */
+    /** Meta owns the binding only. Other catalogs keep their SDK purge semantics. */
     static void dropTable(Catalog catalog, IcebergTableHandle handle) {
         TableIdentifier id = TableIdentifier.of(handle.schemaName(), handle.tableName());
         try {
@@ -104,11 +104,19 @@ final class IcebergDdlOperations {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
                     "Iceberg drop outcome could not be established: " + id, failure);
         }
-        purge(catalog, id);
+        if (catalog instanceof MetaIcebergCatalog managed) {
+            requireDropped(id, managed.dropSelectedTable(handle));
+        } else {
+            purge(catalog, id);
+        }
     }
 
     private static void purge(Catalog catalog, TableIdentifier id) {
-        if (!catalog.dropTable(id, true)) {
+        requireDropped(id, catalog.dropTable(id, true));
+    }
+
+    private static void requireDropped(TableIdentifier id, boolean dropped) {
+        if (!dropped) {
             // Hadoop may return false after purging data; JDBC may retry an
             // uncertain delete. A false result is not a no-mutation receipt.
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,

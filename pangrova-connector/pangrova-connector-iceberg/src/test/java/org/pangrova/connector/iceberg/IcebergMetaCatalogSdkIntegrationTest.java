@@ -1,7 +1,10 @@
 package org.pangrova.connector.iceberg;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -14,6 +17,7 @@ import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NotAuthorizedException;
 import org.apache.iceberg.exceptions.ServiceUnavailableException;
+import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
@@ -217,6 +221,154 @@ class IcebergMetaCatalogSdkIntegrationTest {
                         .isInstanceOf(NotAuthorizedException.class)
                         .hasMessageContaining("permission revoked");
                 assertThat(authority.table(NAMESPACE, TABLE.name()).orElseThrow().headRevision()).isEqualTo(2);
+            });
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    @Test
+    void externalCatalogStillPurgesOnOrdinaryDrop() throws Exception {
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            catalog.createNamespace(Namespace.of(NAMESPACE));
+            var table = catalog.createTable(TABLE, INITIAL_SCHEMA);
+            var original = metadataLocation(table);
+            var metadata = new IcebergMetadata(catalog, CATALOG);
+            var handle = metadata.getTableHandle(SESSION, new SchemaTableName(NAMESPACE, TABLE.name()));
+            assertThat(metadata.supportsAutomaticMaterializationRetirement()).isTrue();
+            assertThat(table.io().newInputFile(original).exists()).isTrue();
+            metadata.dropTable(SESSION, handle);
+            assertThat(catalog.tableExists(TABLE)).isFalse();
+            assertThat(table.io().newInputFile(original).exists()).isFalse();
+        }
+    }
+
+    @Test
+    void concurrentHeadChangeAndLostDropAcknowledgementNeverPurgeFiles() throws Exception {
+        var authority = new FixtureAuthority();
+        var connector = createConnector(authority);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, NAMESPACE, Map.of());
+            IcebergCatalogSessionScope.run(SESSION, () -> metadata.catalog().createTable(TABLE, INITIAL_SCHEMA));
+            var handle = metadata.getTableHandle(SESSION, new SchemaTableName(NAMESPACE, TABLE.name()));
+            var original = authority.table(NAMESPACE, TABLE.name()).orElseThrow();
+            var bytes = warehouseBytes();
+            authority.advanceBeforeDrop = true;
+            assertThatThrownBy(() -> metadata.dropTable(SESSION, handle))
+                    .isInstanceOf(CommitFailedException.class)
+                    .hasMessageContaining("compare-and-set conflict");
+            assertThat(authority.table(NAMESPACE, TABLE.name()).orElseThrow().headRevision())
+                    .isEqualTo(original.headRevision() + 1);
+            assertThat(warehouseBytes()).isEqualTo(bytes);
+            authority.advanceBeforeDrop = false;
+            authority.loseDropAck = true;
+            var current = metadata.getTableHandle(SESSION, new SchemaTableName(NAMESPACE, TABLE.name()));
+            assertThatThrownBy(() -> metadata.dropTable(SESSION, current))
+                    .isInstanceOf(ServiceUnavailableException.class);
+            assertThat(authority.table(NAMESPACE, TABLE.name())).isEmpty();
+            assertThat(warehouseBytes()).isEqualTo(bytes);
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    @Test
+    void dropUnbindsOnlyTheSelectedTableAndKeepsTheOriginalSnapshotReadable() throws Exception {
+        var authority = new FixtureAuthority();
+        var connector = createConnector(authority);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, NAMESPACE, Map.of());
+            var catalog = metadata.catalog();
+            var original = IcebergCatalogSessionScope.run(SESSION, () -> {
+                var table = catalog.createTable(TABLE, INITIAL_SCHEMA);
+                append(table, GenericRecord.create(table.schema()).copy(Map.of("id", 13L, "name", "original")));
+                return table;
+            });
+            var pointer = metadataLocation(original);
+            long snapshot = original.currentSnapshot().snapshotId();
+            var handle = metadata.getTableHandle(SESSION, new SchemaTableName(NAMESPACE, TABLE.name()));
+            var bytes = warehouseBytes();
+            metadata.dropTable(SESSION, handle);
+            assertThat(authority.table(NAMESPACE, TABLE.name())).isEmpty();
+            assertThat(warehouseBytes()).isEqualTo(bytes);
+            IcebergCatalogSessionScope.run(SESSION, () -> catalog.createTable(TABLE, INITIAL_SCHEMA));
+            var replacement = authority.table(NAMESPACE, TABLE.name()).orElseThrow();
+            assertThat(replacement.tableUuid()).isNotEqualTo(original.uuid().toString());
+            assertThat(replacement.location()).isNotEqualTo(original.location());
+            assertThatThrownBy(() -> metadata.dropTable(SESSION, handle))
+                    .isInstanceOf(CommitFailedException.class);
+            assertThat(authority.table(NAMESPACE, TABLE.name())).contains(replacement);
+            var retained = new BaseTable(new StaticTableOperations(pointer, original.io()), "original");
+            assertThat(retained.uuid()).isEqualTo(original.uuid());
+            assertThat(readIds(retained, OptionalLong.of(snapshot))).containsExactly(13L);
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    private Map<Path, String> warehouseBytes() throws java.io.IOException {
+        var result = new LinkedHashMap<Path, String>();
+        try (var files = Files.walk(warehouse)) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                result.put(file, org.pangrova.common.crypto.Sha256Digests.sha256Hex(Files.readAllBytes(file)));
+            }
+        }
+        return result;
+    }
+
+    @Test
+    void staleHandleCannotDropAReplacementOrANewerHead() {
+        var authority = new FixtureAuthority();
+        var connector = createConnector(authority);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, NAMESPACE, Map.of());
+            var catalog = metadata.catalog();
+            IcebergCatalogSessionScope.run(SESSION, () -> {
+                var table = catalog.createTable(TABLE, INITIAL_SCHEMA);
+                var handle = metadata.getTableHandle(SESSION, new SchemaTableName(NAMESPACE, TABLE.name()));
+                table.updateProperties().set("version", "two").commit();
+                var current = authority.table(NAMESPACE, TABLE.name());
+                assertThatThrownBy(() -> metadata.dropTable(SESSION, handle))
+                        .isInstanceOf(CommitFailedException.class);
+                assertThat(authority.table(NAMESPACE, TABLE.name())).isEqualTo(current);
+                assertThat(catalog.dropTable(TABLE, false)).isTrue();
+                assertThat(catalog.dropTable(TABLE, false)).isFalse();
+                var next = catalog.createTable(TABLE, INITIAL_SCHEMA);
+                assertThatThrownBy(() -> metadata.dropTable(SESSION, handle))
+                        .isInstanceOf(CommitFailedException.class);
+                assertThat(catalog.loadTable(TABLE).uuid()).isEqualTo(next.uuid());
+            });
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    @Test
+    void managedPurgeAndAutomaticPhysicalRetirementAreUnsupportedBeforeUnbinding() {
+        var authority = new FixtureAuthority();
+        var connector = createConnector(authority);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, NAMESPACE, Map.of());
+            var catalog = metadata.catalog();
+            IcebergCatalogSessionScope.run(SESSION, () -> {
+                var table = catalog.createTable(TABLE, INITIAL_SCHEMA);
+                var current = authority.table(NAMESPACE, TABLE.name()).orElseThrow();
+                assertThatThrownBy(() -> catalog.dropTable(TABLE, true))
+                        .isInstanceOf(UnsupportedOperationException.class);
+                assertThatThrownBy(() -> catalog.dropTable(TABLE)).isInstanceOf(UnsupportedOperationException.class);
+                assertThat(metadata.supportsAutomaticMaterializationRetirement()).isFalse();
+                var handle = metadata.getTableHandle(SESSION, new SchemaTableName(NAMESPACE, TABLE.name()));
+                var allocation = org.pangrova.connector.iceberg.handle.IcebergTableIdentity.of(
+                        ((HasTableOperations) table).operations().current());
+                assertThatThrownBy(() -> metadata.retireMaterializationOutput(
+                        SESSION, handle, allocation, OptionalLong.empty()))
+                        .isInstanceOf(UnsupportedOperationException.class);
+                assertThat(authority.table(NAMESPACE, TABLE.name())).contains(current);
+                assertThat(table.io().newInputFile(current.metadataLocation()).exists()).isTrue();
             });
         } finally {
             connector.shutdown();
@@ -438,6 +590,8 @@ class IcebergMetaCatalogSdkIntegrationTest {
         private final Map<String, String> tabledUuid = new LinkedHashMap<>();
         volatile boolean deny;
         volatile boolean loseTableAck;
+        volatile boolean advanceBeforeDrop;
+        volatile boolean loseDropAck;
         volatile boolean loseNamespaceUpdateAck;
         volatile boolean denyTableCommit;
         volatile int conflictNextTableCommits;
@@ -625,6 +779,9 @@ class IcebergMetaCatalogSdkIntegrationTest {
                 long expectedHeadRevision, String expectedMetadataLocation) {
             check(actor);
             String key = key(namespace, table);
+            if (advanceBeforeDrop) {
+                headRevisions.computeIfPresent(key, (ignored, revision) -> revision + 1);
+            }
             var record = tbl.get(key);
             if (record == null || !record.tableUuid().equals(tableUuid)
                     || headRevisions.get(key) != expectedHeadRevision
@@ -633,6 +790,7 @@ class IcebergMetaCatalogSdkIntegrationTest {
             }
             tbl.remove(key);
             headRevisions.remove(key);
+            if (loseDropAck) return Receipt.unknown("drop acknowledgement lost");
             return new ManagedTableCatalogAuthority.Receipt(ManagedTableCatalogAuthority.Outcome.APPLIED, namespaceRevisions.get(namespace),
                     expectedHeadRevision, null, "applied");
         }

@@ -585,7 +585,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
 
     @Override
     public boolean supportsAutomaticMaterializationRetirement() {
-        return true;
+        return !(catalog instanceof MetaIcebergCatalog);
     }
 
     @Override

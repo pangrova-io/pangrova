@@ -219,10 +219,21 @@ through Meta-managed table operations.
 For a Meta-managed catalog the official Iceberg SDK still writes metadata JSON,
 manifests, snapshots, history, statistics and data files to the configured
 warehouse. Meta stores only small namespace bindings and the current/previous
-metadata-location pointer with a monotonic head revision. Create, append,
-atomic commit, schema evolution, history/tags, snapshot retention, rename and
-drop use the normal SDK catalog and table APIs; a concurrent writer whose
-expected pointer or revision is stale receives a commit conflict.
+metadata-location pointer with a monotonic head revision. A concurrent
+writer whose expected pointer or revision is stale receives a commit conflict.
+
+For a Meta-managed table, SQL `DROP TABLE` removes the catalog binding.
+The connector checks the selected UUID, table root and metadata location
+before requesting the conditional removal. A stale handle cannot drop
+a replacement under the same name. Metadata, manifests and data files
+remain in the warehouse for readers and backups. Recreating the name does
+not reclaim this storage. Physical cleanup requires separate proof that
+no protected snapshot still references the files.
+
+Use `dropTable(identifier, false)` to remove a binding through the Iceberg
+SDK. The single-argument overload requests a purge, as does an explicit
+`true` argument. Both fail before changing the binding. Automatic physical
+retirement of materializations is unavailable for this catalog type.
 
 If a mutation acknowledgement is lost, the client can query the exact
 original operation once within the remaining request deadline, for at most

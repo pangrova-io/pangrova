@@ -1,8 +1,6 @@
 package org.pangrova.connector.iceberg;
 
 import org.apache.iceberg.BaseMetastoreCatalog;
-import org.apache.iceberg.CatalogUtil;
-import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.catalog.Namespace;
@@ -20,11 +18,13 @@ import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority;
 import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Actor;
 import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Observation;
 import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Receipt;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 
@@ -155,24 +155,47 @@ final class MetaIcebergCatalog extends BaseMetastoreCatalog implements SupportsN
 
     @Override
     public boolean dropTable(TableIdentifier identifier, boolean purge) {
+        // The one-argument SDK overload also requests physical deletion.
+        // Removing a binding proves nothing about surviving readers or backups.
+        if (purge) {
+            throw new UnsupportedOperationException("Managed Meta Iceberg catalogs cannot purge table files");
+        }
+        return unbind(identifier, Optional.empty());
+    }
+
+    boolean dropSelectedTable(IcebergTableHandle handle) {
+        return unbind(TableIdentifier.of(handle.schemaName(), handle.tableName()), Optional.of(handle));
+    }
+
+    private boolean unbind(TableIdentifier identifier, Optional<IcebergTableHandle> selected) {
         String namespace = namespaceName(identifier.namespace());
         Actor actor = actor();
         Observation observation = observe(() -> authority.table(actor, namespace, identifier.name()));
         if (!observation.present()) {
             return false;
         }
+        if (observation.tables().size() != 1) {
+            throw new ServiceUnavailableException("Malformed managed Iceberg table observation for %s", identifier);
+        }
         var current = observation.tables().get(0);
+        if (!namespace.equals(current.namespace()) || !identifier.name().equals(current.table())) {
+            throw new ServiceUnavailableException("Managed Iceberg table identity differs for %s", identifier);
+        }
+        if (selected.isPresent()) {
+            var handle = selected.orElseThrow();
+            if (!current.location().equals(handle.tableLocation())
+                    || !current.metadataLocation().equals(handle.metadataFileLocation())
+                    || handle.formatMetadataJson().isBlank()
+                    || !current.tableUuid().equals(TableMetadataParser.fromJson(
+                            handle.metadataFileLocation(), handle.formatMetadataJson()).uuid())) {
+                throw new CommitFailedException("Managed Iceberg table changed before drop: %s", identifier);
+            }
+        }
         Receipt receipt = authority.dropTable(actor, namespace, identifier.name(),
                 current.tableUuid(), current.headRevision(), current.metadataLocation());
         requireApplied(receipt, "drop table " + identifier);
-        if (purge) {
-            TableMetadata metadata = TableMetadataParser.read(fileIO, current.metadataLocation());
-            CatalogUtil.dropTableData(fileIO, metadata);
-        }
         return true;
     }
-
-    // ─── Namespaces ──────────────────────────────────────────────────────────
 
     @Override
     public void createNamespace(Namespace namespace, Map<String, String> metadata) {
