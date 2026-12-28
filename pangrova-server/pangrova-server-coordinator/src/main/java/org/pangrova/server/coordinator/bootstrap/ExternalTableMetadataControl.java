@@ -30,7 +30,6 @@ import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetadata;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
-import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.IcebergMixedReadQualification;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.source.ExactSourceReadContract;
@@ -38,11 +37,9 @@ import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.security.api.secret.SecretResolver;
-import org.pangrova.security.secret.resolution.SecretTemplates;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
@@ -790,31 +787,14 @@ final class ExternalTableMetadataControl {
             String metadataUri) {
         var properties = catalog.properties();
         StorageObjectScope.object("s3", externalRoot, metadataUri);
-        CatalogStorageRoutingContract.requireS3Routing(properties);
-        String prefix = "native.storage.s3.";
-        String tenant = key.tenant();
-        var credentials = new HashMap<String, String>();
-        credentials.put("access-key-id", secret(properties.get(prefix + "access-key"), tenant));
-        credentials.put("secret-access-key", secret(properties.get(prefix + "secret-key"), tenant));
-        String token = properties.getOrDefault(prefix + "security-token", "");
-        if (!token.isEmpty()) credentials.put("session-token", secret(token, tenant));
-        return ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.S3, externalRoot,
-                properties.get(prefix + "endpoint"), properties.get(prefix + "region"), credentials,
-                Map.of("path-style-access", properties.get(prefix + "path-style-access")));
+        return CatalogMetadataLocation.s3(properties, dependencies.secrets(), key.tenant(),
+                externalRoot, JdbcExternalTableMetadata.PROFILE);
     }
 
     private ObjectLocation ossRoute(CatalogDescriptor catalog, SourceTableKey key, String externalRoot,
             String metadataUri) {
         StorageObjectScope.object("oss", externalRoot, metadataUri);
-        return ExternalOssMetadataLocation.forRoot(catalog.properties(), dependencies.secrets(), key.tenant(),
+        return CatalogMetadataLocation.oss(catalog.properties(), dependencies.secrets(), key.tenant(),
                 externalRoot, JdbcExternalTableMetadata.PROFILE);
-    }
-
-    private String secret(String template, String tenant) {
-        String value = SecretTemplates.resolve(dependencies.secrets(), template, tenant);
-        if (value == null || value.isBlank()) {
-            throw new IllegalArgumentException("External metadata requires its original configured credentials");
-        }
-        return value;
     }
 }

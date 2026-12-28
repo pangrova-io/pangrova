@@ -442,6 +442,32 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 AclCell::AuthorizationRevision(_)
                 | AclCell::GrantChildren(_)
                 | AclCell::RoleGrants(_) => {}
+                AclCell::IcebergRead(policy) => {
+                    // The signed roster can precede native CREATE. An older restriction
+                    // remains inert after revocation and must not prevent recovery.
+                    let AclCell::AuthorizationRevision(current) =
+                        self.acl(AclIdentity::AuthorizationRevision)?
+                    else {
+                        return Err(err("missing policy authorization revision"));
+                    };
+                    if current < policy.authorization_revision {
+                        return Err(err("future Iceberg read policy"));
+                    }
+                    if current == policy.authorization_revision {
+                        self.acl(AclIdentity::Membership(
+                            policy.table.tenant.clone(),
+                            policy.principal.clone(),
+                        ))?;
+                        let AclCell::DirectRoles(r) =
+                            self.acl(AclIdentity::DirectRoles(policy.principal.clone()))?
+                        else {
+                            return Err(err("missing policy subject"));
+                        };
+                        if r.roles != policy.direct_roles {
+                            return Err(err("Iceberg read policy role mismatch"));
+                        }
+                    }
+                }
                 AclCell::Tenant(t) => {
                     let SqlSessionCell::TenantRoster(roster) = self.session(
                         sql::sql_tenant_roster_key(self.generation, &t.tenant).map_err(err)?,

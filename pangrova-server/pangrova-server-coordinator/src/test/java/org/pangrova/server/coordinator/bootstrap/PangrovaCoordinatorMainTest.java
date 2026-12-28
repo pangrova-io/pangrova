@@ -393,14 +393,24 @@ class PangrovaCoordinatorMainTest {
 
     @Test
     void semanticProviderRequiresDistinctKeysAndExplicitSourceStorage(@TempDir Path directory) throws Exception {
-        String chain = "meta.client.semantic-definition-provider.certificate-chain";
-        String key = "meta.client.semantic-definition-provider.private-key";
+        requireDistinctProvider(directory, false);
+    }
+
+    @Test
+    void qualityResultRequiresDistinctKeysAndExplicitSourceStorage(@TempDir Path directory) throws Exception {
+        requireDistinctProvider(directory, true);
+    }
+
+    private static void requireDistinctProvider(Path directory, boolean quality) throws Exception {
+        String prefix = quality ? "meta.client.quality-result-provider." : "meta.client.semantic-definition-provider.";
+        String chain = prefix + "certificate-chain";
+        String key = prefix + "private-key";
         try (var tls = new TestTlsAuthority(directory)) {
             var coordinator = tls.issue("coordinator", "localhost", false);
             var issuer = tls.issue("issuer", "localhost", false);
             var journal = tls.issue("journal", "localhost", false);
             var catalog = tls.issue("catalog", "localhost", false);
-            var writer = tls.issue("semantic", "localhost", false);
+            var writer = tls.issue(quality ? "results" : "semantic", "localhost", false);
             var worker = tls.issue("worker", "localhost", false);
             var settings = catalogWriterConfig(tls.root(), coordinator, issuer, journal, catalog,
                     Files.createDirectory(directory.resolve("ready")).toRealPath());
@@ -417,8 +427,16 @@ class PangrovaCoordinatorMainTest {
                 }
             });
             configured(settings).shutdown();
-            var selection = MetaDeploymentSettings.selectCoordinator(PangrovaConfiguration.fromYaml(settings))
-                    .orElseThrow().semanticDefinitionProvider().orElseThrow();
+            var selected = MetaDeploymentSettings.selectCoordinator(PangrovaConfiguration.fromYaml(settings))
+                    .orElseThrow();
+            var selection = (quality ? selected.qualityResultProvider() : selected.semanticDefinitionProvider())
+                    .orElseThrow();
+            if (quality) {
+                var conflict = new HashMap<>(settings);
+                conflict.put("meta.client.semantic-definition-provider.certificate-chain", settings.get(chain));
+                conflict.put("meta.client.semantic-definition-provider.private-key", settings.get(key));
+                assertThatThrownBy(() -> configured(conflict)).hasMessageContaining("public key is shared");
+            }
             assertThat(selection.certificateChain()).isEqualTo(writer.certificateChain());
             assertThat(selection.toString()).doesNotContain(writer.privateKey().toString());
             for (var other : List.of(coordinator, issuer, journal, catalog, worker)) {
@@ -438,7 +456,7 @@ class PangrovaCoordinatorMainTest {
             }
             settings.put("coordinator.role", "COMBINED");
             assertThatThrownBy(() -> configured(settings)).hasMessageContaining(
-                    "SemanticDefinitionProvider requires a dedicated Meta QUERY");
+                    (quality ? "QualityResult" : "SemanticDefinition") + "Provider requires a dedicated Meta QUERY");
         }
     }
 

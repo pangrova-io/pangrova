@@ -8,6 +8,7 @@ mod catalog;
 mod codec;
 mod command;
 mod file;
+mod iceberg_input;
 mod quality;
 mod semantic;
 mod session;
@@ -124,6 +125,14 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
     ) -> Result<Response<wire::ReadScheduledQualityRulesResponse>, Status> {
         let (certificate, _permit) = self.admit(&request)?;
         quality::schedule::read(self, certificate, request.into_inner()).await
+    }
+
+    async fn read_iceberg_input(
+        &self,
+        request: Request<wire::ReadIcebergInputRequest>,
+    ) -> Result<Response<wire::ReadIcebergInputResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        iceberg_input::read(self, certificate, request.into_inner()).await
     }
 
     async fn read_quality_rules(

@@ -59,6 +59,12 @@ public final class MetaDeploymentOptions {
     public static final ConfigOption<String> SEMANTIC_DEFINITION_PROVIDER_PRIVATE_KEY = required(
             "meta.client.semantic-definition-provider.private-key",
             "Enrolled SemanticDefinitionProvider PEM private key for immutable definitions");
+    public static final ConfigOption<String> QUALITY_RESULT_PROVIDER_CERTIFICATE_CHAIN = required(
+            "meta.client.quality-result-provider.certificate-chain",
+            "Enrolled QualityResultProvider PEM leaf and certificate chain for immutable quality measurements");
+    public static final ConfigOption<String> QUALITY_RESULT_PROVIDER_PRIVATE_KEY = required(
+            "meta.client.quality-result-provider.private-key",
+            "Enrolled QualityResultProvider PEM private key for immutable quality measurements");
     public static final ConfigOption<String> CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN = required(
             "meta.client.catalog-config-provider.certificate-chain",
             "Enrolled CatalogConfigProvider PEM leaf and certificate chain for catalog configuration writes");

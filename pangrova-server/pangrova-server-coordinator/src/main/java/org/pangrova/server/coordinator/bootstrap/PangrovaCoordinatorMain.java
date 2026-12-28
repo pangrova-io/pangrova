@@ -317,6 +317,10 @@ public final class PangrovaCoordinatorMain {
             throw new IllegalArgumentException(
                     "SemanticDefinitionProvider requires the explicit meta.source-frame-provider.storage.* route");
         }
+        if (selected.orElseThrow().qualityResultProvider().isPresent() && !sourceFrameRoute) {
+            throw new IllegalArgumentException(
+                    "QualityResultProvider requires the explicit meta.source-frame-provider.storage.* route");
+        }
         bootstrap.configureMetaObjectLocations(
                 MetaPrivateObjectRouteSettings.read(configuration, Purpose.QUERY_JOURNAL_PROVIDER),
                 catalogConfigRoute ? java.util.Optional.of(

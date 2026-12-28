@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Real foreground journal, signed issuer and managed Iceberg catalog in one group.
+mod input;
 mod result;
 mod schedule;
 pub(super) const RESULT_CERT: [u8; 32] = [75; 32];
@@ -90,6 +91,7 @@ pub(super) fn configure(
                 children: vec![],
             })))
     }
+    input::sign_policy(page);
     rebuild_source_roster(policy, page);
 }
 
@@ -226,8 +228,8 @@ pub(super) async fn exercise(
         namespace: "raw".into(),
         table: "events".into(),
         table_uuid: [uuid; 16],
-        location: format!("/warehouse/{uuid}"),
-        metadata_location: format!("/warehouse/{uuid}/metadata/1.json"),
+        location: format!("s3://bucket/warehouse/{uuid}"),
+        metadata_location: format!("s3://bucket/warehouse/{uuid}/metadata/1.json"),
         format_version: 2,
     };
     for cmd in [
@@ -243,6 +245,13 @@ pub(super) async fn exercise(
     ] {
         receipt(submit(sm, f, &cmd).await);
     }
+    let input = input::Discovery {
+        db,
+        route,
+        member,
+        limits,
+    };
+    let selection = input.inspect(f, &scope, named);
     let quality = |f: &QualifiedExecutionFixture, i: &QualityIntent| {
         command(
             db,
@@ -314,6 +323,8 @@ pub(super) async fn exercise(
         &scope,
         rule_id,
         result_provider.unwrap(),
+        &input,
+        selection.unwrap(),
     ))
     .await;
     let discovery = schedule::Discovery {
@@ -369,7 +380,7 @@ pub(super) async fn exercise(
             table: "events".into(),
             table_uuid: [17; 16],
             expected_head_revision: 1,
-            expected_metadata_location: "/warehouse/17/metadata/1.json".into(),
+            expected_metadata_location: "s3://bucket/warehouse/17/metadata/1.json".into(),
         },
         "drop-table",
     );
@@ -378,6 +389,7 @@ pub(super) async fn exercise(
     receipt(submit(sm, f, &replace).await);
     snapshot(sm, f).await;
     assert!(observed(f, &scope).is_none());
+    input.inspect(f, &scope, true);
     denied(submit(sm, f, &create).await);
     check.after_drop(db, sm, f).await;
     let mut current = scope.clone();

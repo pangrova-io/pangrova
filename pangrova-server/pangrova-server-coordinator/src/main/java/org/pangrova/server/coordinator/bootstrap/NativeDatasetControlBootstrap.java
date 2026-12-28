@@ -19,16 +19,12 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.persistence.catalog.postgresql.source.ExternalLanceObservation;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalLanceEvidence;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.LanceExternalManifestObservationRequest;
 import org.pangrova.protocol.v2.SecurityContext;
-import org.pangrova.security.secret.resolution.SecretTemplates;
 import com.google.protobuf.ByteString;
 import java.io.IOException;
-import java.util.HashMap;
-import java.util.Map;
 
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -793,30 +789,13 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         String root = properties.get("external_read_root");
         if (StorageObjectScope.requireRemoteProvider(root) == StorageType.OSS) {
             StorageObjectScope.object("oss", root, intent.datasetUri());
-            return ExternalOssMetadataLocation.forRoot(properties, secrets, intent.key().tenant(),
+            return CatalogMetadataLocation.oss(properties, secrets, intent.key().tenant(),
                     intent.datasetUri(), ExternalLanceObservation.PROFILE);
         }
         StorageObjectScope.object("s3", root, intent.datasetUri());
         // PostgreSQL independently rechecks distinct roots and this exact route before provider I/O.
-        CatalogStorageRoutingContract.requireS3Routing(properties);
-        String prefix = "native.storage.s3.";
-        String tenant = intent.key().tenant();
-        var credentials = new HashMap<String, String>();
-        credentials.put("access-key-id", externalSecret(properties.get(prefix + "access-key"), tenant));
-        credentials.put("secret-access-key", externalSecret(properties.get(prefix + "secret-key"), tenant));
-        String token = properties.getOrDefault(prefix + "security-token", "");
-        if (!token.isEmpty()) credentials.put("session-token", externalSecret(token, tenant));
-        return ObjectLocation.forRoot(ExternalLanceObservation.PROFILE, StorageType.S3, intent.datasetUri(),
-                properties.get(prefix + "endpoint"), properties.get(prefix + "region"), credentials,
-                Map.of("path-style-access", properties.get(prefix + "path-style-access")));
-    }
-
-    private String externalSecret(String template, String tenant) {
-        String resolved = SecretTemplates.resolve(secrets, template, tenant);
-        if (resolved == null || resolved.isBlank()) {
-            throw new IllegalArgumentException("External registration requires its configured original credentials");
-        }
-        return resolved;
+        return CatalogMetadataLocation.s3(properties, secrets, intent.key().tenant(),
+                intent.datasetUri(), ExternalLanceObservation.PROFILE);
     }
 
     /** The private release owner may enroll only an independently proved running artifact and Native cohort. */

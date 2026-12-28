@@ -24,6 +24,9 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
         Start<T> host) {
 
     interface CatalogSeed {
+        /** Publish and verify the native snapshot before the initial authority signs its policy. */
+        Optional<SourceBootstrapCodec.Row> prepareReadPolicy() throws java.io.IOException;
+
         void create(CoordinatorMembershipSession session, MetaRoute source, MetaRoute execution,
                 MetaClient coordinator, MetaClient issuer, MetaClient provider) throws Exception;
 

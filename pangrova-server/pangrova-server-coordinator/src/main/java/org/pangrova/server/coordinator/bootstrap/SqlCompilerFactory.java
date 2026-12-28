@@ -2,6 +2,9 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import java.util.List;
 
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 import org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.coordinator.metadata.MetadataBootstrap;
@@ -58,10 +61,24 @@ final class SqlCompilerFactory {
         this.indexMetadataStore = indexMetadataStore;
     }
 
-    /**
-     * Builds the compiler. Without a metadata bootstrap the planner has no catalog schema, so it
-     * falls back to a bare planner that can still parse and convert but cannot resolve tables.
-     */
+    /** A dedicated Meta host resolves only selections admitted by its managed catalog. */
+    SqlCompiler buildSqlCompiler(CatalogMetadataAuthority authority, MetaCatalogDeploymentProjection projection,
+            MetaPlanningCatalog.Read read) {
+        if (metadataBootstrap != null) {
+            throw new IllegalStateException("Managed planning cannot mix catalog authorities");
+        }
+        return buildSqlCompiler().withSessionPlanner((session, ignored) -> {
+            var catalog = new MetaPlanningCatalog(session, authority, projection, read);
+            return new PangrovaPlanner(MetadataSchemaBuilder.buildPlanningRoot(session, catalog), path(session));
+        });
+    }
+
+    private static List<String> path(ConnectorSession session) {
+        return session.getCatalog().map(catalog -> session.getSchema()
+                .map(schema -> List.of(catalog, schema)).orElse(List.of(catalog))).orElse(List.of(""));
+    }
+
+    /** Uses the installed metadata registry when one is available on this host. */
     SqlCompiler buildSqlCompiler() {
         SqlCompiler compiler = new SqlCompiler(new PangrovaPlanner(),
                 new org.pangrova.planner.substrait.SubstraitConverter(),
@@ -85,8 +102,7 @@ final class SqlCompilerFactory {
                 metadataBootstrap.metadataService(), metadataBootstrap.catalogRegistry())
                 .buildRootSchema(session, readBindings);
         var stats = new StatisticsCollector(readBindings);
-        var path = session.getCatalog().map(catalog -> session.getSchema()
-                .map(schema -> List.of(catalog, schema)).orElse(List.of(catalog))).orElse(List.of(""));
+        var path = path(session);
         String tenantId = session.getProperties().get("tenant_id");
         org.pangrova.planner.cost.IndexCostFactor.IndexAvailabilityProvider indexAvailability =
                 tenantId == null

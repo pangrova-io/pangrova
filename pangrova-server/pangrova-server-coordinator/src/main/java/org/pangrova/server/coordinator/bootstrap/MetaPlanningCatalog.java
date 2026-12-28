@@ -1,0 +1,143 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
+import org.pangrova.metadata.api.exception.CatalogBackendException;
+import org.pangrova.planner.metadata.catalog.PlanningCatalog;
+import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
+
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.function.Function;
+
+/** One lazy ACL observation per admitted compiler. A listing never authorizes a physical read. */
+final class MetaPlanningCatalog implements PlanningCatalog {
+    @FunctionalInterface
+    interface Read {
+        /** Bind the exact current UUID, approved head and native declaration on this authorization revision. */
+        Optional<Selection> select(ConnectorSession session, QualifiedTableName table,
+                OptionalLong snapshot, CatalogSnapshot catalog, CoordinatorMetaCatalogAuthority.Access access);
+    }
+
+    private final ConnectorSession session;
+    private final CatalogMetadataAuthority authority;
+    private final MetaCatalogDeploymentProjection projection;
+    private final Read read;
+    private CoordinatorMetaCatalogAuthority.Access observation;
+
+    MetaPlanningCatalog(ConnectorSession session, CatalogMetadataAuthority authority,
+            MetaCatalogDeploymentProjection projection, Read read) {
+        this.session = session;
+        this.authority = Objects.requireNonNull(authority);
+        this.projection = Objects.requireNonNull(projection);
+        this.read = Objects.requireNonNull(read);
+    }
+
+    private synchronized <T> T authorized(Function<CoordinatorMetaCatalogAuthority.Access, T> operation) {
+        var owner = session.getQueryAuthority().orElseThrow(() ->
+                new AccessDeniedException("A managed read requires its admitted query owner"));
+        String tenant = session.getProperties().get("tenant_id");
+        if (owner.isClosed() || !owner.queryId().equals(session.getProperties().get("queryId"))
+                || tenant == null || tenant.isBlank() || session.getUser() == null || session.getUser().isBlank()) {
+            throw new AccessDeniedException("A managed read requires its authenticated session");
+        }
+        try (var ignored = owner.enterOperation()) {
+            if (observation == null) {
+                var result = authority.read(tenant, session.getUser());
+                if (!(result instanceof CoordinatorMetaCatalogAuthority.Access access)
+                        || !tenant.equals(access.tenant())) {
+                    throw new AccessDeniedException("The current Meta catalog authority is required");
+                }
+                observation = access;
+            }
+            observation.requireLive();
+            var result = operation.apply(observation);
+            observation.requireLive();
+            if (owner.isClosed()) throw new AccessDeniedException("Query admission has closed");
+            return result;
+        }
+    }
+
+    private Optional<CatalogSnapshot> current(CoordinatorMetaCatalogAuthority.Access access, String name) {
+        return access.catalog(name).filter(snapshot -> {
+            projection.requireCurrent(access.tenant(), List.of(snapshot));
+            var descriptor = projection.getCatalogDescriptor(name).orElseThrow(() ->
+                    new CatalogBackendException("The selected catalog is no longer installed"));
+            if (!snapshot.matches(descriptor)) {
+                throw new CatalogBackendException("The selected catalog deployment changed");
+            }
+            return MetaCatalogDeploymentProjection.managedIceberg(descriptor);
+        });
+    }
+
+    @Override
+    public List<String> catalogs() {
+        return authorized(access -> access.visibleCatalogNames().stream()
+                .filter(name -> current(access, name).isPresent()).toList());
+    }
+
+    @Override
+    public boolean hasCatalog(String catalog) {
+        // An exact schema grant need not grant SELECT on every schema in its catalog.
+        return authorized(access -> current(access, catalog).isPresent());
+    }
+
+    @Override
+    public List<String> schemas(String catalog) {
+        return authorized(access -> access.canShowSchemas(catalog)
+                ? current(access, catalog).map(snapshot -> access.visibleNames(snapshot, Optional.empty()).stream()
+                        .filter(schema -> access.canAccessSchema(catalog, schema)).toList()).orElse(List.of())
+                : List.of());
+    }
+
+    @Override
+    public boolean hasSchema(String catalog, String schema) {
+        return !"__pangrova_materializations".equalsIgnoreCase(schema)
+                && authorized(access -> access.canAccessSchema(catalog, schema)
+                        && current(access, catalog).isPresent());
+    }
+
+    @Override
+    public List<String> tables(String catalog, String schema) {
+        return authorized(access -> access.canAccessSchema(catalog, schema) && access.canShowTables(catalog, schema)
+                ? current(access, catalog).map(snapshot -> access.visibleNames(snapshot, Optional.of(schema)))
+                        .orElse(List.of())
+                : List.of());
+    }
+
+    @Override
+    public Optional<Selection> select(QualifiedTableName key, OptionalLong snapshot) {
+        return authorized(access -> {
+            // Name-only grants cannot follow a drop and recreation under a different physical UUID.
+            if ("__pangrova_materializations".equalsIgnoreCase(key.schema())
+                    || !access.canAccessSchema(key.catalog(), key.schema())
+                    || !access.canSelectTable(key.catalog(), key.schema(), key.table())) {
+                throw new AccessDeniedException("Missing managed table SELECT privilege");
+            }
+            var catalog = current(access, key.catalog()).orElseThrow(() ->
+                    new AccessDeniedException("Managed catalog is not available"));
+            var selected = read.select(session, key, snapshot, catalog, access);
+            selected.ifPresent(binding -> {
+                var identity = binding.binding().schemaIdentity().orElseThrow(() ->
+                        new CatalogBackendException("Missing native schema evidence")).tableIdentity();
+                if (!ConnectorFormat.ICEBERG.formatName().equals(identity.format())) {
+                    throw new CatalogBackendException("Unexpected native table format");
+                }
+            });
+            projection.requireCurrent(access.tenant(), List.of(catalog));
+            return selected;
+        });
+    }
+
+    @Override
+    public void requireLive(String catalog) {
+        authorized(access -> current(access, catalog).orElseThrow(() ->
+                new CatalogBackendException("The selected managed catalog is no longer available")));
+    }
+}

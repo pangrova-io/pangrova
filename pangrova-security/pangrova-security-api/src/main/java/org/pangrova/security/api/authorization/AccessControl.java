@@ -1,5 +1,6 @@
 package org.pangrova.security.api.authorization;
 
+import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.common.api.annotation.Stable;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -60,6 +61,11 @@ public interface AccessControl
         /** Supplies the already authorized targets for the forthcoming policy pass. */
         default void preparePolicies(Set<TableReadPolicySource.Target> targets) {
             // Independent policy providers evaluate each target through their existing access control.
+        }
+
+        /** Recheck a compiled physical read under this subject before any policy is evaluated. */
+        default void requireSelected(SelectedTableRead selected) {
+            throw new AuthorizationDeniedException("Selected physical table authorization is unavailable");
         }
 
         void requireSelect(String catalog, String schema, String table);

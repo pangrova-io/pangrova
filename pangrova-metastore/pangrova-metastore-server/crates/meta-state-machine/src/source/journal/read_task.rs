@@ -11,7 +11,9 @@ use meta_protocol::{
     worker::{WorkerIdentity, WorkerLifecycle},
 };
 
+mod quality;
 mod window;
+pub(in crate::source) use quality::quality_expiry;
 
 /// Additional signed fields. The same signature must cover every field of
 /// WorkerExecutionProofIntent and the table-free purpose, including all three digests.

@@ -1,4 +1,6 @@
 use super::*;
+mod input;
+pub use input::{read_iceberg_input, IcebergInputContext};
 mod quality;
 mod schedule;
 pub use quality::read_quality_rules;

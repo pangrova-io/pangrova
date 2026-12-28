@@ -157,7 +157,18 @@ public final class AccessControlEnforcer {
                 }
                 admittedMetadataScopes.add(physical);
             }
-            authorizeTarget(authorization, logical == null ? physical : logical, metadata, policyTargets);
+            if (relation.selected().isPresent()) {
+                if (logical != null || metadata || metadataScopes.containsKey(physical)) {
+                    throw new AccessDeniedException("A selected physical table cannot be remapped");
+                }
+                authorization.requireSelected(relation.selected().orElseThrow());
+                if (policyTargets != null) {
+                    policyTargets.add(new TableReadPolicySource.Target(physical.catalog(), physical.schema(),
+                            physical.table()));
+                }
+            } else {
+                authorizeTarget(authorization, logical == null ? physical : logical, metadata, policyTargets);
+            }
         }
         if (!admittedMetadataScopes.equals(metadataScopes.keySet())) {
             throw new AccessDeniedException("Exact metadata policy scope differs from the authorized read relations");

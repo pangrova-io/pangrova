@@ -12,6 +12,7 @@ import org.pangrova.protocol.v2.TaskReportOrigin;
 import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.config.MetaSqlSessionSettings;
+import org.pangrova.connector.iceberg.LiveQualityTable;
 import org.pangrova.filesystem.s3.object.VersionedTestBucket;
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost;
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.JournalStorage;
@@ -47,16 +48,18 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         ensureDockerAvailable();
         try (var bucket = VersionedTestBucket.start("query-journal");
              var frames = semantic || remote ? VersionedTestBucket.start("source-frame") : null;
-             var warehouse = quality ? VersionedTestBucket.start("quality-warehouse") : null;
+             var warehouse = quality ? VersionedTestBucket.start("managed-iceberg",
+                     System.getenv("PANGROVA_QUALITY_ACCESS"), System.getenv("PANGROVA_QUALITY_SECRET")) : null;
              var catalog = alter || semantic || quality ? VersionedTestBucket.start("catalog-config") : null) {
             var location = bucket.location();
             var storage = new JournalStorage(location, bucket::versions, bucket::readExact);
             var routes = new Routes(location, bucket::newProvider, VersionedTestBucket::unusedProvider,
                     Optional.ofNullable(frames).map(VersionedTestBucket::location),
                     Optional.ofNullable(catalog).map(VersionedTestBucket::location), quality);
+            var qualityTable = Optional.ofNullable(warehouse).map(LiveQualityTable::new);
             var schedule = quality ? Optional.of(new LiveCatalogSeed.Schedule(bucket)) : Optional.<LiveCatalogSeed.Schedule>empty();
             Optional<LiveQueryHostScenario.CatalogSeed> seed =
-                    Optional.ofNullable(catalog).map(seedBucket -> new LiveCatalogSeed(seedBucket, alter, Optional.ofNullable(warehouse), schedule));
+                    Optional.ofNullable(catalog).map(seedBucket -> new LiveCatalogSeed(seedBucket, alter, qualityTable, schedule));
             var worker = new LiveWorkerMembership();
             var process = remote ? new LiveWorkerProcess() : null;
             var scenario = new LiveQueryHostScenario<Journals>(
@@ -75,11 +78,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario));
             }
             if (quality) {
-                var versions = warehouse.versions();
-                assertEquals(1, versions.size());
-                var bytes = warehouse.readExact(versions.get(0), Duration.ofSeconds(5));
-                var metadata = org.apache.iceberg.TableMetadataParser.fromJson(
-                        new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+                var metadata = qualityTable.orElseThrow().verify();
                 var saved = Files.readString(Path.of(args[0]).resolve("quality-owner-binding"));
                 assertEquals(metadata.uuid(), saved.split("/")[0]);
                 System.out.println("PASS SQL quality identity matches exact native Iceberg metadata UUID");

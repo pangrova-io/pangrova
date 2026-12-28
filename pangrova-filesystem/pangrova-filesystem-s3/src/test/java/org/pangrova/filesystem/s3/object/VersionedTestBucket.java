@@ -39,8 +39,14 @@ public final class VersionedTestBucket implements AutoCloseable {
     }
 
     public static VersionedTestBucket start(String purpose) {
-        String key = "version-test";
-        String secret = UUID.randomUUID().toString();
+        return start(purpose, "version-test", UUID.randomUUID().toString());
+    }
+
+    /** Share short-lived fixture credentials with the actual host through its configured secret resolver. */
+    public static VersionedTestBucket start(String purpose, String key, String secret) {
+        if (key == null || key.isBlank() || secret == null || secret.isBlank()) {
+            throw new IllegalArgumentException("Missing temporary MinIO identity");
+        }
         var server = MinioContainer.create().withEnv("MINIO_ROOT_USER", key)
                 .withEnv("MINIO_ROOT_PASSWORD", secret).withCommand("server", "/data");
         server.start();

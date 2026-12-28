@@ -36,6 +36,8 @@ pub(super) const MAX_MANAGED_ICEBERG_RESPONSE_BYTES: usize =
     meta_protocol::managed::iceberg::MAX_MANAGED_ICEBERG_RESPONSE_BYTES;
 const SCHEDULED_QUALITY_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadScheduledQualityRules";
+const ICEBERG_INPUT_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadIcebergInput";
 const QUALITY_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadQualityRules";
 pub(super) const QUALITY_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -131,7 +133,9 @@ where
             FILE_REGISTRY_READ_PATH => &mut self.file_registry,
             SELF_ACTOR_PATH | SQL_SESSION_READ_PATH => &mut self.ordinary,
             CATALOG_ACL_READ_PATH => &mut self.catalog_acl,
-            QUALITY_READ_PATH | SCHEDULED_QUALITY_READ_PATH => &mut self.quality,
+            ICEBERG_INPUT_PATH | QUALITY_READ_PATH | SCHEDULED_QUALITY_READ_PATH => {
+                &mut self.quality
+            }
             SEMANTIC_READ_PATH => &mut self.semantic,
             MANAGED_ICEBERG_READ_PATH => &mut self.managed_iceberg,
             REGISTER_TASK_PATH => &mut self.register,

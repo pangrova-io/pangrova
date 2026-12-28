@@ -663,6 +663,8 @@ artifacts:
     providers:
       "org.pangrova.connector.api.metadata.ExternalTableMetadataFormat":
         - org.pangrova.connector.iceberg.IcebergExternalTableMetadataFormat
+      "org.pangrova.connector.api.metadata.ManagedIcebergDeclaration":
+        - org.pangrova.connector.iceberg.IcebergManagedDeclaration
       "org.pangrova.connector.api.plugin.ConnectorFactory":
         - org.pangrova.connector.iceberg.IcebergConnectorFactory
       "org.pangrova.protocol.catalog.IcebergCompactionCatalogFormat":

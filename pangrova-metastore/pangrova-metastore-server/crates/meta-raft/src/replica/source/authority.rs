@@ -1393,6 +1393,43 @@ impl<T> CoordinatorMetadataRead<T> {
     }
 }
 
+/// Catalog identity, accepted SDK version, grants and execution use one ReadIndex.
+pub(crate) async fn read_iceberg_input(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    request: meta_protocol::managed::iceberg::IcebergInputRequest,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::managed::iceberg::IcebergInput>, ReadFailure> {
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_iceberg_input(
+                view,
+                selected.generation,
+                applied,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+                &meta_state_machine::source::IcebergInputContext {
+                    source_route: target,
+                    transport: actor,
+                    now: observed,
+                    provider: inner.crypto_provider()?,
+                },
+                &request,
+            )
+        },
+    )
+    .await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
 /// Pin the exact Ready Coordinator, original maintenance term and immutable rule
 /// cut in one ReadIndex view. The scheduling result grants no execution authority.
 pub(crate) async fn read_scheduled_quality_rules(

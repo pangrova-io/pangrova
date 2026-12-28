@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One table, one immutable metadata object and one complete ACL policy in one pinned view.
+use super::*;
+use meta_protocol::{
+    command::InstantValue,
+    managed::{
+        format::{ManagedFormat, NativeNameIndex},
+        iceberg::{
+            IcebergIdentity, IcebergInput, IcebergInputProvenance, IcebergInputRequest,
+            IcebergReadPurpose, IcebergSnapshot, ManagedIcebergTable,
+        },
+    },
+    source::{
+        acl::IcebergReadPolicy, catalog::CatalogDescriptor, quality::QualityTarget,
+        transport::SourceTransportActor,
+    },
+    storage::{PersistedLogId, PersistedStoredMembership},
+};
+
+pub struct IcebergInputContext<'a> {
+    pub source_route: &'a MetaScopeRoute,
+    pub transport: &'a SourceTransportActor,
+    pub now: InstantValue,
+    pub provider: &'a rustls::crypto::CryptoProvider,
+}
+
+/// This is input discovery only. Missing authority, metadata, policy or evidence
+/// is never a positive observation, including for an apparently empty table.
+pub fn read_iceberg_input(
+    view: &ReadView<'_>,
+    generation: u64,
+    applied: PersistedLogId,
+    membership: PersistedStoredMembership,
+    limits: crate::ApplyLimits,
+    context: &IcebergInputContext<'_>,
+    request: &IcebergInputRequest,
+) -> io::Result<Option<IcebergInput>> {
+    if context.now.validate_micros().is_err() || request.validate().is_err() {
+        return Ok(None);
+    }
+    let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
+    let Some(mut through) = selected_reader_deadline(
+        &mut selected,
+        context.source_route,
+        context.transport,
+        context.now,
+    )?
+    else {
+        return Ok(None);
+    };
+    if matches!(request.purpose, IcebergReadPurpose::Quality { .. }) {
+        let Some(expiry) = journal::quality_expiry(&mut selected, context, request)? else {
+            return Ok(None);
+        };
+        through = through.min(expiry);
+    }
+    if through <= context.now || selected.exhausted {
+        return Ok(None);
+    }
+    select(&mut selected, request, context.now, through)
+}
+
+fn select(
+    selected: &mut Selected<'_, '_>,
+    request: &IcebergInputRequest,
+    now: InstantValue,
+    valid_through: InstantValue,
+) -> io::Result<Option<IcebergInput>> {
+    let g = selected.generation;
+    let Some(owned) = load_acl(selected, &request.tenant, &request.principal)? else {
+        return Ok(None);
+    };
+    let key = catalog::catalog_current_key(g, &request.catalog).map_err(err)?;
+    let Some(CatalogCell::Current(catalog)) = selected.catalog(key)? else {
+        return Ok(None);
+    };
+    if catalog.incarnation != request.catalog_incarnation
+        || catalog.revision != request.catalog_revision
+        || !iceberg::serving(&catalog, &request.tenant)
+    {
+        return Ok(None);
+    }
+    let Some(table) = iceberg::identity::resolve(
+        selected,
+        &request.tenant,
+        &request.catalog,
+        &request.catalog_incarnation,
+        request.catalog_revision,
+        &request.schema,
+        &request.table,
+        None,
+    )?
+    else {
+        return Ok(None);
+    };
+    if table.catalog_revision != request.catalog_revision
+        || request.table_uuid.is_some_and(|id| id != table.table_uuid)
+        || !rule_matches(selected, request, &table, now)?
+    {
+        return Ok(None);
+    }
+    let Some(policy) = selected.table_read_policy(
+        &table,
+        &owned,
+        &request.principal,
+        request.authorization_revision,
+    )?
+    else {
+        return Ok(None);
+    };
+    if selected.exhausted
+        || policy.columns.is_empty()
+        || matches!(request.purpose, IcebergReadPurpose::Quality { .. })
+            && (policy.row_filter.is_some()
+                || policy
+                    .columns
+                    .iter()
+                    .any(|c| !c.readable || c.mask.is_some()))
+    {
+        return Ok(None);
+    }
+    let Some((snapshot, provenance)) = resolve_snapshot(selected, &table, &policy, &catalog)?
+    else {
+        return Ok(None);
+    };
+    if selected.exhausted
+        || request
+            .snapshot
+            .as_ref()
+            .is_some_and(|expected| expected != &snapshot)
+    {
+        return Ok(None);
+    }
+    Ok(Some(IcebergInput {
+        table,
+        snapshot,
+        provenance,
+        policy,
+        valid_through,
+    }))
+}
+
+fn resolve_snapshot(
+    selected: &mut Selected<'_, '_>,
+    table: &ManagedIcebergTable,
+    policy: &IcebergReadPolicy,
+    catalog: &CatalogDescriptor,
+) -> io::Result<Option<(IcebergSnapshot, IcebergInputProvenance)>> {
+    let key = published::source_head_identity_key(
+        selected.generation,
+        &table.table_identity(),
+        &table.catalog_incarnation,
+    )
+    .map_err(err)?;
+    // Only the physical absence of a native authority permits signed metadata.
+    // An unaccepted, stale or unrelated native head must not silently downgrade.
+    let head = match selected.source(key)? {
+        None if !selected.exhausted => {
+            let snapshot = IcebergSnapshot::signed_metadata(table, policy).map_err(err)?;
+            return Ok(Some((snapshot, IcebergInputProvenance::SignedMetadata)));
+        }
+        Some(SourceCell::IcebergHead(head)) => head,
+        _ => return Ok(None),
+    };
+    let Some(accepted) = &head.accepted else {
+        return Ok(None);
+    };
+    let snapshot = IcebergSnapshot {
+        head_revision: head.head_revision,
+        snapshot_id: accepted.snapshot_id,
+        head_sha256: head.commitment().map_err(err)?,
+    };
+    let format = ManagedFormat::Iceberg;
+    if head.metadata != policy.metadata
+        || accepted.snapshot_id != policy.snapshot_id
+        || snapshot.require_head(table, &head).is_err()
+        || head
+            .identity
+            .require_catalog_projection(format, catalog)
+            .is_err()
+    {
+        return Ok(None);
+    }
+    for index in NativeNameIndex::for_head(&head.identity, format).map_err(err)? {
+        let key = published::native_name_index_key(selected.generation, &index).map_err(err)?;
+        if selected.source(key)? != Some(SourceCell::NativeNameIndex(index)) {
+            return Ok(None);
+        }
+    }
+    let membership_sha256 = accepted
+        .membership
+        .commitment(&head.identity, format, accepted.fingerprint)
+        .map_err(err)?;
+    Ok(Some((
+        snapshot,
+        IcebergInputProvenance::NativeMembership(membership_sha256),
+    )))
+}
+
+fn rule_matches(
+    selected: &mut Selected<'_, '_>,
+    request: &IcebergInputRequest,
+    table: &ManagedIcebergTable,
+    now: InstantValue,
+) -> io::Result<bool> {
+    let IcebergReadPurpose::Quality {
+        rule_id,
+        rule_revision,
+        ..
+    } = &request.purpose
+    else {
+        return Ok(true);
+    };
+    let target = QualityTarget {
+        tenant: table.tenant.clone(),
+        catalog: table.catalog.clone(),
+        catalog_incarnation: table.catalog_incarnation.clone(),
+        schema: table.namespace.clone(),
+        table: table.table.clone(),
+        table_uuid: table.table_uuid,
+    };
+    if selected.quality_revision(&target)? != *rule_revision {
+        return Ok(false);
+    }
+    let Some(rule) = selected.quality_rule(*rule_id)? else {
+        return Ok(false);
+    };
+    let IcebergIdentity::Retained { root_sha256, .. } = table.retained().map_err(err)? else {
+        return Err(err("quality table missing retained root"));
+    };
+    Ok(rule.owner.matches(&target)
+        && rule.principal == request.principal
+        && rule.created_at <= now
+        && rule.owner.root_sha256 == root_sha256
+        && rule.owner.catalog_revision <= request.catalog_revision)
+}

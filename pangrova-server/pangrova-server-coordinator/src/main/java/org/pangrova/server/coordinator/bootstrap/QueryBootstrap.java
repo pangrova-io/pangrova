@@ -671,9 +671,13 @@ final class QueryBootstrap {
         org.pangrova.materialization.usecase.ReaderPinLeases readerPinLeases =
                 createReaderPinLeases();
         var skipRatios = new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator();
-        SqlCompiler compiler = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases,
-                accessControl, skipRatios, indexMetadataStore(moduleBootstrap), createNativeMaterializationCommits())
-                .buildSqlCompiler();
+        var compilerFactory = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases,
+                accessControl, skipRatios, indexMetadataStore(moduleBootstrap), createNativeMaterializationCommits());
+        SqlCompiler compiler = metadataBootstrap == null
+                && metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority
+                ? compilerFactory.buildSqlCompiler(metaCatalogAuthority, metaCatalogProjection,
+                        new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver))
+                : compilerFactory.buildSqlCompiler();
         taskScheduler = QueryPlacementFactory.create(
                 moduleBootstrap != null ? moduleBootstrap.getTenantStore() : null, config.query().placementProvider());
         if (metadataDataSource != null) {

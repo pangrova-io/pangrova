@@ -5,6 +5,9 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.config.MetaDeploymentSettings;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
+import org.pangrova.connector.api.enums.WarehouseRoute;
+import org.pangrova.connector.iceberg.IcebergConnectorFactory;
+import org.pangrova.connector.iceberg.LiveQualityTable;
 import org.pangrova.filesystem.s3.object.VersionedTestBucket;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
@@ -35,22 +38,48 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Publish a first revision with the real SDK before a separately enrolled SQL process alters it. */
-record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<VersionedTestBucket> warehouse,
+record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQualityTable> warehouse,
         Optional<Schedule> schedule) implements LiveQueryHostScenario.CatalogSeed {
+    private static final long ORDERS_HEAD = 2;
     private static final String QUERY = "catalog-create";
     private static final Duration LIMIT = Duration.ofSeconds(10);
     private static final HexFormat HEX = HexFormat.of();
 
-    private String warehouseUri() {
-        var location = warehouse.orElseThrow().location();
-        return "s3://" + location.profile().bucket() + "/" + location.baseKey();
+    @Override
+    public Optional<SourceBootstrapCodec.Row> prepareReadPolicy() throws IOException {
+        if (warehouse.isEmpty()) return Optional.empty();
+        var original = warehouse.orElseThrow();
+        var metadata = original.publish();
+        var descriptor = descriptor(1);
+        var columns = metadata.schema().columns().stream()
+                .sorted(java.util.Comparator.comparingInt(org.apache.iceberg.types.Types.NestedField::fieldId))
+                .map(field -> new SourceBootstrapCodec.ReadColumn(field.fieldId(), field.name(), true, Optional.empty()))
+                .toList();
+        var subject = new SourceBootstrapCodec.ReadSubject("lake-owner", 1, List.of("ddl"));
+        var snapshot = new SourceBootstrapCodec.ReadSnapshot(ORDERS_HEAD, metadata.metadataFileLocation(),
+                metadata.currentSnapshot().snapshotId(), new TransferObject(original.metadataRevision(),
+                        original.metadataSha256()));
+        var policy = SourceBootstrapCodec.aclIcebergRead("tenant-a", descriptor.name(), "sales", "orders",
+                descriptor.incarnationId(), java.util.UUID.fromString(metadata.uuid()), subject, snapshot,
+                Optional.empty(), columns);
+        return Optional.of(policy);
+    }
+
+    private static String createStatement(CatalogDescriptor descriptor) {
+        var properties = new java.util.TreeMap<>(descriptor.properties());
+        var clause = new java.util.StringJoiner(", ");
+        clause.add("connector = '" + descriptor.provider() + "'");
+        properties.forEach((key, value) ->
+                clause.add("\"" + key + "\" = '" + value.replace("'", "''") + "'"));
+        return "CREATE CATALOG lake WITH (" + clause + ")";
     }
 
     private CatalogDescriptor descriptor(long revision) {
         if (warehouse.isPresent()) {
             return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
-                    Map.of("type", "meta", "warehouse", warehouseUri()), "original",
-                    Set.of("tenant-a"), "iceberg-inc", revision, CatalogDeploymentUse.SERVING);
+                    warehouse.orElseThrow().catalogProperties(), "original",
+                    Set.of("tenant-a"), "iceberg-inc", revision, CatalogDeploymentUse.SERVING,
+                    new IcebergConnectorFactory().storageContract());
         }
         var properties = revision == 1 ? Map.of("warehouse", "s3://bucket/lake")
                 : Map.of("warehouse", "s3://bucket/lake", "client.note", "edition-two");
@@ -82,9 +111,14 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<Versi
         var original = descriptor(1);
         var bytes = CatalogInstallationFixtures.encode(original);
         var path = path(original, bytes);
+        var storage = Optional.ofNullable(original.storageContract()).map(contract ->
+                new CatalogCellVerifier.CatalogStorageContract(contract.provider(), contract.revision(),
+                        CatalogCellVerifier.CatalogRouting.valueOf(contract.routes().get(WarehouseRoute.S3).name()),
+                        CatalogCellVerifier.CatalogRouting.valueOf(contract.routes().get(WarehouseRoute.OSS).name()),
+                        CatalogCellVerifier.CatalogRouting.valueOf(contract.routes().get(WarehouseRoute.OTHER).name())));
         var projection = new CatalogProjection(original.name(), original.provider(), original.incarnationId(),
                 CatalogCellVerifier.CatalogType.CONNECTOR, CatalogCellVerifier.CatalogState.ACTIVE,
-                CatalogCellVerifier.CatalogUse.SERVING, 1, List.of("tenant-a"), Optional.empty(),
+                CatalogCellVerifier.CatalogUse.SERVING, 1, List.of("tenant-a"), storage,
                 warehouse.map(ignored -> new CatalogCellVerifier.NativeFormatOwner(true,
                         com.google.protobuf.ByteString.copyFromUtf8("managed-iceberg"))));
         var fingerprint = CatalogDeploymentFingerprint.checksum(original.sourceDeclaration()).getDigest();
@@ -96,8 +130,8 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<Versi
             var draft = new DraftIntent(QUERY, "tenant-a", "lake-owner", owner, Optional.empty(),
                     new CatalogDraft(projection, target, HEX.formatHex(fingerprint.toByteArray())));
             var subject = LiveCatalogChange.attest(issuer.sourceIssuerAuthority(source), draft,
-                    warehouse.isPresent() ? "CREATE CATALOG lake WITH (connector = 'iceberg', type = 'meta', warehouse = '"
-                            + warehouseUri() + "')" : "CREATE CATALOG lake WITH (connector = 'lance', warehouse = 's3://bucket/lake')",
+                    warehouse.isPresent() ? createStatement(original)
+                            : "CREATE CATALOG lake WITH (connector = 'lance', warehouse = 's3://bucket/lake')",
                     end, workflow);
             var writer = new LiveCatalogChange.Writer(coordinator.sourceCatalogAuthority(source),
                     provider.sourceCatalogAuthority(source), draft, subject, observed, end, workflow);
@@ -131,41 +165,61 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<Versi
     }
 
     private void createQualityTable(ManagedIcebergCatalogAuthorityClient client) throws IOException {
-        var location = warehouse.orElseThrow().location();
-        String root = warehouseUri() + "/sales/orders";
-        var schema = new org.apache.iceberg.Schema(org.apache.iceberg.types.Types.NestedField.required(
-                1, "id", org.apache.iceberg.types.Types.LongType.get()));
-        var table = org.apache.iceberg.TableMetadata.newTableMetadata(schema,
-                org.apache.iceberg.PartitionSpec.unpartitioned(), root, Map.of("format-version", "2"));
-        var bytes = org.apache.iceberg.TableMetadataParser.toJson(table).getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        String path = "sales/orders/metadata/00000-" + table.uuid() + ".metadata.json";
-        try (var access = warehouse.orElseThrow().newProvider()) {
-            var store = access.accessor(location.profile());
-            var planned = ReservedObjectTransfer.preflight(store, location, path, bytes.length,
-                    Sha256Digests.sha256Hex(bytes));
-            var actual = ReservedObjectTransfer.putOriginal(store, location, path, planned.target(),
-                    new ByteArrayInputStream(bytes), "application/json", LIMIT);
-            assertArrayEquals(bytes, warehouse.orElseThrow().readExact(actual, LIMIT));
-        }
+        var table = warehouse.orElseThrow().verify();
         var uuid = java.util.UUID.fromString(table.uuid());
-        for (var action : List.<ManagedIcebergCatalogIntentCodec.Action>of(
-                new ManagedIcebergCatalogIntentCodec.CreateNamespace("sales", Map.of()),
-                new ManagedIcebergCatalogIntentCodec.CreateTable("sales", "orders", uuid,
-                        root, warehouseUri() + "/" + path, 2))) {
-            var intent = client.intent("tenant-a", "lake-owner", "lake", "iceberg-inc", 1, action);
-            var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
-            var result = client.mutate(intent, com.google.protobuf.ByteString.copyFromUtf8("quality-" + action.tag()),
-                    deadline, MetaCallDeadline.start(deadline, LIMIT));
-            assertTrue(result instanceof ManagedIcebergCatalogAuthorityClient.Committed, result::toString);
-        }
+        String previous = table.previousFiles().get(0).file();
+        commit(client, new ManagedIcebergCatalogIntentCodec.CreateNamespace("sales", Map.of()));
+        var created = commit(client, new ManagedIcebergCatalogIntentCodec.CreateTable(
+                "sales", "orders", uuid, table.location(), previous, 2));
+        var updated = commit(client, new ManagedIcebergCatalogIntentCodec.CommitTable("sales", "orders", uuid,
+                created.headRevision(), previous, 2, table.metadataFileLocation()));
+        assertTrue(updated.headRevision() > created.headRevision());
+        assertEquals(ORDERS_HEAD, updated.headRevision());
+        assertEquals(updated.headRevision(), requireHead(client, table));
+    }
+
+    private static ManagedIcebergCatalogAuthorityClient.Receipt commit(ManagedIcebergCatalogAuthorityClient client,
+            ManagedIcebergCatalogIntentCodec.Action action) {
+        var intent = client.intent("tenant-a", "lake-owner", "lake", "iceberg-inc", 1, action);
         var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
+        var result = client.mutate(intent, com.google.protobuf.ByteString.copyFromUtf8("quality-" + action.tag()),
+                deadline, MetaCallDeadline.start(deadline, LIMIT));
+        return assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Committed.class, result, result::toString).receipt();
+    }
+
+    private long requireHead(ManagedIcebergCatalogAuthorityClient client, org.apache.iceberg.TableMetadata table) {
+        var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
+        var uuid = java.util.UUID.fromString(table.uuid());
         var result = client.read("tenant-a", "lake-owner", "lake", "iceberg-inc", 1,
                 new ManagedIcebergCatalogAuthorityClient.TableById(uuid), deadline, MetaCallDeadline.start(deadline, LIMIT));
-        assertTrue(result instanceof ManagedIcebergCatalogAuthorityClient.Observation, result::toString);
-        var row = ((ManagedIcebergCatalogAuthorityClient.Observation) result).value().tables().get(0);
+        var rows = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Observation.class, result,
+                result::toString).value().tables();
+        assertEquals(1, rows.size());
+        var row = rows.get(0);
         assertEquals(table.uuid(), row.tableUuid());
-        assertEquals(warehouseUri() + "/" + path, row.metadataLocation());
-        System.out.println("PASS quality managed Iceberg UUID " + uuid + " matches exact MinIO metadata");
+        assertEquals(table.location(), row.location());
+        assertEquals(table.metadataFileLocation(), row.metadataLocation());
+        assertEquals(table.previousFiles().get(0).file(), row.previousMetadataLocation());
+        System.out.println("PASS quality managed Iceberg UUID " + uuid + " head=" + row.headRevision()
+                + " matches exact MinIO metadata and previous revision");
+        assertEquals(ORDERS_HEAD, row.headRevision());
+        var target = new IcebergInputReader.Target("tenant-a", "lake-owner", 1, "lake", "iceberg-inc", 1,
+                "sales", "orders");
+        var selected = client.inputs().read(target, Optional.empty(), Optional.empty(), Optional.empty(), deadline,
+                MetaCallDeadline.start(deadline, LIMIT));
+        var input = assertInstanceOf(IcebergInputReader.Input.class, selected, selected::toString);
+        var original = warehouse.orElseThrow();
+        assertEquals(uuid, input.uuid());
+        assertEquals(row.headRevision(), input.snapshot().headRevision());
+        assertEquals(table.currentSnapshot().snapshotId(), input.snapshot().snapshotId());
+        assertEquals(row.metadataLocation(), input.table().metadataLocation());
+        assertEquals(original.metadataRevision(), input.metadata());
+        assertEquals(original.metadataSha256(), input.metadataSha256());
+        assertEquals(List.of(new IcebergInputReader.Column(1, "id", true, Optional.empty())), input.columns());
+        assertTrue(input.rowFilter().isEmpty());
+        assertTrue(input.membershipSha256().isEmpty());
+        System.out.println("PASS managed read policy matches exact version, snapshot and complete column roster");
+        return row.headRevision();
     }
 
     private static String path(CatalogDescriptor descriptor, byte[] bytes) {
@@ -217,14 +271,12 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<Versi
     private void verifyRevocation(CoordinatorMembershipSession reader, MetaClient coordinator, MetaRoute source,
             Runnable revokeReader) throws Exception {
         var end = MetaCallDeadline.absoluteAfter(LIMIT);
+        var metadata = warehouse.orElseThrow().verify();
+        requireHead(coordinator.managedIcebergCatalogAuthority(source), metadata);
         var acl = coordinator.sourceCatalogAuthority(source).readCatalogAcl("tenant-a", "lake-owner",
                 Optional.empty(), java.util.OptionalLong.empty(), end, MetaCallDeadline.start(end, LIMIT));
         assertTrue(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl, acl::toString);
         var verified = (SourceCatalogAuthorityClient.VerifiedCatalogAcl) acl;
-        var store = warehouse.orElseThrow();
-        var bytes = store.readExact(store.versions().get(0), LIMIT);
-        var metadata = org.apache.iceberg.TableMetadataParser.fromJson(new String(bytes,
-                java.nio.charset.StandardCharsets.UTF_8));
         var scope = new QualityRuleAuthorityClient.Scope("tenant-a", "lake-owner",
                 verified.observation().authorizationRevision(), "lake", "iceberg-inc", "sales", "orders",
                 java.util.UUID.fromString(metadata.uuid()));

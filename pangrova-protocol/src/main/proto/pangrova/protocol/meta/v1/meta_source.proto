@@ -116,6 +116,7 @@ service SourceAuthorityService {
   rpc ReadSourceCatalogAcl(ReadSourceCatalogAclRequest) returns (ReadSourceCatalogAclResponse);
   // Bounded current namespace/table bindings and metadata-location pointer for
   // one authenticated Coordinator actor. No native metadata or manifest bytes.
+  rpc ReadIcebergInput(ReadIcebergInputRequest) returns (ReadIcebergInputResponse);
   rpc ReadManagedIcebergCatalog(ReadManagedIcebergCatalogRequest) returns (ReadManagedIcebergCatalogResponse);
   rpc ReadScheduledQualityRules(ReadScheduledQualityRulesRequest) returns (ReadScheduledQualityRulesResponse);
   rpc ReadQualityRules(ReadQualityRulesRequest) returns (ReadQualityRulesResponse);
@@ -761,6 +762,87 @@ message ReadSourceCatalogAclResponse {
     SourceCatalogAclObservation observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
     SourceTenantMembershipObservation membership = 3;
+  }
+}
+
+// SELECT discovers metadata only. A quality child must pin the exact
+// snapshot and identify the original accepted parent in addition.
+message IcebergMetadataSelection {}
+
+message IcebergQualitySelection {
+  string parent_execution_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  optional int64 fence = 4;
+  bytes coordinator_certificate_sha256 = 5;
+  optional uint64 coordinator_enrollment_revision = 6;
+  bytes acceptance_sha256 = 7;
+  string child_execution_id = 8;
+  optional int64 child_token = 9;
+  optional uint64 rule_id = 10;
+  optional uint64 rule_revision = 11;
+}
+
+message IcebergInputSnapshot {
+  optional uint64 head_revision = 1;
+  optional uint64 snapshot_id = 2;
+  bytes head_sha256 = 3;
+}
+
+message ReadIcebergInputRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  optional uint64 authorization_revision = 4;
+  string catalog = 5;
+  string catalog_incarnation = 6;
+  optional uint64 catalog_revision = 7;
+  string schema = 8;
+  string table = 9;
+  optional bytes table_uuid = 10;
+  IcebergInputSnapshot snapshot = 11;
+  AnchorInstant absolute_deadline = 12;
+  oneof purpose {
+    IcebergMetadataSelection select = 13;
+    IcebergQualitySelection quality = 14;
+  }
+}
+
+message IcebergReadColumn {
+  optional uint32 field_id = 1;
+  string name = 2;
+  optional bool readable = 3;
+  optional string mask = 4;
+}
+
+// A missing policy or an unverified head is unavailable. Never project a
+// partial column roster. The held observation cannot authorize a Worker.
+message IcebergInputObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  ReadIcebergInputRequest selection = 5;
+  bytes table_uuid = 6;
+  IcebergInputSnapshot snapshot = 7;
+  bytes canonical_metadata_ref = 8;
+  // A signed exact metadata reference does not establish native file membership.
+  oneof provenance {
+    bytes membership_sha256 = 9;
+    bytes signed_metadata_sha256 = 12;
+  }
+  string table_location = 13;
+  string metadata_location = 14;
+  optional string previous_metadata_location = 15;
+  uint32 format_version = 16;
+  optional string row_filter = 10;
+  repeated IcebergReadColumn columns = 11;
+}
+
+message ReadIcebergInputResponse {
+  oneof result {
+    IcebergInputObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
   }
 }
 

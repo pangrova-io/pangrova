@@ -1,0 +1,149 @@
+package org.pangrova.planner.metadata.catalog;
+
+import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.connector.api.metadata.SelectedTableRead;
+import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.RelVisitor;
+import org.apache.calcite.rel.core.TableScan;
+import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.enums.FieldIdStability;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.query.ConnectorQueryOperation;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.planner.analysis.PangrovaPlanner;
+import org.pangrova.types.enums.PangrovaType;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class PlanningCatalogTest {
+    private static final QualifiedTableName KEY = new QualifiedTableName("lake", "sales", "orders");
+    private final Catalog catalog = new Catalog();
+    private final ConnectorSession session = new PlanningConnectorSession("analyst", Optional.of("lake"),
+            Optional.of("sales"), Map.of("tenant_id", "tenant", "queryId", "q"), Optional.of(catalog));
+
+    @Test
+    void plansCountAgainstOneSignedSelectionWithoutRequiringListingPrivileges() {
+        var selected = PlanningSnapshotSelectors.bind(session, Map.of("lake.sales.orders", 77L));
+        var planner = planner(selected);
+        var result = planner.planForPolicyApplication("SELECT COUNT(*) FROM lake.sales.orders WHERE id > 0");
+        var scans = new ArrayList<MetadataResolvedTable>();
+        new RelVisitor() {
+            @Override public void visit(RelNode node, int ordinal, RelNode parent) {
+                if (node instanceof TableScan scan) scans.add(scan.getTable().unwrap(MetadataResolvedTable.class));
+                super.visit(node, ordinal, parent);
+            }
+        }.go(result.plan());
+        assertThat(scans).hasSize(1);
+        var table = scans.get(0);
+        var relation = table.relationAuthority().orElseThrow();
+        assertThat(relation.base()).isEqualTo(KEY);
+        assertThat(relation.relation()).isEqualTo(PlanningRelationAuthority.physical(KEY).relation());
+        var selectedRead = relation.selected().orElseThrow();
+        assertThat(selectedRead.name()).isEqualTo(KEY);
+        assertThat(selectedRead.snapshot()).isEqualTo(77);
+        assertThat(selectedRead.identity()).isEqualTo(catalog.result.schemaIdentity().orElseThrow().tableIdentity());
+        assertThat(table.selectedReadBinding()).containsSame(catalog.result);
+        planner.planForPolicyApplication("SELECT id FROM orders");
+        assertThat(catalog.calls).containsExactly(KEY);
+        assertThat(catalog.requested).isEqualTo(OptionalLong.of(77));
+        catalog.closed = true;
+        assertThatThrownBy(table::selectedReadBinding).hasMessage("owner closed");
+    }
+
+    @Test
+    void deniedNamespaceAndUnknownTableDoNotProduceDeclarations() {
+        var planner = new PangrovaPlanner(MetadataSchemaBuilder.buildPlanningRoot(session, catalog));
+        assertThatThrownBy(() -> planner.planForPolicyApplication("SELECT id FROM lake.private_data.orders"))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(catalog.calls).isEmpty();
+        assertThatThrownBy(() -> planner.planForPolicyApplication("SELECT id FROM lake.sales.missing"))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(catalog.calls).containsExactly(new QualifiedTableName("lake", "sales", "missing"));
+    }
+
+    @Test
+    void rejectsSnapshotDriftAndSameNameRecreationWithinAnExactScope() {
+        var selected = PlanningSnapshotSelectors.bind(session, Map.of("lake.sales.orders", 76L));
+        assertThatThrownBy(() -> new PlanningTableResolver(selected, catalog).resolve(KEY))
+                .hasMessageContaining("requested physical read");
+        var exact = PlanningSnapshotSelectors.bindExactSources(session, Map.of("lake.sales.orders", 77L),
+                Map.of(KEY, selected("00000000-0000-0000-0000-000000000002")), Map.of());
+        var bindings = new PlanningTableResolver(exact, catalog);
+        assertThat(bindings.resolve(new QualifiedTableName("lake", "sales", "other"))).isNull();
+        assertThatThrownBy(() -> bindings.resolve(KEY)).hasMessageContaining("identity changed");
+        assertThat(catalog.calls).containsExactly(KEY, KEY);
+    }
+
+    private PangrovaPlanner planner(ConnectorSession bound) {
+        return new PangrovaPlanner(MetadataSchemaBuilder.buildPlanningRoot(bound, catalog), List.of("lake", "sales"));
+    }
+
+    private static ConnectorReadSelection selected(String uuid) {
+        var columns = List.of(new ConnectorTableMetadata.Column("id", PangrovaType.INTEGER, OptionalInt.of(1)));
+        var metadata = new ConnectorTableMetadata(new SchemaTableName("sales", "orders"),
+                List.of("id"), columns, Map.of());
+        var identity = new TableIdentity(ConnectorFormat.ICEBERG.formatName(), uuid, "s3://bucket/orders", "schema_v1");
+        var schema = new ConnectorReadSchemaIdentity(identity, "main", columns, FieldIdStability.SELECTED_SOURCE);
+        return new ConnectorReadSelection(new ConnectorTableHandle() {},
+                new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
+                ReadSnapshotState.SNAPSHOT, OptionalLong.of(77), "evidence", Optional.of(schema), Optional.empty(),
+                Optional.of(new PhysicalSourceOwner("a".repeat(64))));
+    }
+
+    private static final class Catalog implements PlanningCatalog, ConnectorQueryAuthority {
+        private final ConnectorReadSelection result = selected("00000000-0000-0000-0000-000000000001");
+        private final List<QualifiedTableName> calls = new ArrayList<>();
+        private OptionalLong requested;
+        private boolean closed;
+
+        @Override public String queryId() { return "q"; }
+        @Override public boolean isClosed() { return closed; }
+        @Override public void requireDrained() { throw new AssertionError(); }
+        @Override public ConnectorQueryOperation enterOperation() { throw new AssertionError(); }
+        @Override public List<String> catalogs() { return List.of(); }
+        @Override public boolean hasCatalog(String name) { return KEY.catalog().equals(name); }
+        @Override public List<String> schemas(String name) { return List.of(); }
+        @Override public boolean hasSchema(String name, String schema) { return KEY.schema().equals(schema); }
+        @Override public List<String> tables(String name, String schema) { return List.of(); }
+
+        @Override
+        public Optional<Selection> select(QualifiedTableName table, OptionalLong snapshot) {
+            calls.add(table);
+            requested = snapshot;
+            if (!table.equals(KEY)) return Optional.empty();
+            var file = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
+                    "ab".repeat(32), "orders/v1.json", "v1", 64);
+            var proof = new SelectedTableRead("tenant", "analyst", 1,
+                    new org.pangrova.connector.api.metadata.SourceCatalogDeployment("lake", "inc", 3),
+                    table, result.schemaIdentity().orElseThrow().tableIdentity(), 4, 77, "cd".repeat(32),
+                    new org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt(
+                            "s3://bucket/orders/v1.json", file, "ef".repeat(32)));
+            return Optional.of(new Selection(result, proof));
+        }
+
+        @Override
+        public void requireLive(String name) {
+            if (closed) throw new IllegalStateException("owner closed");
+        }
+    }
+}

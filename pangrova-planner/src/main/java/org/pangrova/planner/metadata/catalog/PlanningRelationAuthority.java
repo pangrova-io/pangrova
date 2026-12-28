@@ -2,6 +2,7 @@ package org.pangrova.planner.metadata.catalog;
 
 import java.util.Optional;
 
+import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -10,9 +11,15 @@ import org.pangrova.common.api.annotation.Internal;
 
 /** The physical authority and typed leaf selected by one authenticated compilation. */
 @Internal
-public record PlanningRelationAuthority(QualifiedTableName base, RelationName relation) {
+public record PlanningRelationAuthority(QualifiedTableName base, RelationName relation,
+        Optional<SelectedTableRead> selected) {
+    public PlanningRelationAuthority(QualifiedTableName base, RelationName relation) {
+        this(base, relation, Optional.empty());
+    }
+
     public PlanningRelationAuthority {
-        if (!base.table().equals(relation.base())) {
+        if (!base.table().equals(relation.base()) || selected.isPresent()
+                && (!base.equals(selected.get().name()) || relation.metadataKind().isPresent())) {
             throw new IllegalArgumentException("Relation leaf differs from its physical authority");
         }
         if (relation.metadataKind().isEmpty() && base.table().indexOf('$') >= 0) {
@@ -28,9 +35,9 @@ public record PlanningRelationAuthority(QualifiedTableName base, RelationName re
     /** Resolves a declared metadata input within this compiled physical table. */
     Optional<PlanningRelationAuthority> derivedMetadata(SchemaTableName leaf, Optional<MetadataTableKind> kind) {
         if (relation.metadataKind().isEmpty()) return Optional.empty();
-        var selected = kind.map(value -> RelationName.metadata(base.table(), value)).orElse(relation);
-        if (base.schema().equals(leaf.schema()) && selected.displayName().equals(leaf.table())) {
-            return Optional.of(new PlanningRelationAuthority(base, selected));
+        var derived = kind.map(value -> RelationName.metadata(base.table(), value)).orElse(relation);
+        if (base.schema().equals(leaf.schema()) && derived.displayName().equals(leaf.table())) {
+            return Optional.of(new PlanningRelationAuthority(base, derived));
         }
         if (kind.isPresent()) {
             throw new IllegalStateException("Derived metadata declaration differs from its typed base and kind");

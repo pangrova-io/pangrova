@@ -9,7 +9,9 @@ import org.pangrova.protocol.meta.v1.RaftLogId;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -18,8 +20,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.copyDigest;
 
@@ -87,6 +93,10 @@ public final class SourceBootstrapCodec {
     private static final int SESSION_ROSTER_TAG = 36;
     private static final int ACL_MEMBERSHIP_TAG = 2;
     private static final int ACL_REVISION_TAG = 6;
+    private static final int ACL_ICEBERG_READ_TAG = 7;
+    private static final int MAX_READ_COLUMNS = 1024;
+    private static final int MAX_OBJECT_HOST_BYTES = 253;
+    private static final String ZERO_DIGEST = "0".repeat(64);
     private static final int SESSION_ROSTER_FIELD_TAG = 4;
     private static final int ACL_TENANT_FIELD_TAG = 1;
     private static final int ROW_CHECKSUM_BYTES = 32;
@@ -413,6 +423,129 @@ public final class SourceBootstrapCodec {
         return new Row(key.toByteArray(), value, 1, false);
     }
 
+    /** A decision for one Iceberg field, including restricted fields in the signed roster. */
+    public record ReadColumn(int fieldId, String name, boolean readable, Optional<String> mask) {
+        public ReadColumn {
+            if (fieldId <= 0) throw new IllegalArgumentException("Invalid Iceberg field ID");
+            QualityRuleIntentCodec.identifier(name, MAX_NAME_BYTES);
+            if (!readable && mask.isPresent()) throw new IllegalArgumentException("Mask on a denied Iceberg field");
+            mask.ifPresent(SourceBootstrapCodec::policyText);
+        }
+    }
+
+    /** Full set of directly assigned roles in the same authorization revision. */
+    public record ReadSubject(String principal, long authorizationRevision, List<String> directRoles) {
+        public ReadSubject {
+            policyName(principal);
+            directRoles = List.copyOf(directRoles);
+            if (authorizationRevision <= 0 || directRoles.isEmpty() || directRoles.size() > MAX_TEXT_ITEMS) {
+                throw new IllegalArgumentException("Invalid Iceberg read subject");
+            }
+            byte[] previous = null;
+            for (String role : directRoles) {
+                byte[] next = policyName(role);
+                requireNameOrder(previous, next);
+                previous = next;
+            }
+        }
+    }
+
+    /** Current managed table pointer and its independently verified immutable metadata version. */
+    public record ReadSnapshot(long headRevision, String metadataLocation, long snapshotId, TransferObject metadata) {
+        public ReadSnapshot {
+            var revision = metadata.revision();
+            if (headRevision <= 0 || snapshotId <= 0
+                    || !revision.matchesLocation(metadataLocation, revision.sizeBytes())
+                    || java.net.URI.create(metadataLocation).getHost().length() > MAX_OBJECT_HOST_BYTES
+                    || revision.scopeSha256().equals(ZERO_DIGEST) || metadata.contentSha256().equals(ZERO_DIGEST)) {
+                throw new IllegalArgumentException("Invalid Iceberg read snapshot");
+            }
+        }
+
+        private void append(ByteArrayOutputStream payload) {
+            writeU64(payload, headRevision);
+            frame(payload, utf8(metadataLocation));
+            writeU64(payload, snapshotId);
+            try (var output = new DataOutputStream(payload)) {
+                metadata.encodeTo(output);
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        }
+
+        @Override public String toString() { return "ReadSnapshot[REDACTED]"; }
+    }
+
+    /** Additional restrictions on current role grants bound to the exact Iceberg metadata file. */
+    public static Row aclIcebergRead(String tenant, String catalog, String schema, String table,
+            String catalogIncarnation, UUID tableUuid, ReadSubject subject, ReadSnapshot snapshot,
+            Optional<String> rowFilter, List<ReadColumn> columns) {
+        columns = List.copyOf(columns);
+        if (tableUuid.equals(new UUID(0, 0)) || columns.isEmpty() || columns.size() > MAX_READ_COLUMNS) {
+            throw new IllegalArgumentException("Invalid Iceberg read policy");
+        }
+        var payload = new ByteArrayOutputStream();
+        payload.write(ACL_ICEBERG_READ_TAG);
+        for (String value : List.of(tenant, catalog, schema, table, catalogIncarnation)) {
+            frame(payload, policyName(value));
+        }
+        writeU64(payload, tableUuid.getMostSignificantBits());
+        writeU64(payload, tableUuid.getLeastSignificantBits());
+        frame(payload, utf8(subject.principal()));
+        writeU64(payload, subject.authorizationRevision());
+        texts(payload, subject.directRoles());
+        snapshot.append(payload);
+        writeExpression(payload, rowFilter);
+        writeReadColumns(payload, columns);
+        byte[] value = envelope(KIND_SOURCE_ACL, 1, FEATURE_SOURCE_PUBLICATION, payload.toByteArray());
+        var identity = new ByteArrayOutputStream();
+        identity.write(ACL_ICEBERG_READ_TAG);
+        frame(identity, utf8(tenant));
+        writeU64(identity, tableUuid.getMostSignificantBits());
+        writeU64(identity, tableUuid.getLeastSignificantBits());
+        frame(identity, utf8(subject.principal()));
+        var key = new ByteArrayOutputStream();
+        key.writeBytes(new byte[] {ACL_TAG, 1});
+        frame(key, SOURCE_SCOPE.toByteArray());
+        frame(key, identity.toByteArray());
+        return new Row(key.toByteArray(), value, 1, false);
+    }
+
+    private static void writeReadColumns(ByteArrayOutputStream payload, List<ReadColumn> columns) {
+        writeU16(payload, columns.size());
+        var names = new HashSet<String>();
+        int previous = 0;
+        for (ReadColumn column : columns) {
+            if (column.fieldId() <= previous || !names.add(column.name().toLowerCase(Locale.ROOT))) {
+                throw new IllegalArgumentException("Duplicate or unordered Iceberg fields");
+            }
+            previous = column.fieldId();
+            writeU32(payload, previous);
+            frame(payload, utf8(column.name()));
+            payload.write(column.readable() ? 1 : 0);
+            writeExpression(payload, column.mask());
+            requireAclSize(payload.size());
+        }
+    }
+
+    private static byte[] policyName(String value) {
+        if ("*".equals(value)) throw new IllegalArgumentException("Wildcard in Iceberg read policy");
+        return policyText(value);
+    }
+
+    static byte[] policyText(String value) {
+        try {
+            return SourceCatalogIntentCodec.utf8(value, MAX_NAME_BYTES);
+        } catch (IOException failure) {
+            throw new IllegalArgumentException("Invalid Iceberg read policy UTF-8", failure);
+        }
+    }
+
+    private static void writeExpression(ByteArrayOutputStream payload, Optional<String> value) {
+        payload.write(value.isPresent() ? 1 : 0);
+        value.ifPresent(expression -> frame(payload, policyText(expression)));
+    }
+
     /** Build the canonical per-tenant SQL session roster row for a source bootstrap page. */
     public static Row sessionTenantRoster(String tenant) {
         requireText(tenant, "tenant", MAX_NAME_BYTES);
@@ -572,6 +705,14 @@ public final class SourceBootstrapCodec {
         frame(key, SOURCE_SCOPE.toByteArray());
         try (var in = new DataInputStream(new ByteArrayInputStream(raw, start, length))) {
             int tag = in.readUnsignedByte();
+            if (tag == ACL_ICEBERG_READ_TAG) {
+                Row original = readIcebergPolicy(in);
+                if (in.read() != -1 || !Arrays.equals(relative, original.relativeKey)
+                        || !Arrays.equals(raw, original.value)) {
+                    throw new IllegalArgumentException("Iceberg read policy differs from original");
+                }
+                return;
+            }
             if (tag == ACL_MEMBERSHIP_TAG) {
                 byte[] tenant = aclIdentityText(in);
                 byte[] principal = aclIdentityText(in);
@@ -611,6 +752,38 @@ public final class SourceBootstrapCodec {
         if (!Arrays.equals(relative, key.toByteArray())) {
             throw new IllegalArgumentException("ACL bootstrap key differs from original identity");
         }
+    }
+
+    private static Row readIcebergPolicy(DataInputStream in) throws IOException {
+        String tenant = CatalogCellVerifier.text(in);
+        String catalog = CatalogCellVerifier.text(in);
+        String schema = CatalogCellVerifier.text(in);
+        String table = CatalogCellVerifier.text(in);
+        String incarnation = CatalogCellVerifier.text(in);
+        UUID tableUuid = new UUID(in.readLong(), in.readLong());
+        String principal = CatalogCellVerifier.text(in);
+        long revision = in.readLong();
+        int roleCount = in.readUnsignedShort();
+        if (roleCount > MAX_TEXT_ITEMS) throw new IllegalArgumentException("Oversized Iceberg role roster");
+        var roles = new ArrayList<String>(roleCount);
+        for (int i = 0; i < roleCount; i++) roles.add(CatalogCellVerifier.text(in));
+        var subject = new ReadSubject(principal, revision, roles);
+        var snapshot = new ReadSnapshot(in.readLong(), CatalogCellVerifier.text(in), in.readLong(),
+                TransferObject.read(in));
+        Optional<String> filter = readExpression(in);
+        int count = in.readUnsignedShort();
+        if (count > MAX_READ_COLUMNS) throw new IllegalArgumentException("Oversized Iceberg column roster");
+        var columns = new ArrayList<ReadColumn>(count);
+        for (int i = 0; i < count; i++) {
+            columns.add(new ReadColumn(in.readInt(), CatalogCellVerifier.text(in), in.readBoolean(),
+                    readExpression(in)));
+        }
+        return aclIcebergRead(tenant, catalog, schema, table, incarnation, tableUuid, subject, snapshot,
+                filter, columns);
+    }
+
+    private static Optional<String> readExpression(DataInputStream in) throws IOException {
+        return in.readBoolean() ? Optional.of(CatalogCellVerifier.text(in)) : Optional.empty();
     }
 
     private static void requireAclSize(int length) {

@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Bounded immutable source selection. This observation conveys no Worker grant.
+use super::{require_name, revision, uuid_bytes, CodecError};
+use crate::{
+    command::{opaque, InstantValue},
+    managed::format::MAX_NATIVE_METADATA_BYTES,
+    source::{acl::IcebergReadPolicy, publication::DdlExecutionOwner},
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IcebergInputRequest {
+    pub tenant: String,
+    pub principal: String,
+    pub authorization_revision: u64,
+    pub catalog: String,
+    pub catalog_incarnation: String,
+    pub catalog_revision: u64,
+    pub schema: String,
+    pub table: String,
+    pub table_uuid: Option<[u8; 16]>,
+    pub snapshot: Option<IcebergSnapshot>,
+    pub purpose: IcebergReadPurpose,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IcebergReadPurpose {
+    Select,
+    Quality {
+        parent: DdlExecutionOwner,
+        acceptance_sha256: [u8; 32],
+        child_execution_id: String,
+        child_token: i64,
+        rule_id: u64,
+        rule_revision: u64,
+    },
+}
+
+impl IcebergInputRequest {
+    pub fn validate(&self) -> Result<(), CodecError> {
+        for name in [
+            &self.tenant,
+            &self.catalog,
+            &self.catalog_incarnation,
+            &self.schema,
+            &self.table,
+        ] {
+            require_name(name)?;
+        }
+        // A principal must fit both an ACL key (UTF-8) and a SQL owner (UTF-16).
+        super::catalog::printable(&self.principal, 1024)?;
+        if self.principal == "*" || self.principal.encode_utf16().count() > 512 {
+            return Err(CodecError::Bounds);
+        }
+        if self
+            .schema
+            .eq_ignore_ascii_case(super::VisibleNames::RESERVED)
+            || super::VisibleNames::reserved_table(&self.table)
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        revision(self.authorization_revision)?;
+        revision(self.catalog_revision)?;
+        if let Some(uuid) = self.table_uuid {
+            uuid_bytes(uuid)?;
+        }
+        if let Some(expected) = &self.snapshot {
+            revision(expected.head_revision)?;
+            revision(expected.snapshot_id)?;
+            if expected.head_sha256 == [0; 32] {
+                return Err(CodecError::Inconsistent);
+            }
+        }
+        if let IcebergReadPurpose::Quality {
+            parent,
+            acceptance_sha256,
+            child_execution_id,
+            child_token,
+            rule_id,
+            rule_revision,
+        } = &self.purpose
+        {
+            revision(*rule_revision)?;
+            revision(*rule_id)?;
+            parent.require_query(parent.execution_id.as_bytes())?;
+            opaque(child_execution_id.as_bytes())?;
+            if self.table_uuid.is_none()
+                || self.snapshot.is_none()
+                || *acceptance_sha256 == [0; 32]
+                || rule_id > rule_revision
+                || *child_token <= parent.fence
+                || *child_execution_id == parent.execution_id
+                || crate::state::execution_owner_scope(child_execution_id)?
+                    != crate::root::directory::EXECUTION_OWNER_SCOPE
+            {
+                return Err(CodecError::Inconsistent);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IcebergInput {
+    pub table: super::ManagedIcebergTable,
+    pub snapshot: IcebergSnapshot,
+    pub provenance: IcebergInputProvenance,
+    pub policy: IcebergReadPolicy,
+    pub valid_through: InstantValue,
+}
+
+/// An explicitly signed metadata object conveys no native file membership.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IcebergInputProvenance {
+    SignedMetadata,
+    NativeMembership([u8; 32]),
+}
+
+impl IcebergInput {
+    pub fn metadata_reference(&self) -> Result<Vec<u8>, CodecError> {
+        let mut bytes = Vec::new();
+        self.policy
+            .metadata
+            .append(&mut bytes, MAX_NATIVE_METADATA_BYTES)?;
+        Ok(bytes)
+    }
+}
+
+/// The commitment pins the table and object version. Its domain separates
+/// the signed metadata decision from a verified native membership.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IcebergSnapshot {
+    pub head_revision: u64,
+    pub snapshot_id: u64,
+    pub head_sha256: [u8; 32],
+}
+
+impl IcebergSnapshot {
+    pub fn signed_metadata(
+        table: &super::ManagedIcebergTable,
+        policy: &IcebergReadPolicy,
+    ) -> Result<Self, CodecError> {
+        use sha2::{Digest, Sha256};
+        if table.table_identity() != policy.table
+            || table.catalog_incarnation != policy.catalog_incarnation
+            || table.table_uuid != policy.table_uuid
+            || table.metadata_location != policy.metadata_location
+            || table.head_revision != policy.head_revision
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        let mut buf = b"PANGROVA-SIGNED-ICEBERG-INPUT-V1\0".to_vec();
+        table.append(&mut buf)?;
+        buf.extend(revision(policy.snapshot_id)?.to_be_bytes());
+        policy
+            .metadata
+            .append(&mut buf, MAX_NATIVE_METADATA_BYTES)?;
+        Ok(Self {
+            head_revision: table.head_revision,
+            snapshot_id: policy.snapshot_id,
+            head_sha256: Sha256::digest(buf).into(),
+        })
+    }
+
+    pub fn require_head(
+        &self,
+        table: &crate::managed::iceberg::ManagedIcebergTable,
+        head: &crate::managed::format::IcebergHead,
+    ) -> Result<(), CodecError> {
+        revision(self.head_revision)?;
+        revision(self.snapshot_id)?;
+        let identity = &head.identity;
+        let current = identity.object_uri(&head.metadata, MAX_NATIVE_METADATA_BYTES)?;
+        let previous = head
+            .previous_metadata
+            .as_ref()
+            .map(|r| identity.object_uri(r, MAX_NATIVE_METADATA_BYTES))
+            .transpose()?;
+        if identity.table.tenant != table.tenant
+            || identity.table.catalog != table.catalog
+            || identity.deployment_incarnation != table.catalog_incarnation
+            || identity.deployment_revision != table.catalog_revision
+            || identity.table.schema != table.namespace
+            || identity.table.table != table.table
+            || identity.table_uuid != table.table_uuid
+            || identity.table_root != table.location
+            || table.head_revision != self.head_revision
+            || head.head_revision != self.head_revision
+            || current != table.metadata_location
+            || previous != table.previous_metadata_location
+            || head
+                .accepted
+                .as_ref()
+                .is_none_or(|a| a.snapshot_id != self.snapshot_id)
+            || head.commitment()? != self.head_sha256
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(())
+    }
+}

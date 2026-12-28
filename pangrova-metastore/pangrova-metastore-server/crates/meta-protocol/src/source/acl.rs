@@ -9,7 +9,9 @@ use crate::{
 use std::collections::BTreeSet;
 
 mod scopes;
+mod table_read;
 pub use scopes::ScopePrivileges;
+pub use table_read::{IcebergReadPolicy, ReadColumn};
 
 pub const FEATURE_SOURCE_PUBLICATION: u64 = 256;
 pub const MAX_ACL_CELL_BYTES: usize = 1024 * 1024;
@@ -412,6 +414,7 @@ pub enum AclCell {
     RoleGrants(RoleGrants),
     GrantChildren(GrantChildren),
     AuthorizationRevision(u64),
+    IcebergRead(Box<IcebergReadPolicy>),
 }
 impl AclCell {
     fn payload(&self) -> Result<Vec<u8>, CodecError> {
@@ -439,6 +442,10 @@ impl AclCell {
             Self::RoleGrants(g) => {
                 p.push(4);
                 g.append(&mut p)?;
+            }
+            Self::IcebergRead(policy) => {
+                p.push(7);
+                policy.append(&mut p)?;
             }
             Self::AuthorizationRevision(rev) => {
                 if *rev == 0 || *rev > i64::MAX as u64 {
@@ -521,6 +528,7 @@ impl AclCell {
                 Self::RoleGrants(RoleGrants { role, grants })
             }
             6 => Self::AuthorizationRevision(r.u64()?),
+            7 => Self::IcebergRead(Box::new(IcebergReadPolicy::read(&mut r)?)),
             5 => {
                 let parent = r.u64()?;
                 let n = r.u16()? as usize;
@@ -549,6 +557,11 @@ impl AclCell {
             Self::RoleGrants(g) => AclIdentity::RoleGrants(g.role.clone()),
             Self::GrantChildren(c) => AclIdentity::GrantChildren(c.parent),
             Self::AuthorizationRevision(_) => AclIdentity::AuthorizationRevision,
+            Self::IcebergRead(policy) => AclIdentity::IcebergRead(
+                policy.table.tenant.clone(),
+                policy.table_uuid,
+                policy.principal.clone(),
+            ),
         }
     }
 }
@@ -561,6 +574,7 @@ pub enum AclIdentity {
     RoleGrants(String),
     GrantChildren(u64),
     AuthorizationRevision,
+    IcebergRead(String, [u8; 16], String),
 }
 /// Shared exact prefix for every ACL cell in the selected source generation.
 /// No caller may scan another scope through this helper.
@@ -714,6 +728,15 @@ impl AclIdentity {
                 identity.extend(id.to_be_bytes());
             }
             Self::AuthorizationRevision => identity.push(6),
+            Self::IcebergRead(tenant, uuid, principal) => {
+                if *uuid == [0; 16] || tenant == "*" || principal == "*" {
+                    return Err(CodecError::Inconsistent);
+                }
+                identity.push(7);
+                string(&mut identity, tenant)?;
+                identity.extend(uuid);
+                string(&mut identity, principal)?;
+            }
         }
         let mut key = source_acl_prefix(generation)?;
         framed(&mut key, &identity)?;

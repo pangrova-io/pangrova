@@ -1234,6 +1234,51 @@ mod tests {
         let good = head
             .publish(expected, &base, next.clone(), accepted)
             .unwrap();
+        let projection = crate::managed::iceberg::IcebergSnapshot {
+            head_revision: good.head_revision,
+            snapshot_id: 1,
+            head_sha256: good.commitment().unwrap(),
+        };
+        let table = crate::managed::iceberg::ManagedIcebergTable {
+            tenant: id.table.tenant.clone(),
+            catalog: id.table.catalog.clone(),
+            namespace: id.table.schema.clone(),
+            table: id.table.table.clone(),
+            table_uuid: id.table_uuid,
+            catalog_incarnation: id.deployment_incarnation.clone(),
+            catalog_revision: id.deployment_revision,
+            location: id.table_root.clone(),
+            metadata_location: id.object_uri(&next, MAX_NATIVE_METADATA_BYTES).unwrap(),
+            previous_metadata_location: Some(
+                id.object_uri(&base, MAX_NATIVE_METADATA_BYTES).unwrap(),
+            ),
+            format_version: 2,
+            head_revision: good.head_revision,
+        };
+        projection.require_head(&table, &good).unwrap();
+        for changed in 0..9 {
+            let mut candidate = good.clone();
+            let mut bound = table.clone();
+            match changed {
+                0 => candidate.metadata.version_id = "other".into(),
+                1 => {
+                    candidate
+                        .accepted
+                        .as_mut()
+                        .unwrap()
+                        .membership
+                        .original_verified_slots_sha256 = [0x82; 32]
+                }
+                2 => candidate.accepted.as_mut().unwrap().snapshot_id += 1,
+                3 => bound.catalog_incarnation = "replaced".into(),
+                4 => bound.table_uuid[0] ^= 1,
+                5 => bound.head_revision += 1,
+                6 => bound.previous_metadata_location = None,
+                7 => bound.metadata_location.push('x'),
+                _ => candidate.accepted = None,
+            }
+            assert!(projection.require_head(&bound, &candidate).is_err());
+        }
         assert_eq!(good.previous_metadata, Some(base));
         assert_eq!(good.metadata, next);
         let mut wire = Vec::new();

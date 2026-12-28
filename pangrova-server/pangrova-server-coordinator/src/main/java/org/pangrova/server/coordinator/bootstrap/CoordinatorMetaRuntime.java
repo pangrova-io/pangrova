@@ -20,6 +20,7 @@ import org.pangrova.metastore.client.ExecutionOwnerClient;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
+import org.pangrova.metastore.client.QualityResultAuthorityClient;
 import org.pangrova.metastore.client.SemanticDefinitionAuthorityClient;
 import org.pangrova.metastore.client.RegistryDiscovery;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
@@ -86,6 +87,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     private final MetaClient providerClient;
     private final MetaClient catalogConfigClient;
     private final MetaClient semanticDefinitionClient;
+    private final MetaClient qualityResultClient;
     private final SelectedMetaScope rootRoute;
     private final SelectedMetaScope coordinatorRegistryRoute;
     private final SelectedMetaScope sourceRoute;
@@ -136,6 +138,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         MetaClient openedProvider = null;
         MetaClient openedCatalog = null;
         MetaClient openedDefinitions = null;
+        MetaClient openedResults = null;
         ScheduledExecutorService createdScheduler = null;
         try {
             opened.client().requireLocalLeafSha256(selected.leafSha256());
@@ -156,7 +159,9 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             openedCatalog = selected.catalogConfigProvider().map(this::openProvider).orElse(null);
             this.catalogConfigClient = openedCatalog;
             openedDefinitions = selected.semanticDefinitionProvider().map(this::openProvider).orElse(null);
+            openedResults = selected.qualityResultProvider().map(this::openProvider).orElse(null);
             this.semanticDefinitionClient = openedDefinitions;
+            this.qualityResultClient = openedResults;
             this.deployment = opened;
             this.client = opened.client();
             this.workerRegistry = new MetaWorkerRegistry(shuffleDeployment, () -> {
@@ -169,6 +174,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
             ResourceCloser.closeAll(failure,
                     ResourceCloser.present(createdScheduler, ScheduledExecutorService::shutdownNow),
                     ResourceCloser.present(openedDefinitions, MetaClient::close),
+                    ResourceCloser.present(openedResults, MetaClient::close),
                     ResourceCloser.present(openedCatalog, MetaClient::close),
                     ResourceCloser.present(openedProvider, MetaClient::close),
                     ResourceCloser.present(openedIssuer, MetaClient::close),
@@ -189,8 +195,9 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                 throw new IllegalStateException("Dedicated provider resolved a different source route");
             }
             String certificate;
-            if (role.semanticDefinition()) {
-                var api = sourceRoute.on(selected).semanticDefinitionAuthority();
+            if (role.semanticDefinition() || role.qualityResult()) {
+                var route = sourceRoute.on(selected);
+                var api = role.qualityResult() ? route.qualityResultAuthority() : route.semanticDefinitionAuthority();
                 var proof = api.currentProviderActor(deadline, workflow);
                 certificate = api.requireProviderActor(proof, workflow).certificate();
             } else {
@@ -448,6 +455,17 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         requireLive();
         return Optional.ofNullable(semanticDefinitionClient)
                 .map(writer -> sourceRoute.on(writer).semanticDefinitionAuthority());
+    }
+
+    synchronized QualityResultAuthorityClient qualityResultAuthority() {
+        requireLive();
+        return sourceRoute.on(client).qualityResultAuthority();
+    }
+
+    synchronized Optional<QualityResultAuthorityClient> qualityResultProvider() {
+        requireLive();
+        return Optional.ofNullable(qualityResultClient)
+                .map(writer -> sourceRoute.on(writer).qualityResultAuthority());
     }
 
     synchronized org.pangrova.metastore.client.SemanticViewAuthorityClient semanticViewAuthority() {
@@ -771,6 +789,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                     }
                 },
                 ResourceCloser.present(semanticDefinitionClient, MetaClient::close),
+                ResourceCloser.present(qualityResultClient, MetaClient::close),
                 ResourceCloser.present(catalogConfigClient, MetaClient::close),
                 providerClient::close,
                 issuerClient::close,

@@ -1,0 +1,95 @@
+package org.pangrova.connector.iceberg;
+
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.inmemory.InMemoryInputFile;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.api.enums.FieldIdStability;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataObject;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
+import org.pangrova.connector.api.metadata.ManagedIcebergDeclaration;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
+
+import java.util.HexFormat;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
+import java.util.UUID;
+
+/** The official SDK decodes one bounded primary object. This path owns no FileIO or catalog. */
+public final class IcebergManagedDeclaration implements ManagedIcebergDeclaration {
+    private static final int MAX_FIELDS = 1024;
+
+    @Override
+    public ConnectorReadSelection bind(SchemaTableName table, UUID tableUuid, String tableRoot, long snapshotId,
+            Map<Integer, String> fields, MetadataObject metadata) {
+        if (table.schema().isBlank() || table.table().isBlank() || table.table().contains("$")
+                || tableUuid.equals(new UUID(0, 0)) || snapshotId <= 0 || fields.isEmpty()
+                || fields.size() > MAX_FIELDS || metadata.receipt().revision().provider() != StorageType.S3) {
+            throw new IllegalArgumentException("Invalid managed Iceberg declaration");
+        }
+        var roster = Map.copyOf(fields);
+        var receipt = metadata.receipt();
+        StorageObjectScope.object("s3", tableRoot + "/metadata", receipt.uri());
+        var original = IcebergPublicationMetadata.read(new InMemoryInputFile(receipt.uri(), metadata.bytes()));
+        requireHead(original, tableUuid, tableRoot, snapshotId, roster);
+        var identity = IcebergReadBinder.liveIdentity(original);
+        var declaration = IcebergCatalogTables.declaration(table, original.schema(), original.properties(),
+                Optional.of(identity));
+        var schema = new ConnectorReadSchemaIdentity(identity, "iceberg.table-fields.v1", declaration.typedColumns(),
+                FieldIdStability.NON_REUSABLE_NAMESPACE);
+        var owner = new PhysicalSourceOwner(IcebergReadBinder.identity(original, null));
+        return new ConnectorReadSelection(new Declaration(identity, receipt, original.currentSchemaId()),
+                new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
+                ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshotId), sourceIdentity(original, receipt),
+                Optional.of(schema), Optional.empty(), Optional.of(owner));
+    }
+
+    private static void requireHead(TableMetadata original, UUID tableUuid, String tableRoot, long snapshotId,
+            Map<Integer, String> fields) {
+        var current = original.currentSnapshot();
+        if (original.formatVersion() != 2 || !tableUuid.toString().equals(original.uuid())
+                || !tableRoot.equals(original.location()) || current == null || current.snapshotId() != snapshotId
+                || current.sequenceNumber() <= 0 || current.schemaId() == null
+                || current.schemaId() != original.currentSchemaId()) {
+            throw new IllegalArgumentException("Managed Iceberg head differs from the selected snapshot");
+        }
+        var columns = original.schema().columns();
+        if (columns.size() != fields.size() || columns.stream().anyMatch(field ->
+                field.fieldId() <= 0 || !field.name().equals(fields.get(field.fieldId())))) {
+            throw new IllegalArgumentException("Managed Iceberg fields differ from the signed declaration");
+        }
+    }
+
+    private static String sourceIdentity(TableMetadata original, MetadataReceipt receipt) {
+        var digest = Sha256Digests.sha256();
+        Sha256Digests.updateUtf8Frame(digest, "pangrova.iceberg.managed-declaration.v1");
+        Sha256Digests.updateUtf8Frame(digest, IcebergReadBinder.identity(original, original.currentSnapshot()));
+        Sha256Digests.updateUtf8Frame(digest, receipt.uri());
+        Sha256Digests.updateUtf8Frame(digest, receipt.revision().scopeSha256());
+        Sha256Digests.updateUtf8Frame(digest, receipt.revision().versionId());
+        Sha256Digests.updateUtf8Frame(digest, receipt.sha256());
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    /** Deliberately not a split selector. A declaration cannot fall through to a live Iceberg scan. */
+    private record Declaration(TableIdentity identity, MetadataReceipt receipt, int schema)
+            implements ConnectorTableHandle {
+        @Override public Optional<TableIdentity> tableIdentity() { return Optional.of(identity); }
+        @Override public OptionalInt declaredFormatVersion() { return OptionalInt.of(2); }
+        @Override public OptionalInt declaredSchemaId() { return OptionalInt.of(schema); }
+        @Override public Optional<String> declaredMetadataLocation() { return Optional.of(receipt.uri()); }
+        @Override public String toString() { return "IcebergManagedDeclaration"; }
+    }
+}

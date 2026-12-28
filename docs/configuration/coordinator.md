@@ -246,6 +246,16 @@ only Meta. Reading a definition for publication requires the exact stored
 provider version and a matching content digest. A missing route, mismatched
 namespace or missing original version blocks the operation.
 
+For immutable manual quality results, enroll a dedicated
+`QualityResultProvider` (role 10). Configure the certificate chain and
+private key together on a dedicated Meta QUERY host with
+`metadata.enabled=false` and an explicit versioned
+`meta.source-frame-provider.storage.*` route. Use a separate identity from
+the other clients and providers, including the SemanticDefinitionProvider.
+Grant the quality result purpose (bit `64`) on that route. This identity
+can transfer result objects. It grants no table access or permission to
+run a scheduled query.
+
 Catalog configuration writes require a separately enrolled
 `CatalogConfigProvider` (role 7). Configure this write identity only on
 the dedicated Meta QUERY host with `metadata.enabled=false`. Set both
@@ -534,6 +544,8 @@ synthetic record or fallback provider is used.
 | `meta.client.query-journal-provider.private-key` | path | — | Enrolled QueryJournalProvider PEM private key; required in Meta mode for accepted query assignments |
 | `meta.client.semantic-definition-provider.certificate-chain` | path | — | Dedicated SemanticDefinitionProvider PEM leaf and chain for immutable definition creation |
 | `meta.client.semantic-definition-provider.private-key` | path | — | Dedicated SemanticDefinitionProvider PEM private key required with its certificate chain |
+| `meta.client.quality-result-provider.certificate-chain` | path | — | Dedicated QualityResultProvider PEM leaf and chain for immutable quality results |
+| `meta.client.quality-result-provider.private-key` | path | — | Dedicated QualityResultProvider PEM private key required with its certificate chain |
 | `meta.client.catalog-config-provider.certificate-chain` | path | — | Optional dedicated CatalogConfigProvider PEM leaf and chain for catalog configuration writes |
 | `meta.client.catalog-config-provider.private-key` | path | — | Dedicated CatalogConfigProvider PEM private key required with its certificate chain |
 | `meta.query-journal-provider.storage.*` | — | Exact versioned S3/OSS route (provider, credentials, HTTPS endpoint, region, root URI, scope name, path style, SSE, S3 expected owner) used with the dedicated QueryJournalProvider channel and configured accessor to store and verify immutable accepted query journal events; required in Meta mode |

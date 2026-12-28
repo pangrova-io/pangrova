@@ -76,8 +76,12 @@ final class CoordinatorMetaAccessControl implements AccessControl {
         catalogs.qualityAccess(user, tenant, catalog, schema, mutation);
     }
 
-    // The standard read pass binds the authenticated subject even for a plan without relations.
-    // Each actual table, metadata, filter and mask request must still fail closed here.
+    @Override
+    public ReadAuthorization beginReadAuthorization(UserIdentity user) {
+        return new MetaTableReadAuthorization(user, catalogs);
+    }
+
+    // Only a compiled physical selection can enter the policy pass. Direct name checks remain closed.
     @Override
     public void checkCanSelectFromTable(UserIdentity user, String catalog, String schema, String table) {
         throw unsupported("table data");

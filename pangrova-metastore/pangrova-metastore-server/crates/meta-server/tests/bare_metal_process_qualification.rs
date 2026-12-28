@@ -2200,6 +2200,12 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
             .await,
     );
     expect_mounted(
+        "SourceAuthorityService/ReadIcebergInput",
+        source
+            .read_iceberg_input(wire::ReadIcebergInputRequest::default())
+            .await,
+    );
+    expect_mounted(
         "SourceAuthorityService/ReadManagedIcebergCatalog",
         source
             .read_managed_iceberg_catalog(wire::ReadManagedIcebergCatalogRequest::default())

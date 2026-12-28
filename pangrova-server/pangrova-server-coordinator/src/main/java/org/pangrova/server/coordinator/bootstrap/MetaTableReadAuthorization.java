@@ -1,0 +1,124 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.connector.api.metadata.SelectedTableRead;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.metastore.client.IcebergInputReader;
+import org.pangrova.metastore.client.IcebergInputReader.Column;
+import org.pangrova.metastore.client.IcebergInputReader.Input;
+import org.pangrova.security.api.authorization.AccessControl;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.mask.TableColumnMasks;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
+/** One synchronous plan pass. A name alone cannot authorize a relation or supply its policies. */
+final class MetaTableReadAuthorization implements AccessControl.ReadAuthorization {
+    private final UserIdentity user;
+    private final CoordinatorMetaCatalogAuthority catalogs;
+    private final Map<QualifiedTableName, Policy> selected = new HashMap<>();
+    private CoordinatorMetaCatalogAuthority.Access access;
+
+    MetaTableReadAuthorization(UserIdentity user, CoordinatorMetaCatalogAuthority catalogs) {
+        this.user = user;
+        this.catalogs = catalogs;
+    }
+
+    @Override
+    public void requireSelected(SelectedTableRead read) {
+        var key = read.name();
+        var previous = selected.get(key);
+        if (previous != null) {
+            if (!previous.read().equals(read)) throw denied();
+            access.requireLive();
+            return;
+        }
+        if (user == null || !read.principal().equals(user.principal())
+                || !read.tenant().equals(user.attributes().getOrDefault("tenant_id", read.tenant()))) {
+            throw denied();
+        }
+        if (access == null) {
+            access = catalogs.read(read.tenant(), user.principal());
+        }
+        var deployment = read.deployment();
+        var catalog = access.catalog(key.catalog()).orElseThrow(MetaTableReadAuthorization::denied);
+        if (!read.tenant().equals(access.tenant()) || read.authorizationRevision() != access.revision()
+                || !deployment.incarnation().equals(catalog.incarnationId())
+                || deployment.revision() != catalog.revision() || !access.canAccessSchema(key.catalog(), key.schema())
+                || !access.canSelectTable(key.catalog(), key.schema(), key.table())) {
+            throw denied();
+        }
+        var target = new IcebergInputReader.Target(read.tenant(), read.principal(), read.authorizationRevision(),
+                key.catalog(), deployment.incarnation(), deployment.revision(), key.schema(), key.table());
+        var snapshot = new IcebergInputReader.Snapshot(read.headRevision(), read.snapshot(), read.headSha256());
+        var result = access.runtime().managedIcebergCatalogAuthority().inputs().read(target,
+                Optional.of(UUID.fromString(read.identity().formatTableUuid())), Optional.of(snapshot),
+                Optional.empty(), access.deadline(), access.workflow());
+        if (!(result instanceof Input input)) throw denied();
+        selected.put(key, Policy.require(read, input));
+        access.requireLive();
+    }
+
+    record Policy(SelectedTableRead read, Optional<String> rowFilter, Map<String, Column> columns) {
+        static Policy require(SelectedTableRead read, Input input) {
+            var original = read.metadata();
+            if (!ConnectorFormat.ICEBERG.formatName().equals(read.identity().format())
+                    || !read.identity().formatTableUuid().equals(input.uuid().toString())
+                    || !read.identity().location().equals(input.table().location())
+                    || read.headRevision() != input.snapshot().headRevision()
+                    || read.snapshot() != input.snapshot().snapshotId()
+                    || !read.headSha256().equals(input.snapshot().headSha256())
+                    || !original.uri().equals(input.table().metadataLocation())
+                    || !original.revision().equals(input.metadata())
+                    || !original.sha256().equals(input.metadataSha256())
+                    || input.columns().isEmpty() || input.columns().stream().anyMatch(column -> !column.readable())) {
+                throw denied();
+            }
+            return new Policy(read, input.rowFilter(), input.columns().stream()
+                    .collect(Collectors.toUnmodifiableMap(Column::name, Function.identity())));
+        }
+
+        Optional<String> mask(String name) {
+            var column = columns.get(name);
+            if (column == null) throw denied();
+            return column.mask();
+        }
+    }
+
+    private Policy policy(String catalog, String schema, String table) {
+        var result = selected.get(new QualifiedTableName(catalog, schema, table));
+        if (result == null) throw denied();
+        access.requireLive();
+        return result;
+    }
+
+    @Override public Optional<String> rowFilter(String catalog, String schema, String table) {
+        return policy(catalog, schema, table).rowFilter();
+    }
+
+    @Override public TableColumnMasks columnMasks(String catalog, String schema, String table) {
+        var current = policy(catalog, schema, table);
+        return column -> {
+            access.requireLive();
+            return current.mask(column);
+        };
+    }
+
+    @Override public void requireSelect(String catalog, String schema, String table) {
+        throw denied();
+    }
+
+    @Override public void requireUnfilteredMetadata(String catalog, String schema, String table) {
+        throw denied();
+    }
+
+    private static AuthorizationDeniedException denied() {
+        return new AuthorizationDeniedException("Managed read requires a current authorized physical selection");
+    }
+}

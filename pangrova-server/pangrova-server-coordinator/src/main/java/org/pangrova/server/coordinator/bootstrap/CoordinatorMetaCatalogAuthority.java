@@ -61,7 +61,7 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
     }
 
     @Override
-    public CatalogAccess read(String tenantId, String principal) {
+    public Access read(String tenantId, String principal) {
         if (tenantId == null || tenantId.isBlank() || principal == null || principal.isBlank()) {
             throw new AccessDeniedException(
                     "Authenticated tenant and principal are required for catalog metadata");

@@ -55,6 +55,8 @@ pub(super) async fn exercise(
     scope: &QualityScope,
     rule_id: u64,
     provider_enrollment_revision: u64,
+    input: &input::Discovery<'_>,
+    selection: meta_protocol::managed::iceberg::IcebergInputRequest,
 ) -> Committed {
     let db = session.db;
     let route = session.route;
@@ -122,6 +124,7 @@ pub(super) async fn exercise(
     .await;
     denied(submit(sm, f, &reserve).await);
     work(db, sm, f, &request.owner).await;
+    Box::pin(input.borrow(sm, f, &request, selection)).await;
     let reserved = receipt(submit(sm, f, &reserve).await);
     assert_eq!(receipt(submit(sm, f, &reserve).await), reserved);
     let mut forged = original.clone();

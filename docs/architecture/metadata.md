@@ -1501,6 +1501,27 @@ same atomic apply batch as the receipt and applied position. An external
 object upload has its own recorded outcome. A restored generation must
 pass its domain's cross-record checks before it can serve reads.
 
+### Managed Iceberg read declarations
+
+A dedicated Meta QUERY host resolves a named table through the current
+tenant's installed catalog and `SourceAuthorityService.ReadIcebergInput`.
+The source group checks the principal, authorization revision, role roster,
+catalog incarnation, table UUID, name and root indexes, and head revision
+in one read view. A signed bootstrap policy binds an exact metadata object,
+snapshot and explicit field roster to that identity. The policy is invalid
+after a mismatched deployment, head change, revocation or name reuse.
+
+For S3 Iceberg v2, the Coordinator reads the original version through the
+catalog's scoped storage credentials. It verifies the length and digest,
+then checks the UUID, root, snapshot and complete field IDs and names
+against the Iceberg metadata. The compiler carries that selection into
+the policy pass. The pass checks the same head and authority again before
+using any filter or mask. Incomplete column access rejects the declaration.
+An admitted declaration does not authorize file access. A signed metadata
+reference cannot replace a native file membership proof, and an invalid
+native head blocks selection. Quality child reads also require their own
+live execution, accepted parent and matching rule revision.
+
 ### Quality rules on managed Iceberg tables
 
 The source group owns the definition, its tenant and principal, the catalog

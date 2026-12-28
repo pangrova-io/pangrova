@@ -59,7 +59,8 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
     /** Coordinator identity selected before publishing the process UUID for Root enrollment. */
     public record CoordinatorIdentity(MetaDeploymentSettings deployment, String leafSha256,
             Path enrollmentReadyDirectory, Optional<SourceProviderIdentity> catalogConfigProvider,
-            Optional<SourceProviderIdentity> semanticDefinitionProvider) {
+            Optional<SourceProviderIdentity> semanticDefinitionProvider,
+            Optional<SourceProviderIdentity> qualityResultProvider) {
         public CoordinatorIdentity {
             Objects.requireNonNull(deployment, "deployment");
             Objects.requireNonNull(catalogConfigProvider, "catalogConfigProvider");
@@ -71,6 +72,8 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
                     MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN, leafSha256));
             semanticDefinitionProvider.ifPresent(role -> role.requireRole(
                     MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN, leafSha256));
+            qualityResultProvider.ifPresent(role -> role.requireRole(
+                    MetaDeploymentOptions.QUALITY_RESULT_PROVIDER_CERTIFICATE_CHAIN, leafSha256));
             enrollmentReadyDirectory = enrollmentReadyDirectory.toAbsolutePath();
             if (!Files.isDirectory(enrollmentReadyDirectory, LinkOption.NOFOLLOW_LINKS)) {
                 throw new IllegalArgumentException("Missing Coordinator enrollment directory for "
@@ -110,7 +113,12 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
                             new IllegalArgumentException("Missing explicit meta.client.query-journal-provider"));
             provider.requireSeparateRole(config, key, MetaDeploymentOptions.WORKER_CERTIFICATE_CHAIN,
                     MetaDeploymentOptions.WORKER_PRIVATE_KEY);
-            if (certificate == MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN) {
+            if (certificate == MetaDeploymentOptions.QUALITY_RESULT_PROVIDER_CERTIFICATE_CHAIN) {
+                provider.requireSeparateRole(config, key,
+                        MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN,
+                        MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_PRIVATE_KEY);
+            }
+            if (certificate != MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN) {
                 provider.requireSeparateRole(config, key,
                         MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN,
                         MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_PRIVATE_KEY);
@@ -128,6 +136,10 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
             return role == MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN;
         }
 
+        public boolean qualityResult() {
+            return role == MetaDeploymentOptions.QUALITY_RESULT_PROVIDER_CERTIFICATE_CHAIN;
+        }
+
         public Path certificateChain() { return certificateChain; }
         public Path privateKey() { return privateKey; }
         public String leafSha256() { return leafSha256; }
@@ -137,13 +149,13 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
 
     /** Pins the configured Coordinator certificate for the operator signal and the actual client channel. */
     public CoordinatorIdentity coordinatorIdentity(Path directory) {
-        return coordinatorIdentity(directory, Optional.empty(), Optional.empty());
+        return coordinatorIdentity(directory, Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     private CoordinatorIdentity coordinatorIdentity(Path directory, Optional<SourceProviderIdentity> catalog,
-            Optional<SourceProviderIdentity> definitions) {
+            Optional<SourceProviderIdentity> definitions, Optional<SourceProviderIdentity> results) {
         var leaf = readLeaf(certificateChain, MetaDeploymentOptions.CERTIFICATE_CHAIN);
-        return new CoordinatorIdentity(this, fingerprint(leaf), directory, catalog, definitions);
+        return new CoordinatorIdentity(this, fingerprint(leaf), directory, catalog, definitions, results);
     }
 
     /** Rejects partial Meta configuration before opening any Coordinator resources. */
@@ -162,13 +174,18 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
                 .anyMatch(key -> key.startsWith("meta.client.catalog-config-provider."));
         boolean definitions = config.toMap().keySet().stream()
                 .anyMatch(key -> key.startsWith("meta.client.semantic-definition-provider."));
+        boolean results = config.toMap().keySet().stream()
+                .anyMatch(key -> key.startsWith("meta.client.quality-result-provider."));
         return Optional.of(deployment.coordinatorIdentity(Path.of(value),
                 writer ? Optional.of(new SourceProviderIdentity(config,
                         MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_CERTIFICATE_CHAIN,
                         MetaDeploymentOptions.CATALOG_CONFIG_PROVIDER_PRIVATE_KEY)) : Optional.empty(),
                 definitions ? Optional.of(new SourceProviderIdentity(config,
                         MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN,
-                        MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_PRIVATE_KEY)) : Optional.empty()));
+                        MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_PRIVATE_KEY)) : Optional.empty(),
+                results ? Optional.of(new SourceProviderIdentity(config,
+                        MetaDeploymentOptions.QUALITY_RESULT_PROVIDER_CERTIFICATE_CHAIN,
+                        MetaDeploymentOptions.QUALITY_RESULT_PROVIDER_PRIVATE_KEY)) : Optional.empty()));
     }
 
     /** Identity captured at role selection and required for both the enrollment signal and the mTLS channel. */
@@ -194,6 +211,9 @@ public record MetaDeploymentSettings(String host, int port, String tlsServerName
         worker.requireSeparateRole(config, workerKey,
                 MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_CERTIFICATE_CHAIN,
                 MetaDeploymentOptions.SEMANTIC_DEFINITION_PROVIDER_PRIVATE_KEY);
+        worker.requireSeparateRole(config, workerKey,
+                MetaDeploymentOptions.QUALITY_RESULT_PROVIDER_CERTIFICATE_CHAIN,
+                MetaDeploymentOptions.QUALITY_RESULT_PROVIDER_PRIVATE_KEY);
         return Optional.of(new WorkerIdentity(worker, fingerprint(leaf)));
     }
 

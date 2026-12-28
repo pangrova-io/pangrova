@@ -20,6 +20,7 @@ pub(crate) mod closure;
 mod quality;
 pub(super) use quality::maintenance_until;
 mod read_task;
+pub(super) use read_task::quality_expiry;
 pub use read_task::{read_accepted_task_authority, ReadTaskApproval};
 
 fn owner_and_subject(

@@ -420,6 +420,12 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var sourceRows = workload == Scenario.LANCE_APPEND ? LiveLanceTaskRegistration.history()
                     : host.isPresent()
                     ? LiveManagedIcebergCatalog.emptyCatalogRows() : LiveManagedIcebergCatalog.rows();
+            var catalogSeed = host.flatMap(LiveQueryHostScenario::seed);
+            if (catalogSeed.isPresent()) {
+                var signed = new java.util.ArrayList<>(sourceRows);
+                catalogSeed.orElseThrow().prepareReadPolicy().ifPresent(signed::add);
+                sourceRows = java.util.List.copyOf(signed);
+            }
             byte[] frameScope = host.map(scenario -> HexFormat.of().parseHex(scenario.frameScope()))
                     .orElseGet(() -> fill(11));
             byte[] configScope = host.map(scenario -> HexFormat.of().parseHex(scenario.catalogScope()))

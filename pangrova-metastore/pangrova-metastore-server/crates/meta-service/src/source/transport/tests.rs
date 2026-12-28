@@ -94,6 +94,23 @@ impl SourceRpc for Probe {
             ),
         }))
     }
+    async fn read_iceberg_input(
+        &self,
+        request: Request<wire::ReadIcebergInputRequest>,
+    ) -> Result<Response<wire::ReadIcebergInputResponse>, Status> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let observation = wire::IcebergInputObservation {
+            selection: Some(request.into_inner()),
+            canonical_metadata_ref: vec![1; ORDINARY_BYTES + 1],
+            ..Default::default()
+        };
+        Ok(Response::new(wire::ReadIcebergInputResponse {
+            result: Some(wire::read_iceberg_input_response::Result::Observation(
+                observation,
+            )),
+        }))
+    }
+
     async fn read_quality_rules(
         &self,
         _: Request<wire::ReadQualityRulesRequest>,
@@ -549,6 +566,39 @@ async fn scheduled_quality_uses_bounded_request_and_quality_response_limits() {
         .await
         .unwrap_err();
     assert_eq!(oversized.code(), tonic::Code::OutOfRange);
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    drop(client);
+    let _ = stop.send(());
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn iceberg_selection_echoes_the_request_and_rejects_oversize_before_dispatch() {
+    let entered = Arc::new(AtomicUsize::new(0));
+    let (mut client, stop, task) =
+        serve_probe(&entered, Default::default(), ORDINARY_BYTES * 2).await;
+    let request = wire::ReadIcebergInputRequest {
+        tenant: "tenant".into(),
+        table: "table".into(),
+        ..Default::default()
+    };
+    let reply = client
+        .read_iceberg_input(request.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reply.encoded_len() > ORDINARY_BYTES);
+    let Some(wire::read_iceberg_input_response::Result::Observation(observation)) = reply.result
+    else {
+        panic!("missing selection");
+    };
+    assert_eq!(observation.selection, Some(request));
+    let large = wire::ReadIcebergInputRequest {
+        tenant: "x".repeat(ORDINARY_BYTES),
+        ..Default::default()
+    };
+    let rejected = client.read_iceberg_input(large).await.unwrap_err();
+    assert_eq!(rejected.code(), tonic::Code::OutOfRange);
     assert_eq!(entered.load(Ordering::SeqCst), 1);
     drop(client);
     let _ = stop.send(());

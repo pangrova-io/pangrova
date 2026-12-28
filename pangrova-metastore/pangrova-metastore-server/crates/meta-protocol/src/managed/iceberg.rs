@@ -6,6 +6,8 @@
 mod action;
 mod catalog;
 mod identity;
+mod input;
+pub use input::*;
 mod namespace;
 mod table;
 #[cfg(test)]

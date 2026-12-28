@@ -200,6 +200,11 @@ public final class CoordinatorBootstrap {
             throw new IllegalArgumentException(
                     "SemanticDefinitionProvider requires a dedicated Meta QUERY process without JDBC metadata");
         }
+        if (selected.qualityResultProvider().isPresent() && (config.role() != CoordinatorDeploymentRole.QUERY
+                || config.metadataEnabled() || config.metadataJdbcConfig() != null)) {
+            throw new IllegalArgumentException(
+                    "QualityResultProvider requires a dedicated Meta QUERY process without JDBC metadata");
+        }
         metaDeployment = selected;
         metaCatalogProjection = new MetaCatalogDeploymentProjection();
     }
@@ -1227,6 +1232,9 @@ public final class CoordinatorBootstrap {
         if (metaDeployment == null) return;
         if (metaDeployment.semanticDefinitionProvider().isPresent() && meta.sourceFrames() == null) {
             throw new IllegalStateException("SemanticDefinitionProvider requires an explicit source route");
+        }
+        if (metaDeployment.qualityResultProvider().isPresent() && meta.sourceFrames() == null) {
+            throw new IllegalStateException("QualityResultProvider requires an explicit source route");
         }
         if (metaQueryJournalAccessor == null) {
             metaQueryJournalAccessor = ObjectStoreProviders.openExplicit(meta.journal().profile());

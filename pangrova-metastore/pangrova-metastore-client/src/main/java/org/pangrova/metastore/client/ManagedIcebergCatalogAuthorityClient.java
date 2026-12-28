@@ -76,6 +76,11 @@ public final class ManagedIcebergCatalogAuthorityClient {
         this.coordinatorCertificateSha256 = coordinatorCertificateSha256;
     }
 
+    /** Reads the exact SDK head with its field policy from this same authenticated source route. */
+    public IcebergInputReader inputs() {
+        return new IcebergInputReader(channel, route, coordinatorCertificateSha256);
+    }
+
     public sealed interface ReadResult permits Observation, ReadUnavailable {}
 
     public record Observation(ManagedObservation value, Instant expiresAt) implements ReadResult {}

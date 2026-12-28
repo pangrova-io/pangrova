@@ -509,6 +509,21 @@ impl RunningGroup {
         .await
     }
 
+    pub async fn read_iceberg_input(
+        &self,
+        route: MetaScopeRoute,
+        request: meta_protocol::managed::iceberg::IcebergInputRequest,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::managed::iceberg::IcebergInput>,
+        ReadFailure,
+    > {
+        authority::read_iceberg_input(&self.raft, route, request, certificate, deadline, clock)
+            .await
+    }
+
     pub async fn read_quality_rules(
         &self,
         route: MetaScopeRoute,

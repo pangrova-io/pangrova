@@ -56,6 +56,11 @@ public final class MetadataResolvedTable extends AbstractTable {
         return new MetadataResolvedTable(null, null, binding, binding, () -> binding.get().statistics());
     }
 
+    static MetadataResolvedTable fromSelected(PlanningRelationAuthority authority,
+            Supplier<ConnectorReadSelection> checked) {
+        return new MetadataResolvedTable(null, authority, checked, checked, () -> checked.get().statistics());
+    }
+
     static MetadataResolvedTable fromReadBinding(PlanningReadBindingResolver bindings,
             PlanningRelationAuthority relation, ConnectorReadDiscovery discovery) {
         return fromDiscovery(bindings, relation, discovery, null);
