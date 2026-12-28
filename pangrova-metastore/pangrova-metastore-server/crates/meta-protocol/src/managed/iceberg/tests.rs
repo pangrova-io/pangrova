@@ -71,6 +71,7 @@ fn managed_iceberg_cancel_requires_new_location_and_nonzero_uuid() {
         expected_metadata_location: "/warehouse/events/metadata/a.json".into(),
         format_version: 2,
         next_metadata_location: "/warehouse/events/metadata/a.json".into(),
+        permit: None,
     };
     assert!(action.append(&mut Vec::new()).is_err());
 }
@@ -208,6 +209,7 @@ fn catalog_case(tag: u8) -> (ManagedIcebergCatalogIntent, ManagedIcebergCatalogO
             expected_metadata_location: "s3://bucket/v1".into(),
             format_version: 3,
             next_metadata_location: "s3://bucket/v2".into(),
+            permit: None,
         },
         6 => RenameTable {
             namespace,
@@ -706,4 +708,51 @@ fn table_names_require_a_public_parent_and_exclude_both_internal_prefixes() {
     view.names.clear();
     view.namespace = Some(VisibleNames::RESERVED.into());
     assert!(view.validate().is_err());
+}
+
+#[test]
+fn guarded_commit_carries_a_single_unambiguous_target_and_proof() {
+    use crate::source::{publication::DdlExecutionOwner, quality::WriteQualityProof};
+    let (mut intent, outcome) = catalog_case(5);
+    let evidence = IcebergWritePermit {
+        owner: DdlExecutionOwner {
+            execution_id: "run".into(),
+            owner_id: "coordinator".into(),
+            owner_incarnation: "process".into(),
+            fence: 3,
+            coordinator_certificate_sha256: [3; 32],
+            coordinator_enrollment_revision: 1,
+        },
+        acceptance_sha256: [4; 32],
+        authorization_revision: 5,
+        commit_fingerprint: [6; 32],
+        rule_revision: 8,
+        proof: Some(WriteQualityProof {
+            event_sha256: [9; 32],
+            applied_revision: 10,
+            content_sha256: [11; 32],
+            source_sha256: [12; 32],
+        }),
+    };
+    let query = evidence.selection(&intent).unwrap();
+    assert_eq!(query.scope.target.table_uuid, [7; 16]);
+    assert_eq!(query.expected_head_revision, 7);
+    let mut wrong = intent.clone();
+    wrong.coordinator_certificate_sha256 = [4; 32];
+    assert!(evidence.selection(&wrong).is_err());
+    let ManagedIcebergCatalogAction::CommitTable { permit, .. } = &mut intent.action else {
+        unreachable!()
+    };
+    *permit = Some(Box::new(evidence));
+    assert!(intent.matches_outcome(&outcome));
+    let request = SourceIntent::ManagedIcebergCatalog(intent);
+    let mut bytes = request.encode_body().unwrap();
+    let tag = request.discriminator();
+    assert_eq!(SourceIntent::decode_body(tag, &bytes).unwrap(), request);
+    bytes.pop();
+    assert!(SourceIntent::decode_body(tag, &bytes).is_err());
+    assert_eq!(
+        meta_common::hex::encode_lower(&digest(request)),
+        "ee097d9be212519f9ee986c164ae52670f4c38724aa35c70ddae70c24f70e5f2"
+    );
 }

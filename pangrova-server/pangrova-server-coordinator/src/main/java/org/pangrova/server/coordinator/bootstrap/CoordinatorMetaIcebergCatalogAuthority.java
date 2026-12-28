@@ -96,9 +96,15 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
     public Receipt commitTable(Actor actor, String namespace, String table, String tableUuid,
                                long expectedHeadRevision, String expectedMetadataLocation,
                                int formatVersion, String nextMetadataLocation) {
+        var evidence = java.util.Optional.ofNullable(actor.publication()).map(publication -> {
+            if (!(publication instanceof MetaWriteQualityGate.Authorization authorization)) {
+                throw new SecurityException("Unknown managed write authority");
+            }
+            return authorization.permit();
+        });
         return mutate(actor, new ManagedIcebergCatalogIntentCodec.CommitTable(
                 namespace, table, UUID.fromString(tableUuid), expectedHeadRevision,
-                expectedMetadataLocation, formatVersion, nextMetadataLocation));
+                expectedMetadataLocation, formatVersion, nextMetadataLocation, evidence));
     }
 
     @Override

@@ -173,15 +173,7 @@ public final class QualityRuleAuthorityClient {
             throw new IllegalArgumentException("Invalid catalog revision or quality page size");
         }
         workflow.limit(absoluteDeadline);
-        var uuid = scope.tableUuid();
-        var builder = ReadQualityRulesRequest.newBuilder().setRoute(route)
-                .setTenant(scope.tenant()).setPrincipal(scope.principal()).setCatalog(scope.catalog())
-                .setCatalogIncarnation(scope.catalogIncarnation()).setCatalogRevision(catalogRevision)
-                .setSchema(scope.schema()).setTable(scope.table())
-                .setTableUuid(ByteString.copyFrom(ByteBuffer.allocate(16).putLong(uuid.getMostSignificantBits())
-                        .putLong(uuid.getLeastSignificantBits()).array()))
-                .setExpectedAuthorizationRevision(scope.authorizationRevision())
-                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline)).setLimit(limit);
+        var builder = selection(route, scope, catalogRevision, limit, absoluteDeadline);
         name.ifPresent(builder::setExactName);
         after.ifPresent(cursor -> builder.setAfterName(cursor.afterName())
                 .setExpectedRuleRevision(cursor.ruleRevision()));
@@ -203,6 +195,28 @@ public final class QualityRuleAuthorityClient {
         } catch (IllegalArgumentException malformed) {
             throw invalid("Malformed quality rule page");
         }
+    }
+
+    static ReadQualityRulesRequest.Builder selection(ReadRoute route, Scope scope, long catalogRevision,
+            int limit, Instant absoluteDeadline) {
+        var uuid = scope.tableUuid();
+        return ReadQualityRulesRequest.newBuilder().setRoute(route)
+                .setTenant(scope.tenant()).setPrincipal(scope.principal()).setCatalog(scope.catalog())
+                .setCatalogIncarnation(scope.catalogIncarnation()).setCatalogRevision(catalogRevision)
+                .setSchema(scope.schema()).setTable(scope.table())
+                .setTableUuid(ByteString.copyFrom(ByteBuffer.allocate(16).putLong(uuid.getMostSignificantBits())
+                        .putLong(uuid.getLeastSignificantBits()).array()))
+                .setExpectedAuthorizationRevision(scope.authorizationRevision())
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline)).setLimit(limit);
+    }
+
+    /** Read the complete table roster only for an authenticated, accepted managed write. */
+    public WriteQualityRules.Roster writeRules(WriteQualityRules.Original original, Instant deadline,
+            MetaCallDeadline budget) {
+        if (!localCertificate.equals(original.owner().coordinatorCertificate())) {
+            throw Status.PERMISSION_DENIED.asRuntimeException();
+        }
+        return WriteQualityRules.read(channel, route, original, deadline, budget);
     }
 
     private static void requireScope(ReadQualityRulesRequest request, QualityRulesObservation page) {
@@ -229,10 +243,19 @@ public final class QualityRuleAuthorityClient {
                 || page.hasNextName() && page.getRowsCount() != request.getLimit()) {
             throw invalid("Invalid quality rule page");
         }
-        var rows = new ArrayList<Rule>(page.getRowsCount());
+        var rows = decodeRows(page.getRowsList(), revision, request.getAfterName(), at);
+        String previous = rows.isEmpty() ? request.getAfterName() : rows.get(rows.size() - 1).definition().name();
+        if (page.hasNextName() && !previous.equals(page.getNextName())) {
+            throw invalid("Quality rule cursor skipped the last selected name");
+        }
+        return new Page(revision, rows, page.hasNextName() ? Optional.of(new Cursor(previous, revision))
+                : Optional.empty(), expiry);
+    }
+
+    static List<Rule> decodeRows(List<QualityRuleObservation> original, long revision, String previous, Instant at) {
+        var rows = new ArrayList<Rule>(original.size());
         var ids = new HashSet<Long>();
-        String previous = request.getAfterName();
-        for (var row : page.getRowsList()) {
+        for (var row : original) {
             if (row.getRuleId() <= 0 || row.getRuleId() > revision || !ids.add(row.getRuleId())
                     || !row.hasCreatedAt() || Arrays.compareUnsigned(previous.getBytes(StandardCharsets.UTF_8),
                     row.getRuleNameBytes().toByteArray()) >= 0) {
@@ -241,11 +264,7 @@ public final class QualityRuleAuthorityClient {
             rows.add(decodeRule(row, at));
             previous = row.getRuleName();
         }
-        if (page.hasNextName() && !previous.equals(page.getNextName())) {
-            throw invalid("Quality rule cursor skipped the last selected name");
-        }
-        return new Page(revision, rows, page.hasNextName() ? Optional.of(new Cursor(previous, revision))
-                : Optional.empty(), expiry);
+        return rows;
     }
 
     static Rule decodeRule(QualityRuleObservation row, Instant at) {

@@ -75,7 +75,8 @@ pub fn read_quality_result(
                 return Err(err("quality execution lost its result"));
             };
             let request = &event.request;
-            if request.principal != scope.principal
+            if request.write_gate.is_some()
+                || request.principal != scope.principal
                 || request.authorization_revision != scope.authorization_revision
                 || request.target != scope.target
                 || request.owner.execution_id != query.execution_id

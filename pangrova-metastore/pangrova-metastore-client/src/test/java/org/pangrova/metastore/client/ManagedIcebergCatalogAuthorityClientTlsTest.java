@@ -130,7 +130,7 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
                     .setHeadRevision(Long.MAX_VALUE).setMetadataLocation(next);
             var last = client.intent("tenant-a", "alice", "lake", "inc", 3,
                     new ManagedIcebergCatalogIntentCodec.CommitTable("raw", "events", TABLE_ID,
-                            Long.MAX_VALUE - 1, current, 2, next));
+                            Long.MAX_VALUE - 1, current, 2, next, java.util.Optional.empty()));
             f.service.catalogReceipt = receipt.build();
             var committed = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Committed.class,
                     client.mutate(last, deadline, workflow(deadline)));
@@ -138,7 +138,7 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
 
             var commit = client.intent("tenant-a", "alice", "lake", "inc", 3,
                     new ManagedIcebergCatalogIntentCodec.CommitTable("raw", "events", TABLE_ID,
-                            Long.MAX_VALUE, current, 2, next));
+                            Long.MAX_VALUE, current, 2, next, java.util.Optional.empty()));
             f.service.catalogReceipt = receipt.setHeadRevision(Long.MIN_VALUE).build();
             assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                     () -> client.mutate(commit, deadline, workflow(deadline))).getStatus().getCode());

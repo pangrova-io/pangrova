@@ -2,6 +2,10 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.CommitTable;
+import org.pangrova.metastore.client.QualityRuleAuthorityClient.Scope;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.AlterNamespace;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.CreateNamespace;
 
@@ -11,6 +15,8 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -66,5 +72,27 @@ final class ManagedIcebergCatalogIntentCodecTest {
             }
         };
         assertThrows(IllegalArgumentException.class, () -> new AlterNamespace("lake", 1, input, changing));
+    }
+
+    @Test
+    void guardedCommitMatchesRustAndCannotChangeOwnerOrTarget() {
+        var uuid = UUID.fromString("07070707-0707-0707-0707-070707070707");
+        var owner = new DdlOwner(new ExecutionAnchor("run", "coordinator", "process", 3,
+                Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), "03".repeat(32), 1);
+        var scope = new Scope("tenant-a", "alice", 5, "lake", "inc", "raw", "events", uuid);
+        var original = new WriteQualityRules.Original(owner, "04".repeat(32), scope, 2, 7, "06".repeat(32));
+        var proof = new WriteQualityRules.Proof("09".repeat(32), 10, "0b".repeat(32), "0c".repeat(32));
+        var permit = Optional.of(new WriteQualityRules.Permit(original, 8, Optional.of(proof)));
+        var action = new CommitTable("raw", "events", uuid, 7, "s3://bucket/v1", 3, "s3://bucket/v2", permit);
+        var intent = new ManagedIcebergCatalogIntentCodec.Intent("03".repeat(32), "tenant-a", "alice",
+                "lake", "inc", 2, action);
+        var encoded = ManagedIcebergCatalogIntentCodec.original(intent,
+                ByteString.copyFromUtf8("catalog-operation"), Instant.ofEpochSecond(15));
+        assertEquals("ee097d9be212519f9ee986c164ae52670f4c38724aa35c70ddae70c24f70e5f2",
+                HexFormat.of().formatHex(encoded.intentSha256().toByteArray()));
+        assertThrows(IllegalArgumentException.class, () -> new ManagedIcebergCatalogIntentCodec.Intent(
+                "03".repeat(32), "tenant-a", "bob", "lake", "inc", 2, action));
+        assertThrows(IllegalArgumentException.class, () -> new ManagedIcebergCatalogIntentCodec.Intent(
+                "03".repeat(32), "tenant-a", "alice", "lake", "inc", 3, action));
     }
 }

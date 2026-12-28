@@ -2225,6 +2225,12 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
             .await,
     );
     expect_mounted(
+        "SourceAuthorityService/ReadWriteQualityRules",
+        source
+            .read_write_quality_rules(wire::ReadWriteQualityRulesRequest::default())
+            .await,
+    );
+    expect_mounted(
         "SourceAuthorityService/ReadQualityResult",
         source
             .read_quality_result(wire::ReadQualityResultRequest::default())

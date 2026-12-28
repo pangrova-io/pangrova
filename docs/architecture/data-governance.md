@@ -642,6 +642,19 @@ admission includes that ID in the original read fingerprint. Recreating a
 rule with identical SQL against the same table produces a distinct identity.
 CREATE validates the predicate before a rule ID exists.
 
+For managed Iceberg, an admitted write selects the table's complete rule
+roster across owners in the same tenant. The authenticated writer needs
+schema-wide SELECT and ALTER. Each rule executes with its own owner's current
+read permissions. The gate rejects incomplete rosters, revoked owners and
+more than 64 rules. SHOW and manual RUN still select only the caller's rules.
+
+The gate pins the table UUID, catalog revision, head revision, original
+execution and commit fingerprint. With rules present it publishes one
+protected result with ordered counts and the source digest, even for a
+measured failure. The result is private to the gate. At publication Meta
+checks the roster revision even for an empty roster. A missing result,
+changed head, changed rule or failed ERROR rule prevents publication.
+
 When the committed read passes, the write gate also checks a provable literal
 append. An eligible INSERT has one elected connector PageSink task, one closed
 output manifest and a source-free literal input. The coordinator verifies the

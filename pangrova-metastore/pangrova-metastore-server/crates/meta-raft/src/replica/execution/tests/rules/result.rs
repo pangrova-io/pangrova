@@ -51,6 +51,26 @@ pub(super) struct Committed {
 }
 
 impl Committed {
+    pub(super) fn write_permit(&self) -> meta_protocol::managed::iceberg::IcebergWritePermit {
+        let SourceIntent::QualityResult(intent) = &self.cmd.intent else {
+            unreachable!()
+        };
+        let req = &intent.request;
+        meta_protocol::managed::iceberg::IcebergWritePermit {
+            owner: req.owner.clone(),
+            acceptance_sha256: req.acceptance_sha256,
+            authorization_revision: req.authorization_revision,
+            commit_fingerprint: req.write_gate.as_ref().unwrap().commit_fingerprint,
+            rule_revision: req.rule_revision,
+            proof: Some(WriteQualityProof {
+                event_sha256: self.event,
+                applied_revision: self.revision,
+                content_sha256: intent.draft.target.content_sha256,
+                source_sha256: intent.draft.source_sha256,
+            }),
+        }
+    }
+
     pub(super) async fn after_takeover(
         &self,
         input: &input::Discovery<'_>,
@@ -99,6 +119,12 @@ impl Committed {
     }
 }
 
+pub(super) enum Mode {
+    Manual,
+    Write,
+    Schedule(meta_protocol::source::query::ScheduledRun),
+}
+
 pub(super) async fn exercise(
     sm: &mut RaftReplica,
     f: &mut QualifiedExecutionFixture,
@@ -108,8 +134,14 @@ pub(super) async fn exercise(
     provider_enrollment_revision: u64,
     input: &input::Discovery<'_>,
     selection: Option<meta_protocol::managed::iceberg::IcebergInputRequest>,
-    scheduled: Option<meta_protocol::source::query::ScheduledRun>,
+    mode: Mode,
 ) -> Committed {
+    let write = matches!(mode, Mode::Write);
+    let scheduled = if let Mode::Schedule(run) = mode {
+        Some(run)
+    } else {
+        None
+    };
     let db = session.db;
     let route = session.route;
     let (_, policy) = SourceScopePolicy::decode(&value(
@@ -137,6 +169,17 @@ pub(super) async fn exercise(
         session.begin(sm, f, serial, execution.into()).await
     };
     let request = QualityResultRequest {
+        write_gate: write.then_some(WriteQualityEvidence {
+            catalog_revision: scope.catalog_revision,
+            expected_head_revision: 1,
+            commit_fingerprint: [55; 32],
+            issuer_certificate_sha256: session.issuer.issuer_certificate_sha256,
+            issuer_enrollment_revision: session.issuer.enrollment_revision,
+            measurements: vec![WriteQualityMeasurement {
+                total_rows: 3,
+                failed_rows: 1,
+            }],
+        }),
         scheduled_issuer: scheduled.map(|_| {
             (
                 session.issuer.issuer_certificate_sha256,
@@ -212,11 +255,31 @@ pub(super) async fn exercise(
             route,
             &admission,
             session.issuer,
-            original.statement_sha256().unwrap(),
+            request.write_gate.as_ref().map_or_else(
+                || original.statement_sha256().unwrap(),
+                |gate| gate.selection(&request).statement_sha256().unwrap(),
+            ),
         )
         .await;
         denied(submit(sm, f, &reserve).await);
         work(db, sm, f, &request.owner).await;
+        if write {
+            for axis in 0..4 {
+                let mut changed = original.clone();
+                let gate = changed.request.write_gate.as_mut().unwrap();
+                match axis {
+                    0 => gate.commit_fingerprint[0] ^= 1,
+                    1 => gate.expected_head_revision += 1,
+                    2 => gate.catalog_revision += 1,
+                    _ => changed.request.rule_revision += 1,
+                }
+                denied(submit(sm, f, &build(f, changed)).await);
+            }
+            let mut wrong = reserve.clone();
+            wrong.transport_actor =
+                transport_for_fixture(db, f, RootActorRole::Coordinator, route, f.certificate);
+            assert!(wrong.validate().is_err());
+        }
     }
     if let Some(selection) = selection {
         Box::pin(input.borrow(sm, f, &request, selection)).await;
@@ -231,9 +294,14 @@ pub(super) async fn exercise(
         Some(QualityResultState::Absent)
     ));
     let reserved = receipt(submit(sm, f, &reserve).await);
-    assert!(
-        matches!(observe(input,f,&query),Some(QualityResultState::Pending(r)) if r==reserved.applied_revision)
-    );
+    if write {
+        assert!(observe(input, f, &query).is_none());
+    } else {
+        assert!(
+            matches!(observe(input,f,&query),Some(QualityResultState::Pending(r)) if r==reserved.applied_revision)
+        );
+    }
+
     assert_eq!(receipt(submit(sm, f, &reserve).await), reserved);
     let mut forged = original.clone();
     forged.draft.source_sha256[0] ^= 1;
@@ -258,7 +326,7 @@ pub(super) async fn exercise(
     };
     altered.draft.provider_certificate_sha256 = issuer.issuer_certificate_sha256;
     altered.draft.provider_enrollment_revision = issuer.enrollment_revision;
-    if scheduled.is_some() {
+    if scheduled.is_some() || write {
         assert!(wrong.digest().is_err());
     } else {
         wrong.intent_sha256 = wrong.digest().unwrap();
@@ -300,9 +368,14 @@ pub(super) async fn exercise(
     denied(submit(sm, f, &commit).await);
     let verify = build(f, intent(QualityResultAction::Verify(proof.clone())));
     let verified = receipt(submit(sm, f, &verify).await);
-    assert!(
-        matches!(observe(input,f,&query),Some(QualityResultState::Pending(r)) if r==verified.applied_revision)
-    );
+    if write {
+        assert!(observe(input, f, &query).is_none());
+    } else {
+        assert!(
+            matches!(observe(input,f,&query),Some(QualityResultState::Pending(r)) if r==verified.applied_revision)
+        );
+    }
+
     let committed = receipt(submit(sm, f, &commit).await);
     assert!(
         matches!(&committed.outcome,SourceOutcome::QualityResult(o) if o.action==5 && o.committed_at==Some(time(&f.root,5)) && o.content_sha256==content_sha256)
@@ -310,6 +383,18 @@ pub(super) async fn exercise(
     snapshot(sm, f).await;
     assert_eq!(receipt(submit(sm, f, &commit).await), committed);
     assert_eq!(receipt(submit(sm, f, &start).await), started);
+    if write {
+        assert!(observe(input, f, &query).is_none());
+        let state = Committed {
+            query,
+            cmd: commit,
+            event,
+            revision: committed.applied_revision,
+            original: proof.revision,
+        };
+        state.check(db);
+        return state;
+    }
     let Some(QualityResultState::Committed {
         receipt,
         canonical_object_ref,
@@ -398,7 +483,7 @@ pub(super) async fn batch(
         provider,
         input,
         None,
-        None,
+        Mode::Manual,
     ))
     .await;
     Box::pin(sibling(

@@ -46,7 +46,8 @@ record MetaQualityResults(MetaSourceObjects objects, CoordinatorMetaCatalogAutho
         var scheduled = MetaScheduledQualityRun.from(context);
         var intent = new QualityResultAuthorityClient.Intent(binding.owner(), binding.acceptanceSha256(), scope,
                 verified.ruleRevision(), verified.ruleIds(), prepared.target(), verified.contentSha256(),
-                verified.sourceSha256(), actor, scheduled.map(MetaScheduledQualityRun::issuer));
+                verified.sourceSha256(), actor, scheduled.map(MetaScheduledQualityRun::issuer),
+                java.util.Optional.empty());
         var writer = coordinator;
         if (scheduled.isPresent()) {
             writer = runtime.qualityResultIssuer();

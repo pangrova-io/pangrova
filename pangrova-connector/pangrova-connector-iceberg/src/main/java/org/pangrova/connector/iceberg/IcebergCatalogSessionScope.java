@@ -67,6 +67,19 @@ public final class IcebergCatalogSessionScope {
         });
     }
 
+    static <T> T publish(Catalog catalog, ConnectorSession session, DistributedWriteCommitContext context,
+            Supplier<T> action) {
+        if (context == null || context.publication() == null) return withCatalog(catalog, session, action);
+        if (!(catalog instanceof MetaIcebergCatalog)) {
+            throw new SecurityException("Managed write evidence requires the original Meta catalog");
+        }
+        var original = SessionAdmission.from(session);
+        original.requireCommit(context);
+        context.publication().requireCommit(context);
+        var actor = new Actor(context.tenantId(), context.principal(), context.publication());
+        return invoke(new SessionAdmission(actor, original.owner(), original.queryId()), action);
+    }
+
     /** Runs an SDK catalog operation under the session actor only for the Meta-managed catalog. */
     public static <T> T withCatalog(Catalog catalog, ConnectorSession session, Supplier<T> action) {
         Objects.requireNonNull(action, "action");

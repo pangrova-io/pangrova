@@ -431,11 +431,6 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                        ConnectorOutputTableHandle outputHandle,
                                        List<byte[]> fragments) {
-        return scopedSession(session, () -> finishDistributedWriteScoped(session, outputHandle, fragments));
-    }
-    private org.pangrova.connector.api.write.CommittedWrite finishDistributedWriteScoped(ConnectorSession session,
-                                       ConnectorOutputTableHandle outputHandle,
-                                       List<byte[]> fragments) {
         return finishDistributedWrite(session, outputHandle, fragments, null);
     }
 
@@ -445,7 +440,8 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
             ConnectorOutputTableHandle outputHandle,
             List<byte[]> fragments,
             DistributedWriteCommitContext context) {
-        return scopedSession(session, () -> finishDistributedWriteScoped(session, outputHandle, fragments, context));
+        return IcebergCatalogSessionScope.publish(catalog, session, context,
+                () -> finishDistributedWriteScoped(session, outputHandle, fragments, context));
     }
     private org.pangrova.connector.api.write.CommittedWrite finishDistributedWriteScoped(
             ConnectorSession session,
@@ -509,7 +505,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     public org.pangrova.connector.api.commit.NativeWritePublication finishDistributedWriteWithPublication(
             ConnectorSession session, ConnectorOutputTableHandle outputHandle,
             List<byte[]> fragments, DistributedWriteCommitContext context) {
-        return scopedSession(session, () ->
+        return IcebergCatalogSessionScope.publish(catalog, session, context, () ->
                 finishDistributedWriteWithPublicationScoped(session, outputHandle, fragments, context));
     }
     private org.pangrova.connector.api.commit.NativeWritePublication finishDistributedWriteWithPublicationScoped(

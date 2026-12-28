@@ -54,7 +54,11 @@ impl ReadTaskApproval {
             && accepted.assignment_statement_sha256.is_none()
             && accepted.accepted.acceptance_sha256 == self.acceptance_sha256
             && accepted.subject.tenant == self.tenant
-            && accepted.subject.principal == self.principal
+            && (accepted.subject.principal == self.principal
+                || self
+                    .quality
+                    .as_ref()
+                    .is_some_and(|q| q.write_commit_fingerprint.is_some()))
             && owner.owner_id == intent.owner_id
             && owner.owner_incarnation == intent.owner_incarnation
             && owner.coordinator_certificate_sha256 == self.coordinator_certificate_sha256
@@ -359,7 +363,7 @@ pub fn read_accepted_task_authority(
         return Ok(None);
     }
     if let Some(input) = &approval.iceberg {
-        if !iceberg::authorized(
+        let Some(until) = iceberg::authorized(
             &mut selected,
             approval,
             input,
@@ -367,9 +371,13 @@ pub fn read_accepted_task_authority(
             task_anchor,
             now,
             expires_at,
-        )? {
+            source_route,
+            provider,
+        )?
+        else {
             return Ok(None);
-        }
+        };
+        expires_at = expires_at.min(until);
     }
     Ok(Some(SelectedWorkerExecutionProof {
         expires_at,

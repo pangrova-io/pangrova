@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! SHOW and RUN never disclose a peer's definitions. Scan only the issuer's index,
 //! pin the current ACL and table, and reject an expired or detached continuation.
+mod gate;
 use super::*;
 use crate::source::quality::{binding, VerifiedTableRoot};
+pub use gate::read_write_quality_rules;
 use meta_protocol::{
     command::InstantValue,
     source::{quality::*, transport::SourceTransportActor},

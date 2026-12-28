@@ -75,8 +75,9 @@ public final class IcebergInputReader {
     }
 
     public record Child(SourceCatalogIntentCodec.DdlOwner parent, String acceptanceSha256, String executionId,
-            long token, long ruleId, long ruleRevision) {
+            long token, long ruleId, long ruleRevision, Optional<String> writeCommitFingerprint) {
         public Child {
+            writeCommitFingerprint.ifPresent(SourceCatalogIntentCodec::digestBytes);
             digestBytes(acceptanceSha256);
             AnchorIdentity.requireOrdinaryExecution(executionId);
             if (token <= parent.anchor().fencingToken() || parent.anchor().executionId().equals(executionId)
@@ -87,13 +88,16 @@ public final class IcebergInputReader {
 
         IcebergQualitySelection wire() {
             var grant = parent.anchor();
-            return IcebergQualitySelection.newBuilder().setParentExecutionId(grant.executionId())
+            var wire = IcebergQualitySelection.newBuilder().setParentExecutionId(grant.executionId())
                     .setOwnerId(grant.ownerId()).setOwnerIncarnation(grant.ownerIncarnation())
                     .setFence(grant.fencingToken()).setCoordinatorEnrollmentRevision(parent.enrollmentRevision())
                     .setCoordinatorCertificateSha256(ByteString.copyFrom(digestBytes(parent.coordinatorCertificate())))
                     .setAcceptanceSha256(ByteString.copyFrom(digestBytes(acceptanceSha256)))
                     .setChildExecutionId(executionId).setChildToken(token).setRuleId(ruleId)
-                    .setRuleRevision(ruleRevision).build();
+                    .setRuleRevision(ruleRevision);
+            writeCommitFingerprint.ifPresent(fp ->
+                    wire.setWriteCommitFingerprint(ByteString.copyFrom(digestBytes(fp))));
+            return wire.build();
         }
     }
 

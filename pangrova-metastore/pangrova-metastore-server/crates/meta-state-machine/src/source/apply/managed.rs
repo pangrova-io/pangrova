@@ -1,5 +1,6 @@
 //! Native catalog and managed format bindings under the selected authority.
 use super::*;
+use meta_protocol::managed::iceberg::ManagedIcebergCatalogAction;
 
 impl Transition<'_> {
     pub(super) fn managed_iceberg_catalog(
@@ -30,6 +31,26 @@ impl Transition<'_> {
                     entered_now: false,
                 }
             } else {
+                // Replaying an accepted receipt cannot move the head a second time.
+                // Only a new publication must still own its exact execution and roster.
+                if let ManagedIcebergCatalogAction::CommitTable {
+                    permit: Some(evidence),
+                    ..
+                } = &i.action
+                {
+                    let query = evidence.selection(i).map_err(|_| PlanError::Denied)?;
+                    if !selected.permits_quality_commit(
+                        route,
+                        &query,
+                        evidence.rule_revision,
+                        evidence.proof.as_ref(),
+                        clock,
+                        self.provider,
+                    )? {
+                        return Err(PlanError::Denied);
+                    }
+                    Self::transfer_receipt_budget(selected)?;
+                }
                 match iceberg::plan(selected, i, revision)? {
                     iceberg::PlanDecision::Conflict => {
                         return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));

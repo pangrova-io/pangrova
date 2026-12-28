@@ -159,7 +159,7 @@ impl QualityEvent {
             || self.request.rule_revision >= initial
             || self
                 .request
-                .scheduled_issuer
+                .result_issuer()
                 .is_some_and(|(_, r)| r >= initial)
             || self.draft.provider_enrollment_revision >= initial
             || self.request.owner.coordinator_enrollment_revision >= initial

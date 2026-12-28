@@ -3,6 +3,8 @@
 //! the authenticated issuer. Measurements and diagnostic history are not state cells.
 mod audit;
 pub use audit::*;
+mod gate;
+pub use gate::*;
 mod result;
 pub use result::*;
 mod cell;

@@ -143,6 +143,14 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
         quality::read(self, certificate, request.into_inner()).await
     }
 
+    async fn read_write_quality_rules(
+        &self,
+        request: Request<wire::ReadWriteQualityRulesRequest>,
+    ) -> Result<Response<wire::ReadWriteQualityRulesResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        quality::gate::read(self, certificate, request.into_inner()).await
+    }
+
     async fn read_quality_result(
         &self,
         request: Request<wire::ReadQualityResultRequest>,

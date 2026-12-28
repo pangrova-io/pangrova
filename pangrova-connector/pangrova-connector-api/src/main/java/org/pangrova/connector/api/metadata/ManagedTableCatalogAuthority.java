@@ -19,8 +19,17 @@ import java.util.Map;
 @Experimental
 public interface ManagedTableCatalogAuthority {
 
+    /** Only the issuing authority can bind evidence to the original distributed write. */
+    interface Publication {
+        void requireCommit(org.pangrova.connector.api.commit.DistributedWriteCommitContext context);
+    }
+
     /** Authenticated session tenant/principal asserted by the catalog-owner process. */
-    record Actor(String tenant, String principal) {
+    record Actor(String tenant, String principal, Publication publication) {
+        public Actor(String tenant, String principal) {
+            this(tenant, principal, null);
+        }
+
         public Actor {
             requireText(tenant, "tenant");
             requireText(principal, "principal");

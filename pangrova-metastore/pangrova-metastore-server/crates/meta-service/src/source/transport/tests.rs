@@ -121,6 +121,16 @@ impl SourceRpc for Probe {
         }))
     }
 
+    async fn read_write_quality_rules(
+        &self,
+        _: Request<wire::ReadWriteQualityRulesRequest>,
+    ) -> Result<Response<wire::ReadWriteQualityRulesResponse>, Status> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(wire::ReadWriteQualityRulesResponse {
+            result: None,
+        }))
+    }
+
     async fn read_quality_result(
         &self,
         _: Request<wire::ReadQualityResultRequest>,

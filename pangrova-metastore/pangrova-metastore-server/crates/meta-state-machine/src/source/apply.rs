@@ -89,11 +89,7 @@ impl Transition<'_> {
         Ok(replay)
     }
 
-    fn admit_ddl(
-        &mut self,
-        selected: &mut Selected<'_, '_>,
-    ) -> Result<Option<Mutation>, PlanError> {
-        let cmd = self.cmd;
+    fn transfer_receipt_budget(selected: &mut Selected<'_, '_>) -> Result<(), PlanError> {
         // live_freeze reads the shared source receipt budget to decode the old
         // freeze receipt. The common gate (replay/conflict) or source writer
         // (new mutation) owns the single comparison of that same pinned key.
@@ -102,6 +98,15 @@ impl Transition<'_> {
             state::receipt_budget_key(selected.generation, SECURITY_SOURCE_PUBLICATION_SCOPE)
                 .map_err(err)?;
         selected.raw.remove(&(Family::State, budget));
+        Ok(())
+    }
+
+    fn admit_ddl(
+        &mut self,
+        selected: &mut Selected<'_, '_>,
+    ) -> Result<Option<Mutation>, PlanError> {
+        let cmd = self.cmd;
+        Self::transfer_receipt_budget(selected)?;
         if let Some(receipt) = self.admit(selected)? {
             if cmd.intent.require_outcome(&receipt.outcome).is_err() {
                 return Err(PlanError::Denied);

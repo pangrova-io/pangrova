@@ -186,7 +186,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         var created = commit(client, new ManagedIcebergCatalogIntentCodec.CreateTable(
                 "sales", "orders", uuid, table.location(), previous, 2));
         var updated = commit(client, new ManagedIcebergCatalogIntentCodec.CommitTable("sales", "orders", uuid,
-                created.headRevision(), previous, 2, table.metadataFileLocation()));
+                created.headRevision(), previous, 2, table.metadataFileLocation(), Optional.empty()));
         assertTrue(updated.headRevision() > created.headRevision());
         assertEquals(ORDERS_HEAD, updated.headRevision());
         assertEquals(updated.headRevision(), requireHead(client, table));

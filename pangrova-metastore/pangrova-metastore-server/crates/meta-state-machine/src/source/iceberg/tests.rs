@@ -169,6 +169,7 @@ fn last_revision_can_be_reached_and_dropped_but_never_advanced() {
                     expected_metadata_location: LOCATION.into(),
                     format_version: 2,
                     next_metadata_location: "/warehouse/events/metadata/b.json".into(),
+                    permit: None,
                 },
                 RenameTable {
                     namespace: "raw".into(),
@@ -323,6 +324,7 @@ fn unproven_pointer_change_cannot_race_a_rule_on_the_same_tenant_and_uuid() {
             expected_metadata_location: LOCATION.into(),
             format_version: 2,
             next_metadata_location: "/warehouse/events/metadata/b.json".into(),
+            permit: None,
         };
         for (tenant, uuid, blocked) in [
             ("elsewhere", [7; 16], false),

@@ -187,14 +187,23 @@ impl SourceSnapshotContext<'_, '_> {
             let SourceRelativeValue::Subject(subject) = row.value else {
                 return Err(err("unexpected result subject"));
             };
+            let digest = if let Some(gate) = &request.write_gate {
+                if gate.issuer_certificate_sha256 != subject.issuer_certificate_sha256
+                    || gate.issuer_enrollment_revision != subject.issuer_enrollment_revision
+                {
+                    return Err(err("write gate issuer differs from attested subject"));
+                }
+                gate.selection(request).statement_sha256().map_err(err)?
+            } else {
+                event
+                    .intent(QualityResultAction::Reserve)
+                    .statement_sha256()
+                    .map_err(err)?
+            };
             if row.revision >= event.reserved_at.index
                 || subject.principal != request.principal
                 || subject.tenant != request.target.tenant
-                || subject.statement_sha256
-                    != event
-                        .intent(QualityResultAction::Reserve)
-                        .statement_sha256()
-                        .map_err(err)?
+                || subject.statement_sha256 != digest
             {
                 return Err(err("quality result does not match its original statement"));
             }

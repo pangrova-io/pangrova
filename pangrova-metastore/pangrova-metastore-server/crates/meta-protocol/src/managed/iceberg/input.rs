@@ -32,6 +32,7 @@ pub enum IcebergReadPurpose {
         child_token: i64,
         rule_id: u64,
         rule_revision: u64,
+        write_commit_fingerprint: Option<[u8; 32]>,
     },
 }
 
@@ -77,6 +78,7 @@ impl IcebergInputRequest {
             child_token,
             rule_id,
             rule_revision,
+            write_commit_fingerprint,
         } = &self.purpose
         {
             revision(*rule_revision)?;
@@ -87,6 +89,7 @@ impl IcebergInputRequest {
                 || self.snapshot.is_none()
                 || *acceptance_sha256 == [0; 32]
                 || rule_id > rule_revision
+                || *write_commit_fingerprint == Some([0; 32])
                 || *child_token <= parent.fence
                 || *child_execution_id == parent.execution_id
                 || crate::state::execution_owner_scope(child_execution_id)?

@@ -145,9 +145,10 @@ fn quality_selection(
     {
         return None;
     }
-    let stage = match *input.split_off_first()? {
-        1 => QualityReadStage::Counts,
-        2 => QualityReadStage::Samples,
+    let purpose = *input.split_off_first()?;
+    let stage = match purpose {
+        1 | 3 => QualityReadStage::Counts,
+        2 | 4 => QualityReadStage::Samples,
         _ => return None,
     };
     Some(QualityTaskApproval {
@@ -157,6 +158,11 @@ fn quality_selection(
         rule_revision,
         stage,
         expression_sha256: digest(input)?,
+        write_commit_fingerprint: if purpose > 2 {
+            Some(digest(input)?)
+        } else {
+            None
+        },
     })
 }
 

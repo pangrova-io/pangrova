@@ -49,6 +49,13 @@ class MetaQueryAuditTest {
         var decoded = MetaQueryAudit.decode(bytes);
         assertThat(decoded.record(ID, SUBJECT, true)).isEqualTo(row);
         assertThat(decoded.lineage().datasets()).isEqualTo(datasets);
+        var terminal = decoded.terminalLineage(ID, SUBJECT, org.pangrova.query.api.enums.QueryState.FINISHED)
+                .orElseThrow();
+        assertThat(terminal.owner().tenantId()).isEqualTo(SUBJECT.tenant());
+        assertThat(terminal.owner().principal()).isEqualTo(SUBJECT.principal());
+        assertThat(terminal.fact()).isEqualTo(end);
+        assertThatThrownBy(() -> decoded.terminalLineage(ID, SUBJECT, org.pangrova.query.api.enums.QueryState.QUEUED))
+                .isInstanceOf(IllegalStateException.class);
         assertThat(decoded.encode(bytes.length).orElseThrow()).isEqualTo(bytes);
         assertThat(decoded.encode(bytes.length - 1)).isEmpty();
         assertThatThrownBy(() -> MetaQueryAudit.capture(row, new Owner("other", SUBJECT.principal()), start, event))

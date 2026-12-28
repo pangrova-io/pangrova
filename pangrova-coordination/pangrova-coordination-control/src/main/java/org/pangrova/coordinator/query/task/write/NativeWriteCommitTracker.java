@@ -4,6 +4,7 @@ import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
@@ -58,10 +59,17 @@ public class NativeWriteCommitTracker {
     }
 
     /** Elects one allocator without performing SDK I/O under a map or monitor lock. */
-    public WriteReservation reserveWriteContext(String queryId) {
+    public WriteReservation reserveWriteContext(String queryId, Optional<SqlSessionAdmission> session) {
         checkNotNull(queryId, "queryId must not be null");
         var candidate = new ReservationEntry();
+        if (session.isPresent() && !queryId.equals(session.orElseThrow().queryId())) {
+            throw new SecurityException("Write reservation belongs to another SQL session");
+        }
+        candidate.admission = session;
         var existing = reservations.putIfAbsent(queryId, candidate);
+        if (existing != null && existing.admission.orElse(null) != session.orElse(null)) {
+            throw new SecurityException("Write allocation has a different original admission");
+        }
         return new WriteReservation(queryId, existing == null ? candidate : existing, existing == null);
     }
 
@@ -241,7 +249,17 @@ public class NativeWriteCommitTracker {
                 ? null : entry.result.join();
     }
 
+    /** Only the selected allocation can borrow its original admission. Never expose it to the connector. */
+    public SqlSessionAdmission requireAdmission(String queryId, WriteCommitState state) {
+        var entry = reservations.get(queryId);
+        if (entry == null || entry.cancelled || completedState(entry) != state) {
+            throw new SecurityException("Write reservation changed before quality evaluation");
+        }
+        return entry.admission.orElseThrow(() -> new SecurityException("Missing SQL admission for managed write"));
+    }
+
     private static final class ReservationEntry {
+        Optional<SqlSessionAdmission> admission = Optional.empty();
         final CompletableFuture<WriteCommitState> result = new CompletableFuture<>();
         final long createdAtMs = System.currentTimeMillis();
         volatile boolean allocationStarted;

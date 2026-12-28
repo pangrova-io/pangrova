@@ -3,6 +3,7 @@ use super::{
     catalog::{append_name, read_name, revision},
     namespace::{append_properties, append_removals, read_properties, read_removals},
     table::{append_location, checked_format, read_location, require_advance, uuid_bytes},
+    IcebergWritePermit,
 };
 use crate::storage::{CodecError, Cursor};
 
@@ -40,6 +41,7 @@ pub enum ManagedIcebergCatalogAction {
         expected_metadata_location: String,
         format_version: u8,
         next_metadata_location: String,
+        permit: Option<Box<IcebergWritePermit>>,
     },
     RenameTable {
         namespace: String,
@@ -73,7 +75,20 @@ impl ManagedIcebergCatalogAction {
     }
 
     pub(super) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
-        out.push(self.tag());
+        // Keep the original receipt kind and use a distinct request tag for guarded writes.
+        out.push(
+            if matches!(
+                self,
+                Self::CommitTable {
+                    permit: Some(_),
+                    ..
+                }
+            ) {
+                8
+            } else {
+                self.tag()
+            },
+        );
         match self {
             Self::CreateNamespace {
                 namespace,
@@ -124,6 +139,7 @@ impl ManagedIcebergCatalogAction {
                 expected_metadata_location,
                 format_version,
                 next_metadata_location,
+                permit,
             } => {
                 append_name(out, namespace)?;
                 append_name(out, table)?;
@@ -133,6 +149,9 @@ impl ManagedIcebergCatalogAction {
                 out.push(checked_format(*format_version)?);
                 append_location(out, next_metadata_location)?;
                 require_advance(expected_metadata_location, next_metadata_location)?;
+                if let Some(evidence) = permit {
+                    evidence.append(out)?;
+                }
             }
             Self::RenameTable {
                 namespace,
@@ -210,7 +229,7 @@ impl ManagedIcebergCatalogAction {
                     format_version,
                 }
             }
-            5 => {
+            tag @ (5 | 8) => {
                 let namespace = read_name(r)?;
                 let table = read_name(r)?;
                 let table_uuid: [u8; 16] =
@@ -227,6 +246,11 @@ impl ManagedIcebergCatalogAction {
                     expected_metadata_location,
                     format_version,
                     next_metadata_location,
+                    permit: if tag == 8 {
+                        Some(Box::new(IcebergWritePermit::read(r)?))
+                    } else {
+                        None
+                    },
                 }
             }
             6 => Self::RenameTable {

@@ -20,6 +20,7 @@ pub(in crate::source) fn quality_expiry(
         acceptance_sha256,
         rule_id,
         rule_revision,
+        write_commit_fingerprint,
     } = &request.purpose
     else {
         return Ok(None);
@@ -50,6 +51,18 @@ pub(in crate::source) fn quality_expiry(
     else {
         return Ok(None);
     };
+    if write_commit_fingerprint.is_some() {
+        let deadline = floor.min(child.anchor.expires_at);
+        return Ok(write_expiry(
+            selected,
+            request,
+            context.source_route,
+            now,
+            context.provider,
+        )?
+        .map(|until| until.min(deadline))
+        .filter(|until| *until > now));
+    }
     let subject = sql::SqlOwner {
         tenant: request.tenant.clone(),
         principal: request.principal.clone(),
@@ -180,3 +193,60 @@ pub(super) fn borrowed(
 
 #[cfg(test)]
 mod tests;
+
+/// A writer can borrow only the current rule owner's exact input. The signed
+/// foreground writer and the rule owner are separate subjects in this check.
+pub(super) fn write_expiry(
+    selected: &mut Selected<'_, '_>,
+    request: &IcebergInputRequest,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<InstantValue>> {
+    use meta_protocol::source::quality::{QualityScope, QualityTarget, WriteQualityQuery};
+    let IcebergReadPurpose::Quality {
+        parent,
+        acceptance_sha256,
+        rule_id,
+        rule_revision,
+        write_commit_fingerprint: Some(fp),
+        ..
+    } = &request.purpose
+    else {
+        return Ok(None);
+    };
+    let (Some(table_uuid), Some(snapshot)) = (request.table_uuid, &request.snapshot) else {
+        return Ok(None);
+    };
+    let Some(subject) = selected.subject(parent.execution_id.as_bytes())? else {
+        return Ok(None);
+    };
+    let query = WriteQualityQuery {
+        scope: QualityScope {
+            target: QualityTarget {
+                tenant: request.tenant.clone(),
+                catalog: request.catalog.clone(),
+                catalog_incarnation: request.catalog_incarnation.clone(),
+                schema: request.schema.clone(),
+                table: request.table.clone(),
+                table_uuid,
+            },
+            principal: subject.principal,
+            authorization_revision: request.authorization_revision,
+            catalog_revision: request.catalog_revision,
+        },
+        owner: parent.clone(),
+        acceptance_sha256: *acceptance_sha256,
+        expected_head_revision: snapshot.head_revision,
+        commit_fingerprint: *fp,
+    };
+    let Some(page) = selected.write_quality_rules(route, &query, now, provider)? else {
+        return Ok(None);
+    };
+    Ok((page.rule_revision == *rule_revision
+        && page
+            .rows
+            .iter()
+            .any(|rule| rule.owner.rule_id == *rule_id && rule.principal == request.principal))
+    .then_some(page.valid_through))
+}

@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.persistence.query.api.lineage.LineageQueryRepository.OwnedFact;
 import org.pangrova.query.api.audit.QueryAuditRecord;
 import org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess;
 import io.grpc.Status;
@@ -383,6 +384,19 @@ final class MetaQueryJournalPublisher {
 
     /** A current tenant grant and exact provider redemption precede every retained profile object read. */
     Optional<QueryAuditRecord> profileHistory(String queryId, QueryAccess access) {
+        return terminalEvidence(queryId, access).map(row ->
+                row.audit().record(queryId, row.owner(), row.state() == QueryState.FINISHED));
+    }
+
+    /** Project the same authenticated event and immutable owner as the profile, without exposing its SQL. */
+    Optional<OwnedFact> lineageHistory(String queryId, QueryAccess access) {
+        return terminalEvidence(queryId, access).flatMap(row ->
+                row.audit().terminalLineage(queryId, row.owner(), row.state()));
+    }
+
+    private record TerminalEvidence(SourceIssuerIntentCodec.Owner owner, QueryState state, MetaQueryAudit audit) {}
+
+    private Optional<TerminalEvidence> terminalEvidence(String queryId, QueryAccess access) {
         access.requireCurrent();
         var scope = access.tenant().orElseThrow(() -> new SecurityException("Missing tenant-bound profile identity"));
         return readHistory(queryId, access.principal(), scope.tenantId(), HistoryPurpose.TERMINAL_AUDIT,
@@ -403,8 +417,7 @@ final class MetaQueryJournalPublisher {
                         () -> new QueryRejectedException("Query evidence exceeded the retained frame budget"));
                 access.requireCurrent();
                 frames.requireLive(workflow);
-                return Optional.of(audit.record(record.owner().queryId(), record.subject(),
-                        recordedState(record) == QueryState.FINISHED));
+                return Optional.of(new TerminalEvidence(record.subject(), recordedState(record), audit));
             });
     }
 

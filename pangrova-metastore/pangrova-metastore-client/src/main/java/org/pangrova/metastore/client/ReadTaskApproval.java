@@ -59,8 +59,11 @@ public final class ReadTaskApproval {
             out.writeLong(parent.fencingToken());
             out.writeLong(child.ruleId());
             out.writeLong(child.ruleRevision());
-            out.writeByte(purpose);
+            out.writeByte(child.writeCommitFingerprint().isPresent() ? purpose + 2 : purpose);
             out.write(HexFormat.of().parseHex(expressionSha256));
+            if (child.writeCommitFingerprint().isPresent()) {
+                out.write(HexFormat.of().parseHex(child.writeCommitFingerprint().orElseThrow()));
+            }
         }));
     }
 

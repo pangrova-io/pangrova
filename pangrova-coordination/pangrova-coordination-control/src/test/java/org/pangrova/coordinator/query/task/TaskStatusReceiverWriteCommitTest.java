@@ -119,6 +119,24 @@ class TaskStatusReceiverWriteCommitTest {
     }
 
     @Test
+    void missingCatalogCannotTurnAnAllocatedWriteIntoASuccessfulRead() {
+        var completion = new NativeTaskWriteCompletion(new TaskStatusReceiverContext(
+                queryManager, tracker, workerManager, null, null, null, null,
+                null, writeCommitTracker, null, null, writeCommitJournal, GenerationWorkReportSink.rejecting()));
+        assertThat(completion.commitDistributedWriteIfNeeded(QUERY_ID, true).mayFinalize()).isTrue();
+        writeCommitTracker.registerWriteContext(
+                QUERY_ID, CATALOG_NAME, new TestOutputTableHandle(), new TestConnectorSession(),
+                binding(), org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(),
+                new org.pangrova.coordinator.query.task.write.WriteAllocationIntent("INSERT", Map.of()), null, null);
+        for (boolean readOnly : List.of(true, false)) {
+            assertThatThrownBy(() -> completion.commitDistributedWriteIfNeeded(QUERY_ID, readOnly))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("original write");
+        }
+        assertThat(writeCommitTracker.hasWriteContext(QUERY_ID)).isTrue();
+        assertThat(writeCommitJournal.getReceipt(QUERY_ID)).isEmpty();
+    }
+
+    @Test
     void missingWriteJournalIsRejectedBeforeTaskStatusReceiverConstruction() {
         assertThatThrownBy(() -> TaskStatusReceiverContext.withoutSpeculation(
                 queryManager, tracker, workerManager, null))

@@ -14,6 +14,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -88,8 +89,10 @@ public final class ManagedIcebergCatalogIntentCodec {
 
     public record CommitTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
                               String expectedMetadataLocation, int formatVersion,
-                              String nextMetadataLocation) implements Action {
+                              String nextMetadataLocation,
+                              Optional<WriteQualityRules.Permit> permit) implements Action {
         public CommitTable {
+            Objects.requireNonNull(permit);
             identifier(namespace, "namespace");
             identifier(table, "table");
             nonZero(tableUuid);
@@ -145,6 +148,19 @@ public final class ManagedIcebergCatalogIntentCodec {
             identifier(catalogIncarnation, "catalog incarnation");
             if (catalogRevision <= 0) throw invalid("catalog revision");
             Objects.requireNonNull(action, "action");
+            if (action instanceof CommitTable commit && commit.permit().isPresent()) {
+                var original = commit.permit().orElseThrow().original();
+                var scope = original.scope();
+                if (!tenant.equals(scope.tenant()) || !principal.equals(scope.principal())
+                        || !catalog.equals(scope.catalog()) || !catalogIncarnation.equals(scope.catalogIncarnation())
+                        || catalogRevision != original.catalogRevision()
+                        || !coordinatorCertificate.equals(original.owner().coordinatorCertificate())
+                        || !commit.namespace().equals(scope.schema()) || !commit.table().equals(scope.table())
+                        || !commit.tableUuid().equals(scope.tableUuid())
+                        || commit.expectedHeadRevision() != original.expectedHeadRevision()) {
+                    throw invalid("managed write evidence belongs to another target or issuer");
+                }
+            }
         }
     }
 
@@ -164,8 +180,25 @@ public final class ManagedIcebergCatalogIntentCodec {
         writeAction(out, intent.action());
     }
 
+    private static void writePermit(DataOutputStream out, WriteQualityRules.Permit permit) throws IOException {
+        var original = permit.original();
+        SourceCatalogIntentCodec.writeOwner(out, original.owner());
+        out.write(SourceCatalogIntentCodec.digestBytes(original.acceptanceSha256()));
+        out.writeLong(original.scope().authorizationRevision());
+        out.write(SourceCatalogIntentCodec.digestBytes(original.commitFingerprint()));
+        out.writeLong(permit.ruleRevision());
+        out.writeBoolean(permit.proof().isPresent());
+        if (permit.proof().isPresent()) {
+            var proof = permit.proof().orElseThrow();
+            out.write(SourceCatalogIntentCodec.digestBytes(proof.eventSha256()));
+            out.writeLong(proof.appliedRevision());
+            out.write(SourceCatalogIntentCodec.digestBytes(proof.contentSha256()));
+            out.write(SourceCatalogIntentCodec.digestBytes(proof.sourceSha256()));
+        }
+    }
+
     private static void writeAction(DataOutputStream out, Action action) throws IOException {
-        out.writeByte(action.tag());
+        out.writeByte(action instanceof CommitTable c && c.permit().isPresent() ? 8 : action.tag());
         if (action instanceof CreateNamespace a) {
             bounded(out, a.namespace(), MAX_IDENTIFIER_BYTES);
             writeProperties(out, a.properties());
@@ -197,6 +230,7 @@ public final class ManagedIcebergCatalogIntentCodec {
             writeLocation(out, a.expectedMetadataLocation());
             out.writeByte(a.formatVersion());
             writeLocation(out, a.nextMetadataLocation());
+            if (a.permit().isPresent()) writePermit(out, a.permit().orElseThrow());
         } else if (action instanceof RenameTable a) {
             bounded(out, a.namespace(), MAX_IDENTIFIER_BYTES);
             bounded(out, a.table(), MAX_IDENTIFIER_BYTES);

@@ -40,8 +40,8 @@ pub use read::{
     read_managed_iceberg_catalog, read_quality_result, read_quality_rules,
     read_scheduled_quality_rules, read_semantic_view, read_source_active_tenant,
     read_source_query_admission, read_source_sql_open_receipt, read_source_sql_session,
-    CatalogAclCheck, EffectiveCatalogAcl, IcebergInputContext, SourceActiveTenantRead,
-    SourceSqlSessionRead,
+    read_write_quality_rules, CatalogAclCheck, EffectiveCatalogAcl, IcebergInputContext,
+    SourceActiveTenantRead, SourceSqlSessionRead,
 };
 pub use worker::{
     read_worker_execution_authority, SelectedWorkerExecutionProof, WorkerExecutionProofIntent,

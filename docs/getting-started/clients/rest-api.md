@@ -558,8 +558,15 @@ request never materializes the whole registry.
 
 ### Query lineage
 
+On a dedicated Meta query host, use `GET /v1/lineage/query?query_id=...`
+for an exact terminal lookup. The host reads the verified journal object
+under the submitting principal and current tenant. It checks the stored
+namespace and returns the original dataset roles without the private SQL
+text. A query without a recorded terminal lineage fact returns `404`.
+The dataset routes return `501` when the host has no dataset index.
+
 `GET /v1/lineage/query?query_id=...`, `/source?dataset=...`, and `/target?dataset=...`
-return facts from the durable lineage outbox only for queries submitted by the
+return facts on hosts with the durable lineage outbox only for queries submitted by the
 authenticated principal in its active tenant. Ownership comes from the durable query
 audit record even after the live query is evicted. Another principal or tenant
 receives `404` for a query lookup and cannot see that query in a dataset search.

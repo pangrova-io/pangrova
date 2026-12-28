@@ -172,6 +172,13 @@ pub(super) fn authorize_result(
         return Ok((matches && event.matches(intent) && !selected.exhausted)
             .then_some(SourceAuthorization { expires_at: None }));
     }
+    if request.write_gate.is_some() {
+        return Ok(selected
+            .write_result_roster(route, request, now, provider)?
+            .map(|page| SourceAuthorization {
+                expires_at: Some(page.valid_through),
+            }));
+    }
     if request.scheduled_issuer.is_some() {
         return scheduled::authorize(selected, request, route, now, provider);
     }

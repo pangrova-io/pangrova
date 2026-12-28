@@ -134,6 +134,7 @@ fn caller_page_checks_name_order_cursor_ownership_revision_and_complete_final_pr
         let pinned = db.read_view().unwrap();
         let mut selected = cut(&pinned, 10, records);
         let request = QualityResultRequest {
+            write_gate: None,
             scheduled_issuer: None,
             owner: meta_protocol::source::publication::DdlExecutionOwner {
                 execution_id: "run".into(),
@@ -436,4 +437,86 @@ fn schedule_interval_bounds_even_sparse_work_and_never_authorizes_by_id_alone() 
     assert!(read(0, 7, 16, 64, 1).is_none());
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn quality_write_gate_requires_every_owner_for_exactly_one_tenant_and_rejects_partial_rosters() {
+    for count in [0u64, 2, 64, 65] {
+        let (path, db, bounds) = source_test_db("quality-gate");
+        let (scope, table, now) = fixture();
+        let t = &scope.target;
+        let mut batch = AtomicBatch::new(bounds);
+        for tenant in ["foreign", "tenant"] {
+            let target = QualityTarget {
+                tenant: tenant.into(),
+                ..t.clone()
+            };
+            let foreign = tenant == "foreign";
+            let limit = if foreign { 1 } else { count };
+            for i in 0..limit {
+                if i > 0 && i % 8 == 0 {
+                    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+                    batch = AtomicBatch::new(bounds);
+                }
+                let id = if foreign { 100 } else { i + 3 };
+                let owner = if i % 2 == 0 { "alex" } else { "alexander" };
+                let rule = definition(&target, &table, now, id, &format!("n{i:03}"), owner);
+                for cell in rule.records() {
+                    batch
+                        .put(
+                            Family::State,
+                            &cell.key(2).unwrap(),
+                            &cell.encode(id).unwrap(),
+                        )
+                        .unwrap();
+                }
+            }
+            if limit > 0 {
+                let revision = if foreign { 100 } else { limit + 2 };
+                let cell = QualityCell::Table(QualityTableRevision {
+                    tenant: tenant.into(),
+                    table_uuid: t.table_uuid,
+                    rule_id: revision,
+                });
+                batch
+                    .put(
+                        Family::State,
+                        &cell.key(2).unwrap(),
+                        &cell.encode(revision).unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+        let read = |records| {
+            let pinned = db.read_view().unwrap();
+            let mut selected = cut(&pinned, 101, records);
+            gate::select_roster(
+                &mut selected,
+                t,
+                &table,
+                now,
+                InstantValue {
+                    epoch_second: 12,
+                    nano: 0,
+                },
+            )
+            .unwrap()
+        };
+        let page = read(4096);
+        if count > 64 {
+            assert!(page.is_none());
+        } else {
+            let page = page.unwrap();
+            assert_eq!(page.rows.len(), count as usize);
+            assert!(page.rows.iter().all(|r| r.owner.tenant == "tenant"));
+            if count != 0 {
+                assert_eq!(page.rows[0].principal, "alex");
+                assert_eq!(page.rows[1].principal, "alexander");
+                assert!(read(1).is_none());
+            }
+        }
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

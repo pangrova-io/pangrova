@@ -103,6 +103,13 @@ public final class IcebergReadTaskContract {
         int purpose = Byte.toUnsignedInt(buffer.get());
         byte[] digest = new byte[32];
         buffer.get(digest);
+        if (purpose == 3 || purpose == 4) {
+            if (buffer.remaining() <= 32) throw denied();
+            byte[] fingerprint = new byte[32];
+            buffer.get(fingerprint);
+            if (java.util.Arrays.equals(fingerprint, new byte[32])) throw denied();
+            purpose -= 2;
+        }
         if (token <= 0 || token >= task.getAttempt().getExecutionOwner().getFencingToken()
                 || rule <= 0 || revision < rule
                 || !approval.startsWith(qualityPrefix(task, purpose, HexFormat.of().formatHex(digest)))) throw denied();

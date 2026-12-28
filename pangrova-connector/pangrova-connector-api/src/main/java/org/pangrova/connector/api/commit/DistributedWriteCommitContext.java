@@ -4,6 +4,8 @@ import org.pangrova.common.crypto.Sha256Digests;
 
 import org.pangrova.common.api.annotation.Experimental;
 
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Publication;
+
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 
@@ -29,7 +31,25 @@ public record DistributedWriteCommitContext(
         org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorizationReceipt,
         org.pangrova.common.file.CopyFileCommitClaim copyFile,
         CdcSourceCommitIdentity cdcSource,
-        BooleanSupplier publicationClaim) {
+        BooleanSupplier publicationClaim,
+        Publication publication) {
+
+    /** The live publication claim is independent of the persisted commit identity. */
+    public DistributedWriteCommitContext(String executionId, String tenantId, long baseSnapshotId,
+            byte[] writeOutputBinding, String commitFingerprint, String principal,
+            WriteAuthorizationReceipt authorizationReceipt, org.pangrova.common.file.CopyFileCommitClaim copyFile,
+            CdcSourceCommitIdentity cdcSource, BooleanSupplier publicationClaim) {
+        this(executionId, tenantId, baseSnapshotId, writeOutputBinding, commitFingerprint, principal,
+                authorizationReceipt, copyFile, cdcSource, publicationClaim, null);
+    }
+
+    /** Binds evidence for the current invocation after checking its original writer and fingerprint. */
+    public DistributedWriteCommitContext withPublication(Publication evidence) {
+        if (publication != null) throw new IllegalStateException("Publication already bound");
+        Objects.requireNonNull(evidence).requireCommit(this);
+        return new DistributedWriteCommitContext(executionId, tenantId, baseSnapshotId, writeOutputBinding,
+                commitFingerprint, principal, authorizationReceipt, copyFile, cdcSource, publicationClaim, evidence);
+    }
 
     /** Creates a non-CDC distributed commit context. */
     public DistributedWriteCommitContext(

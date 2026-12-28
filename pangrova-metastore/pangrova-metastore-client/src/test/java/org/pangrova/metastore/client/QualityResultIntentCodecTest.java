@@ -39,7 +39,7 @@ class QualityResultIntentCodecTest {
         var key = "root/governance/quality/" + EVENT + "/" + digest + ".bin";
         return new Intent(owner, "02".repeat(32), scope, 7, List.of(4L, 7L),
                 new ExactObjectRevision.Target(StorageType.S3, "04".repeat(32), key, 2048),
-                digest, source, new ProviderActor("07".repeat(32), 4), java.util.Optional.empty());
+                digest, source, new ProviderActor("07".repeat(32), 4), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     @Test

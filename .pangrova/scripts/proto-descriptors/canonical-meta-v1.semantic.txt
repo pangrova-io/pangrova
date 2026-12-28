@@ -3498,11 +3498,13 @@ file {
     field { name: "child_token" number: 9 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 2 json_name: "childToken" proto3_optional: true }
     field { name: "rule_id" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "ruleId" proto3_optional: true }
     field { name: "rule_revision" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 4 json_name: "ruleRevision" proto3_optional: true }
+    field { name: "write_commit_fingerprint" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 5 json_name: "writeCommitFingerprint" proto3_optional: true }
     oneof_decl { name: "_fence" }
     oneof_decl { name: "_coordinator_enrollment_revision" }
     oneof_decl { name: "_child_token" }
     oneof_decl { name: "_rule_id" }
     oneof_decl { name: "_rule_revision" }
+    oneof_decl { name: "_write_commit_fingerprint" }
   }
   message_type {
     name: "IcebergInputSnapshot"
@@ -3898,6 +3900,39 @@ file {
     oneof_decl { name: "_exact_name" }
   }
   message_type {
+    name: "ReadWriteQualityRulesRequest"
+    field { name: "selection" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadQualityRulesRequest" json_name: "selection" }
+    field { name: "execution_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "owner_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ownerId" }
+    field { name: "owner_incarnation" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ownerIncarnation" }
+    field { name: "fencing_token" number: 5 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "fencingToken" }
+    field { name: "coordinator_certificate_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "coordinatorCertificateSha256" }
+    field { name: "coordinator_enrollment_revision" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "coordinatorEnrollmentRevision" }
+    field { name: "acceptance_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "acceptanceSha256" }
+    field { name: "commit_fingerprint" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "commitFingerprint" }
+    field { name: "expected_head_revision" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "expectedHeadRevision" }
+  }
+  message_type {
+    name: "WriteQualityRule"
+    field { name: "principal" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
+    field { name: "rule" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.QualityRuleObservation" json_name: "rule" }
+  }
+  message_type {
+    name: "WriteQualityRulesObservation"
+    field { name: "applied" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "observation_expires_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
+    field { name: "selection" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadWriteQualityRulesRequest" json_name: "selection" }
+    field { name: "rule_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "ruleRevision" }
+    field { name: "rows" number: 6 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WriteQualityRule" json_name: "rows" }
+  }
+  message_type {
+    name: "ReadWriteQualityRulesResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WriteQualityRulesObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
     name: "ReadQualityResultRequest"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "tenant" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
@@ -4110,6 +4145,7 @@ file {
     method { name: "ReadIcebergInput" input_type: ".pangrova.protocol.meta.v1.ReadIcebergInputRequest" output_type: ".pangrova.protocol.meta.v1.ReadIcebergInputResponse" }
     method { name: "ReadManagedIcebergCatalog" input_type: ".pangrova.protocol.meta.v1.ReadManagedIcebergCatalogRequest" output_type: ".pangrova.protocol.meta.v1.ReadManagedIcebergCatalogResponse" }
     method { name: "ReadScheduledQualityRules" input_type: ".pangrova.protocol.meta.v1.ReadScheduledQualityRulesRequest" output_type: ".pangrova.protocol.meta.v1.ReadScheduledQualityRulesResponse" }
+    method { name: "ReadWriteQualityRules" input_type: ".pangrova.protocol.meta.v1.ReadWriteQualityRulesRequest" output_type: ".pangrova.protocol.meta.v1.ReadWriteQualityRulesResponse" }
     method { name: "ReadQualityRules" input_type: ".pangrova.protocol.meta.v1.ReadQualityRulesRequest" output_type: ".pangrova.protocol.meta.v1.ReadQualityRulesResponse" }
     method { name: "ReadQualityResult" input_type: ".pangrova.protocol.meta.v1.ReadQualityResultRequest" output_type: ".pangrova.protocol.meta.v1.ReadQualityResultResponse" }
     method { name: "ReadSemanticView" input_type: ".pangrova.protocol.meta.v1.ReadSemanticViewRequest" output_type: ".pangrova.protocol.meta.v1.ReadSemanticViewResponse" }

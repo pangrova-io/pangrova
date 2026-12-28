@@ -1268,6 +1268,10 @@ final class QueryBootstrap {
         TaskStatusReceiver receiver = createTaskStatusReceiver(
                 catalog, engine, writeCommitJournal);
         originalSdkWrites.ifPresent(receiver::setOriginalSdkWrites);
+        if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority source) {
+            receiver.setManagedWriteQualityGate(new MetaWriteQualityGate(source, metaCatalogProjection,
+                    sourceObjects, () -> qualityReads, () -> queryManager));
+        }
         if (moduleBootstrap != null && moduleBootstrap.getWriteQualityGate() != null) {
             receiver.setWriteQualityGateWithInput(moduleBootstrap.getWriteQualityGate());
         }
@@ -1433,6 +1437,11 @@ final class QueryBootstrap {
     }
 
     org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource() {
+        if (metaQueryJournal != null && metadataDataSource == null) {
+            return org.pangrova.server.coordinator.http.endpoint.LineageResource.terminalHistory(
+                    queryManager::readAccess, metaQueryJournal.publisher()::lineageHistory,
+                    System.getProperty("pangrova.lineage.namespace", "pangrova"));
+        }
         return moduleBootstrap == null ? null : moduleBootstrap.getLineageResource();
     }
 

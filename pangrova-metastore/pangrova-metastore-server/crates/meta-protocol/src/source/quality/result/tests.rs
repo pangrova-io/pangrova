@@ -12,6 +12,7 @@ use crate::{
 
 fn original() -> QualityResultIntent {
     let request = QualityResultRequest {
+        write_gate: None,
         scheduled_issuer: None,
         owner: DdlExecutionOwner {
             execution_id: "run".into(),

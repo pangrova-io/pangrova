@@ -98,11 +98,25 @@ final class QualityResultIntentCodec {
             out.writeByte(phase.tag());
             QualityRuleIntentCodec.writeScope(out, intent.owner(), intent.acceptanceSha256(), intent.scope());
             selection(out, intent.ruleRevision(), intent.ruleIds());
-            out.writeBoolean(intent.scheduledIssuer().isPresent());
-            if (intent.scheduledIssuer().isPresent()) {
-                var issuer = intent.scheduledIssuer().orElseThrow();
+            if (intent.writeGate().isPresent()) {
+                var original = intent.writeGate().orElseThrow().original();
+                out.writeByte(2);
+                out.writeLong(original.catalogRevision());
+                out.writeLong(original.expectedHeadRevision());
+                out.write(digestBytes(original.commitFingerprint()));
+            } else {
+                out.writeBoolean(intent.resultIssuer().isPresent());
+            }
+            if (intent.resultIssuer().isPresent()) {
+                var issuer = intent.resultIssuer().orElseThrow();
                 out.write(digestBytes(issuer.certificateSha256()));
                 out.writeLong(issuer.enrollmentRevision());
+            }
+            if (intent.writeGate().isPresent()) {
+                for (var measurement : intent.writeGate().orElseThrow().measurements()) {
+                    out.writeLong(measurement.totalRows());
+                    out.writeLong(measurement.failedRows());
+                }
             }
             var target = new ObjectTarget(intent.target(), intent.contentSha256());
             out.write(ImmutableRootRefCodec.encodeTarget(target, MAX_BYTES));

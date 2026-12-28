@@ -220,6 +220,22 @@ public final class LiveMetaQueryHost {
                 assertEquals("SELECT COUNT(*) FROM lake.sales.orders", audit.path("sql").asText());
                 assertThat(audit.has("lineage") || audit.has("userId") || audit.has("tenantId")).isFalse();
                 assertThat(audit.path("attempts")).isEmpty();
+                String byId = "/v1/lineage/query?query_id=";
+                URI lineage = URI.create(base).resolve(byId + count);
+                execute(client, HttpRequest.newBuilder(lineage).GET(), 401);
+                execute(client, bearer(HttpRequest.newBuilder(lineage).GET(), outsider), 403);
+                execute(client, bearer(HttpRequest.newBuilder(lineage.resolve(byId + UUID.randomUUID())).GET(),
+                        member), 404);
+                var terminal = json.readTree(execute(client, bearer(HttpRequest.newBuilder(lineage).GET(), member), 200));
+                assertEquals(count, terminal.path("queryId").asText());
+                assertEquals("COMPLETE", terminal.path("phase").asText());
+                assertThat(terminal.path("timestampMs").asLong()).isPositive();
+                assertThat(terminal.hasNonNull("sql") || terminal.has("tenantId") || terminal.has("principal")).isFalse();
+                assertThat(terminal.path("inputs").size()).isEqualTo(1);
+                assertEquals("lake.sales.orders", terminal.path("inputs").get(0).path("name").asText());
+                assertThat(terminal.path("outputs")).isEmpty();
+                assertThat(host.getQueryManager().getStateMachine(count)).isNull();
+                System.out.println("PASS lineage 401/403/404 and authenticated COUNT source without resident state");
             }
             System.out.println("PASS history 401/403/404 and exact query_id plus FINISHED without local state");
             if (setup.routes().semantic()) {

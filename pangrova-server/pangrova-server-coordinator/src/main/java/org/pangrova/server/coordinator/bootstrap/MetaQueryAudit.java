@@ -6,7 +6,10 @@ import com.fasterxml.jackson.databind.ObjectWriter;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
+import org.pangrova.persistence.query.api.lineage.LineageQueryRepository.OwnedFact;
+import org.pangrova.persistence.query.api.lineage.LineageQueryRepository.Scope;
 import org.pangrova.query.api.audit.QueryAuditRecord;
+import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.query.api.lineage.QueryLineageFact;
 import org.pangrova.query.api.lineage.QueryLineageMetadata;
@@ -72,6 +75,20 @@ record MetaQueryAudit(String sql, int stageCount, Long nativeAttempts, Long nati
     QueryAuditRecord record(String queryId, Owner subject, boolean success) {
         return new QueryAuditRecord(queryId, subject.principal(), sql, subject.tenant(), stageCount,
                 nativeAttempts, nativeCpuMs, nativeSpilledBytes, outputRows, wallTimeMs, completedAt, success);
+    }
+
+    Optional<OwnedFact> terminalLineage(String queryId, Owner owner, QueryState state) {
+        if (lineage == null) return Optional.empty();
+        var phase = switch (state) {
+            case FINISHED -> LineageEventType.COMPLETE;
+            case FAILED -> LineageEventType.FAIL;
+            case CANCELLED -> LineageEventType.ABORT;
+            default -> throw new IllegalStateException("Lineage requires a verified terminal event");
+        };
+        var stored = new Scope(lineage.namespace(), owner.tenant(), owner.principal());
+        var fact = new QueryLineageFact(lineage.namespace(), queryId, phase, lineage.ended(), null,
+                lineage.failure(), lineage.datasets());
+        return Optional.of(new OwnedFact(stored, fact));
     }
 
     /** The original receipt has first claim on the object. Partial lineage must never be published. */

@@ -28,7 +28,8 @@ record MetaQualityRead(CoordinatorQualityQueryRunner.ManualSelection selection, 
         var parent = MetaQueryOwner.from(access.runtime()).requireOwner(
                 plan.parent(), plan.parent().executionId(), access.deadline());
         return new MetaQualityRead(plan, new IcebergInputReader.Child(parent, plan.acceptanceSha256(),
-                plan.child().executionId(), plan.child().fencingToken(), request.ruleId(), plan.ruleRevision()));
+                plan.child().executionId(), plan.child().fencingToken(), request.ruleId(), plan.ruleRevision(),
+                plan.writeCommitFingerprint()));
     }
 
     int purpose() {

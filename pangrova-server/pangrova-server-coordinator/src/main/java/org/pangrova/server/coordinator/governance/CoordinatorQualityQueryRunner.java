@@ -15,6 +15,7 @@ import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ManualQualityRead;
 import org.pangrova.query.lifecycle.QueryStateMachine;
@@ -144,13 +145,37 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
         /** Reauthorize both the count and the sample against the current rule and table revision. */
         public GovernanceQueryRunner forRule(ExecutionAnchor parent, QuerySession original, DataQualityRule rule,
                 long ruleRevision, Consumer<QualityReadRequest> authorize) {
+            return assigned(parent, original.queryId(), original.tenantId(), original.userIdentity(), rule,
+                    ruleRevision, authorize, Optional.empty());
+        }
+
+        /** Only the bound writer acquires the complete roster. The child still executes as the rule owner. */
+        public GovernanceQueryRunner forWrite(ExecutionAnchor parent, SqlSessionAdmission session,
+                DataQualityRule rule,
+                long ruleRevision, Consumer<QualityReadRequest> authorize, String commitFingerprint) {
+            if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(commitFingerprint)
+                    || commitFingerprint.equals("0".repeat(64))) {
+                throw new SecurityException("Invalid write quality binding");
+            }
+            var user = session.foregroundProof().orElseThrow().identity();
+            var tenant = session.state().owner().tenantId();
+            if (!session.state().owner().principal().equals(user.principal())) {
+                throw new SecurityException("Changed write principal");
+            }
+            return assigned(parent, session.queryId(), tenant, user, rule, ruleRevision, authorize,
+                    Optional.of(commitFingerprint));
+        }
+
+        private GovernanceQueryRunner assigned(ExecutionAnchor parent, String queryId, String tenant,
+                UserIdentity user, DataQualityRule rule,
+                long ruleRevision, Consumer<QualityReadRequest> authorize, Optional<String> fingerprint) {
             Objects.requireNonNull(authorize, "authorize");
-            var user = original.userIdentity();
             var owner = rule.executionIdentity();
-            if (!parent.executionId().equals(original.queryId()) || !rule.enabled() || owner == null
+            if (!parent.executionId().equals(queryId) || !rule.enabled() || owner == null
                     || ruleRevision < rule.ruleId()
-                    || !owner.tenantId().equals(original.tenantId()) || !owner.principal().equals(user.principal())
-                    || !owner.tenantId().equals(user.attributes().getOrDefault("tenant_id", original.tenantId()))) {
+                    || !owner.tenantId().equals(tenant)
+                    || fingerprint.isEmpty() && !owner.principal().equals(user.principal())
+                    || !owner.tenantId().equals(user.attributes().getOrDefault("tenant_id", tenant))) {
                 throw new GovernanceQueryException("", "Quality rule does not belong to this RUN statement");
             }
             Subject subject = (request, identity, sql) -> {
@@ -161,21 +186,25 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
                     throw new GovernanceQueryException(sql, "Quality read differs from its assigned rule");
                 }
                 authorize.accept(request);
-                return user;
+                return fingerprint.isEmpty() ? user
+                        : new UserIdentity(owner.principal(), Set.of(), Map.of(), java.time.Instant.now());
             };
             var runner = new CoordinatorQualityQueryRunner(queries, subject, traces, results, timeout,
                     Clock.systemUTC(), System::nanoTime);
-            var borrowed = new Borrowed(parent, OptionalLong.of(ruleRevision));
+            var borrowed = new Borrowed(parent, OptionalLong.of(ruleRevision), user.principal(), fingerprint);
             return new ManualRead((request, identity) -> runner.executeRead(request, identity, null, borrowed));
         }
     }
 
-    private record Borrowed(ExecutionAnchor parent, OptionalLong ruleRevision) {}
+    private record Borrowed(ExecutionAnchor parent, OptionalLong ruleRevision, String principal,
+            Optional<String> writeCommitFingerprint) {}
 
     /** Only the SQL runner creates an eligible child, after the current authorization check. */
     private static final class ManualPlan implements ManualQualityRead {
         private final ExecutionAnchor parent;
         private final long ruleRevision;
+        private final String parentPrincipal;
+        private final Optional<String> fingerprint;
         private final QualityReadRequest request;
         private final String sql;
         private final QuerySession session;
@@ -183,6 +212,8 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
 
         private ManualPlan(Borrowed borrowed, QualityReadRequest request, String sql, QuerySession session) {
             this.parent = borrowed.parent();
+            this.parentPrincipal = borrowed.principal();
+            this.fingerprint = borrowed.writeCommitFingerprint();
             this.ruleRevision = borrowed.ruleRevision().orElseThrow();
             this.request = request;
             this.sql = sql;
@@ -203,7 +234,7 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
 
     /** Transient signing inputs from the actual parent and child. Never persist raw SQL in the child journal. */
     public record ManualSelection(ExecutionAnchor parent, String acceptanceSha256, ExecutionAnchor child,
-            long ruleRevision, QualityReadRequest request, String sql) {
+            long ruleRevision, QualityReadRequest request, String sql, Optional<String> writeCommitFingerprint) {
         @Override public String toString() { return "ManualSelection[private]"; }
     }
 
@@ -218,7 +249,9 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
                 || !plan.session.tenantId().equals(child.getTenantId())
                 || !plan.session.tenantId().equals(parent.getTenantId())
                 || !child.isOwnedBy(plan.session.userIdentity().principal())
-                || !parent.isOwnedBy(plan.session.userIdentity().principal())) {
+                || !parent.isOwnedBy(plan.parentPrincipal)
+                || plan.fingerprint.isEmpty()
+                && !plan.parentPrincipal.equals(plan.session.userIdentity().principal())) {
             throw new SecurityException("Manual quality requires its live authenticated parent and child");
         }
         var accepted = parent.journalEvent(QueryState.QUEUED, () -> {
@@ -228,13 +261,13 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
             throw new SecurityException("Missing manual quality child admission");
         });
         if (!plan.parent.executionId().equals(accepted.queryId()) || accepted.acceptance() == null
-                || !accepted.acceptance().principal().equals(plan.session.userIdentity().principal())
+                || !accepted.acceptance().principal().equals(plan.parentPrincipal)
                 || !local.queryId().equals(plan.session.queryId()) || local.acceptance() != null
                 || !plan.parent.ownerId().equals(local.context().coordinatorId())) {
             throw new SecurityException("Manual quality admission changed");
         }
         return new ManualSelection(plan.parent, parent.journalAcceptanceSha256(accepted), child.journalGrant(),
-                plan.ruleRevision, plan.request, plan.sql);
+                plan.ruleRevision, plan.request, plan.sql, plan.fingerprint);
     }
 
     /** A single RUN can issue one count, then at most one sample of the same observed revision. */
@@ -316,7 +349,7 @@ public final class CoordinatorQualityQueryRunner implements GovernanceQueryRunne
     /** Count and sample queries share the suspended parent's charge, never its execution identity. */
     public GovernanceQueryRunner forParent(ExecutionAnchor parent) {
         Objects.requireNonNull(parent, "parent");
-        var borrowed = new Borrowed(parent, OptionalLong.empty());
+        var borrowed = new Borrowed(parent, OptionalLong.empty(), "", Optional.empty());
         return (request, identity) -> executeRead(request, identity, null, borrowed);
     }
 

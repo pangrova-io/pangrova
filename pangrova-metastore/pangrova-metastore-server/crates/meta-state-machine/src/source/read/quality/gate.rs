@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One original writer, one selected head, and all owners on that tenant's table.
+//! The read is never a publication permit. A partial roster cannot pass a gate.
+use super::*;
+
+pub fn read_write_quality_rules(
+    view: &ReadView<'_>,
+    generation: u64,
+    applied: PersistedLogId,
+    target: &MetaScopeRoute,
+    query: &WriteQualityQuery,
+    transport: &SourceTransportActor,
+    now: InstantValue,
+    membership: PersistedStoredMembership,
+    limits: crate::ApplyLimits,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<QualityRead>> {
+    let owner = &query.owner;
+    if transport.certificate_sha256 != owner.coordinator_certificate_sha256
+        || transport.enrollment_revision != owner.coordinator_enrollment_revision
+    {
+        return Ok(None);
+    }
+    let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
+    let Some(ready) = selected_reader_deadline(&mut selected, target, transport, now)? else {
+        return Ok(None);
+    };
+    let Some(mut roster) = selected.write_quality_rules(target, query, now, provider)? else {
+        return Ok(None);
+    };
+    roster.valid_through = roster.valid_through.min(ready);
+    Ok(Some(roster))
+}
+
+impl Selected<'_, '_> {
+    pub(in crate::source) fn write_quality_rules(
+        &mut self,
+        target: &MetaScopeRoute,
+        query: &WriteQualityQuery,
+        now: InstantValue,
+        provider: &rustls::crypto::CryptoProvider,
+    ) -> io::Result<Option<QualityRead>> {
+        let owner = &query.owner;
+        let Ok(digest) = query.statement_sha256() else {
+            return Ok(None);
+        };
+        let Some(subject) = self.subject(owner.execution_id.as_bytes())? else {
+            return Ok(None);
+        };
+        let scope = &query.scope;
+        if subject.statement_sha256 != digest
+            || subject.tenant != scope.target.tenant
+            || subject.principal != scope.principal
+        {
+            return Ok(None);
+        }
+        let Some(expires) = statement::authorize(
+            self,
+            owner,
+            query.acceptance_sha256,
+            subject,
+            scope.authorization_revision,
+            target,
+            now,
+            provider,
+        )?
+        .and_then(|auth| auth.expires_at) else {
+            return Ok(None);
+        };
+        let t = &scope.target;
+        let Some(table) = binding(self, t, &scope.principal, true)? else {
+            return Ok(None);
+        };
+        if scope.catalog_revision != table.catalog_revision {
+            return Ok(None);
+        }
+        let Some(head) = iceberg::identity::resolve(
+            self,
+            &t.tenant,
+            &t.catalog,
+            &t.catalog_incarnation,
+            table.catalog_revision,
+            &t.schema,
+            &t.table,
+            Some(t.table_uuid),
+        )?
+        else {
+            return Ok(None);
+        };
+        if head.head_revision != query.expected_head_revision {
+            return Ok(None);
+        }
+        let Some(page) = select_roster(self, t, &table, now, expires)? else {
+            return Ok(None);
+        };
+        // Never drop a rule on a missing grant. A revoked owner blocks publication.
+        let mut principals = std::collections::BTreeSet::new();
+        for row in &page.rows {
+            if principals.insert(&row.principal)
+                && binding(self, t, &row.principal, false)?.is_none()
+            {
+                return Ok(None);
+            }
+        }
+        Ok((!self.exhausted).then_some(page))
+    }
+}
+pub(super) fn select_roster(
+    selected: &mut Selected<'_, '_>,
+    target: &QualityTarget,
+    table: &VerifiedTableRoot,
+    now: InstantValue,
+    valid_through: InstantValue,
+) -> io::Result<Option<QualityRead>> {
+    let rule_revision = selected.quality_revision(target)?;
+    if selected.exhausted || valid_through <= now {
+        return Ok(None);
+    }
+    let prefix = quality_table_prefix(selected.generation, &target.tenant, target.table_uuid)
+        .map_err(err)?;
+    let mut rows = Vec::new();
+    let mut invalid = false;
+    let complete = selected.table_range_after::<QualityCell>(
+        &prefix,
+        None,
+        MAX_RULE_PAGE as usize,
+        |selected, page| {
+            for (revision, cell) in page.rows {
+                let QualityCell::Name(index) = cell else {
+                    return Err(err("unexpected quality table index"));
+                };
+                let Some(rule) = selected.quality_rule(index.rule_id)? else {
+                    invalid = true;
+                    return Ok(());
+                };
+                if revision != index.rule_id
+                    || index.principal.is_some()
+                    || index.tenant != target.tenant
+                    || index.table_uuid != target.table_uuid
+                    || index.name != rule.definition.name
+                    || rule.owner.rule_id != index.rule_id
+                    || rule.owner.rule_id > rule_revision
+                    || !rule.owner.matches(target)
+                    || rule.owner.catalog_revision > table.catalog_revision
+                    || rule.owner.root_sha256 != table.root_sha256
+                {
+                    return Err(err(
+                        "quality write gate index differs from the pinned table",
+                    ));
+                }
+                if rule.created_at > now {
+                    invalid = true;
+                    return Ok(());
+                }
+                rows.push(*rule);
+            }
+            Ok(())
+        },
+    )?;
+    if !complete || invalid || selected.exhausted {
+        return Ok(None);
+    }
+    Ok(Some(QualityRead {
+        rule_revision,
+        rows,
+        next_name: None,
+        valid_through,
+    }))
+}
+
+impl Selected<'_, '_> {
+    pub(in crate::source) fn write_result_roster(
+        &mut self,
+        route: &MetaScopeRoute,
+        request: &QualityResultRequest,
+        now: InstantValue,
+        provider: &rustls::crypto::CryptoProvider,
+    ) -> io::Result<Option<QualityRead>> {
+        let Some(gate) = &request.write_gate else {
+            return Ok(None);
+        };
+        let Some(subject) = self.subject(request.owner.execution_id.as_bytes())? else {
+            return Ok(None);
+        };
+        if request.scheduled_issuer.is_some()
+            || gate.issuer_certificate_sha256 != subject.issuer_certificate_sha256
+            || gate.issuer_enrollment_revision != subject.issuer_enrollment_revision
+            || gate.measurements.len() != request.rule_ids.len()
+        {
+            return Ok(None);
+        }
+        let Some(mut roster) =
+            self.write_quality_rules(route, &gate.selection(request), now, provider)?
+        else {
+            return Ok(None);
+        };
+        roster.rows.sort_unstable_by_key(|r| r.owner.rule_id);
+        let valid = roster.rule_revision == request.rule_revision
+            && !roster.rows.is_empty()
+            && roster
+                .rows
+                .iter()
+                .map(|r| r.owner.rule_id)
+                .eq(request.rule_ids.iter().copied());
+        Ok(valid.then_some(roster))
+    }
+
+    pub(in crate::source) fn permits_quality_commit(
+        &mut self,
+        route: &MetaScopeRoute,
+        query: &WriteQualityQuery,
+        rule_revision: u64,
+        proof: Option<&WriteQualityProof>,
+        now: InstantValue,
+        provider: &rustls::crypto::CryptoProvider,
+    ) -> io::Result<bool> {
+        let Some(proof) = proof else {
+            return Ok(self
+                .write_quality_rules(route, query, now, provider)?
+                .is_some_and(|p| p.rows.is_empty() && p.rule_revision == rule_revision));
+        };
+        let Some(event) = self.quality_event_at(&proof.event_sha256)? else {
+            return Ok(false);
+        };
+        let request = &event.request;
+        let Some(gate) = &request.write_gate else {
+            return Ok(false);
+        };
+        if event.event_sha256 != proof.event_sha256
+            || request.rule_revision != rule_revision
+            || gate.selection(request) != *query
+            || event.draft.target.content_sha256 != proof.content_sha256
+            || event.draft.source_sha256 != proof.source_sha256
+            || event
+                .committed
+                .is_none_or(|(cut, at)| cut.index != proof.applied_revision || at > now)
+        {
+            return Ok(false);
+        }
+        let Some(roster) = self.write_result_roster(route, request, now, provider)? else {
+            return Ok(false);
+        };
+        Ok(roster
+            .rows
+            .iter()
+            .zip(&gate.measurements)
+            .all(|(rule, row)| {
+                row.failed_rows == 0 || rule.definition.severity != QualitySeverity::Error
+            }))
+    }
+}

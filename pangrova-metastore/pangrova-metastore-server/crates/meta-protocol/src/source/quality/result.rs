@@ -16,10 +16,12 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 mod event;
+mod gate;
 pub use crate::object::transfer::{
     OriginalAction as QualityResultAction, OriginalProof as QualityResultProof,
 };
 pub use event::*;
+pub use gate::*;
 
 #[derive(Clone, Debug)]
 pub struct QualityResultQuery {
@@ -68,10 +70,19 @@ pub struct QualityResultRequest {
     pub target: QualityTarget,
     pub rule_revision: u64,
     pub rule_ids: Vec<u64>,
+    pub write_gate: Option<WriteQualityEvidence>,
     pub scheduled_issuer: Option<(Hash, u64)>,
 }
 
 impl QualityResultRequest {
+    pub fn result_issuer(&self) -> Option<(Hash, u64)> {
+        self.scheduled_issuer.or_else(|| {
+            self.write_gate
+                .as_ref()
+                .map(|g| (g.issuer_certificate_sha256, g.issuer_enrollment_revision))
+        })
+    }
+
     fn append_selection(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         positive(self.rule_revision)?;
         if self.rule_ids.is_empty() || self.rule_ids.len() > MAX_RUN_RULES {
@@ -112,7 +123,10 @@ impl QualityResultRequest {
         p.extend(self.authorization_revision.to_be_bytes());
         self.target.append(p)?;
         self.append_selection(p)?;
-        if let Some((cert, revision)) = self.scheduled_issuer {
+        if let Some(gate) = &self.write_gate {
+            p.push(2);
+            gate.append(p, self)?;
+        } else if let Some((cert, revision)) = self.scheduled_issuer {
             if self.rule_ids.len() != 1 || cert == self.owner.coordinator_certificate_sha256 {
                 return Err(CodecError::Inconsistent);
             }
@@ -128,7 +142,7 @@ impl QualityResultRequest {
     }
 
     fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        Ok(Self {
+        let mut result = Self {
             owner: DdlExecutionOwner::read(r)?,
             acceptance_sha256: hash(r)?,
             principal: string(r, 1536)?,
@@ -142,12 +156,16 @@ impl QualityResultRequest {
                 }
                 (0..count).map(|_| r.u64()).collect::<Result<_, _>>()?
             },
-            scheduled_issuer: match r.u8()? {
-                0 => None,
-                1 => Some((hash(r)?, r.u64()?)),
-                _ => return Err(CodecError::NonCanonical),
-            },
-        })
+            scheduled_issuer: None,
+            write_gate: None,
+        };
+        match r.u8()? {
+            0 => (),
+            1 => result.scheduled_issuer = Some((hash(r)?, r.u64()?)),
+            2 => result.write_gate = Some(WriteQualityEvidence::read(r, result.rule_ids.len())?),
+            _ => return Err(CodecError::NonCanonical),
+        }
+        Ok(result)
     }
 }
 
@@ -169,7 +187,7 @@ impl QualityResultDraft {
         require_hash(&self.provider_certificate_sha256)?;
         if self.provider_certificate_sha256 == request.owner.coordinator_certificate_sha256
             || request
-                .scheduled_issuer
+                .result_issuer()
                 .is_some_and(|(cert, _)| cert == self.provider_certificate_sha256)
         {
             return Err(CodecError::Inconsistent);
@@ -239,7 +257,7 @@ impl QualityResultIntent {
     }
     pub fn transport_subject(&self) -> (RootActorRole, Hash, Option<u64>) {
         if let (QualityResultAction::Reserve, Some((cert, revision))) =
-            (&self.action, self.request.scheduled_issuer)
+            (&self.action, self.request.result_issuer())
         {
             return (RootActorRole::AuthenticationIssuer, cert, Some(revision));
         }

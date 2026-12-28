@@ -119,6 +119,8 @@ service SourceAuthorityService {
   rpc ReadIcebergInput(ReadIcebergInputRequest) returns (ReadIcebergInputResponse);
   rpc ReadManagedIcebergCatalog(ReadManagedIcebergCatalogRequest) returns (ReadManagedIcebergCatalogResponse);
   rpc ReadScheduledQualityRules(ReadScheduledQualityRulesRequest) returns (ReadScheduledQualityRulesResponse);
+  // Internal pre-commit gate only. Its cross-owner rows cannot be selected through SHOW or RUN.
+  rpc ReadWriteQualityRules(ReadWriteQualityRulesRequest) returns (ReadWriteQualityRulesResponse);
   rpc ReadQualityRules(ReadQualityRulesRequest) returns (ReadQualityRulesResponse);
   // Point read only. Returns neither samples nor any authority to execute a rule.
   rpc ReadQualityResult(ReadQualityResultRequest) returns (ReadQualityResultResponse);
@@ -810,6 +812,7 @@ message IcebergQualitySelection {
   optional int64 child_token = 9;
   optional uint64 rule_id = 10;
   optional uint64 rule_revision = 11;
+  optional bytes write_commit_fingerprint = 12;
 }
 
 message IcebergInputSnapshot {
@@ -1174,6 +1177,41 @@ message ReadQualityRulesRequest {
   optional uint64 expected_rule_revision = 14;
   // An exact lookup excludes all cursors and requires limit = 1.
   optional string exact_name = 15;
+}
+
+// A gate always selects the complete table. Cursors, name filters and partial reads are invalid.
+message ReadWriteQualityRulesRequest {
+  ReadQualityRulesRequest selection = 1;
+  string execution_id = 2;
+  string owner_id = 3;
+  string owner_incarnation = 4;
+  int64 fencing_token = 5;
+  bytes coordinator_certificate_sha256 = 6;
+  uint64 coordinator_enrollment_revision = 7;
+  bytes acceptance_sha256 = 8;
+  bytes commit_fingerprint = 9;
+  uint64 expected_head_revision = 10;
+}
+
+message WriteQualityRule {
+  string principal = 1;
+  QualityRuleObservation rule = 2;
+}
+
+message WriteQualityRulesObservation {
+  RaftLogId applied = 1;
+  AnchorInstant observed_at = 2;
+  AnchorInstant observation_expires_at = 3;
+  ReadWriteQualityRulesRequest selection = 4;
+  uint64 rule_revision = 5;
+  repeated WriteQualityRule rows = 6;
+}
+
+message ReadWriteQualityRulesResponse {
+  oneof result {
+    WriteQualityRulesObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
 }
 
 message ReadQualityResultRequest {

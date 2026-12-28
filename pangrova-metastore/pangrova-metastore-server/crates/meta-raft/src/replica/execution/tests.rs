@@ -2597,11 +2597,19 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     )
     .await
     .unwrap();
-    let initial =
-        root::qualify_initial_root(&db, &mut sm, &place, member, apply_limits, snapshot).await;
+    // Keep the root bootstrap future off the stack of the multi-scenario journal fixture.
+    let initial = Box::pin(root::qualify_initial_root(
+        &db,
+        &mut sm,
+        &place,
+        member,
+        apply_limits,
+        snapshot,
+    ))
+    .await;
     // Saturate the signed receipt budget with the real qualification,
     // acquisition, accepted journal, work reserve, renewal and reserved exits.
-    let mut f = qualify_execution_domain_fixture(
+    let mut f = Box::pin(qualify_execution_domain_fixture(
         &db,
         &mut sm,
         &place,
@@ -2628,7 +2636,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         } else {
             SourceFixture::Standard
         },
-    )
+    ))
     .await;
     if matches!(scenario, JournalScenario::Maintenance) {
         let (mut owner, term) = Box::pin(maintenance::transfer(&db, &sm, f, apply_limits)).await;
@@ -2694,7 +2702,12 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     .await;
     let result_provider = if matches!(
         scenario,
-        JournalScenario::Rules(rules::Case::Manual | rules::Case::Scheduled)
+        JournalScenario::Rules(
+            rules::Case::Manual
+                | rules::Case::Scheduled
+                | rules::Case::PublishGate
+                | rules::Case::WarnGate
+        )
     ) {
         Some(
             enroll_fixture_role(

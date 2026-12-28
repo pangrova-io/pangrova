@@ -224,6 +224,7 @@ impl Discovery<'_> {
         };
         request.purpose = IcebergReadPurpose::Quality {
             parent: run.owner.clone(),
+            write_commit_fingerprint: run.write_gate.as_ref().map(|v| v.commit_fingerprint),
             acceptance_sha256: run.acceptance_sha256,
             child_execution_id: anchor.execution_id,
             child_token: anchor.fencing_token,
@@ -235,7 +236,7 @@ impl Discovery<'_> {
         assert!(found.valid_through <= anchor.expires_at);
         snapshot(sm, f).await;
         assert_eq!(self.observe(f, &request), Some(found));
-        for change in 0..6 {
+        for change in 0..7 {
             let mut stale = request.clone();
             let IcebergReadPurpose::Quality {
                 child_execution_id,
@@ -244,6 +245,7 @@ impl Discovery<'_> {
                 parent,
                 rule_id,
                 rule_revision,
+                write_commit_fingerprint,
             } = &mut stale.purpose
             else {
                 unreachable!()
@@ -254,7 +256,8 @@ impl Discovery<'_> {
                 2 => acceptance_sha256[0] ^= 1,
                 3 => parent.fence -= 1,
                 4 => *rule_id -= 1,
-                _ => *rule_revision += 1,
+                5 => *rule_revision += 1,
+                _ => *write_commit_fingerprint = Some([99; 32]),
             }
             assert!(self.observe(f, &stale).is_none());
         }

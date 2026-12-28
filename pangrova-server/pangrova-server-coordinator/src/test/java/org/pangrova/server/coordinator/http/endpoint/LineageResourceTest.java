@@ -3,7 +3,7 @@ package org.pangrova.server.coordinator.http.endpoint;
 import jakarta.ws.rs.ForbiddenException;
 import jakarta.ws.rs.NotFoundException;
 import jakarta.ws.rs.core.Response;
-import jakarta.ws.rs.core.SecurityContext;
+import jakarta.ws.rs.container.ContainerRequestContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.error.ErrorDetail;
@@ -19,7 +19,7 @@ import org.pangrova.security.api.tenant.ResourceQuota;
 import org.pangrova.security.api.tenant.Tenant;
 import org.pangrova.security.tenant.TenantResolver;
 
-import java.security.Principal;
+import java.net.URI;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -232,28 +232,41 @@ class LineageResourceTest {
         return ((LineageResource.LineageListResponse) response.getEntity()).results().size();
     }
 
-    private static SecurityContext caller(String principal) {
-        return new SecurityContext() {
-            @Override
-            public Principal getUserPrincipal() {
-                return () -> principal;
-            }
+    private static ContainerRequestContext caller(String principal) {
+        return caller(principal, java.util.Map.of());
+    }
 
-            @Override
-            public boolean isUserInRole(String role) {
-                return false;
-            }
+    private static ContainerRequestContext caller(String principal, java.util.Map<String, String> claims) {
+        var request = new org.glassfish.jersey.server.ContainerRequest(URI.create("https://localhost/"),
+                URI.create("https://localhost/v1/lineage/query"), "GET", null,
+                new org.glassfish.jersey.internal.MapPropertiesDelegate(), null);
+        request.setProperty(AuthenticationFilter.USER_IDENTITY_PROPERTY,
+                new org.pangrova.security.api.identity.UserIdentity(principal, java.util.Set.of(), claims, Instant.now()));
+        return request;
+    }
 
-            @Override
-            public boolean isSecure() {
-                return true;
-            }
-
-            @Override
-            public String getAuthenticationScheme() {
-                return "BEARER";
-            }
-        };
+    @Test
+    void terminalQueryRequiresTheAuthenticatedTenantAndRechecksBeforePublishing() {
+        repository.record(QUERY_ID, "alice", TENANT);
+        var revoked = new java.util.concurrent.atomic.AtomicBoolean();
+        var selected = LineageResource.terminalHistory((principal, claim) ->
+                org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess.scoped(principal, TENANT, () -> {
+                    if (revoked.get()) throw new ForbiddenException("revoked");
+                }), (id, access) -> {
+                    repository.beforeReply.run();
+                    return Optional.of(repository.row);
+                }, NAMESPACE);
+        assertThat(selected.findByQueryId(QUERY_ID, caller("alice")).getStatus()).isEqualTo(200);
+        assertThatThrownBy(() -> selected.findByQueryId(QUERY_ID, caller("alice", java.util.Map.of("tenant_id", OTHER_TENANT))))
+                .isInstanceOf(ForbiddenException.class);
+        assertThatThrownBy(() -> selected.findByQueryId(QUERY_ID, caller("bob"))).isInstanceOf(NotFoundException.class);
+        assertThatThrownBy(() -> selected.findByQueryId(QUERY_ID, null)).isInstanceOf(ForbiddenException.class);
+        assertThat(assertThrows(jakarta.ws.rs.WebApplicationException.class,
+                () -> selected.findBySourceDataset("ds", 1, caller("alice"))).getResponse().getStatus())
+                .isEqualTo(501);
+        repository.beforeReply = () -> revoked.set(true);
+        assertThatThrownBy(() -> selected.findByQueryId(QUERY_ID, caller("alice")))
+                .isInstanceOf(ForbiddenException.class);
     }
 
     private record Lookup(String dataset, String tenantId, String principal, int limit) {}

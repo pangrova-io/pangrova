@@ -10,27 +10,28 @@ import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
-import jakarta.ws.rs.core.SecurityContext;
+import jakarta.ws.rs.container.ContainerRequestContext;
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.persistence.query.api.lineage.LineageQueryRepository;
 import org.pangrova.persistence.query.api.lineage.LineageQueryRepository.OwnedFact;
 import org.pangrova.persistence.query.api.lineage.LineageQueryRepository.Scope;
 import org.pangrova.query.api.lineage.QueryLineageFact;
+import org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.tenant.TenantResolver;
 
-import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
+import java.util.Optional;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
  * JAX-RS resource exposing query lineage lookups.
  *
- * <p>Provides three read-only endpoints over the durable lineage outbox:
- * lookup by query identity, by source dataset, and by target dataset.</p>
+ * <p>Reads terminal facts by query identity. Dataset lookup additionally requires
+ * a deployment with the source and target indexes.</p>
  *
  * <p>Lineage is visible only to the principal that submitted the query in the caller's
  * active tenant. Ownership is read from the durable query audit record, so access does not
@@ -47,33 +48,53 @@ public final class LineageResource {
 
     private static final String DENIAL = "Lineage requires an active tenant-bound identity";
 
-    private final LineageQueryRepository repository;
-    private final Supplier<TenantResolver> tenants;
+    private final Optional<LineageQueryRepository> datasets;
+    private final Function<UserIdentity, QueryAccess> membership;
+    private final BiFunction<String, QueryAccess, Optional<OwnedFact>> history;
     private final String namespace;
 
     /** Binds the durable lineage reads to the audit-ownership and tenant authorities. */
     public LineageResource(LineageQueryRepository repository,
             Supplier<TenantResolver> tenants, String namespace) {
-        this.repository = Objects.requireNonNull(repository, "repository");
-        this.namespace = Objects.requireNonNull(namespace, "namespace");
-        this.tenants = Objects.requireNonNull(tenants, "tenants");
+        this(Optional.of(repository), user -> {
+            Scope original = resolve(tenants, namespace, user);
+            return QueryAccess.scoped(original.principal(), original.tenantId(), () -> {
+                if (!original.equals(resolve(tenants, namespace, user))) throw new ForbiddenException(DENIAL);
+            });
+        }, (id, access) -> repository.findByQueryId(scope(namespace, access), id), namespace);
+    }
+
+    /** Select one authenticated terminal journal. The host has no outbox-backed dataset index. */
+    public static LineageResource terminalHistory(BiFunction<String, String, QueryAccess> membership,
+            BiFunction<String, QueryAccess, Optional<OwnedFact>> history, String namespace) {
+        return new LineageResource(Optional.empty(), user ->
+                membership.apply(user.principal(), user.attributes().get("tenant_id")), history, namespace);
+    }
+
+    private LineageResource(Optional<LineageQueryRepository> datasets, Function<UserIdentity, QueryAccess> membership,
+            BiFunction<String, QueryAccess, Optional<OwnedFact>> history, String namespace) {
+        this.datasets = datasets;
+        this.membership = Objects.requireNonNull(membership);
+        this.history = Objects.requireNonNull(history);
+        this.namespace = Objects.requireNonNull(namespace);
     }
 
     /** Looks up the lineage fact for a query. */
     @GET
     @Path("/query")
     public Response findByQueryId(@QueryParam("query_id") String queryId,
-            @Context SecurityContext security) {
+            @Context ContainerRequestContext request) {
         if (queryId == null || queryId.isBlank()) {
             throw new IllegalArgumentException("query_id is required");
         }
-        var caller = requireCaller(security);
-        var response = repository.findByQueryId(caller, queryId)
+        var access = requireAccess(request);
+        var caller = scope(namespace, access);
+        var response = history.apply(queryId, access)
                 .filter(selected -> visible(selected, caller))
                 .map(OwnedFact::fact)
                 .filter(fact -> queryId.equals(fact.queryId()))
                 .map(LineageResponse::from);
-        requireCurrent(caller, security);
+        access.requireCurrent();
         return Response.ok(response.orElseThrow(
                 () -> new NotFoundException("No lineage found for query " + queryId))).build();
     }
@@ -83,8 +104,8 @@ public final class LineageResource {
     @Path("/source")
     public Response findBySourceDataset(@QueryParam("dataset") String dataset,
             @QueryParam("limit") @DefaultValue("20") int limit,
-            @Context SecurityContext security) {
-        return findByDataset(dataset, limit, security, true);
+            @Context ContainerRequestContext request) {
+        return findByDataset(dataset, limit, request, true);
     }
 
     /** Lists lineage facts that write to a dataset. */
@@ -92,15 +113,18 @@ public final class LineageResource {
     @Path("/target")
     public Response findByTargetDataset(@QueryParam("dataset") String dataset,
             @QueryParam("limit") @DefaultValue("20") int limit,
-            @Context SecurityContext security) {
-        return findByDataset(dataset, limit, security, false);
+            @Context ContainerRequestContext request) {
+        return findByDataset(dataset, limit, request, false);
     }
 
-    private Response findByDataset(String dataset, int limit, SecurityContext security, boolean source) {
+    private Response findByDataset(String dataset, int limit, ContainerRequestContext request, boolean source) {
         if (dataset == null || dataset.isBlank()) {
             throw new IllegalArgumentException("dataset is required");
         }
-        var caller = requireCaller(security);
+        var access = requireAccess(request);
+        var caller = scope(namespace, access);
+        var repository = datasets.orElseThrow(() -> new jakarta.ws.rs.WebApplicationException(
+                "Dataset lineage index is unavailable on this deployment", Response.Status.NOT_IMPLEMENTED));
         var selected = source ? repository.findBySourceDataset(caller, dataset, limit)
                 : repository.findByTargetDataset(caller, dataset, limit);
         var facts = selected.stream()
@@ -110,7 +134,7 @@ public final class LineageResource {
                         .anyMatch(member -> dataset.equals(member.name())))
                 .toList();
         var response = LineageListResponse.from(facts);
-        requireCurrent(caller, security);
+        access.requireCurrent();
         return Response.ok(response).build();
     }
 
@@ -118,24 +142,31 @@ public final class LineageResource {
         return caller.equals(selected.owner()) && selected.fact().phase() != LineageEventType.START;
     }
 
-    private void requireCurrent(Scope caller, SecurityContext security) {
-        if (!caller.equals(requireCaller(security))) throw new ForbiddenException(DENIAL);
+    private static Scope scope(String namespace, QueryAccess access) {
+        return new Scope(namespace, access.tenant().orElseThrow(() -> new ForbiddenException(DENIAL)).tenantId(),
+                access.principal());
     }
 
-    /** Resolves the authenticated principal and its active tenant; unmapped callers are denied. */
-    private Scope requireCaller(SecurityContext security) {
-        var current = security == null ? null : security.getUserPrincipal();
-        if (current == null) {
+    private QueryAccess requireAccess(ContainerRequestContext request) {
+        if (request == null || !(request.getProperty(AuthenticationFilter.USER_IDENTITY_PROPERTY)
+                instanceof UserIdentity user) || user.principal() == null || user.principal().isBlank()
+                || user.principal().indexOf(0) >= 0) {
             throw new ForbiddenException(DENIAL);
         }
-        String principal = current.getName();
+        var access = membership.apply(user);
+        var caller = scope(namespace, access);
+        String claim = user.attributes().get("tenant_id");
+        if (!caller.principal().equals(user.principal()) || claim != null && !claim.equals(caller.tenantId())) {
+            throw new ForbiddenException(DENIAL);
+        }
+        return access;
+    }
+
+    private static Scope resolve(Supplier<TenantResolver> tenants, String namespace, UserIdentity user) {
         TenantResolver resolver = tenants.get();
-        if (principal == null || principal.isBlank() || principal.indexOf(0) >= 0 || resolver == null) {
-            throw new ForbiddenException(DENIAL);
-        }
-        return resolver.resolve(new UserIdentity(principal, Set.of(), Map.of(), Instant.now()))
-                .filter(tenant -> tenant.isActive())
-                .map(tenant -> new Scope(namespace, tenant.tenantId(), principal))
+        if (resolver == null) throw new ForbiddenException(DENIAL);
+        return resolver.resolve(user).filter(tenant -> tenant.isActive())
+                .map(tenant -> new Scope(namespace, tenant.tenantId(), user.principal()))
                 .orElseThrow(() -> new ForbiddenException(DENIAL));
     }
 

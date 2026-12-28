@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Real foreground journal, signed issuer and managed Iceberg catalog in one group.
+mod gate;
 mod input;
 mod result;
 mod schedule;
@@ -7,8 +8,35 @@ mod schedule;
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Case {
     Named,
+    Gate,
+    PublishGate,
+    WarnGate,
     Manual,
     Scheduled,
+}
+
+#[tokio::test]
+async fn quality_write_gate_requires_the_live_foreground_admission_and_original_commit() {
+    Box::pin(run_original_query_journal(JournalScenario::Rules(
+        Case::Gate,
+    )))
+    .await;
+}
+
+#[tokio::test]
+async fn quality_write_gate_keeps_cross_owner_original_private_through_snapshot_and_replay() {
+    Box::pin(run_original_query_journal(JournalScenario::Rules(
+        Case::PublishGate,
+    )))
+    .await;
+}
+
+#[tokio::test]
+async fn quality_warning_permits_one_guarded_head_change_and_replay() {
+    Box::pin(run_original_query_journal(JournalScenario::Rules(
+        Case::WarnGate,
+    )))
+    .await;
 }
 
 #[tokio::test]
@@ -265,7 +293,7 @@ pub(super) async fn exercise(
         ),
         managed(f, create_table(17), "table-17"),
     ] {
-        receipt(submit(sm, f, &cmd).await);
+        receipt(Box::pin(submit(sm, f, &cmd)).await);
     }
     let input = input::Discovery {
         db,
@@ -292,13 +320,17 @@ pub(super) async fn exercise(
         mutation: QualityMutation::Create(QualityDefinition {
             name: "positive".into(),
             expression: "id > 0".into(),
-            severity: QualitySeverity::Error,
+            severity: if matches!(case, Case::WarnGate) {
+                QualitySeverity::Warning
+            } else {
+                QualitySeverity::Error
+            },
             message: None,
             schedule: Some("0 0 1 * * ?".into()),
         }),
     };
     let create = quality(f, &intent);
-    denied(submit(sm, f, &create).await);
+    denied(Box::pin(submit(sm, f, &create)).await);
     attest(
         db,
         sm,
@@ -309,17 +341,17 @@ pub(super) async fn exercise(
         intent.statement_sha256().unwrap(),
     )
     .await;
-    denied(submit(sm, f, &create).await);
+    denied(Box::pin(submit(sm, f, &create)).await);
     work(db, sm, f, &intent.owner).await;
     let observed =
         |f: &QualifiedExecutionFixture, s: &QualityScope| read(db, f, route, s, member, limits);
     if named {
-        denied(submit(sm, f, &create).await);
+        denied(Box::pin(submit(sm, f, &create)).await);
         assert!(observed(f, &scope).is_none());
         return;
     }
-    let created = receipt(submit(sm, f, &create).await);
-    assert_eq!(receipt(submit(sm, f, &create).await), created);
+    let created = receipt(Box::pin(submit(sm, f, &create)).await);
+    assert_eq!(receipt(Box::pin(submit(sm, f, &create)).await), created);
     let rule_id = created.applied_revision;
     let rows = observed(f, &scope).unwrap();
     assert_eq!(rows.rule_revision, rule_id);
@@ -340,7 +372,7 @@ pub(super) async fn exercise(
         limits,
     };
     let page = Box::pin(discovery.acquire(sm, f, &scope, &rows.rows[0])).await;
-    snapshot(sm, f).await;
+    Box::pin(snapshot(sm, f)).await;
     assert_eq!(observed(f, &scope).unwrap(), rows);
     let session = Foreground {
         db,
@@ -348,6 +380,26 @@ pub(super) async fn exercise(
         issuer: &issuer,
         journal_actor,
     };
+    if matches!(case, Case::Gate) {
+        Box::pin(gate::exercise(sm, f, &session, &input, &scope, rule_id)).await;
+        return;
+    }
+    if matches!(case, Case::PublishGate | Case::WarnGate) {
+        let result = Box::pin(result::exercise(
+            sm,
+            f,
+            &session,
+            &scope,
+            &[rule_id],
+            result_provider.unwrap(),
+            &input,
+            selection,
+            result::Mode::Write,
+        ))
+        .await;
+        Box::pin(gate::publish(sm, f, case, &result, &target, &managed)).await;
+        return;
+    }
     if matches!(case, Case::Scheduled) {
         let run = meta_protocol::source::query::ScheduledRun {
             epoch: page.epoch,
@@ -368,13 +420,13 @@ pub(super) async fn exercise(
             result_provider.unwrap(),
             &input,
             selection,
-            Some(run),
+            result::Mode::Schedule(run),
         ))
         .await;
         let audit = Box::pin(result::audit(sm, f, &session, &scope, run)).await;
         let page = Box::pin(discovery.takeover(sm, f, page)).await;
-        snapshot(sm, f).await;
-        denied(submit(sm, f, &audit).await);
+        Box::pin(snapshot(sm, f)).await;
+        denied(Box::pin(submit(sm, f, &audit)).await);
         Box::pin(scheduled.after_takeover(&input, sm, f)).await;
         Box::pin(result::refuse_altered(
             sm,
@@ -396,7 +448,7 @@ pub(super) async fn exercise(
         result_provider.unwrap(),
         &input,
         Some(selection.unwrap()),
-        None,
+        result::Mode::Manual,
     ))
     .await;
     let batch = Box::pin(result::batch(
@@ -432,8 +484,8 @@ pub(super) async fn exercise(
     .await;
     work(db, sm, f, &drop.owner).await;
     let remove = quality(f, &drop);
-    let removed = receipt(submit(sm, f, &remove).await);
-    assert_eq!(receipt(submit(sm, f, &remove).await), removed);
+    let removed = receipt(Box::pin(submit(sm, f, &remove)).await);
+    assert_eq!(receipt(Box::pin(submit(sm, f, &remove)).await), removed);
     check.after_drop(&input, sm, f).await;
     let empty = observed(f, &scope).unwrap();
     assert_eq!(empty.rule_revision, removed.applied_revision);
@@ -450,13 +502,13 @@ pub(super) async fn exercise(
         },
         "drop-table",
     );
-    receipt(submit(sm, f, &erase).await);
+    receipt(Box::pin(submit(sm, f, &erase)).await);
     let replace = managed(f, create_table(18), "replaced-table");
-    receipt(submit(sm, f, &replace).await);
-    snapshot(sm, f).await;
+    receipt(Box::pin(submit(sm, f, &replace)).await);
+    Box::pin(snapshot(sm, f)).await;
     assert!(observed(f, &scope).is_none());
     input.inspect(f, &scope, true);
-    denied(submit(sm, f, &create).await);
+    denied(Box::pin(submit(sm, f, &create)).await);
     check.after_drop(&input, sm, f).await;
     batch.after_drop(&input, sm, f).await;
     let mut current = scope.clone();

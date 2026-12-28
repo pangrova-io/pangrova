@@ -43,21 +43,22 @@ public final class QualityResultAuthorityClient
                 SourceAuthorityEntered.Kind.QUALITY_RESULT);
     }
 
-    /** Immutable original for one complete manual check or one scheduled occurrence. */
+    /** Immutable original for one check, scheduled occurrence or write gate. */
     public record Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Scope scope,
             long ruleRevision, List<Long> ruleIds,
             ExactObjectRevision.Target target, String contentSha256, String sourceSha256, ProviderActor provider,
-            Optional<SourceIssuerIntentCodec.Issuer> scheduledIssuer)
+            Optional<SourceIssuerIntentCodec.Issuer> resultIssuer, Optional<WriteQualityRules.Evidence> writeGate)
             implements Original {
         public Intent {
             Objects.requireNonNull(scope);
-            if (scheduledIssuer.isPresent()) {
-                var issuer = scheduledIssuer.orElseThrow();
-                if (ruleIds.size() != 1 || !scope.tenant().equals(issuer.owner().tenant())
+            writeGate.ifPresent(gate -> gate.require(owner, acceptanceSha256, scope, resultIssuer));
+            if (resultIssuer.isPresent()) {
+                var issuer = resultIssuer.orElseThrow();
+                if (writeGate.isEmpty() && ruleIds.size() != 1 || !scope.tenant().equals(issuer.owner().tenant())
                         || !scope.principal().equals(issuer.owner().principal())
                         || issuer.certificateSha256().equals(owner.coordinatorCertificate())
                         || issuer.certificateSha256().equals(provider.certificate())) {
-                    throw new IllegalArgumentException("Invalid scheduled result issuer");
+                    throw new IllegalArgumentException("Invalid quality result issuer");
                 }
             }
             digestBytes(acceptanceSha256);
@@ -65,6 +66,9 @@ public final class QualityResultAuthorityClient
             digestBytes(sourceSha256);
             ruleIds = List.copyOf(ruleIds);
             QualityResultIntentCodec.requireSelection(ruleRevision, ruleIds);
+            if (writeGate.isPresent() && writeGate.orElseThrow().measurements().size() != ruleIds.size()) {
+                throw new IllegalArgumentException("Incomplete write gate measurement vector");
+            }
             if (target.sizeBytes() <= 0 || target.sizeBytes() > 1024 * 1024
                     || provider.certificate().equals(owner.coordinatorCertificate())) {
                 throw new IllegalArgumentException("Invalid quality result original");

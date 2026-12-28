@@ -90,4 +90,5 @@ pub struct QualityTaskApproval {
     pub rule_revision: u64,
     pub stage: crate::task::window::QualityReadStage,
     pub expression_sha256: [u8; 32],
+    pub write_commit_fingerprint: Option<[u8; 32]>,
 }

@@ -9,6 +9,8 @@ mod identity;
 mod input;
 pub use input::*;
 mod namespace;
+mod permit;
+pub use permit::IcebergWritePermit;
 mod table;
 mod task;
 pub use task::{IcebergTaskSelection, QualityTaskApproval};

@@ -368,7 +368,7 @@ final class QuerySchedulingEngine {
             var deferredAuthority = resolveGeneratedWriteAuthority(
                     qualifiedName, metadata, tableHandle, connectorSession, dmlCtx.writeMode(), observation,
                     session.internalMaterializationExecution(), queryId, admittedInput);
-            var reservation = writeCommitTracker.reserveWriteContext(queryId);
+            var reservation = writeCommitTracker.reserveWriteContext(queryId, session.sqlSessionAdmission());
             if (!reservation.owner()) {
                 if (materialization.isPresent()) {
                     throw new IllegalStateException(

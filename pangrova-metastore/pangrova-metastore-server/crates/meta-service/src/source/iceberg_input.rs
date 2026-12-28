@@ -38,6 +38,10 @@ fn decode(request: wire::ReadIcebergInputRequest) -> Result<IcebergInputRequest,
             child_execution_id: q.child_execution_id,
             child_token: required(q.child_token, "borrowed fencing token")?,
             rule_id: required(q.rule_id, "rule identity")?,
+            write_commit_fingerprint: q
+                .write_commit_fingerprint
+                .map(|f| f.try_into().map_err(|_| invalid("write fingerprint")))
+                .transpose()?,
             rule_revision: required(q.rule_revision, "rule revision")?,
         },
     };
@@ -263,6 +267,7 @@ mod tests {
             child_token: Some(10),
             rule_id: Some(8),
             rule_revision: Some(12),
+            write_commit_fingerprint: None,
         }));
         assert!(matches!(
             decode(pinned.clone()).unwrap().purpose,

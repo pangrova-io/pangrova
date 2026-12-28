@@ -51,7 +51,7 @@ public record TaskStatusReceiverContext(
         // duplicateResolver is nullable — speculation disabled when null
         // taskDispatcher is nullable — speculation disabled when null
         // stateJournal is nullable — defaults to the QueryManager's exact journal owner
-        // catalogRegistry is nullable — native write commit disabled when null
+        // catalogRegistry is nullable for reads. An allocated write must still reach its commit authority.
         // writeCommitTracker is nullable — native write commit disabled when null
         // stageCompletionCallback is nullable — DAG bridge disabled when null
         // lineageEmitter is nullable — lineage disabled when null

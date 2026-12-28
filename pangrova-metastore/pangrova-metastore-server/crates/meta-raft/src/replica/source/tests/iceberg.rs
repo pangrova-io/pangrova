@@ -1116,6 +1116,7 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
         expected_metadata_location: "/warehouse/lake/raw/events/metadata/00000.json".into(),
         format_version: 2,
         next_metadata_location: "/warehouse/lake/raw/events/metadata/00001.json".into(),
+        permit: None,
     };
     let first = command(
         &db,
@@ -1583,6 +1584,7 @@ async fn actual_managed_iceberg_pointer_replicates_and_survives_restart() {
         expected_metadata_location: "/warehouse/lake/raw/events/metadata/00000.json".into(),
         format_version: 2,
         next_metadata_location: "/warehouse/lake/raw/events/metadata/00001.json".into(),
+        permit: None,
     };
     let committed = command(
         &db1,
