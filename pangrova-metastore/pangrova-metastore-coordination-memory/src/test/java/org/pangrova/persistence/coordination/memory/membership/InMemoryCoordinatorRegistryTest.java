@@ -149,8 +149,8 @@ class InMemoryCoordinatorRegistryTest {
         registry.register(coordinator("c1", "LEADER", now));
         registry.register(coordinator("c2", "STANDBY", now));
 
-        assertThat(registry.getLeader()).isPresent();
-        assertThat(registry.getLeader().get().coordinatorId()).isEqualTo("c1");
+        assertThat(registry.liveLeaderRegistration("c1", 1L)).isPresent();
+        assertThat(registry.liveLeaderRegistration("c1", 1L).get().coordinatorId()).isEqualTo("c1");
     }
 
     @Test
@@ -159,7 +159,7 @@ class InMemoryCoordinatorRegistryTest {
         registry.register(coordinator("c1", "STANDBY", now));
         registry.register(coordinator("c2", "STANDBY", now));
 
-        assertThat(registry.getLeader()).isEmpty();
+        assertThat(registry.liveLeaderRegistration("c1", 1L)).isEmpty();
     }
 
     @Test

@@ -44,6 +44,47 @@ class HighAvailabilityCoordinationServiceTest {
     }
 
     @Test
+    void registryObservationRequiresTheSameEndpointAndTermAfterConfirmation() {
+        var registry = new InMemoryCoordinatorRegistry();
+        var reader = new CoordinatorRegistryClient(registry, "local", 8080);
+        long now = System.currentTimeMillis();
+        var original = new CoordinatorSnapshot("peer", "origin", 8081, "LEADER", 2, now, now, -1, "first");
+        registry.register(original);
+        var proof = reader.observe("peer", 2).orElseThrow();
+        assertThat(proof.confirm(2)).contains(original);
+        assertThat(proof.confirm(3)).isEmpty();
+        assertThat(registry.heartbeat("peer", "first")).isTrue();
+        assertThat(registry.updateLastProcessedInvalidationId("peer", "first", 5)).isTrue();
+        assertThat(proof.confirm(2).orElseThrow().lastProcessedInvalidationId()).isEqualTo(5);
+        for (var changed : java.util.List.of(
+                new CoordinatorSnapshot("peer", "moved", 8081, "LEADER", 2, now, now, -1, "first"),
+                new CoordinatorSnapshot("peer", "origin", 8082, "LEADER", 2, now, now, -1, "first"),
+                new CoordinatorSnapshot("peer", "origin", 8081, "LEADER", 2, now, now, -1, "next"),
+                new CoordinatorSnapshot("peer", "origin", 8081, "LEADER", 2, now, now + 1, -1, "first"),
+                new CoordinatorSnapshot("peer", "origin", 8081, "LEADER", 2, now - 30_000, now, -1, "first"))) {
+            registry.register(changed);
+            assertThat(proof.confirm(2)).isEmpty();
+        }
+        assertThat(reader.observe("peer", 2)).isEmpty();
+    }
+
+    @Test
+    void staleRoleClaimsCannotHideTheExactControlHolder() {
+        var registry = new InMemoryCoordinatorRegistry();
+        haService.setCoordinatorRegistry(registry, "active", 8080);
+        long now = System.currentTimeMillis();
+        registry.register(new CoordinatorSnapshot("a", "prior", 8081, "LEADER", 1, now, now, -1, "earlier"));
+        haService.start("z");
+        var selected = haService.currentLeaderRegistration().orElseThrow();
+        assertThat(selected.coordinatorId()).isEqualTo("z");
+        assertThat(selected.host()).isEqualTo("active");
+        assertThat(selected.epoch()).isEqualTo(haService.getActiveLeaderEpoch());
+        assertThat(registry.getCoordinator("a").orElseThrow().role()).isEqualTo("LEADER");
+        registry.updateRole("z", selected.incarnation(), CoordinatorRole.LEADER, selected.epoch() + 1);
+        assertThat(haService.currentLeaderRegistration()).isEmpty();
+    }
+
+    @Test
     void queryOnlyPeersShareExecutionFencesWithoutInventingAControlTerm() {
         var shared = new InMemoryExecutionAnchorStore();
         try (var a = new CoordinatorExecutionAuthority(shared, "a", "a1", Duration.ofSeconds(30));

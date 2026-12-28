@@ -27,8 +27,6 @@ import java.util.function.UnaryOperator;
  */
 public final class InMemoryCoordinatorRegistry implements CoordinatorRegistry {
 
-    private static final String LEADER_ROLE = "LEADER";
-
     private final ConcurrentHashMap<String, CoordinatorSnapshot> coordinators = new ConcurrentHashMap<>();
 
     @Override
@@ -88,13 +86,6 @@ public final class InMemoryCoordinatorRegistry implements CoordinatorRegistry {
             return operation.apply(existing);
         });
         return changed.get();
-    }
-
-    @Override
-    public Optional<CoordinatorSnapshot> getLeader() {
-        return coordinators.values().stream()
-                .filter(c -> LEADER_ROLE.equals(c.role()))
-                .findFirst();
     }
 
     @Override

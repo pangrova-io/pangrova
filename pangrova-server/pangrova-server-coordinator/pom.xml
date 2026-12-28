@@ -436,6 +436,13 @@
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-connector-iceberg</artifactId>
             <scope>runtime</scope>
+            <exclusions>
+                <!-- Hadoop's shorter path would mix its Curator client with the quorum provider's framework. -->
+                <exclusion>
+                    <groupId>org.apache.curator</groupId>
+                    <artifactId>curator-client</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
 
         <dependency>

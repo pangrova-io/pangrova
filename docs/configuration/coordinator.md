@@ -1110,9 +1110,15 @@ QUERY process does not join this control election.
 
 A rejected statement can include the leader address only if the same holder
 and epoch remain active before and after the registration lookup. Where the
-control provider also owns registration, the registered leader role, process
-and epoch must match that lease. A stale entry or a change of term leaves
-the rejection without an address.
+control provider also owns registration, the Coordinator reads only the
+lease holder's record. Another process can still advertise `LEADER` after
+losing its lease. That record cannot supply or obscure the redirect address.
+
+The holder must report `LEADER` for the selected epoch with a heartbeat
+less than 30 seconds old. After confirming the term, the Coordinator checks
+the same record again. A change to the process incarnation, registration
+time, host or port leaves the rejection without an address. Heartbeats and
+invalidation progress can advance during the lookup.
 
 The durable execution authority uses both the Coordinator ID and the process
 incarnation as its lease holder. Treat `holder_id` as an opaque process

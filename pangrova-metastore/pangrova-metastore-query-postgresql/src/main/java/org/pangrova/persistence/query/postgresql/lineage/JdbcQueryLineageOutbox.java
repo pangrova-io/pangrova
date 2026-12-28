@@ -1,6 +1,5 @@
 package org.pangrova.persistence.query.postgresql.lineage;
 
-import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.query.api.lineage.QueryLineageFact;
 import org.pangrova.persistence.query.api.lineage.QueryLineageOutbox;
 
@@ -50,7 +49,8 @@ public final class JdbcQueryLineageOutbox implements QueryLineageOutbox {
     private Optional<Delivery> claim(Connection connection, String namespace, long leaseMs) throws SQLException {
         QueryLineageFact fact;
         try (PreparedStatement select = connection.prepareStatement("""
-                SELECT pending.event_id, pending.query_id, pending.category, pending.payload::text
+                SELECT pending.namespace, pending.event_id, pending.query_id, pending.category,
+                       pending.created_at_ms, pending.payload::text AS payload
                 FROM query_lineage_outbox pending
                 WHERE pending.namespace = ? AND pending.delivered_at IS NULL
                   AND (pending.lease_until IS NULL OR pending.lease_until <= clock_timestamp())
@@ -64,13 +64,8 @@ public final class JdbcQueryLineageOutbox implements QueryLineageOutbox {
             select.setString(1, namespace);
             try (ResultSet rows = select.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
-                fact = QueryLineageFactSql.decode(rows.getString("payload"));
-                String category = fact.phase() == LineageEventType.START ? "START" : "TERMINAL";
-                if (!namespace.equals(fact.namespace()) || !fact.queryId().equals(rows.getString("query_id"))
-                        || !category.equals(rows.getString("category"))
-                        || !fact.eventId().equals(rows.getObject("event_id", java.util.UUID.class))) {
-                    throw new SQLException("Durable lineage row identity differs from its frozen payload");
-                }
+                fact = QueryLineageFactSql.readRow(rows);
+                if (!namespace.equals(fact.namespace())) throw new SQLException("Lineage namespace mismatch");
             }
         }
         try (PreparedStatement update = connection.prepareStatement("""
@@ -129,13 +124,14 @@ public final class JdbcQueryLineageOutbox implements QueryLineageOutbox {
 
     private static OwnedRow lock(Connection connection, Delivery delivery) throws SQLException {
         try (PreparedStatement select = connection.prepareStatement("""
-                SELECT payload::text, delivery_token, lease_until, delivered_at
+                SELECT payload::text, delivery_token, lease_until, delivered_at,
+                       namespace, query_id, category, event_id, created_at_ms
                 FROM query_lineage_outbox WHERE event_id = ? FOR UPDATE
                 """)) {
             select.setObject(1, delivery.fact().eventId());
             try (ResultSet rows = select.executeQuery()) {
                 if (!rows.next() || rows.getLong("delivery_token") != delivery.token()
-                        || !delivery.fact().equals(QueryLineageFactSql.decode(rows.getString("payload")))) {
+                        || !delivery.fact().equals(QueryLineageFactSql.readRow(rows))) {
                     throw new SQLException("Stale or conflicting lineage delivery token", "40001");
                 }
                 var lease = rows.getTimestamp("lease_until");

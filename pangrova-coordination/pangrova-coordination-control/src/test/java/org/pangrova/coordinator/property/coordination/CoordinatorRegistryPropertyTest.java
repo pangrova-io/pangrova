@@ -39,7 +39,7 @@ class CoordinatorRegistryPropertyTest {
 
     /**
      * For any coordinatorId and host, after start() with a fresh lease
-     * (which always wins election), getLeader() returns a snapshot with
+     * (which always wins election), currentLeaderRegistration() returns a snapshot with
      * matching coordinatorId and host.
      *
      * <p>Validates: Requirements 6.1, 6.2, 6.3, 6.6</p>
@@ -57,7 +57,7 @@ class CoordinatorRegistryPropertyTest {
         try {
             haService.start(coordinatorId);
 
-            var leader = registry.getLeader();
+            var leader = haService.currentLeaderRegistration();
             assertThat(leader).isPresent();
             assertThat(leader.get().coordinatorId()).isEqualTo(coordinatorId);
             assertThat(leader.get().host()).isEqualTo(host);
@@ -69,7 +69,7 @@ class CoordinatorRegistryPropertyTest {
     }
 
     /**
-     * For any coordinatorId, after start() then close(), getLeader()
+     * For any coordinatorId, after start() then close(), currentLeaderRegistration()
      * returns empty (coordinator unregistered).
      *
      * <p>Validates: Requirements 6.5, 7.3</p>
@@ -87,12 +87,12 @@ class CoordinatorRegistryPropertyTest {
         try {
             haService.start(coordinatorId);
             // Confirm leader is present before close
-            assertThat(registry.getLeader()).isPresent();
+            assertThat(haService.currentLeaderRegistration()).isPresent();
         } finally {
             haService.close();
         }
 
-        assertThat(registry.getLeader()).isEmpty();
+        assertThat(haService.currentLeaderRegistration()).isEmpty();
         assertThat(registry.getCoordinator(coordinatorId)).isEmpty();
     }
 

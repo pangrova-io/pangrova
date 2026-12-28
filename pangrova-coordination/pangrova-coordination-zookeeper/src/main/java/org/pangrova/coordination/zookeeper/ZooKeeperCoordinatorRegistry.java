@@ -51,9 +51,6 @@ public final class ZooKeeperCoordinatorRegistry implements CoordinatorRegistry {
 
     private static final Logger LOG = LoggerFactory.getLogger(ZooKeeperCoordinatorRegistry.class);
     private static final int MAX_CAS_RETRIES = 3;
-    /** Default staleness bound for {@link #getLeader()} (which takes no threshold argument): 30 seconds. */
-    private static final long DEFAULT_LEADER_STALE_MS = 30_000L;
-
     private final CuratorFramework client;
     private final String basePath;
 
@@ -121,17 +118,6 @@ public final class ZooKeeperCoordinatorRegistry implements CoordinatorRegistry {
     @Override
     public boolean unregister(String coordinatorId, String incarnation) {
         return mutate(coordinatorId, incarnation, true, UnaryOperator.identity());
-    }
-
-    @Override
-    public Optional<CoordinatorSnapshot> getLeader() {
-        long now = System.currentTimeMillis();
-        for (CoordinatorSnapshot s : readAll()) {
-            if ("LEADER".equals(s.role()) && now - s.lastHeartbeatMs() < DEFAULT_LEADER_STALE_MS) {
-                return Optional.of(s);
-            }
-        }
-        return Optional.empty();
     }
 
     @Override

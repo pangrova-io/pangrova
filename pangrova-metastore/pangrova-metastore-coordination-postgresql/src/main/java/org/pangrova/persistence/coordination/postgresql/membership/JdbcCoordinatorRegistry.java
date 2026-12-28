@@ -36,8 +36,6 @@ public final class JdbcCoordinatorRegistry implements CoordinatorRegistry {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcCoordinatorRegistry.class);
 
-    private static final long DEFAULT_STALE_THRESHOLD_MS = 30_000L;
-
     private static final String SQL_REGISTER =
             "INSERT INTO coordinator_registry "
                     + "(coordinator_id, host, http_port, role, epoch, last_heartbeat_ms, "
@@ -59,9 +57,6 @@ public final class JdbcCoordinatorRegistry implements CoordinatorRegistry {
 
     private static final String SQL_UPDATE_ROLE =
             "UPDATE coordinator_registry SET role=?, epoch=?" + OWN_REGISTRATION;
-
-    private static final String SQL_GET_LEADER =
-            "SELECT * FROM coordinator_registry WHERE role='LEADER' AND last_heartbeat_ms > ? LIMIT 1";
 
     private static final String SQL_GET_ALL =
             "SELECT * FROM coordinator_registry WHERE last_heartbeat_ms > ?";
@@ -156,24 +151,6 @@ public final class JdbcCoordinatorRegistry implements CoordinatorRegistry {
             LOG.error("event=coordinator_update_role_error coordinatorId={} role={} error={}",
                     coordinatorId, role, e.getMessage(), e);
             throw new CoordinationStorageException("Failed to update role for coordinator: " + coordinatorId, e);
-        }
-    }
-
-    @Override
-    public Optional<CoordinatorSnapshot> getLeader() {
-        long cutoff = System.currentTimeMillis() - DEFAULT_STALE_THRESHOLD_MS;
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(SQL_GET_LEADER)) {
-            ps.setLong(1, cutoff);
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    return Optional.of(mapRow(rs));
-                }
-                return Optional.empty();
-            }
-        } catch (SQLException e) {
-            LOG.error("event=coordinator_get_leader_error error={}", e.getMessage(), e);
-            throw new CoordinationStorageException("Failed to get leader coordinator", e);
         }
     }
 

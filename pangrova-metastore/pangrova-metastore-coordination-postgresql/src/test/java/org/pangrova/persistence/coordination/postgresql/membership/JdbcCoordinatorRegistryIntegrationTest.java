@@ -20,7 +20,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Integration test for {@link JdbcCoordinatorRegistry} using TestContainers PostgreSQL.
- * Validates register, updateRole, getLeader, heartbeat, expireStale, and unregister.
+ * Validates register, updateRole, liveLeaderRegistration, heartbeat, expireStale, and unregister.
  *
  * <p>Validates: Requirements 4.2</p>
  */
@@ -148,9 +148,12 @@ class JdbcCoordinatorRegistryIntegrationTest extends ContainerTestBase {
         long now = System.currentTimeMillis();
         CoordinatorSnapshot leader = new CoordinatorSnapshot(
                 "c-leader", "host-leader", 8080, "LEADER", 1L, now, now);
+        registry.register(new CoordinatorSnapshot("other", "stale", 9000, "LEADER", 1L, now, now));
         registry.register(leader);
+        assertThat(registry.liveLeaderRegistration("c-leader", 2L)).isEmpty();
+        assertThat(registry.liveLeaderRegistration("missing", 1L)).isEmpty();
 
-        Optional<CoordinatorSnapshot> result = registry.getLeader();
+        Optional<CoordinatorSnapshot> result = registry.liveLeaderRegistration("c-leader", 1L);
         assertThat(result).isPresent();
         assertThat(result.get().coordinatorId()).isEqualTo("c-leader");
         assertThat(result.get().role()).isEqualTo("LEADER");
@@ -166,7 +169,7 @@ class JdbcCoordinatorRegistryIntegrationTest extends ContainerTestBase {
         registry.register(standby1);
         registry.register(standby2);
 
-        Optional<CoordinatorSnapshot> result = registry.getLeader();
+        Optional<CoordinatorSnapshot> result = registry.liveLeaderRegistration("c-s1", 1L);
         assertThat(result).isEmpty();
     }
 
@@ -179,7 +182,7 @@ class JdbcCoordinatorRegistryIntegrationTest extends ContainerTestBase {
                 now - Duration.ofSeconds(60).toMillis(), now - Duration.ofSeconds(60).toMillis());
         registry.register(staleLeader);
 
-        Optional<CoordinatorSnapshot> result = registry.getLeader();
+        Optional<CoordinatorSnapshot> result = registry.liveLeaderRegistration("c-stale-leader", 1L);
         assertThat(result).isEmpty();
     }
 

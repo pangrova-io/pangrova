@@ -1,7 +1,6 @@
 package org.pangrova.persistence.query.postgresql.lineage;
 
 import org.pangrova.persistence.query.api.lineage.LineageQueryRepository;
-import org.pangrova.query.api.lineage.QueryLineageFact;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -16,6 +15,14 @@ import java.util.Optional;
 /** PostgreSQL-backed read access to the durable lineage outbox for client-facing queries. */
 public final class JdbcLineageQueryRepository implements LineageQueryRepository {
     private static final int MAX_LIMIT = 100;
+    private static final String OWNED_TERMINALS = """
+            SELECT lineage.namespace, lineage.query_id, lineage.event_id, lineage.category, lineage.created_at_ms,
+                   audit.tenant_id, audit.user_id, lineage.payload::text AS payload
+              FROM query_lineage_outbox lineage
+              JOIN query_audit_records audit ON audit.query_id = lineage.query_id
+             WHERE lineage.namespace = ? AND audit.tenant_id = ? AND audit.user_id = ?
+               AND lineage.category = 'TERMINAL'
+            """;
     private final DataSource dataSource;
 
     public JdbcLineageQueryRepository(DataSource dataSource) {
@@ -23,81 +30,75 @@ public final class JdbcLineageQueryRepository implements LineageQueryRepository 
     }
 
     @Override
-    public Optional<QueryLineageFact> findByQueryId(String namespace, String queryId) {
-        requireNamespace(namespace);
+    public Optional<OwnedFact> findByQueryId(Scope caller, String queryId) {
         requireNonBlank(queryId, "queryId");
         return transaction(connection -> {
-            try (PreparedStatement select = connection.prepareStatement("""
-                    SELECT payload::text FROM query_lineage_outbox
-                    WHERE namespace = ? AND query_id = ? AND category = 'TERMINAL'
-                    """)) {
-                select.setString(1, namespace);
-                select.setString(2, queryId);
+            try (PreparedStatement select = connection.prepareStatement(
+                    OWNED_TERMINALS + " AND lineage.query_id = ?")) {
+                bindCaller(select, caller);
+                select.setString(4, queryId);
                 try (ResultSet rows = select.executeQuery()) {
                     if (!rows.next()) return Optional.empty();
-                    return Optional.of(QueryLineageFactSql.decode(rows.getString(1)));
+                    var selected = readTerminal(rows, caller);
+                    if (!queryId.equals(selected.fact().queryId()) || rows.next()) {
+                        throw new SQLException("Invalid terminal lineage selection");
+                    }
+                    return Optional.of(selected);
                 }
             }
         });
     }
 
     @Override
-    public List<QueryLineageFact> findBySourceDataset(String namespace, String datasetName,
-            String tenantId, String principal, int limit) {
-        return findByDatasetRole(namespace, datasetName, tenantId, principal, limit, "inputs");
+    public List<OwnedFact> findBySourceDataset(Scope caller, String datasetName, int limit) {
+        return findByDatasetRole(caller, datasetName, limit, "inputs");
     }
 
     @Override
-    public List<QueryLineageFact> findByTargetDataset(String namespace, String datasetName,
-            String tenantId, String principal, int limit) {
-        return findByDatasetRole(namespace, datasetName, tenantId, principal, limit, "outputs");
+    public List<OwnedFact> findByTargetDataset(Scope caller, String datasetName, int limit) {
+        return findByDatasetRole(caller, datasetName, limit, "outputs");
     }
 
-    private List<QueryLineageFact> findByDatasetRole(String namespace, String datasetName,
-            String tenantId, String principal, int limit, String role) {
-        requireNamespace(namespace);
+    private List<OwnedFact> findByDatasetRole(Scope caller, String datasetName, int limit, String role) {
         requireNonBlank(datasetName, "datasetName");
-        requireNonBlank(tenantId, "tenantId");
-        requireNonBlank(principal, "principal");
         if (limit <= 0 || limit > MAX_LIMIT) {
             throw new IllegalArgumentException("Lineage query limit must be within (0, " + MAX_LIMIT + "]");
         }
         return transaction(connection -> {
-            try (PreparedStatement select = connection.prepareStatement("""
-                    SELECT lineage.payload::text FROM query_lineage_outbox lineage
-                    WHERE lineage.namespace = ? AND lineage.category = 'TERMINAL'
+            try (PreparedStatement select = connection.prepareStatement(OWNED_TERMINALS + """
                       AND lineage.payload->'lineage'->? @> jsonb_build_array(jsonb_build_object('name', ?::text))
-                      AND EXISTS (
-                        SELECT 1 FROM query_audit_records audit
-                        WHERE audit.query_id = lineage.query_id AND audit.tenant_id = ? AND audit.user_id = ?)
                     ORDER BY lineage.created_at_ms DESC, lineage.event_id DESC
                     LIMIT ?
                     """)) {
-                select.setString(1, namespace);
-                select.setString(2, role);
-                select.setString(3, datasetName);
-                select.setString(4, tenantId);
-                select.setString(5, principal);
+                bindCaller(select, caller);
+                select.setString(4, role);
+                select.setString(5, datasetName);
                 select.setInt(6, limit);
                 try (ResultSet rows = select.executeQuery()) {
-                    var results = new ArrayList<QueryLineageFact>();
+                    var results = new ArrayList<OwnedFact>();
                     while (rows.next()) {
-                        results.add(QueryLineageFactSql.decode(rows.getString(1)));
+                        results.add(readTerminal(rows, caller));
                     }
-                    return results;
+                    return List.copyOf(results);
                 }
             }
         });
     }
 
-    private static void requireNamespace(String namespace) {
-        if (namespace == null || namespace.isBlank() || namespace.indexOf(0) >= 0) {
-            throw new IllegalArgumentException("Lineage query requires a valid namespace");
-        }
+    private static void bindCaller(PreparedStatement select, Scope caller) throws SQLException {
+        select.setString(1, caller.namespace());
+        select.setString(2, caller.tenantId());
+        select.setString(3, caller.principal());
+    }
+
+    private static OwnedFact readTerminal(ResultSet rows, Scope caller) throws SQLException {
+        var owner = new Scope(rows.getString("namespace"), rows.getString("tenant_id"), rows.getString("user_id"));
+        if (!caller.equals(owner)) throw new SQLException("Lineage owner mismatch");
+        return new OwnedFact(owner, QueryLineageFactSql.readRow(rows));
     }
 
     private static void requireNonBlank(String value, String name) {
-        if (value == null || value.isBlank()) {
+        if (value == null || value.isBlank() || value.indexOf(0) >= 0) {
             throw new IllegalArgumentException("Lineage query requires a non-blank " + name);
         }
     }

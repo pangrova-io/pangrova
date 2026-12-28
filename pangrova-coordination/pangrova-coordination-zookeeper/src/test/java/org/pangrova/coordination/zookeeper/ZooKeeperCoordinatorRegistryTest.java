@@ -184,9 +184,9 @@ class ZooKeeperCoordinatorRegistryTest {
     @Test
     void updateRoleThenGetLeaderFindsIt() {
         registry.register(snap("A", "STANDBY", System.currentTimeMillis()));
-        assertThat(registry.getLeader()).as("no leader while A is STANDBY").isEmpty();
+        assertThat(registry.liveLeaderRegistration("A", 1L)).as("no leader while A is STANDBY").isEmpty();
         registry.updateRole("A", "instance-A", CoordinatorRole.LEADER, 1L);
-        CoordinatorSnapshot leader = registry.getLeader().orElseThrow();
+        CoordinatorSnapshot leader = registry.liveLeaderRegistration("A", 1L).orElseThrow();
         assertThat(leader.coordinatorId()).isEqualTo("A");
         assertThat(leader.incarnation()).isEqualTo("instance-A");
     }
@@ -194,7 +194,7 @@ class ZooKeeperCoordinatorRegistryTest {
     @Test
     void getLeaderIgnoresStaleLeader() {
         registry.register(snap("A", "LEADER", System.currentTimeMillis() - 60_000)); // stale heartbeat
-        assertThat(registry.getLeader()).as("a stale LEADER is not an active leader").isEmpty();
+        assertThat(registry.liveLeaderRegistration("A", 1L)).as("a stale LEADER is not an active leader").isEmpty();
     }
 
     @Test

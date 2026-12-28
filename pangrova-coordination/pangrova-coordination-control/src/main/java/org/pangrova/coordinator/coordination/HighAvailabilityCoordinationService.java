@@ -207,7 +207,7 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
         var ownerId = process.map(ExecutionProcess::ownerId).orElse(lease.holderId());
         Optional<LeaderRegistration> observed = selected == null
                 ? process.flatMap(lookup)
-                : selected.registry().getLeader().map(member -> ignored -> Optional.of(member));
+                : selected.observe(ownerId, lease.epoch());
         if (observed.isEmpty()) return Optional.empty();
         // A process can release and reacquire the lease while the registration read is in flight.
         return election.currentLeaderEntry()

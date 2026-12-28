@@ -69,8 +69,8 @@ class CoordinatorRegistryIntegrationTest {
         assertThat(snapshot).isPresent();
         assertThat(snapshot.get().role()).isEqualTo("LEADER");
 
-        // Also verify getLeader() returns this coordinator (Req 6.6)
-        Optional<CoordinatorSnapshot> leader = registry.getLeader();
+        // Also verify currentLeaderRegistration() returns this coordinator (Req 6.6)
+        Optional<CoordinatorSnapshot> leader = haService.currentLeaderRegistration();
         assertThat(leader).isPresent();
         assertThat(leader.get().coordinatorId()).isEqualTo(COORDINATOR_ID);
         assertThat(leader.get().host()).isEqualTo(HOST);
@@ -118,7 +118,7 @@ class CoordinatorRegistryIntegrationTest {
             haService2.start("coord-2");
 
             // coord-2 should now be LEADER (lease was released by stepDown)
-            Optional<CoordinatorSnapshot> leader = registry.getLeader();
+            Optional<CoordinatorSnapshot> leader = haService2.currentLeaderRegistration();
             assertThat(leader).isPresent();
             assertThat(leader.get().coordinatorId()).isEqualTo("coord-2");
         } finally {

@@ -37,6 +37,9 @@ import java.util.Optional;
 @Internal
 public interface CoordinatorRegistry {
 
+    /** A live redirect target must have a more recent heartbeat than this bound. */
+    long LEADER_HEARTBEAT_WINDOW_MS = 30_000L;
+
     /**
      * Registers a coordinator or updates an existing registration.
      *
@@ -67,15 +70,15 @@ public interface CoordinatorRegistry {
     boolean updateRole(String coordinatorId, String incarnation, CoordinatorRole role, long epoch);
 
     /**
-     * Returns the current active leader, if one exists.
-     *
-     * <p>A coordinator is considered the active leader if its role is
-     * {@code "LEADER"} and its last heartbeat is not stale. Returns
-     * empty if no coordinator satisfies both conditions.</p>
-     *
-     * @return the leader snapshot, or empty if no active leader exists
+     * Reads only the elected holder's registration. Other fresh LEADER rows can outlive
+     * a lost term. The caller must independently confirm the control lease and process.
      */
-    Optional<CoordinatorSnapshot> getLeader();
+    default Optional<CoordinatorSnapshot> liveLeaderRegistration(String ownerId, long epoch) {
+        return getCoordinator(ownerId)
+                .filter(member -> ownerId.equals(member.coordinatorId()) && member.epoch() == epoch
+                        && CoordinatorRole.LEADER.name().equals(member.role())
+                        && member.lastHeartbeatMs() > System.currentTimeMillis() - LEADER_HEARTBEAT_WINDOW_MS);
+    }
 
     /**
      * Returns all coordinators whose last heartbeat is within the given

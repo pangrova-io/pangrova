@@ -192,8 +192,8 @@ class ClusterRegistryE2ETest extends ContainerTestBase {
                 assertThat(recovered).extracting(WorkerInfo::workerId)
                         .containsExactlyInAnyOrder("worker-1", "worker-2", "worker-3");
 
-                // getLeader returns new LEADER
-                Optional<CoordinatorSnapshot> leader = coordinatorRegistry.getLeader();
+                // The current control holder has a matching registration
+                Optional<CoordinatorSnapshot> leader = haB.currentLeaderRegistration();
                 assertThat(leader).isPresent();
                 assertThat(leader.get().coordinatorId()).isEqualTo("coordinator-b");
             } finally {

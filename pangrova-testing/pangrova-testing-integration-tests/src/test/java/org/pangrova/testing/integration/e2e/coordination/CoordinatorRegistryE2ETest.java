@@ -86,7 +86,7 @@ class CoordinatorRegistryE2ETest extends ContainerTestBase {
         try {
             ha.start("restarted");
             assertThat(activated).isTrue();
-            assertThat(registry.getLeader().orElseThrow().coordinatorId()).isEqualTo("restarted");
+            assertThat(ha.currentLeaderRegistration().orElseThrow().coordinatorId()).isEqualTo("restarted");
         } finally {
             ha.close();
         }
@@ -128,7 +128,7 @@ class CoordinatorRegistryE2ETest extends ContainerTestBase {
     class LeaderElectionRoleUpdate {
 
         @Test
-        @DisplayName("Coordinator-A starts → tryBecomeLeader → updateRole(LEADER) → getLeader() returns it")
+        @DisplayName("Coordinator-A starts → tryBecomeLeader → updateRole(LEADER) → Leader lookup returns it")
         void leaderElection_updatesRoleInRegistry() {
             CoordinationConfig config = new CoordinationConfig(LEASE_MS, HEARTBEAT_MS);
             HighAvailabilityCoordinationService ha = new HighAvailabilityCoordinationService(lease, config, new org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore());
@@ -139,7 +139,7 @@ class CoordinatorRegistryE2ETest extends ContainerTestBase {
                 // start() already attempts leader election; verify role is LEADER
                 assertThat(ha.getRole()).isEqualTo(CoordinatorRole.LEADER);
 
-                Optional<CoordinatorSnapshot> leader = registry.getLeader();
+                Optional<CoordinatorSnapshot> leader = ha.currentLeaderRegistration();
                 assertThat(leader).isPresent();
                 assertThat(leader.get().coordinatorId()).isEqualTo("coordinator-a");
                 assertThat(leader.get().host()).isEqualTo("host-a");
@@ -171,7 +171,7 @@ class CoordinatorRegistryE2ETest extends ContainerTestBase {
                 haB.start("coordinator-b");
 
                 // Exactly one should hold the active lease
-                Optional<CoordinatorSnapshot> leader = registry.getLeader();
+                Optional<CoordinatorSnapshot> leader = haB.currentLeaderRegistration();
                 assertThat(leader).isPresent();
 
                 // Both should be registered
@@ -210,8 +210,8 @@ class CoordinatorRegistryE2ETest extends ContainerTestBase {
 
             // Coordinator-A becomes leader
             haA.start("coordinator-a");
-            assertThat(registry.getLeader()).isPresent();
-            assertThat(registry.getLeader().get().coordinatorId()).isEqualTo("coordinator-a");
+            assertThat(haA.currentLeaderRegistration()).isPresent();
+            assertThat(haA.currentLeaderRegistration().get().coordinatorId()).isEqualTo("coordinator-a");
             long previousEpoch = haA.getCurrentEpoch();
 
             // Coordinator-A stops (close → unregister)
@@ -227,7 +227,7 @@ class CoordinatorRegistryE2ETest extends ContainerTestBase {
                 assertThat(haB.getRole()).isEqualTo(CoordinatorRole.LEADER);
                 assertThat(haB.getCurrentEpoch()).isGreaterThan(previousEpoch);
 
-                Optional<CoordinatorSnapshot> leader = registry.getLeader();
+                Optional<CoordinatorSnapshot> leader = haB.currentLeaderRegistration();
                 assertThat(leader).isPresent();
                 assertThat(leader.get().coordinatorId()).isEqualTo("coordinator-b");
                 assertThat(leader.get().host()).isEqualTo("host-b");
@@ -266,10 +266,8 @@ class CoordinatorRegistryE2ETest extends ContainerTestBase {
                 assertThat(snapshot).isPresent();
                 assertThat(snapshot.get().role()).isEqualTo("STANDBY");
 
-                // No active leader (getLeader checks heartbeat freshness + LEADER role)
-                // Note: getLeader() may still return coordinator-a if heartbeat is fresh
-                // but role is STANDBY, so it should be empty
-                Optional<CoordinatorSnapshot> leader = registry.getLeader();
+                // An active heartbeat alone cannot authorize a redirect after step-down.
+                Optional<CoordinatorSnapshot> leader = haA.currentLeaderRegistration();
                 assertThat(leader).isEmpty();
 
                 // Coordinator-B takes over
@@ -280,7 +278,7 @@ class CoordinatorRegistryE2ETest extends ContainerTestBase {
                     assertThat(haB.getRole()).isEqualTo(CoordinatorRole.LEADER);
                     assertThat(haB.getCurrentEpoch()).isGreaterThan(previousEpoch);
 
-                    Optional<CoordinatorSnapshot> newLeader = registry.getLeader();
+                    Optional<CoordinatorSnapshot> newLeader = haB.currentLeaderRegistration();
                     assertThat(newLeader).isPresent();
                     assertThat(newLeader.get().coordinatorId()).isEqualTo("coordinator-b");
                 } finally {
@@ -346,16 +344,19 @@ class CoordinatorRegistryE2ETest extends ContainerTestBase {
     class ClientRouting {
 
         @Test
-        @DisplayName("getLeader() returns leader's host + httpPort → verify endpoint info correct")
+        @DisplayName("Leader lookup returns leader's host + httpPort → verify endpoint info correct")
         void clientRouting_leaderEndpointCorrect() {
             CoordinationConfig config = new CoordinationConfig(LEASE_MS, HEARTBEAT_MS);
             HighAvailabilityCoordinationService ha = new HighAvailabilityCoordinationService(lease, config, new org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore());
             ha.setCoordinatorRegistry(registry, "coordinator-host.example.com", 9443);
             try {
+                long now = System.currentTimeMillis();
+                registry.register(new CoordinatorSnapshot("previous", "retired", 8081, "LEADER", 1L, now, now));
                 ha.start("coordinator-primary");
+                assertThat(registry.getCoordinator("previous").orElseThrow().role()).isEqualTo("LEADER");
 
-                // Client queries for leader endpoint
-                Optional<CoordinatorSnapshot> leader = registry.getLeader();
+                // Only the exact holder of the current lease can supply the redirect address.
+                Optional<CoordinatorSnapshot> leader = ha.currentLeaderRegistration();
                 assertThat(leader).isPresent();
 
                 // Verify the endpoint info is correct for client routing
@@ -368,6 +369,8 @@ class CoordinatorRegistryE2ETest extends ContainerTestBase {
                 // Simulate client constructing endpoint URL
                 String endpoint = "http://" + leaderSnapshot.host() + ":" + leaderSnapshot.httpPort();
                 assertThat(endpoint).isEqualTo("http://coordinator-host.example.com:9443");
+                assertThat(registry.unregister("coordinator-primary", leaderSnapshot.incarnation())).isTrue();
+                assertThat(ha.currentLeaderRegistration()).isEmpty();
             } finally {
                 ha.close();
             }

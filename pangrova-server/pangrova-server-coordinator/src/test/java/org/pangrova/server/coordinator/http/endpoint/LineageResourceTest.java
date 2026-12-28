@@ -11,8 +11,6 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.persistence.query.api.lineage.LineageQueryRepository;
 import org.pangrova.persistence.security.memory.tenant.InMemoryTenantStore;
-import org.pangrova.query.api.audit.QueryAuditRecord;
-import org.pangrova.query.api.audit.QueryAuditStore;
 import org.pangrova.query.api.lineage.QueryLineageFact;
 import org.pangrova.query.api.lineage.QueryLineageMetadata;
 import org.pangrova.security.api.enums.TenantRole;
@@ -38,29 +36,34 @@ class LineageResourceTest {
     private static final String QUERY_ID = "query-1";
 
     private final QueryLineageFact fact = new QueryLineageFact(NAMESPACE, QUERY_ID,
-            LineageEventType.COMPLETE, 1_700_000_000_000L, "SELECT 1", null, QueryLineageMetadata.empty());
-    private final FakeAuditStore audits = new FakeAuditStore();
+            LineageEventType.COMPLETE, 1_700_000_000_000L, "SELECT 1", null,
+            new QueryLineageMetadata(List.of(dataset("source"), dataset("ds")), List.of(dataset("target"))));
+
+    private final InMemoryTenantStore memberships = new InMemoryTenantStore();
     private LineageResource resource;
     private FakeRepository repository;
 
+    private static QueryLineageMetadata.Dataset dataset(String name) {
+        return new QueryLineageMetadata.Dataset(NAMESPACE, name, List.of(), null);
+    }
+
     @BeforeEach
     void setUp() {
-        var store = new InMemoryTenantStore();
         var quota = new ResourceQuota(1L << 30, 16, 100, 60_000, 1L << 30, 100, 1L << 40, 1L << 40);
-        store.createTenant(new Tenant(TENANT, "Tenant A", TenantStatus.ACTIVE, quota,
+        memberships.createTenant(new Tenant(TENANT, "Tenant A", TenantStatus.ACTIVE, quota,
                 List.of(), List.of(), null, java.util.Map.of(), Instant.EPOCH, "test"));
-        store.createTenant(new Tenant(OTHER_TENANT, "Tenant B", TenantStatus.ACTIVE, quota,
+        memberships.createTenant(new Tenant(OTHER_TENANT, "Tenant B", TenantStatus.ACTIVE, quota,
                 List.of(), List.of(), null, java.util.Map.of(), Instant.EPOCH, "test"));
-        store.addUserToTenant(TENANT, "alice", TenantRole.MEMBER);
-        store.addUserToTenant(TENANT, "bob", TenantRole.MEMBER);
-        store.addUserToTenant(OTHER_TENANT, "carol", TenantRole.MEMBER);
+        memberships.addUserToTenant(TENANT, "alice", TenantRole.MEMBER);
+        memberships.addUserToTenant(TENANT, "bob", TenantRole.MEMBER);
+        memberships.addUserToTenant(OTHER_TENANT, "carol", TenantRole.MEMBER);
         repository = new FakeRepository(fact);
-        resource = new LineageResource(repository, audits, () -> new TenantResolver(store), NAMESPACE);
+        resource = new LineageResource(repository, () -> new TenantResolver(memberships), NAMESPACE);
     }
 
     @Test
     void ownerReadsItsOwnLineage() {
-        audits.record(QUERY_ID, "alice", TENANT);
+        repository.record(QUERY_ID, "alice", TENANT);
 
         assertThat(resource.findByQueryId(QUERY_ID, caller("alice")).getStatus()).isEqualTo(200);
         assertThat(resource.findBySourceDataset("ds", 20, caller("alice")).getStatus()).isEqualTo(200);
@@ -69,14 +72,14 @@ class LineageResourceTest {
 
     @Test
     void tenantResolverBindingIsResolvedPerRequestNotCapturedAtConstruction() {
-        audits.record(QUERY_ID, "alice", TENANT);
+        repository.record(QUERY_ID, "alice", TENANT);
         var store = new InMemoryTenantStore();
         var quota = new ResourceQuota(1L << 30, 16, 100, 60_000, 1L << 30, 100, 1L << 40, 1L << 40);
         store.createTenant(new Tenant(TENANT, "Tenant A", TenantStatus.ACTIVE, quota,
                 List.of(), List.of(), null, java.util.Map.of(), Instant.EPOCH, "test"));
         store.addUserToTenant(TENANT, "alice", TenantRole.MEMBER);
         final TenantResolver[] installed = new TenantResolver[1];
-        var lazy = new LineageResource(new FakeRepository(fact), audits, () -> installed[0], NAMESPACE);
+        var lazy = new LineageResource(repository, () -> installed[0], NAMESPACE);
 
         assertThatThrownBy(() -> lazy.findByQueryId(QUERY_ID, caller("alice")))
                 .isInstanceOf(ForbiddenException.class)
@@ -87,14 +90,41 @@ class LineageResourceTest {
     }
 
     @Test
+    void tenantRevokedDuringTheReadBlocksPublication() {
+        repository.record(QUERY_ID, "alice", TENANT);
+        repository.beforeReply = () -> memberships.removeUserFromTenant(TENANT, "alice");
+        assertThatThrownBy(() -> resource.findByQueryId(QUERY_ID, caller("alice")))
+                .isInstanceOf(ForbiddenException.class);
+    }
+
+    @Test
+    void returnedFactMustMatchTheRequestedQueryAndDatasetRole() {
+        repository.record(QUERY_ID, "alice", TENANT);
+        assertThatThrownBy(() -> resource.findByQueryId("wrong-id", caller("alice")))
+                .isInstanceOf(NotFoundException.class);
+        assertThat(repository.latestScope).isEqualTo(new LineageQueryRepository.Scope(NAMESPACE, TENANT, "alice"));
+        assertThat(listSize(resource.findBySourceDataset("target", 2, caller("alice")))).isZero();
+        assertThat(listSize(resource.findByTargetDataset("source", 2, caller("alice")))).isZero();
+        assertThat(listSize(resource.findByTargetDataset("target", 2, caller("alice")))).isOne();
+    }
+
+    @Test
+    void datasetRevocationDuringReadDeniesTheEntirePage() {
+        repository.record(QUERY_ID, "alice", TENANT);
+        repository.beforeReply = () -> memberships.addUserToTenant(OTHER_TENANT, "alice", TenantRole.MEMBER);
+        assertThatThrownBy(() -> resource.findBySourceDataset("source", 2, caller("alice")))
+                .isInstanceOf(ForbiddenException.class);
+    }
+
+    @Test
     void suspendedTenantIsDeniedEvenForItsOwnLineage() {
-        audits.record(QUERY_ID, "alice", TENANT);
+        repository.record(QUERY_ID, "alice", TENANT);
         var suspended = new InMemoryTenantStore();
         var quota = new ResourceQuota(1L << 30, 16, 100, 60_000, 1L << 30, 100, 1L << 40, 1L << 40);
         suspended.createTenant(new Tenant(TENANT, "Tenant A", TenantStatus.SUSPENDED, quota,
                 List.of(), List.of(), null, java.util.Map.of(), Instant.EPOCH, "test"));
         suspended.addUserToTenant(TENANT, "alice", TenantRole.MEMBER);
-        var denied = new LineageResource(new FakeRepository(fact), audits,
+        var denied = new LineageResource(repository,
                 () -> new TenantResolver(suspended), NAMESPACE);
 
         assertThatThrownBy(() -> denied.findByQueryId(QUERY_ID, caller("alice")))
@@ -106,7 +136,7 @@ class LineageResourceTest {
 
     @Test
     void anotherPrincipalInTheSameTenantCannotReadTheLineage() {
-        audits.record(QUERY_ID, "alice", TENANT);
+        repository.record(QUERY_ID, "alice", TENANT);
 
         assertThatThrownBy(() -> resource.findByQueryId(QUERY_ID, caller("bob")))
                 .isInstanceOf(NotFoundException.class);
@@ -117,7 +147,7 @@ class LineageResourceTest {
     @Test
     void ownerInAnotherTenantCannotReadTheLineage() {
         // The durable record is owned by tenant A; carol now resolves to tenant B.
-        audits.record(QUERY_ID, "carol", TENANT);
+        repository.record(QUERY_ID, "carol", TENANT);
 
         assertThatThrownBy(() -> resource.findByQueryId(QUERY_ID, caller("carol")))
                 .isInstanceOf(NotFoundException.class);
@@ -126,7 +156,7 @@ class LineageResourceTest {
 
     @Test
     void datasetLookupsPassResolvedTenantAndPrincipalBeforeApplyingTheLimit() {
-        audits.record(QUERY_ID, "alice", TENANT);
+        repository.record(QUERY_ID, "alice", TENANT);
         assertThat(listSize(resource.findBySourceDataset("source", 1, caller("alice")))).isOne();
         assertThat(repository.latestLookup).isEqualTo(new Lookup("source", TENANT, "alice", 1));
         assertThat(listSize(resource.findByTargetDataset("target", 2, caller("carol")))).isZero();
@@ -135,7 +165,7 @@ class LineageResourceTest {
 
     @Test
     void missingLineageCarriesTheCallerSuppliedIdentifierAsPlainText() {
-        audits.record(QUERY_ID, "alice", TENANT);
+        repository.record(QUERY_ID, "alice", TENANT);
         var hostile = "q\"},{\"error\":\"injected";
 
         assertThatThrownBy(() -> resource.findByQueryId(hostile, caller("alice")))
@@ -145,7 +175,7 @@ class LineageResourceTest {
 
     @Test
     void unmappedCallerIsDenied() {
-        audits.record(QUERY_ID, "mallory", TENANT);
+        repository.record(QUERY_ID, "mallory", TENANT);
 
         assertThatThrownBy(() -> resource.findByQueryId(QUERY_ID, caller("mallory")))
                 .isInstanceOf(ForbiddenException.class)
@@ -156,7 +186,7 @@ class LineageResourceTest {
 
     @Test
     void everyRejectionRendersAsTheFlatCoordinatorErrorBody() {
-        audits.record(QUERY_ID, "alice", TENANT);
+        repository.record(QUERY_ID, "alice", TENANT);
         var mapper = new CoordinatorExceptionMapper();
 
         var missing = assertThrows(NotFoundException.class,
@@ -185,7 +215,7 @@ class LineageResourceTest {
 
     @Test
     void missingRequiredParametersAreRejectedBeforeAnyRead() {
-        audits.record(QUERY_ID, "alice", TENANT);
+        repository.record(QUERY_ID, "alice", TENANT);
 
         assertThatThrownBy(() -> resource.findByQueryId(" ", caller("alice")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessage("query_id is required");
@@ -197,7 +227,6 @@ class LineageResourceTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessage("dataset is required");
     }
 
-    @SuppressWarnings("unchecked")
     private static int listSize(Response response) {
         assertThat(response.getStatus()).isEqualTo(200);
         return ((LineageResource.LineageListResponse) response.getEntity()).results().size();
@@ -232,52 +261,39 @@ class LineageResourceTest {
     private static final class FakeRepository implements LineageQueryRepository {
         private final QueryLineageFact fact;
         private Lookup latestLookup;
+        private Scope latestScope;
+        private OwnedFact row;
+        private Runnable beforeReply = () -> {};
 
         FakeRepository(QueryLineageFact fact) {
             this.fact = fact;
         }
 
-        @Override
-        public Optional<QueryLineageFact> findByQueryId(String namespace, String queryId) {
-            return fact.queryId().equals(queryId) ? Optional.of(fact) : Optional.empty();
-        }
-
-        @Override
-        public List<QueryLineageFact> findBySourceDataset(String namespace, String datasetName,
-                String tenantId, String principal, int limit) {
-            latestLookup = new Lookup(datasetName, tenantId, principal, limit);
-            return List.of(fact);
-        }
-
-        @Override
-        public List<QueryLineageFact> findByTargetDataset(String namespace, String datasetName,
-                String tenantId, String principal, int limit) {
-            latestLookup = new Lookup(datasetName, tenantId, principal, limit);
-            return List.of(fact);
-        }
-    }
-
-    private static final class FakeAuditStore implements QueryAuditStore {
-        private final java.util.Map<String, QueryAuditRecord> records = new java.util.HashMap<>();
-
         void record(String queryId, String principal, String tenantId) {
-            records.put(principal + '\0' + queryId, QueryAuditRecord.terminal(queryId, principal,
-                    "SELECT 1", tenantId, 0, null, 0, Instant.EPOCH, true));
+            assertThat(queryId).isEqualTo(fact.queryId());
+            row = new OwnedFact(new Scope(NAMESPACE, tenantId, principal), fact);
         }
 
         @Override
-        public void save(QueryAuditRecord record) {
-            throw new UnsupportedOperationException();
+        public Optional<OwnedFact> findByQueryId(Scope caller, String queryId) {
+            latestScope = caller;
+            beforeReply.run();
+            // Deliberately return the recorded owner even for another caller.
+            return Optional.ofNullable(row);
         }
 
         @Override
-        public Optional<QueryAuditRecord> findById(String queryId, String principal) {
-            return Optional.ofNullable(records.get(principal + '\0' + queryId));
+        public List<OwnedFact> findBySourceDataset(Scope caller, String datasetName, int limit) {
+            latestLookup = new Lookup(datasetName, caller.tenantId(), caller.principal(), limit);
+            beforeReply.run();
+            return List.of(row);
         }
 
         @Override
-        public long deleteOlderThan(int retentionDays) {
-            return 0;
+        public List<OwnedFact> findByTargetDataset(Scope caller, String datasetName, int limit) {
+            latestLookup = new Lookup(datasetName, caller.tenantId(), caller.principal(), limit);
+            beforeReply.run();
+            return List.of(row);
         }
     }
 }

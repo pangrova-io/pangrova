@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Objects;
+import java.util.Optional;
 
 /** Registers one control-plane endpoint only when HA owns its membership. */
 record CoordinatorRegistryClient(CoordinatorRegistry registry, String host, int httpPort) {
@@ -15,6 +16,16 @@ record CoordinatorRegistryClient(CoordinatorRegistry registry, String host, int 
     CoordinatorRegistryClient {
         Objects.requireNonNull(registry, "registry");
         Objects.requireNonNull(host, "host");
+    }
+
+    /** Reconfirm the observed process and endpoint after the second control lease read. */
+    Optional<HighAvailabilityCoordinationService.LeaderRegistration> observe(String ownerId, long epoch) {
+        return registry.liveLeaderRegistration(ownerId, epoch)
+                .map(first -> confirmed -> confirmed != epoch ? Optional.empty()
+                        : registry.liveLeaderRegistration(ownerId, epoch)
+                        .filter(current -> Objects.equals(first.incarnation(), current.incarnation())
+                                && first.registeredAtMs() == current.registeredAtMs()
+                                && first.host().equals(current.host()) && first.httpPort() == current.httpPort()));
     }
 
     void register(String coordinatorId, String incarnation, long epoch) {

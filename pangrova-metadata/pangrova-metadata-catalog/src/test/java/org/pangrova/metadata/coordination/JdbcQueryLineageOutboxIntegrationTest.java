@@ -50,6 +50,20 @@ class JdbcQueryLineageOutboxIntegrationTest {
     }
 
     @Test
+    void corruptedOrderingCannotBeReplayedClaimedOrAcknowledged() throws Exception {
+        QueryLineageFact start = fact("q-order", LineageEventType.START, 1000);
+        outbox.append(start);
+        var delivery = outbox.claim(start.namespace(), Duration.ofSeconds(5)).orElseThrow();
+        sql("UPDATE query_lineage_outbox SET created_at_ms = 9 WHERE query_id = 'q-order'");
+        assertThatThrownBy(() -> outbox.append(start)).hasRootCauseInstanceOf(java.sql.SQLException.class);
+        assertThatThrownBy(() -> outbox.acknowledge(delivery)).hasRootCauseInstanceOf(java.sql.SQLException.class);
+        sql("UPDATE query_lineage_outbox SET lease_until = NULL WHERE query_id = 'q-order'");
+        assertThatThrownBy(() -> outbox.claim(start.namespace(), Duration.ofSeconds(5)))
+                .hasRootCauseInstanceOf(java.sql.SQLException.class);
+        assertThat(outbox.pendingCount()).isOne();
+    }
+
+    @Test
     void conflictingLogicalIdentityNeverOverwritesTheFrozenFact() {
         QueryLineageFact original = fact("q-conflict", LineageEventType.COMPLETE, 2000);
         outbox.append(original);

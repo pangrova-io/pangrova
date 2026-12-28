@@ -18,6 +18,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 /** Exact typed reconciliation used by both the query journal transaction and the outbox producer. */
@@ -84,6 +85,22 @@ public final class QueryLineageFactSql {
         }
     }
 
+    /** A stored fact must agree with every physical identity and ordering field used to select it. */
+    static QueryLineageFact readRow(ResultSet row) throws SQLException {
+        var fact = decode(row.getString("payload"));
+        if (!fact.namespace().equals(row.getString("namespace")) || !fact.queryId().equals(row.getString("query_id"))
+                || !category(fact).equals(row.getString("category"))
+                || !fact.eventId().equals(row.getObject("event_id", UUID.class))
+                || fact.timestampMs() != row.getLong("created_at_ms")) {
+            throw new SQLException("Durable lineage row identity differs from its frozen payload");
+        }
+        return fact;
+    }
+
+    private static String category(QueryLineageFact fact) {
+        return fact.phase() == LineageEventType.START ? "START" : "TERMINAL";
+    }
+
     /** Caller owns the transaction, including rollback and final commit. */
     public static void append(Connection connection, QueryLineageFact fact) throws SQLException {
         String payload = encode(fact);
@@ -95,18 +112,20 @@ public final class QueryLineageFactSql {
             insert.setObject(1, fact.eventId());
             insert.setString(2, fact.namespace());
             insert.setString(3, fact.queryId());
-            insert.setString(4, fact.phase() == LineageEventType.START ? "START" : "TERMINAL");
+            insert.setString(4, category(fact));
             insert.setString(5, payload);
             insert.setLong(6, fact.timestampMs());
             if (insert.executeUpdate() == 1) {
                 return;
             }
         }
-        try (PreparedStatement select = connection.prepareStatement(
-                "SELECT payload::text FROM query_lineage_outbox WHERE event_id = ?")) {
+        try (PreparedStatement select = connection.prepareStatement("""
+                SELECT namespace, query_id, category, event_id, created_at_ms, payload::text AS payload
+                FROM query_lineage_outbox WHERE event_id = ?
+                """)) {
             select.setObject(1, fact.eventId());
             try (ResultSet rows = select.executeQuery()) {
-                if (!rows.next() || !fact.equals(decode(rows.getString(1))) || rows.next()) {
+                if (!rows.next() || !fact.equals(readRow(rows)) || rows.next()) {
                     throw new LineagePayloadConflictException(fact.eventId());
                 }
             }

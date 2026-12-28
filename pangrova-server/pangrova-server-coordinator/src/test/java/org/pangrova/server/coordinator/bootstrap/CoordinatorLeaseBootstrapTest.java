@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.utility.DockerImageName;
 
 import java.time.Duration;
 import java.util.HashMap;
@@ -33,6 +35,34 @@ class CoordinatorLeaseBootstrapTest {
             if (value == null) System.clearProperty(key);
             else System.setProperty(key, value);
         });
+    }
+
+    @Test
+    void quorumLeaseAndMembershipUseTheAssembledCoordinatorClasspath() throws Exception {
+        try (var quorum = new GenericContainer<>(DockerImageName.parse("zookeeper:3.8.4"))
+                .withExposedPorts(2181)) {
+            quorum.start();
+            System.setProperty(BACKEND, "zookeeper");
+            System.setProperty(CONNECT, quorum.getHost() + ":" + quorum.getMappedPort(2181));
+            try (var first = CoordinatorLeaseBootstrap.resolve(null);
+                    var second = CoordinatorLeaseBootstrap.resolve(null)) {
+                String key = "coordinator_leader";
+                var ttl = Duration.ofSeconds(30);
+                var original = first.lease().tryAcquire(key, "one", ttl).orElseThrow();
+                assertThat(second.lease().tryAcquire(key, "two", ttl)).isEmpty();
+                long now = System.currentTimeMillis();
+                first.registry().register(new org.pangrova.coordination.api.membership.CoordinatorSnapshot(
+                        "one", "host", 8080, "LEADER", original.epoch(), now, now, -1, "process"));
+                assertThat(first.registry().heartbeat("one", "process")).isTrue();
+                assertThat(second.registry().liveLeaderRegistration("one", original.epoch())).isPresent();
+                assertThat(first.lease().release(key, "one", original.epoch())).isTrue();
+                var next = second.lease().tryAcquire(key, "two", ttl).orElseThrow();
+                assertThat(next.epoch()).isGreaterThan(original.epoch());
+                assertThat(first.lease().release(key, "one", original.epoch())).isFalse();
+                assertThat(first.registry().unregister("one", "process")).isTrue();
+                assertThat(second.lease().release(key, "two", next.epoch())).isTrue();
+            }
+        }
     }
 
     @Test

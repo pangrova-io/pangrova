@@ -43,6 +43,16 @@ This evidence shares the receipt's size and retention limits. The JSON
 profile exposes the existing audit fields only. Dataset search and external
 lineage delivery still require the governance repository and outbox.
 
+The governance repository reads each terminal fact and its audit owner
+in one statement. It selects the deployment namespace, active tenant and
+authenticated principal before decoding a query payload or applying a
+dataset page limit. The repository verifies the query ID, namespace,
+category, event ID and original timestamp against the stored payload.
+The Coordinator checks the selected owner and requested query or dataset
+role, then rechecks current tenant membership before returning results.
+Missing ownership hides a fact. A mismatched durable identity fails the
+read and also prevents delivery of that row.
+
 Terminal inputs/outputs supplement admission metadata, as permitted by the OpenLineage
 object model. Dataset and column identifiers remain structured even when they contain
 dots. Existing direct, transformed and aggregate derivation categories are preserved;

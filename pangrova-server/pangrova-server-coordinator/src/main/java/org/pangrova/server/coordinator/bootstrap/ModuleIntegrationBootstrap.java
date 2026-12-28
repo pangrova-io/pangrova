@@ -279,7 +279,6 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         String lineageNamespace = System.getProperty("pangrova.lineage.namespace", "pangrova");
         lineageResource = new org.pangrova.server.coordinator.http.endpoint.LineageResource(
                 new org.pangrova.persistence.query.postgresql.lineage.JdbcLineageQueryRepository(dataSource),
-                new org.pangrova.persistence.query.postgresql.audit.JdbcQueryAuditStore(dataSource),
                 () -> tenantResolver, lineageNamespace);
         AlertChannelRegistry channelRegistry = new AlertChannelRegistry();
         channelRegistry.register(new LogAlertChannel());

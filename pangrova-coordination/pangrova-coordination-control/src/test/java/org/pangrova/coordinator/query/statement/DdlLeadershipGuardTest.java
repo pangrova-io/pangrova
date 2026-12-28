@@ -202,7 +202,8 @@ class DdlLeadershipGuardTest {
         var original = lease.currentHolder("coordinator_leader").orElseThrow();
         assertThat(lease.release(original.leaseKey(), LEADER_ID, original.epoch())).isTrue();
         assertThat(lease.tryAcquire(original.leaseKey(), "replacement", java.time.Duration.ofSeconds(30))).isPresent();
-        assertThat(registry.getLeader().orElseThrow().coordinatorId()).isEqualTo(LEADER_ID);
+        assertThat(registry.liveLeaderRegistration(LEADER_ID, original.epoch()).orElseThrow().coordinatorId())
+                .isEqualTo(LEADER_ID);
 
         var guard = new DdlLeadershipGuard(standbyService, STANDBY_ID);
         assertThatThrownBy(() -> guard.requireLeaderForDdl(createTableStatement()))

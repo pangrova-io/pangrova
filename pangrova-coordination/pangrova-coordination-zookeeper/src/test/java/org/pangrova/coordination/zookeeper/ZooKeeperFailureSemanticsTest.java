@@ -59,7 +59,7 @@ class ZooKeeperFailureSemanticsTest {
                 () -> registry.updateRole("node", null, CoordinatorRole.LEADER, 1L),
                 () -> registry.updateLastProcessedInvalidationId("node", null, 20),
                 () -> registry.unregister("node", null), () -> registry.getCoordinator("node"),
-                () -> registry.getLeader(), () -> registry.getAllCoordinators(TTL),
+                () -> registry.liveLeaderRegistration("node", 1L), () -> registry.getAllCoordinators(TTL),
                 () -> registry.expireStale(TTL), () -> lease.tryAcquire("key", "node", TTL),
                 () -> lease.tryRenew("key", "node", epoch, TTL),
                 () -> lease.release("key", "node", epoch), () -> lease.currentHolder("key"));
