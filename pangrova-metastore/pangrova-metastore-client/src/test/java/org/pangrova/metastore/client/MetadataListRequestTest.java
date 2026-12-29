@@ -24,4 +24,15 @@ class MetadataListRequestTest {
         assertThrows(IllegalArgumentException.class, () -> MetadataListRequest.streamDefinitions(
                 new MetadataReadSchema("streaming", "stream-definitions", 2), scope, Optional.empty()));
     }
+
+    @Test
+    void materializationRequestKeepsTheVersionedSchemaAndCompleteResultContract() {
+        var schema = new MetadataReadSchema("materialization", "publications", 1);
+        var scope = new MaterializationAuthorityClient.Scope("tenant", "reader", 1, 0);
+        MetadataListRequest<MaterializationAuthorityClient.Result, RuntimeException> request =
+                MetadataListRequest.materializationPublications(schema, scope);
+        assertEquals(schema, request.schema());
+        assertThrows(IllegalArgumentException.class, () -> MetadataListRequest.materializationPublications(
+                new MetadataReadSchema("materialization", "publications", 2), scope));
+    }
 }

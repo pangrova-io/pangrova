@@ -5,6 +5,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.materialization.MaterializationDeclarations;
+import org.pangrova.materialization.api.domain.MaterializationDeclaration;
 import org.pangrova.materialization.api.domain.MaterializationDeclaration.Generation;
 import org.pangrova.materialization.api.domain.MaterializationDeclaration.Status;
 import org.pangrova.materialization.api.domain.MaterializationId;
@@ -20,6 +21,7 @@ import org.pangrova.metastore.client.MaterializationDefinitionClient.Control;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Draft;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Intent;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Operation;
+import org.pangrova.metastore.client.MetadataListRequest;
 import org.pangrova.metastore.client.SourceObjectTransfer;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Query;
@@ -134,7 +136,9 @@ final class MetaMaterializationSession {
 
     private Observation directory() {
         requireCurrent();
-        var result = access.runtime().materializationAuthority().publications(scope, deadline, access.workflow());
+        var result = access.runtime().metadataReadScope().readList(
+                MetadataListRequest.materializationPublications(MaterializationDeclaration.READ_SCHEMA, scope),
+                deadline, access.workflow());
         if (!(result instanceof Observation observed)) throw denied();
         requireCurrent();
         return observed;

@@ -66,7 +66,7 @@ artifacts:
     moduleName: org.pangrova.materialization.api
     packageRoots: [org.pangrova.materialization.api, org.pangrova.persistence.materialization.api]
     exports: [org.pangrova.materialization.api, org.pangrova.persistence.materialization.api]
-    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-connector-api]
+    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-connector-api, pangrova-metastore-api]
     forbiddenImports: [pangrova-materialization-lifecycle, pangrova-materialization-strategies-builtin, pangrova-metastore-materialization-postgresql, pangrova-planner, pangrova-metadata-catalog, pangrova-coordination-control, pangrova-worker]
     providers: {}
 

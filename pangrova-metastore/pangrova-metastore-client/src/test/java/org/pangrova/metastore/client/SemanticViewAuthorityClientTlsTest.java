@@ -18,7 +18,11 @@ import org.pangrova.metastore.api.MetadataReadSchema;
 import org.pangrova.metastore.client.SemanticViewAuthorityClient.Observation;
 import org.pangrova.metastore.client.SemanticViewAuthorityClient.Scope;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.MaterializationDeclaration;
+import org.pangrova.protocol.meta.v1.MaterializationDirectory;
 import org.pangrova.protocol.meta.v1.RaftLogId;
+import org.pangrova.protocol.meta.v1.ReadMaterializationPublicationsRequest;
+import org.pangrova.protocol.meta.v1.ReadMaterializationPublicationsResponse;
 import org.pangrova.protocol.meta.v1.ReadSemanticViewRequest;
 import org.pangrova.protocol.meta.v1.ReadSemanticViewResponse;
 import org.pangrova.protocol.meta.v1.ReadStreamDefinitionsRequest;
@@ -254,6 +258,48 @@ final class SemanticViewAuthorityClientTlsTest {
         }
     }
 
+    @Test
+    void registeredMaterializationListKeepsCompleteDirectoryAndUnavailableResult() throws Exception {
+        try (var f = new Fixture()) {
+            var selected = SelectedMetaScope.bind(f.client, MetaWireCodec.encodeRoute(ROUTE));
+            var schema = new MetadataReadSchema("materialization", "publications", 1);
+            var scope = new MaterializationAuthorityClient.Scope("acme", "alice", 7, 0);
+            var request = MetadataListRequest.materializationPublications(schema, scope);
+            var deadline = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(15));
+            var empty = assertInstanceOf(MaterializationAuthorityClient.Observation.class,
+                    selected.readList(request, deadline, workflow(deadline)));
+            assertEquals(List.of(), empty.heads());
+            assertEquals(List.of(), empty.declarations());
+            assertEquals(5, empty.revision());
+
+            var head = MaterializationAuthorityClientTest.head();
+            var declaration = MaterializationDeclaration.newBuilder()
+                    .setCatalog(head.getCatalog()).setCatalogIncarnation(head.getCatalogIncarnation())
+                    .setCatalogRevision(2).setSchema(head.getSchema()).setName("next_view")
+                    .setIncarnation(ByteString.copyFrom(java.nio.ByteBuffer.allocate(16).putLong(7).putLong(9).array()))
+                    .setEpoch(1).setDynamicTable(true).setSuspended(false)
+                    .setCreatedAt(head.getPublishedAt()).setUpdatedAt(head.getPublishedAt())
+                    .setCanonicalDefinitionRef(head.getCanonicalPublicationRef()).addAllSources(head.getSourcesList())
+                    .build();
+            f.service.materializationDirectory = directory -> directory.addRows(head).addDeclarations(declaration);
+            var observed = assertInstanceOf(MaterializationAuthorityClient.Observation.class,
+                    selected.readList(request, deadline, workflow(deadline)));
+            assertEquals(5, observed.revision());
+            assertEquals(1, observed.heads().size());
+            assertEquals(new java.util.UUID(1, 2), observed.heads().get(0).generation());
+            assertEquals("exact-version", observed.heads().get(0).publication().versionId());
+            assertEquals("35".repeat(32), observed.heads().get(0).contentSha256());
+            assertEquals(1, observed.declarations().size());
+            assertEquals(new java.util.UUID(7, 9), observed.declarations().get(0).incarnation());
+            assertEquals("exact-version", observed.declarations().get(0).original().versionId());
+
+            f.service.materializationUnavailable = true;
+            var unavailable = assertInstanceOf(MaterializationAuthorityClient.Unavailable.class,
+                    selected.readList(request, deadline, workflow(deadline)));
+            assertEquals(SourceAuthorityUnavailable.Reason.UNAVAILABLE, unavailable.reason());
+        }
+    }
+
     private static void dataLoss(Runnable action) {
         assertEquals(Status.Code.DATA_LOSS,
                 assertThrows(StatusRuntimeException.class, action::run).getStatus().getCode());
@@ -290,6 +336,30 @@ final class SemanticViewAuthorityClientTlsTest {
         volatile ReadStreamDefinitionsRequest lastStream;
         volatile List<StreamDefinitionRecord> streamRows = List.of();
         volatile boolean streamUnavailable;
+        volatile Consumer<MaterializationDirectory.Builder> materializationDirectory = directory -> {};
+        volatile boolean materializationUnavailable;
+
+        @Override
+        public void readMaterializationPublications(ReadMaterializationPublicationsRequest request,
+                StreamObserver<ReadMaterializationPublicationsResponse> out) {
+            var now = Instant.now();
+            var result = ReadMaterializationPublicationsResponse.newBuilder();
+            if (materializationUnavailable) {
+                result.setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                        .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE));
+            } else {
+                var directory = MaterializationDirectory.newBuilder().setRoute(request.getRoute())
+                        .setApplied(RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(8))
+                        .setObservedAt(MetaWireCodec.encodeInstant(now.minusMillis(1)))
+                        .setObservationExpiresAt(MetaWireCodec.encodeInstant(now.plusSeconds(3)))
+                        .setTenant(request.getTenant()).setPrincipal(request.getPrincipal())
+                        .setAuthorizationRevision(request.getExpectedAuthorizationRevision()).setPublicationRevision(5);
+                materializationDirectory.accept(directory);
+                result.setObservation(directory);
+            }
+            out.onNext(result.build());
+            out.onCompleted();
+        }
 
         @Override
         public void readStreamDefinitions(ReadStreamDefinitionsRequest request, StreamObserver<ReadStreamDefinitionsResponse> out) {

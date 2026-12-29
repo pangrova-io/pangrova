@@ -157,7 +157,7 @@ public final class MaterializationAuthorityClient {
     }
 
     /** Both visible heads and every dependency are checked under the statement's exact authorization revision. */
-    public Result publications(Scope scope, Instant deadline, MetaCallDeadline workflow) {
+    Result publications(Scope scope, Instant deadline, MetaCallDeadline workflow) {
         workflow.limit(deadline);
         var request = ReadMaterializationPublicationsRequest.newBuilder().setRoute(route)
                 .setTenant(scope.tenant()).setPrincipal(scope.principal())

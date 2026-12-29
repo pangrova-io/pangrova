@@ -1964,11 +1964,13 @@ artifacts:
       pangrova-common: compile
       pangrova-connector-api: compile
       pangrova-execution-api: compile
+      pangrova-metastore-api: compile
     imports:
       main:
         - pangrova-common
         - pangrova-connector-api
         - pangrova-execution-api
+        - pangrova-metastore-api
       test:
         - pangrova-connector-api
         - pangrova-execution-api

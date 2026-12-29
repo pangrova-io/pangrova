@@ -20,6 +20,7 @@ import org.pangrova.filesystem.s3.object.VersionedTestBucket;
 import org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.materialization.CoordinatorExecutionFence;
+import org.pangrova.materialization.api.domain.MaterializationDeclaration;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.metastore.api.MetaRoute;
@@ -30,6 +31,7 @@ import org.pangrova.metastore.client.ExecutionOwnerClient;
 import org.pangrova.metastore.client.MaterializationAuthorityClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.MetaClient;
+import org.pangrova.metastore.client.MetadataListRequest;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalState;
 import org.pangrova.metastore.client.SelectedMetaScope;
@@ -161,7 +163,7 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
             }
         };
         var catalog = SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(source));
-        verifyPublicationDirectory(catalog.materializationAuthority());
+        verifyPublicationDirectory(catalog);
         var sessions = catalog.on(issuer).sourceIssuerAuthority();
         var reader = route.on(issuer).queryJournalAuthority();
         var storage = route.on(provider).queryJournalAuthority();
@@ -366,11 +368,13 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
                 OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
-    private static void verifyPublicationDirectory(MaterializationAuthorityClient client) {
+    private static void verifyPublicationDirectory(SelectedMetaScope client) {
         var end = MetaCallDeadline.absoluteAfter(LIMIT);
         var workflow = MetaCallDeadline.start(end, LIMIT);
         var original = new MaterializationAuthorityClient.Scope(TENANT, USER, 1, 0);
-        var result = client.publications(original, end, workflow);
+        var result = client.readList(
+                MetadataListRequest.materializationPublications(MaterializationDeclaration.READ_SCHEMA, original),
+                end, workflow);
         var empty = assertInstanceOf(MaterializationAuthorityClient.Observation.class, result, result::toString);
         assertEquals(0, empty.revision());
         assertTrue(empty.heads().isEmpty());
@@ -379,7 +383,8 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
                 new MaterializationAuthorityClient.Scope(TENANT, USER, 1, 1),
                 new MaterializationAuthorityClient.Scope("tenant-b", USER, 1, 0))) {
             assertInstanceOf(MaterializationAuthorityClient.Unavailable.class,
-                    client.publications(denied, end, workflow));
+                    client.readList(MetadataListRequest.materializationPublications(
+                            MaterializationDeclaration.READ_SCHEMA, denied), end, workflow));
         }
         System.out.println("PASS publication directory distinguishes an empty tenant from stale ACL, future or foreign");
     }

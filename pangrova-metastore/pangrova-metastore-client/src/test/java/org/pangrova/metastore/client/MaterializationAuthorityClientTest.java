@@ -111,7 +111,7 @@ final class MaterializationAuthorityClientTest {
         return ByteString.copyFrom(java.nio.ByteBuffer.allocate(16).putLong(most).putLong(least).array());
     }
 
-    private static MaterializationHead head() throws Exception {
+    static MaterializationHead head() throws Exception {
         var original = new ExactObjectRevision(StorageType.S3, "77".repeat(32), "private/publication",
                 "exact-version", 128);
         var buffer = new ByteArrayOutputStream();

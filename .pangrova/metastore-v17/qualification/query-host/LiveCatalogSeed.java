@@ -12,6 +12,7 @@ import org.pangrova.connector.api.enums.WarehouseRoute;
 import org.pangrova.connector.iceberg.IcebergConnectorFactory;
 import org.pangrova.connector.iceberg.LiveQualityTable;
 import org.pangrova.filesystem.s3.object.VersionedTestBucket;
+import org.pangrova.materialization.api.domain.MaterializationDeclaration;
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.QualityWrite;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
@@ -473,8 +474,10 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             var target = new org.pangrova.metastore.client.MaterializationAuthorityClient.Scope(
                     "tenant-a", "lake-owner", verified.observation().authorizationRevision(), 0);
             verified.requireLive();
-            var client = coordinator.materializationAuthority(source);
-            var result = client.publications(target, end, MetaCallDeadline.start(end, LIMIT));
+            var client = SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(source));
+            var request = MetadataListRequest.materializationPublications(
+                    MaterializationDeclaration.READ_SCHEMA, target);
+            var result = client.readList(request, end, MetaCallDeadline.start(end, LIMIT));
             var seen = org.junit.jupiter.api.Assertions.assertInstanceOf(
                     org.pangrova.metastore.client.MaterializationAuthorityClient.Observation.class, result);
             assertTrue(seen.heads().isEmpty());
@@ -488,7 +491,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             end = MetaCallDeadline.absoluteAfter(LIMIT);
             assertEquals(new org.pangrova.metastore.client.MaterializationAuthorityClient.Unavailable(
                     org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason.PERMISSION_DENIED),
-                    client.publications(target, end, MetaCallDeadline.start(end, LIMIT)));
+                    client.readList(request, end, MetaCallDeadline.start(end, LIMIT)));
             System.out.println("PASS materialization ownership and enrollment revocation, no published generation");
             return;
         }

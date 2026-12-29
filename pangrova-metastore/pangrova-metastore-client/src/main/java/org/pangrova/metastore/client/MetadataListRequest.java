@@ -19,6 +19,9 @@ public abstract sealed class MetadataListRequest<R, E extends Exception> {
 
     private static final MetadataReadSchema STREAM_DEFINITIONS = new MetadataReadSchema("streaming", "stream-definitions", 1);
 
+    private static final MetadataReadSchema MATERIALIZATION_PUBLICATIONS =
+            new MetadataReadSchema("materialization", "publications", 1);
+
     private final MetadataReadSchema schema;
 
     private MetadataListRequest(MetadataReadSchema schema) {
@@ -81,6 +84,31 @@ public abstract sealed class MetadataListRequest<R, E extends Exception> {
         List<StreamDefinitionClient.Definition> execute(
                 MetaClient client, MetaRoute route, Instant deadline, MetaCallDeadline workflow) throws IOException {
             return client.streamDefinitions(route).read(scope, name, deadline, workflow);
+        }
+    }
+
+    /** Complete bounded directory of current materialization publications and declarations. */
+    public static MetadataListRequest<MaterializationAuthorityClient.Result, RuntimeException> materializationPublications(
+            MetadataReadSchema schema, MaterializationAuthorityClient.Scope scope) {
+        if (!MATERIALIZATION_PUBLICATIONS.equals(schema)) {
+            throw new IllegalArgumentException("Unsupported materialization publications read schema");
+        }
+        return new MaterializationPublications(schema, scope);
+    }
+
+    private static final class MaterializationPublications
+            extends MetadataListRequest<MaterializationAuthorityClient.Result, RuntimeException> {
+        private final MaterializationAuthorityClient.Scope scope;
+
+        private MaterializationPublications(MetadataReadSchema schema, MaterializationAuthorityClient.Scope scope) {
+            super(schema);
+            this.scope = scope;
+        }
+
+        @Override
+        MaterializationAuthorityClient.Result execute(
+                MetaClient client, MetaRoute route, Instant deadline, MetaCallDeadline workflow) {
+            return client.materializationAuthority(route).publications(scope, deadline, workflow);
         }
     }
 }

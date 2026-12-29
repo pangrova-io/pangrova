@@ -6,6 +6,7 @@ import org.pangrova.materialization.api.enums.RefreshMode;
 import org.pangrova.materialization.api.enums.ScheduleState;
 import org.pangrova.materialization.api.enums.SecurityMode;
 import org.pangrova.materialization.api.identity.StrategyId;
+import org.pangrova.metastore.api.MetadataReadSchema;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -21,6 +22,9 @@ import java.util.UUID;
  */
 public record MaterializationDeclaration(MaterializationId id, MaterializationKind kind,
         UUID incarnation, String principal, Duration lag, RefreshMode mode, Optional<StrategyId> strategy) {
+
+    /** Current materialization directory, including publication heads and declaration observations. */
+    public static final MetadataReadSchema READ_SCHEMA = new MetadataReadSchema("materialization", "publications", 1);
 
     /** The observed published generation, not a read pin or execution authority. */
     public record Generation(UUID id, Instant publishedAt) {
