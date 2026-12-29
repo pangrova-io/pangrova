@@ -27,11 +27,16 @@ class MetaCdcPartitionVectorTest {
         var enrollment = StreamEnrollment.parseFrom(enrollment().toByteArray());
         var progress = StreamCommitProgress.parseFrom(progress(14, 25).toByteArray());
         var vector = MetaCdcPartitionVector.from(Optional.of(enrollment), Optional.of(progress));
-        assertThat(vector.initialOffsets().get(FIRST).getNext()).isEqualTo(10);
-        assertThat(vector.initialOffsets().get(SECOND).getNext()).isEqualTo(20);
-        assertThat(vector.nextOffsets()).isEqualTo(Map.of(FIRST, 14L, SECOND, 25L));
+        assertThat(vector.originalRows().get(FIRST).getNext()).isEqualTo(10);
+        assertThat(vector.originalRows().get(SECOND).getNext()).isEqualTo(20);
+        assertThat(vector.checkpoint().source()).contains(
+                new org.pangrova.common.cdc.CdcSourceIncarnation("kafka", "events-source"));
+        assertThat(vector.checkpoint().initialPositions().get(FIRST).nextOffset()).isEqualTo(10);
+        assertThat(MetaCdcPartitionVector.forObservedSource("kafka", observed(60, 60).inventory(),
+                Optional.of(enrollment), Optional.of(progress)).checkpoint()).isEqualTo(vector.checkpoint());
+        assertThat(vector.checkpoint().nextOffsets()).isEqualTo(Map.of(FIRST, 14L, SECOND, 25L));
 
-        var window = CdcTaskPlanner.planRanges(observed(60, 60), vector.nextOffsets(),
+        var window = CdcTaskPlanner.planRanges(observed(60, 60), vector.checkpoint().nextOffsets(),
                 8, 4, 3, 2, Optional.empty());
         assertThat(window.groups()).containsExactly(
                 List.of(new CdcTaskRange(TOPIC, 0, 14, 18), new CdcTaskRange(TOPIC, 0, 18, 22)),
@@ -39,14 +44,14 @@ class MetaCdcPartitionVectorTest {
         assertThat(window.starts()).isEqualTo(Map.of(FIRST, 14L, SECOND, 25L));
         assertThat(window.ends()).isEqualTo(Map.of(FIRST, 22L, SECOND, 29L));
         assertThat(window.lastSelected()).contains(SECOND);
-        assertThat(vector.nextOffsets()).isEqualTo(Map.of(FIRST, 14L, SECOND, 25L));
+        assertThat(vector.checkpoint().nextOffsets()).isEqualTo(Map.of(FIRST, 14L, SECOND, 25L));
     }
 
     @Test
     void preservesInitialPositionsAndIdleVectorWithoutInventingProgress() {
         var vector = MetaCdcPartitionVector.from(Optional.of(enrollment()), Optional.empty());
-        assertThat(vector.nextOffsets()).isEqualTo(Map.of(FIRST, 10L, SECOND, 20L));
-        var window = CdcTaskPlanner.planRanges(observed(10, 20), vector.nextOffsets(),
+        assertThat(vector.checkpoint().nextOffsets()).isEqualTo(Map.of(FIRST, 10L, SECOND, 20L));
+        var window = CdcTaskPlanner.planRanges(observed(10, 20), vector.checkpoint().nextOffsets(),
                 8, 4, 3, 2, Optional.empty());
         assertThat(window.groups()).isEmpty();
         assertThat(window.starts()).isEmpty();
@@ -58,12 +63,12 @@ class MetaCdcPartitionVectorTest {
     void partialCommittedProgressKeepsTheUnchangedPartitionAtItsOriginalPosition() {
         var progress = StreamCommitProgress.newBuilder().addPoints(point(0, 14)).build();
         var vector = MetaCdcPartitionVector.from(Optional.of(enrollment()), Optional.of(progress));
-        assertThat(vector.nextOffsets()).isEqualTo(Map.of(FIRST, 14L, SECOND, 20L));
-        var window = CdcTaskPlanner.planRanges(observed(14, 23), vector.nextOffsets(),
+        assertThat(vector.checkpoint().nextOffsets()).isEqualTo(Map.of(FIRST, 14L, SECOND, 20L));
+        var window = CdcTaskPlanner.planRanges(observed(14, 23), vector.checkpoint().nextOffsets(),
                 8, 4, 3, 2, Optional.empty());
         assertThat(window.groups()).containsExactly(List.of(new CdcTaskRange(TOPIC, 1, 20, 23)));
         assertThat(window.ends()).isEqualTo(Map.of(SECOND, 23L));
-        assertThat(vector.initialOffsets().get(FIRST).getNext()).isEqualTo(10);
+        assertThat(vector.originalRows().get(FIRST).getNext()).isEqualTo(10);
     }
 
     @Test
@@ -79,8 +84,20 @@ class MetaCdcPartitionVectorTest {
                 List.of(new CdcSourceInventory.PartitionExtent(TOPIC, 0, 0, 60),
                         new CdcSourceInventory.PartitionExtent(TOPIC, 1, 0, 60),
                         new CdcSourceInventory.PartitionExtent(TOPIC, 2, 0, 60))));
-        assertThatThrownBy(() -> CdcTaskPlanner.planRanges(source, vector.nextOffsets(),
+        assertThatThrownBy(() -> CdcTaskPlanner.planRanges(source, vector.checkpoint().nextOffsets(),
                 8, 4, 3, 2, Optional.empty()))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void logicalCheckpointRequiresMatchingPartitionKeysAndAnExactSource() {
+        var vector = MetaCdcPartitionVector.from(Optional.of(enrollment()), Optional.empty());
+        var checkpoint = vector.checkpoint();
+        assertThatThrownBy(() -> new org.pangrova.streaming.api.checkpoint.CdcSourceCheckpoint(
+                checkpoint.source(), checkpoint.initialPositions(), Map.of(FIRST, 10L)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> new org.pangrova.streaming.api.checkpoint.CdcSourceCheckpoint(
+                Optional.empty(), checkpoint.initialPositions(), checkpoint.nextOffsets()))
                 .isInstanceOf(IllegalStateException.class);
     }
 
@@ -91,7 +108,7 @@ class MetaCdcPartitionVectorTest {
 
     private static StreamInitialOffset initial(int partition, long next) {
         return StreamInitialOffset.newBuilder().setTopic(TOPIC).setPartition(partition)
-                .setBegin(0).setEnd(60).setOrigin(1).setNext(next).build();
+                .setBegin(0).setEnd(60).setOrigin(3).setNext(next).build();
     }
 
     private static StreamCommitProgress progress(long first, long second) {

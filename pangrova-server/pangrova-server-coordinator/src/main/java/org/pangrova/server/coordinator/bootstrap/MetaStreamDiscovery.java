@@ -143,13 +143,9 @@ final class MetaStreamDiscovery implements AutoCloseable {
             Optional<org.pangrova.protocol.meta.v1.StreamCommitProgress> progress, Runnable requireCurrent) {
         var source = SourceOffsets.observe(reader);
         var inventory = source.inventory();
-        if (!provider.equals(inventory.provider()) || prior.filter(row -> !provider.equals(row.getProvider())
-                || !inventory.incarnation().equals(row.getIncarnation())).isPresent()) {
-            throw new IllegalStateException("CDC physical source changed");
-        }
-        var vector = MetaCdcPartitionVector.from(prior, progress);
-        var starts = new HashMap<>(vector.nextOffsets());
-        var offsets = new HashMap<>(vector.initialOffsets());
+        var vector = MetaCdcPartitionVector.forObservedSource(provider, inventory, prior, progress);
+        var starts = new HashMap<>(vector.checkpoint().nextOffsets());
+        var offsets = new HashMap<>(vector.originalRows());
         var observation = JournaledCdcRuntime.selectInitialPositions(reader, source, starts, requireCurrent);
         observation.positions().forEach((key, position) -> {
             int origin = switch (position.origin()) {

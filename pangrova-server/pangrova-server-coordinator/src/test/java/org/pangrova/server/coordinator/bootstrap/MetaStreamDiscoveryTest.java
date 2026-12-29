@@ -48,6 +48,26 @@ class MetaStreamDiscoveryTest {
     }
 
     @Test
+    void physicalSourceMismatchPrecedesDecodingTheCommittedPositions() {
+        var reader = new Source();
+        var row = MetaStreamDiscovery.observe(reader, "kafka", Optional.empty(), Optional.empty(), () -> {});
+        var originalIncarnation = reader.incarnation;
+        var invalidProgress = org.pangrova.protocol.meta.v1.StreamCommitProgress.newBuilder()
+                .addPoints(org.pangrova.protocol.meta.v1.StreamPartitionProgress.newBuilder()
+                        .setTopic("orders").setPartition(1).setNext(12)).build();
+
+        reader.incarnation = "different-source";
+        assertThatThrownBy(() -> MetaStreamDiscovery.observe(reader, "kafka", Optional.of(row),
+                Optional.of(invalidProgress), () -> {}))
+                .isInstanceOf(IllegalStateException.class).hasMessage("CDC physical source changed");
+
+        reader.incarnation = originalIncarnation;
+        assertThatThrownBy(() -> MetaStreamDiscovery.observe(reader, "kafka", Optional.of(row),
+                Optional.of(invalidProgress), () -> {}))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Invalid CDC committed checkpoint");
+    }
+
+    @Test
     void sourceReplacementAndLeadershipLossAbortBeforePublication() {
         var reader = new Source();
         reader.replace = true;
