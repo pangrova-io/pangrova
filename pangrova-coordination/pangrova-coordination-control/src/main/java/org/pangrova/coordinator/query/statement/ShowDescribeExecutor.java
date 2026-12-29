@@ -12,6 +12,7 @@ import org.pangrova.metadata.resolution.ConnectorTableLookup;
 import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority;
+import org.pangrova.metadata.api.catalog.CatalogRootNames;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogAccess;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogProjection;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
@@ -518,16 +519,8 @@ public final class ShowDescribeExecutor {
     /** Use one current ACL observation and the selected projection without opening connector handles. */
     public static List<TypedRow> executeShowCatalogs(QuerySession context, CatalogMetadataAuthority authority,
             CatalogProjection projection) {
-        var access = requireAccess(context, authority);
-        var names = access.visibleCatalogNames();
-        var visible = names.stream().map(name -> access.catalog(name)
-                .filter(snapshot -> name.equals(snapshot.name()))
-                .orElseThrow(() -> new CatalogBackendException(
-                        "Meta catalog roster changed during metadata read: " + name))).toList();
-        projection.requireCurrent(context.tenantId(), visible);
-        var rows = catalogRows(names);
-        access.requireLive();
-        return rows;
+        return CatalogRootNames.readProjected(requireAccess(context, authority), projection, context.tenantId(),
+                ShowDescribeExecutor::catalogRows);
     }
 
     private static List<TypedRow> catalogRows(List<String> names) {

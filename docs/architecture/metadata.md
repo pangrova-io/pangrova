@@ -2141,7 +2141,10 @@ The remote catalog response must match the installed verified
 provider, type, state, deployment use and allowed tenants), so a stale baseline
 projection fails closed instead of serving stale visibility. An unavailable,
 denied, expired or malformed Meta authority fails the metadata query without a
-PostgreSQL/JDBC grant lookup or local catalog fallback. `DESCRIBE TABLE` and
+PostgreSQL/JDBC grant lookup or local catalog fallback. The root catalog name
+reader supplies the ordered, selected roster independently of SQL row
+serialization; `SHOW CATALOGS` consumes that same ordinary data source. This
+does not activate the public REST catalog endpoint in Meta mode. `DESCRIBE TABLE` and
 table-control listings also recheck the Meta visibility decision while their
 existing configured authority continues to evaluate row/column policies and
 other SQL objects. REST catalog DDL, DML and row/column policy evaluation remain
