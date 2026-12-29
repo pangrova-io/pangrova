@@ -115,7 +115,9 @@ JAVA_TOOL_OPTIONS="-Dpangrova.e2e.ai.image-id=$IMAGE_ID" \
 The launcher owns a fresh Testcontainers deployment and advertises its exact model binding
 through the production Worker. The signed roster grants `lake-owner` management and use of
 `local_all_minilm` only. HTTP submissions check authentication, tenant membership, duplicate
-creation and a stale ALTER. DROP requires a current grant even when the name is absent. Without
+creation and a stale ALTER. A real `AI_EMBED` query must return all 384 coordinates of the
+direct Ollama reference vector over Flight. Replaying the HTTP key must leave a single provider
+call, one embedding window and a distinct literal SELECT window. DROP requires a current grant even when the name is absent. Without
 a durable proof of the generated-column dependencies, authorized DROP must reject the operation.
 The second Coordinator reads the surviving model over Flight after the Rust restart.
 

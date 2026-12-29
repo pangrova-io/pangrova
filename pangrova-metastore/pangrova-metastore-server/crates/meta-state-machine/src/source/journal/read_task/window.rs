@@ -9,17 +9,25 @@ use meta_protocol::task::window::{
 
 pub(super) enum Issued {
     TableFree(u64),
+    Embedding(u64),
     Iceberg(u64),
+    ExternalLance(u64),
     Insert(u64),
     Quality(u64, meta_protocol::task::window::QualityReadStage),
 }
 impl Issued {
     pub(super) fn new(revision: u64, approval: &ReadTaskApproval) -> Self {
+        if approval.embedding.is_some() {
+            return Self::Embedding(revision);
+        }
         if approval.insert.is_some() {
             return Self::Insert(revision);
         }
         if let Some(q) = &approval.quality {
             return Self::Quality(revision, q.stage);
+        }
+        if approval.external_lance.is_some() {
+            return Self::ExternalLance(revision);
         }
         match &approval.iceberg {
             Some(_) => Self::Iceberg(revision),
@@ -28,8 +36,10 @@ impl Issued {
     }
     fn binding(self) -> (u64, &'static [u8]) {
         match self {
+            Self::Embedding(r) => (r, b"embedding-output/v1"),
             Self::TableFree(r) => (r, b"table-free-output/v1"),
             Self::Insert(r) => (r, b"iceberg-insert-output/v1"),
+            Self::ExternalLance(r) => (r, b"external-lance-read-output/v1"),
             Self::Iceberg(r) => (r, b"iceberg-read-output/v1"),
             Self::Quality(r, stage) => (r, stage.window()),
         }

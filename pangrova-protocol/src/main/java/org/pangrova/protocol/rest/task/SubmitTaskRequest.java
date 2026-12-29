@@ -30,7 +30,10 @@ public final class SubmitTaskRequest {
     public static final int MAX_HTTP_BODY_BYTES = 128 * 1024 * 1024;
 
     /** A reserved prefix outside the length range of a framed table-free tenant. */
+    public static final ByteString EXTERNAL_LANCE_READ_PREFIX =
+            ByteString.copyFrom(new byte[] {(byte) 0xff, 'L', 'X', 'R'});
     public static final ByteString ICEBERG_READ_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'C', 'E'});
+    public static final ByteString EMBEDDING_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'E', 'M', 'B'});
     public static final ByteString QUALITY_READ_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'Q', 'U', 'A'});
     public static final ByteString ICEBERG_WRITE_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'W', 'R'});
     private static final int SHA256_BYTES = 32;
@@ -77,8 +80,15 @@ public final class SubmitTaskRequest {
         var iceberg = envelope.getIcebergReadApproval();
         var quality = envelope.getQualityReadApproval();
         var write = envelope.getIcebergWriteApproval();
-        if (approval.startsWith(ICEBERG_READ_PREFIX) || approval.startsWith(QUALITY_READ_PREFIX)
-                || approval.startsWith(ICEBERG_WRITE_PREFIX)
+        var embedding = envelope.getEmbeddingApproval();
+        var external = envelope.getExternalLanceReadApproval();
+        if (approval.startsWith(EMBEDDING_PREFIX)
+                || !embedding.isEmpty() && (!approval.isEmpty() || !iceberg.isEmpty() || !quality.isEmpty()
+                        || !write.isEmpty() || !external.isEmpty() || !embedding.startsWith(EMBEDDING_PREFIX))
+                || approval.startsWith(ICEBERG_READ_PREFIX) || approval.startsWith(QUALITY_READ_PREFIX)
+                || approval.startsWith(ICEBERG_WRITE_PREFIX) || approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)
+                || !external.isEmpty() && (!approval.isEmpty() || !iceberg.isEmpty() || !quality.isEmpty()
+                        || !write.isEmpty() || !external.startsWith(EXTERNAL_LANCE_READ_PREFIX))
                 || !write.isEmpty() && (!approval.isEmpty() || !iceberg.isEmpty() || !quality.isEmpty()
                         || !write.startsWith(ICEBERG_WRITE_PREFIX))
                 || !quality.isEmpty() && (!approval.isEmpty() || !iceberg.isEmpty()
@@ -86,9 +96,11 @@ public final class SubmitTaskRequest {
                 || !iceberg.isEmpty() && (!approval.isEmpty() || !iceberg.startsWith(ICEBERG_READ_PREFIX))) {
             throw new IllegalArgumentException("Conflicting task admission purposes");
         }
+        if (!embedding.isEmpty()) approval = embedding;
         if (!iceberg.isEmpty()) approval = iceberg;
         if (!quality.isEmpty()) approval = quality;
         if (!write.isEmpty()) approval = write;
+        if (!external.isEmpty()) approval = external;
         if (!approval.isEmpty()) {
             if (!envelope.hasTask()) throw new IllegalArgumentException("Approval requires an ordinary task");
             requireApprovalPurpose(envelope.getTask(), approval);
@@ -167,6 +179,11 @@ public final class SubmitTaskRequest {
             }
             return;
         }
+        if (approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)
+                != task.getSplitsList().stream().anyMatch(
+                        org.pangrova.protocol.catalog.ExternalLanceReadQualification::isCandidate)) {
+            throw new IllegalArgumentException("Changed external Lance approval purpose");
+        }
         if (approval.size() > MAX_READ_APPROVAL_BYTES
                 || task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ) {
             throw new IllegalArgumentException("Invalid task read approval");
@@ -184,8 +201,12 @@ public final class SubmitTaskRequest {
             requireApprovalPurpose(taskRequest, approval);
             if (approval.startsWith(ICEBERG_WRITE_PREFIX)) {
                 envelope.setIcebergWriteApproval(approval);
+            } else if (approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)) {
+                envelope.setExternalLanceReadApproval(approval);
             } else if (approval.startsWith(ICEBERG_READ_PREFIX)) {
                 envelope.setIcebergReadApproval(approval);
+            } else if (approval.startsWith(EMBEDDING_PREFIX)) {
+                envelope.setEmbeddingApproval(approval);
             } else if (approval.startsWith(QUALITY_READ_PREFIX)) {
                 envelope.setQualityReadApproval(approval);
             } else {

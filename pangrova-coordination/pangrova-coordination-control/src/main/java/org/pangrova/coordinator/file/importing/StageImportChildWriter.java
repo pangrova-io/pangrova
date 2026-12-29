@@ -9,10 +9,8 @@ import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.persistence.query.api.state.QueryStateJournal;
-import org.pangrova.query.api.journal.QueryAcceptance;
+import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
-import org.pangrova.query.api.journal.QueryStateJournalReader;
 import org.pangrova.query.api.lifecycle.AcceptedQueryControl;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.StageImportWritePermit;
@@ -23,22 +21,25 @@ import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.BiFunction;
 
 /** Uses normal query admission and exact durable write evidence, never query success alone. */
 public final class StageImportChildWriter implements StageImportJobService.ChildWriter {
     private final AcceptedQueryControl queries;
-    private final QueryStateJournalReader queryJournal;
-    private final BiFunction<String, String, Optional<QueryAcceptance>> acceptance;
+    private final ChildHistory history;
     private final WriteCommitJournal writes;
     private final ExecutionTraceContextFactory traces;
 
+    /** An empty result requires confirmed absence of both the original query and its acceptance key. */
+    @FunctionalInterface
+    public interface ChildHistory {
+        Optional<QueryState> observe(String tenant, String childId, QueryAcceptanceRequest request);
+    }
+
     /** Binds normal query admission and durable journals. */
-    public StageImportChildWriter(AcceptedQueryControl queries, QueryStateJournal queryJournal,
+    public StageImportChildWriter(AcceptedQueryControl queries, ChildHistory history,
                                   WriteCommitJournal writes, ExecutionTraceContextFactory traces) {
         this.queries = Objects.requireNonNull(queries);
-        this.queryJournal = Objects.requireNonNull(queryJournal);
-        this.acceptance = queryJournal::findAcceptance;
+        this.history = Objects.requireNonNull(history);
         this.writes = Objects.requireNonNull(writes);
         this.traces = Objects.requireNonNull(traces);
     }
@@ -75,18 +76,13 @@ public final class StageImportChildWriter implements StageImportJobService.Child
     private StageImportChildObservation submitOriginal(StageImportManifest manifest, StageImportRows.Plan plan,
             UserIdentity actor, StageImportWritePermit permit, boolean allowSubmission) {
         String childId = plan.childExecutionId();
-        String key = StageImportRows.idempotencyKeyDigest(manifest.importId());
-        String fingerprint = StageImportRows.requestFingerprint(manifest, plan);
-        var prior = acceptance.apply(actor.principal(), key);
-        if (prior.isPresent()) {
-            var accepted = prior.orElseThrow();
-            if (!childId.equals(accepted.receipt().queryId()) || !fingerprint.equals(accepted.requestFingerprint())) {
-                throw denied();
-            }
+        if (!manifest.principal().equals(actor.principal())) throw denied();
+        var request = original(manifest, childId, plan.sqlSha256(), plan.rowManifestSha256());
+        if (history.observe(manifest.tenantId(), childId, request).isPresent()) {
             return StageImportChildObservation.ACCEPTED;
         }
-        // A journalled child without its exact acceptance is an indeterminate state, never a new SQL submission.
-        if (queryJournal.latestQueryEvent(childId).isPresent() || writes.getReceipt(childId).isPresent()
+        // A durable write or a running candidate also prevents submitting a second child.
+        if (writes.getReceipt(childId).isPresent()
                 || writes.getEntry(childId).isPresent() || queries.getQueryState(childId).isPresent()
                 || !allowSubmission) return StageImportChildObservation.UNRESOLVED;
         var session = new QuerySession(childId, Map.of(), actor, manifest.tenantId(), Optional.empty(),
@@ -96,8 +92,7 @@ public final class StageImportChildWriter implements StageImportJobService.Child
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty())
                 .withStageImportWrite(permit);
         // The normal durable acceptance path owns duplicate/unknown response reconciliation.
-        queries.submitQuery(childId, plan.sql(), session, new QueryAcceptanceRequest(actor.principal(), key,
-                fingerprint));
+        queries.submitQuery(childId, plan.sql(), session, request);
         return StageImportChildObservation.SUBMITTED;
     }
 
@@ -127,11 +122,22 @@ public final class StageImportChildWriter implements StageImportJobService.Child
     }
 
     @Override
-    public boolean terminalFailure(StageImportStore.StageWriteIntent binding) {
+    public boolean terminalFailure(StageImportManifest manifest, StageImportStore.StageWriteIntent binding) {
         String id = binding.childExecutionId();
-        return writes.getReceipt(id).filter(receipt -> receipt.state() == WriteCommitState.ABORTED).isPresent()
-                || queryJournal.latestQueryEvent(id).filter(event ->
-                        "FAILED".equals(event.state()) || "CANCELLED".equals(event.state())).isPresent();
+        var request = original(manifest, id, binding.sqlSha256(), binding.rowManifestSha256());
+        var status = history.observe(manifest.tenantId(), id, request);
+        return status.filter(state -> state == QueryState.FAILED || state == QueryState.CANCELLED).isPresent()
+                || writes.getReceipt(id).filter(receipt -> receipt.queryId().equals(id)
+                        && receipt.tenantId().equals(manifest.tenantId())
+                        && receipt.state() == WriteCommitState.ABORTED).isPresent();
+    }
+
+    private static QueryAcceptanceRequest original(StageImportManifest manifest, String childId,
+            String sqlSha256, String rowManifestSha256) {
+        if (!StageImportRows.childExecutionId(manifest.importId()).equals(childId)) throw denied();
+        return new QueryAcceptanceRequest(manifest.principal(),
+                StageImportRows.idempotencyKeyDigest(manifest.importId()),
+                StageImportRows.requestFingerprint(manifest, sqlSha256, rowManifestSha256));
     }
 
     private static AccessDeniedException denied() {

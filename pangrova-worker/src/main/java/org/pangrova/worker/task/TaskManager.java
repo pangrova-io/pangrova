@@ -374,6 +374,12 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         var task = request.taskRequest();
         var approval = request.taskApproval();
         TaskAdmissionProof proof;
+        if (task.getSplitsList().stream().anyMatch(
+                org.pangrova.protocol.catalog.ExternalLanceReadQualification::isCandidate)
+                != approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "External Lance needs its exclusive Meta approval");
+        }
         if (approval.isEmpty()) {
             var seal = CanonicalTaskAdmissionSeals.create(task);
             CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
@@ -389,6 +395,15 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyWorkerExecutionIdentity(task.getAttempt());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = writes.verifyIcebergWrite(seal, approval);
+        } else if (approval.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.Embedding reads) || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Embedding calls require their own Meta task authority");
+            }
+            var seal = org.pangrova.protocol.catalog.EmbeddingTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = reads.verifyEmbedding(seal, approval);
         } else if (approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
             if (!(authority instanceof TaskAdmissionAuthority.Quality reads) || request.copySourceRead() != null) {
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
@@ -398,6 +413,16 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyWorkerExecutionIdentity(task.getAttempt());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = reads.verifyQuality(seal, approval);
+        } else if (approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.ExternalLance reads)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "External Lance requires the independent registration authority");
+            }
+            var seal = org.pangrova.protocol.catalog.ExternalLanceReadQualification.requireApproval(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = reads.verifyExternalLance(seal, approval);
         } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)) {
             if (!(authority instanceof TaskAdmissionAuthority.Iceberg reads) || request.copySourceRead() != null) {
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,

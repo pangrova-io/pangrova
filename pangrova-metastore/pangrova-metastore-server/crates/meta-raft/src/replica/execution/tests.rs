@@ -2357,6 +2357,7 @@ enum JournalScenario {
     Paimon,
     Iceberg,
     Privilege(bool),
+    External,
     Embedding,
     SecurityAudit,
     TenantAdmin,
@@ -2658,6 +2659,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             | JournalScenario::Paimon
             | JournalScenario::Iceberg
             | JournalScenario::Privilege(_)
+            | JournalScenario::External
             | JournalScenario::TenantAdmin
             | JournalScenario::Semantic
             | JournalScenario::Maintenance => MIN_EXECUTION_RECEIPTS + 80,
@@ -2671,7 +2673,10 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             SourceFixture::ManagedCatalog("iceberg")
         } else if matches!(scenario, JournalScenario::Embedding) {
             SourceFixture::Embedding
-        } else if matches!(scenario, JournalScenario::Privilege(_)) {
+        } else if matches!(
+            scenario,
+            JournalScenario::Privilege(_) | JournalScenario::External
+        ) {
             SourceFixture::Privilege
         } else if matches!(scenario, JournalScenario::TenantAdmin) {
             SourceFixture::TenantAdmin
@@ -2878,7 +2883,10 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         "actual-paimon"
     } else if matches!(scenario, JournalScenario::Iceberg) {
         "actual-iceberg"
-    } else if matches!(scenario, JournalScenario::Privilege(_)) {
+    } else if matches!(
+        scenario,
+        JournalScenario::Privilege(_) | JournalScenario::External
+    ) {
         "actual-privilege"
     } else if matches!(scenario, JournalScenario::TenantAdmin) {
         "actual-grant-member"
@@ -3001,6 +3009,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
                     | JournalScenario::Paimon
                     | JournalScenario::Iceberg
                     | JournalScenario::Privilege(_)
+                    | JournalScenario::External
                     | JournalScenario::TenantAdmin
                     | JournalScenario::Parent
             ) {
@@ -3385,6 +3394,25 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             ))
             .await;
         }
+        return;
+    }
+    if matches!(scenario, JournalScenario::External) {
+        let foreground = ddl::Foreground {
+            db: &db,
+            route: &source,
+            issuer: &issuer,
+            journal_actor: actor,
+        };
+        Box::pin(privilege::external::exercise(
+            &mut sm,
+            &mut f,
+            foreground,
+            owner,
+            admission,
+            member,
+            apply_limits,
+        ))
+        .await;
         return;
     }
     if let JournalScenario::Privilege(profile) = scenario {

@@ -160,6 +160,18 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 System.out.println("PASS SQL quality identity matches exact native Iceberg metadata UUID");
             }
             if (qualityWorker) verifyMeasurement(Path.of(args[0]), frames, scheduled);
+            else if (LiveMetaQueryHost.EMBEDDING) {
+                var versions = frames.versions();
+                assertEquals(4, versions.size());
+                var windows = new java.util.ArrayList<String>();
+                for (var roster : versions.stream().filter(it -> it.objectKey().contains("/roster/")).toList()) {
+                    String prefix = roster.objectKey().split("/roster/")[0] + "/";
+                    var pair = versions.stream().filter(it -> it.objectKey().startsWith(prefix)).toList();
+                    windows.add(verifyTaskWindow(Path.of(args[0]), frames, pair, null, false));
+                }
+                org.assertj.core.api.Assertions.assertThat(windows).containsExactlyInAnyOrder(
+                        "table-free-output/v1", "embedding-output/v1");
+            }
             else if (remote) verifyTaskWindow(Path.of(args[0]), frames, frames.versions(), fault, unresolved);
             if (stream) {
                 var definitions = frames.versions();
@@ -363,7 +375,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
             boolean semantic = routes.semantic();
             // SHOW and SET always publish two pairs. The third is ALTER, a Native read or the no-capacity failure.
-            int expected = LiveMetaQueryHost.EMBEDDING ? 20 : tableCreate ? 12 : 6;
+            int expected = LiveMetaQueryHost.EMBEDDING ? 22 : tableCreate ? 12 : 6;
             int total = routes.write().enabled() ? 4 + 2 * routes.write().journalPairs()
                     : LiveMetaQueryHost.INDEX ? 14 : routes.quality() ? (LiveMetaQueryHost.LANCE_QUALITY ? 18 : process == null ? 22 : scheduled ? 22 : 24) : LiveMetaQueryHost.STREAM ? 14 : semantic ? 16 : expected;
             assertEquals(total, original.size());

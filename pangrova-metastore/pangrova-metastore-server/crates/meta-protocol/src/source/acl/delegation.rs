@@ -15,6 +15,8 @@ pub struct Delegations {
     pub tenant: String,
     pub role: String,
     pub issued: Vec<OriginalGrant>,
+    /// Exact grants made after registration. The digest includes every original page.
+    pub external_reads: BTreeMap<u64, ([u8; 16], [u8; 32])>,
     pub profiles: BTreeMap<u64, [u8; 16]>,
     pub overrides: BTreeMap<u64, Override>,
 }
@@ -36,6 +38,7 @@ impl Delegations {
             role: role.into(),
             issued: Vec::new(),
             profiles: BTreeMap::new(),
+            external_reads: BTreeMap::new(),
             overrides: BTreeMap::new(),
         }
     }
@@ -103,6 +106,31 @@ impl Delegations {
                 Override::AddOption => 3,
             });
         }
+        if !self.external_reads.is_empty() {
+            if self.external_reads.len() > self.issued.len() {
+                return Err(CodecError::Bounds);
+            }
+            p.push(11);
+            p.extend((self.external_reads.len() as u16).to_be_bytes());
+            for (id, (registration, digest)) in &self.external_reads {
+                let i = self
+                    .issued
+                    .binary_search_by_key(id, |g| g.id)
+                    .map_err(|_| CodecError::Inconsistent)?;
+                let grant = &self.issued[i];
+                if *registration == [0; 16]
+                    || *digest == [0; 32]
+                    || grant.object_type != "TABLE"
+                    || grant.column.is_some()
+                    || !matches!(grant.privilege.as_str(), "SELECT" | "ALL")
+                {
+                    return Err(CodecError::Inconsistent);
+                }
+                p.extend(id.to_be_bytes());
+                p.extend(registration);
+                p.extend(digest);
+            }
+        }
         Ok(())
     }
 
@@ -142,6 +170,27 @@ impl Delegations {
                 return Err(CodecError::NonCanonical);
             }
             row.overrides.insert(id, value);
+        }
+        if !r.rest.is_empty() {
+            if r.u8()? != 11 {
+                return Err(CodecError::Kind);
+            }
+            let count = r.u16()? as usize;
+            if count == 0 || count > row.issued.len() {
+                return Err(CodecError::Bounds);
+            }
+            for _ in 0..count {
+                let id = r.u64()?;
+                let registration = r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?;
+                let digest = r.take(32)?.try_into().map_err(|_| CodecError::Truncated)?;
+                if row
+                    .external_reads
+                    .insert(id, (registration, digest))
+                    .is_some()
+                {
+                    return Err(CodecError::NonCanonical);
+                }
+            }
         }
         Ok(row)
     }

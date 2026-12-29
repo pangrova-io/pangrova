@@ -19,17 +19,21 @@ fn task_approval(
     iceberg: Vec<u8>,
     quality: Vec<u8>,
     write: Vec<u8>,
+    external: Vec<u8>,
+    embedding: Vec<u8>,
 ) -> Result<(Option<SignedReadTaskApproval>, Vec<u8>), ReadFailure> {
     let managed = !iceberg.is_empty();
     let child = !quality.is_empty();
     let insert = !write.is_empty();
-    let raw = match (!table_free.is_empty(), managed, child, insert) {
-        (false, false, false, true) => write,
-        (false, false, true, false) => quality,
-        (false, true, false, false) => iceberg,
-        (_, false, false, false) => table_free,
-        _ => return Err(ReadFailure::PermissionDenied),
-    };
+    let lance = !external.is_empty();
+    let model = !embedding.is_empty();
+    let mut populated = [table_free, iceberg, quality, write, external, embedding]
+        .into_iter()
+        .filter(|v| !v.is_empty());
+    let raw = populated.next().unwrap_or_default();
+    if populated.next().is_some() {
+        return Err(ReadFailure::PermissionDenied);
+    }
     if raw.is_empty() {
         return Ok((None, Vec::new()));
     }
@@ -44,6 +48,8 @@ fn task_approval(
     if signed.is_iceberg() != managed
         || signed.is_quality() != child
         || signed.is_insert() != insert
+        || signed.is_external_lance() != lance
+        || signed.is_embedding() != model
     {
         return Err(ReadFailure::PermissionDenied);
     }
@@ -97,17 +103,33 @@ impl ExecutionOwnerService {
                 w.iceberg_read_approval,
                 w.quality_read_approval,
                 w.iceberg_write_approval,
+                w.external_lance_read_approval,
+                w.embedding_approval,
             )?;
             let (
                 table_free_approval_sha256,
                 iceberg_read_approval_sha256,
                 quality_read_approval_sha256,
                 iceberg_write_approval_sha256,
+                external_lance_read_approval_sha256,
+                embedding_approval_sha256,
             ) = match approval.as_ref() {
-                Some(a) if a.is_insert() => (Vec::new(), Vec::new(), Vec::new(), approval_digest),
-                Some(a) if a.is_quality() => (Vec::new(), Vec::new(), approval_digest, Vec::new()),
-                Some(a) if a.is_iceberg() => (Vec::new(), approval_digest, Vec::new(), Vec::new()),
-                _ => (approval_digest, Vec::new(), Vec::new(), Vec::new()),
+                Some(a) if a.is_embedding() => {
+                    (vec![], vec![], vec![], vec![], vec![], approval_digest)
+                }
+                Some(a) if a.is_external_lance() => {
+                    (vec![], vec![], vec![], vec![], approval_digest, vec![])
+                }
+                Some(a) if a.is_insert() => {
+                    (vec![], vec![], vec![], approval_digest, vec![], vec![])
+                }
+                Some(a) if a.is_quality() => {
+                    (vec![], vec![], approval_digest, vec![], vec![], vec![])
+                }
+                Some(a) if a.is_iceberg() => {
+                    (vec![], approval_digest, vec![], vec![], vec![], vec![])
+                }
+                _ => (approval_digest, vec![], vec![], vec![], vec![], vec![]),
             };
             // The state machine takes ownership of the task and its canonical
             // attempt body. Only these fixed-width fields are echoed.
@@ -150,6 +172,8 @@ impl ExecutionOwnerService {
                 iceberg_read_approval_sha256,
                 quality_read_approval_sha256,
                 iceberg_write_approval_sha256,
+                external_lance_read_approval_sha256,
+                embedding_approval_sha256,
                 iceberg_write_head: v.selected.write_head.map(|h| wire::IcebergWriteHead {
                     canonical_metadata_ref: h.canonical_metadata_ref,
                     table_location: h.table_location,
@@ -186,28 +210,170 @@ mod tests {
             directory_revision: 2,
             authority_epoch: 3,
         };
+        let external = b"\xffLXR".to_vec();
+        let model = b"\xffEMB".to_vec();
+        let (signed, digest) =
+            task_approval(&root, vec![], vec![], vec![], vec![], vec![], model.clone()).unwrap();
+        assert!(signed.unwrap().is_embedding());
+        assert_eq!(digest, Sha256::digest(&model).to_vec());
+        for other in [
+            vec![1],
+            b"\xffIWR".to_vec(),
+            b"\xffQUA".to_vec(),
+            b"\xffICE".to_vec(),
+            external.clone(),
+        ] {
+            assert!(task_approval(&root, vec![], vec![], vec![], vec![], vec![], other).is_err());
+        }
+        assert!(task_approval(
+            &root,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            external.clone(),
+            model.clone()
+        )
+        .is_err());
+        assert!(
+            task_approval(&root, vec![], vec![], vec![], vec![], model.clone(), vec![]).is_err()
+        );
+        assert!(
+            task_approval(&root, model.clone(), vec![], vec![], vec![], vec![], vec![]).is_err()
+        );
+        assert!(task_approval(
+            &root,
+            vec![1],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            model.clone()
+        )
+        .is_err());
+        let (selected, digest) = task_approval(
+            &root,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            external.clone(),
+            vec![],
+        )
+        .unwrap();
+        assert!(selected.unwrap().is_external_lance());
+        assert_eq!(digest, Sha256::digest(&external).to_vec());
+        assert!(task_approval(
+            &root,
+            external.clone(),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![]
+        )
+        .is_err());
+        for other in [
+            vec![1],
+            b"\xffIWR".to_vec(),
+            b"\xffQUA".to_vec(),
+            b"\xffICE".to_vec(),
+        ] {
+            assert!(
+                task_approval(&root, vec![], vec![], vec![], vec![], other.clone(), vec![])
+                    .is_err()
+            );
+            assert!(task_approval(
+                &root,
+                other,
+                vec![],
+                vec![],
+                vec![],
+                external.clone(),
+                vec![]
+            )
+            .is_err());
+        }
         let write = b"\xffIWR".to_vec();
-        let (proof, digest) = task_approval(&root, vec![], vec![], vec![], write.clone()).unwrap();
+        let (proof, digest) =
+            task_approval(&root, vec![], vec![], vec![], write.clone(), vec![], vec![]).unwrap();
         assert!(proof.unwrap().is_insert());
         assert_eq!(digest, Sha256::digest(&write).to_vec());
         for other in [vec![1], b"\xffQUA".to_vec(), b"\xffICE".to_vec()] {
-            assert!(task_approval(&root, vec![], vec![], vec![], other.clone()).is_err());
-            assert!(task_approval(&root, other, vec![], vec![], write.clone()).is_err());
+            assert!(
+                task_approval(&root, vec![], vec![], vec![], other.clone(), vec![], vec![])
+                    .is_err()
+            );
+            assert!(
+                task_approval(&root, other, vec![], vec![], write.clone(), vec![], vec![]).is_err()
+            );
         }
-        assert!(task_approval(&root, write, vec![], vec![], vec![]).is_err());
-        let (old, hash) = task_approval(&root, Vec::new(), Vec::new(), Vec::new(), vec![]).unwrap();
+        assert!(task_approval(&root, write, vec![], vec![], vec![], vec![], vec![]).is_err());
+        let (old, hash) = task_approval(
+            &root,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![],
+            vec![],
+            vec![],
+        )
+        .unwrap();
         let marker = b"\xffICE".to_vec();
-        assert!(task_approval(&root, marker.clone(), Vec::new(), Vec::new(), vec![]).is_err());
-        assert!(task_approval(&root, vec![1], marker.clone(), Vec::new(), vec![]).is_err());
-        assert!(task_approval(&root, Vec::new(), vec![1], Vec::new(), vec![]).is_err());
-        assert!(task_approval(&root, Vec::new(), marker, Vec::new(), vec![])
-            .unwrap()
-            .0
-            .unwrap()
-            .is_iceberg());
+        assert!(task_approval(
+            &root,
+            marker.clone(),
+            Vec::new(),
+            Vec::new(),
+            vec![],
+            vec![],
+            vec![]
+        )
+        .is_err());
+        assert!(task_approval(
+            &root,
+            vec![1],
+            marker.clone(),
+            Vec::new(),
+            vec![],
+            vec![],
+            vec![]
+        )
+        .is_err());
+        assert!(task_approval(
+            &root,
+            Vec::new(),
+            vec![1],
+            Vec::new(),
+            vec![],
+            vec![],
+            vec![]
+        )
+        .is_err());
+        assert!(task_approval(
+            &root,
+            Vec::new(),
+            marker,
+            Vec::new(),
+            vec![],
+            vec![],
+            vec![]
+        )
+        .unwrap()
+        .0
+        .unwrap()
+        .is_iceberg());
         let quality = b"\xffQUA".to_vec();
-        let (signed, hash_quality) =
-            task_approval(&root, vec![], vec![], quality.clone(), vec![]).unwrap();
+        let (signed, hash_quality) = task_approval(
+            &root,
+            vec![],
+            vec![],
+            quality.clone(),
+            vec![],
+            vec![],
+            vec![],
+        )
+        .unwrap();
         assert!(signed.unwrap().is_quality());
         assert_eq!(hash_quality, Sha256::digest(&quality).to_vec());
         for (plain, ice, child) in [
@@ -218,13 +384,21 @@ mod tests {
             (vec![], vec![], b"\xffICE".to_vec()),
             (vec![], vec![], vec![1]),
         ] {
-            assert!(task_approval(&root, plain, ice, child, vec![]).is_err());
+            assert!(task_approval(&root, plain, ice, child, vec![], vec![], vec![]).is_err());
         }
         assert!(old.is_none() && hash.is_empty());
         for size in [1, SignedReadTaskApproval::MAX_BYTES] {
             let raw = vec![5; size];
-            let (signed, hash) =
-                task_approval(&root, raw.clone(), Vec::new(), Vec::new(), vec![]).unwrap();
+            let (signed, hash) = task_approval(
+                &root,
+                raw.clone(),
+                Vec::new(),
+                Vec::new(),
+                vec![],
+                vec![],
+                vec![],
+            )
+            .unwrap();
             let signed = signed.unwrap();
             assert_eq!(signed.raw, raw);
             assert_eq!(hash, Sha256::digest(&raw).to_vec());
@@ -239,7 +413,9 @@ mod tests {
                 vec![1; SignedReadTaskApproval::MAX_BYTES + 1],
                 Vec::new(),
                 Vec::new(),
-                Vec::new()
+                Vec::new(),
+                Vec::new(),
+                vec![]
             ),
             Err(ReadFailure::PermissionDenied)
         ));

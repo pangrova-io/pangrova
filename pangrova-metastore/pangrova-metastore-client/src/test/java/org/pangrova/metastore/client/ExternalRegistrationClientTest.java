@@ -16,6 +16,7 @@ import org.pangrova.protocol.meta.v1.RaftLogId;
 
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -46,6 +47,8 @@ class ExternalRegistrationClientTest {
         var first = new Intent(OWNER, "02".repeat(32), SCOPE, value, true);
         assertEquals("3a45919ac435111a6f7af73e904a711faa4d4d30e821141d6b9f013d269c8f4a",
                 first.statementSha256());
+        assertEquals("ec811a81e1be5ba8361d9309053f82175c343efe85468b9087444b3a0adff2cd",
+                HexFormat.of().formatHex(ExternalRegistrationClient.taskDigest(SCOPE, value)));
         var retirement = new Intent(OWNER, "02".repeat(32), SCOPE, value, false);
         assertNotEquals(first.statementSha256(), retirement.statementSha256());
         assertNotEquals(first.command(0, END).operationId(), retirement.command(0, END).operationId());

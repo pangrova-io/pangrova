@@ -49,7 +49,8 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         var workflow = MetaCallDeadline.start(limit, Duration.ofSeconds(5));
         runtime.requireConfirmedReady(workflow);
         var state = states.apply(seal.getAttempt().getQueryOrJobId());
-        var chosen = select(state, request, seal);
+        var embedding = MetaEmbeddingTask.select(runtime, worker, request.taskRequest(), limit, workflow);
+        var chosen = select(state, request, seal, worker, embedding);
         var source = chosen.source();
         String commitment = chosen.commitment();
         var original = state.journalGrant();
@@ -73,14 +74,14 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                     commitment, worker.workerId(), enrollment.getEnrollmentRevision(),
                     expires, leaf, PemMutualTls.privateKey(settings.privateKey()));
             runtime.requireConfirmedReady(workflow);
-            if (!Instant.now().isBefore(expires) || !chosen.same(select(state, request, seal))) {
+            if (!Instant.now().isBefore(expires) || !chosen.same(select(state, request, seal, worker, embedding))) {
                 throw new IllegalStateException("Original task admission expired during selection");
             }
             var expiry = approvalExpiry(original, current, Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
             var permit = new CoordinatorReadTaskWindows.Permit(approval, event, workflow, expires, () -> {
                 runtime.requireConfirmedReady(workflow);
                 if (!Instant.now().isBefore(expires) || states.apply(event.queryId()) != state
-                        || !chosen.same(select(state, request, seal))) {
+                        || !chosen.same(select(state, request, seal, worker, embedding))) {
                     throw new IllegalStateException("Lost original task acceptance before send");
                 }
             });
@@ -97,13 +98,24 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         }
     }
 
-    private Selection select(QueryStateMachine state, SubmitTaskRequest request, TaskAdmissionSealRequest seal) {
+    private Selection select(QueryStateMachine state, SubmitTaskRequest request, TaskAdmissionSealRequest seal,
+            WorkerInfo worker, ByteString embedding) {
         var task = request.taskRequest();
         if (managedInsert(task)) return insert(state, request, seal);
+        if (!embedding.isEmpty()) {
+            var event = MetaReadAdmission.require(state, tasks, request);
+            MetaEmbeddingTask.requireOriginal(event.sql(), task, seal);
+            return new Selection(state.journalAcceptanceSha256(event), embedding, ReadTaskWindow.Source.EMBEDDING);
+        }
         if (task.getSplitsCount() == 0) {
             var admission = MetaTableFreeReadTask.requireOriginal(state, tasks, request, seal);
             return new Selection(state.journalAcceptanceSha256(admission), ByteString.EMPTY,
                     ReadTaskWindow.Source.TABLE_FREE);
+        }
+        if (state.requireSelectedReadPlan() instanceof MetaExternalLanceEvidence registered) {
+            var admission = MetaReadAdmission.require(state, tasks, request);
+            return new Selection(state.journalAcceptanceSha256(admission),
+                    registered.approve(task, seal, worker), ReadTaskWindow.Source.externalLance(task));
         }
         var evidence = MetaIcebergReadEvidence.require(state);
         var target = evidence.target();

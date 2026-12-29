@@ -61,6 +61,22 @@ class MetaExternalRegistrationTaskTest {
                 .isInstanceOf(SecurityException.class);
     }
 
+    @Test
+    void readRoleRequiresTheSignedRegistrationAndWholeOriginalInventory() {
+        var original = MetaExternalRegistrationTask.encode(inventory("oss", "a".repeat(64)));
+        var selected = scope("tenant", 1);
+        var digest = Sha256Digests.sha256Hex(original.evidence().toByteArray());
+        var verified = MetaExternalLanceRead.requireEvidence(selected, original, digest);
+        assertThat(verified.registration().registrationId()).isEqualTo(original.id().toString());
+        var replacement = MetaExternalRegistrationTask.encode(inventory("oss", "a".repeat(64)));
+        assertThatThrownBy(() -> MetaExternalLanceRead.requireEvidence(selected, replacement, digest))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> MetaExternalLanceRead.requireEvidence(scope("other", 1), original, digest))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> MetaExternalLanceRead.requireEvidence(scope("tenant", 2), original, digest))
+                .isInstanceOf(SecurityException.class);
+    }
+
     private static org.pangrova.metastore.client.ExternalRegistrationClient.Scope scope(String tenant, long revision) {
         return new org.pangrova.metastore.client.ExternalRegistrationClient.Scope("user", 4, tenant,
                 "lake", "incarnation", revision, "raw", "events");

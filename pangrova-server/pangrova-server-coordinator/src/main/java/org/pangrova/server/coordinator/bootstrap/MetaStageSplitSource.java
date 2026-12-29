@@ -20,7 +20,8 @@ import java.util.Optional;
 import java.util.function.Function;
 
 /** Stage selection for the dedicated Meta host. An unbound table cannot be resolved by a live name. */
-record MetaStageSplitSource(MetaIcebergStageSplits iceberg, Function<String, QueryStateMachine> states)
+record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
+        MetaIcebergStageSplits iceberg, Function<String, QueryStateMachine> states)
         implements StageSplitSource {
     @Override
     public List<QuerySplit> fetchAndFilterSplits(PlanFragment fragment, List<SplitSourceDescriptor> sources,
@@ -52,6 +53,33 @@ record MetaStageSplitSource(MetaIcebergStageSplits iceberg, Function<String, Que
             var manual = MetaQualityRead.current(state, states);
             var counted = requireSelection(session.sourceSnapshots(), selected.name(), selected.snapshot(),
                     manual.map(plan -> plan.request()));
+            if (org.pangrova.connector.api.enums.ConnectorFormat.LANCE.formatName()
+                    .equals(selected.identity().format())) {
+                if (manual.isPresent() || counted.isPresent() || source.stableRowId()
+                        || source.constraint() == org.pangrova.connector.api.metadata.Constraint.NONE
+                        || !source.constraint().getDomains().isEmpty()) {
+                    throw new SecurityException("External Lance expects one complete foreground read");
+                }
+                var access = catalogs.read(selected.tenant(), selected.principal());
+                var plan = catalogs.externalLance().orElseThrow().require(access, selected);
+                var binding = plan.declaration().binding();
+                if (!source.readBinding().orElseThrow().equals(binding)
+                        || !source.tableColumns().equals(binding.declaration().requireExactDeclaration().columns())) {
+                    throw new SecurityException("External declaration changed after policy evaluation");
+                }
+                var split = plan.split();
+                var scan = split.getFileDetail().getScanPartition();
+                var bytes = scan.getExactReadReceipts().getObjects(0).getRevision().getSizeBytes();
+                var prepared = QuerySplit.fromScanMetadata(split, List.of(split.getOpaqueLocation()),
+                        bytes, scan.getPhysicalRows());
+                return new SelectedSplit(prepared, raw -> {
+                    if (states.apply(session.queryId()) != state || owner.isClosed() || raw.length == 0) {
+                        throw new SecurityException("External Lance stage lost its issuing query");
+                    }
+                    state.bindSelectedReadPlan(owner, new MetaExternalLanceEvidence(catalogs, selected,
+                            Sha256Digests.sha256Hex(raw), revision));
+                });
+            }
             var prepared = iceberg.prepare(source, session, manual);
             counted.ifPresent(snapshot -> {
                 var data = prepared.split().data();

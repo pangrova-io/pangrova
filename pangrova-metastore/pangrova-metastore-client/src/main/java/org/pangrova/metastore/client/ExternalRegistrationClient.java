@@ -103,10 +103,7 @@ public final class ExternalRegistrationClient {
             this.value = Objects.requireNonNull(value);
             this.register = register;
             if (!scope.tenant().equals(value.snapshot().tenant())) throw invalid("Changed external tenant");
-            int count = (value.evidence().size() + PAGE - 1) / PAGE;
-            this.links = new ByteString[count + 1];
-            links[count] = END;
-            for (int i = count - 1; i >= 0; i--) links[i] = ByteString.copyFrom(hash(LINK, page(i)));
+            this.links = links(value);
             this.statement = encode(out -> {
                 SourceCatalogIntentCodec.writeOwner(out, owner);
                 out.write(digestBytes(acceptance));
@@ -122,9 +119,7 @@ public final class ExternalRegistrationClient {
         public String statementSha256() { return HexFormat.of().formatHex(hash(STATEMENT, statement)); }
 
         private byte[] page(int index) {
-            var bytes = value.evidence();
-            return encodePage(value.id(), index,
-                    bytes.substring(index * PAGE, Math.min((index + 1) * PAGE, bytes.size())), links[index + 1]);
+            return ExternalRegistrationClient.page(value, index, links[index + 1]);
         }
 
         SourcePublicationIntentCodec.EncodedIntent command(int index, Instant deadline) {
@@ -139,6 +134,26 @@ public final class ExternalRegistrationClient {
             return SourcePublicationIntentCodec.command(SourceIntentKind.SOURCE_INTENT_KIND_EXTERNAL_VALUE,
                     ByteString.copyFrom(operation), body, deadline);
         }
+    }
+
+    static byte[] taskDigest(Scope scope, Registration value) {
+        return org.pangrova.common.crypto.Sha256Digests.sha256().digest(original(scope, value, links(value)[0]));
+    }
+
+    private static ByteString[] links(Registration value) {
+        int count = (value.evidence().size() + PAGE - 1) / PAGE;
+        var links = new ByteString[count + 1];
+        links[count] = END;
+        for (int i = count - 1; i >= 0; i--) {
+            links[i] = ByteString.copyFrom(hash(LINK, page(value, i, links[i + 1])));
+        }
+        return links;
+    }
+
+    private static byte[] page(Registration value, int index, ByteString next) {
+        var bytes = value.evidence();
+        return encodePage(value.id(), index, bytes.substring(index * PAGE,
+                Math.min((index + 1) * PAGE, bytes.size())), next);
     }
 
     private static ByteString id(UUID id) {
@@ -200,6 +215,21 @@ public final class ExternalRegistrationClient {
     /** Read only a complete authenticated chain from one immutable registration under the same ACL cut. */
     public ReadResult<Registration> read(Scope scope, Purpose purpose, Instant deadline,
             MetaCallDeadline workflow, Runnable requireCurrent) {
+        return read(scope, purpose, deadline, workflow, requireCurrent, (row, revision) -> row);
+    }
+
+    /** The revision is the actual publication cut of the immutable, completely assembled inventory. */
+    public record Publication(Registration registration, long revision) {}
+
+    /** Obtain an exact read only after the authoritative whole-table GRANT has been checked. */
+    public ReadResult<Publication> select(Scope scope, Instant deadline, MetaCallDeadline workflow,
+            Runnable requireCurrent) {
+        return read(scope, Purpose.SELECT, deadline, workflow, requireCurrent, Publication::new);
+    }
+
+    private <T> ReadResult<T> read(Scope scope, Purpose purpose, Instant deadline,
+            MetaCallDeadline workflow, Runnable requireCurrent,
+            java.util.function.BiFunction<Registration, Long, T> map) {
         var query = ExternalRegistrationQuery.newBuilder().setPrincipal(scope.principal()).setTenant(scope.tenant())
                 .setExpectedAuthorizationRevision(scope.authorizationRevision()).setCatalog(scope.catalog())
                 .setIncarnation(scope.incarnation()).setCatalogRevision(scope.revision())
@@ -230,7 +260,7 @@ public final class ExternalRegistrationClient {
             assembly.append(selected, index);
             if (assembly.complete()) {
                 requireCurrent.run();
-                return new Found<>(assembly.result());
+                return new Found<>(map.apply(assembly.result(), assembly.revision));
             }
         }
         throw invalid("Unbounded external registration");

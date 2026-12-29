@@ -13,8 +13,6 @@ import org.pangrova.security.api.authentication.AuthenticationRequest;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
-import org.pangrova.persistence.table.api.provider.TableStoreFactory;
-import org.pangrova.persistence.table.api.provider.TableStores;
 
 import org.pangrova.coordinator.ai.branch.BranchTtlCleanupTask;
 import org.pangrova.coordinator.metadata.MetadataBootstrap;
@@ -100,8 +98,7 @@ public final class CoordinatorBootstrap {
     private org.pangrova.protocol.catalog.ExternalLanceReadQualification externalLanceRead;
 
     synchronized void configureExternalLanceRead(org.pangrova.protocol.catalog.ExternalLanceReadQualification role) {
-        if (!lifecycle.canConfigureStartup() || externalLanceRead != null || !config.role().isQuery()
-                || !config.metadataEnabled()) {
+        if (!lifecycle.canConfigureStartup() || externalLanceRead != null || !config.role().isQuery()) {
             throw new IllegalStateException("External Lance requires its durable Coordinator at startup");
         }
         if (!config.tenantEnabled() || config.shuffleTlsConfig() == null
@@ -110,7 +107,8 @@ public final class CoordinatorBootstrap {
             throw new IllegalArgumentException("External Lance requires authenticated private task custody");
         }
         config.requireAuthenticatedTenancy();
-        externalLanceRead = java.util.Objects.requireNonNull(role);
+        nativeReadReceiptPorts.bindExternalLanceRead(java.util.Objects.requireNonNull(role));
+        externalLanceRead = role;
     }
     private org.pangrova.protocol.catalog.ExternalPaimonReadQualification externalPaimonRead;
 
@@ -492,7 +490,9 @@ public final class CoordinatorBootstrap {
 
     private void startRoleSubsystems(MetaStartup meta) {
         security = SecurityBootstrap.meta(config, () -> metaRuntime,
-                java.util.Optional.of(new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver)));
+                java.util.Optional.of(new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver)),
+                java.util.Optional.ofNullable(externalLanceRead)
+                        .map(role -> new MetaExternalLanceRead(role, metaCatalogProjection)));
         security.start();
         validateInternalAuthSecret();
         startModules();
@@ -672,7 +672,11 @@ public final class CoordinatorBootstrap {
                 query.taskStatusReceiver(), query, query.workerManager(),
                 moduleBootstrap.getCdcLifecycleManager(), this,
                 new MetaWorkerCatalogLookup(metaRuntime, metaCatalogProjection,
-                        releasePolicies.externalRegistrations().stream().map(role -> role.qualification().storage())
+                        java.util.stream.Stream.concat(
+                                releasePolicies.externalRegistrations().stream()
+                                        .map(role -> role.qualification().storage()),
+                                java.util.Optional.ofNullable(externalLanceRead)
+                                        .map(role -> org.pangrova.common.enums.StorageType.OSS).stream())
                                 .collect(java.util.stream.Collectors.toUnmodifiableSet())));
     }
 
@@ -829,7 +833,6 @@ public final class CoordinatorBootstrap {
         var dependencies = new ExternalTableMetadataControl.Dependencies(
                 () -> connectorHandleFactory, nativeDatasetControl::catalogAuthority, secretResolver, originalQueries);
         var control = roles.control(dependencies);
-        if (externalLanceRead != null) control.installLanceRead(externalLanceRead);
         if (externalPaimonRead != null) control.installPaimonRead(externalPaimonRead);
         return java.util.Optional.of(control);
     }
@@ -1771,7 +1774,7 @@ public final class CoordinatorBootstrap {
             installed = icebergMixedRead;
         }
         boolean iceberg = installed != null && installed.hasExternalCohorts();
-        if (!iceberg && externalPaimonRead == null && externalLanceRead == null) return java.util.Optional.empty();
+        if (!iceberg && externalPaimonRead == null) return java.util.Optional.empty();
         if (iceberg && releasePolicies.externalMetadata().readPlanning().isEmpty()) {
             throw new IllegalStateException("External Iceberg reads require signed frozen planning");
         }
@@ -1804,20 +1807,4 @@ public final class CoordinatorBootstrap {
     public org.pangrova.server.coordinator.recovery.RecoveryPlaybook getRecoveryPlaybook() {
         return moduleBootstrap != null ? moduleBootstrap.getRecoveryPlaybook() : null;
     }
-    static TableStores loadTableStores(ClassLoader loader, DataSource source) {
-        var factories = new java.util.HashMap<String, TableStoreFactory>();
-        for (var factory : java.util.ServiceLoader.load(TableStoreFactory.class, loader)) {
-            String id = factory.identifier();
-            if (factory.apiVersion() != TableStoreFactory.API_VERSION) {
-                throw new IllegalStateException("Incompatible table storage provider: " + id);
-            }
-            if (id == null || id.isBlank() || factories.putIfAbsent(id, factory) != null) {
-                throw new IllegalStateException("Blank or duplicate table storage provider: " + id);
-            }
-        }
-        var factory = factories.get("postgresql");
-        if (factory == null) throw new IllegalStateException("Missing PostgreSQL table storage provider");
-        return factory.create(java.util.Optional.of(source));
-    }
-
 }

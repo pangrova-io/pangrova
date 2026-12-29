@@ -210,9 +210,13 @@ public final class WorkerTaskBootstrap {
             }
             var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                     refs.nativeCapabilityInventory());
+            if (!(refs.requireMetaMembership()
+                    instanceof org.pangrova.worker.task.admission.TaskAdmissionAuthority.ExternalLance reads)) {
+                throw new IllegalStateException("External Lance requires its current Meta membership");
+            }
             ordinaryFileOwner.installExternalLanceRead(
                     new org.pangrova.worker.catalog.NativeExternalLanceRead(
-                            tm.currentAdmissionOwner(), role, actual, reporter::requireExternalIcebergProof));
+                            tm.currentAdmissionOwner(), role, actual, reads));
         });
         refs.externalPaimonRead().ifPresent(role -> {
             if (ordinaryFileOwner == null) {

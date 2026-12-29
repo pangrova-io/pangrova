@@ -27,8 +27,13 @@ final class MetaReadAdmission {
         if (!state.hasJournalPublisher() || event.acceptance() == null
                 || !event.acceptance().principal().equals(security.getPrincipal())) throw denied();
         var subject = new SourceIssuerIntentCodec.Owner(security.getTenantId(), security.getPrincipal());
-        requireFingerprint(event, subject, task.getSplitsCount() == 0
-                ? Optional.empty() : MetaIcebergReadEvidence.require(state).session());
+        if (task.getSplitsCount() == 0) {
+            requireFingerprint(event, subject, Optional.empty());
+        } else if (state.requireSelectedReadPlan() instanceof MetaExternalLanceEvidence registered) {
+            requireFingerprint(event, subject, registered.session());
+        } else {
+            requireFingerprint(event, subject, MetaIcebergReadEvidence.require(state).session());
+        }
         return event;
     }
 

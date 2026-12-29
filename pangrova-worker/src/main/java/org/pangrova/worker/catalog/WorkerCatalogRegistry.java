@@ -304,7 +304,8 @@ final class WorkerCatalogRegistry implements AutoCloseable {
 
     /** Private read-only external OSS scope with current original Worker admission checked first. */
     CatalogControlLease leaseExternalOssRead(org.pangrova.protocol.v2.TaskRequest original,
-            org.pangrova.protocol.v2.DataSplit selected, Runnable requireOriginalOwner) {
+            org.pangrova.protocol.v2.DataSplit selected, Runnable requireOriginalOwner,
+            java.util.function.Supplier<Runnable> selectRead) {
         requireOriginalOwner.run();
         enterPrivateDeclaration();
         try {
@@ -313,9 +314,12 @@ final class WorkerCatalogRegistry implements AutoCloseable {
             var raw = verified.declaration().properties();
             var route = ExternalIcebergOssReadRoute.requireOriginal(original, selected, raw);
             requireOriginalOwner.run();
+            var requireFresh = selectRead.get();
+            requireFresh.run();
             var credentials = resolveSecrets(CatalogStorageRoutingContract.externalOssCredentialReferences(raw),
                     tenant);
             var storage = route.project(selected.getCatalog(), tenant, credentials);
+            requireFresh.run();
             requireOriginalOwner.run();
             return new CatalogControlLease(this::releasePrivateDeclaration, storage);
         } catch (RuntimeException | Error failure) {

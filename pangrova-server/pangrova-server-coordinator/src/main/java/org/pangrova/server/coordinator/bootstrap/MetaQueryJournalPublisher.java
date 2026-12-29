@@ -397,6 +397,35 @@ final class MetaQueryJournalPublisher {
                 Optional.of(recordedState(accepted.record())));
     }
 
+    /** An old execution id and the stable acceptance key must both be absent before a Stage child may start. */
+    Optional<QueryState> stageChild(String tenant, String queryId, QueryAcceptanceRequest request) {
+        if (!request.explicitKey() || request.ownerEndpoint() != null) {
+            throw new QueryRejectedException("Expected a stable Stage child key without a routing ticket");
+        }
+        var subject = new SourceIssuerIntentCodec.Owner(tenant, request.principal());
+        var scoped = new QueryAcceptanceRequest(request.principal(), request.idempotencyKeyDigest(),
+                SourceIssuerIntentCodec.scopedRequestCommitment(subject, new SourceIssuerIntentCodec.Ordinary(),
+                        request.requestFingerprint()));
+        var state = readHistory(queryId, request.principal(), tenant, HistoryPurpose.STAGE_CHILD,
+                (accepted, actor, selected) -> Optional.of(requireStageChild(
+                        accepted.record(), queryId, subject, scoped)));
+        if (state.isEmpty() && retainedOrdinary(subject, scoped).isPresent()) {
+            throw new QueryRejectedException("Stage child acceptance differs from its execution");
+        }
+        return state;
+    }
+
+    static QueryState requireStageChild(AcceptedRecord record, String id, SourceIssuerIntentCodec.Owner subject,
+            QueryAcceptanceRequest request) {
+        if (!request.explicitKey() || request.ownerEndpoint() != null || !record.owner().queryId().equals(id)
+                || !matchesRequest(record, subject, request) || record.assignmentStatementSha256().isPresent()
+                || !record.accepted().acceptanceSha256().equals(QueryJournalIntentCodec.eventAcceptanceSha256(
+                        record.sqlAdmissionSha256(), record.accepted().eventId()))) {
+            throw new QueryRejectedException("Stage child history does not confirm the original execution");
+        }
+        return recordedState(record);
+    }
+
     private static String ticket(QueryAcceptanceRequest request) {
         return request.ownerEndpoint() == null ? null : request.ownerEndpoint().routeTicket();
     }
@@ -614,7 +643,7 @@ final class MetaQueryJournalPublisher {
                 MetaTenantMembership.Selection selected) throws IOException;
     }
 
-    private enum HistoryPurpose { RETAINED, SCHEDULED, TERMINAL_AUDIT }
+    private enum HistoryPurpose { RETAINED, SCHEDULED, STAGE_CHILD, TERMINAL_AUDIT }
 
     private <T> Optional<T> readHistory(String queryId, String principal, String claim, HistoryReader<T> reader) {
         return readHistory(queryId, principal, claim, HistoryPurpose.RETAINED, reader);

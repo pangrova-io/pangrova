@@ -9,12 +9,25 @@ use meta_protocol::source::{
 };
 
 impl Selected<'_, '_> {
-    pub(in crate::source) fn inactive_profile_grants(
+    pub(in crate::source) fn inactive_bound_grants(
         &mut self,
         role: &RoleGrants,
         local: Option<&Delegations>,
     ) -> io::Result<BTreeSet<u64>> {
         let mut inactive = BTreeSet::new();
+        if let Some(row) = local {
+            for (id, (registration, digest)) in &row.external_reads {
+                let Some((_, header)) = crate::source::external::header(self, registration)? else {
+                    return Err(err("missing external grant original"));
+                };
+                if *digest != header.original.digest().map_err(err)? {
+                    return Err(err("external grant changed original"));
+                }
+                if !header.active() {
+                    inactive.insert(*id);
+                }
+            }
+        }
         for grant in &role.grants {
             let Some(name) = grant.bound_profile() else {
                 continue;

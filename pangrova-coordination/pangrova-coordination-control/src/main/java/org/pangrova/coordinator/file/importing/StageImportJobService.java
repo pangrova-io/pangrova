@@ -83,7 +83,7 @@ public final class StageImportJobService implements AutoCloseable {
                 StageImportStore.StageWriteIntent binding, StageImportRows.Plan plan,
                 UserIdentity actor, ExecutionAnchor parent, boolean allowSubmission);
         void requestCancellation(StageImportStore.StageWriteIntent binding);
-        boolean terminalFailure(StageImportStore.StageWriteIntent binding);
+        boolean terminalFailure(StageImportManifest manifest, StageImportStore.StageWriteIntent binding);
     }
 
     /** A separately qualified internal handoff, using the same Stage job and parent reconciliation fence. */
@@ -540,7 +540,7 @@ public final class StageImportJobService implements AutoCloseable {
             imports.publish(state.manifest().importId(), state.manifest().sha256(), published.orElseThrow(),
                     current(job.submission()), owner);
             finish(job, StageImportTerminal.PUBLISHED, owner);
-        } else if (child.terminalFailure(binding)) {
+        } else if (child.terminalFailure(state.manifest(), binding)) {
             // V160 independently requires actual unpublished terminal and physical drain.
             imports.abort(state.manifest().importId(), state.manifest().sha256(), current(job.submission()), owner);
             finish(job, StageImportTerminal.ABORTED, owner);

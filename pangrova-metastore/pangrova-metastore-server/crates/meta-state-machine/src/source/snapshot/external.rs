@@ -5,6 +5,29 @@ use super::*;
 use meta_protocol::source::external::{record_key, Cell, Id};
 
 impl SourceSnapshotContext<'_, '_> {
+    pub(super) fn check_external_grant(
+        &mut self,
+        tenant: &str,
+        grant: &meta_protocol::source::acl::OriginalGrant,
+        id: &Id,
+        digest: &[u8; 32],
+    ) -> io::Result<()> {
+        let (_, Cell::Header(h)) = self.external_row(id, None)? else {
+            return Err(err("missing external grant original"));
+        };
+        let table = &h.original.target.table;
+        if h.original.digest().map_err(err)? != *digest
+            || h.original.id != *id
+            || table.tenant != tenant
+            || grant.catalog.as_ref() != Some(&table.catalog)
+            || grant.schema.as_ref() != Some(&table.schema)
+            || grant.table.as_ref() != Some(&table.table)
+            || !h.active() && h.retired_by.is_none()
+        {
+            return Err(err("external grant original mismatch"));
+        }
+        Ok(())
+    }
     fn external_at(&mut self, key: Vec<u8>) -> io::Result<(u64, Cell)> {
         let record = self
             .optional_record(key)?

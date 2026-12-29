@@ -118,6 +118,10 @@ fn external_registration_statement_and_page_chain_bind_every_original() {
         published::hex(&first.statement_sha256().unwrap()),
         "3a45919ac435111a6f7af73e904a711faa4d4d30e821141d6b9f013d269c8f4a"
     );
+    assert_eq!(
+        published::hex(&first.original.digest().unwrap()),
+        "ec811a81e1be5ba8361d9309053f82175c343efe85468b9087444b3a0adff2cd"
+    );
     let mut forged = first.clone();
     forged.original.target.table.tenant = "other".into();
     assert!(forged.statement_sha256().is_err());
@@ -229,6 +233,99 @@ fn external_registration_unique_name_snapshot_links_and_stale_retirement() {
         let fresh = view.read(Family::State, &binding).unwrap().unwrap();
         assert_ne!(fresh, original_binding);
     }
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn external_registration_read_grants_do_not_follow_new_registration_or_survive_revoke() {
+    use crate::source::external::has_read_grant;
+    use meta_protocol::source::acl::{
+        Delegations, DirectRoleAssignments, OriginalGrant, RoleGrants,
+    };
+    let (root, db, limits) = source_test_db("external-registration-grants");
+    let original = original(1);
+    let mut replacement = original.clone();
+    replacement.original.id = [2; 16];
+    let mut role = Delegations::new("tenant", "reader");
+    role.issued.push(OriginalGrant {
+        id: 80,
+        privilege: "SELECT".into(),
+        object_type: "TABLE".into(),
+        catalog: Some("lake".into()),
+        schema: Some("raw".into()),
+        table: Some("orders".into()),
+        column: None,
+        with_grant_option: false,
+        cascade_revoke: false,
+        granted_by: Some("manager".into()),
+        granted_at: InstantValue {
+            epoch_second: 1,
+            nano: 0,
+        },
+        parent_grant_id: Some(1),
+    });
+    let local = AclCell::Delegations(role.clone());
+    let mut first = batch(&db.read_view().unwrap(), limits, &original, 5);
+    for cell in [
+        AclCell::RoleGrants(RoleGrants {
+            role: "reader".into(),
+            grants: vec![],
+        }),
+        AclCell::DirectRoles(DirectRoleAssignments {
+            principal: "alice".into(),
+            roles: vec!["reader".into()],
+        }),
+        local.clone(),
+    ] {
+        first
+            .put(
+                Family::State,
+                &cell.identity().key(2).unwrap(),
+                &cell.encode(6).unwrap(),
+            )
+            .unwrap();
+    }
+    assert_eq!(db.commit(first).unwrap(), CommitOutcome::Applied);
+    let observe = |principal: &str, intent: &Intent| {
+        has_read_grant(
+            &mut selected(&db.read_view().unwrap()),
+            principal,
+            &intent.original,
+        )
+        .unwrap()
+    };
+    assert!(!observe("alice", &original));
+    role.external_reads.insert(
+        80,
+        (original.original.id, original.original.digest().unwrap()),
+    );
+    let key = local.identity().key(2).unwrap();
+    let mut grant = AtomicBatch::new(limits);
+    let applied = AclCell::Delegations(role);
+    let encoded = applied.encode(7).unwrap();
+    assert_eq!(AclCell::decode(&encoded).unwrap().1, applied);
+    grant.put(Family::State, &key, &encoded).unwrap();
+    assert_eq!(db.commit(grant).unwrap(), CommitOutcome::Applied);
+    assert!(observe("alice", &original));
+    assert!(!observe("mallory", &original));
+    assert!(!observe("alice", &replacement));
+    replacement.original.id = original.original.id;
+    replacement.original.first[0] ^= 1;
+    assert!(!observe("alice", &replacement));
+    let mut retire = original.clone();
+    retire.page = None;
+    let change = batch(&db.read_view().unwrap(), limits, &retire, 8);
+    assert_eq!(db.commit(change).unwrap(), CommitOutcome::Applied);
+    let visible = selected(&db.read_view().unwrap())
+        .effective_role("tenant", "reader")
+        .unwrap()
+        .unwrap();
+    assert!(visible.grants.is_empty());
+    let mut revoke = AtomicBatch::new(limits);
+    revoke.delete(Family::State, &key).unwrap();
+    assert_eq!(db.commit(revoke).unwrap(), CommitOutcome::Applied);
+    assert!(!observe("alice", &original));
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }

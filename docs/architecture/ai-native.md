@@ -205,6 +205,14 @@ unrelated catalog grant cannot authorize a model with the same name.
 The Coordinator checks the Worker advertisement before publishing a model
 and the scheduler verifies the deployment fence before dispatch.
 
+For a foreground text embedding, the Coordinator binds one literal call to
+its accepted SQL, Worker identity, plan, model digest and serving contract.
+Its signed approval and dispatch window use an independent embedding purpose.
+The Worker reconstructs the permitted plan from the wire values before
+presenting the seal to MetaServer. MetaServer verifies the original admission,
+live dispatch, tenant grant and model digest together in one read view.
+A revoked grant or changed revision invalidates the pending approval.
+
 Generated embedding columns use a durable artifact workflow. `ASYNC` is the only
 accepted mode until Native can compute a generated value inside the same atomic
 table-write transaction; unsupported `SYNC` DDL is rejected instead of creating

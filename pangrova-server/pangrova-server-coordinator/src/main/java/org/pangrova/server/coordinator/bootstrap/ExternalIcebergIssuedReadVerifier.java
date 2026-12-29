@@ -45,7 +45,7 @@ final class ExternalIcebergIssuedReadVerifier {
         this.registeredWorkers = Objects.requireNonNull(registeredWorkers);
         this.controlEpoch = Objects.requireNonNull(controlEpoch);
         this.qualification = qualification;
-        if (qualification == null && metadata.paimonReader().isEmpty() && metadata.lanceReader().isEmpty()) {
+        if (qualification == null && metadata.paimonReader().isEmpty()) {
             throw denied();
         }
         this.catalogs = Objects.requireNonNull(catalogs);
@@ -106,12 +106,7 @@ final class ExternalIcebergIssuedReadVerifier {
         }
         var original = entered.request().taskRequest();
         requireExactLocator(original, locator);
-        if (original.getSplitsList().stream().anyMatch(split ->
-                split.getFileDetail().getScanPartition().hasExternalLance())) {
-            var role = metadata.lanceReader().orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
-            if (!role.inventoryMatches(worker.capabilityInventory())) throw denied();
-            role.requireTask(original, worker.workerExecutionIdentity());
-        } else if (original.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())) {
+        if (original.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())) {
             var role = metadata.paimonReader().orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
             if (!role.inventoryMatches(worker.capabilityInventory())) throw denied();
             role.requireTask(original, worker.workerExecutionIdentity());
@@ -134,8 +129,6 @@ final class ExternalIcebergIssuedReadVerifier {
         if (!NativeDatasetControlBootstrap.matchesRegisteredPeer(peer, worker)
                 || worker.healthState() != HealthState.ACTIVE
                 || ((qualification == null || !qualification.inventoryMatches(worker.capabilityInventory()))
-                        && metadata.lanceReader().filter(reader -> reader.inventoryMatches(
-                                worker.capabilityInventory())).isEmpty()
                         && metadata.paimonReader().filter(reader -> reader.inventoryMatches(
                                 worker.capabilityInventory())).isEmpty())) {
             throw denied();

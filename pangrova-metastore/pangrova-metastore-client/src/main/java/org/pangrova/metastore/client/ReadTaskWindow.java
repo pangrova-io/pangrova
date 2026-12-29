@@ -46,6 +46,7 @@ import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.sha256;
 public final class ReadTaskWindow {
     /** Distinct window identities prevent a literal read from authorizing a split. */
     public static final class Source {
+        public static final Source EMBEDDING = new Source(null, "embedding-output/v1");
         public static final Source TABLE_FREE = new Source(null, "table-free-output/v1");
         private static final Source INSERT = new Source(null, "iceberg-insert-output/v1");
 
@@ -65,6 +66,12 @@ public final class ReadTaskWindow {
         /** Keep the admitted source for the terminal Native report, including its original split ID. */
         public static Source iceberg(DataSplit split) {
             return managed(split, "iceberg-read-output/v1");
+        }
+
+        /** A distinct pure read window for one exact external Lance registration. */
+        public static Source externalLance(org.pangrova.protocol.v2.TaskRequest task) {
+            return new Source(org.pangrova.protocol.catalog.ExternalLanceReadQualification.requireShape(task),
+                    "external-lance-read-output/v1");
         }
 
         /** A child has one exclusive task output, distinct from every foreground window. */

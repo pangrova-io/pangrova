@@ -61,6 +61,10 @@ public final class LiveMetaQueryHost {
     private static final String WRITER = "dedicated-meta-host";
     public static final String READER = "dedicated-history-reader";
     private static final String PRINCIPAL = "lake-owner";
+    public static void expectedEmbedding(float[] expected) {
+        LiveEmbeddingSql.expected(expected);
+    }
+
     public static final boolean EMBEDDING = "--embedding".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean PAIMON_EVOLVE = "--paimon-evolve".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean ICEBERG_CREATE = "--iceberg-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
@@ -213,7 +217,7 @@ public final class LiveMetaQueryHost {
             }
             var witnessed = storage.versions();
             int addedVersions = setup.routes().write().enabled() ? 2 * setup.routes().write().journalPairs()
-                    : EMBEDDING ? 14 : INDEX ? 10 : TABLE_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
+                    : EMBEDDING ? 16 : INDEX ? 10 : TABLE_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
             assertThat(witnessed).hasSize(versions.size() + addedVersions).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),

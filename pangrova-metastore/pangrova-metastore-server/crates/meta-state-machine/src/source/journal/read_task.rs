@@ -21,6 +21,8 @@ pub(in crate::source) use quality::quality_expiry;
 /// WorkerExecutionProofIntent and the selected purpose, including all three digests.
 #[derive(Clone, Debug)]
 pub struct ReadTaskApproval {
+    /// Name plus digest of the exact deployment, incarnation and configuration version.
+    pub embedding: Option<(String, [u8; 32])>,
     pub tenant: String,
     pub principal: String,
     pub acceptance_sha256: [u8; 32],
@@ -28,6 +30,7 @@ pub struct ReadTaskApproval {
     pub coordinator_enrollment_revision: u64,
     pub worker_id: String,
     pub expires_at: InstantValue,
+    pub external_lance: Option<meta_protocol::source::external::TaskSelection>,
     pub iceberg: Option<Box<meta_protocol::managed::iceberg::IcebergTaskSelection>>,
     /// Digest of the exact output binding and of the original INSERT authorization.
     pub insert: Option<[[u8; 32]; 2]>,
@@ -40,7 +43,20 @@ impl ReadTaskApproval {
         intent: &WorkerExecutionProofIntent,
         accepted: &journal::QueryJournalAcceptance,
     ) -> bool {
+        if self.external_lance.is_some()
+            && (self.insert.is_some() || self.quality.is_some() || self.iceberg.is_some())
+        {
+            return false;
+        }
         let owner = &accepted.original_owner;
+        if self.embedding.is_some()
+            && (self.iceberg.is_some()
+                || self.quality.is_some()
+                || self.insert.is_some()
+                || self.external_lance.is_some())
+        {
+            return false;
+        }
         if let Some(digests) = self.insert {
             if self.iceberg.is_none() || self.quality.is_some() || digests.contains(&[0; 32]) {
                 return false;
@@ -360,7 +376,10 @@ pub fn read_accepted_task_authority(
             return Ok(None);
         };
         expires_at = expires_at.min(until);
-    } else if !foreground_origin(admission.origin, approval.iceberg.is_some()) {
+    } else if !foreground_origin(
+        admission.origin,
+        approval.iceberg.is_some() || approval.external_lance.is_some(),
+    ) {
         return Ok(None);
     }
     if selected.exhausted
@@ -369,7 +388,28 @@ pub fn read_accepted_task_authority(
     {
         return Ok(None);
     }
+    if let Some(input) = &approval.external_lance {
+        if !crate::source::external::authorized_task(
+            &mut selected,
+            &approval.tenant,
+            &approval.principal,
+            input,
+        )? {
+            return Ok(None);
+        }
+    }
     let mut write_head = None;
+    if let Some((name, digest)) = &approval.embedding {
+        if !crate::source::embedding::require_current(
+            &mut selected,
+            &approval.tenant,
+            &approval.principal,
+            name,
+            digest,
+        )? {
+            return Ok(None);
+        }
+    }
     if let Some(input) = &approval.iceberg {
         let Some((until, head)) = iceberg::authorized(
             &mut selected,
@@ -402,7 +442,7 @@ pub fn read_accepted_task_authority(
     }))
 }
 
-// The signed approval covers the exact original acceptance. Only a managed
+// The signed approval covers the exact original acceptance. Only a signed physical
 // scan can bind a frozen SQL session revision in addition to an ordinary read.
 fn foreground_origin(origin: QueryOrigin, managed: bool) -> bool {
     match origin {

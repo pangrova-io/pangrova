@@ -38,11 +38,16 @@ final class SecurityBootstrap {
 
     static SecurityBootstrap meta(CoordinatorBootstrapConfig config, Supplier<CoordinatorMetaRuntime> runtime,
             Optional<MetaIcebergPlanningRead> declarations) {
+        return meta(config, runtime, declarations, Optional.empty());
+    }
+
+    static SecurityBootstrap meta(CoordinatorBootstrapConfig config, Supplier<CoordinatorMetaRuntime> runtime,
+            Optional<MetaIcebergPlanningRead> declarations, Optional<MetaExternalLanceRead> external) {
         if (!config.tenantEnabled()) {
             throw new IllegalStateException("Meta authorization requires tenant isolation");
         }
         config.requireAuthenticatedTenancy();
-        var catalogs = new CoordinatorMetaCatalogAuthority(runtime);
+        var catalogs = new CoordinatorMetaCatalogAuthority(runtime, external);
         return new SecurityBootstrap(config, () -> new CoordinatorMetaAccessControl(catalogs, declarations));
     }
 

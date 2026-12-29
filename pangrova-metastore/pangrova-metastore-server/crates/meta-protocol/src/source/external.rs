@@ -22,6 +22,14 @@ pub const PAGE_BYTES: usize = 32768;
 const LIMIT: usize = 8 * 1024 * 1024;
 pub type Id = [u8; 16];
 
+/// A Worker approval binds the full header, including the authenticated page chain.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct TaskSelection {
+    pub id: Id,
+    pub authorization_revision: u64,
+    pub original_sha256: Hash,
+}
+
 fn field(p: &mut Vec<u8>, s: &str) -> Result<(), CodecError> {
     text(s)?;
     if s.len() > 1024 || s.trim() != s || s.contains('\0') {
@@ -88,6 +96,10 @@ pub struct Original {
     pub first: Hash,
 }
 impl Original {
+    pub fn digest(&self) -> Result<Hash, CodecError> {
+        Ok(Sha256::digest(self.encode()?).into())
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
         let s = &self.snapshot;
         if !(1..=LIMIT).contains(&(self.size as usize))

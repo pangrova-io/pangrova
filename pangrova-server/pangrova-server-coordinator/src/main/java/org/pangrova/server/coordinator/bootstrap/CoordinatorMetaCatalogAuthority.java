@@ -42,13 +42,24 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
     private static final Duration MAX_CALL_TIMEOUT = Duration.ofSeconds(10);
 
     private final Supplier<CoordinatorMetaRuntime> selected;
+    private final Optional<MetaExternalLanceRead> externalLance;
+
+    Optional<MetaExternalLanceRead> externalLance() {
+        return externalLance;
+    }
 
     CoordinatorMetaCatalogAuthority(CoordinatorMetaRuntime runtime) {
+        this(() -> runtime);
         Objects.requireNonNull(runtime, "runtime");
-        this.selected = () -> runtime;
     }
 
     CoordinatorMetaCatalogAuthority(Supplier<CoordinatorMetaRuntime> selected) {
+        this(selected, Optional.empty());
+    }
+
+    CoordinatorMetaCatalogAuthority(Supplier<CoordinatorMetaRuntime> selected,
+            Optional<MetaExternalLanceRead> externalLance) {
+        this.externalLance = Objects.requireNonNull(externalLance);
         this.selected = Objects.requireNonNull(selected, "selected");
     }
 

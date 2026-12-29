@@ -75,7 +75,9 @@ final class MetaPlanningCatalog implements PlanningCatalog {
                 throw new CatalogBackendException("The selected catalog deployment changed");
             }
             return MetaCatalogDeploymentProjection.managedIceberg(descriptor)
-                    || MetaCatalogDeploymentProjection.managedPaimon(descriptor) && insert(name).isPresent();
+                    || MetaCatalogDeploymentProjection.managedPaimon(descriptor) && insert(name).isPresent()
+                    || authority instanceof CoordinatorMetaCatalogAuthority source
+                            && source.externalLance().filter(role -> role.supports(descriptor)).isPresent();
         });
     }
 
@@ -144,6 +146,16 @@ final class MetaPlanningCatalog implements PlanningCatalog {
             }
             var catalog = current(access, key.catalog()).orElseThrow(() ->
                     new AccessDeniedException("Managed catalog is not available"));
+            if (authority instanceof CoordinatorMetaCatalogAuthority source
+                    && source.externalLance().filter(role -> role.role().inventory().table().equals(key)).isPresent()) {
+                var external = source.externalLance().orElseThrow();
+                if (snapshot.isPresent()
+                        && snapshot.getAsLong() != external.role().inventory().registration().version()) {
+                    throw new AccessDeniedException("External read differs from the registered snapshot");
+                }
+                return external.select(access, session.getUser())
+                        .map(current -> new ExternalLancePlanning(external.role(), current).declaration());
+            }
             var selected = read.select(session, key, snapshot, catalog, access);
             selected.ifPresent(binding -> {
                 var identity = binding.binding().schemaIdentity().orElseThrow(() ->

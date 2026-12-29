@@ -1763,6 +1763,8 @@ file {
     field { name: "iceberg_read_approval" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergReadApproval" }
     field { name: "quality_read_approval" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "qualityReadApproval" }
     field { name: "iceberg_write_approval" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergWriteApproval" }
+    field { name: "external_lance_read_approval" number: 19 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "externalLanceReadApproval" }
+    field { name: "embedding_approval" number: 20 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "embeddingApproval" }
     oneof_decl { name: "_fencing_token" }
     oneof_decl { name: "_original_control_epoch" }
   }
@@ -1794,7 +1796,9 @@ file {
     field { name: "iceberg_read_approval_sha256" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergReadApprovalSha256" }
     field { name: "quality_read_approval_sha256" number: 18 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "qualityReadApprovalSha256" }
     field { name: "iceberg_write_approval_sha256" number: 19 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergWriteApprovalSha256" }
+    field { name: "external_lance_read_approval_sha256" number: 21 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "externalLanceReadApprovalSha256" }
     field { name: "iceberg_write_head" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergWriteHead" json_name: "icebergWriteHead" }
+    field { name: "embedding_approval_sha256" number: 22 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "embeddingApprovalSha256" }
     oneof_decl { name: "_task_revision" }
     oneof_decl { name: "_worker_enrollment_revision" }
     oneof_decl { name: "_worker_registration_revision" }

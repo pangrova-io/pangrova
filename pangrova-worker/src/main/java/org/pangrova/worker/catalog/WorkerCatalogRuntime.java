@@ -948,7 +948,14 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     CatalogControlLease leaseExternalOssRead(org.pangrova.protocol.v2.TaskRequest original,
             org.pangrova.protocol.v2.DataSplit selected, Runnable requireOriginalOwner) {
-        return catalogs.leaseExternalOssRead(original, selected, requireOriginalOwner);
+        return leaseExternalOssRead(original, selected, requireOriginalOwner, () -> requireOriginalOwner);
+    }
+
+    /** Select a fresh read authority after the exact catalog route, immediately before secret resolution. */
+    CatalogControlLease leaseExternalOssRead(org.pangrova.protocol.v2.TaskRequest original,
+            org.pangrova.protocol.v2.DataSplit selected, Runnable requireOriginalOwner,
+            java.util.function.Supplier<Runnable> selectRead) {
+        return catalogs.leaseExternalOssRead(original, selected, requireOriginalOwner, selectRead);
     }
 
     /** Lease the original catalog for a public retained result after its read owner confirms admission. */

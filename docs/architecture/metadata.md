@@ -1384,6 +1384,14 @@ or a newer ACL. Descriptor issuance verifies the subject again before token
 signing and checks the lease and ACL expiry before returning. A subsequent
 request obtains a fresh observation.
 
+Before a Stage import can resubmit its original child, the Coordinator checks
+the deterministic child execution ID and the principal-scoped acceptance
+key in Meta. The accepted request must match the tenant, principal, manifest,
+SQL and row digests. An expired, conflicting or unresolved observation
+blocks submission. A failed or cancelled child still requires the Stage
+owner to prove that the write was not published and that work has drained.
+Query history alone cannot confirm a native publication.
+
 For training Datasets, PostgreSQL still owns publication and read leases.
 Publishing external Stage media requires the same authorization order
 for Stage access, profile changes, role and tenant changes, and Dataset
@@ -2872,12 +2880,13 @@ Serialization example:
 
 ### 4.7 Table Control Plane (Ownership and Admission)
 
-At startup the coordinator selects the `postgresql` `TableStoreFactory` through
-`ServiceLoader` and supplies the metadata data source. The factory creates the
-ownership, statistics, governance binding and maintenance repositories together.
-`CatalogRegistry` receives them before it opens catalogs. SQL maintenance and
-scheduled maintenance share the same policy service and persisted run history.
-Tests select a fresh memory store set or provide a PostgreSQL authority explicitly.
+The Coordinator selects managed Iceberg and Paimon tables from an acknowledged
+MetaServer catalog deployment. The provider must match the current internal
+owner and the catalog must be active, configured with `type=meta` and serving
+the caller's tenant. A missing owner, an unacknowledged revision or a private
+retained deployment cannot open a managed SQL write. Table creation and
+initial write planning use this same deployment identity. Statistics, policy
+bindings and maintenance operations each require their own authority.
 
 The Coordinator acquires the Paimon catalog format from the same artifact as
 the installed connector factory. It uses this service to observe, pin and

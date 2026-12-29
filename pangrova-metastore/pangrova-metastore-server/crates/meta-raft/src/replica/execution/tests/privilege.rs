@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A privilege mutation requires the original admission, live work and signed DDL.
+pub(super) mod external;
 use super::{ddl::*, *};
 use meta_protocol::source::{
     acl::{privilege::*, AclCell, AclIdentity, GrantChildren, RoleGrants},

@@ -19,9 +19,20 @@ public interface TaskAdmissionAuthority {
      */
     TaskAdmissionProof verify(TaskAdmissionSealRequest seal);
 
+    /** Original external Lance read under an active independently qualified registration. */
+    interface ExternalLance extends TaskAdmissionAuthority {
+        /** Verify the current registration and the committed dispatch for this exact Worker. */
+        TaskAdmissionProof verifyExternalLance(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
     /** Only this separate authority may select an approved managed Iceberg INSERT. */
     interface IcebergWrite extends TaskAdmissionAuthority {
         TaskAdmissionProof verifyIcebergWrite(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
+    /** Certifies the model, its deployment revision and grant for one original task. */
+    interface Embedding extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyEmbedding(TaskAdmissionSealRequest seal, ByteString approval);
     }
 
     /** A manual quality child must be joined to its original parent before execution. */

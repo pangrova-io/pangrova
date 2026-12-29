@@ -85,7 +85,7 @@ public final class TableFreeReadTaskContract {
         return CanonicalTaskAdmissionSeals.create(task);
     }
 
-    private static Plan plan(int value, String column) {
+    static Plan plan(int value, String column) {
         var required = Type.Nullability.NULLABILITY_REQUIRED;
         var schema = NamedStruct.newBuilder().addNames(column)
                 .setStruct(Type.Struct.newBuilder().setNullability(required)

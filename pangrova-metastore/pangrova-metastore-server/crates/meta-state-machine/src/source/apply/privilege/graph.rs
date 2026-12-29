@@ -25,6 +25,7 @@ impl Role {
                 None => {
                     self.row.issued.remove(i);
                     self.row.profiles.remove(&id);
+                    self.row.external_reads.remove(&id);
                 }
             }
         } else {
@@ -82,7 +83,7 @@ impl<'a, 'v, 'd> Graph<'a, 'v, 'd> {
             let effective = row.effective(base.clone()).map_err(|_| capacity())?;
             let inactive = self
                 .selected
-                .inactive_profile_grants(&effective, Some(&row))?;
+                .inactive_bound_grants(&effective, Some(&row))?;
             if self.selected.exhausted {
                 return Err(capacity());
             }
@@ -121,6 +122,7 @@ impl<'a, 'v, 'd> Graph<'a, 'v, 'd> {
         parents: &[u64],
         option: bool,
         now: InstantValue,
+        external: Option<([u8; 16], [u8; 32])>,
     ) -> Result<u32, PlanError> {
         let profile = if change.object_type == "STORAGE_PROFILE"
             && change
@@ -142,10 +144,12 @@ impl<'a, 'v, 'd> Graph<'a, 'v, 'd> {
         };
         let mut count = 0;
         for (privilege, parent) in change.privileges.iter().zip(parents) {
+            let binding = external.filter(|_| matches!(privilege.as_str(), "SELECT" | "ALL"));
             for name in &change.roles {
                 let role = self.role(name)?;
                 if let Some(g) = role.visible()?.grants.iter().find(|g| {
                     change.exact(g)
+                        && role.row.external_reads.get(&g.id).copied() == binding
                         && g.privilege == *privilege
                         && g.granted_by.as_deref() == Some(principal)
                         && g.parent_grant_id == Some(*parent)
@@ -188,6 +192,9 @@ impl<'a, 'v, 'd> Graph<'a, 'v, 'd> {
                 {
                     recipient.profiles.insert(id, incarnation);
                 }
+                if let Some(identity) = binding {
+                    recipient.external_reads.insert(id, identity);
+                }
                 recipient.issued.push(OriginalGrant {
                     id,
                     privilege: privilege.clone(),
@@ -219,7 +226,15 @@ impl<'a, 'v, 'd> Graph<'a, 'v, 'd> {
         let mut targets = BTreeMap::new();
         let all = change.privileges.iter().any(|p| p == "ALL");
         for name in &change.roles {
-            for g in self.role(name)?.visible()?.grants {
+            // Inactive grants cannot support new grants, but their original
+            // owner must still be able to withdraw the whole dependency tree.
+            let role = self.role(name)?;
+            for g in role
+                .row
+                .effective(role.base.clone())
+                .map_err(|_| capacity())?
+                .grants
+            {
                 if change.exact(&g)
                     && g.privilege != "OWNER"
                     && (owner || g.granted_by.as_deref() == Some(principal))
@@ -242,9 +257,11 @@ impl<'a, 'v, 'd> Graph<'a, 'v, 'd> {
                         if tenant != self.tenant {
                             continue;
                         }
-                        let grant = self
-                            .role(&role)?
-                            .visible()?
+                        let source = self.role(&role)?;
+                        let grant = source
+                            .row
+                            .effective(source.base.clone())
+                            .map_err(|_| capacity())?
                             .grants
                             .into_iter()
                             .find(|g| g.id == id && g.parent_grant_id == Some(parent))

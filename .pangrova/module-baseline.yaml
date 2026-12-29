@@ -3253,7 +3253,6 @@ artifacts:
       - org.pangrova.persistence.table.postgresql.maintenance
       - org.pangrova.persistence.table.postgresql.policy
       - org.pangrova.persistence.table.postgresql.provider
-      - org.pangrova.persistence.table.postgresql.statistics
     providers:
       "org.pangrova.persistence.table.api.provider.TableStoreFactory":
         - org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory
@@ -4503,7 +4502,6 @@ artifacts:
         - pangrova-metastore-security-memory
         - pangrova-metastore-security-postgresql
         - pangrova-metastore-streaming-postgresql
-        - pangrova-metastore-table-api
         - pangrova-metastore-table-postgresql
         - pangrova-metastore-workflow-api
         - pangrova-metastore-workflow-postgresql

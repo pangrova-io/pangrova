@@ -480,6 +480,9 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     };
                     row.effective(base).map_err(err)?;
                     for g in &row.issued {
+                        if let Some((id, digest)) = row.external_reads.get(&g.id) {
+                            self.check_external_grant(&row.tenant, g, id, digest)?;
+                        }
                         if let Some(profile) = g.bound_profile() {
                             let id = row
                                 .profiles

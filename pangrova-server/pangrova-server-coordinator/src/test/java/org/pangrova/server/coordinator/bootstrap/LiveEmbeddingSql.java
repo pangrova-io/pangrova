@@ -23,6 +23,13 @@ import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.readSt
 
 /** Authenticated DDL and Flight reads against two separately enrolled Coordinators. */
 record LiveEmbeddingSql(HttpClient client, String root, String member, String outsider) {
+    private static float[] expectedEmbedding;
+
+    static void expected(float[] expected) {
+        assertThat(expected).hasSize(384);
+        expectedEmbedding = expected.clone();
+    }
+
     private static final String MODEL = "local_all_minilm";
     private static final String ALTER = "ALTER EMBEDDING MODEL " + MODEL
             + " SET (expected_version = 0, max_batch_size = 8)";
@@ -42,6 +49,7 @@ record LiveEmbeddingSql(HttpClient client, String root, String member, String ou
             sql.run("create", create, session, null);
             sql.run("duplicate", create, session, "AI-0002");
             sql.run("alter", ALTER, session, null);
+            sql.run("invoke", "SELECT AI_EMBED('local_all_minilm', 'Pangrova red apple') AS embedding", null, null);
             sql.run("stale", ALTER, session, "AI-0005");
             sql.run("unproven", "DROP EMBEDDING MODEL " + MODEL, session, "AI-0007");
             sql.run("forbidden", "DROP EMBEDDING MODEL ungranted", session, "AI-0006");
@@ -82,7 +90,17 @@ record LiveEmbeddingSql(HttpClient client, String root, String member, String ou
             try (var fetcher = new FlightResultFetcher();
                     var cursor = fetcher.open(result.resultEndpoint(), System.currentTimeMillis() + 10_000)) {
                 assertTrue(cursor.next());
-                if (key.startsWith("show")) {
+                if (key.equals("invoke")) {
+                    assertThat(cursor.columns()).hasSize(1);
+                    assertEquals("embedding", cursor.columns().get(0).name());
+                    var vector = (float[]) cursor.value(0);
+                    assertThat(vector).hasSize(384);
+                    for (int i = 0; i < vector.length; i++) {
+                        assertThat(vector[i]).isFinite().isCloseTo(expectedEmbedding[i],
+                                org.assertj.core.data.Offset.offset(1e-5f));
+                    }
+                    System.out.println("PASS AI_EMBED returned all 384 real provider coordinates");
+                } else if (key.startsWith("show")) {
                     assertThat(cursor.columns()).extracting(column -> column.name())
                             .containsExactly("name", "provider", "endpoint", "dimension", "max_batch_size",
                                     "version", "deployment_version", "deployment_signature_sha256");

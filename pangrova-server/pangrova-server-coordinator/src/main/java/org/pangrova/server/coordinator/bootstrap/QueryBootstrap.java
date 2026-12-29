@@ -611,7 +611,7 @@ final class QueryBootstrap {
             java.util.Objects.requireNonNull(copy, "copy");
             java.util.Objects.requireNonNull(generation, "generation");
             java.util.Objects.requireNonNull(streaming, "streaming");
-            if ((streaming.isPresent() || generation.isPresent() || stage.isPresent()) && commits.isEmpty()) {
+            if ((streaming.isPresent() || generation.isPresent()) && commits.isEmpty()) {
                 throw new IllegalStateException("This publication role requires an explicit commit journal");
             }
         }
@@ -741,8 +741,8 @@ final class QueryBootstrap {
         durableRecovery.installShuffleCleanup(queryManager, queryDispatcher);
         taskStatusReceiver = buildTaskStatusReceiver(source);
         if (stageImports != null) {
-            stageImports.start(queryManager, stateJournal, writeCommitJournal(),
-                    remoteTaskDispatcher);
+            stageImports.start(queryManager, stateJournal, () -> new StageImportRuntime.ChildJournals(
+                    metaQueryJournal.publisher()::stageChild, writeCommitJournal()), remoteTaskDispatcher);
         }
         if (releasePolicies.retainedRealtimeHistory().isPresent()
                 && (queryExecutionBootstrap.trainingDatasetService() == null || moduleBootstrap == null
@@ -887,7 +887,7 @@ final class QueryBootstrap {
         }
         org.pangrova.coordinator.query.execution.split.StageSplitSource stageReads = indexedReads;
         if (metadataBootstrap == null && metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority source) {
-            stageReads = new MetaStageSplitSource(
+            stageReads = new MetaStageSplitSource(source,
                     new MetaIcebergStageSplits(source, metaCatalogProjection, secretResolver),
                     id -> queryManager.getStateMachine(id));
         }

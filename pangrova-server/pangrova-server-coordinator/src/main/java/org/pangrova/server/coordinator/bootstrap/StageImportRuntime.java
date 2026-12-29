@@ -317,16 +317,21 @@ final class StageImportRuntime implements AutoCloseable {
                         input -> qualifyNativeWriter(qualification, input))))).orElse(null);
     }
 
-    synchronized void start(QueryManager queries, QueryStateJournal journal, WriteCommitJournal writes,
-               RemoteTaskDispatcher dispatcher) {
+    record ChildJournals(StageImportChildWriter.ChildHistory history, WriteCommitJournal commits) {}
+
+    synchronized void start(QueryManager queries, QueryStateJournal journal,
+            java.util.function.Supplier<ChildJournals> journals, RemoteTaskDispatcher dispatcher) {
         if (closed || service != null) throw new IllegalStateException("Stage runtime already started or closed");
         var prep = new org.pangrova.coordinator.file.importing.StageImportPreparationDispatcher(
                 imports, journal, deps.workers(), dispatcher, deps.coordination()::getCurrentEpoch,
                 exactQualification);
-        var child = publicationMode == StagePublicationMode.GOVERNED_CONTENT
-                ? new StageImportChildWriter(queries, journal, writes, new OtelExecutionTraceContextFactory()) : null;
-        if (frozenNativeChild.isPresent()) {
-            frozenWriter = new StageImportChildWriter(queries, journal, writes, new OtelExecutionTraceContextFactory());
+        StageImportChildWriter child = null;
+        if (publicationMode == StagePublicationMode.GOVERNED_CONTENT || frozenNativeChild.isPresent()) {
+            var selected = journals.get();
+            var writer = new StageImportChildWriter(queries, selected.history(), selected.commits(),
+                    new OtelExecutionTraceContextFactory());
+            if (publicationMode == StagePublicationMode.GOVERNED_CONTENT) child = writer;
+            else frozenWriter = writer;
         }
         service = new StageImportJobService(new StageImportJobService.Dependencies(jobs, imports,
                 StageImportJobService.ownership(deps.coordination(), deps.config().coordinatorId()),
@@ -498,7 +503,7 @@ final class StageImportRuntime implements AutoCloseable {
         }
         var binding = imports.requireFrozenExactIntent(id, sha, actor, parent).write();
         var writer = requireFrozenWriter();
-        if (claim.isEmpty() || writer.terminalFailure(binding)) {
+        if (claim.isEmpty() || writer.terminalFailure(manifest, binding)) {
             // The Stage store, not the in-memory observation, proves all receipts and retirement.
             if (!imports.abort(id, sha, actor, parent).aborted()) {
                 throw new IllegalStateException("Original frozen Stage abort was not recorded");

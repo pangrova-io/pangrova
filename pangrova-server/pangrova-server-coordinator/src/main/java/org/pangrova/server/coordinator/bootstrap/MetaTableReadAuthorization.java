@@ -56,6 +56,17 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         if (access == null) {
             access = catalogs.read(read.tenant(), user.principal());
         }
+        if (ConnectorFormat.LANCE.formatName().equals(read.identity().format())) {
+            var current = catalogs.externalLance().orElseThrow(MetaTableReadAuthorization::denied)
+                    .require(access, read);
+            // Only an explicit whole-table GRANT bound to this exact signed registration
+            // authorizes every field. No metadata grant or imported name can select this branch.
+            var decision = current.role().declaration().getReadDeclaration().getFieldsList().stream()
+                    .map(field -> new Column(field.getFieldId(), field.getName(), true, Optional.empty(), Map.of()))
+                    .collect(Collectors.toUnmodifiableMap(Column::name, Function.identity()));
+            selected.put(key, new Policy(read, Optional.empty(), decision));
+            return;
+        }
         selected.put(key, load(read, access).policy());
     }
 

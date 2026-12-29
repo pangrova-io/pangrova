@@ -109,8 +109,27 @@ impl Transition<'_> {
                 if original.is_some() {
                     return Err(conflict());
                 }
-                let acl = load_acl(selected, &actor.tenant, &actor.principal)?
+                let mut acl = load_acl(selected, &actor.tenant, &actor.principal)?
                     .ok_or(PlanError::Denied)?;
+                let external =
+                    selected.external_grant(&actor.tenant, change, &intent.owner.execution_id)?;
+                if let Some(identity) = external {
+                    for role in &mut acl.grants {
+                        let local = selected.acl(AclIdentity::Delegations(
+                            actor.tenant.clone(),
+                            role.role.clone(),
+                        ))?;
+                        if selected.exhausted {
+                            return Err(capacity());
+                        }
+                        let row = match local {
+                            Some(AclCell::Delegations(row)) => Some(row),
+                            None => None,
+                            _ => return Err(PlanError::Denied),
+                        };
+                        retain_registration_parents(role, row.as_ref(), identity);
+                    }
+                }
                 let refs = acl.refs();
                 let view = acl.view(&refs);
                 let parents = change
@@ -118,9 +137,14 @@ impl Transition<'_> {
                     .ok_or(PlanError::Denied)?;
                 let mut graph = Graph::new(selected, &actor.tenant, applied);
                 let changed = match change.operation {
-                    Operation::Grant { option } => {
-                        graph.grant(change, &actor.principal, &parents, option, cmd.observed_at)?
-                    }
+                    Operation::Grant { option } => graph.grant(
+                        change,
+                        &actor.principal,
+                        &parents,
+                        option,
+                        cmd.observed_at,
+                        external,
+                    )?,
                     Operation::Revoke {
                         option_only,
                         cascade,
@@ -176,5 +200,134 @@ impl Transition<'_> {
             },
             entered_now: false,
         })
+    }
+}
+
+impl Selected<'_, '_> {
+    /// Only a current, exact table GRANT can open the signed external observation.
+    /// The name must have still referred to this registration when SQL was admitted.
+    fn external_grant(
+        &mut self,
+        tenant: &str,
+        change: &PrivilegeChange,
+        query: &str,
+    ) -> Result<Option<([u8; 16], [u8; 32])>, PlanError> {
+        use meta_protocol::source::{
+            acl::TableIdentity,
+            external::{Cell, Target},
+        };
+        if !matches!(change.operation, Operation::Grant { .. })
+            || change.object_type != "TABLE"
+            || !change
+                .privileges
+                .iter()
+                .any(|p| matches!(p.as_str(), "SELECT" | "ALL"))
+        {
+            return Ok(None);
+        }
+        let key = catalog::catalog_current_key(self.generation, &change.catalog).map_err(err)?;
+        let Some(CatalogCell::Current(catalog)) = self.catalog(key)? else {
+            return Ok(None);
+        };
+        if catalog.provider != "lance" {
+            return Ok(None);
+        }
+        let target = Target {
+            table: TableIdentity {
+                tenant: tenant.into(),
+                catalog: change.catalog.clone(),
+                schema: change.schema.clone().ok_or(PlanError::Denied)?,
+                table: change.object.clone().ok_or(PlanError::Denied)?,
+            },
+            incarnation: catalog.incarnation.clone(),
+            revision: catalog.revision,
+        };
+        let key = target.binding(self.generation).map_err(err)?;
+        let Some((revision, SourceCell::External(cell))) = self.table_cell::<SourceCell>(key)?
+        else {
+            return Ok(None);
+        };
+        let Cell::Binding(current, id) = *cell else {
+            return Err(PlanError::Denied);
+        };
+        let (admitted, _) = self
+            .admission_record(query.as_bytes())?
+            .ok_or(PlanError::Denied)?;
+        if current != target || revision >= admitted {
+            return Err(conflict());
+        }
+        let original = crate::source::external::bound(self, &id, &target, revision)?;
+        if catalog
+            .require_lance_source(
+                &target.table,
+                &target.incarnation,
+                target.revision,
+                &original.snapshot.dataset_uri,
+            )
+            .is_err()
+        {
+            return Err(PlanError::Denied);
+        }
+        Ok(Some((id, original.digest().map_err(err)?)))
+    }
+}
+
+/// Restrict table-level delegation before picking the oldest eligible parent.
+/// Catalog and schema authority continue to cover new registrations in their scope.
+fn retain_registration_parents(
+    role: &mut RoleGrants,
+    local: Option<&Delegations>,
+    identity: ([u8; 16], [u8; 32]),
+) {
+    role.grants.retain(|grant| {
+        grant.object_type != "TABLE"
+            || local.and_then(|row| row.external_reads.get(&grant.id)) == Some(&identity)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_parents_preserve_scope_and_require_the_exact_external_original() {
+        let mut local = Delegations::new("tenant", "reader");
+        let current = ([1; 16], [2; 32]);
+        local.external_reads.insert(2, ([3; 16], current.1));
+        local.external_reads.insert(3, (current.0, [4; 32]));
+        local.external_reads.insert(4, current);
+        let make = |id, kind: &str| OriginalGrant {
+            id,
+            privilege: "SELECT".into(),
+            object_type: kind.into(),
+            catalog: Some("lake".into()),
+            schema: (kind != "CATALOG").then(|| "raw".into()),
+            table: (kind == "TABLE").then(|| "events".into()),
+            column: None,
+            with_grant_option: true,
+            cascade_revoke: false,
+            granted_by: Some("owner".into()),
+            granted_at: InstantValue {
+                epoch_second: 1,
+                nano: 0,
+            },
+            parent_grant_id: None,
+        };
+        let mut role = RoleGrants {
+            role: "reader".into(),
+            grants: vec![
+                make(1, "TABLE"),
+                make(2, "TABLE"),
+                make(3, "TABLE"),
+                make(4, "TABLE"),
+                make(5, "SCHEMA"),
+                make(6, "CATALOG"),
+            ],
+        };
+        let ids = |r: &RoleGrants| r.grants.iter().map(|g| g.id).collect::<Vec<_>>();
+        retain_registration_parents(&mut role, Some(&local), current);
+        assert_eq!(ids(&role), [4, 5, 6]);
+        retain_registration_parents(&mut role, None, current);
+        assert_eq!(ids(&role), [5, 6]);
     }
 }

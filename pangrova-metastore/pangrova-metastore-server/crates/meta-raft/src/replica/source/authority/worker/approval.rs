@@ -24,6 +24,18 @@ impl SignedReadTaskApproval {
 
     const INSERT: &[u8] = b"\xffIWR";
 
+    const EXTERNAL_LANCE: &[u8] = b"\xffLXR";
+
+    pub fn is_external_lance(&self) -> bool {
+        self.raw.starts_with(Self::EXTERNAL_LANCE)
+    }
+
+    const EMBEDDING: &[u8] = b"\xffEMB";
+
+    pub fn is_embedding(&self) -> bool {
+        self.raw.starts_with(Self::EMBEDDING)
+    }
+
     pub fn is_insert(&self) -> bool {
         self.raw.starts_with(Self::INSERT)
     }
@@ -49,7 +61,14 @@ impl SignedReadTaskApproval {
             return None;
         }
         let mut input = self.raw.as_slice();
+        let embedding = if self.is_embedding() {
+            input = input.strip_prefix(Self::EMBEDDING)?;
+            Some((text(&mut input)?, digest(&mut input)?))
+        } else {
+            None
+        };
         let mut insert = None;
+        let mut external_lance = None;
         let (iceberg, quality) = if self.is_insert() {
             input = input.strip_prefix(Self::INSERT)?;
             let target = iceberg_selection(&mut input)?;
@@ -60,6 +79,21 @@ impl SignedReadTaskApproval {
             let iceberg = iceberg_selection(&mut input)?;
             let purpose = quality_selection(&mut input, intent)?;
             (Some(Box::new(iceberg)), Some(purpose))
+        } else if self.is_external_lance() {
+            input = input.strip_prefix(Self::EXTERNAL_LANCE)?;
+            // Worker and Coordinator independently verify this plan and exact split.
+            digest(&mut input)?;
+            digest(&mut input)?;
+            let id = input.split_off(..16)?.try_into().ok()?;
+            if id == [0; 16] {
+                return None;
+            }
+            external_lance = Some(meta_protocol::source::external::TaskSelection {
+                id,
+                authorization_revision: number(&mut input)?,
+                original_sha256: digest(&mut input)?,
+            });
+            (None, None)
         } else if self.is_iceberg() {
             input = input.strip_prefix(Self::ICEBERG)?;
             (Some(Box::new(iceberg_selection(&mut input)?)), None)
@@ -87,10 +121,14 @@ impl SignedReadTaskApproval {
             return None;
         }
         let prefix = self.raw.get(..self.raw.len().checked_sub(input.len())?)?;
-        let mut message = if insert.is_some() {
+        let mut message = if embedding.is_some() {
+            b"pangrova.embedding-task.v1\0".to_vec()
+        } else if insert.is_some() {
             b"pangrova.iceberg-write-task.v1\0".to_vec()
         } else if quality.is_some() {
             b"pangrova.quality-read-task.v1\0".to_vec()
+        } else if external_lance.is_some() {
+            b"pangrova.external-lance-read-task.v1\0".to_vec()
         } else if iceberg.is_some() {
             b"pangrova.iceberg-read-task.v1\0".to_vec()
         } else {
@@ -120,6 +158,8 @@ impl SignedReadTaskApproval {
         )
         .ok()?;
         Some(ReadTaskApproval {
+            external_lance,
+            embedding,
             iceberg,
             insert,
             quality,

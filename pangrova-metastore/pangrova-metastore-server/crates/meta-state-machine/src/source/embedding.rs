@@ -78,3 +78,29 @@ pub fn read_embedding_models(
         EmbeddingDirectory::Complete(rows)
     }))
 }
+
+/// Read the current grant and exact revision in the admission's own pinned view.
+pub(super) fn require_current(
+    selected: &mut Selected<'_, '_>,
+    tenant: &str,
+    principal: &str,
+    name: &str,
+    digest: &[u8; 32],
+) -> io::Result<bool> {
+    let Ok(key) = embedding::key(selected.generation, tenant, name) else {
+        return Ok(false);
+    };
+    let Some(owner) = load_acl(selected, tenant, principal)? else {
+        return Ok(false);
+    };
+    let refs = owner.refs();
+    let acl = owner.view(&refs);
+    if acl.require_active(principal, tenant).is_err() || !acl.covers_model(name, false) {
+        return Ok(false);
+    }
+    match selected.source(key)? {
+        Some(SourceCell::Embedding(model)) => Ok(model.digest().map_err(err)? == *digest),
+        Some(_) => Err(err("unexpected embedding record")),
+        None => Ok(false),
+    }
+}

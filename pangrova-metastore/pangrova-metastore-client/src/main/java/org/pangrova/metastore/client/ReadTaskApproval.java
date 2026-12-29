@@ -34,6 +34,38 @@ public final class ReadTaskApproval {
 
     private ReadTaskApproval() {}
 
+    /** Original signed external snapshot and inventory, distinct from every managed publication. */
+    public static ByteString externalLance(ExternalRegistrationClient.Scope target,
+            ExternalRegistrationClient.Registration registration, TaskRequest task) {
+        var prefix = org.pangrova.protocol.catalog.ExternalLanceReadQualification.approvalPrefix(task);
+        var split = task.getSplits(0);
+        var catalog = split.getCatalog();
+        var partition = split.getFileDetail().getScanPartition();
+        var selected = partition.getExternalLance();
+        var snapshot = registration.snapshot();
+        if (!task.getSecurity().getPrincipal().equals(target.principal())
+                || !task.getSecurity().getTenantId().equals(target.tenant())
+                || !snapshot.tenant().equals(target.tenant())
+                || !catalog.getCatalogName().equals(target.catalog())
+                || !catalog.getCatalogIncarnationId().equals(target.incarnation())
+                || catalog.getCatalogRevision() != target.revision()
+                || !String.join(".", target.catalog(), target.schema(), target.table()).equals(split.getSourceId())
+                || !registration.id().toString().equals(selected.getRegistrationId())
+                || !snapshot.datasetUri().equals(selected.getDatasetUri())
+                || snapshot.version() != selected.getVersion()
+                || !snapshot.manifestSha256().equals(partition.getManifestSha256().getDigest())
+                || !snapshot.schemaSha256().equals(partition.getPhysicalSchemaSha256().getDigest())
+                || !selected.getEvidenceSha256().equals(ByteString.copyFrom(
+                        Sha256Digests.sha256().digest(registration.evidence().toByteArray())))) {
+            throw new IllegalArgumentException("External task changed its authorized registration");
+        }
+        return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
+            prefix.writeTo(out);
+            out.writeLong(target.authorizationRevision());
+            out.write(ExternalRegistrationClient.taskDigest(target, registration));
+        }));
+    }
+
     /** Pin an exact current discovery. Meta independently selects this same roster at Worker admission. */
     public static ByteString iceberg(IcebergInputReader.Target target, IcebergInputReader.Input input,
             TaskRequest task) {
@@ -166,10 +198,12 @@ public final class ReadTaskApproval {
             var fields = new DataOutputStream(envelope);
             if (!selection.isEmpty()) {
                 if ((!selection.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)
+                        && !selection.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)
+                        && !selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX))
                         || selection.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) {
-                    throw new IllegalArgumentException("Invalid managed Iceberg selection");
+                    throw new IllegalArgumentException("Invalid task selection");
                 }
                 selection.writeTo(fields);
             }
@@ -233,6 +267,10 @@ public final class ReadTaskApproval {
     }
 
     private static String domain(ByteString selection) {
+        if (selection.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)) {
+            return "pangrova.external-lance-read-task.v1";
+        }
+        if (selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)) return "pangrova.embedding-task.v1";
         if (selection.isEmpty()) return "pangrova.table-free-task.v1";
         if (selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) return "pangrova.iceberg-write-task.v1";
         return selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)

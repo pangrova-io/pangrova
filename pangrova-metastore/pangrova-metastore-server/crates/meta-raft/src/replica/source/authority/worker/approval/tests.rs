@@ -188,3 +188,43 @@ fn quality_task_approvals_bind_parent_rule_predicate_and_physical_purpose() {
     }
     assert!(lines.next().is_none());
 }
+
+#[test]
+fn java_external_registration_approval_pins_attempt_inventory_and_policy() {
+    // Java 17 ReadTaskApproval.sign: generated route, attempt, seal and P-256 envelope.
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut lines = include_str!("external_lance.hex").lines().map(decode);
+    let canonical_root_route = lines.next().unwrap();
+    let attempt = lines.next().unwrap();
+    let seal = lines.next().unwrap();
+    let mut signed = SignedReadTaskApproval {
+        canonical_root_route,
+        raw: lines.next().unwrap(),
+    };
+    assert!(lines.next().is_none());
+    let intent = WorkerExecutionProofIntent {
+        attempt_sha256: Sha256::digest(&attempt).into(),
+        seal_sha256: Sha256::digest(&seal).into(),
+        canonical_attempt_body: attempt,
+        ..task()
+    };
+    let approval = signed.verify(&intent, &provider).unwrap();
+    assert_eq!(approval.principal, "alice");
+    assert_eq!(approval.tenant, "tenant");
+    assert!(approval.iceberg.is_none() && approval.quality.is_none() && approval.insert.is_none());
+    let selection = approval.external_lance.unwrap();
+    assert_eq!(selection.id, [6; 16]);
+    assert_eq!(selection.authorization_revision, 5);
+    assert_eq!(
+        selection.original_sha256.as_slice(),
+        decode("ec811a81e1be5ba8361d9309053f82175c343efe85468b9087444b3a0adff2cd")
+    );
+    // Physical plan, split, registration ID, ACL revision, original digest.
+    for offset in [4, 36, 68, 91, 92] {
+        signed.raw[offset] ^= 1;
+        assert!(signed.verify(&intent, &provider).is_none());
+        signed.raw[offset] ^= 1;
+    }
+    signed.raw[..4].copy_from_slice(SignedReadTaskApproval::ICEBERG);
+    assert!(signed.verify(&intent, &provider).is_none());
+}

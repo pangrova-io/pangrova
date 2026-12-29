@@ -45,6 +45,31 @@ final class MetaCatalogDeploymentProjectionTest {
     }
 
     @Test
+    void onlyAnActiveServingMetaCatalogSelectsTheManagedTableAuthority() {
+        for (var provider : List.of("iceberg", "paimon")) {
+            var current = new CatalogDescriptor("lake", CatalogType.CONNECTOR, provider, CatalogState.ACTIVE,
+                    Map.of("type", "meta"), "", Set.of(), "inc", 1, CatalogDeploymentUse.SERVING);
+            assertThat(MetaCatalogDeploymentProjection.managedIceberg(current)).isEqualTo(provider.equals("iceberg"));
+            assertThat(MetaCatalogDeploymentProjection.managedPaimon(current)).isEqualTo(provider.equals("paimon"));
+            for (var blocked : List.of(
+                    new CatalogDescriptor("lake", CatalogType.CONNECTOR, provider, CatalogState.SUSPENDED,
+                            Map.of("type", "meta"), "", Set.of(), "inc", 1, CatalogDeploymentUse.SERVING),
+                    new CatalogDescriptor("lake", CatalogType.CONNECTOR, provider, CatalogState.ACTIVE,
+                            Map.of(), "", Set.of(), "inc", 1, CatalogDeploymentUse.SERVING))) {
+                assertThat(MetaCatalogDeploymentProjection.managedIceberg(blocked)).isFalse();
+                assertThat(MetaCatalogDeploymentProjection.managedPaimon(blocked)).isFalse();
+            }
+        }
+    }
+
+    @Test
+    void icebergCannotBeAdmittedAsAPrivateRetainedDeployment() {
+        assertThatThrownBy(() -> new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                Map.of("type", "meta"), "", Set.of(), "inc", 1, CatalogDeploymentUse.PRIVATE_RETAINED_METADATA))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void paimonRequiresVerifiedInternalOwnershipAndServingState() {
         var managed = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
                 Map.of("type", "meta"), "", Set.of(), "inc", 1, CatalogDeploymentUse.SERVING);

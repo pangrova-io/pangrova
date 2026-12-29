@@ -133,7 +133,7 @@ impl<'a, 'b> Selected<'a, 'b> {
             Some(row) => row.effective(base).map_err(err)?,
             None => base,
         };
-        let inactive = self.inactive_profile_grants(&effective, local.as_ref())?;
+        let inactive = self.inactive_bound_grants(&effective, local.as_ref())?;
         effective.grants.retain(|g| !inactive.contains(&g.id));
         Ok((!self.exhausted).then_some(effective))
     }

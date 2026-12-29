@@ -151,6 +151,11 @@ public final class EmbeddingAuthorityClient {
                 .setEmbedding(encoded.envelope()).build();
     }
 
+    /** Covers every selected field including the immutable model identity and deployment. */
+    public static ByteString digest(EmbeddingModelRevision model) {
+        return ByteString.copyFrom(hash(DOMAIN, canonical(model)));
+    }
+
     static byte[] canonical(EmbeddingModelRevision model) {
         if (model.getIncarnation().size() != INCARNATION_BYTES
                 || model.getIncarnation().equals(ByteString.copyFrom(new byte[INCARNATION_BYTES]))

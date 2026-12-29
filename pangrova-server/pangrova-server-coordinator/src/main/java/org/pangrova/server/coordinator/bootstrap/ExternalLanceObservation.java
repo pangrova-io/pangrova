@@ -80,7 +80,7 @@ public record ExternalLanceObservation(SourceCatalogDeployment deployment, Exter
         throw new IllegalArgumentException("External Lance observation requires an exact S3 or OSS URI");
     }
 
-    private static ExactObjectRevision revision(StorageType provider, Receipt object) {
+    static ExactObjectRevision revision(StorageType provider, Receipt object) {
         return new ExactObjectRevision(provider, object.namespaceId(),
                 URI.create(object.uri()).getRawPath().substring(1), object.version(), object.bytes());
     }

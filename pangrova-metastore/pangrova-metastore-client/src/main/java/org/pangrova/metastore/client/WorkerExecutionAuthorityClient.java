@@ -131,11 +131,14 @@ public final class WorkerExecutionAuthorityClient {
             throw denied();
         }
         approval = MetaWireCodec.snapshot(approval);
+        boolean external = approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX);
         boolean iceberg = approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX);
         boolean write = approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX);
         int limit = write ? SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES : SubmitTaskRequest.MAX_READ_APPROVAL_BYTES;
         if (approval.size() > limit) throw denied();
+        boolean embedding = approval.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX);
         boolean quality = approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX);
+        boolean literal = !(iceberg || quality || write || external || embedding);
         var approvalDigest = approval.isEmpty() ? ByteString.EMPTY
                 : ByteString.copyFrom(Sha256Digests.sha256().digest(approval.toByteArray()));
         if (!localLease.hasFence() || !localLease.hasRegistrationRevision()
@@ -187,9 +190,11 @@ public final class WorkerExecutionAuthorityClient {
                         .setCanonicalAttemptBody(attempt.toByteString())
                         .setOriginalRequestSha256(requestSha)
                         .setAdmissionSealSha256(sealSha)
-                        .setTableFreeApproval(iceberg || quality || write ? ByteString.EMPTY : approval)
+                        .setTableFreeApproval(literal ? approval : ByteString.EMPTY)
+                        .setExternalLanceReadApproval(external ? approval : ByteString.EMPTY)
                         .setIcebergReadApproval(iceberg ? approval : ByteString.EMPTY)
                         .setIcebergWriteApproval(write ? approval : ByteString.EMPTY)
+                        .setEmbeddingApproval(embedding ? approval : ByteString.EMPTY)
                         .setQualityReadApproval(quality ? approval : ByteString.EMPTY)
                         .setOriginalControlEpoch(attempt.getControlEpoch())
                         .setStatusDeadline(
@@ -246,7 +251,9 @@ public final class WorkerExecutionAuthorityClient {
                 || !v.getOriginalRequestSha256().equals(requestSha)
                 || !v.getAdmissionSealSha256().equals(sealSha)
                 || !v.getTableFreeApprovalSha256().equals(
-                        iceberg || quality || write ? ByteString.EMPTY : approvalDigest)
+                        literal ? approvalDigest : ByteString.EMPTY)
+                || !v.getExternalLanceReadApprovalSha256().equals(external ? approvalDigest : ByteString.EMPTY)
+                || !v.getEmbeddingApprovalSha256().equals(embedding ? approvalDigest : ByteString.EMPTY)
                 || !v.getQualityReadApprovalSha256().equals(quality ? approvalDigest : ByteString.EMPTY)
                 || !v.getIcebergReadApprovalSha256().equals(iceberg ? approvalDigest : ByteString.EMPTY)
                 || !v.getIcebergWriteApprovalSha256().equals(write ? approvalDigest : ByteString.EMPTY)

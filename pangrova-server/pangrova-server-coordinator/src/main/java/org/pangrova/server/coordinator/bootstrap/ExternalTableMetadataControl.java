@@ -229,21 +229,6 @@ final class ExternalTableMetadataControl {
                 catalog.name(), catalog.incarnationId(), catalog.revision()));
     }
 
-    private Optional<org.pangrova.protocol.catalog.ExternalLanceReadQualification> lanceRead = Optional.empty();
-
-    void installLanceRead(org.pangrova.protocol.catalog.ExternalLanceReadQualification role) {
-        if (lanceRead.isPresent()) throw new IllegalStateException("External Lance read role already installed");
-        lanceRead = Optional.of(role);
-    }
-
-    Optional<org.pangrova.protocol.catalog.ExternalLanceReadQualification> lanceReader() { return lanceRead; }
-
-    Optional<ExternalRegistrationReadDiscovery> forLanceRead(CatalogDescriptor catalog) {
-        return lanceRead.filter(role -> "lance".equals(catalog.provider())
-                && catalog.name().equals(role.inventory().deployment().catalog()))
-                .map(role -> new ExternalLancePlanning(role, catalog, catalog(catalog), dependencies.queries()));
-    }
-
     private Optional<ExternalPaimonReadQualification> paimonRead = Optional.empty();
 
     void installPaimonRead(ExternalPaimonReadQualification role) {
@@ -574,25 +559,6 @@ final class ExternalTableMetadataControl {
      */
     void requireCurrentIssuedIcebergRead(CatalogRegistry catalogs, ExecutionAnchor anchor, TaskRequest issued)
             throws IOException {
-        if (issued.getSplitsList().stream().anyMatch(split ->
-                split.getFileDetail().getScanPartition().hasExternalLance())) {
-            var proof = lanceRead.orElseThrow();
-            var selected = proof.inventory();
-            var source = proof.requireTask(issued, proof.worker());
-            var security = issued.getSecurity();
-            var name = selected.deployment().catalog();
-            long version = selected.registration().version();
-            var scope = requireOriginalIssuedTable(anchor, security, name, source.getSourceId(),
-                    version, selected.registrationSha256());
-            if (!selected.table().equals(scope)) throw new SecurityException("External Lance relation changed");
-            var descriptor = catalogs.requireVisibleDescriptor(name, security.getTenantId());
-            new ExternalLancePlanning(proof, descriptor, catalog(descriptor), dependencies.queries()).requireActive();
-            if (!scope.equals(requireOriginalIssuedTable(anchor, security, name, source.getSourceId(),
-                    version, selected.registrationSha256()))) {
-                throw new SecurityException("Original external Lance policy binding changed");
-            }
-            return;
-        }
         if (issued.getSplitsList().stream().anyMatch(DataSplit::hasExternalPaimonRead)) {
             var proof = paimonRead.orElseThrow();
             var selected = proof.selected().inventory();

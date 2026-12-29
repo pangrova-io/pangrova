@@ -163,6 +163,37 @@ fn page(selected: &mut Selected<'_, '_>, id: &Id, ordinal: u16, revision: u64) -
     }
     Err(err("missing or future external registration page"))
 }
+/// One applied view must still contain the signed publication and current grants.
+pub(super) fn authorized_task(
+    selected: &mut Selected<'_, '_>,
+    tenant: &str,
+    principal: &str,
+    approval: &TaskSelection,
+) -> io::Result<bool> {
+    let Some((_, current)) = header(selected, &approval.id)? else {
+        return Ok(false);
+    };
+    if !current.active()
+        || current.original.target.table.tenant != tenant
+        || !current.original.snapshot.dataset_uri.starts_with("oss://")
+        || current.original.digest().map_err(err)? != approval.original_sha256
+    {
+        return Ok(false);
+    }
+    let query = Query {
+        target: current.original.target,
+        purpose: Purpose::Select,
+        authorization_revision: approval.authorization_revision,
+        principal: principal.into(),
+        id: Some(approval.id),
+        page: 0,
+    };
+    Ok(matches!(
+        read(selected, &query)?,
+        Some(ResultPage::ExternalRegistration(Some(_)))
+    ) && !selected.exhausted)
+}
+
 pub(super) fn read(
     selected: &mut Selected<'_, '_>,
     request: &Query,
@@ -192,6 +223,11 @@ pub(super) fn read(
         return Ok(None);
     }
     let original = bound(selected, &id, t, revision)?;
+    if request.purpose == Purpose::Select
+        && !has_read_grant(selected, &request.principal, &original)?
+    {
+        return Ok(None);
+    }
     if request.page >= original.count()
         || catalog
             .require_lance_source(
@@ -219,4 +255,36 @@ pub(super) fn read(
     Ok(Some(ResultPage::ExternalRegistration(Some(Box::new(
         observation,
     )))))
+}
+
+/// A role or schema grant permits discovery only. An explicit, whole-table
+/// GRANT after registration selects the original physical declaration.
+pub(super) fn has_read_grant(
+    selected: &mut Selected<'_, '_>,
+    principal: &str,
+    original: &Original,
+) -> io::Result<bool> {
+    let table = &original.target.table;
+    let Some(AclCell::DirectRoles(assigned)) =
+        selected.acl(AclIdentity::DirectRoles(principal.to_owned()))?
+    else {
+        return Ok(false);
+    };
+    let expected = (original.id, original.digest().map_err(err)?);
+    for role in assigned.roles {
+        let Some(AclCell::Delegations(row)) =
+            selected.acl(AclIdentity::Delegations(table.tenant.clone(), role))?
+        else {
+            continue;
+        };
+        if row.issued.iter().any(|g| {
+            row.external_reads.get(&g.id) == Some(&expected)
+                && g.catalog.as_ref() == Some(&table.catalog)
+                && g.schema.as_ref() == Some(&table.schema)
+                && g.table.as_ref() == Some(&table.table)
+        }) {
+            return Ok(!selected.exhausted);
+        }
+    }
+    Ok(false)
 }

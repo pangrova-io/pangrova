@@ -347,6 +347,12 @@ AI_EMBED(model VARCHAR, file FILE) → VECTOR(N) -- only for a binary-capable pr
 
 **Description:** Generates a dimensioned vector embedding for the input. The output dimension is bound from the exact model capability and must match the destination VECTOR type.
 
+On a dedicated MetaServer QUERY host, use a foreground SELECT with one
+registered model name, one nonblank literal text input and an optional
+output alias. The task admits up to 512 characters of text and requires
+the current tenant's `USAGE_MODEL` grant. File inputs, table scans and
+generated column writes require their own execution authority.
+
 **Parameters:**
 
 | Parameter | Type | Description |

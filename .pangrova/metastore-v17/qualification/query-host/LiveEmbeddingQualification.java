@@ -16,7 +16,12 @@ public final class LiveEmbeddingQualification extends ContainerTestBase {
                     options.put("worker.ai." + key,
                             value.replace(SharedAiProvider.EMBEDDING_LOGICAL_MODEL, "local_all_minilm")));
             System.setProperty("pangrova.test.embedding.endpoint", provider.endpoint("/v1/embeddings"));
+            var expected = provider.directEmbedding("Pangrova red apple");
+            org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.expectedEmbedding(expected);
+            long before = provider.requestCount("/v1/embeddings");
             LiveQueryHostQualification.run(args, options);
+            org.junit.jupiter.api.Assertions.assertEquals(before + 1, provider.requestCount("/v1/embeddings"));
+            System.out.println("PASS real provider called once across authenticated replay and restart");
         }
     }
 }
