@@ -7,8 +7,6 @@ import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.outbox.MetadataSyncService;
 import org.pangrova.metadata.outbox.TableVersionObservationReport;
 import org.pangrova.metadata.outbox.TableVersionObserver;
-import org.pangrova.persistence.catalog.postgresql.invalidation.PostgresInvalidationPoller;
-import org.pangrova.common.lifecycle.ResourceCloser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -16,33 +14,26 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
-/** Owns the coordinator's catalog sync and invalidation schedules across leadership terms. */
+/** Owns the coordinator's catalog sync and quality discovery schedules across leadership terms. */
 final class CatalogMaintenance implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(CatalogMaintenance.class);
     private static final long METADATA_SYNC_INTERVAL_SECONDS = 60;
-
-    private static final long INVALIDATION_CLEANUP_INTERVAL_HOURS = 24;
 
     // Metadata sync (leader-gated periodic sync for federation catalogs)
     private MetadataSyncService metadataSyncService;
     private TableVersionObserver versionObserver;
     private CatalogRegistry catalogRegistry;
-    private ScheduledExecutorService metadataSyncScheduler;
+    private final ScheduledExecutorService metadataSyncScheduler;
     private volatile ScheduledFuture<?> metadataSyncTask;
     private volatile Runnable qualityDiscovery;
 
-    // Invalidation log cleanup (leader-gated)
-    private PostgresInvalidationPoller invalidationPoller;
-    private ScheduledFuture<?> invalidationCleanupTask;
-    private ScheduledExecutorService invalidationCleanupScheduler;
-
     CatalogMaintenance() {
-        this(ManagedExecutorFactory.newSingleThreadScheduledExecutor("invalidation-cleanup"));
+        this(ManagedExecutorFactory.newSingleThreadScheduledExecutor("metadata-sync"));
     }
 
-    /** Owns the supplied executor for the process lifetime, across leadership terms. */
-    CatalogMaintenance(ScheduledExecutorService invalidationCleanupScheduler) {
-        this.invalidationCleanupScheduler = java.util.Objects.requireNonNull(invalidationCleanupScheduler);
+    /** Owns one scheduler across leadership terms and drains it on shutdown. */
+    CatalogMaintenance(ScheduledExecutorService scheduler) {
+        metadataSyncScheduler = java.util.Objects.requireNonNull(scheduler);
     }
 
     void setMetadataSyncDeps(MetadataSyncService syncService,
@@ -60,31 +51,10 @@ final class CatalogMaintenance implements AutoCloseable {
         qualityDiscovery = discovery;
     }
 
-    void setInvalidationPoller(PostgresInvalidationPoller poller) {
-        this.invalidationPoller = poller;
-    }
-
-    PostgresInvalidationPoller getInvalidationPoller() {
-        return invalidationPoller;
-    }
-
     void start() {
-        startMetadataSyncSchedule();
-        startInvalidationCleanupSchedule();
-    }
-
-    void stop() {
-        stopMetadataSyncSchedule();
-        stopInvalidationCleanupSchedule();
-    }
-
-    private void startMetadataSyncSchedule() {
         if (qualityDiscovery == null && (catalogRegistry == null
                 || metadataSyncService == null && versionObserver == null)) {
             return;
-        }
-        if (metadataSyncScheduler == null) {
-            metadataSyncScheduler = ManagedExecutorFactory.newSingleThreadScheduledExecutor("metadata-sync");
         }
         metadataSyncTask = metadataSyncScheduler.scheduleWithFixedDelay(
                 () -> ExecutorDrain.runOwned(metadataSyncScheduler, this::runMetadataSync),
@@ -93,7 +63,7 @@ final class CatalogMaintenance implements AutoCloseable {
         LOG.info("event=metadata_sync_started intervalSeconds={}", METADATA_SYNC_INTERVAL_SECONDS);
     }
 
-    private void stopMetadataSyncSchedule() {
+    void stop() {
         if (metadataSyncTask != null) {
             metadataSyncTask.cancel(false);
             metadataSyncTask = null;
@@ -174,53 +144,10 @@ final class CatalogMaintenance implements AutoCloseable {
         }
     }
 
-    private void startInvalidationCleanupSchedule() {
-        if (invalidationPoller == null || !invalidationPoller.allowsCleanup()) {
-            return;
-        }
-        invalidationCleanupTask = invalidationCleanupScheduler.scheduleWithFixedDelay(
-                () -> ExecutorDrain.runOwned(invalidationCleanupScheduler, () -> {
-                    try {
-                        invalidationPoller.cleanup();
-                    } catch (Exception e) {
-                        LOG.warn("event=invalidation_cleanup_failed error={}", e.getMessage());
-                    }
-                }),
-                INVALIDATION_CLEANUP_INTERVAL_HOURS, INVALIDATION_CLEANUP_INTERVAL_HOURS, TimeUnit.HOURS);
-        LOG.info("event=invalidation_cleanup_started intervalHours={}", INVALIDATION_CLEANUP_INTERVAL_HOURS);
-    }
-
-    private void stopInvalidationCleanupSchedule() {
-        if (invalidationCleanupTask != null) {
-            invalidationCleanupTask.cancel(false);
-            invalidationCleanupTask = null;
-        }
-    }
-
     @Override
     public void close() {
-        ResourceCloser.closeAll(null, this::closeMetadataSync, this::closeInvalidation);
-    }
-
-    private void closeMetadataSync() {
-        stopMetadataSyncSchedule();
-        if (metadataSyncScheduler != null) {
-            shutdown(metadataSyncScheduler);
-            metadataSyncScheduler = null;
-        }
-    }
-
-    private void closeInvalidation() {
-        stopInvalidationCleanupSchedule();
-        if (invalidationCleanupScheduler != null) {
-            shutdown(invalidationCleanupScheduler);
-            invalidationCleanupScheduler = null;
-        }
-        // The cleanup task borrows the poller until its executor actually exits.
-        if (invalidationPoller != null) {
-            invalidationPoller.close();
-            invalidationPoller = null;
-        }
+        stop();
+        shutdown(metadataSyncScheduler);
     }
 
     private static void shutdown(ScheduledExecutorService scheduler) {

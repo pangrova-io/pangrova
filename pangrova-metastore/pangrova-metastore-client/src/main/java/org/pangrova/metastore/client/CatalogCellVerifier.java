@@ -25,7 +25,7 @@ import java.util.Optional;
 /** Strict Meta catalog descriptor parser for baseline observations and signed bootstrap rows. */
 @Internal
 public final class CatalogCellVerifier {
-    private static final int SOURCE_CATALOG_KIND = 50;
+    static final int SOURCE_CATALOG_KIND = 50;
     private static final int SOURCE_CATALOG_RELATIVE_TAG = 38;
     private static final long SOURCE_FEATURE = 256;
     private static final long FEATURE_MANAGED_FORMAT = 2048;

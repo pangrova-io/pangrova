@@ -45,6 +45,7 @@ class IcebergManagedDeclarationTest {
         var selected = decoder.bind(TABLE, original.uuid(), original.root(), original.snapshot(), FIELDS,
                 original.metadata());
         assertThat(selected.snapshotId()).hasValue(original.snapshot());
+        assertThat(decoder.snapshotSequence(selected)).isEqualTo(1L);
         assertThat(selected.declaration().requireExactDeclaration().table()).isEqualTo(TABLE);
         assertThat(selected.handle()).isNotInstanceOf(IcebergTableHandle.class);
         assertThat(selected.handle().declaredMetadataLocation()).contains(original.metadata().receipt().uri());

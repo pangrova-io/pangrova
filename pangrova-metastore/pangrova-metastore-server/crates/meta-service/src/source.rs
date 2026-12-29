@@ -11,6 +11,7 @@ mod file;
 mod iceberg_input;
 mod materialization;
 mod quality;
+mod security_audit;
 mod semantic;
 mod session;
 mod task;
@@ -112,6 +113,13 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
     ) -> Result<Response<wire::ReadSourceCatalogAclResponse>, Status> {
         let (certificate, _permit) = self.admit(&request)?;
         acl::read(self, certificate, request.into_inner()).await
+    }
+    async fn read_security_audit(
+        &self,
+        request: Request<wire::ReadSecurityAuditRequest>,
+    ) -> Result<Response<wire::ReadSecurityAuditResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        security_audit::read(self, certificate, request.into_inner()).await
     }
     async fn read_file_registry(
         &self,

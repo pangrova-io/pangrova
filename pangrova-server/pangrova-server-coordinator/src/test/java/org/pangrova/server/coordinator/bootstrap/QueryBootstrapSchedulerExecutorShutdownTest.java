@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.junit.jupiter.api.Test;
@@ -47,7 +46,7 @@ class QueryBootstrapSchedulerExecutorShutdownTest {
         CoordinatorBootstrapConfig config = CoordinatorBootstrapConfig.withDefaults("exec-shutdown-2", 0);
         QueryBootstrap bootstrap = new QueryBootstrap(
                 config, new NoOpTracingProvider(), null, null, null,
-                new ModuleIntegrationBootstrap(), null, ModelAuthorityFixtures.models());
+                new ModuleIntegrationBootstrap(), null);
 
         // Do NOT call start() — schedulerExecutor remains null
         // shutdown() should not throw

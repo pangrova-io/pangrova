@@ -13,8 +13,8 @@ import java.util.function.Function;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 
-/** One immutable original. A lost DDL acknowledgement permits a resolution read only. */
-record SourceDdlMutation<R>(Channel channel, SourceAuthorityMutationRequest request,
+/** One immutable original. A lost mutation acknowledgement permits a resolution read only. */
+record SourceMutationCall<R>(Channel channel, SourceAuthorityMutationRequest request,
         Function<SourceAuthorityMutationReceipt, R> confirmed, Function<Reason, R> rejected, R unconfirmed) {
     private static final int MAX_FRAME = 64 * 1024;
 
@@ -32,7 +32,7 @@ record SourceDdlMutation<R>(Channel channel, SourceAuthorityMutationRequest requ
                     var reason = SourceAuthorityChecks.requireReason(response.getUnavailable());
                     if (reason != Reason.UNAVAILABLE) return rejected.apply(reason);
                 }
-                default -> throw invalid("Unexpected DDL response");
+                default -> throw invalid("Unexpected mutation response");
             }
         } catch (StatusRuntimeException failure) {
             if (!SourceAuthorityChecks.unknownAck(failure.getStatus().getCode())) throw failure;
@@ -56,7 +56,7 @@ record SourceDdlMutation<R>(Channel channel, SourceAuthorityMutationRequest requ
                 SourceAuthorityChecks.requireReason(response.getUnavailable());
                 yield unconfirmed;
             }
-            default -> throw invalid("Unexpected DDL status");
+            default -> throw invalid("Unexpected mutation status");
         };
     }
 }

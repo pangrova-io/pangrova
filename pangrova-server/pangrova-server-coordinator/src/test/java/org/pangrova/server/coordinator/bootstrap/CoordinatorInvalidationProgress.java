@@ -14,7 +14,7 @@ import org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry;
 import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
 import org.pangrova.metadata.api.cache.InvalidationProgressRegistry;
 
-/** Adapts the coordinator registry to Metadata's invalidation-progress port. */
+/** Historical PostgreSQL checkpoint fixture for the standalone poller tests. */
 final class CoordinatorInvalidationProgress implements InvalidationProgressRegistry {
 
     /** Maximum age of a query coordinator heartbeat included in cleanup decisions. */

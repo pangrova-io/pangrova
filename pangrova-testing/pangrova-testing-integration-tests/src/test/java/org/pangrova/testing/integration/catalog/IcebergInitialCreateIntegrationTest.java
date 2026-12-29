@@ -34,6 +34,7 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTrans
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.server.coordinator.bootstrap.IcebergInitialPublicationFixture;
 import org.pangrova.server.coordinator.bootstrap.IcebergOriginalSdkWriteDeployment;
 
 import javax.sql.DataSource;
@@ -108,21 +109,22 @@ public final class IcebergInitialCreateIntegrationTest {
         var inventory = new PluginConnectorHandleFactory(parent, ignored -> "fixture", ignored -> Optional.empty(),
                 ignored -> Optional.empty(), Optional.of(plugins));
         var role = new IcebergOriginalSdkWriteDeployment(
-                (binding, tenant) -> qualifier.equals(binding) && "tenant".equals(tenant), drafts, 16L * 1024 * 1024);
+                (binding, tenant) -> qualifier.equals(binding) && "tenant".equals(tenant), 16L * 1024 * 1024);
         try {
             var loss = new IcebergAcknowledgementLoss();
             DataSource originalData = restart ? db : loss.wrap(db);
             var originalAnchors = new JdbcExecutionAnchorStore(originalData);
-            var original = role.open(inventory, ignored -> "fixture", models, originalData,
-                    catalogs::getCatalogDescriptor, originalAnchors::current);
+            var original = new IcebergInitialPublicationFixture(role, drafts, inventory,
+                    ignored -> "fixture", models, originalData, catalogs::getCatalogDescriptor, originalAnchors::current);
             String sql = "CREATE TABLE lake.db.docs (id BIGINT) WITH ('format-version'='2')";
             try (var query = new PaimonInitialRegistrationFixture(db, "tenant", sql, true)) {
                 var context = query.context();
                 assertThat(original.supportsCreate(descriptor, "tenant", context)).isTrue();
                 if (restart) {
                     recoverInitial(db, descriptor, original, query, puts,
-                            foreign -> role.open(inventory, ignored -> "fixture", models, originalData,
-                                    catalogs::getCatalogDescriptor, ignored -> originalAnchors.current(foreign)));
+                            foreign -> new IcebergInitialPublicationFixture(role, drafts, inventory,
+                                    ignored -> "fixture", models, originalData, catalogs::getCatalogDescriptor,
+                                    ignored -> originalAnchors.current(foreign)));
                 } else {
                     long before = puts.getAsLong();
                     original.create(descriptor, context);
@@ -175,7 +177,8 @@ public final class IcebergInitialCreateIntegrationTest {
             var appendRoles = new PluginConnectorHandleFactory(parent, ignored -> "fixture",
                     ignored -> Optional.empty(), ignored -> Optional.empty(), Optional.of(plugins));
             try {
-                var runtime = role.open(appendRoles, ignored -> "fixture", models, db, catalogs::getCatalogDescriptor,
+                var runtime = new IcebergInitialPublicationFixture(role, drafts, appendRoles,
+                        ignored -> "fixture", models, db, catalogs::getCatalogDescriptor,
                         new JdbcExecutionAnchorStore(db)::current);
                 IcebergOriginalAppendCohortFixture.verify(db, descriptor, runtime, declaration,
                         parentSeed.controlTableId(), empty,

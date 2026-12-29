@@ -23,7 +23,6 @@ import org.pangrova.metastore.client.FileRegistryAuthorityClient.Refused;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.Rejected;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.StorageProfileSnapshot;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Alter;
-import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.CoordinatorActor;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Create;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.CreateIfAbsent;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Drop;
@@ -89,7 +88,7 @@ final class FileRegistryAuthorityClientTlsTest {
     private static final UUID SPACE_ID = UUID.fromString("01010101-0202-0303-0404-050505050505");
     private static final UUID PROFILE_INCARNATION = UUID.fromString("11111111-2222-3333-4444-555555555555");
     private static final byte[] CERTIFICATE = HexFormat.of().parseHex("11".repeat(32));
-    private static final CoordinatorActor ACTOR = new CoordinatorActor(CERTIFICATE, 3, "coord", "inc");
+    private static final SourceCoordinatorActor ACTOR = new SourceCoordinatorActor(CERTIFICATE, 3, "coord", "inc");
     private static final String FILE_GOLDEN =
             "111111111111111111111111111111111111111111111111111111111111111100000000000000030005636f6f72640003696e63010200046c616b65000372617700066576656e747300000000000100056669727374000677726974657200";
     private static final String PROFILE_GOLDEN =
@@ -100,11 +99,11 @@ final class FileRegistryAuthorityClientTlsTest {
         for (int length : new int[]{31, 32, 33}) {
             byte[] invalid = new byte[length];
             if (length != 32) invalid[0] = 1;
-            assertThrows(IllegalArgumentException.class, () -> new CoordinatorActor(invalid, 3, "coord", "inc"));
+            assertThrows(IllegalArgumentException.class, () -> new SourceCoordinatorActor(invalid, 3, "coord", "inc"));
         }
         byte[] valid = new byte[32];
         valid[31] = 1;
-        var actor = new CoordinatorActor(valid, 3, "coord", "inc");
+        var actor = new SourceCoordinatorActor(valid, 3, "coord", "inc");
         valid[31] = 0;
         actor.certificateSha256()[31] = 0;
         assertEquals(1, actor.certificateSha256()[31]);

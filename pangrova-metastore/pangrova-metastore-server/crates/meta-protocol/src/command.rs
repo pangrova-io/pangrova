@@ -125,7 +125,7 @@ macro_rules! typed_tag_pattern {
         $lit
     };
     (dynamic) => {
-        22..=31 | 37 | 40..=46 | 48..=50
+        22..=31 | 37 | 40..=46 | 48..=52
     };
 }
 
@@ -273,6 +273,10 @@ macro_rules! typed_command_table {
                         Self::$variant(__v) => {
                             let $bind = __v;
                             let tag = typed_tag_value!($tag_spec, $bind);
+                            // Never persist a command whose tag the log cannot route.
+                            if !matches!(tag, typed_tag_pattern!($tag_spec)) {
+                                return Err(CodecError::Kind);
+                            }
                             p.extend(tag.to_be_bytes());
                             p.extend($bind.encode_payload(
                                 $max.checked_sub(2).ok_or(CodecError::Bounds)?,
@@ -917,6 +921,18 @@ mod tests {
             ),
             Err(CodecError::Feature)
         );
+        for tag in 49u16..=52 {
+            assert_eq!(
+                TypedCommand::decode_payload(
+                    &tag.to_be_bytes(),
+                    crate::source::publication::REQUIRED_FEATURES ^ 1,
+                    0,
+                    4096,
+                ),
+                Err(CodecError::Feature),
+                "unroutable source tag {tag}",
+            );
+        }
     }
     #[test]
     fn reserved_route_classifies_only_the_root_directory_scope() {

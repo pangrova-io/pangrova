@@ -21,6 +21,9 @@ public interface ManagedIcebergDeclaration {
     ConnectorReadSelection bind(SchemaTableName table, UUID tableUuid, String tableRoot, long snapshotId,
             Map<Integer, String> fields, MetadataObject metadata);
 
+    /** Sequence of this exact official snapshot for the original, mutually authenticated Writer. */
+    long snapshotSequence(ConnectorReadSelection selected);
+
     /**
      * Plan one whole, undeleted data file from the signed roster of this same managed declaration.
      * The caller authenticates the complete roster and its roles before transferring the three exact

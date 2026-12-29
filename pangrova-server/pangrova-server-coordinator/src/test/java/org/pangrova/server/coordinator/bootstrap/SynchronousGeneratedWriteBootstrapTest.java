@@ -40,8 +40,8 @@ class SynchronousGeneratedWriteBootstrapTest {
 
     private static QueryMaterializationFactory.Dependencies dependencies(CoordinatorBootstrapConfig config,
             Optional<SynchronousGeneratedWritePolicy> policy) {
-        return new QueryMaterializationFactory.Dependencies(config, null, null, null, null, null, null,
-                null, null, null, null, null, Optional.empty(),
+        return new QueryMaterializationFactory.Dependencies(config, null, null, null, null, null,
+                null, null, null, null, Optional.empty(),
                 new CoordinatorQueryReleasePolicies(policy, Optional.empty()), null);
     }
 }

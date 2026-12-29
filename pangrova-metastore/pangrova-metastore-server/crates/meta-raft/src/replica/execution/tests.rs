@@ -51,6 +51,7 @@ mod privilege;
 mod quality;
 mod quality_recovery;
 mod rules;
+mod security_audit;
 mod semantic;
 #[path = "../../../../testing/source_bootstrap.rs"]
 mod source_vectors;
@@ -2341,6 +2342,7 @@ enum JournalScenario {
     Semantic,
     Rules(rules::Case),
     Privilege(bool),
+    SecurityAudit,
     TenantAdmin,
     SharedReceiptReserve,
     RetirementHistory,
@@ -2697,6 +2699,18 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         &state::route_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap(),
     ))
     .unwrap();
+    if matches!(scenario, JournalScenario::SecurityAudit) {
+        Box::pin(security_audit::exercise(
+            &db,
+            &mut sm,
+            &mut f,
+            &source,
+            member,
+            apply_limits,
+        ))
+        .await;
+        return;
+    }
     let execution_route = f.route.clone();
     let issuer_cert = [61; 32];
     let journal_cert = [62; 32];

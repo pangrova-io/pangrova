@@ -95,8 +95,16 @@ public final class SelectedMetaScope {
         return client.lineageDelivery(route);
     }
 
+    public SecurityAuditClient securityAudit() {
+        return client.securityAudit(route);
+    }
+
     public TenantMembershipClient tenantMembership() {
         return client.tenantMembership(route);
+    }
+
+    public CdcAuthorityClient cdcAuthority() {
+        return client.cdcAuthority(route);
     }
 
     public PrivilegeAuthorityClient privilegeAuthority() {

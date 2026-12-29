@@ -39,6 +39,11 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
     }
 
     interface CatalogSeed {
+        /** Each hosted deployment signs the original catalog and access records together. */
+        default java.util.List<SourceBootstrapCodec.Row> initialRows() throws java.io.IOException {
+            return LiveManagedIcebergCatalog.emptyCatalogRows();
+        }
+
         /** Publish and verify the native snapshot before the initial authority signs its policy. */
         Optional<SourceBootstrapCodec.Row> prepareReadPolicy() throws java.io.IOException;
 

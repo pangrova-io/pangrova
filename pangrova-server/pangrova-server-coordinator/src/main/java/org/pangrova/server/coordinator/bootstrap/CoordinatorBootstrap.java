@@ -15,7 +15,6 @@ import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.persistence.table.api.provider.TableStoreFactory;
 import org.pangrova.persistence.table.api.provider.TableStores;
-import org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRepository;
 
 import org.pangrova.coordinator.ai.branch.BranchTtlCleanupTask;
 import org.pangrova.coordinator.metadata.MetadataBootstrap;
@@ -71,8 +70,7 @@ public final class CoordinatorBootstrap {
     private final CoordinatorQueryReleasePolicies releasePolicies;
     private CoordinatorOriginalResultRelease originalResultRelease;
     private CoordinatorOriginalAdaptiveRelease originalAdaptiveRelease;
-    private IcebergOriginalSdkWriteRuntime originalIcebergRuntime;
-    private CoordinatorJdbcStores jdbcStores;
+    private volatile QueryBootstrap.PublicationServices publicationServices;
     private final org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorLifecycleAdmission lifecycle =
             new org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorLifecycleAdmission();
     private final CountDownLatch shutdownCompleted = new CountDownLatch(1);
@@ -282,21 +280,7 @@ public final class CoordinatorBootstrap {
     /** Embedding with an explicitly qualified stage transport and real Worker placement policy. */
     public CoordinatorBootstrap(CoordinatorBootstrapConfig config, Path admissionStateDirectory,
             CoordinatorCompactionDeployment compactionDeployment) {
-        this(config, admissionStateDirectory, compactionDeployment, null);
-    }
-
-    /** Trusted query host with an independent, explicitly qualified original SDK deployment role. */
-    public CoordinatorBootstrap(CoordinatorBootstrapConfig config, Path admissionStateDirectory,
-            CoordinatorCompactionDeployment compactionDeployment, PaimonOriginalSdkWriteDeployment ordinaryWrites) {
-        this(config, admissionStateDirectory, compactionDeployment, ordinaryWrites, null);
-    }
-
-    /** The separately qualified original write roles coexist on the same installed query host. */
-    public CoordinatorBootstrap(CoordinatorBootstrapConfig config, Path admissionStateDirectory,
-            CoordinatorCompactionDeployment compactionDeployment, PaimonOriginalSdkWriteDeployment ordinaryWrites,
-            IcebergOriginalSdkWriteDeployment icebergWrites) {
-        this(config, admissionStateDirectory, compactionDeployment, ordinaryWrites, icebergWrites,
-                java.util.Optional.empty());
+        this(config, admissionStateDirectory, compactionDeployment, null, null, java.util.Optional.empty());
     }
 
     /** Independently qualified SYNC release on the same original, durable query host. */
@@ -471,7 +455,7 @@ public final class CoordinatorBootstrap {
         if (config.role() == CoordinatorDeploymentRole.COMBINED && metaDeployment.qualityResultProvider().isEmpty()) {
             throw new IllegalStateException("A combined Meta query host requires a dedicated QualityResultProvider");
         }
-        if (config.indexingEnabled() || config.streamingEnabled()
+        if (config.indexingEnabled() && generation().flatMap(GenerationServices::indexes).isEmpty()
                 || (config.ddlLeaderRoutingEnabled() && !config.role().isMaintenance()) || config.embeddingEnabled()) {
             throw new IllegalStateException(
                     "Meta query serving excludes dedicated control and storage jobs");
@@ -481,6 +465,28 @@ public final class CoordinatorBootstrap {
             throw new IllegalStateException(
                     "Dedicated Meta queries require authentication, tenant isolation and signed peer routing");
         }
+    }
+
+    /** One publication composition for SQL, Dataset exports and index readers, selected before startup. */
+    synchronized void configurePublications(
+            java.util.function.Function<MetaCatalogDeploymentProjection, QueryBootstrap.PublicationServices> owner) {
+        if (!lifecycle.canConfigureStartup() || publicationServices != null || metaCatalogProjection == null) {
+            throw new IllegalStateException("Publication services require one selected Meta deployment");
+        }
+        var selected = java.util.Objects.requireNonNull(owner.apply(metaCatalogProjection), "publication services");
+        selected.generation().ifPresent(generation -> {
+            generation.catalogs().requireDeploymentOwner(metaCatalogProjection);
+            if (generation.indexes().isPresent() != config.indexingEnabled()) {
+                throw new IllegalArgumentException("Index stores must match the configured Generation owner");
+            }
+            generation.dataCatalog().ifPresent(dataCatalog::publish);
+        });
+        publicationServices = selected;
+    }
+
+    private java.util.Optional<GenerationServices> generation() {
+        return java.util.Optional.ofNullable(publicationServices)
+                .flatMap(QueryBootstrap.PublicationServices::generation);
     }
 
     private void startRoleSubsystems(MetaStartup meta) {
@@ -496,6 +502,10 @@ public final class CoordinatorBootstrap {
     private void startQueryAndHttp(MetaStartup meta) {
         metaRuntime = openMetaRuntime(meta);
         ha = new HighAvailabilityBootstrap(config, executionAuthority, metaRuntime, observability.metricsProvider());
+        generation().ifPresent(generation -> {
+            moduleBootstrap.setCatalogRegistry(generation.catalogs());
+            generation.indexes().ifPresent(stores -> startRoleIndexing(generation, stores));
+        });
         query = buildQueryBootstrap();
         query.configureMetaWorkerRegistry(metaRuntime.workerRegistry());
         query.configureMetaCatalogAuthority(security.metaCatalogAuthority(), metaCatalogProjection,
@@ -583,26 +593,27 @@ public final class CoordinatorBootstrap {
                 throw new IllegalStateException("Retained event history requires its durable original mTLS read owner");
             }
         }
-        // Keep JDBC-backed format classes out of the dedicated QUERY runtime, including method handles.
+        // Resolve the Paimon method reference only when its factory is installed.
         java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSourceAuthority>
                 paimonSourceAuthority = paimonCatalogFactory.isEmpty() ? java.util.Optional.empty()
                         : paimonCatalogFactory.map(PaimonAuthoritativeCatalogFactory::datasetSourceAuthority);
         var result = new QueryBootstrap(config,
                 observability.tracingProvider(), observability.metricsProvider(),
                 security.accessControl(),
-                metadataBootstrap, moduleBootstrap, metadataDataSource, java.util.Optional.empty(),
+                metadataBootstrap, moduleBootstrap, metadataDataSource,
+                java.util.Optional.ofNullable(publicationServices),
                 ha.haService(),
-                secretResolver, dataCatalog.stores(), jdbcStores, paimonSourceAuthority,
+                secretResolver, dataCatalog.stores(), paimonSourceAuthority,
                 releasePolicies, metaRuntime);
         var blobRoles = snapshotBlobReadRoles();
         if (blobRoles.flight() != null) {
-            if (metadataDataSource == null || ha.haService() == null) {
+            if (dataCatalog.stores() == null || ha.haService() == null) {
                 throw new IllegalStateException("Original Blob Flight requires the durable Dataset query owner");
             }
             result.configureBlobFlight(blobRoles.flight());
         }
         if (blobRoles.ossRest() != null) {
-            if (metadataDataSource == null || ha.haService() == null) {
+            if (dataCatalog.stores() == null || ha.haService() == null) {
                 throw new IllegalStateException("Public OSS Blob requires the durable Dataset query owner");
             }
             result.configureOssBlobRest(blobRoles.ossRest());
@@ -612,7 +623,7 @@ public final class CoordinatorBootstrap {
         }
         var tensorRole = snapshotOssTensorRole();
         if (tensorRole != null) {
-            if (metadataDataSource == null || ha.haService() == null) {
+            if (dataCatalog.stores() == null || ha.haService() == null) {
                 throw new IllegalStateException("Public OSS tensor requires the durable Dataset query owner");
             }
             result.configureOssTensor(tensorRole);
@@ -632,15 +643,10 @@ public final class CoordinatorBootstrap {
         }
         if (originalIcebergWriteDeployment != null) {
             config.requireAuthenticatedTenancy();
-            if (metadataDataSource == null || ha.haService() == null || config.core().pluginDirectory().isEmpty()
-                    || config.transport().fileCustodyPeerRoster().isEmpty() || connectorHandleFactory == null) {
-                throw new IllegalStateException("Original Iceberg requires its durable private query host");
+            if (config.core().pluginDirectory().isEmpty() || config.transport().fileCustodyPeerRoster().isEmpty()) {
+                throw new IllegalStateException("Original Iceberg requires the private plugin and Worker enrollment");
             }
-            originalIcebergRuntime = originalIcebergWriteDeployment.openRuntime(
-                    connectorHandleFactory, secretResolver, jdbcStores.models(), metadataDataSource,
-                    metadataBootstrap.catalogRegistry()::getCatalogDescriptor,
-                    ha.haService()::currentDurableExecutionAnchor);
-            originalRoles.add(originalIcebergRuntime);
+            result.setIcebergWriteDeployment(originalIcebergWriteDeployment);
         }
         if (!originalRoles.isEmpty()) {
             result.setOriginalSdkWrites(java.util.Optional.of(
@@ -822,23 +828,23 @@ public final class CoordinatorBootstrap {
                     .afterRegistration(maintenanceLease,
                             () -> MetaLeadershipLease.maintenanceHolder(metaRuntime.currentProcessFence()));
         }
+        moduleBootstrap.startStreaming(config, () -> metaRuntime);
         moduleBootstrap.startResilience(config);
         moduleBootstrap.startOperations(config);
     }
 
-    private void startRoleIndexing() {
-        if (config.role().isMaintenance()) {
-            moduleBootstrap.startStreaming(config, metadataDataSource,
-                    metadataBootstrap != null ? metadataBootstrap.catalogRegistry() : null);
-            startMaintenanceIndexing();
-        } else if (config.role().isQuery() && config.indexingEnabled() && metadataBootstrap != null) {
-            startIndexQuery();
+    private void startRoleIndexing(GenerationServices generation, IndexingBootstrap.Stores stores) {
+        if (!config.role().isMaintenance()) {
+            moduleBootstrap.startIndexQuery(stores.metadata(), observability.metricsProvider(), generation.jobs());
+            if (moduleBootstrap.getIndexQueryBootstrap() == null) {
+                throw new IllegalStateException("Selected index query authority did not start");
+            }
+            return;
         }
-    }
-
-    private void startMaintenanceIndexing() {
-        if (!config.indexingEnabled() || metadataBootstrap == null) return;
-        startIndexing();
+        var candidate = new IndexingBootstrap(config.baseIndexPath(), maintenanceLeaderElection,
+                generation.jobs(), stores.router(), config.indexingConfig(), config.artifactPublicationSettings());
+        moduleBootstrap.startIndexing(stores.metadata(), stores.claims(), generation.catalogs(),
+                observability.metricsProvider(), security.accessControl(), candidate, secretResolver);
         var indexing = moduleBootstrap.getIndexingBootstrap();
         if (indexing == null) {
             throw new IllegalStateException("configured durable indexing/publication failed to initialize");
@@ -852,7 +858,7 @@ public final class CoordinatorBootstrap {
                 throw new IllegalStateException(
                         "Generated ANN requires a combined Coordinator and signed Native writer");
             }
-            indexing.installGeneratedAnnInput(jdbcStores.generations().generatedPublications(metadataDataSource),
+            indexing.installGeneratedAnnInput(generation.publications(),
                     this::measureGeneratedAnnModel, java.util.Optional.ofNullable(snapshotGeneratedValuesRead())
                             .map(CoordinatorGeneratedValuesReadDeployment::enrollment));
         }
@@ -957,46 +963,6 @@ public final class CoordinatorBootstrap {
         runtime.configureCatalogBaselineInstaller(MetaCatalogBaselineInstaller.forProjection(
                 metaCatalogProjection, meta.catalog(), metaCatalogConfigAccessor));
         return runtime;
-    }
-
-    private void startIndexing() {
-        try {
-            org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore indexMetadataStore =
-                    new org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore(metadataDataSource,
-                            CoordinatorTableWriteAuthority.create()::requireCurrent);
-            org.pangrova.metadata.catalog.registry.CatalogRegistry catalogRegistry =
-                    metadataBootstrap.catalogRegistry();
-            org.pangrova.observability.api.metrics.MetricsProvider metricsProvider =
-                    observability != null ? observability.metricsProvider() : null;
-            org.pangrova.security.api.authorization.AccessControl accessControl =
-                    security != null ? security.accessControl() : null;
-            var indexing = new IndexingBootstrap(config.baseIndexPath(), maintenanceLeaderElection,
-                    jdbcStores.generations().builds(metadataDataSource),
-                    IndexingBootstrap.publicationRouter(jdbcStores.generations().indexPublications(metadataDataSource),
-                            jdbcStores.generations().generatedPublications(metadataDataSource),
-                            jdbcStores.generations().tabularPublications(metadataDataSource)),
-                    config.indexingConfig(), config.artifactPublicationSettings());
-            moduleBootstrap.startIndexing(indexMetadataStore, new JdbcIndexBuildClaimRepository(metadataDataSource),
-                    catalogRegistry, metricsProvider, accessControl, indexing, secretResolver);
-            LOG.info("event=phase_started phase=indexing");
-        } catch (Exception e) {
-            LOG.warn("event=phase_failed phase=indexing error={}", e.getMessage(), e);
-        }
-    }
-
-    private void startIndexQuery() {
-        try {
-            org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore indexMetadataStore =
-                    new org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore(metadataDataSource,
-                            CoordinatorTableWriteAuthority.create()::requireCurrent);
-            org.pangrova.observability.api.metrics.MetricsProvider metricsProvider =
-                    observability != null ? observability.metricsProvider() : null;
-            moduleBootstrap.startIndexQuery(indexMetadataStore, metricsProvider,
-                    jdbcStores.generations().builds(metadataDataSource));
-            LOG.info("event=phase_started phase=index_query");
-        } catch (Exception e) {
-            LOG.warn("event=phase_failed phase=index_query error={}", e.getMessage(), e);
-        }
     }
 
     private MetaExecutionAnchorStore.Authority metaAuthority(
@@ -1770,10 +1736,9 @@ public final class CoordinatorBootstrap {
 
     java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange>
             originalIcebergReadExchange() {
-        if (originalIcebergRuntime == null) return java.util.Optional.empty();
+        if (originalIcebergWriteDeployment == null) return java.util.Optional.empty();
         var tracker = query.taskTracker();
-        return java.util.Optional.of(originalIcebergRuntime.readExchange(
-                tracker::getTaskRequest, tracker::getWorkerForTask));
+        return java.util.Optional.of(MetaManagedInsert.readExchange(tracker, query.writeCommitTracker()));
     }
 
     java.util.Optional<org.pangrova.server.coordinator.http.endpoint.ExternalIcebergIssuedReadProofResource

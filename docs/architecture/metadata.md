@@ -2175,23 +2175,25 @@ materialization DROP uses its own tenant-scoped repository and authorization.
 Query lineage uses its durable outbox. The historical V9 migration bytes,
 schema and checksums remain intact and are not modified in place.
 
-Generation stores now consume `GenerationTransactionAuthority` from
-`persistence.jdbc.api.generation`. This is explicitly a caller-owned JDBC transaction port,
-not a data-source container or an authorization snapshot. The real
-`PostgresGenerationTransactionAuthority` adapter retains the current tenant and
-table-policy checks and delegates model validation through Security's
-`persistence.jdbc.api.security.model.CurrentModelAuthority` on that same connection. The process
-root constructs AI Control's `persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority`
-with the real `JdbcCurrentDirectRoleReader`, then explicitly passes it to
-`PostgresGenerationStores(modelAuthority, tableAuthority)` in Server composition and
-the managed-source and generated-write consumers. The instance factory supplies that adapter to build, stage, exchange,
-publication and generated-submission stores; it has no static current-authority
-singleton, default model provider or mutable global injection point.
-The persistence catalog-export adapter receives `GenerationJobSubmissionTransactions`
-explicitly through `persistence.ai.postgresql.controlplane.DataCatalogStores`, whose caller supplies
-the real job store with its injected authority. AI Control no longer imports Metadata runtime or its test-jar;
-cross-domain authority tests belong to Testing Integration. Its build insertion and catalog association remain on
-one connection; an authority failure rolls back the whole export transaction.
+The Coordinator selects a MetaServer deployment before it accepts publication
+services. During startup, `CoordinatorBootstrap.configurePublications` accepts
+one provider for that deployment. The provider must supply an explicit commit
+journal for Generation, stage import or streaming publication. The Generation
+catalog must use the same deployment projection as the Coordinator. Startup
+rejects index stores that disagree with the Indexing setting.
+
+`GenerationServices` shares the job store, stage and exchange stores, multipart
+journal, generated-value submission and publication stores, authorization and
+catalog across SQL admission, dispatch, Worker reports and published reads.
+The optional data catalog groups feature definitions, export builds and
+Training Dataset lifecycle records under a single owner. The optional index
+stores supply metadata, build claims and the publication router.
+
+The PostgreSQL Generation implementation still uses a caller-owned transaction
+through `GenerationTransactionAuthority`. It checks the tenant, table policy,
+model and direct roles on the same connection. The catalog export transaction
+binds the build to the requested Feature View or Training Dataset and rolls
+back both changes on failure.
 The existing authority gate, execution-owner fence and job/descriptor lock order
 remain unchanged. `GenerationExecutionTransactionFence` exposes the same owner
 checks to consumers without requiring the concrete JDBC implementation.
@@ -2225,19 +2227,17 @@ and coordination control modules declare the driver only for tests.
 The catalog module also limits its own HikariCP and Flyway dependencies
 to tests.
 
-The Coordinator creates one `CoordinatorJdbcStores` after successful schema migration.
-The catalog, query dispatcher and materialization services share its model authority
-and generation stores. The dedicated Meta QUERY process skips this wiring. It can
-open and close authenticated sessions, execute catalog discovery and recover
-signed query receipts without the PostgreSQL providers, shared metastore JDBC
-libraries, database driver, connection pool or migration resources on its runtime
-classpath. This scope excludes database-backed control and data operations.
+The dedicated Meta QUERY process can open and close authenticated sessions,
+execute catalog discovery and recover signed query receipts without PostgreSQL
+providers, JDBC libraries, a driver, a connection pool or migration resources.
+These operations do not install a Generation provider. The default launcher
+does not yet supply Generation publication services. Requests for qualified
+Dataset releases require the durable owner at startup.
 
-Server owns generation bootstrap and cross-domain provider composition; Metadata
-Catalog contributes the catalog and table-control policy projection. `PostgresCurrentGenerationAuthority`
-still has a private constructor and is resolved through current authority plus the
-real backend execution anchor. It rejects a port result for a different tenant or
-job before constructing that context.
+Server owns provider composition. Metadata Catalog supplies the catalog and
+table-control policy projection. The PostgreSQL provider resolves
+`PostgresCurrentGenerationAuthority` through current authority and the
+execution anchor. It checks tenant and job identity before creating the context.
 
 Execution-anchor locking is owned by Query's
 `query.api.coordination.jdbc.ExecutionTransactionFence`, implemented by

@@ -4341,9 +4341,8 @@ artifacts:
       pangrova-metastore-file-api: compile
       pangrova-metastore-file-postgresql: test
       pangrova-metastore-generation-api: compile
-      pangrova-metastore-generation-postgresql: compile
       pangrova-metastore-indexing-api: compile
-      pangrova-metastore-indexing-postgresql: compile
+      pangrova-metastore-indexing-postgresql: test
       pangrova-metastore-jdbc-api: compile
       pangrova-metastore-jdbc-support: compile
       pangrova-metastore-materialization-postgresql: compile
@@ -4353,8 +4352,7 @@ artifacts:
       pangrova-metastore-security-api: compile
       pangrova-metastore-security-memory: test
       pangrova-metastore-security-postgresql: compile
-      pangrova-metastore-streaming-memory: compile
-      pangrova-metastore-streaming-postgresql: compile
+      pangrova-metastore-streaming-postgresql: test
       pangrova-metastore-table-api: compile
       pangrova-metastore-table-memory: test
       pangrova-metastore-table-postgresql: compile
@@ -4427,7 +4425,6 @@ artifacts:
         - pangrova-metastore-file-api
         - pangrova-metastore-generation-api
         - pangrova-metastore-indexing-api
-        - pangrova-metastore-indexing-postgresql
         - pangrova-metastore-jdbc-api
         - pangrova-metastore-jdbc-support
         - pangrova-metastore-materialization-postgresql
@@ -4435,8 +4432,6 @@ artifacts:
         - pangrova-metastore-query-postgresql
         - pangrova-metastore-security-api
         - pangrova-metastore-security-postgresql
-        - pangrova-metastore-streaming-memory
-        - pangrova-metastore-streaming-postgresql
         - pangrova-metastore-table-api
         - pangrova-metastore-table-postgresql
         - pangrova-metastore-workflow-api

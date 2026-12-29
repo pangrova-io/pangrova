@@ -964,15 +964,15 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
             store.addUserToTenant(E2E_TENANT_ID, E2E_SECOND_USER_PRINCIPAL,
                     org.pangrova.security.api.enums.TenantRole.OWNER);
         }
-        // Mirror the production composition: query audit is durable whenever the
-        // metadata database exists, so the E2E suite exercises the same store.
+        // The isolated SQL fixture owns its test audit tables. Production obtains
+        // its durable security audit store from the authenticated Meta runtime.
         org.pangrova.security.audit.AuditEventEmitter auditEmitter = null;
         org.pangrova.query.api.audit.QueryAuditSink queryAudit = null;
         if (metadataDataSourcePool != null) {
             auditEmitter = new org.pangrova.security.audit.AuditEventEmitter(
                     org.pangrova.server.coordinator.assembly.security.audit.AuditWriterFactory.create(
-                            org.pangrova.server.coordinator.enums.AuditWriterConfig.COMPOSITE,
-                            metadataDataSourcePool));
+                            new org.pangrova.persistence.security.postgresql.audit.JdbcAuditEventWriter(
+                                    metadataDataSourcePool)));
             queryAudit = new org.pangrova.query.audit.QueryAuditService(
                     new org.pangrova.persistence.query.postgresql.audit.JdbcQueryAuditStore(
                             metadataDataSourcePool));

@@ -248,7 +248,7 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
     @Test
     void streamingCdcRegistrationHandlerWiredWhenEnabled() {
         try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startStreaming(buildAllModulesEnabled(), null);
+            wiring.startStreaming(buildAllModulesEnabled(), () -> null);
 
             assertThat(wiring.getCdcLifecycleManager()).isNotNull();
             assertThat(wiring.getMaintenanceScheduler()).isNotNull();

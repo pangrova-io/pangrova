@@ -54,10 +54,19 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
         var schema = new ConnectorReadSchemaIdentity(identity, "iceberg.table-fields.v1", declaration.typedColumns(),
                 FieldIdStability.NON_REUSABLE_NAMESPACE);
         var owner = new PhysicalSourceOwner(IcebergReadBinder.identity(original, null));
-        return new ConnectorReadSelection(new Declaration(identity, receipt, original.currentSchemaId()),
+        return new ConnectorReadSelection(new Declaration(identity, receipt, original.currentSchemaId(),
+                original.currentSnapshot().sequenceNumber()),
                 new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshotId), sourceIdentity(original, receipt),
                 Optional.of(schema), Optional.empty(), Optional.of(owner));
+    }
+
+    @Override
+    public long snapshotSequence(ConnectorReadSelection selected) {
+        if (!(selected.handle() instanceof Declaration declaration)) {
+            throw new IllegalArgumentException("Not an original managed Iceberg declaration");
+        }
+        return declaration.sequence();
     }
 
     @Override
@@ -110,7 +119,7 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
     }
 
     /** Deliberately not a split selector. A declaration cannot fall through to a live Iceberg scan. */
-    private record Declaration(TableIdentity identity, MetadataReceipt receipt, int schema)
+    private record Declaration(TableIdentity identity, MetadataReceipt receipt, int schema, long sequence)
             implements ConnectorTableHandle {
         @Override public Optional<TableIdentity> tableIdentity() { return Optional.of(identity); }
         @Override public OptionalInt declaredFormatVersion() { return OptionalInt.of(2); }

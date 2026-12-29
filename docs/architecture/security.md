@@ -82,8 +82,8 @@ outward metastore error code; a commit exception does not prove rejection.
 implementation today. Empty row-policy and column-mask stores are test-only fixtures,
 never a production authorization fallback. The former SecurityStatementHandler/event bus
 mutation path has been removed. Production SQL privilege and tenant mutations are
-registered by `SecurityAdministrationBootstrap` and recheck current PostgreSQL authority;
-event delivery is not an alternative authorization path.
+registered by `SecurityAdministrationBootstrap` and recheck the current MetaServer authority.
+Event delivery cannot authorize access.
 
 The lightweight `pangrova-security-secrets` runtime owns template expansion and
 provider discovery for Coordinator, Worker, and AI. Its registry rejects duplicate
@@ -92,7 +92,7 @@ or blank prefixes. Prefixes are case-sensitive and installation takes effect at 
 Coordinator discovers authentication providers through `AuthenticatorFactory`, checks
 the contract version and validates the selected mechanism before the HTTP entry point
 accepts traffic. Anonymous mode is reserved for the built-in NOOP authenticator.
-Server selects the audit backend and wires PostgreSQL-backed RBAC. The AWS envelope
+Coordinator binds audit and SQL authorization to MetaServer. The AWS envelope
 encryption library records a logical format version. KMS owns physical key rotation.
 
 ## Public policy contracts
@@ -113,17 +113,14 @@ or an authorization decision. Planning and authorization remain mandatory downst
 
 ## Audit composition
 
-`org.pangrova.server.coordinator.assembly.security.audit.AuditWriterFactory` owns backend selection; audit contracts,
-Core emitters and JDBC writers do not depend on this assembly. A null/blank backend
-token defaults to LOG, while an unknown token is rejected. Explicit JDBC or COMPOSITE
-selection requires a DataSource and fails if it is absent, preserving the requested
-durability contract. Coordinator composition selects COMPOSITE when it has a metadata
-DataSource and explicitly selects LOG for an in-memory deployment. COMPOSITE writes
-to both structured logging and the JDBC audit store.
+The QUERY Coordinator requires a MetaServer audit writer. `AuditWriterFactory`
+mirrors each write to the structured `pangrova.audit` log. Only the operation
+receipt confirms persistence. An unavailable store surfaces a writer error even
+if the log line was emitted. There is no backend selector.
 
 ## 1. Security Architecture Overview
 
-![Security decision flow: request, authentication, authorization, policy evaluation, execution binding, audit, and PostgreSQL privilege administration](../../website/static/img/diagrams/security-flow.svg)
+![Security decision flow: request, authentication, authorization, policy evaluation, execution binding, audit, and privilege administration](../../website/static/img/diagrams/security-flow.svg)
 
 ---
 
@@ -600,189 +597,56 @@ Consumer contracts:
 
 ### 6.1 Audit Architecture
 
-![Audit Architecture](../../website/static/img/diagrams/generated/security-15-db00b7d998.svg)
+`AuditEventEmitter` submits events to a bounded asynchronous worker.
+The worker calls `MetaSecurityAudit` using the Coordinator's authenticated
+source route. MetaServer verifies current membership and the lease before
+applying a write and on each read page. The event store is internal to the
+deployment. It grants no SQL access or authority to query other users' history.
+
+A submission to the worker queue is not a persistence acknowledgement.
+Queue saturation can drop an event, and a failed write is reported independently
+of the original query. Operators should monitor the queue and writer errors.
 
 ### 6.2 Audit Event Model
 
-
-
-```java
-/**
- * Audit event
- */
-public class AuditEvent {
-    private final String eventId;             // UUID
-    private final AuditEventType eventType;
-    private final Instant timestamp;
-
-    // User information
-    private final String principal;
-    private final String clientIp;
-    private final String userAgent;
-
-    //
-    // Distributed tracing correlation (see observability.md §4)
-    private final String traceId;             // OpenTelemetry trace ID for cross-referencing with Jaeger
-    private final String spanId;              // OpenTelemetry span ID
-
-    // Query information
-    private final String queryId;
-    private final String sql;
-    private final String catalog;
-    private final String schema;
-
-    // Accessed objects
-    private final List<AccessedObject> accessedObjects;
-
-    // Result
-    private final boolean success;
-    private final String errorMessage;
-
-    // Resource consumption
-    private final long durationMs;
-    private final long rowsRead;
-    private final long rowsWritten;
-    private final long bytesRead;
-
-    // Extended attributes
-    private final Map<String, String> properties;
-}
-
-/**
- * Accessed object
- */
-public class AccessedObject {
-    private final ObjectType objectType;      // TABLE, VIEW, COLUMN
-    private final String catalog;
-    private final String schema;
-    private final String table;
-    private final Set<String> columns;
-    private final AccessType accessType;      // READ, WRITE, DDL
-}
-
-/**
- * Audit event types
- */
-public enum AuditEventType {
-    // Authentication
-    LOGIN_SUCCESS, LOGIN_FAILURE, LOGOUT, TOKEN_REFRESH,
-
-    // Authorization
-    ACCESS_DENIED, PRIVILEGE_CHECK,
-
-    // Query
-    QUERY_SUBMITTED, QUERY_COMPLETED, QUERY_FAILED, QUERY_CANCELLED,
-
-    // Data access
-    TABLE_READ, TABLE_WRITE, TABLE_DELETE,
-
-    // DDL
-    TABLE_CREATE, TABLE_DROP, TABLE_ALTER,
-    SCHEMA_CREATE, SCHEMA_DROP,
-    VIEW_CREATE, VIEW_DROP,
-
-    // Administration
-    USER_CREATE, USER_DROP, USER_ALTER,
-    ROLE_CREATE, ROLE_DROP, ROLE_GRANT, ROLE_REVOKE,
-    POLICY_CREATE, POLICY_DROP, POLICY_ALTER,
-    CONFIG_CHANGE
-}
-```
+`AuditEvent` records the event ID, type, timestamp, principal, client IP, trace
+and span IDs, optional query ID and SQL text, catalog, schema, accessed objects,
+success, error message, elapsed time, read counters and properties. For example,
+a table access records the table and columns under `accessedObjects`.
+A query lifecycle security event is separate from its terminal Query Journal
+record. The query ID correlates the two.
 
 ### 6.3 Audit Storage
 
+The security source scope stores each immutable event by ID with a secondary
+index ordered by descending timestamp and an ID tie-breaker. Both rows are
+committed in the same Raft operation. Repeating the same event preserves the
+original row. Reusing an ID with a different event is a conflict. A missing
+reply is resolved against the original operation. Snapshot validation checks
+both directions of the index and the common revision.
 
-
-```sql
--- Audit log table (PostgreSQL)
-CREATE TABLE audit_logs (
-    event_id VARCHAR(36) PRIMARY KEY,
-    event_type VARCHAR(50) NOT NULL,
-    event_time TIMESTAMP(6) NOT NULL,
-
-    -- User information
-    principal VARCHAR(255) NOT NULL,
-    client_ip VARCHAR(45),
-    user_agent VARCHAR(500),
-
-    --
-    -- Distributed tracing correlation
-    trace_id VARCHAR(32),                     -- OpenTelemetry trace ID (hex)
-    span_id VARCHAR(16),                      -- OpenTelemetry span ID (hex)
-
-    -- Query information
-    query_id VARCHAR(36),
-    sql_text TEXT,
-    sql_hash VARCHAR(64),                     -- SQL fingerprint
-
-    -- Accessed objects
-    catalog_name VARCHAR(255),
-    schema_name VARCHAR(255),
-    table_name VARCHAR(255),
-    accessed_columns JSON,
-
-    -- Result
-    success BOOLEAN NOT NULL,
-    error_code VARCHAR(50),
-    error_message TEXT,
-
-    -- Resource consumption
-    duration_ms BIGINT,
-    rows_read BIGINT,
-    rows_written BIGINT,
-    bytes_read BIGINT,
-
-    -- Extension
-    properties JSON,
-
-    -- Indexes
-    INDEX idx_time (event_time),
-    INDEX idx_principal (principal, event_time),
-    INDEX idx_query (query_id),
-    INDEX idx_table (catalog_name, schema_name, table_name, event_time),
-    INDEX idx_type (event_type, event_time)
-) PARTITION BY RANGE (UNIX_TIMESTAMP(event_time)) (
-    -- Partition by month, retain 12 months
-);
-
--- Audit log archival configuration
--- Hot data: PostgreSQL (30 days)
--- Warm data: Elasticsearch (90 days)
--- Cold data: HDFS/S3 (permanent)
-```
+Allow two source records per distinct event plus the normal receipt budget.
+The encoded event body is limited to 48 KiB. An oversized event fails without
+truncating the body. The structured log is a diagnostic mirror.
 
 ### 6.4 Audit Query API
 
-```sql
--- Query all operations of a given user
-SELECT * FROM audit_logs
-WHERE principal = 'alice'
-  AND event_time > NOW() - INTERVAL 7 DAY
-ORDER BY event_time DESC;
+Internal callers use `QueryableAuditEventWriter.query(AuditEventQuery)`.
+Principal and event type are exact optional filters. The time bounds are
+inclusive with nanosecond precision. Results start with the newest event.
+The default limit is 1,000 rows.
 
--- Query access records of a sensitive table
-SELECT principal, event_type, sql_text, event_time
-FROM audit_logs
-WHERE table_name = 'salaries'
-  AND event_time > NOW() - INTERVAL 30 DAY
-ORDER BY event_time DESC;
-
--- Query failed access attempts
-SELECT principal, client_ip, error_message, event_time
-FROM audit_logs
-WHERE success = FALSE
-  AND event_type = 'ACCESS_DENIED'
-  AND event_time > NOW() - INTERVAL 1 DAY;
-
--- Aggregate query volume per user
-SELECT principal, COUNT(*) as query_count,
-       SUM(rows_read) as total_rows_read
-FROM audit_logs
-WHERE event_type = 'QUERY_COMPLETED'
-  AND event_time > NOW() - INTERVAL 7 DAY
-GROUP BY principal
-ORDER BY query_count DESC;
+```java
+var query = new AuditEventQuery("alice", AuditEventType.ACCESS_DENIED,
+        startInclusive, endInclusive, 50);
+var events = writer.query(query);
 ```
+
+The `SourceAuthorityService.ReadSecurityAudit` RPC scans up to 32 index entries per page and returns up to
+eight matching events. The first page fixes an applied revision for the
+sweep. A later write with an older timestamp cannot appear in that sweep.
+Readers follow the continuation even across empty pages, and a failed page
+fails the read.
 
 ---
 
@@ -882,14 +746,6 @@ security:
   column-masking:
     enabled: true
     cache-ttl: 5m
-
-  # Audit
-  audit:
-    enabled: true
-    storage: postgresql  # postgresql, elasticsearch, kafka
-    postgresql:
-      url: jdbc:postgresql://localhost:5432/pangrova_audit
-    retention-days: 90
 
   # Encryption — proposed path: security.encryption.tls.* (see §7.2)
   #

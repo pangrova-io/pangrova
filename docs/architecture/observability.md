@@ -916,9 +916,9 @@ Pangrova has two complementary audit subsystems:
 | Aspect | Security Audit ([12 §6](./security.md)) | Resource Audit (§4.5) |
 |--------|---------------------------------------------|----------------------|
 | Scope | Who did what (authentication, authorization, DDL, data access) | How much was consumed (CPU, memory, I/O, shuffle) |
-| Storage | `audit_logs` table | MetaServer Query Journal and exact terminal objects |
+| Storage | MetaServer immutable security events and time index | MetaServer Query Journal and exact terminal objects |
 | Key fields | principal, clientIp, sql, success, accessedObjects | stageCount, nativeAttemptCount, nativeCpuTimeMs, nativeSpilledBytes, outputRows, wallTimeMs |
-| Owner | Security audit service / Persistence JDBC | Query audit service / Persistence query backends |
+| Owner | Coordinator security audit writer / MetaServer source authority | Query audit service / Persistence query backends |
 
 The active security events and resource records use distinct contracts. Query identifiers
 allow correlation, but the process-local resource cache is not a durable SQL join source.

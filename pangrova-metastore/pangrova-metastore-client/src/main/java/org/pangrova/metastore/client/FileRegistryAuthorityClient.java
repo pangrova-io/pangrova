@@ -10,7 +10,6 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Alter;
-import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.CoordinatorActor;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Create;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.CreateIfAbsent;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Drop;
@@ -157,7 +156,7 @@ public final class FileRegistryAuthorityClient {
     }
 
     /** Apply one original Volume/Stage action with exact operation identity and receipt checks. */
-    public MutationOutcome<FileSpaceSnapshot> mutateFileSpace(CoordinatorActor actor,
+    public MutationOutcome<FileSpaceSnapshot> mutateFileSpace(SourceCoordinatorActor actor,
             FileSpaceAction action, ByteString operationId, Instant deadline, MetaCallDeadline workflow) {
         var encoded = SourceFileRegistryIntentCodec.fileSpace(actor, action, operationId, deadline);
         var request = SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(),
@@ -194,7 +193,7 @@ public final class FileRegistryAuthorityClient {
     }
 
     /** Apply one original immutable storage-profile action with receipt checks. */
-    public MutationOutcome<StorageProfileSnapshot> mutateStorageProfile(CoordinatorActor actor,
+    public MutationOutcome<StorageProfileSnapshot> mutateStorageProfile(SourceCoordinatorActor actor,
             StorageProfileAction action, ByteString operationId, Instant deadline, MetaCallDeadline workflow) {
         var encoded = SourceFileRegistryIntentCodec.storageProfile(actor, action, operationId, deadline);
         var request = SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(),

@@ -176,6 +176,12 @@ impl SourceRpc for Probe {
             result: None,
         }))
     }
+    async fn read_security_audit(
+        &self,
+        _: Request<wire::ReadSecurityAuditRequest>,
+    ) -> Result<Response<wire::ReadSecurityAuditResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
     async fn read_file_registry(
         &self,
         _: Request<wire::ReadFileRegistryRequest>,

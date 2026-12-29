@@ -11,7 +11,7 @@ import java.util.List;
 import java.util.UUID;
 
 /** Borrowed original V192 owner. Every call re-enters its existing host context, not the plugin loader. */
-record IcebergOriginalSlotPort(ConnectorServiceLease.HostContext host,
+record IcebergInitialSlotFixture(ConnectorServiceLease.HostContext host,
         CatalogWriteObjectReservation.Authority original) implements CatalogWriteObjectReservation.Authority {
     @Override public CatalogWriteObjectReservation.Plan plan() { return host.call(original::plan); }
     @Override public List<CatalogWriteObjectReservation.Recorded> recoverPage(UUID after, int maximum)

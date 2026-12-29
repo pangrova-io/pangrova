@@ -338,6 +338,7 @@ final class QueryExecutionBootstrap {
             registerSecurityTasks();
             registerMetaGovernanceTasks();
             registerSemanticViewTasks(metadataFactory);
+            registerDataCatalogTasks(queryDispatcherRef);
             if (writeCommitTracker != null && writeCommitTracker.managedInserts().isPresent()) {
                 var inserts = org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory.managedInsert(
                         nativeDmlDispatch(queryDispatcherRef), writeCommitTracker.managedInserts().orElseThrow());
@@ -506,14 +507,7 @@ final class QueryExecutionBootstrap {
     }
 
     /** Registers metadata tasks whose wiring depends on optional modules. */
-    private void registerOptionalMetadataTasks(IndexingBootstrap indexing, CtasTask ctas,
-            AtomicReference<QueryDispatcher> queryDispatcherRef) {
-        if (embeddingModelRegistry != null) {
-            EmbeddingModelTaskRegistrar.register(metadataFactory, embeddingModelRegistry, requireWorkerManager());
-        }
-        if (metaCatalogAuthority != null) {
-            registerSemanticViewTasks(metadataFactory);
-        }
+    private void registerDataCatalogTasks(AtomicReference<QueryDispatcher> queryDispatcherRef) {
         if (featureViewServiceFactory != null) {
             var featureViewService = featureViewServiceFactory.apply(
                     (sql, actor, selections, metadataOnlyDeployments) -> {
@@ -540,6 +534,17 @@ final class QueryExecutionBootstrap {
             org.pangrova.coordinator.feature.TrainingDatasetMetadataTasks.register(
                     metadataFactory, trainingDatasetService);
         }
+    }
+
+    private void registerOptionalMetadataTasks(IndexingBootstrap indexing, CtasTask ctas,
+            AtomicReference<QueryDispatcher> queryDispatcherRef) {
+        if (embeddingModelRegistry != null) {
+            EmbeddingModelTaskRegistrar.register(metadataFactory, embeddingModelRegistry, requireWorkerManager());
+        }
+        if (metaCatalogAuthority != null) {
+            registerSemanticViewTasks(metadataFactory);
+        }
+        registerDataCatalogTasks(queryDispatcherRef);
         if (indexing != null && indexing.getDdlExecutor() != null) {
             registerIndexTasks(metadataFactory, indexing.getDdlExecutor());
         }

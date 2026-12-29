@@ -52,14 +52,16 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         boolean qualityWorker = write.enabled() || scheduled || args.length == 2 && args[1].equals("--quality-worker");
         boolean remote = loss || qualityWorker || args.length == 2 && args[1].equals("--native-worker");
         boolean alter = args.length == 2 && args[1].equals("--catalog-alter");
-        boolean quality = qualityWorker || args.length == 2 && args[1].equals("--quality");
+        boolean lance = args.length == 2 && args[1].equals("--lance-quality");
+        assertEquals(lance, LiveMetaQueryHost.LANCE_QUALITY);
+        boolean quality = qualityWorker || lance || args.length == 2 && args[1].equals("--quality");
         boolean semantic = args.length == 2 && args[1].equals("--semantic");
         if (!remote && !alter && !semantic && !quality && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
         LiveMetaQueryHost.verifyDedicatedStoreSelection();
         ensureDockerAvailable();
         try (var bucket = VersionedTestBucket.start("query-journal");
              var frames = semantic || remote ? VersionedTestBucket.start("source-frame") : null;
-             var warehouse = quality ? VersionedTestBucket.start(
+             var warehouse = quality && !lance ? VersionedTestBucket.start(
                      org.pangrova.protocol.source.ExactSourceReadContract.ICEBERG_REVISION_PROFILE,
                      "private/warehouse/sales/orders",
                      System.getenv("PANGROVA_QUALITY_ACCESS"), System.getenv("PANGROVA_QUALITY_SECRET")) : null;
@@ -70,14 +72,15 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                     Optional.ofNullable(frames).map(VersionedTestBucket::location),
                     Optional.ofNullable(catalog).map(VersionedTestBucket::location), quality, write);
             var qualityTable = Optional.ofNullable(warehouse).map(LiveQualityTable::new);
-            var schedule = quality ? Optional.of(new LiveCatalogSeed.Schedule(bucket, scheduled ? Optional.empty() : Optional.ofNullable(frames))) : Optional.<LiveCatalogSeed.Schedule>empty();
+            var schedule = quality && !lance ? Optional.of(new LiveCatalogSeed.Schedule(bucket, scheduled ? Optional.empty() : Optional.ofNullable(frames))) : Optional.<LiveCatalogSeed.Schedule>empty();
             Optional<LiveQueryHostScenario.CatalogSeed> seed =
-                    Optional.ofNullable(catalog).map(seedBucket -> new LiveCatalogSeed(
+                    Optional.ofNullable(catalog).map(seedBucket -> lance
+                            ? new LiveLanceCatalogSeed(seedBucket) : new LiveCatalogSeed(
                             seedBucket, alter, qualityTable, schedule, quality && !remote, write));
             var worker = new LiveWorkerMembership();
             var process = remote ? new LiveWorkerProcess(qualityWorker) : null;
             var scenario = new LiveQueryHostScenario<Journals>(
-                    routes.frames().orElse(LiveMetaQueryHost.FRAMES).revisionScopeSha256(),
+                    lance ? "0b".repeat(32) : routes.frames().orElse(LiveMetaQueryHost.FRAMES).revisionScopeSha256(),
                     routes.catalog().orElse(LiveMetaQueryHost.CATALOG).revisionScopeSha256(),
                     location.revisionScopeSha256(), location.baseKey(), semantic, remote, qualityWorker, seed,
                     new LiveQueryHostScenario.Query<>(
@@ -99,7 +102,11 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 System.out.println("PASS " + write + " exact write originals and authenticated restart");
                 return;
             }
-            if (quality) {
+            if (lance) {
+                var saved = Files.readString(Path.of(args[0]).resolve("quality-owner-binding"));
+                assertEquals(LiveLanceCatalogSeed.TABLE_ID, saved.split("/")[0]);
+                System.out.println("PASS SQL quality identity matches imported Lance native ID and generation");
+            } else if (quality) {
                 var metadata = qualityTable.orElseThrow().verify();
                 var saved = Files.readString(Path.of(args[0]).resolve("quality-owner-binding"));
                 assertEquals(metadata.uuid(), saved.split("/")[0]);
@@ -298,7 +305,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             // SHOW and SET always publish two pairs. The third is ALTER, a Native read or the no-capacity failure.
             int expected = 6;
             int total = routes.write().enabled() ? 4 + 2 * routes.write().journalPairs()
-                    : routes.quality() ? (process == null ? 22 : scheduled ? 22 : 24) : semantic ? 16 : expected;
+                    : routes.quality() ? (LiveMetaQueryHost.LANCE_QUALITY ? 18 : process == null ? 22 : scheduled ? 22 : 24) : semantic ? 16 : expected;
             assertEquals(total, original.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {

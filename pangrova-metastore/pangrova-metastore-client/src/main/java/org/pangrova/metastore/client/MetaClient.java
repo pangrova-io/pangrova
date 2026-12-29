@@ -214,10 +214,20 @@ public final class MetaClient implements AutoCloseable {
         return new LineageDeliveryClient(selected.channel(), route, selected.localLeafSha256());
     }
 
+    SecurityAuditClient securityAudit(MetaRoute route) {
+        requireRoute(route);
+        return new SecurityAuditClient(selected.channel(), route, selected.localLeafSha256());
+    }
+
     TenantMembershipClient tenantMembership(MetaRoute route) {
         requireRoute(route);
         return new TenantMembershipClient(selected.channel(), route,
                 java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
+    }
+
+    CdcAuthorityClient cdcAuthority(MetaRoute route) {
+        requireRoute(route);
+        return new CdcAuthorityClient(selected.channel(), route, selected.localLeafSha256());
     }
 
     PrivilegeAuthorityClient privilegeAuthority(MetaRoute route) {

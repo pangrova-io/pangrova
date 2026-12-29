@@ -523,13 +523,31 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             }
             var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
             var grant = request.getResourceGrant();
-            var issuance = new ManagedInsertFactory.Issuance(seal.toByteArray(),
-                    new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
-                            catalog.getCatalogName(), catalog.getCatalogIncarnationId(), catalog.getCatalogRevision()),
-                    tenant, java.util.HexFormat.of().formatHex(
-                            output.getOutputHandle().getPayloadChecksum().getDigest().toByteArray()),
-                    grant.getSpillBytes(), grant.getObjectStoreReadBytes(), grant.getObjectStoreWriteBytes(),
-                    java.util.Objects.requireNonNull(managedInsertSpool, "Worker INSERT spool unavailable"));
+            var source = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                    catalog.getCatalogName(), catalog.getCatalogIncarnationId(), catalog.getCatalogRevision());
+            var digest = java.util.HexFormat.of().formatHex(
+                    output.getOutputHandle().getPayloadChecksum().getDigest().toByteArray());
+            long spill = grant.getSpillBytes();
+            Path drafts = managedInsertSpool;
+            if (configuredIceberg.isPresent()) {
+                var role = configuredIceberg.orElseThrow().role();
+                if (!role.qualification().supports(catalog, tenant)) {
+                    throw new SecurityException("Original Iceberg deployment is not qualified for this Worker");
+                }
+                var table = handle.targetTable().orElseThrow();
+                var identity = handle.tableIdentity().orElseThrow();
+                var allocation = new org.pangrova.protocol.catalog.IcebergIssuedWrite(seal, source,
+                        tenant, table.schema(), table.table(), java.util.UUID.fromString(identity.formatTableUuid()),
+                        handle.writeBaseSnapshotId().orElseThrow(), head.metadata().provider(),
+                        new org.pangrova.protocol.catalog.CatalogObjectMembership.Scope(
+                                head.metadata().scopeSha256(), head.tableLocation()), digest);
+                issuedIceberg.orElseThrow().requireManagedParent(allocation, head);
+                spill = Math.min(spill, role.spoolLimit());
+                drafts = role.drafts();
+            }
+            var issuance = new ManagedInsertFactory.Issuance(seal.toByteArray(), source, tenant, digest,
+                    spill, grant.getObjectStoreReadBytes(), grant.getObjectStoreWriteBytes(),
+                    java.util.Objects.requireNonNull(drafts, "Worker INSERT spool unavailable"));
             var metadata = new ManagedInsertFactory.Metadata(head.tableLocation(), head.metadataLocation(),
                     head.formatVersion(), head.metadata(), head.metadataSha256(), issuance);
             var sink = factory.bindManagedInsert(deployment.resolved(), metadata, session,

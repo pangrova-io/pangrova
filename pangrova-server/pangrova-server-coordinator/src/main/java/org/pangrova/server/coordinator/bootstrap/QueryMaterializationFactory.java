@@ -6,8 +6,6 @@ import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFact
 
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 
-import javax.sql.DataSource;
-
 import org.pangrova.coordinator.ai.embedding.DurableGeneratedValueBuildService;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
@@ -29,7 +27,6 @@ import org.pangrova.coordinator.scheduler.placement.DefaultWorkerSelector;
 import org.pangrova.coordinator.scheduler.placement.CacheAffinityAssigner;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.coordinator.worker.WorkerManager;
-import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.slf4j.Logger;
@@ -51,12 +48,7 @@ final class QueryMaterializationFactory {
             publicOssTensor;
 
     QueryMaterializationFactory(Dependencies dependencies) {
-        this(dependencies, java.util.Optional.empty());
-    }
-
-    QueryMaterializationFactory(Dependencies dependencies,
-            java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.OssBlobRestRole> publicOss) {
-        this(dependencies, publicOss, java.util.Optional.empty());
+        this(dependencies, java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     QueryMaterializationFactory(Dependencies dependencies,
@@ -96,7 +88,8 @@ final class QueryMaterializationFactory {
         IndexingBootstrap indexing = dependencies.moduleBootstrap() == null
                 ? null : dependencies.moduleBootstrap().getIndexingBootstrap();
         if (catalog == null || dependencies.generation() == null || indexing == null) {
-            if (dependencies.generation() != null || generatedValuesOutput != null || icebergOssGeneratedSource != null
+            if (dependencies.generation() != null && dependencies.config().role().isMaintenance()
+                    || generatedValuesOutput != null || icebergOssGeneratedSource != null
                     || dependencies.synchronousGeneratedWrites().isPresent()) {
                 throw new IllegalStateException("Qualified synchronous generated writes require the durable owner");
             }
@@ -139,8 +132,7 @@ final class QueryMaterializationFactory {
             java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
         if (catalog == null || dependencies.generation() == null
                 || dependencies.dataCatalogStores() == null
-                || dependencies.moduleBootstrap() == null
-                || dependencies.moduleBootstrap().getIndexingBootstrap() == null) {
+                || dependencies.moduleBootstrap() == null) {
             return null;
         }
         var exportService = new DurableFeatureExportService(
@@ -161,17 +153,16 @@ final class QueryMaterializationFactory {
     Function<FeatureSourceCompiler, TrainingDatasetStatementService> createTrainingDataset(
             CatalogRegistry catalog, AuditEventEmitter audit,
             java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
-        if (catalog == null || dependencies.generation() == null || dependencies.metadataDataSource() == null
+        if (catalog == null || dependencies.generation() == null
                 || dependencies.dataCatalogStores() == null || dependencies.accessControl() == null
-                || dependencies.moduleBootstrap() == null
-                || dependencies.moduleBootstrap().getIndexingBootstrap() == null) {
+                || dependencies.moduleBootstrap() == null) {
             if (dependencies.releasePolicies().datasetPhysicalServing().isPresent()
                     || dependencies.config().datasetMediaCache().externalReplica()) {
                 throw new IllegalStateException("Qualified Dataset releases require the durable owner");
             }
             return null;
         }
-        var lifecycle = dependencies.jdbcStores().trainingDatasets();
+        var lifecycle = dependencies.dataCatalogStores().trainingDatasets();
         var storage = trainingDatasetStorage(audit);
         return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.generation().jobs(), dependencies.accessControl(), compiler,
@@ -258,24 +249,22 @@ final class QueryMaterializationFactory {
     record Dependencies(
             CoordinatorBootstrapConfig config,
             ModuleIntegrationBootstrap moduleBootstrap,
-            DataSource metadataDataSource,
             GenerationServices generation,
             WorkerManager workerManager,
             TaskScheduler taskScheduler,
             CacheAffinityAssigner cacheAffinityAssigner,
-            DataCatalogStores dataCatalogStores,
+            CoordinatorDataCatalog.Stores dataCatalogStores,
             AccessControl accessControl,
             org.pangrova.ai.control.embedding.EmbeddingModelRegistry
                     embeddingModelRegistry,
-            CoordinatorJdbcStores jdbcStores,
             org.pangrova.security.api.secret.SecretResolver secretResolver,
             java.util.Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority,
             CoordinatorQueryReleasePolicies releasePolicies,
             TrainingFiles trainingFiles) {
         Dependencies {
             Objects.requireNonNull(releasePolicies, "releasePolicies");
-            if (metadataDataSource != null) {
-                Objects.requireNonNull(jdbcStores, "jdbcStores");
+            if (dataCatalogStores != null) {
+                Objects.requireNonNull(generation, "Dataset exports require the selected Generation services");
                 Objects.requireNonNull(trainingFiles, "Durable Dataset exports require FILE services");
             }
         }

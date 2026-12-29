@@ -35,7 +35,6 @@ import org.pangrova.coordinator.query.scheduling.CoordinatorSpeculativeQueryInve
 import org.pangrova.coordinator.query.scheduling.CoordinatorSpeculativeTaskRegistry;
 import org.pangrova.coordinator.query.scheduling.CoordinatorSpeculativeAttemptCanceller;
 import org.pangrova.coordinator.query.scheduling.CoordinatorSpeculativeAttemptDispatcher;
-import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ExecutorService;
@@ -109,8 +108,7 @@ final class QueryBootstrap {
     private final HighAvailabilityCoordinationService coordinationService;
     private final QueryDurableRecovery durableRecovery;
     private final org.pangrova.security.api.secret.SecretResolver secretResolver;
-    private final org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores;
-    private final CoordinatorJdbcStores jdbcStores;
+    private final CoordinatorDataCatalog.Stores dataCatalogStores;
     private final java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority;
     private org.pangrova.coordinator.feature.TrainingDatasetReadService.BlobFlightRole blobFlightRole;
 
@@ -481,11 +479,7 @@ final class QueryBootstrap {
         if (compactionRecovery != null) compactionRecovery.enable();
     }
 
-    /**
-     * Installs the actual JDBC-backed Worker route only after the deployment has positively
-     * qualified format resources and Worker grants. SQL and the existing scheduled maintenance
-     * use one host and one report receiver; no separate local execution path is registered.
-     */
+    /** Checks that SQL and scheduled compaction can share one Worker host and report receiver. */
     private void requireWorkerCompactionAvailable() {
         if (workerCompactionClosed || workerCompactionHost != null || compactionStageTransport != null
                 || metadataDataSource == null || coordinationService == null
@@ -584,6 +578,14 @@ final class QueryBootstrap {
         return queryExecutionBootstrap;
     }
     private NativeWriteCommitTracker writeCommitTracker;
+    private Optional<IcebergOriginalSdkWriteDeployment> icebergWriteDeployment = Optional.empty();
+
+    void setIcebergWriteDeployment(IcebergOriginalSdkWriteDeployment deployment) {
+        if (writeCommitTracker != null || icebergWriteDeployment.isPresent()) {
+            throw new IllegalStateException("Cannot replace a selected Iceberg deployment");
+        }
+        icebergWriteDeployment = Optional.of(deployment);
+    }
 
     /** Explicit domain capabilities. The SQL host cannot manufacture a second store for these roles. */
     record PublicationServices(
@@ -620,10 +622,9 @@ final class QueryBootstrap {
     QueryBootstrap(CoordinatorBootstrapConfig config, TracingProvider tracingProvider,
                    MetricsProvider metricsProvider, AccessControl accessControl,
                    MetadataBootstrap metadataBootstrap, ModuleIntegrationBootstrap moduleBootstrap,
-                   javax.sql.DataSource metadataDataSource, CurrentModelAuthority modelAuthority) {
+                   javax.sql.DataSource metadataDataSource) {
         this(config, tracingProvider, metricsProvider, accessControl,
                 metadataBootstrap, moduleBootstrap, metadataDataSource, java.util.Optional.empty(), null, null, null,
-                metadataDataSource == null ? null : new CoordinatorJdbcStores(metadataDataSource, modelAuthority),
                 java.util.Optional.empty(), CoordinatorQueryReleasePolicies.unavailable(), null);
     }
 
@@ -635,8 +636,7 @@ final class QueryBootstrap {
                    javax.sql.DataSource metadataDataSource, java.util.Optional<PublicationServices> publications,
                    HighAvailabilityCoordinationService coordinationService,
                    org.pangrova.security.api.secret.SecretResolver secretResolver,
-                   org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores,
-                   CoordinatorJdbcStores jdbcStores,
+                   CoordinatorDataCatalog.Stores dataCatalogStores,
                    java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority,
                    CoordinatorQueryReleasePolicies releasePolicies, CoordinatorMetaRuntime metaRuntime) {
         this.config = config;
@@ -659,8 +659,6 @@ final class QueryBootstrap {
                 publications.flatMap(PublicationServices::shuffle), coordinationService);
         this.secretResolver = secretResolver;
         this.dataCatalogStores = dataCatalogStores;
-        this.jdbcStores = metadataDataSource == null ? null
-                : java.util.Objects.requireNonNull(jdbcStores, "jdbcStores");
         this.paimonSourceAuthority = java.util.Objects.requireNonNull(paimonSourceAuthority, "paimonSourceAuthority");
         this.releasePolicies = java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
     }
@@ -699,14 +697,15 @@ final class QueryBootstrap {
             throw new IllegalStateException("Query dispatch requires the selected Meta catalog and task authority");
         }
         writeCommitTracker = new NativeWriteCommitTracker(new MetaManagedInsert(
-                source, metaCatalogProjection, secretResolver, config.core().pluginDirectory()));
+                source, metaCatalogProjection, secretResolver, config.core().pluginDirectory(),
+                icebergWriteDeployment));
         initializeQueryAuthorities(runtimeFactory, processIdentity);
         moduleBootstrap.startGovernance(config, () -> LineageBackendConfiguration.createEmitter(metaRuntime));
         speculativeTaskRegistry = new CoordinatorSpeculativeTaskRegistry(
                 taskTracker, stateJournal::appendTaskIssuancesSync);
         initSpeculation();
-        CatalogRegistry catalog = metadataBootstrap != null
-                ? metadataBootstrap.catalogRegistry() : null;
+        CatalogRegistry catalog = generation != null ? generation.catalogs()
+                : metadataBootstrap != null ? metadataBootstrap.catalogRegistry() : null;
         org.pangrova.materialization.usecase.ReaderPinLeases readerPinLeases =
                 createReaderPinLeases();
         var skipRatios = new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator();
@@ -716,7 +715,7 @@ final class QueryBootstrap {
                 new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver));
         taskScheduler = QueryPlacementFactory.createShared(config.query().placementProvider());
         embeddingModelRegistry = runtimeFactory.createEmbeddingModelRegistry();
-        auditEmitter = runtimeFactory.createAuditEmitter();
+        auditEmitter = runtimeFactory.createAuditEmitter(new MetaSecurityAudit(metaRuntime));
         stageImports = new StageImportRuntime.Dependencies(
                 publications.flatMap(PublicationServices::stage), catalog, accessControl, config,
                 workerManager, auditEmitter, coordinationService, fileServices)
@@ -823,9 +822,9 @@ final class QueryBootstrap {
     QueryMaterializationFactory materializationFactory() {
         var materializationFactory = new QueryMaterializationFactory(
                 new QueryMaterializationFactory.Dependencies(
-                        config, moduleBootstrap, metadataDataSource, generation,
+                        config, moduleBootstrap, generation,
                         workerManager, taskScheduler, cacheAffinityAssigner,
-                        dataCatalogStores, accessControl, embeddingModelRegistry, jdbcStores, secretResolver,
+                        dataCatalogStores, accessControl, embeddingModelRegistry, secretResolver,
                         paimonSourceAuthority, releasePolicies,
                         fileServices == null ? null : new QueryMaterializationFactory.TrainingFiles(
                                 fileServices.spaces(), fileServices.profiles(), fileServices.subjects())),

@@ -40,8 +40,6 @@ public final class SourceFileRegistryIntentCodec {
     private static final int MAX_OPTIONS = 64;
     private static final int MAX_OPTION_KEY = 256;
     private static final int MAX_OPTION_VALUE = 2048;
-    private static final int MAX_COORDINATOR_CHARS = 1024;
-    private static final int MAX_COORDINATOR_BYTES = 4096;
     private static final int MAX_BODY = 512 * 1024;
 
     private SourceFileRegistryIntentCodec() {}
@@ -54,25 +52,6 @@ public final class SourceFileRegistryIntentCodec {
         SpaceType(int tag) { this.tag = tag; }
 
         public int tag() { return tag; }
-    }
-
-    public record CoordinatorActor(byte[] certificateSha256, long enrollmentRevision,
-            String coordinatorId, String coordinatorIncarnation) {
-        public CoordinatorActor {
-            certificateSha256 = SourceAuthorityChecks.copyDigest(
-                    Objects.requireNonNull(certificateSha256, "certificate"), "coordinator certificate SHA-256");
-            if (enrollmentRevision <= 0) throw invalid();
-            named(coordinatorId, MAX_COORDINATOR_CHARS);
-            named(coordinatorIncarnation, MAX_COORDINATOR_CHARS);
-            try {
-                utf8(coordinatorId, MAX_COORDINATOR_BYTES);
-                utf8(coordinatorIncarnation, MAX_COORDINATOR_BYTES);
-            } catch (CharacterCodingException failure) {
-                throw invalid();
-            }
-        }
-
-        @Override public byte[] certificateSha256() { return certificateSha256.clone(); }
     }
 
     public sealed interface FileSpaceMutation permits SetStorageProfile, SetLocation,
@@ -202,12 +181,12 @@ public final class SourceFileRegistryIntentCodec {
     }
 
     /** Encode one original FILE/Stage action with the caller's stable operation identity. */
-    public static EncodedIntent fileSpace(CoordinatorActor actor, FileSpaceAction action,
+    public static EncodedIntent fileSpace(SourceCoordinatorActor actor, FileSpaceAction action,
             ByteString operation, Instant deadline) {
         Objects.requireNonNull(actor);
         Objects.requireNonNull(action);
         byte[] body = encode(out -> {
-            writeActor(out, actor);
+            actor.write(out);
             out.writeByte(action.tag());
             writeFileSpace(action, out);
         });
@@ -216,12 +195,12 @@ public final class SourceFileRegistryIntentCodec {
     }
 
     /** Encode one original storage-profile action with the caller's stable operation identity. */
-    public static EncodedIntent storageProfile(CoordinatorActor actor, StorageProfileAction action,
+    public static EncodedIntent storageProfile(SourceCoordinatorActor actor, StorageProfileAction action,
             ByteString operation, Instant deadline) {
         Objects.requireNonNull(actor);
         Objects.requireNonNull(action);
         byte[] body = encode(out -> {
-            writeActor(out, actor);
+            actor.write(out);
             out.writeByte(action.tag());
             if (action instanceof CreateIfAbsent create) {
                 writeProfile(create.profile(), out);
@@ -238,13 +217,6 @@ public final class SourceFileRegistryIntentCodec {
         UUID uuid = UUID.randomUUID();
         return ByteString.copyFrom(ByteBuffer.allocate(16)
                 .putLong(uuid.getMostSignificantBits()).putLong(uuid.getLeastSignificantBits()).array());
-    }
-
-    private static void writeActor(DataOutputStream out, CoordinatorActor actor) throws IOException {
-        out.write(actor.certificateSha256());
-        out.writeLong(actor.enrollmentRevision());
-        writeText(out, actor.coordinatorId(), MAX_COORDINATOR_BYTES, false);
-        writeText(out, actor.coordinatorIncarnation(), MAX_COORDINATOR_BYTES, false);
     }
 
     private static void writeFileSpace(FileSpaceAction action, DataOutputStream out) throws IOException {

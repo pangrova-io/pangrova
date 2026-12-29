@@ -48,7 +48,7 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     @Test
     void startStreamingInitializesCdcAndMaintenanceComponents() {
         try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startStreaming(buildAllModulesEnabled(), null);
+            wiring.startStreaming(buildAllModulesEnabled(), () -> null);
             assertThat(wiring.getCdcLifecycleManager()).isNotNull();
             assertThat(wiring.getMaintenanceScheduler()).isNotNull();
         }
@@ -57,7 +57,7 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     @Test
     void startStreamingSkippedWhenDisabled() {
         try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startStreaming(CoordinatorBootstrapConfig.withDefaults("coord-test", 0), null);
+            wiring.startStreaming(CoordinatorBootstrapConfig.withDefaults("coord-test", 0), () -> null);
             assertThat(wiring.getCdcLifecycleManager()).isNull();
             assertThat(wiring.getMaintenanceScheduler()).isNull();
         }
@@ -66,7 +66,7 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     @Test
     void maintenanceScheduleOnlyRunsWhileLeader() {
         try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startStreaming(buildAllModulesEnabled(), null);
+            wiring.startStreaming(buildAllModulesEnabled(), () -> null);
             var scheduler = wiring.getMaintenanceScheduler();
             assertThat(scheduler).isNotNull();
             assertThat(scheduler.isPeriodicScanRunning()).isFalse();
@@ -309,7 +309,7 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
         // Verifies close() completes without error when all modules are active.
         ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap();
         CoordinatorBootstrapConfig config = buildAllModulesEnabled();
-        wiring.startStreaming(config, null);
+        wiring.startStreaming(config, () -> null);
         wiring.startGovernance(config, () -> LineageBackendConfiguration.createEmitter(null));
         wiring.startResilience(config);
         wiring.startOperations(config);

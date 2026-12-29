@@ -126,7 +126,6 @@ import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.file.access.FileSpaceAccessService.StageHeadScope;
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.security.audit.AuditEventEmitter;
@@ -3151,7 +3150,6 @@ final class CoordinatorMetaRuntimeTlsTest {
                 CoordinatorBootstrapConfig.SecurityConfig.internalRequestsOnly("training-read-internal-secret"), null);
         return new QueryBootstrap(config, new NoOpTracingProvider(), null, access, null, null,
                 database, Optional.empty(), null, null, null,
-                new CoordinatorJdbcStores(database, ModelAuthorityFixtures.models()),
                 Optional.empty(),
                 CoordinatorQueryReleasePolicies.unavailable(), fixture.runtime);
     }

@@ -467,7 +467,26 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return executionRoute.queryJournalAuthority();
     }
 
-    /** Authoritative FILE/Stage namespace and immutable storage-profile registry on the source channel. */
+    /** Require the exact current enrollment before entering a source operation. */
+    org.pangrova.metastore.client.SourceCoordinatorActor sourceActor(Instant deadline) {
+        var fence = currentProcessFence();
+        var identity = fence.getIdentity();
+        var enrollment = readCoordinatorEnrollment(deadline);
+        if (!enrollment.hasIdentity() || !enrollment.getIdentity().equals(identity)
+                || !enrollment.hasEnrollmentRevision() || enrollment.getEnrollmentRevision() <= 0
+                || enrollment.getCertificateSha256().size() != 32) {
+            throw new IllegalStateException(
+                    "Current Coordinator Meta enrollment is unavailable for source authority");
+        }
+        return new org.pangrova.metastore.client.SourceCoordinatorActor(
+                enrollment.getCertificateSha256().toByteArray(), enrollment.getEnrollmentRevision(),
+                identity.getCoordinatorId(), identity.getIncarnation());
+    }
+
+    synchronized org.pangrova.metastore.client.CdcAuthorityClient cdcAuthority() {
+        return sourceRoute.on(selectedClient()).cdcAuthority();
+    }
+
     synchronized org.pangrova.metastore.client.FileRegistryAuthorityClient fileRegistryAuthority() {
         if (closed || retired) {
             throw new IllegalStateException("Coordinator Meta runtime is closed");
@@ -478,6 +497,11 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     synchronized org.pangrova.metastore.client.LineageDeliveryClient lineageDelivery() {
         requireLive();
         return sourceRoute.on(client).lineageDelivery();
+    }
+
+    synchronized org.pangrova.metastore.client.SecurityAuditClient securityAudit() {
+        requireLive();
+        return sourceRoute.on(client).securityAudit();
     }
 
     synchronized org.pangrova.metastore.client.TenantMembershipClient tenantMembership() {

@@ -130,6 +130,8 @@ pub fn source_dispatch_time_mut(command: &mut SourceAuthorityCommand) -> Option<
             | SourceIntent::QualityResult(_)
             | SourceIntent::QualityAudit(_)
             | SourceIntent::TenantMembership(_)
+            | SourceIntent::SecurityAudit(_)
+            | SourceIntent::Cdc(_)
             | SourceIntent::Privilege(_)
             | SourceIntent::LineageDelivery(_)
             | SourceIntent::Semantic(_)

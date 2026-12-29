@@ -10,7 +10,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 [[ "$META_SERVER_BIN" = /* && -x "$META_SERVER_BIN" && -s "$META_TEST_CLASSPATH_FILE" ]]
 cp="$("${PYTHON:-python3}" -B "$here/query_classpath.py" "$META_TEST_CLASSPATH_FILE")"
 if [[ "$#" -gt 0 ]]; then
-    [[ "$#" == 1 && ("$1" == "--native-worker" || "$1" == "--native-worker-lost-replies" || "$1" == "--native-worker-unresolved" || "$1" == "--catalog-alter" || "$1" == "--semantic" || "$1" == "--quality-worker" || "$1" == "--quality-write-warning" || "$1" == "--quality-write-error" || "$1" == "--scheduled-quality" || "$1" == "--quality" || "$1" == "--maintenance") ]]
+    [[ "$#" == 1 && ("$1" == "--native-worker" || "$1" == "--native-worker-lost-replies" || "$1" == "--native-worker-unresolved" || "$1" == "--catalog-alter" || "$1" == "--semantic" || "$1" == "--quality-worker" || "$1" == "--quality-write-warning" || "$1" == "--quality-write-error" || "$1" == "--scheduled-quality" || "$1" == "--quality" || "$1" == "--lance-quality" || "$1" == "--maintenance") ]]
 fi
 if [[ "${1:-}" == "--quality-worker" || "${1:-}" == "--quality-write-warning" || "${1:-}" == "--quality-write-error" || "${1:-}" == "--scheduled-quality" || "${1:-}" == "--native-worker" || "${1:-}" == "--native-worker-lost-replies" || "${1:-}" == "--native-worker-unresolved" ]]; then
     : "${META_WORKER_CLASSPATH_FILE:?independent Worker runtime classpath required}"
@@ -23,6 +23,7 @@ if [[ "${1:-}" == "--quality" || "${1:-}" == "--quality-worker" || "${1:-}" == "
     PANGROVA_QUALITY_SECRET="$(openssl rand -hex 24)"
     export PANGROVA_QUALITY_ACCESS PANGROVA_QUALITY_SECRET
 fi
+export PANGROVA_QUERY_HOST_SCENARIO="${1:-}"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/pangrova-query-host.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/classes" "$tmp/data"
@@ -37,7 +38,7 @@ if [[ "${1:-}" == "--maintenance" ]]; then
 fi
 "$JAVA_HOME/bin/javac" -encoding UTF-8 -proc:none --release 17 -cp "$cp" \
     -d "$tmp/classes" "$here/LiveQueryHostQualification.java" "$here/LostTaskWindowReplies.java" "$here/LostWriteReplies.java" "$here/LiveWriteEvidence.java" "$here/LiveHistoryProcess.java" "$here/LiveWorkerMembership.java" \
-    "$here/LiveWorkerProcess.java" "$here/LiveCatalogSeed.java" "$here/LiveQualityTable.java"
+    "$here/LiveWorkerProcess.java" "$here/LiveCatalogSeed.java" "$here/LiveLanceCatalogSeed.java" "$here/LiveQualityTable.java"
 export PANGROVA_REQUIRE_META_INTEROP=1
 "$JAVA_HOME/bin/java" --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED \
     -Djava.io.tmpdir="$tmp" -Dpangrova.meta.server.bin="$META_SERVER_BIN" \

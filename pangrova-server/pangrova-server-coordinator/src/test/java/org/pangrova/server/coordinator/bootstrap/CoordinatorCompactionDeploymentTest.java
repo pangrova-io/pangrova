@@ -1,7 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 
@@ -72,7 +71,7 @@ class CoordinatorCompactionDeploymentTest {
     private static QueryBootstrap query() {
         return new QueryBootstrap(CoordinatorBootstrapConfig.withDefaults("compaction", 0),
                 new NoOpTracingProvider(), null, null, null, new ModuleIntegrationBootstrap(),
-                null, ModelAuthorityFixtures.models());
+                null);
     }
 
     private static CoordinatorCompactionDeployment deployment() {

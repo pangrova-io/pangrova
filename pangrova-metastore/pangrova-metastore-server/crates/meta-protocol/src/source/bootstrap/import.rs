@@ -116,6 +116,7 @@ impl SourceBootstrapCell {
                 | SourceCell::NativeNameCustody(_)
                 | SourceCell::ManagedIcebergNamespace(_)
                 | SourceCell::IcebergRoot(_)
+                | SourceCell::SecurityAudit(_)
                 | SourceCell::IcebergUuid(_)
                 | SourceCell::ManagedIcebergTable(_),
             ) => return Err(CodecError::Inconsistent),
@@ -1109,6 +1110,9 @@ impl PendingSourceImportProof {
             record.value,
             crate::source::publication::SourceRelativeValue::Subject(_)
                 | crate::source::publication::SourceRelativeValue::Materialization(_)
+                | crate::source::publication::SourceRelativeValue::Source(
+                    SourceCell::SecurityAudit(_)
+                )
                 | crate::source::publication::SourceRelativeValue::Lineage(_)
                 | crate::source::publication::SourceRelativeValue::Semantic(_)
                 | crate::source::publication::SourceRelativeValue::Quality(_)

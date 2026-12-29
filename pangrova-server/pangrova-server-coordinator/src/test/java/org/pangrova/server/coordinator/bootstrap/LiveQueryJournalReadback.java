@@ -59,7 +59,7 @@ public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContex
     static final String ALTER = "ALTER CATALOG lake SET PROPERTIES ('client.note' = 'edition-two')";
     private static final Duration CALL = Duration.ofSeconds(5);
     private static final SourceIssuerIntentCodec.Owner SUBJECT =
-            new SourceIssuerIntentCodec.Owner("tenant-a", "lake-owner");
+            new SourceIssuerIntentCodec.Owner(LiveMetaQueryHost.TENANT, "lake-owner");
 
     public LiveQueryJournalReadback {
         versions = List.copyOf(versions);

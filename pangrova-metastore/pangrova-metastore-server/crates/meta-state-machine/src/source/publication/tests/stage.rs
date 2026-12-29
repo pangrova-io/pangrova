@@ -305,3 +305,44 @@ fn signed_bootstrap_lance_history_replays_the_original_accepted_append() {
     assert_eq!(&original.journal, journal);
     assert_eq!(&original.reservation, reservation);
 }
+
+#[test]
+fn lance_sql_fixture_preserves_the_original_writer_and_grants_a_separate_namespace_owner() {
+    use meta_common::hex::encode_lower;
+    use meta_protocol::source::bootstrap::import::SourceBootstrapCell;
+    let role = "lance-owners".to_owned();
+    let principal = "lake-owner".to_owned();
+    let mut owner = grant(3, "OWNER", None, "bootstrap");
+    owner.schema = Some("*".into());
+    owner.table = Some("*".into());
+    let mut expected = String::new();
+    for cell in [
+        AclCell::Membership(TenantMembership {
+            tenant: "tenant".into(),
+            principal: principal.clone(),
+            role: "MEMBER".into(),
+        }),
+        AclCell::DirectRoles(DirectRoleAssignments {
+            principal,
+            roles: vec![role.clone()],
+        }),
+        AclCell::RoleGrants(RoleGrants {
+            role,
+            grants: vec![owner],
+        }),
+        AclCell::GrantChildren(GrantChildren {
+            parent: 3,
+            children: vec![],
+        }),
+    ] {
+        let (key, value) = SourceBootstrapCell::Acl(cell)
+            .encode_selected(1, 1)
+            .unwrap();
+        expected.push_str(&format!(
+            "1 false {} {}\n",
+            encode_lower(&key[9..]),
+            encode_lower(&value)
+        ));
+    }
+    assert_eq!(expected,include_str!("../../../../../../../pangrova-metastore-client/src/test/resources/bootstrap/lance-owners.hex"));
+}

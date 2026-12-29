@@ -124,7 +124,7 @@ final class MetaUnaryInvokerTest {
     }
 
     private static void mutateFile(Instant deadline, MetaCallDeadline workflow) {
-        var actor = new SourceFileRegistryIntentCodec.CoordinatorActor(
+        var actor = new SourceCoordinatorActor(
                 HexFormat.of().parseHex(CERTIFICATE), 3, "coord", "inc");
         var client = new FileRegistryAuthorityClient(NO_DISPATCH, SOURCE);
         client.mutateStorageProfile(actor, new SourceFileRegistryIntentCodec.Unregister("media"),

@@ -30,10 +30,6 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-cache-memory</artifactId><scope>runtime</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-cache-redis</artifactId><scope>runtime</scope></dependency>
 
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-metastore-streaming-memory</artifactId>
-        </dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-secrets</artifactId></dependency>
         <dependency>
             <groupId>org.pangrova</groupId><artifactId>pangrova-shuffle-pangrova</artifactId>
@@ -50,7 +46,6 @@
 
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-openai</artifactId><scope>runtime</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-server-bootstrap</artifactId></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-indexing-postgresql</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-indexing-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-catalog-postgresql</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-client</artifactId></dependency>
@@ -141,10 +136,6 @@
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-filesystem-oss</artifactId>
             <scope>runtime</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-metastore-generation-postgresql</artifactId>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -336,7 +327,13 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-metastore-indexing-postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-metastore-streaming-postgresql</artifactId>
+            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -592,6 +589,8 @@
                                 <include>org/pangrova/server/coordinator/bootstrap/MaterializedDatasetQualificationMain*.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/RealtimeEventQualificationMain*.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/PaimonPreparedRecoveryProcess*.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/IcebergInitialPublicationFixture*.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/IcebergInitialSlotFixture*.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/IcebergStageDeploymentTestSupport*.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/LanceIndexedCompactionFixtureManifest*.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/ExternalIcebergPlanningFixture*.class</include>

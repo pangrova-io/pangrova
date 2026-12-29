@@ -263,6 +263,9 @@ pub(super) fn receipt(
             exclusive_namespace_sha256: exclusive_namespace_sha256.to_vec(),
             custody_root_sha256: custody_root_sha256.to_vec(),
         }),
+        SourceOutcome::SecurityAudit(d) => O::SecurityAudit(wire::SourceSecurityAuditOutcome {
+            event_sha256: d.to_vec(),
+        }),
         SourceOutcome::LineageDelivery(o) => {
             O::LineageDelivery(wire::SourceLineageDeliveryOutcome {
                 action: u32::from(o.action),
@@ -272,6 +275,11 @@ pub(super) fn receipt(
                 claim_expires_at: o.expires_at.map(wire_time),
             })
         }
+        SourceOutcome::Cdc(o) => O::Cdc(wire::SourceCdcOutcome {
+            stream_id: o.stream_id.to_vec(),
+            registered: o.registered,
+            observed_at: Some(wire_time(o.observed)),
+        }),
         SourceOutcome::Privilege(o) => O::Privilege(wire::SourcePrivilegeOutcome {
             confirmed: Some(o.0.is_some()),
             authorization_revision: o.0.as_ref().map(|v| v.authorization_revision),

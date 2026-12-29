@@ -5,6 +5,7 @@ mod iceberg;
 mod lineage;
 mod materialization;
 mod quality;
+mod security_audit;
 mod semantic;
 
 use meta_protocol::{
@@ -426,6 +427,9 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             return Err(err("managed native authority requires qualified original SDK and external recovery proof"));
         }
         match &record.value {
+            SourceRelativeValue::Source(SourceCell::SecurityAudit(cell)) => {
+                self.check_security_audit(record.revision, cell)?
+            }
             SourceRelativeValue::Lineage(cell) => self.check_lineage(record.revision, cell)?,
             SourceRelativeValue::Materialization(cell) => {
                 self.check_materialization(record.revision, cell)?
@@ -1666,6 +1670,9 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                             && j.state == r.state => {}
                     _ => return Err(err("source journal reservation mismatch")),
                 }
+            }
+            SourceRelativeValue::Source(SourceCell::Cdc(lease)) => {
+                lease.expires().map_err(err)?;
             }
             SourceRelativeValue::Source(SourceCell::FileSpace(v)) => {
                 v.validate().map_err(err)?;

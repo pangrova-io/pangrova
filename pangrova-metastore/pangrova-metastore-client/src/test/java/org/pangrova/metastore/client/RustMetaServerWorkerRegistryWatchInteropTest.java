@@ -417,10 +417,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
             // 3. Provision and activate the source scope with real signed bootstrap/catalog qualification flows.
             // Keep all ACL rows. Only the registry scenario signs the synthetic Iceberg descriptor.
-            var sourceRows = workload == Scenario.LANCE_APPEND ? LiveLanceTaskRegistration.history()
-                    : host.isPresent()
-                    ? LiveManagedIcebergCatalog.emptyCatalogRows() : LiveManagedIcebergCatalog.rows();
             var catalogSeed = host.flatMap(LiveQueryHostScenario::seed);
+            var sourceRows = workload == Scenario.LANCE_APPEND ? LiveLanceTaskRegistration.history()
+                    : catalogSeed.isPresent() ? catalogSeed.orElseThrow().initialRows()
+                    : host.isPresent() ? LiveManagedIcebergCatalog.emptyCatalogRows() : LiveManagedIcebergCatalog.rows();
             var qualityPolicy = catalogSeed.isPresent() ? catalogSeed.orElseThrow().prepareReadPolicy()
                     : Optional.<SourceBootstrapCodec.Row>empty();
             if (qualityPolicy.isPresent()) {
@@ -435,7 +435,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             var summary = SourceBootstrapCodec.rosterSummary(sourceRows);
             // Quality retains measured rules, retired sessions and schedule receipts. Allow
             // the bounded per-query lineage stream, count and ready index when HTTP is enabled.
-            int sourceRowsLimit = qualityPolicy.isPresent() ? 96 : 64;
+            boolean hasHistory = sourceRows.size() > 16;
+            int sourceRowsLimit = qualityPolicy.isPresent() || hasHistory && host.isPresent() ? 96 : 64;
             var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(sourceRowsLimit, 1_048_576, 128, 64, 262_144,
                     new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame",
                             15 | (host.filter(LiveQueryHostScenario::semantic).isPresent() ? 16 : 0)
@@ -449,7 +450,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                             new SourceBootstrapCodec.ManifestRef(1, fill(17),
                                     "private/import/fixture/source.pb", "fixture-v1", 1, summary.hash()),
                             summary.hash(), fill(18), summary.records(), summary.bytes(), 1, summary.maxKeyBytes(),
-                            summary.maxValueBytes(), workload == Scenario.LANCE_APPEND ? 128 : 16, 65_536, 1));
+                            summary.maxValueBytes(), hasHistory ? 128 : 16, 65_536, 1));
             var sourceScope = scopeSpec(sourcePolicyProto(sourcePolicy), fill(21), "archive/source");
             if (qualityPolicy.isPresent()) {
                 // Six HTTP operations per query: append, lease and acknowledge START and terminal.

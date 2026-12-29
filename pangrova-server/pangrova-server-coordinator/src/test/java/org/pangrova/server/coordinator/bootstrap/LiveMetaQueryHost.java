@@ -61,7 +61,8 @@ public final class LiveMetaQueryHost {
     private static final String WRITER = "dedicated-meta-host";
     public static final String READER = "dedicated-history-reader";
     private static final String PRINCIPAL = "lake-owner";
-    private static final String TENANT = "tenant-a";
+    public static final boolean LANCE_QUALITY = "--lance-quality".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+    static final String TENANT = LANCE_QUALITY ? "tenant" : "tenant-a";
     private static final String SESSIONS = "/v1/sql-sessions";
     private static final Duration CALL = Duration.ofSeconds(10);
 
@@ -181,6 +182,8 @@ public final class LiveMetaQueryHost {
             }
             if (setup.routes().membershipOnly()) {
                 verifyNoPlacement(issuer, host, worker, storage, beforeDispatch, setup.directory());
+                LiveSecurityAudit.verify(host, journal.grant().executionId(), PRINCIPAL, false);
+                verifyConsumer(issuer, port, setup.directory(), false);
             }
             var versions = storage.versions();
             int added = (remote && !setup.routes().quality()) || setup.routes().membershipOnly() ? 2 : 0;
@@ -194,7 +197,7 @@ public final class LiveMetaQueryHost {
             }
             var witnessed = storage.versions();
             int addedVersions = setup.routes().write().enabled() ? 2 * setup.routes().write().journalPairs()
-                    : semantic ? 12 : setup.routes().quality() ? (scheduled ? 18 : remote ? 20 : 18) : 0;
+                    : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
             assertThat(witnessed).hasSize(versions.size() + addedVersions).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
@@ -284,6 +287,8 @@ public final class LiveMetaQueryHost {
             System.out.println("PASS history 401/403/404 and exact query_id plus FINISHED without local state");
             if (setup.routes().membershipOnly()) {
                 verifyNoPlacementRecovery(setup.directory(), host, client, base, member, outsider);
+                LiveSecurityAudit.verify(host, id, PRINCIPAL, true);
+                verifyConsumer(issuer, host.getHttpPort(), setup.directory(), true);
             }
             if (setup.routes().semantic()) {
                 String semantic = Files.readString(setup.directory().resolve("semantic-query-id"));
@@ -645,6 +650,39 @@ public final class LiveMetaQueryHost {
                 + "endpoint, FINISHED/drained, original receipt replay kept all six versions");
     }
 
+    private static void verifyConsumer(SignedOidcIssuer issuer, int port, Path directory,
+                                       boolean resume) throws Exception {
+        var client = HttpClient.newHttpClient();
+        String member = issuer.token("pangrova", true, PRINCIPAL);
+        String other = issuer.token("pangrova", true, "lake-owne");
+        String root = "http://127.0.0.1:" + port + "/v1/streaming/cdc/";
+        var path = directory.resolve("consumer-id");
+        if (!resume) {
+            var registration = HttpRequest.newBuilder(URI.create(root + "register"))
+                    .header("Idempotency-Key", UUID.randomUUID().toString()).header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(
+                            "{\"consumer_id\":\"live-feed\",\"max_concurrent_writes\":2}"));
+            execute(client, registration.copy(), 401);
+            execute(client, bearer(registration.copy().setHeader("Idempotency-Key", "bad"), member), 400);
+            var mismatch = HttpRequest.BodyPublishers.ofString(
+                    "{\"consumer_id\":\"live-feed\",\"tenant_id\":\"other-tenant\"}");
+            execute(client, bearer(registration.copy().POST(mismatch), member), 403);
+            execute(client, bearer(registration.copy(), other), 403);
+            var result = execute(client, bearer(registration, member), 200);
+            var response = JsonMapperFactory.shared().readValue(result,
+                    org.pangrova.streaming.api.cdc.CdcLifecycleManager.CdcRegistrationResult.class);
+            assertEquals(2, response.maxConcurrentWrites());
+            assertEquals(90_000, response.leaseTtlMs());
+            Files.writeString(path, UUID.fromString(response.streamId()).toString());
+        }
+        var heartbeat = HttpRequest.newBuilder(URI.create(root + "heartbeat"))
+                .header("Idempotency-Key", UUID.randomUUID().toString()).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("{\"stream_id\":\"" + Files.readString(path) + "\"}"));
+        execute(client, bearer(heartbeat.copy(), other), 403);
+        execute(client, bearer(heartbeat, member), 204);
+        System.out.println("PASS CDC authenticated heartbeat, restarted=" + resume);
+    }
+
     private static void verifySemantic(SignedOidcIssuer issuer,
             int port, JournalStorage storage, CoordinatorBootstrap host, Path directory) throws Exception {
         var client = HttpClient.newHttpClient();
@@ -932,7 +970,7 @@ public final class LiveMetaQueryHost {
                 CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
                 combined ? CoordinatorDeploymentRole.COMBINED : CoordinatorDeploymentRole.QUERY, "127.0.0.1"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, true, false, false, governance, false, true, false),
+                        false, true, false, true, governance, false, true, false),
                 budgets,
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
                 CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, security, null);

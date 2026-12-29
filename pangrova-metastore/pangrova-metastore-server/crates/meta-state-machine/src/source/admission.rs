@@ -529,7 +529,7 @@ pub fn qualify_source_transport(
             }
             SourceAuthorization { expires_at: None }
         }
-        SourceIntent::LineageDelivery(_) => {
+        SourceIntent::LineageDelivery(_) | SourceIntent::SecurityAudit(_) => {
             let Some(until) =
                 super::read::selected_reader_deadline(&mut selected, target, transport, now)?
             else {
@@ -555,6 +555,14 @@ pub fn qualify_source_transport(
                 no!()
             };
             auth
+        }
+        SourceIntent::Cdc(i) => {
+            let Some(expires) = apply::cdc::authorize(&mut selected, i, target, now)? else {
+                no!()
+            };
+            SourceAuthorization {
+                expires_at: Some(expires),
+            }
         }
         SourceIntent::Privilege(i) => {
             let Some((auth, _)) =

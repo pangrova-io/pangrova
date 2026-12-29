@@ -24,6 +24,8 @@ const RESOLVE_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ResolveSourceAuthority";
 const SELF_ACTOR_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadCurrentSourceActor";
+const SECURITY_AUDIT_READ_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSecurityAudit";
 const FILE_REGISTRY_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadFileRegistry";
 const SQL_SESSION_READ_PATH: &str =
@@ -61,6 +63,7 @@ const RECEIPT_REPLY_BYTES: usize = meta_protocol::source::publication::MAX_SOURC
 const FILE_REGISTRY_REPLY_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
 pub struct SourceAuthorityTransport<T: SourceRpc> {
     ordinary: SourceAuthorityServiceServer<T>,
+    security_audit: SourceAuthorityServiceServer<T>,
     file_registry: SourceAuthorityServiceServer<T>,
     source: SourceAuthorityServiceServer<T>,
     receipt: SourceAuthorityServiceServer<T>,
@@ -75,6 +78,7 @@ impl<T: SourceRpc> Clone for SourceAuthorityTransport<T> {
         Self {
             ordinary: self.ordinary.clone(),
             file_registry: self.file_registry.clone(),
+            security_audit: self.security_audit.clone(),
             source: self.source.clone(),
             receipt: self.receipt.clone(),
             catalog_acl: self.catalog_acl.clone(),
@@ -92,6 +96,9 @@ impl<T: SourceRpc> SourceAuthorityTransport<T> {
             ordinary: SourceAuthorityServiceServer::from_arc(inner.clone())
                 .max_decoding_message_size(ORDINARY_BYTES)
                 .max_encoding_message_size(ORDINARY_BYTES),
+            security_audit: SourceAuthorityServiceServer::from_arc(inner.clone())
+                .max_decoding_message_size(ORDINARY_BYTES)
+                .max_encoding_message_size(512 * 1024),
             file_registry: SourceAuthorityServiceServer::from_arc(inner.clone())
                 .max_decoding_message_size(ORDINARY_BYTES)
                 .max_encoding_message_size(FILE_REGISTRY_REPLY_BYTES),
@@ -136,6 +143,7 @@ where
     fn call(&mut self, req: http::Request<B>) -> Self::Future {
         let service = match req.uri().path() {
             MUTATE_PATH | RESOLVE_PATH => &mut self.receipt,
+            SECURITY_AUDIT_READ_PATH => &mut self.security_audit,
             FILE_REGISTRY_READ_PATH => &mut self.file_registry,
             SELF_ACTOR_PATH | SQL_SESSION_READ_PATH | QUALITY_RESULT_PATH => &mut self.ordinary,
             CATALOG_ACL_READ_PATH => &mut self.catalog_acl,

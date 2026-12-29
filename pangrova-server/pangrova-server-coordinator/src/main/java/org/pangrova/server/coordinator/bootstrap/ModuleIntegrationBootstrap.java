@@ -16,18 +16,13 @@ import org.pangrova.coordinator.query.statement.ControlledTableMaintenance;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
-import org.pangrova.persistence.streaming.memory.InMemoryCdcRegistrationStore;
-import org.pangrova.persistence.streaming.postgresql.JdbcCdcRegistrationStore;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.streaming.api.cdc.CdcLifecycleManager;
-import org.pangrova.streaming.api.cdc.CdcRegistrationStore;
-import org.pangrova.streaming.cdc.CdcRegistrationHandler;
 import org.pangrova.table.maintenance.MaintenanceScheduler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.ScheduledExecutorService;
-import javax.sql.DataSource;
 
 /** Wires optional modules into the coordinator lifecycle. */
 final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener, AutoCloseable {
@@ -42,7 +37,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     private volatile CronScheduler metaSchedules;
 
     // Streaming
-    private CdcRegistrationHandler cdcRegistrationHandler;
+    private CdcLifecycleManager cdcRegistrationHandler;
     private MaintenanceScheduler maintenanceScheduler;
     private org.pangrova.table.api.maintenance.MaintenanceTableSource maintenanceTableSource;
     private ControlledTableMaintenance controlledMaintenance;
@@ -98,8 +93,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         catalogMaintenance = new CatalogMaintenance();
     }
 
-    ModuleIntegrationBootstrap(ScheduledExecutorService cleanupExecutor) {
-        catalogMaintenance = new CatalogMaintenance(cleanupExecutor);
+    ModuleIntegrationBootstrap(ScheduledExecutorService catalogScheduler) {
+        catalogMaintenance = new CatalogMaintenance(catalogScheduler);
     }
 
     // Table maintenance lease. Indexing borrows the maintenance election directly.
@@ -176,25 +171,12 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         this.branchTtlCleanupTask = cleanupTask;
     }
 
-    void startStreaming(CoordinatorBootstrapConfig config, DataSource dataSource) {
-        startStreaming(config, dataSource, getCatalogRegistry());
-    }
-
-    void startStreaming(CoordinatorBootstrapConfig config, DataSource dataSource,
-                        org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs) {
-        if (!config.streamingEnabled()) {
-            LOG.info("Phase skipped: streaming not enabled");
-            return;
+    void startStreaming(CoordinatorBootstrapConfig config, Supplier<CoordinatorMetaRuntime> runtime) {
+        if (!config.streamingEnabled()) return;
+        if (config.role().isQuery()) cdcRegistrationHandler = new MetaCdcRegistrations(runtime);
+        if (config.role().isMaintenance()) {
+            maintenanceScheduler = buildMaintenanceScheduler(getCatalogRegistry(), config);
         }
-        setCatalogRegistry(catalogs);
-        MaintenanceScheduler scheduler = buildMaintenanceScheduler(catalogs, config);
-        this.maintenanceScheduler = scheduler;
-        CdcRegistrationStore cdcStore = createCdcRegistrationStore(dataSource);
-        cdcRegistrationHandler = new CdcRegistrationHandler(cdcStore);
-        LOG.info("Phase: streaming — initialized (cdcRegistrationStore={} "
-                        + "maintenanceSource={} periodicScanLeaderGated=true)",
-                cdcStore.getClass().getSimpleName(),
-                maintenanceTableSource.getClass().getSimpleName());
     }
 
     private void startMaintenanceSchedule() {
@@ -215,14 +197,6 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     void drainTableMaintenance() {
         var scheduler = maintenanceScheduler;
         if (scheduler != null) scheduler.close();
-    }
-
-    private static CdcRegistrationStore createCdcRegistrationStore(DataSource dataSource) {
-        if (dataSource == null) {
-            return new InMemoryCdcRegistrationStore();
-        }
-        JdbcCdcRegistrationStore jdbcStore = new JdbcCdcRegistrationStore(dataSource);
-        return jdbcStore;
     }
 
     /** Publisher creation is deferred until both the query owner and lifecycle are selected. */

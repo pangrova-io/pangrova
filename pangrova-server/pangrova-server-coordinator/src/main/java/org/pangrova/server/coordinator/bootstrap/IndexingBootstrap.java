@@ -535,6 +535,15 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
     }
 
     /** Binds each supported artifact family to the adapter that owns its atomic publication. */
+    /** Domain-owned index storage and the router for this Generation owner. */
+    record Stores(IndexMetadataStore metadata, IndexBuildClaimRepository claims, GenerationPublicationStore router) {
+        Stores {
+            java.util.Objects.requireNonNull(metadata, "index metadata");
+            java.util.Objects.requireNonNull(claims, "index build claims");
+            java.util.Objects.requireNonNull(router, "publication router");
+        }
+    }
+
     static GenerationPublicationStore publicationRouter(GenerationPublicationStore indexes,
             GenerationPublicationStore generatedValues, GenerationPublicationStore tabularExports) {
         return GenerationPublicationRouter.route(Map.of(

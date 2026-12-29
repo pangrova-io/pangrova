@@ -26,10 +26,13 @@ import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.readSt
 
 /** Exercise authenticated rule SQL over HTTP and Flight in two separately admitted Coordinator processes. */
 record LiveQualityRuleSql(HttpClient client, String root, String member, String outsider, Path directory) {
+    private static final String SCHEMA = LiveMetaQueryHost.LANCE_QUALITY ? "raw" : "sales";
+    private static final String TABLE = LiveMetaQueryHost.LANCE_QUALITY ? "events" : "orders";
+    private static final String TARGET = "lake." + SCHEMA + "." + TABLE;
     private static final String CREATE =
-            "CREATE DATA QUALITY RULE positive ON lake.sales.orders CHECK (id > 0) SEVERITY WARNING";
-    private static final String SHOW = "SHOW DATA QUALITY RULES ON lake.sales.orders";
-    private static final String DROP = "DROP DATA QUALITY RULE positive ON lake.sales.orders";
+            "CREATE DATA QUALITY RULE positive ON " + TARGET + " CHECK (id > 0) SEVERITY WARNING";
+    private static final String SHOW = "SHOW DATA QUALITY RULES ON " + TARGET;
+    private static final String DROP = "DROP DATA QUALITY RULE positive ON " + TARGET;
 
     private void verifyWrite(String rule) throws Exception {
         String execution = Files.readString(directory.resolve("insert-query"));
@@ -81,14 +84,14 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
         if (restart && write.enabled()) {
             sql.verifyWrite(Files.readString(state));
             sql.verifyReceipt(write == LiveMetaQueryHost.QualityWrite.ERROR);
-            assertEquals("sales", sql.executeRule("schemas-restart", "SHOW SCHEMAS IN lake", null));
-            assertEquals("orders", sql.executeRule("tables-restart", "SHOW TABLES IN lake.sales", null));
+            assertEquals(SCHEMA, sql.executeRule("schemas-restart", "SHOW SCHEMAS IN lake", null));
+            assertEquals(TABLE, sql.executeRule("tables-restart", "SHOW TABLES IN lake." + SCHEMA, null));
             return;
         }
         if (restart) {
             assertEquals(Files.readString(state), sql.executeRule("restart", SHOW, null));
-            assertEquals("sales", sql.executeRule("schemas-restart", "SHOW SCHEMAS IN lake", null));
-            assertEquals("orders", sql.executeRule("tables-restart", "SHOW TABLES IN lake.sales", null));
+            assertEquals(SCHEMA, sql.executeRule("schemas-restart", "SHOW SCHEMAS IN lake", null));
+            assertEquals(TABLE, sql.executeRule("tables-restart", "SHOW TABLES IN lake." + SCHEMA, null));
             System.out.println("PASS quality SHOW after Rust and Coordinator restart retained the second rule");
             return;
         }
@@ -96,7 +99,7 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
         var session = JsonMapperFactory.shared().readValue(execute(sql.client,
                 bearer(post(uri, "quality-session"), sql.member), 200), SqlSessionRevisionResponse.class);
         if (remote) assertEquals("5", sql.executeRule("count", "SELECT COUNT(*) FROM lake.sales.orders", session));
-        else {
+        else if (!LiveMetaQueryHost.LANCE_QUALITY) {
             var column = "ALTER TABLE lake.sales.orders ALTER COLUMN id ";
             sql.executeRule("tag-set", column + "SET TAG sensitivity_level = 'RESTRICTED'", session);
             sql.executeRule("tag-unset", column + "UNSET TAG sensitivity_level", session);
@@ -127,8 +130,8 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
             assertEquals(replacement + "/" + second.split("/")[1],
                     sql.executeRule("run", "RUN DATA QUALITY CHECK ON lake.sales.orders", session));
         }
-        assertEquals("sales", sql.executeRule("schemas", "SHOW SCHEMAS FROM lake", session));
-        assertEquals("orders", sql.executeRule("tables", "SHOW TABLES FROM lake.sales", session));
+        assertEquals(SCHEMA, sql.executeRule("schemas", "SHOW SCHEMAS FROM lake", session));
+        assertEquals(TABLE, sql.executeRule("tables", "SHOW TABLES FROM lake." + SCHEMA, session));
         Files.writeString(state, replacement);
         execute(sql.client, bearer(HttpRequest.newBuilder(URI.create(uri + "/" + session.sessionId()))
                 .DELETE(), sql.member), 204);

@@ -69,6 +69,19 @@ registration and renewal. The following HTTP routes belong to CDC consumers.
 | `POST` | `/v1/streaming/cdc/register` | CDC consumer registration |
 | `POST` | `/v1/streaming/cdc/heartbeat` | CDC consumer heartbeat |
 
+Use an authenticated QUERY endpoint with streaming enabled. Each operation
+requires JSON and a fresh `Idempotency-Key`. Both the key and the stream ID
+must be nonzero UUIDs in lowercase, hyphenated form. An optional `tenant_id`
+must match the authenticated principal's active tenant.
+
+Register with `{"consumer_id":"live-feed"}`. Positive integer options
+`max_concurrent_writes` and `max_pending_bytes` default to 4 and 67108864.
+HTTP 200 returns `streamId`, `maxConcurrentWrites`, `maxPendingBytes`,
+`heartbeatIntervalMs` and `leaseTtlMs`. Send the returned ID in
+`{"stream_id":"<streamId>"}` every 30 seconds. A heartbeat returns HTTP 204.
+After the 90-second lease expires, register a new stream. A missing
+acknowledgement leaves the original operation unresolved. Do not issue
+a replacement registration to infer its outcome.
 
 ### Query Profile
 

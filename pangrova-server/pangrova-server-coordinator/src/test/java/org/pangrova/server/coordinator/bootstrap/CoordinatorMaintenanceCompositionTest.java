@@ -20,7 +20,7 @@ class CoordinatorMaintenanceCompositionTest {
             modules.setCatalogRegistry(catalogs);
 
             var owner = modules.controlledMaintenance(catalogs, config.coordinatorId());
-            modules.startStreaming(config, null);
+            modules.startStreaming(config, () -> null);
             assertThat(modules.getDistributedLease()).isSameAs(lease);
             assertThat(modules.getMaintenanceScheduler()).isNull();
             assertThat(modules.controlledMaintenance(catalogs, config.coordinatorId())).isSameAs(owner);
@@ -36,9 +36,9 @@ class CoordinatorMaintenanceCompositionTest {
                 var lease = new InMemoryDistributedLease();
                 modules.setDistributedLease(lease);
                 modules.setCatalogRegistry(catalogs);
-                if (!queryFirst) modules.startStreaming(config, null);
+                if (!queryFirst) modules.startStreaming(config, () -> null);
                 var owner = modules.controlledMaintenance(catalogs, config.coordinatorId());
-                if (queryFirst) modules.startStreaming(config, null);
+                if (queryFirst) modules.startStreaming(config, () -> null);
 
                 assertThat(modules.getDistributedLease()).isSameAs(lease);
                 assertThat(modules.getMaintenanceScheduler()).isNotNull();

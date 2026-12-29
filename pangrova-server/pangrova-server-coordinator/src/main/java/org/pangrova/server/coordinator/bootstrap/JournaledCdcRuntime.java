@@ -132,11 +132,23 @@ final class JournaledCdcRuntime implements AutoCloseable {
                 () -> !closed.get() && leaderActive.get(), () -> reconcileSafely(false));
     }
 
+    /** A CDC target owns its original range issuer and commit. It cannot borrow a SQL write role. */
+    interface CdcPublication {
+        long cdcSpoolLimit();
+        boolean canPublishCdc(String catalog, String tenant,
+                org.pangrova.connector.api.metadata.ConnectorOutputTableHandle output);
+        boolean qualifiedCdcTask(org.pangrova.protocol.v2.TaskRequest request);
+        Optional<org.pangrova.protocol.catalog.OriginalSdkWriteAdmission> originalCdc(
+                org.pangrova.protocol.v2.TaskRequest request);
+        void commitCdc(ExecutionAnchor owner, org.pangrova.connector.api.metadata.ConnectorOutputTableHandle output,
+                org.pangrova.persistence.query.api.commit.WriteCommitEntry intent);
+    }
+
     record WorkerDispatch(HighAvailabilityCoordinationService coordination,
                           WorkerCdcTaskDispatcher dispatcher, CdcTaskCompletionRegistry completions,
                           Predicate<ExecutionAnchor> durableRetirement,
                           Consumer<CdcPreparedExecution> preparedRecorder,
-                          Optional<IcebergOriginalSdkWriteRuntime> originalIceberg) {
+                          Optional<CdcPublication> originalIceberg) {
         WorkerDispatch(HighAvailabilityCoordinationService coordination, WorkerCdcTaskDispatcher dispatcher,
                 CdcTaskCompletionRegistry completions, Predicate<ExecutionAnchor> durableRetirement,
                 Consumer<CdcPreparedExecution> preparedRecorder) {
@@ -153,12 +165,12 @@ final class JournaledCdcRuntime implements AutoCloseable {
         WorkerDispatch(HighAvailabilityCoordinationService coordination, TaskDispatcher dispatcher,
                 WorkerSelector selector, CoordinatorTaskTracker tracker, TaskStatusReceiver receiver,
                 QueryStateJournal taskJournal, Consumer<CdcPreparedExecution> preparedRecorder,
-                Optional<IcebergOriginalSdkWriteRuntime> originalIceberg) {
+                Optional<CdcPublication> originalIceberg) {
             this(coordination, new WorkerCdcTaskDispatcher(
                     dispatcher, selector, tracker, taskJournal::appendTaskIssuancesSync,
                     request -> originalIceberg.flatMap(runtime -> runtime.originalCdc(request)),
                     request -> originalIceberg.filter(runtime -> runtime.qualifiedCdcTask(request)).isPresent(),
-                    originalIceberg.map(IcebergOriginalSdkWriteRuntime::cdcSpoolLimit).orElse(0L)),
+                    originalIceberg.map(CdcPublication::cdcSpoolLimit).orElse(0L)),
                     new CdcTaskCompletionRegistry(tracker), taskJournal.durableRetirement().orElseThrow(() ->
                             new IllegalStateException("Distributed CDC requires durable execution retirement")),
                     java.util.Objects.requireNonNull(preparedRecorder, "preparedRecorder"), originalIceberg);
@@ -552,11 +564,11 @@ final class JournaledCdcRuntime implements AutoCloseable {
         stateStore.saveStateIfEpoch(failed, state.epoch());
     }
 
-    private Optional<IcebergOriginalSdkWriteRuntime> originalCdcRole(StreamState state,
+    private Optional<CdcPublication> originalCdcRole(StreamState state,
             CdcWriteAuthority.CdcWritePlan plan) {
         if (!plan.outputHandle().requiresOriginalSdkPublication()) return Optional.empty();
         var qualified = QualifiedTableName.resolve(List.of(state.targetTable().split("\\.")));
-        var installed = workers == null ? Optional.<IcebergOriginalSdkWriteRuntime>empty()
+        var installed = workers == null ? Optional.<CdcPublication>empty()
                 : workers.originalIceberg();
         var runtime = installed.filter(role -> role.canPublishCdc(
                 qualified.catalog(), state.tenantId(), plan.outputHandle()));

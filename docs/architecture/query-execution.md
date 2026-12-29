@@ -293,6 +293,14 @@ exit. It rechecks the selected table head, object route, execution grant and
 digest first. Cancellation, an uncertain publication or loss of the original
 owner leaves the object in place.
 
+A qualified private Iceberg writer checks its release scope on both the
+Coordinator and the Worker. The Worker uses the smaller of the deployment
+spool limit and the task grant. Its mTLS request names only the registered task
+and seal. The Coordinator rechecks that Worker process, the active SQL owner
+and the current MetaServer table before returning the accepted metadata receipt.
+The Worker rejects a different version, digest or location. This role grants
+no CDC publication rights.
+
 The MetaServer SQL host does not start a PostgreSQL staging listener. An
 unconfirmed Paimon publication retains its original staging evidence until
 an authorized recovery owner verifies the publication barrier, the execution
@@ -998,17 +1006,22 @@ publication routing and generic immutable read binding live in `pangrova-generat
 branch; query-side retrieval planning selects the capability and handles permitted exact-plan
 fallback. Task-local materialization still verifies the exact source object coverage and checksum.
 
-AI Control owns the catalog export request; the persistence transaction adapter is exposed by
-`persistence.ai.postgresql.controlplane.DataCatalogStores` as a catalog-export port. Process assembly supplies
-the real job-submission transaction provider explicitly; the AI factory has no default Metadata
-lookup. It inserts the generic build and Feature View/Training Dataset association on one
-connection, and rolls back both on failure. Generic job/stage/exchange ports currently belong to
-Persistence API; actual PostgreSQL implementations belong to Persistence JDBC, with injected
-authority, execution fence, current roles and publication candidate ports. Their target per-domain
-API/provider split remains in progress. Core depends on neither the JDBC provider nor Coordinator.
-Current-authority and domain-publication adapters still remain
-in Metadata pending their owner migration. This does not yet remove the startup
-dependency on Indexing.
+AI Control owns the catalog export request. The Coordinator installs
+`CoordinatorDataCatalog.Stores` once with the feature catalog, export build
+store and Training Dataset lifecycle store. Feature View and Training Dataset
+statements require that installation, the Generation owner and a catalog.
+The Training Dataset service also checks that access control is installed.
+Both services can operate without an active Indexing scheduler. A qualified
+Dataset release or external replica configuration fails startup if the
+durable Dataset owner is missing. Qualified synchronous generated writes
+require Indexing and the publication journal.
+
+When Indexing is enabled, the Generation owner must also supply index metadata,
+build claims and the publication router. The router sends vector and text
+indexes to the index publisher, generated columns to the generated-value
+publisher and tabular exports to the export publisher. It rejects unknown
+output types. Selecting a MetaServer deployment alone does not enable these
+publication services.
 
 Materialization lifecycle writes and reader-pin acquisition share the
 materialization JDBC transaction helper. Pin acquisition still locks the generation

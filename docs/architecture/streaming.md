@@ -23,12 +23,9 @@ sidebar_label: "Streaming & CDC"
 > **Code ownership.** `pangrova-streaming` owns
 > `api.{aggregation,cdc,checkpoint,commit,source,watermark}` and `core.*`
 > (including `store/memory` and `coordinator`). CDC format and writer providers
-> live under `org.pangrova.streaming.{format,writer}`. JDBC offset and
-> watermark persistence lives in
-> `pangrova-metastore/pangrova-metastore-streaming-postgresql`
-> (`org.pangrova.persistence.streaming.postgresql`). The Coordinator constructs
-> the streaming bootstrap; it does not own a second registration, scheduler or
-> offset/watermark store.
+> live under `org.pangrova.streaming.{format,writer}`.
+> MetaServer owns consumer registrations and lease renewal. Checkpoints,
+> committed offsets and watermarks have a separate lifecycle.
 
 Both Coordinator and Worker composition roots install the Kafka source and builtin
 Canal, Debezium, and Maxwell JSON decoders as runtime SPI providers. When CDC is
@@ -246,6 +243,15 @@ Flink-style barrier checkpointing is not needed for CDC offset-based recovery.
 ---
 
 ## 2. CDC Data Ingestion
+
+The [CDC consumer endpoints](../getting-started/clients/rest-api.md) resolve
+the current QUERY Coordinator and active tenant for each request. MetaServer
+checks the enrolled Coordinator, its Ready lease and tenant membership in the
+same state transition that records the stream and its receipt. Renewal
+requires the original tenant, principal and stream ID. A different Ready
+Coordinator can renew the same stream after a restart before the lease
+expires. A heartbeat cannot revive an expired lease. Registration and renewal
+neither advance a source offset nor acknowledge an ingested range.
 
 Both roles use `CdcRangeIngestor` to stage the admitted source ranges. Execution
 runs in Worker JVMs for COMBINED and in the Coordinator JVM for MAINTENANCE.

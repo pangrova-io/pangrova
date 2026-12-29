@@ -12,6 +12,7 @@ mod lineage;
 mod publication;
 mod quality;
 pub(crate) mod read;
+mod security_audit;
 mod selection;
 mod semantic;
 mod statement;
@@ -47,6 +48,7 @@ pub use read::{
     read_source_sql_session, read_write_quality_rules, CatalogAclCheck, EffectiveCatalogAcl,
     IcebergInputContext, SourceActiveTenantRead, SourceSqlSessionRead,
 };
+pub use security_audit::{read_security_audit, AuditPage};
 pub use worker::{
     read_worker_execution_authority, SelectedWorkerExecutionProof, WorkerExecutionProofIntent,
 };

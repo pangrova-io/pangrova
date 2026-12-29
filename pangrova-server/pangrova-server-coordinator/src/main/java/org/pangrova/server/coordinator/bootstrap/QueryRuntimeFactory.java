@@ -18,7 +18,7 @@ import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.query.audit.QueryAuditService;
 import org.pangrova.query.profiling.OperatorStatsSource;
 import org.pangrova.security.audit.AuditEventEmitter;
-import org.pangrova.server.coordinator.enums.AuditWriterConfig;
+import org.pangrova.persistence.security.api.audit.QueryableAuditEventWriter;
 import org.pangrova.server.coordinator.assembly.security.audit.AuditWriterFactory;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
@@ -79,15 +79,8 @@ final class QueryRuntimeFactory {
         return registry;
     }
 
-    /**
-     * Audit events are durable when the metadata DataSource is available and
-     * always mirrored to the log. The in-memory deployment explicitly selects
-     * log-only auditing; the writer factory never substitutes a requested backend.
-     */
-    AuditEventEmitter createAuditEmitter() {
-        return new AuditEventEmitter(AuditWriterFactory.create(
-                dependencies.metadataDataSource() == null ? AuditWriterConfig.LOG : AuditWriterConfig.COMPOSITE,
-                dependencies.metadataDataSource()));
+    AuditEventEmitter createAuditEmitter(QueryableAuditEventWriter store) {
+        return new AuditEventEmitter(AuditWriterFactory.create(store));
     }
 
     QueryManagerResult buildQueryManager(QueryDispatcher queryDispatcher,

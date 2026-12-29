@@ -131,6 +131,7 @@ service SourceAuthorityService {
   // Exact original task admission selection for one canonical network TaskRequest
   // and its externally uploaded immutable write/request frames. No new authority.
   rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
+  rpc ReadSecurityAudit(ReadSecurityAuditRequest) returns (ReadSecurityAuditResponse);
   rpc ReadFileRegistry(ReadFileRegistryRequest) returns (ReadFileRegistryResponse);
 }
 
@@ -187,7 +188,9 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_QUALITY_AUDIT = 46;
   SOURCE_INTENT_KIND_LINEAGE_DELIVERY = 48;
   SOURCE_INTENT_KIND_TENANT_MEMBERSHIP = 49;
+  SOURCE_INTENT_KIND_SECURITY_AUDIT = 52;
   SOURCE_INTENT_KIND_PRIVILEGE = 50;
+  SOURCE_INTENT_KIND_CDC = 51;
 }
 
 message SourceAuthorityMutationRequest {
@@ -217,7 +220,9 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope quality_audit = 27;
     IntentEnvelope lineage_delivery = 29;
     IntentEnvelope tenant_membership = 30;
+    IntentEnvelope security_audit = 33;
     IntentEnvelope privilege = 31;
+    IntentEnvelope cdc = 32;
   }
 }
 
@@ -429,6 +434,12 @@ message SourceTenantMembershipOutcome {
 }
 
 // SHOW returns a proven absence only when confirmed is explicitly false.
+message SourceCdcOutcome {
+  bytes stream_id = 1;
+  bool registered = 2;
+  AnchorInstant observed_at = 3;
+}
+
 message SourcePrivilegeOutcome {
   optional bool confirmed = 1;
   optional uint64 authorization_revision = 2;
@@ -466,7 +477,9 @@ message SourceAuthorityMutationReceipt {
     SourceQualityAuditOutcome quality_audit = 30;
     SourceLineageDeliveryOutcome lineage_delivery = 32;
     SourceTenantMembershipOutcome tenant_membership = 33;
+    SourceSecurityAuditOutcome security_audit = 36;
     SourcePrivilegeOutcome privilege = 34;
+    SourceCdcOutcome cdc = 35;
   }
 }
 
@@ -1435,6 +1448,49 @@ message ScheduledQualityRulesObservation {
 message ReadScheduledQualityRulesResponse {
   oneof result {
     ScheduledQualityRulesObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
+// Deployment-internal, append-only event inspection by a currently leased
+// Coordinator. No user-facing SQL or cross-deployment read capability.
+message SourceSecurityAuditOutcome { bytes event_sha256 = 1; }
+
+message ReadSecurityAuditRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  optional string principal = 3;
+  optional string event_type = 4;
+  AnchorInstant from = 5;
+  AnchorInstant through = 6;
+  uint32 limit = 7;
+  uint64 at_revision = 8;
+  bytes after = 9;
+}
+
+message SecurityAuditRecord {
+  string event_id = 1;
+  AnchorInstant at = 2;
+  string event_type = 3;
+  optional string principal = 4;
+  bytes frozen_body = 5;
+  bytes event_sha256 = 6;
+  uint64 revision = 7;
+}
+
+message SecurityAuditPage {
+  ReadSecurityAuditRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  uint64 at_revision = 5;
+  repeated SecurityAuditRecord events = 6;
+  bytes next = 7;
+}
+
+message ReadSecurityAuditResponse {
+  oneof result {
+    SecurityAuditPage page = 1;
     SourceAuthorityUnavailable unavailable = 2;
   }
 }

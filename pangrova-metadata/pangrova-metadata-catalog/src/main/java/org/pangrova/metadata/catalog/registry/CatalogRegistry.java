@@ -126,6 +126,13 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
         this(stores, store, null, null, null);
     }
 
+    /** Reject a catalog from another authority before its services enter a running host. */
+    public void requireDeploymentOwner(CatalogDeploymentRepository selected) {
+        if (store != java.util.Objects.requireNonNull(selected)) {
+            throw new IllegalStateException("Catalog registry belongs to another deployment authority");
+        }
+    }
+
     /** Hydrates the durable catalog declarations and starts local lifecycle maintenance. */
     public void initialize() {
         store.listAllCatalogDescriptors().forEach(this::loadCatalog);
@@ -610,7 +617,7 @@ public class CatalogRegistry extends LocalCatalogHandles implements CatalogReadA
         return governance.get();
     }
 
-    /** Fences an already observed PostgreSQL deployment against the serving catalog handle. */
+    /** Checks the observed deployment identity against the serving catalog handle. */
     public void requireLocalDeployment(org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity observed) {
         catalogIdentities.requireLocal(observed);
     }

@@ -6,12 +6,14 @@ use crate::CommittedCapacity;
 use meta_protocol::storage::PersistedLogId;
 
 mod catalog_mutation;
+pub(super) mod cdc;
 mod file_registry;
 mod lineage;
 mod managed;
 pub(super) mod privilege;
 mod quality;
 mod quality_result;
+mod security_audit;
 mod semantic;
 mod session;
 mod task;
@@ -139,8 +141,10 @@ impl Transition<'_> {
             SourceIntent::SqlSession(i) => self.sql_session(selected, i),
             SourceIntent::FreezeQuery(i) => self.freeze_query(selected, i),
             SourceIntent::QualityAudit(i) => self.quality_audit(selected, i),
+            SourceIntent::SecurityAudit(i) => self.security_audit(selected, i),
             SourceIntent::LineageDelivery(i) => self.lineage_delivery(selected, i),
             SourceIntent::QualityResult(i) => self.quality_result(selected, i),
+            SourceIntent::Cdc(i) => self.cdc(selected, i),
             SourceIntent::Privilege(i) => self.privilege(selected, i),
             SourceIntent::TenantMembership(i) => self.tenant_membership(selected, i),
             SourceIntent::Quality(i) => self.quality_mutation(selected, i),

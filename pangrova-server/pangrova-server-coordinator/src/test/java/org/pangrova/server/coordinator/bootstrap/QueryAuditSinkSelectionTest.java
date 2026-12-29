@@ -5,8 +5,8 @@ import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.server.coordinator.bootstrap.query.audit.QueryAuditServices;
 import org.pangrova.security.api.audit.AuditEvent;
 import org.pangrova.security.api.enums.AuditEventType;
-import org.pangrova.testing.testkit.ContainerTestBase;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.persistence.security.api.audit.QueryableAuditEventWriter;
+import org.pangrova.security.api.audit.AuditEventQuery;
 
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
@@ -14,7 +14,7 @@ import ch.qos.logback.core.read.ListAppender;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 
-import javax.sql.DataSource;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -23,35 +23,26 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Verifies the actual audit emitter selected by application composition. */
-class QueryAuditSinkSelectionTest extends ContainerTestBase {
+class QueryAuditSinkSelectionTest {
 
     @Test
-    void inMemoryDeploymentWritesToLogWithoutRequestingJdbc() {
-        emitAndVerifyLog(null);
-    }
+    void queryEmitterRequiresDurabilityAndMirrorsStructuredEventsToLog() {
+        var rows = new CopyOnWriteArrayList<AuditEvent>();
+        var store = new QueryableAuditEventWriter() {
+            @Override public void write(AuditEvent event) { rows.add(event); }
 
-    @Test
-    void durableDeploymentWritesToBothLogAndDatabase() throws Exception {
-        DataSource source = MigratedPostgres.create();
-        String eventId = emitAndVerifyLog(source);
-        try (var connection = source.getConnection();
-                var statement = connection.prepareStatement("SELECT principal FROM audit_logs WHERE event_id = ?")) {
-            statement.setString(1, eventId);
-            try (var result = statement.executeQuery()) {
-                assertThat(result.next()).isTrue();
-                assertThat(result.getString(1)).isEqualTo("audit-test");
-                assertThat(result.next()).isFalse();
+            @Override public List<AuditEvent> query(AuditEventQuery filter) {
+                return rows.stream().filter(row -> row.principal().equals(filter.principal())).toList();
             }
-        }
-    }
-
-    private static String emitAndVerifyLog(DataSource source) {
+        };
         var auditServices = new QueryAuditServices(new InMemoryQueryAuditStore());
         var wiring = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
                 CoordinatorBootstrapConfig.withDefaults("audit-test", 0), new NoOpTracingProvider(),
-                null, new ModuleIntegrationBootstrap(), source, auditServices.auditService(),
+                null, new ModuleIntegrationBootstrap(), null, auditServices.auditService(),
                 auditServices.operatorStatsRegistry()));
-        var emitter = wiring.createAuditEmitter();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> wiring.createAuditEmitter(null))
+                .isInstanceOf(NullPointerException.class);
+        var emitter = wiring.createAuditEmitter(store);
         String id = UUID.randomUUID().toString();
         var logger = (Logger) LoggerFactory.getLogger("pangrova.audit");
         var appender = new ListAppender<ILoggingEvent>();
@@ -65,7 +56,8 @@ class QueryAuditSinkSelectionTest extends ContainerTestBase {
             assertThat(emitter.shutdownTimedOut()).isFalse();
             assertThat(appender.list).anySatisfy(event ->
                     assertThat(event.getFormattedMessage()).contains("eventId=" + id));
-            return id;
+            assertThat(store.query(AuditEventQuery.byPrincipal("audit-test"))).singleElement()
+                    .satisfies(event -> assertThat(event.eventId()).isEqualTo(id));
         } finally {
             emitter.close();
             logger.detachAppender(appender);

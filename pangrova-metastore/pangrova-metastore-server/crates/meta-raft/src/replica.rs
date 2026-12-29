@@ -51,6 +51,7 @@ pub(crate) mod source {
     pub(crate) mod authority;
     pub(crate) mod bootstrap;
     pub(crate) mod file;
+    pub(crate) mod security_audit;
     pub(super) mod snapshot;
     #[cfg(test)]
     mod tests {

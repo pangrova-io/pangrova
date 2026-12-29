@@ -23,7 +23,7 @@ final class MetaFileRegistryCall {
     @FunctionalInterface
     interface Work<T> {
         T run(FileRegistryAuthorityClient client,
-                org.pangrova.metastore.client.SourceFileRegistryIntentCodec.CoordinatorActor actor,
+                org.pangrova.metastore.client.SourceCoordinatorActor actor,
                 Instant deadline, MetaCallDeadline workflow);
     }
 
@@ -34,7 +34,7 @@ final class MetaFileRegistryCall {
         try {
             MetaCallDeadline workflow = MetaCallDeadline.start(deadline, CALL_BUDGET);
             runtime.requireLive();
-            var actor = actor(runtime, deadline);
+            var actor = runtime.sourceActor(deadline);
             var client = runtime.fileRegistryAuthority();
             // Current enrollment has its own RPC. Recheck local catalog and hard
             // admission after it returns, before sending a new registry operation.
@@ -58,21 +58,5 @@ final class MetaFileRegistryCall {
 
     static FileStorageException refused(String operation, SourceAuthorityUnavailable.Reason reason) {
         return new FileStorageException("Meta " + operation + " was refused: " + reason.name());
-    }
-
-    private static org.pangrova.metastore.client.SourceFileRegistryIntentCodec.CoordinatorActor actor(
-            CoordinatorMetaRuntime runtime, Instant deadline) {
-        var fence = runtime.currentProcessFence();
-        var identity = fence.getIdentity();
-        var enrollment = runtime.readCoordinatorEnrollment(deadline);
-        if (!enrollment.hasIdentity() || !enrollment.getIdentity().equals(identity)
-                || !enrollment.hasEnrollmentRevision() || enrollment.getEnrollmentRevision() <= 0
-                || enrollment.getCertificateSha256().size() != 32) {
-            throw new IllegalStateException(
-                    "Current Coordinator Meta enrollment is unavailable for FILE/Stage authority");
-        }
-        return new org.pangrova.metastore.client.SourceFileRegistryIntentCodec.CoordinatorActor(
-                enrollment.getCertificateSha256().toByteArray(), enrollment.getEnrollmentRevision(),
-                identity.getCoordinatorId(), identity.getIncarnation());
     }
 }

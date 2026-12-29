@@ -191,9 +191,9 @@ public final class PrivilegeAuthorityClient {
         return intent.request(route, deadline);
     }
 
-    private SourceDdlMutation<Result> submission(Intent intent, Instant deadline) {
+    private SourceMutationCall<Result> submission(Intent intent, Instant deadline) {
         var request = original(intent, deadline);
-        return new SourceDdlMutation<>(channel, request, row -> checked(request, intent, row),
+        return new SourceMutationCall<>(channel, request, row -> checked(request, intent, row),
                 Rejected::new, new Unconfirmed());
     }
 

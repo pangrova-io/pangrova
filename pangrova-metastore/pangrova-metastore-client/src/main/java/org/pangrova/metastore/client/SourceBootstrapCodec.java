@@ -1170,6 +1170,25 @@ public final class SourceBootstrapCodec {
         return sha256(out.toByteArray());
     }
 
+    /** Encode a historical connector deployment against its exact original config object.
+     * The caller must still sign and qualify the complete historical roster. */
+    static Row catalogRow(Row selected, SourceCatalogIntentCodec.CatalogProjection projection,
+            TransferObject config, byte[] fingerprint, byte[] verifiedReceipt) {
+        if (selected.cellTag() != CATALOG_CELL_TAG || projection.nativeFormatOwner().isPresent()) {
+            throw new IllegalArgumentException("Expected an original connector descriptor");
+        }
+        byte[] body = SourceCatalogIntentCodec.encode(out -> {
+            out.writeByte(selected.currentCatalog() ? 1 : 2);
+            SourceCatalogIntentCodec.writeProjection(out, projection);
+            config.encodeTo(out);
+            out.write(copyDigest(fingerprint, "configuration fingerprint"));
+            out.write(copyDigest(verifiedReceipt, "verified config receipt"));
+        });
+        var raw = envelope(CatalogCellVerifier.SOURCE_CATALOG_KIND, 1, FEATURE_SOURCE_PUBLICATION, body);
+        CatalogCellVerifier.bootstrap(ByteString.copyFrom(selected.relativeKey()), ByteString.copyFrom(raw));
+        return new Row(selected.relativeKey(), raw, CATALOG_CELL_TAG, selected.currentCatalog());
+    }
+
     private static byte[] envelope(int kind, long revision, long features, byte[] payload) {
         var out = new ByteArrayOutputStream();
         writeU16(out, kind);

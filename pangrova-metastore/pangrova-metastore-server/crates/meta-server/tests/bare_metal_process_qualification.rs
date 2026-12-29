@@ -2194,6 +2194,12 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
             .await,
     );
     expect_mounted(
+        "SourceAuthorityService/ReadSecurityAudit",
+        source
+            .read_security_audit(wire::ReadSecurityAuditRequest::default())
+            .await,
+    );
+    expect_mounted(
         "SourceAuthorityService/ReadFileRegistry",
         source
             .read_file_registry(wire::ReadFileRegistryRequest::default())

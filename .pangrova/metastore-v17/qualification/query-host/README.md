@@ -1,5 +1,7 @@
 # Query host qualification
 
+The membership scenario also registers an authenticated CDC consumer, checks malformed keys and tenant denial, and renews the original stream from a separate JVM after MetaServer restart.
+
 This standalone check starts the Rust MetaServer, an authenticated Java query Coordinator and a versioned MinIO bucket. It uses the registry interop fixture to sign and activate the tenant, its query limits, the session roster and the original four ACL records. The default and Native Worker modes start with an empty catalog. The fixture enrolls the exact Worker admission domain and incarnation from an exclusive local ledger. It starts the production `WorkerMetaMembership` against Rust over mTLS. A separate connection checks the original and automatically renewed Ready leases. A valid task seal bound to this Worker but never selected by the Coordinator must receive an explicit denial from Rust. The Coordinator must discover the same execution identity. After the Rust restart the Worker stops admitting tasks, drains and retires with the same fence. The registry inventory and service addresses are test fixtures. These local statements exercise membership without starting Native or dispatching Worker tasks.
 
 The writer must reach Ready without a JDBC data source or the legacy Coordinator registry. The check exercises authenticated SQL sessions and submits an ordinary `SHOW CATALOGS` with an explicit key. A synchronous submission observer attaches a state listener before the asynchronous dispatch starts. While planning is paused, the original HTTP receipt must resolve to status 503 and `QUERY_RECOVERY_PENDING`, history must show only `QUEUED`, and the single accepted object version must remain unchanged. After releasing the listener the check consumes the Flight result, observes terminal drain and replays the same key. Both sides of the Rust restart require a signed-in issuer and provider, an explicit conflict on a different SQL statement, the original journal acceptance and terminal record, and a byte-for-byte read of both exact version IDs. A second query issues a session-scoped `SET`. The writer consumes its Flight row, checks one revision advance, replays the same key and recovers the assignment after closing the session. The two queries create exactly four distinct immutable versions.
@@ -171,6 +173,17 @@ The pending reservation and its tenant charge are intentionally retained.
 Fresh clients verify the same pending key, execution grant, absent child
 and exact MinIO version after a Rust restart. These checks exercise journal
 admission and cancellation, without executing the generated SQL.
+
+Run `--lance-quality` for the signed Lance import. It uses the original
+accepted source history and a separate, catalog-wide owner within its
+authorized tenant. It writes the configuration to an exact MinIO version
+and verifies the imported catalog before and after restart. SQL creates,
+lists, drops and recreates a rule. Duplicate creation, missing credentials
+and a foreign principal must all fail. The replacement keeps the stable
+Lance ID, receives a higher rule ID and survives a fresh Coordinator JVM.
+Both processes must also list only the authorized schema and table. This
+mode covers rule management, catalog discovery and receipt recovery. It
+does not execute Lance row checks, schedule a scan or publish a write.
 
 Run with `--quality` to exercise caller-owned rule definitions without a JDBC
 data source. The test publishes a managed Iceberg catalog using the source

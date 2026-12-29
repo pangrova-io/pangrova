@@ -222,7 +222,7 @@ public final class SourceCatalogIntentCodec {
         out.write(digestBytes(draft.configurationFingerprint()));
     }
 
-    private static void writeProjection(DataOutputStream out, CatalogProjection value) throws IOException {
+    static void writeProjection(DataOutputStream out, CatalogProjection value) throws IOException {
         text(out, value.name(), MAX_CATALOG_TEXT);
         text(out, value.provider(), MAX_CATALOG_TEXT);
         text(out, value.incarnation(), MAX_CATALOG_TEXT);
