@@ -89,7 +89,8 @@ final class MetaSemanticViewStore implements SemanticViewStore {
         Scope scope = scope(tenantId, catalogName, schemaName);
         // The domain probes for one extra row. Meta signals overflow explicitly without returning a partial page.
         var result = read(() -> metadata.readList(
-                MetadataListRequest.semanticViewStatuses(SemanticViewVersionStatus.READ_SCHEMA, scope, Math.min(limit, MAX_ROWS)),
+                MetadataListRequest.semanticViewStatuses(
+                        SemanticViewVersionStatus.READ_SCHEMA, scope, Math.min(limit, MAX_ROWS)),
                 selected.deadline(), selected.workflow()));
         if (result instanceof SemanticViewAuthorityClient.TooMany) {
             throw new PangrovaException(PangrovaErrorCode.COORDINATOR_MEMORY_EXCEEDED,
