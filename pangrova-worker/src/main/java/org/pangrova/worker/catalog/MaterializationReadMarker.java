@@ -10,8 +10,8 @@ import org.pangrova.protocol.v2.QualifiedMaterializationRead;
 import java.util.HexFormat;
 
 /** Published with the selected sink, then matched to the exact submitted task before lending the source. */
-final class MaterializationReadBinding {
-    private MaterializationReadBinding() {}
+final class MaterializationReadMarker {
+    private MaterializationReadMarker() {}
 
     static QualifiedMaterializationRead create(SubmitTaskRequest submission, Head head) {
         var digest = ByteString.copyFrom(HexFormat.of().parseHex(head.metadataSha256()));

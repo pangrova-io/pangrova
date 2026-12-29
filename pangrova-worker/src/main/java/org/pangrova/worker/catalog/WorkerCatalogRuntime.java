@@ -505,7 +505,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     @Override
     public void bindMaterialization(String taskId, SubmitTaskRequest submission, Head head) {
-        var marker = MaterializationReadBinding.create(submission, head);
+        var marker = MaterializationReadMarker.create(submission, head);
         bindManagedSink(taskId, submission.taskRequest(), head, Optional.of(marker));
     }
 

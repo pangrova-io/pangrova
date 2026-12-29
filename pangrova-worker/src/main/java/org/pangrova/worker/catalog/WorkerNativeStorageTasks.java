@@ -99,7 +99,7 @@ public final class WorkerNativeStorageTasks {
                 var writer = catalogs.resolve(request.getAttempt().getTaskId());
                 var marker = writer.materialization().orElseThrow(() ->
                         new SecurityException("Materialization requires its own bound output"));
-                MaterializationReadBinding.require(submission, marker);
+                MaterializationReadMarker.require(submission, marker);
                 binding = binding.toBuilder().setQualifiedMaterializationRead(marker).build();
             }
             requireCurrent(request, owner);
