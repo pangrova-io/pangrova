@@ -2971,6 +2971,8 @@ file {
     field { name: "external" number: 38 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "external" }
     oneof_decl { name: "action" }
     reserved_range { start: 5 end: 10 }
+    reserved_range { start: 28 end: 29 }
+    reserved_range { start: 43 end: 44 }
   }
   message_type {
     name: "SourceAcceptedOutcome"
@@ -3325,6 +3327,8 @@ file {
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
     reserved_range { start: 5 end: 10 }
+    reserved_range { start: 31 end: 32 }
+    reserved_range { start: 46 end: 47 }
   }
   message_type {
     name: "SourceAuthorityEntered"
