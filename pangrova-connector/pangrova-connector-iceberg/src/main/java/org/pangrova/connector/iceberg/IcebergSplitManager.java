@@ -179,8 +179,10 @@ public class IcebergSplitManager implements ConnectorSplitManager {
             });
         }
         requireExternalSplitFallback();
-        Table icebergSdkTable = resolveTable(icebergTable);
+        Table liveTable = resolveTable(icebergTable);
+        Table icebergSdkTable = IcebergReadBinder.retainedEmpty(liveTable, icebergTable);
         IcebergReadBinder.validateSelected(icebergSdkTable, icebergTable);
+        if (icebergSdkTable != liveTable) return ConnectorSplitSource.fixed(List.of());
         return planBoundSplits(session, icebergTable, icebergSdkTable, constraint, null);
     }
 

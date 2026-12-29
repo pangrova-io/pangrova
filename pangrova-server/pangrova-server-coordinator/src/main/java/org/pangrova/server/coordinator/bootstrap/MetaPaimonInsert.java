@@ -24,6 +24,7 @@ import org.pangrova.metastore.client.PaimonCatalogClient.Schema;
 import org.pangrova.metastore.client.PaimonCatalogClient.SchemaPurpose;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
+import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
 import org.pangrova.protocol.catalog.PaimonAppendSelection;
 import org.pangrova.protocol.catalog.PaimonAppendWinner;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
@@ -204,6 +205,32 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         closed = true;
     }
 
+    /** Reopen only the elected versions after the original redo has been durably acknowledged. */
+    record Readback(Selected selected, java.util.function.Supplier<Access> current) {
+        void verify(WriteCommitEntry entry) {
+            var issued = selected.requireCurrent().requireJournal(entry);
+            var lease = selected.lease();
+            var target = lease.target;
+            var authority = target.authority();
+            var access = current.get();
+            var resolved = new MetaPaimonTables(authority.catalogs(), authority.projection(), authority.secrets(),
+                    authority.pluginDirectory()).resolved(target.select(access));
+            var provider = target.descriptor().provider();
+            try (var service = lease.factory.acquireService(provider, PaimonCatalogFormat.class).orElseThrow()) {
+                service.call(format -> {
+                    try {
+                        format.verifyIssuedAppend(issued, entry.fragments().get(0), resolved,
+                                access.workflow()::requireLive);
+                    } catch (java.io.IOException failure) {
+                        throw new java.io.UncheckedIOException("Paimon elected original readback failed", failure);
+                    }
+                    return null;
+                });
+            }
+            current.get();
+        }
+    }
+
     record Selected(MetaPaimonInsert lease, WriteAuthorizationReceipt receipt) implements OriginalSdk {
         @Override public ConnectorCatalogHandle catalog() { return lease.handle; }
         @Override public ConnectorMetadata metadata() { return lease.metadata; }
@@ -227,7 +254,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         }
 
         /** Reopen the exact bound output persisted by the tracker before reserving any external effects. */
-        void requireJournal(WriteCommitEntry entry) {
+        OriginalSdkWriteIssuance requireJournal(WriteCommitEntry entry) {
             if (!entry.queryId().equals(admission().queryId()) || !receipt.equals(entry.authorizationReceipt())
                     || entry.fragments().size() != 1 || entry.cdcSource() != null || entry.copyFile() != null
                     || !"INSERT".equals(entry.writeMode()) || entry.baseSnapshotId() != snapshotId()) {
@@ -253,6 +280,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
                     return null;
                 });
             }
+            return issued;
         }
 
         OriginalSdkWriteAdmission.PaimonAppend allocation(TaskRequest task) {

@@ -11,6 +11,7 @@ import org.apache.iceberg.io.SupportsBulkOperations;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority;
 import org.pangrova.filesystem.oss.blob.OssV1SdkClients;
 import org.pangrova.filesystem.s3.object.S3SdkClients;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
@@ -104,8 +105,13 @@ final class IcebergScopedFileIO implements DelegateFileIO {
 
     private static void validateOss(Map<String, String> properties) {
         StorageObjectScope.canonical("oss", require(properties, "warehouse", "Missing scoped Iceberg OSS setting: "));
-        if (!"jdbc".equals(properties.get("type")) || properties.containsKey("catalog-impl")) {
-            throw new IllegalArgumentException("Scoped Iceberg OSS metadata currently requires JDBC catalog");
+        boolean managed = "meta".equals(properties.get("type"));
+        if (!managed && !"jdbc".equals(properties.get("type")) || properties.containsKey("catalog-impl")) {
+            throw new IllegalArgumentException("Scoped Iceberg OSS requires an explicit JDBC catalog or managed Meta");
+        }
+        if (managed && (properties.containsKey("uri") || properties.keySet().stream()
+                .anyMatch(key -> key.startsWith("jdbc.")))) {
+            throw new IllegalArgumentException("Managed Iceberg OSS cannot mix catalog authorities");
         }
         if (properties.keySet().stream().anyMatch(IcebergScopedFileIO::alternateOssStorage)) {
             throw new IllegalArgumentException("Scoped Iceberg OSS accepts only native.storage.oss configuration");
@@ -129,10 +135,10 @@ final class IcebergScopedFileIO implements DelegateFileIO {
         return open(properties);
     }
 
-    /** Only the authority-bearing catalog and the exact Worker append owner may select this route. */
-    static IcebergScopedFileIO managedS3(Map<String, String> properties) {
-        if (!"meta".equals(properties.get("type")) || !isS3(properties)) {
-            throw new IllegalArgumentException("Managed Iceberg requires explicit Meta S3");
+    /** Only a verified managed catalog may select the scoped SDK metadata route. */
+    static IcebergScopedFileIO managed(Map<String, String> properties, ManagedTableCatalogAuthority authority) {
+        if (authority == null || !"meta".equals(properties.get("type")) || !isScoped(properties)) {
+            throw new IllegalArgumentException("Managed Iceberg requires explicit Meta storage and authority");
         }
         return open(properties);
     }

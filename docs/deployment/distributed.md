@@ -221,9 +221,14 @@ does not establish immutable Native storage authority.
 
 ### Option B: Alibaba Cloud OSS
 
-The OSS provider is separate from Native Iceberg table storage. This scoped
-Iceberg deployment does not qualify OSS-backed reads/writes or exact-version
-Training Dataset artifacts. Native OSS locations are rejected rather than
+A managed Iceberg catalog can open its SDK metadata with an explicit
+`type=meta`, a verified Meta catalog authority, a canonical `oss://` warehouse
+and the matching `native.storage.oss.*` settings. The SDK rejects a mixed
+S3 route, JDBC connection settings or a custom FileIO on this path.
+Meta owns the namespace and head pointer. Iceberg owns the metadata files.
+
+This SDK path does not qualify Native Iceberg reads or writes on OSS, or
+exact-version Training Dataset artifacts. Native OSS locations are rejected rather than
 translated into S3 by the Worker, including metadata and prefetch. Provider
 connectivity alone does not establish Native SQL read/write acceptance.
 

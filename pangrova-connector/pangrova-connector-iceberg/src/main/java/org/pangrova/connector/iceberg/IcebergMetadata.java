@@ -362,6 +362,10 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     private Table writeTable(ConnectorSession session, IcebergTableHandle handle) {
         requireOrdinaryMutation(session, handle);
         Table table = catalogTables.resolveTable(handle);
+        if (catalog instanceof MetaIcebergCatalog && !handle.metadataFileLocation().equals(
+                ((org.apache.iceberg.HasTableOperations) table).operations().current().metadataFileLocation())) {
+            throw new IllegalArgumentException("Managed Iceberg writes require the exact current accepted snapshot");
+        }
         IcebergDeclarationCommit.requireSupported(catalog, table);
         IcebergManifestCompatibility.requireWrite(table, -1L);
         return table;

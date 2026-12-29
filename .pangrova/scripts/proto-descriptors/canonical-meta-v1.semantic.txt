@@ -5767,6 +5767,7 @@ file {
     field { name: "request_checksum" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestChecksum" }
     field { name: "canonical_output_manifest_ref" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOutputManifestRef" }
     field { name: "credit_released" number: 15 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 3 json_name: "creditReleased" proto3_optional: true }
+    field { name: "worker" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowWorker" json_name: "worker" }
     oneof_decl { name: "_slot_index" }
     oneof_decl { name: "_attempt_number" }
     oneof_decl { name: "_winning_attempt_number" }
@@ -5796,6 +5797,7 @@ file {
     field { name: "expected_slots" number: 20 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 7 json_name: "expectedSlots" proto3_optional: true }
     field { name: "expires_at" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "expiresAt" }
     field { name: "slots" number: 22 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowSlotObservation" json_name: "slots" }
+    field { name: "opened_revision" number: 23 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 8 json_name: "openedRevision" proto3_optional: true }
     oneof_decl { name: "_window_attempt_number" }
     oneof_decl { name: "_confirmed_frontier" }
     oneof_decl { name: "_released" }
@@ -5804,6 +5806,7 @@ file {
     oneof_decl { name: "_reserved_credits" }
     oneof_decl { name: "_slot_count" }
     oneof_decl { name: "_expected_slots" }
+    oneof_decl { name: "_opened_revision" }
   }
   message_type { name: "TaskWindowKnownAbsent" }
   message_type {

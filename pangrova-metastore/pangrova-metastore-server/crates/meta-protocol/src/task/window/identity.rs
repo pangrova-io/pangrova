@@ -24,12 +24,13 @@ impl TaskWindowIdentity {
         let table_id = c.take(16)?.try_into().map_err(|_| CodecError::Bounds)?;
         let attempt_id: [u8; 16] = c.take(16)?.try_into().map_err(|_| CodecError::Bounds)?;
         let epoch = i64::try_from(c.u64()?).map_err(|_| CodecError::Bounds)?;
-        let _page = i64::try_from(c.u64()?).map_err(|_| CodecError::Bounds)?;
-        let _group = i64::try_from(c.u64()?).map_err(|_| CodecError::Bounds)?;
+        let page = i64::try_from(c.u64()?).map_err(|_| CodecError::Bounds)?;
+        let group = i64::try_from(c.u64()?).map_err(|_| CodecError::Bounds)?;
         c.finish()?;
         if table_id == [0; 16]
             || attempt_id == [0; 16]
             || epoch == 0
+            || group < page
             || self.attempt_number != 1
             || !crate::command::canonical_uuid(&self.execution_id)
             || meta_common::hex::encode_lower(&attempt_id) != self.execution_id.replace('-', "")
@@ -240,6 +241,9 @@ mod tests {
         let mut changed = id.clone();
         let start = changed.window_id.len() - 24;
         changed.window_id[start..start + 8].fill(0);
+        assert!(changed.validate().is_err());
+        let mut changed = id.clone();
+        changed.window_id[start + 16..].fill(0);
         assert!(changed.validate().is_err());
         let mut changed = id;
         changed.window_id[start + 8] = 0x80;

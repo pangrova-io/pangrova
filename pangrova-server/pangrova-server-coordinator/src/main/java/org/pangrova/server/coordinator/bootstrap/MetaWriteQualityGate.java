@@ -35,12 +35,18 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         Supplier<QueryManager> queries) implements ManagedWriteQualityGate {
 
     record Authorization(Permit permit, Optional<java.util.function.Function<String,
-            org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.GeneratedAppend>> generated)
+            org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.GeneratedAppend>> generated,
+            Optional<MetaPaimonInsert.Readback> paimon)
             implements Publication {
-        Authorization(Permit permit) { this(permit, Optional.empty()); }
+        Authorization(Permit permit) { this(permit, Optional.empty(), Optional.empty()); }
 
         Authorization {
             Objects.requireNonNull(permit);
+            Objects.requireNonNull(generated);
+            Objects.requireNonNull(paimon);
+            if (generated.isPresent() && paimon.isPresent()) {
+                throw new SecurityException("A generated append cannot be an original Paimon INSERT");
+            }
         }
 
         @Override
@@ -138,7 +144,9 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
             }
         }
         var authorization = new Authorization(new Permit(original, roster.revision(), proof),
-                MetaManagedInsert.generatedCommit(approval, intent));
+                MetaManagedInsert.generatedCommit(approval, intent),
+                approval instanceof MetaPaimonInsert.Selected selected
+                        ? Optional.of(new MetaPaimonInsert.Readback(selected, current)) : Optional.empty());
         authorization.requireCommit(intent.commitContext());
         return authorization;
     }

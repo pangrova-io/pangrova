@@ -223,6 +223,11 @@ pub(super) fn observation(
     snapshot: TaskWindowSnapshot,
 ) -> Result<wire::TaskWindowObservation, ReadFailure> {
     let root = snapshot.root;
+    let compaction = root
+        .identity
+        .compaction_term()
+        .map_err(|_| ReadFailure::Unavailable)?
+        .is_some();
     let mut slots = Vec::with_capacity(snapshot.slots.len());
     for slot in snapshot.slots {
         let attempt = slot.attempts.last().ok_or(ReadFailure::Unavailable)?;
@@ -255,6 +260,14 @@ pub(super) fn observation(
                 .map_or_else(Vec::new, |dispatch| dispatch.request_checksum.to_vec()),
             canonical_output_manifest_ref: output_manifest,
             credit_released: Some(attempt.credit_released),
+            worker: dispatch
+                .filter(|_| compaction)
+                .and_then(|d| d.worker.as_ref())
+                .map(|endpoint| wire::TaskWindowWorker {
+                    worker_id: endpoint.worker_id.clone(),
+                    host: endpoint.host.clone(),
+                    http_port: u32::from(endpoint.http_port),
+                }),
         });
     }
     let wire = wire::TaskWindowObservation {
@@ -281,6 +294,7 @@ pub(super) fn observation(
         expected_slots: Some(root.roster.expected_slots),
         expires_at: Some(wire_time(root.expiry)),
         slots,
+        opened_revision: compaction.then_some(root.opened_revision),
     };
     if wire.encoded_len() + 8 > TASK_WINDOW_REPLY_BYTES {
         return Err(ReadFailure::Unavailable);

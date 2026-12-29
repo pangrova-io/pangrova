@@ -333,6 +333,8 @@ message TaskWindowSlotObservation {
   bytes request_checksum = 13;
   bytes canonical_output_manifest_ref = 14;
   optional bool credit_released = 15;
+  // Exact committed destination for a single external compaction group.
+  TaskWindowWorker worker = 16;
 }
 
 message TaskWindowObservation {
@@ -358,6 +360,8 @@ message TaskWindowObservation {
   optional uint32 expected_slots = 20;
   AnchorInstant expires_at = 21;
   repeated TaskWindowSlotObservation slots = 22;
+  // Stable revision of the group's original Open, independent of read and drain progress.
+  optional uint64 opened_revision = 23;
 }
 
 message TaskWindowKnownAbsent {}

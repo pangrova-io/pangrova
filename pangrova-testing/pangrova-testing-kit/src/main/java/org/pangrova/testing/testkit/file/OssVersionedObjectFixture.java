@@ -51,6 +51,7 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
     private static final Duration MAX_RESPONSE_HOLD = Duration.ofSeconds(30);
     private final Map<Version, Instant> complianceRetention = new ConcurrentHashMap<>();
     private final AtomicReference<RangedGetHold> responseHold = new AtomicReference<>();
+    private volatile String sdkPrefix;
     private volatile boolean omitPutVersion;
     private volatile boolean loseRetentionAcknowledgement;
     private volatile String defaultRetentionXml;
@@ -113,6 +114,15 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         server.start();
     }
 
+    /** Opt in to signed ordinary Iceberg SDK metadata IO only in an isolated warehouse directory. */
+    public void allowOrdinarySdkIo(String prefix) {
+        if (discovery || retirement || nativeContentMd5.isPresent() || requireExplicitSse || sdkPrefix != null
+                || !current.isEmpty() || prefix == null || !prefix.matches("/[a-z0-9-]+/([a-zA-Z0-9_-]+/)+")) {
+            throw new IllegalArgumentException("Ordinary SDK IO requires a fresh fixture and scoped bucket path");
+        }
+        sdkPrefix = prefix;
+    }
+
     public String endpoint() { return "https://localhost:" + server.getAddress().getPort(); }
     public List<Request> requests() { return List.copyOf(requests); }
     public void clearRequests() { requests.clear(); }
@@ -155,7 +165,13 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
             var scope = requestScope(exchange);
             String query = scope.operationQuery();
             String range = exchange.getRequestHeaders().getFirst("Range");
-            int[] bounds = range == null ? null : parseRange(range);
+            boolean sdk = sdkPrefix != null && path.startsWith(sdkPrefix)
+                    && (query == null || "HEAD".equals(method) && "objectMeta".equals(query))
+                    && !scope.nativeSigned() && scope.authorization() != null
+                    && scope.authorization().startsWith("OSS4-HMAC-SHA256 ");
+            var object = sdk ? current.get(path) : null;
+            int[] bounds = range == null ? null : object == null ? parseRange(range)
+                    : sdkRange(range, object.bytes());
             int count = bounds == null ? 0 : bounds[1] - bounds[0] + 1;
             requests.add(new Request(method, path, scope.observedQuery(), scope.authorization(), scope.token(), count));
             if ("GET".equals(method) && query != null && query.startsWith("versioning")) {
@@ -175,18 +191,21 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
                             .anyMatch(q -> q.equals("retention") || q.startsWith("retention="))) {
                 extendRetention(exchange, path, parameters(query).get("versionId"));
             } else if ("PUT".equals(method)) {
-                put(exchange, path, scope.nativeSigned());
+                put(exchange, path, scope.nativeSigned(), sdk);
             } else if (retirement && "DELETE".equals(method)) {
                 deleteOriginal(exchange, path, query);
             } else if (discovery && "GET".equals(method) && query != null
                     && "2".equals(parameters(query).get("list-type"))) {
                 listCurrent(exchange, path, parameters(query));
+            } else if (sdk && ("HEAD".equals(method) || "GET".equals(method))) {
+                if (object == null) sendXml(exchange, 404, "<Error><Code>NoSuchKey</Code></Error>");
+                else read(exchange, method, path, "versionId=" + object.version(), bounds, true);
             } else if (discovery && "HEAD".equals(method) && query == null) {
                 var selected = current.get(path);
                 if (selected == null) sendXml(exchange, 404, "<Error><Code>NoSuchKey</Code></Error>");
-                else read(exchange, method, path, "versionId=" + selected.version(), null);
+                else read(exchange, method, path, "versionId=" + selected.version(), null, false);
             } else {
-                read(exchange, method, path, query, bounds);
+                read(exchange, method, path, query, bounds, false);
             }
         }
     }
@@ -301,12 +320,12 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         writer.writeEndElement();
     }
 
-    private void put(HttpExchange exchange, String path, boolean signedNative) throws IOException {
+    private void put(HttpExchange exchange, String path, boolean signedNative, boolean sdk) throws IOException {
         byte[] bytes = exchange.getRequestBody().readNBytes(MAX_FIXTURE_OBJECT_BYTES + 1);
         var request = exchange.getRequestHeaders();
         boolean ordinaryEncrypted = "AES256".equals(request.getFirst("x-oss-server-side-encryption"));
         if (bytes.length > MAX_FIXTURE_OBJECT_BYTES || (requireExplicitSse && !ordinaryEncrypted)
-                || (signedNative ? !validNativePayload(exchange, bytes) : !ordinaryEncrypted)) {
+                || (signedNative ? !validNativePayload(exchange, bytes) : !ordinaryEncrypted && !sdk)) {
             throw new IOException("Unexpected fixture upload");
         }
         var mode = request.getFirst("x-oss-object-worm-mode");
@@ -358,7 +377,7 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         exchange.sendResponseHeaders(204, -1);
     }
 
-    private void read(HttpExchange exchange, String method, String path, String query, int[] bounds)
+    private void read(HttpExchange exchange, String method, String path, String query, int[] bounds, boolean sdk)
             throws IOException {
         if (query == null || !query.startsWith("versionId=")) {
             sendXml(exchange, 400, "<Error><Code>InvalidArgument</Code></Error>");
@@ -379,13 +398,13 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         if ("HEAD".equals(method)) {
             response.set("Content-Length", Integer.toString(bytes.length));
             exchange.sendResponseHeaders(200, -1);
-        } else if (retirement && "GET".equals(method) && bounds == null) {
+        } else if ((retirement || sdk) && "GET".equals(method) && bounds == null) {
             response.set("x-oss-hash-crc64ecma", Long.toUnsignedString(checksum.applyAsLong(bytes)));
             exchange.sendResponseHeaders(200, bytes.length);
             exchange.getResponseBody().write(bytes);
         } else {
             if (!"GET".equals(method) || bounds == null
-                    || !"standard".equals(exchange.getRequestHeaders().getFirst("x-oss-range-behavior"))) {
+                    || !sdk && !"standard".equals(exchange.getRequestHeaders().getFirst("x-oss-range-behavior"))) {
                 throw new IOException("Expected exact bounded SDK read");
             }
             int start = bounds[0];
@@ -398,6 +417,12 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
             exchange.sendResponseHeaders(206, count);
             exchange.getResponseBody().write(bytes, start, count);
         }
+    }
+
+    private static int[] sdkRange(String range, int bytes) {
+        var selected = parseRange(range.endsWith("-") ? range + (bytes - 1) : range);
+        selected[1] = Math.min(selected[1], bytes - 1);
+        return selected;
     }
 
     private static int[] parseRange(String range) {

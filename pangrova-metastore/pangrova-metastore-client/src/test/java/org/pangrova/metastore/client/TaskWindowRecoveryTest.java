@@ -557,6 +557,7 @@ final class TaskWindowRecoveryTest {
             var run = java.util.UUID.fromString("02020202-0202-0202-0202-020202020202");
             var table = java.util.UUID.fromString("01010101-0101-0101-0101-010101010101");
             var key = new CompactionWindow(table, run, 7, 3, 4);
+            assertThrows(IllegalArgumentException.class, () -> new CompactionWindow(table, run, 7, 3, 2));
             var encoded = ByteString.copyFromUtf8("table-compaction/v1\0").concat(ByteString.copyFrom(
                     java.util.HexFormat.of().parseHex("01".repeat(16) + "02".repeat(16)
                             + "000000000000000700000000000000030000000000000004")));
@@ -575,6 +576,52 @@ final class TaskWindowRecoveryTest {
             var dispatch = f.dispatch().toBuilder().setExecutionId(run.toString()).setWindowId(key.id());
             dispatch.getDispatchBuilder().getOwnerFenceBuilder().setExecutionId(run.toString());
             assertThrows(IllegalArgumentException.class, () -> f.recovery.dispatch(dispatch.build()));
+            assertEquals(0, f.service.mutations.get());
+        }
+    }
+
+    @Test
+    void compactionDispatchRequiresOriginalOwnerAndLiveWorker() throws Exception {
+        try (var f = new Fixture()) {
+            var group = new CompactionWindow(java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), 7, 3, 4);
+            var snapshot = f.service.view.get().toBuilder().setExecutionId(group.runId().toString())
+                    .setWindowId(group.id()).setOpenedRevision(5).setReservedCredits(1)
+                    .setSlotCount(1).setExpectedSlots(1);
+            snapshot.getOwnerFenceBuilder().setExecutionId(group.runId().toString());
+            var digest = ByteString.copyFromUtf8("B".repeat(32));
+            snapshot.setPlanRosterSha256(digest);
+            var endpoint = TaskWindowWorker.newBuilder().setWorkerId("alpha").setHost("worker.example")
+                    .setHttpPort(8123).build();
+            var task = "compact-" + java.util.UUID.randomUUID();
+            snapshot.getSlotsBuilder(0).setWorker(endpoint).setTaskId(task)
+                    .setState(TaskWindowAttemptState.TASK_WINDOW_ATTEMPT_STATE_DISPATCHED)
+                    .setWorkerIncarnationSha256(snapshot.getParticipantSetSha256()).setPlanRosterSha256(digest)
+                    .setRequestChecksum(ByteString.copyFromUtf8("Q".repeat(32)));
+            f.service.view.set(snapshot.build());
+            var deadline = now().plusSeconds(5);
+            var issued = f.recovery.dispatched(group, task, deadline);
+            assertEquals(endpoint, issued.worker());
+            assertEquals("42".repeat(32), issued.rosterSha256());
+            assertEquals(5, issued.revision());
+            assertEquals(snapshot.getOwnerFence(), issued.owner());
+            assertThrows(IllegalStateException.class, () -> f.recovery.dispatched(group, "changed", deadline));
+            f.service.view.set(snapshot.clone().setReleased(true).build());
+            assertThrows(IllegalStateException.class, () -> f.recovery.dispatched(group, task, deadline));
+            var slot = snapshot.getSlots(0);
+            for (var invalid : new TaskWindowObservation[] {
+                    snapshot.clone().clearOpenedRevision().build(),
+                    snapshot.clone().setOpenedRevision(APPLIED.getIndex() + 1).build(),
+                    snapshot.clone().setWindowId(EXPECTED.windowId()).build(),
+                    snapshot.clone().setOwnerFence(snapshot.getOwnerFence().toBuilder().setOwnerId("other")).build(),
+                    snapshot.clone().setSlots(0, slot.toBuilder().clearWorker()).build(),
+                    snapshot.clone().setSlots(0, slot.toBuilder().clearWorkerIncarnationSha256()).build(),
+                    snapshot.clone().setSlots(0, slot.toBuilder().clearPlanRosterSha256()).build(),
+                    snapshot.clone().setSlots(0, slot.toBuilder().setAttemptNumber(2)).build()}) {
+                f.service.view.set(invalid);
+                var failure = assertThrows(io.grpc.StatusRuntimeException.class,
+                        () -> f.recovery.dispatched(group, task, deadline));
+                assertEquals(Status.Code.DATA_LOSS, failure.getStatus().getCode());
+            }
             assertEquals(0, f.service.mutations.get());
         }
     }

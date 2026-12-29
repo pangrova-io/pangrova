@@ -13,6 +13,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.CreateNamespace;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.Intent;
@@ -99,6 +100,41 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             assertTrue(f.service.lastResolvedStatusDeadline.getEpochSecond() > 0);
             assertFalse(Instant.ofEpochSecond(f.service.lastResolvedStatusDeadline.getEpochSecond(),
                     f.service.lastResolvedStatusDeadline.getNano()).isAfter(deadline));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"s3", "oss"})
+    void unknownInitialCreateAckResolvesExactOwnerAndMetadataWithoutResending(String scheme) throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var deadline = Instant.now().plusSeconds(20);
+            var operation = ByteString.copyFromUtf8("original-create");
+            var root = scheme + "://bucket/table";
+            var metadata = root + "/metadata/00000.json";
+            var owner = new SourceCatalogIntentCodec.DdlOwner(new ExecutionAnchor("original-create",
+                    "coordinator", "process", 3, Instant.now().minusSeconds(1), deadline.plusSeconds(10)),
+                    intent(client).coordinatorCertificate(), 1);
+            var permit = new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, "04".repeat(32), 5,
+                    java.util.Optional.empty());
+            var action = new ManagedIcebergCatalogIntentCodec.CreateTable("raw", "events", TABLE_ID,
+                    root, metadata, 2, java.util.Optional.of(permit));
+            var original = client.intent("tenant-a", "alice", "lake", "inc", 3, action);
+            f.service.catalogReceipt = ManagedIcebergCatalogOutcome.newBuilder()
+                    .setAction(4).setCatalog("lake").setNamespace("raw").setTable("events")
+                    .setTableUuid(ByteString.copyFrom(TABLE_UUID)).setNamespaceRevision(1)
+                    .setHeadRevision(1).setMetadataLocation(metadata).build();
+            f.service.mutationMode = FixtureService.UNKNOWN_ACK;
+            var outcome = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Committed.class,
+                    client.mutate(original, operation, deadline, workflow(deadline)));
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+            assertEquals(f.service.lastMutation, f.service.lastResolvedOriginal);
+            assertEquals(operation, f.service.lastResolvedOriginal.getOperationId());
+            assertEquals(ManagedIcebergCatalogIntentCodec.original(original, operation, deadline).intentSha256(),
+                    f.service.lastResolvedOriginal.getIntentSha256());
+            assertEquals(metadata, outcome.receipt().metadataLocation());
+            assertEquals(1, outcome.receipt().headRevision());
         }
     }
 

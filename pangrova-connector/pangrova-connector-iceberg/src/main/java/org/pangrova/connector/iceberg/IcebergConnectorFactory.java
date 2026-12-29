@@ -96,7 +96,10 @@ public class IcebergConnectorFactory implements ConnectorFactory,
         Map<String, String> properties = normalizeCatalogProperties(config);
         IcebergScopedFileIO.validate(properties);
         boolean metaType = "meta".equals(properties.get("type"));
-        if (metaType && (context == null || context.managedTableCatalogAuthority().isEmpty())) {
+        var tableAuthority = context == null
+                ? java.util.Optional.<ManagedTableCatalogAuthority>empty()
+                : context.managedTableCatalogAuthority();
+        if (metaType && tableAuthority.isEmpty()) {
             throw new IllegalArgumentException(
                     "Iceberg catalog type=meta requires verified internal Meta managed catalog authority");
         }
@@ -104,9 +107,6 @@ public class IcebergConnectorFactory implements ConnectorFactory,
         var hadoopConf = new org.apache.hadoop.conf.Configuration();
         Catalog catalog;
         FileIO fileIO = null;
-        var tableAuthority = context == null
-                ? java.util.Optional.<ManagedTableCatalogAuthority>empty()
-                : context.managedTableCatalogAuthority();
         if (tableAuthority.isPresent() && !metaType) {
             throw new IllegalArgumentException(
                     "Managed Meta table catalog authority requires an explicit Iceberg type=meta catalog");
@@ -118,7 +118,7 @@ public class IcebergConnectorFactory implements ConnectorFactory,
             properties.forEach(hadoopConf::set);
             FileIO selected;
             if (IcebergScopedFileIO.isScoped(properties)) {
-                selected = IcebergScopedFileIO.managedS3(properties);
+                selected = IcebergScopedFileIO.managed(properties, tableAuthority.orElseThrow());
             } else {
                 selected = new HadoopFileIO(hadoopConf);
             }

@@ -164,6 +164,10 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
             PaimonAppendAuthority authority, Map<String, String> resolvedCatalog, Path drafts, Publisher publisher)
             throws Exception;
 
+    /** Verify the elected SDK messages and read back exact acknowledged versions without staging new objects. */
+    void verifyIssuedAppend(OriginalSdkWriteIssuance winner, byte[] receipt, Map<String, String> resolvedCatalog,
+            Runnable checkpoint) throws java.io.IOException;
+
     void appendIssued(PaimonStagedObject.Plan plan, PaimonInitialSchema seed, PaimonAppendAuthority authority,
             Map<String, String> resolvedCatalog, Path drafts, Publisher publisher) throws Exception;
 

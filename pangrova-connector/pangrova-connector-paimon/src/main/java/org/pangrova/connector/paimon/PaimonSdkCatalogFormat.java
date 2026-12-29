@@ -502,6 +502,11 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 drafts, LIMITS, () -> new EmbeddedCommit(plan, publisher));
     }
 
+    @Override public void verifyIssuedAppend(org.pangrova.protocol.catalog.OriginalSdkWriteIssuance winner,
+            byte[] receipt, Map<String, String> resolvedCatalog, Runnable checkpoint) throws java.io.IOException {
+        PaimonAppendReadback.verify(winner, receipt, resolvedCatalog, checkpoint);
+    }
+
     @Override public void appendIssued(PaimonStagedObject.Plan plan, PaimonInitialSchema seed,
             PaimonAppendAuthority authority, Map<String, String> resolvedCatalog, Path drafts, Publisher publisher)
             throws Exception {

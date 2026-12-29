@@ -19,6 +19,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 final class ManagedIcebergCatalogIntentCodecTest {
@@ -108,6 +109,32 @@ final class ManagedIcebergCatalogIntentCodecTest {
                 ByteString.copyFromUtf8("catalog-operation"), Instant.ofEpochSecond(15));
         assertEquals("32965a7d745bad41238b74f0a86f09ea1382f0358088c77db90f0c10ef99099f",
                 HexFormat.of().formatHex(encoded.intentSha256().toByteArray()));
+    }
+
+    @Test
+    void originalCreateCannotReuseTheStatementOrReceiptForAnotherExecutionOrOwner() {
+        var operation = ByteString.copyFromUtf8("original-create");
+        var deadline = Instant.ofEpochSecond(50);
+        var original = admittedCreate("query", "process", 3);
+        var committed = ManagedIcebergCatalogIntentCodec.original(original, operation, deadline);
+        for (var other : List.of(admittedCreate("foreign", "process", 3),
+                admittedCreate("query", "replacement", 3), admittedCreate("query", "process", 4))) {
+            assertNotEquals(ManagedIcebergCatalogIntentCodec.createStatementSha256(original),
+                    ManagedIcebergCatalogIntentCodec.createStatementSha256(other));
+            assertNotEquals(committed.intentSha256(),
+                    ManagedIcebergCatalogIntentCodec.original(other, operation, deadline).intentSha256());
+        }
+    }
+
+    private static ManagedIcebergCatalogIntentCodec.Intent admittedCreate(String query, String process, long fence) {
+        var certificate = "03".repeat(32);
+        var owner = new DdlOwner(new ExecutionAnchor(query, "coordinator", process, fence,
+                Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), certificate, 1);
+        var permit = new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, "04".repeat(32), 5, Optional.empty());
+        var table = new ManagedIcebergCatalogIntentCodec.CreateTable("raw", "events",
+                UUID.fromString("07070707-0707-0707-0707-070707070707"), "s3://bucket/table",
+                "s3://bucket/table/metadata/initial.metadata.json", 2, Optional.of(permit));
+        return new ManagedIcebergCatalogIntentCodec.Intent(certificate, "tenant-a", "alice", "lake", "inc", 2, table);
     }
 
     @Test

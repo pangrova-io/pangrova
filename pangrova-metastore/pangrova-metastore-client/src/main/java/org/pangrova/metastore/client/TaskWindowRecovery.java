@@ -153,6 +153,34 @@ public final class TaskWindowRecovery {
         }
     }
 
+    /** Select the sole live external-write group for a Worker control request. */
+    public CompactionWindow.Dispatch dispatched(CompactionWindow group, String task, Instant deadline) {
+        var workflow = MetaCallDeadline.start(deadline, CAP);
+        ExecutionOwnerIntentCodec.requireMicros(deadline);
+        var selection = TaskWindowMutationRequest.newBuilder().setRoute(route).setOwner(owner)
+                .setExecutionId(group.runId().toString()).setWindowId(group.id()).setWindowAttemptNumber(1).build();
+        var read = ReadTaskWindowRequest.newBuilder().setRoute(route).setExecutionId(selection.getExecutionId())
+                .setWindowId(group.id()).setWindowAttemptNumber(1)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+        var response = MetaClient.unary(channel, READ, read, MAX_REQUEST, workflow);
+        if (response.hasUnavailable()) {
+            throw new IllegalStateException("Compaction selection unavailable: " + reason(response.getUnavailable()));
+        }
+        if (response.hasAbsent()) throw new IllegalStateException("Missing original compaction window");
+        try {
+            require(response.hasObservation(), "Missing compaction selection");
+            var view = response.getObservation();
+            authority.requireApplied(view.getApplied());
+            var observed = ExecutionOwnerClient.requireObserved(view.getObservedAt(), read.getAbsoluteDeadline());
+            var dispatch = CompactionWindow.select(selection, view, task, observed);
+            workflow.limit(dispatch.expiry());
+            workflow.requireLive();
+            return dispatch;
+        } catch (IOException | IllegalArgumentException | DateTimeException malformed) {
+            throw invalidResponse(malformed);
+        }
+    }
+
     /** One fresh read. An absent, unavailable, expired or changed slot produces no submission handle. */
     public Selection prepare(ExternalWriteReservation expected, ByteString operationId, ByteString nextAttemptId,
             long credits, Instant deadline) {

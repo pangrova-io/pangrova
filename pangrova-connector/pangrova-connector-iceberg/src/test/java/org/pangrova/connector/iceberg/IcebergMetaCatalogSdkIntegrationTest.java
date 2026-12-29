@@ -23,6 +23,8 @@ import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority;
@@ -94,12 +96,16 @@ class IcebergMetaCatalogSdkIntegrationTest {
                 .hasMessageContaining("verified internal Meta managed catalog authority");
     }
 
-    @Test
-    void scopedS3RequiresTheExplicitMetaAuthorityAndRejectsAnotherBackend() {
-        var config = new java.util.HashMap<>(Map.of("type", "meta", "warehouse", "s3://bucket/warehouse",
-                "native.storage.s3.endpoint", "https://storage.example.com", "native.storage.s3.region", "us-east-1",
-                "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "true",
-                "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "fixture-secret"));
+    @ParameterizedTest
+    @ValueSource(strings = {"s3", "oss"})
+    void scopedStorageRequiresTheExplicitMetaAuthorityAndRejectsAnotherBackend(String scheme) {
+        String prefix = "native.storage." + scheme + ".";
+        String other = "s3".equals(scheme) ? "oss" : "s3";
+        var config = new java.util.HashMap<>(Map.of("type", "meta", "warehouse", scheme + "://bucket/warehouse",
+                prefix + "endpoint", "https://storage.example.com", prefix + "region",
+                "oss".equals(scheme) ? "cn-hangzhou" : "us-east-1",
+                prefix + "path-style-access", "true", prefix + "tls-enabled", "true",
+                prefix + "access-key", "fixture", prefix + "secret-key", "fixture-secret"));
         var factory = new IcebergConnectorFactory();
         factory.validateConfiguration(config);
         assertThatThrownBy(() -> factory.create(CATALOG, config, () -> Optional.empty()))
@@ -115,7 +121,7 @@ class IcebergMetaCatalogSdkIntegrationTest {
         } finally {
             connector.shutdown();
         }
-        for (String key : List.of("uri", "native.storage.oss.endpoint", "io-impl", "jdbc.user")) {
+        for (String key : List.of("uri", "native.storage." + other + ".endpoint", "io-impl", "jdbc.user")) {
             var mixed = new java.util.HashMap<>(config);
             mixed.put(key, "other");
             assertThatThrownBy(() -> factory.create(CATALOG, mixed, context(authority)))
@@ -125,7 +131,7 @@ class IcebergMetaCatalogSdkIntegrationTest {
         assertThatThrownBy(() -> factory.create(CATALOG, config, context(authority)))
                 .isInstanceOf(IllegalArgumentException.class);
         config.put("type", "meta");
-        config.put("warehouse", "oss://bucket/warehouse");
+        config.put("warehouse", other + "://bucket/warehouse");
         assertThatThrownBy(() -> factory.create(CATALOG, config, context(authority)))
                 .isInstanceOf(IllegalArgumentException.class);
     }
@@ -261,6 +267,62 @@ class IcebergMetaCatalogSdkIntegrationTest {
             });
         } finally {
             connector.shutdown();
+        }
+    }
+
+    @Test
+    void lostCreateAckReopensOriginalEmptyTableAcrossCatalogRestartBeforeFirstAppend() throws Exception {
+        var authority = new FixtureAuthority();
+        var first = createConnector(authority);
+        try {
+            var metadata = (IcebergMetadata) first.getMetadata(SESSION);
+            metadata.createSchema(SESSION, NAMESPACE, Map.of());
+            authority.loseTableAck = true;
+            IcebergCatalogSessionScope.run(SESSION, () -> assertThatThrownBy(() ->
+                    metadata.catalog().createTable(TABLE, INITIAL_SCHEMA))
+                    .isInstanceOf(CommitStateUnknownException.class));
+        } finally {
+            first.shutdown();
+        }
+        var initial = authority.table(NAMESPACE, TABLE.name()).orElseThrow();
+        var original = warehouseBytes();
+        assertThat(original).hasSize(1);
+        assertThat(initial.headRevision()).isOne();
+        authority.loseTableAck = false;
+        var reopened = createConnector(authority);
+        try {
+            var metadata = (IcebergMetadata) reopened.getMetadata(SESSION);
+            var catalog = metadata.catalog();
+            var name = new SchemaTableName(NAMESPACE, TABLE.name());
+            var originalHandle = metadata.getTableHandle(SESSION, name);
+            IcebergCatalogSessionScope.run(SESSION, () -> {
+                var table = catalog.loadTable(TABLE);
+                assertThat(table.currentSnapshot()).isNull();
+            });
+            assertThat(warehouseBytes()).isEqualTo(original);
+            IcebergCatalogSessionScope.run(SESSION, () -> {
+                var table = catalog.loadTable(TABLE);
+                append(table, GenericRecord.create(table.schema()).copy(Map.of("id", 7L, "name", "seven")));
+                assertThat(readIds(catalog.loadTable(TABLE), OptionalLong.empty())).containsExactly(7L);
+            });
+            var current = authority.table(NAMESPACE, TABLE.name()).orElseThrow();
+            assertThat(current.headRevision()).isEqualTo(2);
+            assertThat(current.tableUuid()).isEqualTo(initial.tableUuid());
+            assertThat(current.previousMetadataLocation()).isEqualTo(initial.metadataLocation());
+            assertThat(warehouseBytes()).containsAllEntriesOf(original);
+            assertThat(metadata.bindRead(SESSION, originalHandle).snapshotId()).isEmpty();
+            assertThat(metadata.bindRead(SESSION, metadata.getTableHandle(SESSION, name)).snapshotId()).isPresent();
+            assertThatThrownBy(() -> metadata.beginInsert(SESSION, originalHandle))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("exact current accepted snapshot");
+            IcebergCatalogSessionScope.run(SESSION, () -> {
+                assertThat(catalog.dropTable(TABLE, false)).isTrue();
+                catalog.createTable(TABLE, INITIAL_SCHEMA);
+            });
+            assertThatThrownBy(() -> metadata.bindRead(SESSION, originalHandle))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("identity changed");
+        } finally {
+            reopened.shutdown();
         }
     }
 

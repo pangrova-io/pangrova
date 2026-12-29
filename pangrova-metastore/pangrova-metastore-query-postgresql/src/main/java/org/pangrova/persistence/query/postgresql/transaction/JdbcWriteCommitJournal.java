@@ -317,7 +317,7 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
     public WriteCommitState recordIntent(WriteCommitEntry entry) {
         Objects.requireNonNull(entry, "entry must not be null");
         if (OriginalCreateAuthorizationReceiptCodec.MODE.equals(entry.writeMode())) {
-            throw new IllegalArgumentException("Original CREATE needs its dedicated admitted transaction");
+            throw new IllegalArgumentException("Original CREATE requires the managed catalog authority");
         }
         requireSynchronousWrite(entry);
         if (entry.state() != WriteCommitState.PENDING) {
@@ -335,29 +335,6 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             throw new JournalWriteException(
                     "Failed to record write commit intent for queryId=" + entry.queryId(), e,
                     JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
-        }
-    }
-
-    /** The already fenced CREATE owner records its original intent on the namespace/seed preparation transaction. */
-    public static WriteCommitState recordOriginalCreateIntent(Connection connection, WriteCommitEntry entry)
-            throws SQLException {
-        requireOriginalCreate(entry);
-        if (entry.state() != WriteCommitState.PENDING || connection.getAutoCommit()) {
-            throw new IllegalArgumentException("Original CREATE requires a pending transactional intent");
-        }
-        return recordIntent(connection, entry);
-    }
-
-    private static void requireOriginalCreate(WriteCommitEntry entry) {
-        var target = entry.authorizationReceipt().declaration().table();
-        if (!entry.catalogName().equals(target.catalog())
-                || !entry.tableName().equals(target.schema() + "." + target.table())
-                || !OriginalCreateAuthorizationReceiptCodec.MODE.equals(entry.writeMode())
-                || entry.baseSnapshotId() != -1 || entry.copyFile() != null || entry.cdcSource() != null
-                || entry.publication() != null || !entry.fragments().isEmpty() || entry.executionFencingToken() <= 0
-                || !OriginalCreateAuthorizationReceiptCodec.decode(entry.authorizationReceipt().authorizationScope())
-                        .receipt().equals(entry.authorizationReceipt())) {
-            throw new IllegalArgumentException("Expected exact original ordinary CREATE intent");
         }
     }
 
@@ -772,24 +749,6 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             statement.setBytes(6, publication.manifestSha256());
             if (statement.executeUpdate() != 1) {
                 throw new IllegalStateException("Source publication conflicts with intent");
-            }
-        }
-    }
-
-    /** The verified empty SDK metadata pointer and original CREATE receipt become visible in one transaction. */
-    public static void commitOriginalCreate(Connection connection, WriteCommitEntry intent) throws SQLException {
-        requireOriginalCreate(intent);
-        if (connection.getAutoCommit()) throw new IllegalArgumentException("Original CREATE must join its owner");
-        try (var statement = connection.prepareStatement("""
-                UPDATE write_commit_journal SET state='COMMITTED',publication_started=TRUE
-                 WHERE query_id=? AND commit_fingerprint=? AND write_mode='CREATE_TABLE' AND base_snapshot_id=-1
-                   AND state='PENDING' AND published_version IS NULL AND manifest_sha256 IS NULL
-                   AND copy_claim_key IS NULL AND cdc_stream_id IS NULL
-                """)) {
-            statement.setString(1, intent.queryId());
-            statement.setString(2, intent.commitFingerprint());
-            if (statement.executeUpdate() != 1) {
-                throw new IllegalStateException("Original CREATE completion conflicts with its exact intent");
             }
         }
     }

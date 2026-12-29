@@ -165,14 +165,18 @@ final class TaskWindowIntentCodec {
         action.getRequestChecksum().writeTo(out);
         if (action.hasWorker()) {
             var target = action.getWorker();
-            var id = target.getWorkerId();
-            require(validTask(id) && id.codePointCount(0, id.length()) <= 128
-                    && target.getHost().matches("[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
-                    && target.getHttpPort() > 0 && target.getHttpPort() <= MAX_HTTP_PORT, "Invalid dispatch endpoint");
+            requireEndpoint(target);
             frame(out, target.getWorkerIdBytes());
             frame(out, target.getHostBytes());
             out.writeShort(target.getHttpPort());
         }
+    }
+
+    static void requireEndpoint(org.pangrova.protocol.meta.v1.TaskWindowWorker target) {
+        var id = target.getWorkerId();
+        require(validTask(id) && id.codePointCount(0, id.length()) <= 128
+                && target.getHost().matches("[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
+                && target.getHttpPort() > 0 && target.getHttpPort() <= MAX_HTTP_PORT, "Invalid dispatch endpoint");
     }
 
     private static void replace(DataOutputStream out, TaskWindowReplaceAction action) throws IOException {

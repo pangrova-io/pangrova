@@ -50,6 +50,7 @@ final class MetaWriteJournal implements ManagedWriteJournal {
         var stream = evidence(entry);
         var event = event(original, Optional.empty());
         journal.publishWrite(event, MetaWriteFrame.redo(event, entry));
+        authorization.paimon().ifPresent(readback -> readback.verify(entry));
         return new Selected(authorization, stream);
     }
 
