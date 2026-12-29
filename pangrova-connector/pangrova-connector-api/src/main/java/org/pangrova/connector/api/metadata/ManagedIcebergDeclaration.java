@@ -7,12 +7,35 @@ import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 /** Decodes a managed table declaration from authenticated bytes without opening a live catalog. */
 @Experimental
 public interface ManagedIcebergDeclaration {
+    /** SDK output only. No namespace, catalog entry or provider object has been created. */
+    record RefreshDraft(UUID tableUuid, String tableRoot, String metadataUri, byte[] bytes) {
+        private static final int MAX_DRAFT_BYTES = 1024 * 1024;
+
+        public RefreshDraft {
+            if (tableUuid.equals(new UUID(0, 0)) || bytes.length == 0 || bytes.length > MAX_DRAFT_BYTES) {
+                throw new IllegalArgumentException("Invalid private Iceberg draft");
+            }
+            org.pangrova.common.file.StorageObjectScope.object("s3", tableRoot + "/metadata", metadataUri);
+            bytes = bytes.clone();
+        }
+
+        @Override public byte[] bytes() { return bytes.clone(); }
+    }
+
+    /**
+     * Prepare an empty v2 table from the selected source and ordered, authorized projection.
+     * The caller owns warehouse allocation, original object custody and MetaServer publication.
+     */
+    RefreshDraft prepareRefresh(ConnectorReadSelection source, MetadataObject original,
+            List<String> projection, String targetRoot);
+
     /** A write parent has no snapshot until the first native append. It conveys no scan permission. */
     record Publication(java.util.OptionalLong snapshot, long sequence, Map<Integer, String> fields,
                        Map<String, String> properties) {

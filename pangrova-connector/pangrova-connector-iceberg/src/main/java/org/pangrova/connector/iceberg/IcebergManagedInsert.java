@@ -95,7 +95,7 @@ final class IcebergManagedInsert implements ManagedInsertFactory.Sink {
                 ObjectStoreProviders.openExplicit(profile), Map.of(path, revision),
                 IcebergExactInputFile.MAX_WINDOW_BYTES, 1, this::active)) {
             var base = IcebergPublicationMetadata.read(retained, path);
-            if (handle.baseSnapshotId() == -1) IcebergManagedDeclaration.requireInitial(base);
+            if (handle.baseSnapshotId() == -1) IcebergPublicationMetadata.requireInitial(base);
             IcebergManifestCompatibility.requireWrite(base, retained, handle.baseSnapshotId());
             return base;
         }

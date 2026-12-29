@@ -2,9 +2,7 @@ package org.pangrova.connector.iceberg;
 
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.TableMetadata;
-import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.inmemory.InMemoryInputFile;
-import org.apache.iceberg.inmemory.InMemoryOutputFile;
 import org.apache.iceberg.types.TypeUtil;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -67,13 +65,10 @@ final class IcebergInitialMetadata {
         var tableProperties = IcebergFormatVersions.creationProperties(schema, properties);
         var location = IcebergReservedWritePlan.location(declaration, root);
         var metadata = TableMetadata.newTableMetadata(schema, spec, SortOrder.unsorted(), root, tableProperties);
-        String uri = root + "/metadata/00000-" + metadata.uuid() + IcebergPublicationMetadata.extension(metadata);
-        IcebergPublicationMetadata.requireWritable(metadata, uri);
-        var output = new InMemoryOutputFile(uri);
-        TableMetadataParser.write(metadata, output);
-        byte[] wire = output.toByteArray();
+        var original = IcebergPublicationMetadata.initial(metadata);
+        byte[] wire = original.bytes();
         var seed = new IcebergInitialSeed(IcebergTableIdentity.of(metadata), location.profile().type(),
-                new CatalogObjectMembership.Scope(location.revisionScopeSha256(), root), uri, wire,
+                new CatalogObjectMembership.Scope(location.revisionScopeSha256(), root), original.uri(), wire,
                 Sha256Digests.sha256Hex(wire));
         require(declaration, seed);
         return seed;

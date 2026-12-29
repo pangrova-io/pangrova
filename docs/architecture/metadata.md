@@ -1816,6 +1816,15 @@ the private seed blocks publication. The native CAS must bind the elected
 commit fingerprint to the original journal entries. Ordinary writes still
 require their own signed quality statement.
 
+The Iceberg SDK can prepare an empty v2 metadata draft in memory before
+the private namespace exists. It checks the selected snapshot and exact
+source metadata version and projects the requested top-level fields in
+order. The new table has its own UUID and a separate root. This step
+creates no catalog entry and writes no object. The caller still needs
+an authorized projection, a reserved destination, the original object
+receipt and a successful freeze before dispatch. Ordinary CREATE keeps
+its existing namespace check.
+
 For a single-source refresh, the Coordinator accepts a private write
 only on the original SQL admission. The Coordinator must receive the
 MetaServer freeze receipt for that exact request before exposing the

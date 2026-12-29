@@ -1,5 +1,8 @@
 package org.pangrova.connector.iceberg;
 
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.inmemory.InMemoryInputFile;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -25,6 +28,7 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 
 import java.io.IOException;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -36,17 +40,50 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
     private static final int MAX_FIELDS = 1024;
 
     @Override
+    public RefreshDraft prepareRefresh(ConnectorReadSelection source, MetadataObject metadata,
+            List<String> projection, String targetRoot) {
+        if (!(source.handle() instanceof Declaration bound) || !bound.receipt().equals(metadata.receipt())
+                || projection.isEmpty() || projection.size() > MAX_FIELDS) {
+            throw new IllegalArgumentException("Missing exact refresh source or projection");
+        }
+        StorageObjectScope.canonical("s3", targetRoot);
+        var root = bound.identity().location();
+        if (targetRoot.endsWith("/") || root.equals(targetRoot) || root.startsWith(targetRoot + "/")
+                || targetRoot.startsWith(root + "/")) {
+            throw new IllegalArgumentException("A refresh requires a separate private table root");
+        }
+        var selected = original(UUID.fromString(bound.identity().formatTableUuid()), root, metadata);
+        if (selected.currentSnapshot() == null
+                || selected.currentSnapshot().snapshotId() != source.snapshotId().orElseThrow()
+                || !sourceIdentity(selected, bound.receipt()).equals(source.sourceIdentity())) {
+            throw new IllegalArgumentException("Changed refresh source snapshot");
+        }
+        var fields = selected.schema().columns().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                org.apache.iceberg.types.Types.NestedField::name, java.util.function.Function.identity()));
+        var names = List.copyOf(projection);
+        if (names.stream().distinct().count() != names.size() || !fields.keySet().containsAll(names)) {
+            throw new IllegalArgumentException("Expected a unique top-level projection of the original source");
+        }
+        // Do not copy source history, partitioning, policies or table properties into a new physical identity.
+        var schema = new Schema(names.stream().map(fields::get).toList());
+        var empty = TableMetadata.newTableMetadata(schema, PartitionSpec.unpartitioned(), SortOrder.unsorted(),
+                targetRoot, Map.of("format-version", "2"));
+        var draft = IcebergPublicationMetadata.initial(empty);
+        return new RefreshDraft(UUID.fromString(empty.uuid()), targetRoot, draft.uri(), draft.bytes());
+    }
+
+    @Override
     public Publication publication(UUID tableUuid, String tableRoot, MetadataObject metadata,
             Optional<MetadataObject> previous) {
         var current = original(tableUuid, tableRoot, metadata);
         var snapshot = current.currentSnapshot();
         if (previous.isEmpty()) {
-            requireInitial(current);
+            IcebergPublicationMetadata.requireInitial(current);
         } else {
             var previousObject = previous.orElseThrow();
             var parent = original(tableUuid, tableRoot, previousObject);
             var base = parent.currentSnapshot();
-            if (base == null) requireInitial(parent);
+            if (base == null) IcebergPublicationMetadata.requireInitial(parent);
             requireSameTable(metadata, previousObject, current, parent);
             if (snapshot == null || !org.apache.iceberg.DataOperations.APPEND.equals(snapshot.operation())
                     || !java.util.Objects.equals(snapshot.parentId(), base == null ? null : base.snapshotId())
@@ -89,14 +126,6 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
             throw new IllegalArgumentException("Original metadata differs from the managed Iceberg table");
         }
         return value;
-    }
-
-    static void requireInitial(TableMetadata metadata) {
-        if (metadata.currentSnapshot() != null || metadata.lastSequenceNumber() != 0
-                || !metadata.snapshots().isEmpty() || !metadata.refs().isEmpty()
-                || !metadata.snapshotLog().isEmpty() || !metadata.previousFiles().isEmpty()) {
-            throw new IllegalArgumentException("Expected original empty Iceberg metadata");
-        }
     }
 
     @Override

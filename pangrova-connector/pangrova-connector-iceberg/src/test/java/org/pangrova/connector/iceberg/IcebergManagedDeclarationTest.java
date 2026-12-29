@@ -26,6 +26,7 @@ import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 
 import java.net.URI;
+import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.UUID;
@@ -38,6 +39,56 @@ class IcebergManagedDeclarationTest {
     private static final Map<Integer, String> FIELDS = Map.of(1, "id");
     private final ManagedIcebergDeclaration decoder = ServiceLoader.load(ManagedIcebergDeclaration.class)
             .findFirst().orElseThrow();
+
+    @Test
+    void preparesPrivateMetadataWithoutACatalogNamespaceAndVerifiesTheExactEmptyParent() throws Exception {
+        var data = original();
+        var source = decoder.bind(TABLE, data.uuid(), data.root(), data.snapshot(), FIELDS, data.metadata());
+        var target = "s3://bucket/lake/private/first";
+        var draft = decoder.prepareRefresh(source, data.metadata(), List.of("id"), target);
+        assertThat(draft.tableUuid()).isNotEqualTo(data.uuid());
+        assertThat(draft.tableRoot()).isEqualTo(target);
+        assertThat(draft.metadataUri()).startsWith(target + "/metadata/");
+        var copy = draft.bytes();
+        copy[0]++;
+        var empty = decoder.publication(draft.tableUuid(), target,
+                object(target, draft.metadataUri(), "seed-v1", draft.bytes()), java.util.Optional.empty());
+        assertThat(empty.fields()).isEqualTo(FIELDS);
+        assertThat(empty.snapshot()).isEmpty();
+        assertThat(empty.sequence()).isZero();
+    }
+
+    @Test
+    void refreshPreservesProjectionOrderAndExcludesOtherSourceFields() throws Exception {
+        var data = original(new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "note", Types.StringType.get()),
+                Types.NestedField.optional(3, "price", Types.DoubleType.get())));
+        var source = decoder.bind(TABLE, data.uuid(), data.root(), data.snapshot(),
+                Map.of(1, "id", 2, "note", 3, "price"), data.metadata());
+        var target = "s3://bucket/lake/private/projected";
+        var draft = decoder.prepareRefresh(source, data.metadata(), List.of("price", "id"), target);
+        var empty = decoder.publication(draft.tableUuid(), target,
+                object(target, draft.metadataUri(), "seed-v2", draft.bytes()), java.util.Optional.empty());
+        assertThat(empty.fields()).isEqualTo(Map.of(1, "price", 2, "id"));
+    }
+
+    @Test
+    void refusesChangedSourceVersionForeignFieldsAndOverlappingRoots() throws Exception {
+        var data = original();
+        var source = decoder.bind(TABLE, data.uuid(), data.root(), data.snapshot(), FIELDS, data.metadata());
+        var target = "s3://bucket/lake/private/first";
+        var replacement = object(data.metadata().receipt().uri(), "changed", data.metadata().bytes());
+        assertThatThrownBy(() -> decoder.prepareRefresh(source, replacement, List.of("id"), target))
+                .isInstanceOf(IllegalArgumentException.class);
+        for (var names : List.of(List.<String>of(), List.of("ID"), List.of("id", "id"), List.of("other"))) {
+            assertThatThrownBy(() -> decoder.prepareRefresh(source, data.metadata(), names, target))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        for (var root : List.of(data.root(), data.root() + "/child", "s3://bucket/lake", target + "/../other")) {
+            assertThatThrownBy(() -> decoder.prepareRefresh(source, data.metadata(), List.of("id"), root))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
 
     @Test
     void emptyOriginalAndItsDirectAppendAreSeparateFromReadSnapshots() throws Exception {
@@ -155,12 +206,15 @@ class IcebergManagedDeclarationTest {
     }
 
     private static Original original() throws Exception {
+        return original(new Schema(Types.NestedField.required(1, "id", Types.LongType.get())));
+    }
+
+    private static Original original(Schema schema) throws Exception {
         try (var catalog = new InMemoryCatalog()) {
             catalog.initialize("lake", Map.of("warehouse", "s3://bucket/lake"));
             var key = TableIdentifier.of("sales", "orders");
             catalog.createNamespace(Namespace.of("sales"));
-            var table = (BaseTable) catalog.createTable(key,
-                    new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+            var table = (BaseTable) catalog.createTable(key, schema,
                     PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
             var initial = read(table, table.operations().current().metadataFileLocation());
             table.newFastAppend().appendFile(DataFiles.builder(table.spec())
@@ -177,7 +231,10 @@ class IcebergManagedDeclarationTest {
     }
 
     private static MetadataObject object(String uri, String version, byte[] bytes) {
-        var root = "s3://bucket/lake/sales/orders";
+        return object("s3://bucket/lake/sales/orders", uri, version, bytes);
+    }
+
+    private static MetadataObject object(String root, String uri, String version, byte[] bytes) {
         var route = IcebergStorageProfile.exactTableLocation(root, StorageType.S3, CATALOG.properties());
         var revision = new ExactObjectRevision(StorageType.S3, route.revisionScopeSha256(),
                 URI.create(uri).getPath().substring(1), version, bytes.length);
