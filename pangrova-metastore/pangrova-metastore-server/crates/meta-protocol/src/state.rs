@@ -2205,10 +2205,15 @@ mod tests {
         // payload with a valid checksum cannot omit the durable counter.
         let kind = crate::storage::Kind::ExecutionOwnerBudget;
         let features = EXECUTION_OWNER_FEATURE | crate::journal::acceptance::FEATURE_QUERY_JOURNAL;
-        let (_, _, payload) = crate::storage::decode(kind, &raw, features, 184).unwrap();
-        assert_eq!(payload.len(), 184);
-        let short = crate::storage::encode(kind, 3, features, &payload[..176], 176).unwrap();
-        assert!(ExecutionOwnerBudget::decode(&short).is_err());
+        // The canonical budget has 24 eight-byte counters, including table_terms.
+        let (_, _, payload) = crate::storage::decode(kind, &raw, features, 192).unwrap();
+        assert_eq!(payload.len(), 192);
+        for truncated_len in [176, 184] {
+            let short =
+                crate::storage::encode(kind, 3, features, &payload[..truncated_len], truncated_len)
+                    .unwrap();
+            assert!(ExecutionOwnerBudget::decode(&short).is_err());
+        }
         let key = budget_key(1).unwrap();
         let value = validate_relative_record(false, &key[9..], &raw, 32768, 8).unwrap();
         assert_eq!(
