@@ -202,8 +202,14 @@ public final class FileRegistryAuthorityClient {
                 && space.matchesKey(drop.spaceType(), drop.catalog(), drop.schema(), drop.name());
     }
 
+    /** Submit the original non-secret definition command on this already selected registry driver. */
+    public MutationOutcome<StorageProfileSnapshot> mutateStorageProfile(
+            MetadataConfirmedWriteRequest.StorageProfileDefinition request, MetaCallDeadline workflow) {
+        return Objects.requireNonNull(request).mutateOn(this, workflow);
+    }
+
     /** Apply one original immutable storage-profile action with receipt checks. */
-    public MutationOutcome<StorageProfileSnapshot> mutateStorageProfile(SourceCoordinatorActor actor,
+    MutationOutcome<StorageProfileSnapshot> mutateStorageProfile(SourceCoordinatorActor actor,
             StorageProfileAction action, ByteString operationId, Instant deadline, MetaCallDeadline workflow) {
         var encoded = SourceFileRegistryIntentCodec.storageProfile(actor, action, operationId, deadline);
         var request = SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(),

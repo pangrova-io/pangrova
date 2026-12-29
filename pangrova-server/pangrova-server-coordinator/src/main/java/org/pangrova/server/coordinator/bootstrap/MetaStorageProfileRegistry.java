@@ -6,6 +6,7 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.ReadResult;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.StorageProfileSnapshot;
+import org.pangrova.metastore.client.MetadataConfirmedWriteRequest;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec;
 import org.pangrova.persistence.file.api.profile.StorageProfileRegistry;
 
@@ -38,8 +39,9 @@ final class MetaStorageProfileRegistry implements StorageProfileRegistry {
                 profile.endpoint(), profile.region(), profile.options());
         var action = new SourceFileRegistryIntentCodec.CreateIfAbsent(definition);
         var outcome = MetaFileRegistryCall.invoke(runtime, "create storage profile",
-                (client, actor, deadline, workflow) -> client.mutateStorageProfile(actor, action,
-                        SourceFileRegistryIntentCodec.newOperationId(), deadline, workflow));
+                (client, actor, deadline, workflow) -> client.mutateStorageProfile(
+                        MetadataConfirmedWriteRequest.storageProfileDefinition(StorageProfileRegistry.WRITE_SCHEMA,
+                                actor, action, SourceFileRegistryIntentCodec.newOperationId(), deadline), workflow));
         if (outcome instanceof FileRegistryAuthorityClient.Refused<StorageProfileSnapshot> refused) {
             throw MetaFileRegistryCall.refused("create storage profile", refused.reason());
         }
@@ -50,8 +52,9 @@ final class MetaStorageProfileRegistry implements StorageProfileRegistry {
     public boolean unregister(String name) {
         var action = new SourceFileRegistryIntentCodec.Unregister(name);
         var outcome = MetaFileRegistryCall.invoke(runtime, "drop storage profile",
-                (client, actor, deadline, workflow) -> client.mutateStorageProfile(actor, action,
-                        SourceFileRegistryIntentCodec.newOperationId(), deadline, workflow));
+                (client, actor, deadline, workflow) -> client.mutateStorageProfile(
+                        MetadataConfirmedWriteRequest.storageProfileDefinition(StorageProfileRegistry.WRITE_SCHEMA,
+                                actor, action, SourceFileRegistryIntentCodec.newOperationId(), deadline), workflow));
         if (outcome instanceof FileRegistryAuthorityClient.Refused<StorageProfileSnapshot> refused) {
             throw MetaFileRegistryCall.refused("drop storage profile", refused.reason());
         }

@@ -5,7 +5,9 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetadataWriteSchema;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.FileSpaceSnapshot;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.MutationOutcome;
+import org.pangrova.metastore.client.FileRegistryAuthorityClient.StorageProfileSnapshot;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.FileSpaceAction;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.StorageProfileAction;
 
 import java.time.Instant;
 
@@ -21,6 +23,9 @@ public abstract sealed class MetadataConfirmedWriteRequest<P, E extends Exceptio
 
     private static final MetadataWriteSchema FILE_SPACE_DEFINITION =
             new MetadataWriteSchema("file-space", "definition", 1);
+
+    private static final MetadataWriteSchema STORAGE_PROFILE_DEFINITION =
+            new MetadataWriteSchema("storage-profile", "definition", 1);
 
     private MetadataConfirmedWriteRequest(MetadataWriteSchema schema, Instant originalDeadline) {
         super(schema, originalDeadline);
@@ -78,6 +83,36 @@ public abstract sealed class MetadataConfirmedWriteRequest<P, E extends Exceptio
 
         MutationOutcome<FileSpaceSnapshot> mutateOn(FileRegistryAuthorityClient selected, MetaCallDeadline workflow) {
             return selected.mutateFileSpace(actor, action, operationId, originalDeadline(), workflow);
+        }
+    }
+
+    /** The original non-secret storage-profile definition action on its already selected driver. */
+    public static StorageProfileDefinition storageProfileDefinition(
+            MetadataWriteSchema schema, SourceCoordinatorActor actor, StorageProfileAction action,
+            ByteString operationId, Instant originalDeadline) {
+        if (!STORAGE_PROFILE_DEFINITION.equals(schema)) {
+            throw new IllegalArgumentException("Unsupported storage profile definition write schema");
+        }
+        return new StorageProfileDefinition(schema, actor, action, operationId, originalDeadline);
+    }
+
+    public static final class StorageProfileDefinition
+            extends MetadataConfirmedWriteRequest<MutationOutcome<StorageProfileSnapshot>, RuntimeException> {
+        private final SourceCoordinatorActor actor;
+        private final StorageProfileAction action;
+        private final ByteString operationId;
+
+        private StorageProfileDefinition(MetadataWriteSchema schema, SourceCoordinatorActor actor,
+                StorageProfileAction action, ByteString operationId, Instant originalDeadline) {
+            super(schema, originalDeadline);
+            this.actor = actor;
+            this.action = action;
+            this.operationId = operationId;
+        }
+
+        MutationOutcome<StorageProfileSnapshot> mutateOn(FileRegistryAuthorityClient selected,
+                MetaCallDeadline workflow) {
+            return selected.mutateStorageProfile(actor, action, operationId, originalDeadline(), workflow);
         }
     }
 }

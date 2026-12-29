@@ -5,6 +5,7 @@ import org.pangrova.file.api.profile.StorageProfileRevision;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.file.api.profile.CurrentStorageProfile;
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.metastore.api.MetadataWriteSchema;
 
 import java.util.List;
 import java.util.Optional;
@@ -17,6 +18,8 @@ import java.util.Optional;
  */
 @Experimental
 public interface StorageProfileRegistry extends CurrentStorageProfile {
+
+    MetadataWriteSchema WRITE_SCHEMA = new MetadataWriteSchema("storage-profile", "definition", 1);
 
     /** Atomically creates a name if absent; never overwrites an existing definition. */
     boolean createIfAbsent(StorageProfile profile);

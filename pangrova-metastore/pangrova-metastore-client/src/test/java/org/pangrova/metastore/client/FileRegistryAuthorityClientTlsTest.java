@@ -186,9 +186,10 @@ final class FileRegistryAuthorityClientTlsTest {
                     "123456789012", "path-style-access", "false"));
             var deadline = Instant.now().plusSeconds(60);
             f.service.transportFailure = serverCancelled ? Status.CANCELLED : Status.DEADLINE_EXCEEDED;
-            var applied = assertInstanceOf(Applied.class, client.mutateStorageProfile(ACTOR,
-                    new CreateIfAbsent(profile), SourceFileRegistryIntentCodec.newOperationId(),
-                    deadline, workflow(deadline)));
+            var command = MetadataConfirmedWriteRequest.storageProfileDefinition(
+                    new MetadataWriteSchema("storage-profile", "definition", 1), ACTOR,
+                    new CreateIfAbsent(profile), SourceFileRegistryIntentCodec.newOperationId(), deadline);
+            var applied = assertInstanceOf(Applied.class, client.mutateStorageProfile(command, workflow(deadline)));
             assertEquals(PROFILE_INCARNATION,
                     assertInstanceOf(StorageProfileSnapshot.class, applied.value()).incarnationId());
             assertEquals(1, f.service.mutations.get());
@@ -517,8 +518,10 @@ final class FileRegistryAuthorityClientTlsTest {
                     "123456789012", "path-style-access", "false"));
             @SuppressWarnings("unchecked")
             Applied<StorageProfileSnapshot> stored = (Applied<StorageProfileSnapshot>) assertInstanceOf(
-                    Applied.class, client.mutateStorageProfile(ACTOR, new CreateIfAbsent(profile),
-                            SourceFileRegistryIntentCodec.newOperationId(), deadline, workflow(deadline)));
+                    Applied.class, client.mutateStorageProfile(MetadataConfirmedWriteRequest.storageProfileDefinition(
+                            new MetadataWriteSchema("storage-profile", "definition", 1), ACTOR,
+                            new CreateIfAbsent(profile), SourceFileRegistryIntentCodec.newOperationId(), deadline),
+                            workflow(deadline)));
             assertTrue(stored.changed());
             StorageProfileSnapshot snapshot = stored.value();
             assertEquals("media", snapshot.name());
