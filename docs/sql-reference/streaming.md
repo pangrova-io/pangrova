@@ -13,10 +13,10 @@ Stream syntax and dynamic-table syntax have different maturity boundaries.
 |---|---|
 | Stream DDL | Enabled on QUERY with streaming and an authenticated MetaServer SQL session |
 | CDC ingestion | Saving a stream definition does not yet activate end-to-end ingestion through MetaServer |
-| Continuous-query refresh | `CREATE CONTINUOUS QUERY ... REFRESH EVERY <interval>` creates a durable Dynamic Table whose full refresh is driven by the materialization schedule |
-| Dynamic-table DDL and lifecycle | Create/alter/drop/show/describe handlers are served by the unified materialization kernel when durable metadata publication is configured; refreshes execute Native CTAS and publish immutable generations |
-| Materialized-view DDL and lifecycle | The same kernel serves create/alter/refresh/drop/show/describe; published views are eligible for transparent query rewrite |
-| Materialization observability | `SHOW MATERIALIZATIONS`, refresh history, dependencies, and GC history project the durable kernel read model per tenant |
+| Continuous-query refresh | On MetaServer, an accepted declaration records the target lag. It does not start a scheduled refresh. |
+| Dynamic tables and materialized views | MetaServer supports declarations, status, suspend/resume and non-cascading drop. A successful new declaration is pending its first refresh, not a published result. |
+| Manual materialized-view refresh | `REFRESH MATERIALIZED VIEW` is unavailable on MetaServer; it does not reserve an attempt. |
+| Materialization observability | `SHOW MATERIALIZATIONS` reads declaration status. Refresh history, dependencies and GC history are not available in MetaServer SQL. See [Materialization observability](#materialization-observability). |
 
 Catalog publication and source offsets are not committed atomically. Do not infer
 exactly-once or effectively-once behavior, complete refresh, or failure recovery from
@@ -663,8 +663,10 @@ progress. Java `catalogMetadata().describeStream(name, timeout)` and Python
 
 ## Dynamic Table
 
-**Status: Dynamic Table DDL and refresh are served by the unified materialization
-kernel when durable metadata publication is configured.** Every published
+**MetaServer:** An accepted new declaration is pending its initial refresh.
+For current SQL availability, see [Current execution status](#current-execution-status).
+The refresh and scheduling examples below describe the materialization kernel contract,
+not an end-to-end execution path on MetaServer. Every published
 generation is immutable; refresh reserves a durable attempt, executes through
 the Native execution path, and publishes through the kernel head. Names must be
 unquoted `catalog.schema.table` identifiers. `CREATE ... WAREHOUSE` and
@@ -686,8 +688,9 @@ AS SELECT * FROM catalog.schema.orders WHERE status = 'ACTIVE';
 ```
 
 A continuous query is created as a Dynamic Table whose target lag is the
-`REFRESH EVERY` interval. Creation bootstraps a full generation; the durable
-materialization scheduler claims it when due. After a successful scheduled
+`REFRESH EVERY` interval. On MetaServer this records a supported declaration;
+it does not start the scheduler or publish a generation. In the kernel's full
+refresh lifecycle, creation bootstraps a generation and the scheduler claims it when due. After a successful scheduled
 refresh, the next deadline is its durable publication time plus the interval.
 This is a scheduling target, not a guaranteed execution interval. The default
 remains `FULL`. A single replay-safe current Iceberg projection/filter on an official
@@ -713,7 +716,9 @@ alone never implies eligible event-time progress.
 
 ### CREATE DYNAMIC TABLE
 
-`TARGET_LAG` is optional. Omitting it creates a manual object: the kernel
+`TARGET_LAG` is optional. On MetaServer, a positive lag alone leaves the
+schedule suspended with no next due time. In the kernel scheduling contract,
+omitting it creates a manual object: the kernel
 persists a disabled schedule and only `REFRESH` (or
 `ALTER ... REFRESH`) advances the published head. A positive lag such as
 `'15 minutes'` creates a durable active schedule; `PT0S` is rejected because a
@@ -990,8 +995,9 @@ DESCRIBE DYNAMIC TABLE prod.analytics.daily_revenue_summary;
 
 ## Materialized View
 
-**Status: Materialized View DDL, refresh, and transparent query rewrite are
-served by the unified materialization kernel.** A materialized view is a kernel
+**MetaServer:** Declaring a view does not publish a generation, enable rewrite
+for that declaration, or make manual refresh available. The lifecycle below
+describes the kernel contract. A materialized view is a kernel
 object with the same durable guarantees as a dynamic table: reserved attempts,
 immutable published generations, reader pins, and fenced GC. The difference is
 the optimization contract, not the storage path: a published view is eligible
@@ -1016,7 +1022,8 @@ WHERE status = 'completed'
 GROUP BY CAST(order_date AS DATE);
 ```
 
-`CREATE` publishes the first generation. `TARGET_LAG`, `REFRESH_MODE`, and
+In the full refresh lifecycle, `CREATE` publishes the first generation; on
+MetaServer it records the supported declaration only. `TARGET_LAG`, `REFRESH_MODE`, and
 `INCREMENTAL_STRATEGY` follow the dynamic-table contract: omitting `TARGET_LAG`
 means manual refresh, `SNAPSHOT`/`FULL` recomputes the full definition,
 `AUTO`/`INCREMENTAL` requires a proven incremental change set and fails closed
@@ -1032,8 +1039,9 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS prod.analytics.daily_revenue_mv
 AS SELECT ...;
 ```
 
-`OR REPLACE` stores a new definition revision and immediately forces a full
-refresh. The previous published generation stays readable until the replacement
+MetaServer rejects `OR REPLACE` with `MATERIALIZATION-0007`. In the full
+replacement lifecycle, `OR REPLACE` stores a new definition revision and forces
+a full refresh. The previous published generation stays readable until the replacement
 publishes, so a failed replacement never exposes partial data; retrying the same
 command resumes the pending publication. A replacement reserved while
 the object is suspended keeps the new published generation suspended; only an
@@ -1075,7 +1083,8 @@ REPLACE`, which records a new revision and publishes it atomically.
 REFRESH MATERIALIZED VIEW prod.analytics.daily_revenue_mv;
 ```
 
-Equivalent to `ALTER ... REFRESH`; both reserve a manual attempt.
+The kernel contract is equivalent to `ALTER ... REFRESH`. Neither spelling
+reserves an attempt on MetaServer; both return `MATERIALIZATION-0007`.
 
 ### DROP MATERIALIZED VIEW
 
@@ -1108,9 +1117,15 @@ DESCRIBE MATERIALIZED VIEW prod.analytics.daily_revenue_mv;
 
 ## Materialization Observability
 
-These read-only surfaces project the durable kernel state for both dynamic
-tables and materialized views. Every statement is tenant-scoped and served from
-metadata; no physical generation is opened and no definition is recompiled.
+Use `SHOW MATERIALIZATIONS` to inspect visible declarations. A row can exist
+before the first publication; it does not establish that a refresh ran.
+A successful empty status result is different from a failed history request.
+
+The three history and dependency statements below are recognized by the SQL
+parser, but the MetaServer Coordinator returns `MATERIALIZATION-0007`
+(capability unavailable) for all three, with or without `FOR`. The columns
+document the kernel contracts; no history or dependency rows are returned
+by these statements on MetaServer.
 
 ```sql
 SHOW MATERIALIZATIONS;
@@ -1168,7 +1183,9 @@ by themselves establish that source snapshots are current. Schedule
 come from creation or a manual refresh.
 
 Listings do not open every source: they report `NOT_OBSERVED` with a null
-observation time. An explicit `DESCRIBE DYNAMIC TABLE` or
+observation time. MetaServer uses this same projection for `DESCRIBE`: it
+does not sample the source. With source observation implemented, an explicit
+`DESCRIBE DYNAMIC TABLE` or
 `DESCRIBE MATERIALIZED VIEW` can report `CURRENT` (the original exact
 published source is still the current selected source) or `CHANGED` (a
 different exact current source was observed with the same definition, schema
@@ -1187,7 +1204,12 @@ value. This status does not enable a new incremental execution strategy or
 relax the existing Native execution gates.
 
 
-The four commands require materialization authorization to be configured. Listings show objects the current principal can read. A dependency is visible when the principal can read both endpoints. A scoped request checks access to the named object before reading its history. Refresh and GC history examine the most recent 1000 rows per tenant or scoped object and return the visible rows from that window.
+The read-model contract requires materialization authorization. Listings show
+objects the current principal can read. A dependency is visible only when the
+principal can read both endpoints. A scoped request checks access to the named
+object before reading its history. The kernel's refresh and GC history window
+covers the most recent 1000 rows per tenant or scoped object, filtered for
+visibility. This is not a history capability of the current MetaServer SQL path.
 
 ## Downstream Refresh
 
