@@ -345,6 +345,99 @@ fn logical_batch_preserves_missing_slots_shares_hits_and_rejects_partial_results
 }
 
 #[test]
+fn indexed_batch_keeps_each_business_row_and_exact_read_cost_after_reopen() {
+    let name = "semantic-indexed-batch-reopen";
+    let (root, db, bounds) = source_test_db(name);
+    let v = semantic_version();
+    let mut seed = AtomicBatch::new(bounds);
+    {
+        let pinned = db.read_view().unwrap();
+        create(&mut selected(&pinned), &v, &mut seed);
+    }
+    assert_eq!(db.commit(seed).unwrap(), CommitOutcome::Applied);
+    drop(db);
+
+    let path = meta_storage::GroupDirectory::new(&root, std::ffi::OsStr::new("db")).unwrap();
+    let fixture = meta_storage::StorageIdentity::new(
+        format!("test-source-{name}").as_bytes(),
+        b"test-format",
+        128,
+    )
+    .unwrap();
+    let db = meta_storage::GroupDb::open_existing(&path, &fixture, bounds).unwrap();
+    {
+        let pinned = db.read_view().unwrap();
+        let digest_key = semantic_digest_key(2, &v.id, &v.definition_sha256).unwrap();
+        let primary_key = semantic_version_key(2, &v.id, v.version).unwrap();
+        let missing = semantic_publication_key(2, &v.id).unwrap();
+        let keys = vec![
+            missing.clone(),
+            digest_key.clone(),
+            primary_key,
+            digest_key.clone(),
+            missing,
+        ];
+        let requests = || {
+            [9_u8, 7, 8, 6, 5]
+                .into_iter()
+                .zip(keys.iter().cloned())
+                .collect::<Vec<_>>()
+        };
+
+        let mut baseline = selected(&pinned);
+        let old = baseline
+            .table_batch::<SemanticCell>(keys.clone())
+            .unwrap()
+            .unwrap();
+        let mut indexed = selected(&pinned);
+        let paired = indexed
+            .table_index_batch::<SemanticCell, _>(requests())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            paired.iter().map(|(row, _)| *row).collect::<Vec<_>>(),
+            vec![9, 7, 8, 6, 5]
+        );
+        assert!(paired[0].1.is_none() && paired[4].1.is_none());
+        assert!(std::rc::Rc::ptr_eq(
+            paired[1].1.as_ref().unwrap(),
+            paired[3].1.as_ref().unwrap()
+        ));
+        let Some((at, SemanticCell::Digest(digest))) = paired[1].1.as_deref() else {
+            panic!("persisted digest index missing");
+        };
+        assert_eq!(*at, 6);
+        digest.require_version(&v).unwrap();
+        let Some((at, SemanticCell::Version(primary))) = paired[2].1.as_deref() else {
+            panic!("persisted primary record missing");
+        };
+        assert_eq!(*at, 6);
+        assert_eq!(primary.as_ref(), &v);
+        assert_eq!(old.len(), paired.len());
+        assert_eq!(baseline.raw.len(), indexed.raw.len());
+        assert_eq!(baseline.bytes, indexed.bytes);
+        assert_eq!(indexed.raw.len(), 3);
+
+        assert!(indexed
+            .table_index_batch::<SemanticCell, _>(vec![
+                (0_u8, digest_key);
+                crate::source::SOURCE_PAGE_RECORDS + 1
+            ])
+            .is_err());
+        assert_eq!(indexed.bytes, baseline.bytes);
+        let mut constrained = selected(&pinned);
+        constrained.max_bytes = baseline.bytes - 1;
+        assert!(constrained
+            .table_index_batch::<SemanticCell, _>(requests())
+            .unwrap()
+            .is_none());
+        assert!(constrained.exhausted);
+    }
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn logical_plan_checks_whole_preimage_before_returning_index_deletes() {
     use crate::source::Change;
     let (root, db, bounds) = source_test_db("semantic-preimage");

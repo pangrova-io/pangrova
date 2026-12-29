@@ -79,21 +79,19 @@ fn statuses(
     let mut publication = None;
     let complete = selected.table_range::<SemanticCell>(&prefix, limit, |selected, page| {
         let mut versions = Vec::with_capacity(page.rows.len());
-        let mut keys = Vec::with_capacity(page.rows.len());
         for (at, cell) in page.rows {
             let SemanticCell::Version(version) = cell else {
                 return Err(err("expected a Semantic View version in the ordered scan"));
             };
-            keys.push(
+            let key =
                 semantic_digest_key(selected.generation, &version.id, &version.definition_sha256)
-                    .map_err(err)?,
-            );
-            versions.push((at, version));
+                    .map_err(err)?;
+            versions.push(((at, version), key));
         }
-        let Some(indexes) = selected.table_batch::<SemanticCell>(keys)? else {
+        let Some(indexes) = selected.table_index_batch::<SemanticCell, _>(versions)? else {
             return Ok(());
         };
-        for ((at, version), index) in versions.into_iter().zip(indexes) {
+        for ((at, version), index) in indexes {
             let Some((revision, SemanticCell::Digest(digest))) = index.as_deref() else {
                 return Err(err("Semantic View scan lost a digest index"));
             };
