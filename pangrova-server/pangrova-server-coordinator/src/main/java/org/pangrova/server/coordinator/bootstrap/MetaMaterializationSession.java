@@ -5,9 +5,8 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.materialization.MaterializationDeclarations;
-import org.pangrova.coordinator.materialization.MaterializationDeclarations.Definition;
-import org.pangrova.coordinator.materialization.MaterializationDeclarations.Generation;
-import org.pangrova.coordinator.materialization.MaterializationDeclarations.Status;
+import org.pangrova.materialization.api.domain.MaterializationDeclaration.Generation;
+import org.pangrova.materialization.api.domain.MaterializationDeclaration.Status;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.QualifiedName;
 import org.pangrova.materialization.api.domain.TenantId;
@@ -122,12 +121,14 @@ final class MetaMaterializationSession {
 
     private record Original(int version, Identity identity, String sql, List<String> groups,
             long lagMillis, RefreshMode mode, IncrementalStrategy strategy) {
-        Definition definition() {
+        Status status(long epoch, boolean suspended, Instant created, Instant updated,
+                Optional<Generation> published) {
             var name = identity.name();
             var id = new MaterializationId(new TenantId(identity.tenant()),
                     new QualifiedName(List.of(name.catalog(), name.schema(), name.table())));
-            return new Definition(id, identity.dynamic(), identity.incarnation(), identity.principal(),
-                    Duration.ofMillis(lagMillis), Optional.ofNullable(mode), Optional.ofNullable(strategy));
+            return MaterializationDeclarations.status(id, identity.dynamic(), identity.incarnation(),
+                    identity.principal(), Duration.ofMillis(lagMillis), Optional.ofNullable(mode),
+                    Optional.ofNullable(strategy), epoch, suspended, created, updated, published);
         }
     }
 
@@ -160,7 +161,7 @@ final class MetaMaterializationSession {
     private Status read(Declaration row) {
         var original = original(row);
         var published = row.active().map(active -> new Generation(active.id(), active.publishedAt()));
-        return original.definition().status(row.epoch(), row.suspended(), row.created(), row.updated(), published);
+        return original.status(row.epoch(), row.suspended(), row.created(), row.updated(), published);
     }
 
     private Original original(Declaration row) {
@@ -278,7 +279,7 @@ final class MetaMaterializationSession {
                 context.session().userIdentity().groups().stream().sorted().toList(), lag.toMillis(),
                 mode.orElse(null), strategy.orElse(null));
         if (!Duration.ofMillis(original.lagMillis()).equals(lag)) throw unavailable();
-        original.definition().status(0, false, Instant.EPOCH, Instant.EPOCH, Optional.empty());
+        original.status(0, false, Instant.EPOCH, Instant.EPOCH, Optional.empty());
         define(original);
         return result(id, "declared, pending initial refresh");
     }
