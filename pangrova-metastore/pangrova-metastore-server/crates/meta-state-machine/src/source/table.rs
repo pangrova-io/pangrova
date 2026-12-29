@@ -167,7 +167,6 @@ impl Selected<'_, '_> {
 
 /// One bounded set of aligned lookups. Repeated inputs share the decoded record.
 type TableHit<C> = Option<std::rc::Rc<(u64, C)>>;
-pub(super) type TableHits<C> = Vec<TableHit<C>>;
 pub(super) type TableIndexHits<C, R> = Vec<(R, TableHit<C>)>;
 
 pub(super) struct TablePage<C> {
@@ -175,29 +174,14 @@ pub(super) struct TablePage<C> {
 }
 
 impl Selected<'_, '_> {
-    /// Preserve missing positions. An exhausted view yields no usable batch at all.
-    pub(super) fn table_batch<C: TableCell>(
-        &mut self,
-        keys: Vec<Vec<u8>>,
-    ) -> io::Result<Option<TableHits<C>>> {
-        self.table_batch_with::<C, _, _>(keys.into_iter().map(|key| ((), key)), |(), hit| hit)
-    }
-
     /// Keep each already selected business row paired with its index lookup.
     /// Domain-specific association, revision and visibility checks remain
     /// with the caller; neither absent hits nor input rows may be dropped.
+    /// An exhausted view yields no usable batch at all.
     pub(super) fn table_index_batch<C: TableCell, R>(
         &mut self,
         requests: Vec<(R, Vec<u8>)>,
     ) -> io::Result<Option<TableIndexHits<C, R>>> {
-        self.table_batch_with::<C, _, _>(requests.into_iter(), |row, hit| (row, hit))
-    }
-
-    fn table_batch_with<C: TableCell, R, H>(
-        &mut self,
-        requests: impl ExactSizeIterator<Item = (R, Vec<u8>)>,
-        mut associate: impl FnMut(R, TableHit<C>) -> H,
-    ) -> io::Result<Option<Vec<H>>> {
         use std::collections::btree_map::Entry;
         if requests.len() > super::SOURCE_PAGE_RECORDS {
             return Err(err("logical key batch exceeds one page"));
@@ -215,7 +199,7 @@ impl Selected<'_, '_> {
                     entry.insert(hit.map(std::rc::Rc::new))
                 }
             };
-            hits.push(associate(row, hit.clone()));
+            hits.push((row, hit.clone()));
         }
         Ok((!self.exhausted).then_some(hits))
     }

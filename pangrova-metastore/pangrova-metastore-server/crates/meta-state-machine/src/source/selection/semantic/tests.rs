@@ -317,25 +317,30 @@ fn logical_batch_preserves_missing_slots_shares_hits_and_rejects_partial_results
         let mut cut = selected(&pinned);
         let keys = vec![missing.clone(), key.clone(), key.clone(), missing];
         let hits = cut
-            .table_batch::<SemanticCell>(keys.clone())
+            .table_index_batch::<SemanticCell, _>(
+                keys.iter().cloned().map(|key| ((), key)).collect(),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(hits.len(), 4);
-        assert!(hits[0].is_none() && hits[3].is_none());
+        assert!(hits[0].1.is_none() && hits[3].1.is_none());
         assert!(std::rc::Rc::ptr_eq(
-            hits[1].as_ref().unwrap(),
-            hits[2].as_ref().unwrap()
+            hits[1].1.as_ref().unwrap(),
+            hits[2].1.as_ref().unwrap()
         ));
         assert_eq!(cut.raw.len(), 2);
         let charged = cut.bytes;
         assert!(cut
-            .table_batch::<SemanticCell>(vec![key; crate::source::SOURCE_PAGE_RECORDS + 1])
+            .table_index_batch::<SemanticCell, _>(vec![
+                ((), key);
+                crate::source::SOURCE_PAGE_RECORDS + 1
+            ])
             .is_err());
         assert_eq!(cut.bytes, charged);
         let mut constrained = selected(&pinned);
         constrained.max_bytes = charged - 1;
         assert!(constrained
-            .table_batch::<SemanticCell>(keys)
+            .table_index_batch::<SemanticCell, _>(keys.into_iter().map(|key| ((), key)).collect())
             .unwrap()
             .is_none());
         assert!(constrained.exhausted);
@@ -385,10 +390,10 @@ fn indexed_batch_keeps_each_business_row_and_exact_read_cost_after_reopen() {
         };
 
         let mut baseline = selected(&pinned);
-        let old = baseline
-            .table_batch::<SemanticCell>(keys.clone())
-            .unwrap()
-            .unwrap();
+        let points = keys
+            .iter()
+            .map(|key| baseline.table_cell::<SemanticCell>(key.clone()).unwrap())
+            .collect::<Vec<_>>();
         let mut indexed = selected(&pinned);
         let paired = indexed
             .table_index_batch::<SemanticCell, _>(requests())
@@ -413,7 +418,10 @@ fn indexed_batch_keeps_each_business_row_and_exact_read_cost_after_reopen() {
         };
         assert_eq!(*at, 6);
         assert_eq!(primary.as_ref(), &v);
-        assert_eq!(old.len(), paired.len());
+        assert_eq!(points.len(), paired.len());
+        for (point, (_, hit)) in points.iter().zip(&paired) {
+            assert_eq!(point.as_ref(), hit.as_deref());
+        }
         assert_eq!(baseline.raw.len(), indexed.raw.len());
         assert_eq!(baseline.bytes, indexed.bytes);
         assert_eq!(indexed.raw.len(), 3);
