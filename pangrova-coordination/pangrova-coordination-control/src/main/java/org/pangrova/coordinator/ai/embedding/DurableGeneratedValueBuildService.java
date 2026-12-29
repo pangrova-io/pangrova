@@ -248,26 +248,63 @@ public final class DurableGeneratedValueBuildService {
     private void requireExecutable(GeneratedColumnSet definitions, UserIdentity user, boolean oss) {
         GeneratedColumnMetadataCodec.validate(definitions);
         for (GeneratedColumnDefinition definition : definitions.getDefinitionsList()) {
-            validateDefinitionCapability(definition);
-            OperatorBinding model = AiInvocationOperatorBinder.bindTemplate(
-                    new org.pangrova.planner.api.invocation.AiInvocationPlanHint(
-                            GeneratedValueGenerationPlanBuilder.MODEL_INVOCATION_ID, "AI_EMBED",
-                            definition.getLogicalModelName(),
-                            org.pangrova.planner.api.enums.AiInvocationOperation.EMBEDDING, false),
-                    workerSelector, user);
-            requireModelDimension(definition, model);
-            OperatorBinding sink = OperatorBinding.newBuilder()
-                    .setPlanNodeId(GeneratedValueGenerationPlanBuilder.ARTIFACT_PLAN_NODE_ID)
-                    .setCapability(BuiltInCapabilityCatalog.generatedValuesArtifactBuildPlanRef())
-                    .setOutputArtifact(ArtifactWriteBinding.newBuilder()
-                            .setFormat(BuiltInCapabilityCatalog.generatedValuesArtifactFormat()))
-                    .build();
+            var pair = materializer(definition, workerSelector, user);
             if (oss) {
-                requireOriginalOssWorker(model, sink, tenantId(user));
+                requireOriginalOssWorker(pair.model(), pair.sink(), tenantId(user));
             } else {
-                ensureExecutableTogether(model, sink, tenantId(user));
+                ensureExecutableTogether(pair.model(), pair.sink(), tenantId(user));
             }
         }
+    }
+
+    /** The Meta commit atomically owns the ASYNC work. Check the same Native pair before allocation. */
+    public static void requireManagedExecutable(GeneratedColumnSet definitions, UserIdentity principal,
+            WorkerSelector workers,
+            List<org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot> selected) {
+        GeneratedColumnMetadataCodec.validate(definitions);
+        var models = selected.stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                item -> item.logicalName(), java.util.function.Function.identity()));
+        if (models.isEmpty() || !models.keySet().equals(definitions.getDefinitionsList().stream()
+                .map(GeneratedColumnDefinition::getLogicalModelName).collect(java.util.stream.Collectors.toSet()))) {
+            throw new SecurityException("Incomplete generated model selection");
+        }
+        for (var definition : definitions.getDefinitionsList()) {
+            if (definition.getExecutionMode() != org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_ASYNC) {
+                throw new IllegalArgumentException("Expected a managed ASYNC declaration");
+            }
+            var pair = materializer(definition, workers, principal);
+            var original = models.get(definition.getLogicalModelName());
+            var actual = pair.model().getModel().getModel();
+            if (!original.logicalName().equals(actual.getId())
+                    || !original.deploymentVersion().equals(actual.getVersion())
+                    || !original.signature().equals(java.util.HexFormat.of().formatHex(
+                            actual.getSignatureSha256().toByteArray()))) {
+                throw new SecurityException("Native deployment differs from the selected model revision");
+            }
+            var bindings = List.of(pair.model(), pair.sink());
+            requireJointWorker(workers.selectForBindings(tenantId(principal), List.of(), bindings), bindings);
+        }
+    }
+
+    private record Materializer(OperatorBinding model, OperatorBinding sink) {}
+
+    private static Materializer materializer(GeneratedColumnDefinition definition,
+            WorkerSelector workerSelector, UserIdentity user) {
+        validateDefinitionCapability(definition);
+        OperatorBinding model = AiInvocationOperatorBinder.bindTemplate(
+                new org.pangrova.planner.api.invocation.AiInvocationPlanHint(
+                        GeneratedValueGenerationPlanBuilder.MODEL_INVOCATION_ID, "AI_EMBED",
+                        definition.getLogicalModelName(),
+                        org.pangrova.planner.api.enums.AiInvocationOperation.EMBEDDING, false),
+                workerSelector, user);
+        requireModelDimension(definition, model);
+        OperatorBinding sink = OperatorBinding.newBuilder()
+                .setPlanNodeId(GeneratedValueGenerationPlanBuilder.ARTIFACT_PLAN_NODE_ID)
+                .setCapability(BuiltInCapabilityCatalog.generatedValuesArtifactBuildPlanRef())
+                .setOutputArtifact(ArtifactWriteBinding.newBuilder()
+                        .setFormat(BuiltInCapabilityCatalog.generatedValuesArtifactFormat()))
+                .build();
+        return new Materializer(model, sink);
     }
 
     /** All synchronous target models must be executable together on the accepted Native release inventory. */
@@ -552,6 +589,11 @@ public final class DurableGeneratedValueBuildService {
                 enrolled.matchesCandidate(tenantId, worker)
                         && WorkerCapabilityMatcher.supports(worker.capabilityInventory(), bindings))
                 : workerSelector.selectForBindings(tenantId, List.of(), bindings);
+        requireJointWorker(selected, bindings);
+    }
+
+    private static void requireJointWorker(org.pangrova.coordinator.worker.WorkerInfo selected,
+            List<OperatorBinding> bindings) {
         if (selected == null || !WorkerCapabilityMatcher.supports(selected.capabilityInventory(), bindings)) {
             throw new PangrovaException(
                     PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,

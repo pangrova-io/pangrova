@@ -1083,6 +1083,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 cell @ (SourceCell::ManagedIcebergNamespace(_)
                 | SourceCell::ManagedIcebergTable(_)
                 | SourceCell::ModelReference(_)
+                | SourceCell::GeneratedWork(_)
                 | SourceCell::IcebergUuid(_)
                 | SourceCell::IcebergRoot(_)),
             ) => self.check_iceberg(record.revision, cell)?,

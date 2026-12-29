@@ -20,6 +20,11 @@ import java.util.Set;
 public interface ManagedInsertAuthority {
     ConnectorMetadata metadata(QuerySession session, ConnectorSession connector, QualifiedTableName target);
 
+    /** Verify the selected declaration, exact model deployments and Native artifact writer together. */
+    void requireGeneratedPreflight(QuerySession session, ConnectorSession connector, QualifiedTableName target,
+            org.pangrova.protocol.v2.GeneratedColumnSet definitions,
+            org.pangrova.security.api.identity.UserIdentity principal);
+
     Approval select(QuerySession session, ConnectorSession connector,
             QualifiedTableName target, WritePolicyObservation observation);
 
@@ -44,12 +49,40 @@ public interface ManagedInsertAuthority {
                 || observation.synchronousInsert().isPresent()) {
             throw new SecurityException("Managed INSERT requires one exact target and no source reads");
         }
+        return receipt(target, declaration, models, source);
+    }
+
+    private static WriteAuthorizationReceipt receipt(QualifiedTableName target,
+            org.pangrova.connector.api.commit.WriteDeclarationSnapshot declaration,
+            List<DeferredAuthorizationScope.ModelSnapshot> models,
+            Optional<DeferredAuthorizationScope.TablePermission> source) {
         var grant = new DeferredAuthorizationScope.TablePermission(target, Set.of(), Privilege.INSERT,
                 AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty());
         var permissions = source.map(read -> List.of(grant, read)).orElse(List.of(grant));
         var scope = new DeferredAuthorizationScope(permissions,
                 Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, models)));
         return DeferredAuthorizationScopeCodec.encodeWriteReceipt(scope);
+    }
+
+    /** Bind a full refresh to its sole, unmasked, exact source and the frozen output field roster. */
+    static WriteAuthorizationReceipt authorizeRefresh(QualifiedTableName target, QualifiedTableName source,
+            Set<String> fields, WritePolicyObservation observation) {
+        var declaration = observation.declaration();
+        if (!observation.writePrivileges().equals(Set.of(Privilege.INSERT)) || !target.equals(declaration.table())
+                || observation.reads().size() != 1 || declaration.hasGeneratedColumns()
+                || observation.synchronousInsert().isPresent() || !source.catalog().equals(target.catalog())
+                || source.equals(target)) {
+            throw new SecurityException("Missing original refresh read or write declaration");
+        }
+        var read = observation.reads().get(0);
+        if (!source.equals(read.table()) || read.privilege() != Privilege.SELECT
+                || read.readMode() != AuthorizedReadMode.SECURITY_TRANSFORMED || !fields.equals(read.columns())
+                || read.observedPolicy().rowFilter().isPresent()
+                || !fields.equals(read.observedPolicy().columnMasks().keySet())
+                || read.observedPolicy().columnMasks().values().stream().anyMatch(Optional::isPresent)) {
+            throw new SecurityException("Changed materialization source or column policy");
+        }
+        return receipt(target, declaration, List.of(), Optional.of(read));
     }
 
     /** Use the canonical receipt digest that the execution and commit authorities both retain. */

@@ -11,6 +11,9 @@ import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.coordinator.query.execution.WritePolicyObservation;
 import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
+import org.pangrova.materialization.api.domain.InternalNamespace;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.protocol.catalog.MaterializationTaskContract;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 import org.pangrova.metastore.client.IcebergInputReader;
 import org.pangrova.metastore.client.IcebergInputReader.Input;
@@ -39,11 +42,13 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 
-/** A literal INSERT borrows one exact catalog through the original query owner. */
+/** Each managed writer borrows one exact catalog through its original query owner. */
 record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
         SecretResolver secrets, Optional<Path> pluginDirectory,
         Optional<IcebergOriginalSdkWriteDeployment> privateRole,
-        Optional<PaimonOriginalSdkWriteDeployment> paimonRole) implements ManagedInsertAuthority {
+        Optional<PaimonOriginalSdkWriteDeployment> paimonRole,
+        java.util.function.Supplier<org.pangrova.coordinator.scheduler.placement.WorkerSelector> workers)
+        implements ManagedInsertAuthority {
 
     record Original(Target target, Input input, SqlSessionAdmission admission, WriteAuthorizationReceipt authorization,
             String writeOutputSha256, String authorizationSha256) {}
@@ -64,19 +69,13 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         }, original -> {
             var issued = original.allocation();
             var selected = accepted(writes, issued.executionId(), writes.peekWriteState(issued.executionId()));
-            var input = selected.current();
-            var identity = new IcebergOriginalWriteParent.Identity(input.uuid(), input.table().location(),
-                    input.table().metadataLocation(), input.snapshot().snapshotId(), selected.lease().sequence,
-                    input.writeProof().orElseThrow());
-            var metadata = new CatalogObjectMembership.ExactReceipt(identity.metadataUri(),
-                    input.metadata(), input.metadataSha256());
-            return new IcebergOriginalWriteParent(identity, metadata);
+            return selected.parent();
         });
     }
 
-    private static Selected accepted(NativeWriteCommitTracker tracker, String queryId,
+    private static Authorized accepted(NativeWriteCommitTracker tracker, String queryId,
             NativeWriteCommitTracker.WriteCommitState state) {
-        if (state == null || !(tracker.managedApproval(queryId, state) instanceof Selected selected)
+        if (state == null || !(tracker.managedApproval(queryId, state) instanceof Authorized selected)
                 || !state.authorizationReceipt().equals(selected.receipt())
                 || !"INSERT".equals(state.allocationIntent().sqlWriteMode())
                 || state.copyFile() != null || state.cdcSource() != null) {
@@ -89,7 +88,9 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
 
     static Original requireOriginal(NativeWriteCommitTracker tracker, String queryId) {
         var state = tracker.peekWriteState(queryId);
-        var selected = accepted(tracker, queryId, state);
+        if (!(accepted(tracker, queryId, state) instanceof Selected selected)) {
+            throw new SecurityException("Literal INSERT has no authority over a refresh target");
+        }
         return new Original(selected.lease().target, selected.current(), selected.lease().admission, selected.receipt(),
                 Sha256Digests.sha256Hex(state.writeOutputBinding()),
                 ManagedInsertAuthority.authorizationSha256(selected.receipt()));
@@ -101,9 +102,32 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
     }
 
     @Override
+    public void requireGeneratedPreflight(QuerySession session, ConnectorSession connector, QualifiedTableName target,
+            org.pangrova.protocol.v2.GeneratedColumnSet definitions,
+            org.pangrova.security.api.identity.UserIdentity principal) {
+        var lease = borrow(session, connector, target);
+        if (!(lease instanceof Lease iceberg) || !principal.principal().equals(connector.getUser())
+                || !session.tenantId().equals(principal.attributes().get("tenant_id"))) {
+            throw new SecurityException("Missing managed generated INSERT authority");
+        }
+        var binding = iceberg.generated.orElseThrow(() -> new SecurityException("Missing model binding"));
+        var digest = org.pangrova.connector.api.commit.WriteDeclarationSnapshot
+                .generatedColumnsDigest(definitions.toByteArray());
+        if (!digest.equals(binding.columns().declaration())) {
+            throw new SecurityException("Generated INSERT declaration changed before preflight");
+        }
+        org.pangrova.coordinator.ai.embedding.DurableGeneratedValueBuildService.requireManagedExecutable(
+                definitions, principal, workers.get(), binding.models());
+    }
+
+    @Override
     public Approval select(QuerySession session, ConnectorSession connector,
             QualifiedTableName target, WritePolicyObservation observation) {
         var lease = borrow(session, connector, target);
+        if (lease instanceof RefreshLease refresh) {
+            return refresh.select(ManagedInsertAuthority.authorizeRefresh(target, refresh.seed.source(),
+                    refresh.fields, observation));
+        }
         if (lease instanceof Lease iceberg && iceberg.generated.isPresent()) {
             var selected = iceberg.generated.orElseThrow();
             if (!selected.columns().declaration().equals(observation.declaration().generatedColumnsSha256())) {
@@ -128,14 +152,14 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
     }
 
     static MetaIcebergOriginals requireStaging(Approval approval, String execution, String tableUuid) {
-        if (!(approval instanceof Selected selected) || !selected.lease().admission.queryId().equals(execution)
+        if (!(approval instanceof Authorized selected) || !selected.lease().admission.queryId().equals(execution)
                 || !selected.tableUuid().equals(tableUuid)) {
             throw new SecurityException("Rejected output does not belong to its original INSERT");
         }
         return selected.lease().originals();
     }
 
-    sealed interface StatementLease extends ConnectorMetadataLease permits Lease, MetaPaimonInsert {
+    sealed interface StatementLease extends ConnectorMetadataLease permits Writer, MetaPaimonInsert {
         void verify(SqlSessionAdmission session, QualifiedTableName table);
         Approval select(WriteAuthorizationReceipt receipt);
     }
@@ -163,7 +187,12 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         var catalog = access.catalog(name.catalog()).orElseThrow();
         projection.requireCurrent(access.tenant(), List.of(catalog));
         var descriptor = projection.getCatalogDescriptor(name.catalog()).filter(catalog::matches).orElseThrow();
-        if (MetaCatalogDeploymentProjection.managedPaimon(descriptor)) {
+        var refresh = CoordinatorMetaSqlSessionAdmission.refresh(admission);
+        if (refresh.isEmpty() && (InternalNamespace.isReservedSchema(name.schema())
+                || InternalNamespace.isReservedTable(name.table()))) {
+            throw new SecurityException("Missing refresh authority for private table");
+        }
+        if (refresh.isEmpty() && MetaCatalogDeploymentProjection.managedPaimon(descriptor)) {
             return MetaPaimonInsert.open(this, admission, connector, name, descriptor, access);
         }
         if (!MetaCatalogDeploymentProjection.managedIceberg(descriptor)) {
@@ -172,6 +201,12 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         privateRole.ifPresent(role -> role.requireQualified(descriptor, access.tenant()));
         var target = new Target(access.tenant(), connector.getUser(), access.revision(),
                 catalog.name(), catalog.incarnationId(), catalog.revision(), name.schema(), name.table());
+        if (refresh.isPresent()) {
+            var seed = MetaRefreshSeed.select(refresh.orElseThrow(), target);
+            var fields = seed.fields(descriptor.properties(), secrets, access);
+            return openConnector(access, descriptor, (handle, factory) -> new RefreshLease(admission, name, seed,
+                    fields, handle, handle.getMetadata(connector), factory));
+        }
         var data = access.runtime().managedIcebergCatalogAuthority().inputs().writeParent(target, Optional.empty(),
                 Optional.empty(), access.deadline(), access.workflow());
         if (!(data instanceof Input input) || input.writeProof().isEmpty()
@@ -200,6 +235,12 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         }
         var generated = input.snapshot().writePolicy().map(ignored ->
                 MetaGeneratedWrite.bind(properties, access, connector.getUser(), parent, name, input));
+        return openConnector(access, descriptor, (handle, factory) -> new Lease(admission, name, target,
+                input, sequence, generated, handle, handle.getMetadata(connector), factory));
+    }
+
+    private Writer openConnector(CoordinatorMetaCatalogAuthority.Access access, CatalogDescriptor descriptor,
+            java.util.function.BiFunction<ConnectorCatalogHandle, PluginConnectorHandleFactory, Writer> open) {
         access.requireLive();
         var factory = new PluginConnectorHandleFactory(getClass().getClassLoader(), secrets,
                 ignored -> Optional.empty(), ignored -> Optional.empty(), pluginDirectory,
@@ -208,8 +249,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         ConnectorCatalogHandle handle = null;
         try {
             handle = (ConnectorCatalogHandle) factory.create(descriptor);
-            return new Lease(admission, name, target, input, sequence, generated,
-                    handle, handle.getMetadata(connector), factory);
+            return open.apply(handle, factory);
         } catch (RuntimeException | Error failure) {
             try {
                 if (handle != null) handle.shutdown();
@@ -232,28 +272,21 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         return catalogs.insertAccess(user, binding.subject().tenant(), name.catalog(), name.schema());
     }
 
-    private final class Lease implements StatementLease {
-        private final SqlSessionAdmission admission;
-        private final QualifiedTableName name;
-        private final Target target;
-        private final Input input;
-        private final long sequence;
-        private final Optional<MetaGeneratedWrite> generated;
-        private final ConnectorCatalogHandle handle;
-        private final ConnectorMetadata metadata;
-        private final PluginConnectorHandleFactory factory;
+    private abstract sealed class Writer implements StatementLease permits Lease, RefreshLease {
+        final SqlSessionAdmission admission;
+        final QualifiedTableName name;
+        final Target target;
+        final ConnectorCatalogHandle handle;
+        final ConnectorMetadata metadata;
+        final PluginConnectorHandleFactory factory;
         private boolean closed;
         private boolean connectorClosed;
 
-        Lease(SqlSessionAdmission admission, QualifiedTableName name, Target target, Input input, long sequence,
-                Optional<MetaGeneratedWrite> generated,
-                ConnectorCatalogHandle handle, ConnectorMetadata metadata, PluginConnectorHandleFactory factory) {
+        Writer(SqlSessionAdmission admission, QualifiedTableName name, Target target, ConnectorCatalogHandle handle,
+                ConnectorMetadata metadata, PluginConnectorHandleFactory factory) {
             this.admission = admission;
             this.name = name;
             this.target = target;
-            this.input = input;
-            this.sequence = sequence;
-            this.generated = generated;
             this.handle = handle;
             this.metadata = metadata;
             this.factory = factory;
@@ -263,14 +296,13 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             if (session != admission || !table.equals(name)) {
                 throw new SecurityException("Managed INSERT lease changed");
             }
-            requireCurrent();
+            revalidate();
         }
 
-        @Override public Approval select(WriteAuthorizationReceipt receipt) {
-            return new Selected(this, receipt, input);
-        }
+        abstract void revalidate();
+        abstract MetaIcebergOriginals originals();
 
-        Input requireCurrent() {
+        CoordinatorMetaCatalogAuthority.Access currentAccess() {
             var access = authorize(admission, name);
             var catalog = access.catalog(name.catalog()).orElseThrow();
             projection.requireCurrent(access.tenant(), List.of(catalog));
@@ -278,6 +310,55 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
                 throw new SecurityException("Managed INSERT authorization changed");
             }
             privateRole.ifPresent(role -> role.requireQualified(handle.getDescriptor(), access.tenant()));
+            if (!target.incarnation().equals(catalog.incarnationId())
+                    || target.catalogRevision() != catalog.revision()) {
+                throw new SecurityException("Managed INSERT deployment changed");
+            }
+            return access;
+        }
+
+        void requireReceiptSize(long bytes) {
+            if (privateRole.isPresent() && bytes > privateRole.orElseThrow().spoolLimit()) {
+                throw new SecurityException("Worker exceeded the qualified Iceberg output bound");
+            }
+        }
+
+        @Override public ConnectorMetadata metadata() { return metadata; }
+
+        @Override
+        public synchronized void release() {
+            if (closed) return;
+            if (!connectorClosed) {
+                handle.shutdown();
+                connectorClosed = true;
+            }
+            factory.shutdown();
+            closed = true;
+        }
+    }
+
+    private final class Lease extends Writer {
+        private final Input input;
+        private final long sequence;
+        private final Optional<MetaGeneratedWrite> generated;
+
+        Lease(SqlSessionAdmission admission, QualifiedTableName name, Target target, Input input, long sequence,
+                Optional<MetaGeneratedWrite> generated,
+                ConnectorCatalogHandle handle, ConnectorMetadata metadata, PluginConnectorHandleFactory factory) {
+            super(admission, name, target, handle, metadata, factory);
+            this.input = input;
+            this.sequence = sequence;
+            this.generated = generated;
+        }
+
+        @Override void revalidate() { requireCurrent(); }
+
+        @Override public Approval select(WriteAuthorizationReceipt receipt) {
+            return new Selected(this, receipt, input);
+        }
+
+        Input requireCurrent() {
+            var access = currentAccess();
             var found = access.runtime().managedIcebergCatalogAuthority().inputs().writeParent(target,
                     Optional.of(input.uuid()), Optional.of(input.snapshot()),
                     access.deadline(), access.workflow());
@@ -304,37 +385,37 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
                             captured.receipt().sha256(), next.snapshot(), next.sequence()));
         }
 
-        void requireReceiptSize(long bytes) {
-            if (privateRole.isPresent() && bytes > privateRole.orElseThrow().spoolLimit()) {
-                throw new SecurityException("Worker exceeded the qualified Iceberg output bound");
-            }
-        }
-
-        MetaIcebergOriginals originals() {
+        @Override MetaIcebergOriginals originals() {
             var selected = requireCurrent();
-            var access = authorize(admission, name);
-            var catalog = access.catalog(name.catalog()).orElseThrow();
-            var descriptor = projection.getCatalogDescriptor(name.catalog()).filter(catalog::matches)
-                    .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow();
-            if (access.revision() != target.authorizationRevision()
-                    || !target.incarnation().equals(catalog.incarnationId())
-                    || target.catalogRevision() != catalog.revision()) {
-                throw new SecurityException("Rejected INSERT deployment was replaced");
-            }
-            return MetaIcebergOriginals.open(descriptor.properties(), secrets, access, selected);
+            var access = currentAccess();
+            return MetaIcebergOriginals.open(handle.getDescriptor().properties(), secrets, access, selected);
+        }
+    }
+
+    private final class RefreshLease extends Writer {
+        private final MetaRefreshSeed seed;
+        private final java.util.Set<String> fields;
+
+        RefreshLease(SqlSessionAdmission admission, QualifiedTableName name, MetaRefreshSeed seed,
+                java.util.Set<String> fields, ConnectorCatalogHandle handle, ConnectorMetadata metadata,
+                PluginConnectorHandleFactory factory) {
+            super(admission, name, seed.target(), handle, metadata, factory);
+            this.seed = seed;
+            this.fields = fields;
         }
 
-        @Override public ConnectorMetadata metadata() { return metadata; }
+        @Override void revalidate() {
+            seed.requireCurrent(currentAccess());
+        }
 
-        @Override
-        public synchronized void release() {
-            if (closed) return;
-            if (!connectorClosed) {
-                handle.shutdown();
-                connectorClosed = true;
-            }
-            factory.shutdown();
-            closed = true;
+        @Override public Approval select(WriteAuthorizationReceipt receipt) {
+            return new RefreshSelected(this, receipt);
+        }
+
+        @Override MetaIcebergOriginals originals() {
+            var access = currentAccess();
+            seed.requireCurrent(access);
+            return seed.originals(handle.getDescriptor().properties(), secrets, access);
         }
     }
 
@@ -353,17 +434,20 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         return current;
     }
 
-    private record Selected(Lease lease, WriteAuthorizationReceipt receipt, Input current) implements Approval {
-        @Override public ConnectorCatalogHandle catalog() { return lease.handle; }
-        @Override public ConnectorMetadata metadata() { return lease.metadata; }
-        @Override public long snapshotId() { return lease.input.snapshot().snapshotId(); }
-        @Override public String tableUuid() { return lease.input.uuid().toString(); }
+    private sealed interface Authorized extends Approval permits Selected, RefreshSelected {
+        Writer lease();
+        IcebergOriginalWriteParent parent();
 
-        IcebergIssuedWrite allocation(TaskRequest request) {
+        @Override default ConnectorCatalogHandle catalog() { return lease().handle; }
+        @Override default ConnectorMetadata metadata() { return lease().metadata; }
+
+        default IcebergIssuedWrite allocation(TaskRequest request) {
             // The tracker owns the original request. Its detached approval was signed and sent after registration.
-            IcebergWriteTaskContract.prefix(request);
+            if (this instanceof RefreshSelected) MaterializationTaskContract.prefix(request);
+            else IcebergWriteTaskContract.prefix(request);
             var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
-            var target = lease.target;
+            var target = lease().target;
+            var original = parent();
             var output = request.getExecutionOptions().getWrite().getOutputBinding().getConnector();
             var handle = output.getOutputHandle().getPayloadChecksum().getDigest();
             if (!request.getSecurity().getTenantId().equals(target.tenant())
@@ -373,19 +457,46 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             return new IcebergIssuedWrite(seal,
                     new org.pangrova.connector.api.metadata.SourceCatalogDeployment(target.catalog(),
                             target.incarnation(), target.catalogRevision()),
-                    target.tenant(), target.schema(), target.table(), current.uuid(), snapshotId(),
-                    current.metadata().provider(), new CatalogObjectMembership.Scope(
-                            current.metadata().scopeSha256(), current.table().location()),
+                    target.tenant(), target.schema(), target.table(), original.identity().tableUuid(), snapshotId(),
+                    original.metadata().revision().provider(), new CatalogObjectMembership.Scope(
+                            original.metadata().revision().scopeSha256(), original.identity().tableRoot()),
                     java.util.HexFormat.of().formatHex(handle.toByteArray()));
         }
 
-        @Override public void requireIssuedReceipt(TaskRequest request, byte[] bytes) {
+        @Override default void requireIssuedReceipt(TaskRequest request, byte[] bytes) {
             var allocation = allocation(request);
             var evidence = IcebergWorkerWriteReceipt.decode(bytes);
             evidence.requireOperation(IcebergPublicationOperation.APPEND);
             evidence.requireAllocation(allocation);
-            lease.requireReceiptSize(evidence.object().revision().sizeBytes());
+            lease().requireReceiptSize(evidence.object().revision().sizeBytes());
         }
+    }
+
+    record RefreshSelected(RefreshLease lease, WriteAuthorizationReceipt receipt) implements Authorized {
+        @Override public long snapshotId() { return -1; }
+        @Override public String tableUuid() { return lease.seed.head().tableUuid(); }
+        @Override public IcebergOriginalWriteParent parent() { return lease.seed.parent(); }
+
+        @Override public RefreshSelected requireCurrent() {
+            lease.revalidate();
+            return this;
+        }
+    }
+
+    private record Selected(Lease lease, WriteAuthorizationReceipt receipt, Input current) implements Authorized {
+        @Override public long snapshotId() { return lease.input.snapshot().snapshotId(); }
+        @Override public String tableUuid() { return lease.input.uuid().toString(); }
+
+        @Override public IcebergOriginalWriteParent parent() {
+            var input = current;
+            var identity = new IcebergOriginalWriteParent.Identity(input.uuid(), input.table().location(),
+                    input.table().metadataLocation(), input.snapshot().snapshotId(), lease.sequence,
+                    input.writeProof().orElseThrow());
+            var metadata = new CatalogObjectMembership.ExactReceipt(identity.metadataUri(),
+                    input.metadata(), input.metadataSha256());
+            return new IcebergOriginalWriteParent(identity, metadata);
+        }
+
         @Override public Selected requireCurrent() {
             return new Selected(lease, receipt, lease.requireCurrent());
         }

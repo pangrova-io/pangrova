@@ -50,6 +50,15 @@ impl JournalWriteCommit {
         Ok(permit.commit_fingerprint)
     }
 
+    pub fn generated_work(
+        &self,
+    ) -> Result<Option<crate::managed::iceberg::GeneratedWork>, CodecError> {
+        let SourceIntent::ManagedIcebergCatalog(intent) = &self.original.intent else {
+            return Err(CodecError::Kind);
+        };
+        crate::managed::iceberg::GeneratedWork::for_intent(intent)
+    }
+
     pub fn operation(&self) -> &[u8] {
         &self.original.operation_id
     }

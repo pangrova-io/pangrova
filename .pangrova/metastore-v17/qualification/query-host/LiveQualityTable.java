@@ -166,6 +166,64 @@ public final class LiveQualityTable {
         return original(5);
     }
 
+    public TableMetadata reopenGeneratedAppend() throws IOException {
+        var retained = new LinkedHashMap<String, ExactObjectRevision>();
+        for (var version : bucket.versions()) {
+            String uri = "s3://" + bucket.location().profile().bucket() + "/" + version.objectKey();
+            assertTrue(uri.startsWith(warehouse() + "/sales/orders-"));
+            assertFalse(retained.containsKey(uri));
+            retained.put(uri, version);
+        }
+        assertEquals(5, retained.size());
+        var metadata = retained.keySet().stream().filter(uri -> uri.endsWith(".metadata.json")).toList();
+        assertEquals(2, metadata.size());
+        try (var exact = IcebergRetainedFileIO.open(warehouse(), bucket.location(), bucket.newProvider(),
+                retained, 64 * 1024, 16)) {
+            var a = TableMetadataParser.read(exact, metadata.get(0));
+            var b = TableMetadataParser.read(exact, metadata.get(1));
+            var initial = a.currentSnapshot() == null ? a : b;
+            var table = a.currentSnapshot() == null ? b : a;
+            assertTrue(initial.snapshots().isEmpty());
+            assertTrue(initial.previousFiles().isEmpty());
+            assertEquals(initial.uuid(), table.uuid());
+            assertEquals(initial.location(), table.location());
+            assertEquals(1, table.previousFiles().size());
+            assertEquals(initial.metadataFileLocation(), table.previousFiles().get(0).file());
+            assertTrue(table.schema().sameSchema(initial.schema()));
+            assertEquals(initial.properties(), table.properties());
+            var declaration = org.pangrova.planner.metadata.TableDeclarationCompiler
+                    .generatedDeclaration(table.properties()).orElseThrow();
+            assertEquals(org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.generatedDeclaration(),
+                    declaration.sha256());
+            var snapshot = table.currentSnapshot();
+            org.junit.jupiter.api.Assertions.assertNull(snapshot.parentId());
+            assertEquals(1, table.snapshots().size());
+            assertEquals(1, table.lastSequenceNumber());
+            assertEquals("1", snapshot.summary().get("added-records"));
+            var manifests = snapshot.allManifests(exact);
+            assertEquals(1, manifests.size());
+            try (var files = ManifestFiles.read(manifests.get(0), exact, table.specsById())) {
+                var it = files.iterator();
+                var file = it.next();
+                assertEquals(1, file.recordCount());
+                assertFalse(it.hasNext());
+                var input = exact.newInputFile(file.location());
+                assertEquals(file.fileSizeInBytes(), input.getLength());
+                try (var rows = Parquet.read(input).project(table.schema())
+                        .createReaderFunc(value -> GenericParquetReaders.buildReader(table.schema(), value))
+                        .<Record>build()) {
+                    var records = rows.iterator();
+                    var row = records.next();
+                    assertEquals(7L, row.getField("id"));
+                    assertEquals("Pangrova red apple", row.getField("content").toString());
+                    org.junit.jupiter.api.Assertions.assertNull(row.getField("embedding"));
+                    assertFalse(records.hasNext());
+                }
+            }
+            return table;
+        }
+    }
+
     public TableMetadata reopenCreate(boolean generated) throws IOException {
         var inventory = bucket.versions();
         assertEquals(1, inventory.size());

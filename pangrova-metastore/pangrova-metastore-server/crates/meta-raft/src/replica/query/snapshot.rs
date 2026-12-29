@@ -602,6 +602,19 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
                         )
                         .map_err(err)?;
                     link.require_receipt(&receipt).map_err(err)?;
+                    if let Some(work) = link.generated_work().map_err(err)? {
+                        use meta_protocol::source::publication::SourceCell;
+                        let key = work.key(self.g).map_err(err)?;
+                        let raw = self.need(Family::State, &key)?;
+                        if SourceCell::decode(&raw).map_err(err)?
+                            != (
+                                link.committed_at.index,
+                                SourceCell::GeneratedWork(Box::new(work)),
+                            )
+                        {
+                            return Err(err("missing original generated work index"));
+                        }
+                    }
                 }
                 owner_committed(self, accepted_transfer, revision)?;
                 self.require_committed(accepted_transfer)?;

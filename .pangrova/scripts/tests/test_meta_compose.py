@@ -34,6 +34,23 @@ def compose_command():
 
 
 class MetaComposeTest(unittest.TestCase):
+    def no_create_binding(self, command, env, directory, env_file):
+        # Compose v2 omits false in JSON, while v5 can omit true. Require
+        # distinct renderings and compare against the explicit false control.
+        mounts = [{"type": "bind", "source": str(directory), "target": f"/probe-{i}",
+                   "bind": {"create_host_path": enabled}}
+                  for i, enabled in enumerate((False, True))]
+        config = {"services": {"probe": {"image": "example.invalid/probe", "volumes": mounts}}}
+        result = subprocess.run([*command, "--env-file", str(env_file), "-f", "-", "-p",
+                                 "meta-bind-probe", "config", "--format", "json"],
+                                input=json.dumps(config), cwd=directory, env=env,
+                                text=True, capture_output=True, timeout=90)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered = json.loads(result.stdout)["services"]["probe"]["volumes"]
+        bindings = {row["target"]: row["bind"] for row in rendered}
+        self.assertNotEqual(bindings["/probe-0"], bindings["/probe-1"])
+        return bindings["/probe-0"]
+
     def test_no_postgresql_or_unconfigured_legacy_compose_path(self):
         for name in ("docker-compose.yml", "docker-compose-cluster.yml", "compose-services.yml", ".env.example"):
             text = (DEPLOY / name).read_text().lower()
@@ -82,6 +99,7 @@ class MetaComposeTest(unittest.TestCase):
         result = subprocess.run(invocation, cwd=DEPLOY, env=env, text=True, capture_output=True, timeout=90)
         self.assertEqual(result.returncode, 0, result.stderr)
         services = json.loads(result.stdout)["services"]
+        no_create = self.no_create_binding(command, env, directory, env_file)
         self.assertNotIn("postgres", result.stdout.lower())
         self.assertEqual(len(services), sum(counts.values()))
         required_meta = {f"meta-{i}" if cluster else "meta" for i in range(1, counts["meta"] + 1)}
@@ -90,8 +108,9 @@ class MetaComposeTest(unittest.TestCase):
         for name, service in services.items():
             role = name.split("-")[0]
             volumes = {row["target"]: row for row in service["volumes"]}
-            self.assertTrue(all(row["type"] == "bind" and
-                                not row["bind"]["create_host_path"] for row in volumes.values()))
+            for row in volumes.values():
+                self.assertEqual(row["type"], "bind")
+                self.assertEqual(row["bind"], no_create, (name, row["target"]))
             self.assertIn("@sha256:", service["image"])
             self.assertTrue(service["image"].endswith(("a" if role == "meta" else "b") * 64))
             if role == "meta":

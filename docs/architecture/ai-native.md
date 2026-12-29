@@ -252,8 +252,15 @@ The Worker checks the exact metadata and emptiness again before opening the
 sink. The next head must be a direct SDK append with unchanged model bindings,
 schema, generated declaration and object scope. The query journal binds its
 original signed proposal and the quality decision to this same commit.
-Subsequent asynchronous generation and publication of computed values require
-separate execution evidence.
+
+Before allocation, the selected Worker inventory must contain a single
+Worker that can execute both the exact model version and the generated-value
+artifact writer. Each committed generated append records an ordered work
+index by tenant, table UUID and head revision in the same batch. The index
+identifies the original query owner and proposal digest. Recovery checks both
+directions against the journal and receipt. The index grants no execution
+rights. Generating and publishing the deferred values requires separate
+execution evidence.
 
 An exact `MANAGE_MODEL` read can check for a managed Iceberg reference without
 exposing table names or counts. Directory and inference reads omit this field.

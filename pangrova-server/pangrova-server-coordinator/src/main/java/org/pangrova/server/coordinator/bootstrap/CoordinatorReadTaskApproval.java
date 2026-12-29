@@ -196,7 +196,9 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         var session = writes.requireAdmission(event.queryId(), write);
         var intent = CoordinatorMetaSqlSessionAdmission.requireRefresh(session);
         var refresh = (org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh) intent.operation();
-        var approval = writes.managedApproval(event.queryId(), write).requireCurrent();
+        if (!(writes.managedApproval(event.queryId(), write) instanceof MetaManagedInsert.RefreshSelected approval)) {
+            throw new SecurityException("Missing original refresh approval");
+        }
         var evidence = MetaIcebergReadEvidence.require(state);
         var grant = task.getResourceGrant();
         if (grant.getSpillBytes() <= 0 || grant.getObjectStoreWriteBytes() <= 0

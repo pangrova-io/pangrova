@@ -1816,6 +1816,15 @@ the private seed blocks publication. The native CAS must bind the elected
 commit fingerprint to the original journal entries. Ordinary writes still
 require their own signed quality statement.
 
+For a single-source refresh, the Coordinator accepts a private write
+only on the original SQL admission. It reads the registered CREATE head
+and verifies its exact metadata version with the Iceberg SDK. The Worker
+receives a parent with that single metadata member and no snapshot.
+The write receipt binds one INSERT to the exact unfiltered, unmasked
+SELECT with the same field names. Recreating the table, moving the head,
+changing the principal or revoking access invalidates the selection.
+Ordinary literal INSERT cannot request this reserved target.
+
 The native commit checks the original authorization and source cut again.
 Its single apply batch includes the guarded table compare-and-set, the
 journal pair, the declaration's active generation, the tenant publication

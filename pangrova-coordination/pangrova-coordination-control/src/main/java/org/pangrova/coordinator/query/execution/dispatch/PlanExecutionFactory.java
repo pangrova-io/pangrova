@@ -8,7 +8,10 @@ import org.pangrova.query.api.enums.StatementCategory;
 
 import org.pangrova.query.statement.StatementTableTargets;
 
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DAGCompletionEvaluator;
 import org.pangrova.execution.task.DispatchResult;
 
@@ -177,10 +180,7 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
     }
 
     private void validateDmlAdmission(Statement statement, QuerySession querySession, String originalSql) {
-        if (querySession.stageImportWrite().isPresent()
-                && (!(statement instanceof InsertStatement) || stageWrites == null || catalogRegistry == null)) {
-            throw new org.pangrova.security.api.exception.AccessDeniedException("Stage requires exact kernel INSERT");
-        }
+        requireStageAuthority(statement, querySession);
         if (statement instanceof DeleteStatement) return;
         List<List<Expression>> rows = null;
         Optional<List<String>> explicitColumns = Optional.empty();
@@ -207,9 +207,7 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         }
         var connectorSession = SessionContextConverter.toConnectorSession(querySession, ref.catalog(), ref.schema());
         var metadata = managed == null ? catalogRegistry.getCatalog(ref.catalog()).getMetadata(connectorSession)
-                : managed.metadata(querySession, connectorSession,
-                        new org.pangrova.connector.api.metadata.table.QualifiedTableName(
-                                ref.catalog(), ref.schema(), ref.table()));
+                : managed.metadata(querySession, connectorSession, ref);
         // The write allocation independently revalidates its authority before opening the output handle.
         var table = metadata.describeNamedTable(connectorSession, new SchemaTableName(ref.schema(), ref.table()))
                 .orElseThrow(() -> new PangrovaException(
@@ -224,6 +222,30 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
             }
         } else {
             ManagedFileWriteGuard.requireComputedWritesSupported(table, statement);
+        }
+        requireGeneratedPlan(statement, querySession, connectorSession, table, ref);
+    }
+
+    private void requireStageAuthority(Statement statement, QuerySession querySession) {
+        if (querySession.stageImportWrite().isPresent()
+                && (!(statement instanceof InsertStatement) || stageWrites == null || catalogRegistry == null)) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException("Stage requires exact kernel INSERT");
+        }
+    }
+
+    private void requireGeneratedPlan(Statement statement, QuerySession querySession, ConnectorSession connectorSession,
+            ConnectorTableMetadata table, QualifiedTableName ref) {
+        if (managed != null) {
+            GeneratedColumnWriteGuard.requirePlan(table, connectorSession, statement.getClass().getSimpleName(),
+                    querySession.userIdentity(), (definitions, principal) -> {
+                        if (!(statement instanceof InsertStatement) || querySession.stageImportWrite().isPresent()
+                                || querySession.internalMaterializationExecution()) {
+                            throw new SecurityException("Expected a managed VALUES INSERT for generated columns");
+                        }
+                        managed.requireGeneratedPreflight(querySession, connectorSession, ref,
+                                definitions, principal);
+                    });
+            return;
         }
         GeneratedColumnWriteGuard.requireNativeMaterializationPlan(
                 table, connectorSession, ref, statement.getClass().getSimpleName(),

@@ -21,6 +21,12 @@ A model manager must see the reference-specific DROP refusal. The independent
 reader checks the table after restart. The warehouse must retain a single
 metadata object and the provider must receive no inference call.
 
+Run `--generated-append` to sign a separate grant over the exact declaration,
+insert one row through the Worker, and check the two journal originals and
+the initial and committed metadata after restart. The warehouse must contain
+one data file, one manifest, one manifest list and both metadata versions.
+The deferred vector remains null until a separate ASYNC execution publishes it.
+
 ## Materialization declarations
 
 Pass `--materialization` to exercise authenticated Dynamic Table SQL on a

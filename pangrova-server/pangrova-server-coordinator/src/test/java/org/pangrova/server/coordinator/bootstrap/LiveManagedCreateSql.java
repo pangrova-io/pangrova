@@ -32,7 +32,17 @@ record LiveManagedCreateSql(HttpClient client, String root, String member, Strin
             + "PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet','bucket'='1')";
     private static final String DESCRIBE = "DESCRIBE TABLE lake.sales.orders";
 
-    static void verify(SignedOidcIssuer issuer, int port, boolean restart) throws Exception {
+    static String declaration() {
+        var statement = (org.pangrova.parser.api.ast.statement.CreateTableStatement)
+                new org.pangrova.parser.syntax.AntlrSqlParser().parse(CREATE);
+        var table = org.pangrova.planner.metadata.TableDeclarationCompiler.compile(
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("sales", "orders"), statement);
+        return org.pangrova.planner.metadata.TableDeclarationCompiler.generatedDeclaration(table.properties())
+                .orElseThrow().sha256();
+    }
+
+    static void verify(SignedOidcIssuer issuer, int port, boolean restart, java.nio.file.Path directory)
+            throws Exception {
         var sql = new LiveManagedCreateSql(HttpClient.newHttpClient(), "http://127.0.0.1:" + port + "/v1/",
                 issuer.token("pangrova", true, "lake-owner"), issuer.token("pangrova", true, "lake-owne"));
         if (!restart) {
@@ -49,6 +59,11 @@ record LiveManagedCreateSql(HttpClient client, String root, String member, Strin
             } else {
                 sql.run("create", CREATE, session, null);
                 sql.run("duplicate", CREATE, session, null);
+                if (LiveMetaQueryHost.GENERATED_APPEND) {
+                    String id = sql.run("append", "INSERT INTO lake.sales.orders (id, content) "
+                            + "VALUES (7, 'Pangrova red apple')", session, null);
+                    java.nio.file.Files.writeString(directory.resolve("generated-query"), id);
+                }
                 if (LiveMetaQueryHost.GENERATED_CREATE) {
                     sql.run("referenced", "DROP EMBEDDING MODEL local_all_minilm", session, null);
                 }
@@ -65,7 +80,7 @@ record LiveManagedCreateSql(HttpClient client, String root, String member, Strin
         sql.run("tables" + suffix, "SHOW TABLES IN lake.sales", null, "orders");
     }
 
-    private void run(String key, String statement, SqlSessionRevisionResponse session,
+    private String run(String key, String statement, SqlSessionRevisionResponse session,
             String expected) throws Exception {
         var json = JsonMapperFactory.shared();
         var query = root + "query/";
@@ -88,7 +103,14 @@ record LiveManagedCreateSql(HttpClient client, String root, String member, Strin
         System.out.println(FORMAT + " key=" + key + " anonymous=401 outsider=403 query=" + accepted.queryId()
                 + " state=" + result.state() + " error=" + result.error());
         boolean referenced = key.equals("referenced");
-        if (referenced) {
+        if (key.equals("append")) {
+            assertThat(result.error()).isNull();
+            assertEquals("FINISHED", result.state());
+            assertEquals("NONE", result.resultDisposition().name());
+            assertThat(result.resultEndpoint()).isNull();
+            assertEquals(1L, result.stats().rowsWritten().longValue());
+            assertEquals(1L, result.stats().affectedRows().longValue());
+        } else if (referenced) {
             assertThat(result.error()).isNotNull();
             assertEquals("AI-0007", result.error().errorCode());
             assertThat(result.error().message()).contains("a managed Iceberg generated column references this model");
@@ -135,5 +157,6 @@ record LiveManagedCreateSql(HttpClient client, String root, String member, Strin
                 .until(() -> Boolean.TRUE.equals(readState(client, drain, member).drained()));
         assertEquals(duplicate || referenced ? "FAILED" : "FINISHED", readState(client, path, member).state());
         assertEquals(accepted, json.readValue(execute(client, original, 200), SubmitQueryResponse.class));
+        return accepted.queryId();
     }
 }

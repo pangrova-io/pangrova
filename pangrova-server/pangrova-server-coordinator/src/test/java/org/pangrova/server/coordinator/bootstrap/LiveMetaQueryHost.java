@@ -67,8 +67,10 @@ public final class LiveMetaQueryHost {
 
     public static final boolean EMBEDDING = "--embedding".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean PAIMON_EVOLVE = "--paimon-evolve".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
-    public static final boolean GENERATED_CREATE =
-            "--generated-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+    public static final boolean GENERATED_APPEND =
+            "--generated-append".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+    public static final boolean GENERATED_CREATE = GENERATED_APPEND
+            || "--generated-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean ICEBERG_CREATE = GENERATED_CREATE
             || "--iceberg-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean PAIMON_CREATE = PAIMON_EVOLVE
@@ -87,6 +89,10 @@ public final class LiveMetaQueryHost {
     public static final ObjectLocation FRAMES = location("source-frame");
 
     private LiveMetaQueryHost() {}
+
+    public static String generatedDeclaration() {
+        return LiveManagedCreateSql.declaration();
+    }
 
     /** Exercise the production selection before starting containers on the dedicated runtime. */
     public static void verifyDedicatedStoreSelection() {
@@ -127,7 +133,7 @@ public final class LiveMetaQueryHost {
         }
 
         public boolean semantic() {
-            return !quality && catalog.isPresent() && frames.isPresent();
+            return !TABLE_CREATE && !quality && catalog.isPresent() && frames.isPresent();
         }
     }
 
@@ -211,7 +217,7 @@ public final class LiveMetaQueryHost {
             assertThat(versions).hasSize(beforeDispatch.size() + added).containsAll(beforeDispatch);
             assertThat(versions).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             if (EMBEDDING) LiveEmbeddingSql.verify(issuer, port, false);
-            if (TABLE_CREATE) LiveManagedCreateSql.verify(issuer, port, false);
+            if (TABLE_CREATE) LiveManagedCreateSql.verify(issuer, port, false, setup.directory());
             if (STREAM) verifyStream(issuer, port, false, stream.orElseThrow().endpoint());
             else if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
             boolean scheduled = remote && setup.routes().quality() && setup.identity().catalogConfigProvider().isEmpty();
@@ -225,7 +231,7 @@ public final class LiveMetaQueryHost {
             }
             var witnessed = storage.versions();
             int addedVersions = setup.routes().write().enabled() ? 2 * setup.routes().write().journalPairs()
-                    : EMBEDDING ? 16 : GENERATED_CREATE ? 12 : INDEX || MATERIALIZATION ? 10 : TABLE_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
+                    : EMBEDDING || GENERATED_APPEND ? 16 : GENERATED_CREATE ? 12 : INDEX || MATERIALIZATION ? 10 : TABLE_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
             assertThat(witnessed).hasSize(versions.size() + addedVersions).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
@@ -387,7 +393,7 @@ public final class LiveMetaQueryHost {
 
             removeVersion.run();
             if (EMBEDDING) LiveEmbeddingSql.verify(issuer, host.getHttpPort(), true);
-            if (TABLE_CREATE) LiveManagedCreateSql.verify(issuer, host.getHttpPort(), true);
+            if (TABLE_CREATE) LiveManagedCreateSql.verify(issuer, host.getHttpPort(), true, setup.directory());
             if (MATERIALIZATION) {
                 LiveMaterializationSql.verify(issuer, host.getHttpPort(), setup.directory(), true);
             } else if (INDEX) {

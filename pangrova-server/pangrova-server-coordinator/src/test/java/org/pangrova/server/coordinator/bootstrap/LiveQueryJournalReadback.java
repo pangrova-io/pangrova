@@ -191,7 +191,8 @@ public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContex
             assertThat(frames.observation().hasWriteFrames()).isFalse();
             return Optional.empty();
         }
-        assertEquals(LiveMetaQueryHost.QualityWrite.WARNING, routes.write());
+        assertEquals(LiveMetaQueryHost.GENERATED_APPEND
+                ? LiveMetaQueryHost.QualityWrite.NONE : LiveMetaQueryHost.QualityWrite.WARNING, routes.write());
         assertEquals(TerminalState.FINISHED.tag(), disposition);
         assertThat(receipt).isPresent();
         var exact = originals.orElseThrow();

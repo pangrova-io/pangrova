@@ -86,10 +86,10 @@ class MaterializationRefreshIntentTest {
                 epoch, new Refresh("26".repeat(32), heads, candidate(owner, new UUID(5, 9)), metadata()));
     }
 
-    private static org.pangrova.metastore.api.ImmutableRootRef.ObjectRef metadata() {
+    private static TransferObject metadata() {
         var original = new org.pangrova.common.file.ExactObjectRevision(
                 org.pangrova.common.enums.StorageType.S3, "12".repeat(32), "root/gen/metadata/v1.json", "exact-v1", 64);
-        return new org.pangrova.metastore.api.ImmutableRootRef.ObjectRef(original, "34".repeat(32));
+        return new TransferObject(original, "34".repeat(32));
     }
 
     private static ManagedIcebergCatalogIntentCodec.CreateTable candidate(DdlOwner owner, UUID physical) {

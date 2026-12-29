@@ -709,7 +709,7 @@ final class QueryBootstrap {
         }
         writeCommitTracker = new NativeWriteCommitTracker(new MetaManagedInsert(
                 source, metaCatalogProjection, secretResolver, config.core().pluginDirectory(),
-                icebergWriteDeployment, paimonWriteDeployment));
+                icebergWriteDeployment, paimonWriteDeployment, () -> queryDispatcher.workerSelector()));
         initializeQueryAuthorities(runtimeFactory, processIdentity);
         moduleBootstrap.startGovernance(config, () -> LineageBackendConfiguration.createEmitter(metaRuntime));
         speculativeTaskRegistry = new CoordinatorSpeculativeTaskRegistry(

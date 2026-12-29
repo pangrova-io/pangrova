@@ -52,7 +52,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
 
     /** Source heads are in the same order as the original definition's stable dependencies. */
     public record Refresh(String definitionSha256, List<Long> sourceHeads,
-            ManagedIcebergCatalogIntentCodec.CreateTable prepared, ObjectRef metadata) implements Operation {
+            ManagedIcebergCatalogIntentCodec.CreateTable prepared, TransferObject metadata) implements Operation {
         public Refresh {
             if (!prepared.namespace().equals(INTERNAL_SCHEMA) || prepared.permit().isEmpty()
                     || !prepared.metadataLocation().startsWith(prepared.location().replaceFirst("/+$", "")
@@ -161,7 +161,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                 out.write(digestBytes(refresh.definitionSha256()));
                 for (long head : refresh.sourceHeads()) out.writeLong(head);
                 writeCandidate(out, refresh.prepared());
-                ImmutableRootRefCodec.writeObject(out, refresh.metadata());
+                refresh.metadata().encodeTo(out);
             });
         }
 

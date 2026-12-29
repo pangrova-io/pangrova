@@ -266,6 +266,33 @@ fn one_future_name_is_claimed_once_and_requires_the_original_write_scope() {
     assert_eq!(outcome.head_revision, 2);
     assert!(changes.iter().any(|v|matches!(v,Change::Put(_,bytes)
         if matches!(SourceCell::decode(bytes), Ok((3,SourceCell::ManagedIcebergTable(t))) if t.generated.as_deref()==Some(&append.head)))));
+    let generation = selected(&db.read_view().unwrap()).generation;
+    let (index, raw) = changes
+        .iter()
+        .find_map(|change| {
+            let Change::Put(key, value) = change else {
+                return None;
+            };
+            let (3, SourceCell::GeneratedWork(work)) = SourceCell::decode(value).ok()? else {
+                return None;
+            };
+            assert_eq!(work.table_uuid, current.table_uuid);
+            assert_eq!(work.tenant, current.tenant);
+            assert_eq!(work.head_revision, outcome.head_revision);
+            assert_eq!(key, &work.key(generation).unwrap());
+            assert!(key.starts_with(
+                &meta_protocol::managed::iceberg::GeneratedWork::prefix(generation, &work.tenant)
+                    .unwrap()
+            ));
+            let mut other = work.clone();
+            other.tenant.push('b');
+            assert!(!key.starts_with(
+                &meta_protocol::managed::iceberg::GeneratedWork::prefix(generation, &other.tenant)
+                    .unwrap()
+            ));
+            Some((key, value))
+        })
+        .expect("append must atomically schedule the exact generated head");
     let mut stale = append.clone();
     stale.parent = [2; 32];
     assert!(matches!(transition(stale), PlanDecision::Conflict));
@@ -277,6 +304,22 @@ fn one_future_name_is_claimed_once_and_requires_the_original_write_scope() {
     append.head.models[0].version += 1;
     assert!(matches!(transition(append.clone()), PlanDecision::Conflict));
     assert!(!append.matches(&current, proof, uri, 2).unwrap());
+    // Fail closed when an index already occupies the next head. It cannot be
+    // silently overwritten or mistaken for a successful request replay.
+    let mut batch = AtomicBatch::new(limits);
+    batch.put(Family::State, index, raw).unwrap();
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    assert!(matches!(
+        transition(original_append.clone()),
+        PlanDecision::Conflict
+    ));
+    let mut batch = AtomicBatch::new(limits);
+    batch.delete(Family::State, index).unwrap();
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    assert!(matches!(
+        transition(original_append.clone()),
+        PlanDecision::Applied { .. }
+    ));
     let mut replaced = current.clone();
     replaced.table_uuid = [4; 16];
     assert!(policy(&replaced).is_none());

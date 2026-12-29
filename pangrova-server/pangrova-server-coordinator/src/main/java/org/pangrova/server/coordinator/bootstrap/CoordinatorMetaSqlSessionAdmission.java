@@ -161,6 +161,12 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
     }
 
+    static java.util.Optional<org.pangrova.metastore.client.MaterializationDefinitionClient.Intent> refresh(
+            SqlSessionAdmission selection) {
+        return original(selection).materialization.get() == null ? java.util.Optional.empty()
+                : java.util.Optional.of(requireRefresh(selection));
+    }
+
     static org.pangrova.metastore.client.MaterializationDefinitionClient.Intent requireRefresh(
             SqlSessionAdmission selection) {
         var admitted = original(selection);

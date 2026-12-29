@@ -106,8 +106,17 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
 
     @Override
     public List<SourceBootstrapCodec.Row> initialRows() throws IOException {
-        return LiveMetaQueryHost.GENERATED_CREATE ? LiveEmbeddingGrants.signedRows()
-                : LiveQueryHostScenario.CatalogSeed.super.initialRows();
+        if (!LiveMetaQueryHost.GENERATED_CREATE) return LiveQueryHostScenario.CatalogSeed.super.initialRows();
+        var rows = new java.util.ArrayList<>(LiveEmbeddingGrants.signedRows());
+        if (LiveMetaQueryHost.GENERATED_APPEND) {
+            rows.add(SourceBootstrapCodec.aclGeneratedWrite("tenant-a", "lake", "sales", "orders",
+                    "iceberg-inc", 1, LiveMetaQueryHost.generatedDeclaration(),
+                    new SourceBootstrapCodec.ReadSubject("lake-owner", 1, List.of("ddl")), Optional.empty(), List.of(
+                            new SourceBootstrapCodec.ReadColumn(1, "id", true, Optional.empty()),
+                            new SourceBootstrapCodec.ReadColumn(2, "content", true, Optional.empty()),
+                            new SourceBootstrapCodec.ReadColumn(3, "embedding", true, Optional.empty()))));
+        }
+        return List.copyOf(rows);
     }
 
     private static final long ORDERS_HEAD = 2;
@@ -402,9 +411,12 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
     }
 
     private void verifyInitialHead(ManagedIcebergCatalogAuthorityClient client) throws IOException {
-        var table = warehouse.orElseThrow().reopenCreate(LiveMetaQueryHost.GENERATED_CREATE);
+        var original = warehouse.orElseThrow();
+        boolean appended = LiveMetaQueryHost.GENERATED_APPEND;
+        var table = appended ? original.reopenGeneratedAppend() : original.reopenCreate(LiveMetaQueryHost.GENERATED_CREATE);
         var expected = new ManagedIcebergCatalogAuthorityClient.Table("sales", "orders", table.uuid(),
-                table.location(), table.metadataFileLocation(), null, table.formatVersion(), 1);
+                table.location(), table.metadataFileLocation(), appended ? table.previousFiles().get(0).file() : null,
+                table.formatVersion(), appended ? 2 : 1);
         var end = MetaCallDeadline.absoluteAfter(LIMIT);
         for (var query : List.of(new ManagedIcebergCatalogAuthorityClient.LoadTable("sales", "orders"),
                 new ManagedIcebergCatalogAuthorityClient.TableById(java.util.UUID.fromString(table.uuid())))) {
@@ -416,7 +428,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             assertEquals(List.of(expected), view.tables());
         }
         System.out.println("PASS recovered Iceberg name and UUID both resolve to exact SDK metadata "
-                + table.uuid() + " head=1");
+                + table.uuid() + " head=" + expected.headRevision());
     }
 
     private void verifyPublication(ManagedIcebergCatalogAuthorityClient client) throws IOException {

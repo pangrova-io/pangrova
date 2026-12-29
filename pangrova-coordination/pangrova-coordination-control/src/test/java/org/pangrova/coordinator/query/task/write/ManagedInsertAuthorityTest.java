@@ -56,6 +56,36 @@ final class ManagedInsertAuthorityTest {
     }
 
     @Test
+    void aRefreshRequiresOneExactReadAndCannotBorrowLiteralInsertRights() {
+        var source = new QualifiedTableName("lake", "raw", "values");
+        var fields = Set.of("id");
+        var read = new TablePermission(source, fields, Privilege.SELECT, AuthorizedReadMode.SECURITY_TRANSFORMED,
+                new PolicySnapshot(Optional.empty(), java.util.Map.of("id", Optional.empty())));
+        var observation = new WritePolicyObservation(List.of(read), Set.of(Privilege.INSERT), PLAIN);
+        var receipt = ManagedInsertAuthority.authorizeRefresh(TARGET, source, fields, observation);
+        var policy = DeferredAuthorizationScopeCodec.decode(receipt.authorizationScope());
+        assertEquals(PLAIN, receipt.declaration());
+        assertEquals(2, policy.permissions().size());
+        assertEquals(1, policy.permissions().stream().filter(read::equals).count());
+        assertThrows(SecurityException.class, () -> ManagedInsertAuthority.authorize(TARGET, observation));
+        assertThrows(SecurityException.class, () ->
+                ManagedInsertAuthority.authorizeRefresh(TARGET, source, Set.of("hidden"), observation));
+        assertThrows(SecurityException.class, () ->
+                ManagedInsertAuthority.authorizeRefresh(TARGET, TARGET, fields, observation));
+        var raw = new TablePermission(source, fields, Privilege.SELECT, AuthorizedReadMode.RAW_READ,
+                PolicySnapshot.empty());
+        var masked = new TablePermission(source, fields, Privilege.SELECT, AuthorizedReadMode.SECURITY_TRANSFORMED,
+                new PolicySnapshot(Optional.empty(), java.util.Map.of("id", Optional.of("NULL"))));
+        var filtered = new TablePermission(source, fields, Privilege.SELECT, AuthorizedReadMode.SECURITY_TRANSFORMED,
+                new PolicySnapshot(Optional.of("id > 0"), java.util.Map.of("id", Optional.empty())));
+        for (var reads : List.of(List.of(raw), List.of(masked), List.of(filtered), List.of(read, read))) {
+            var changed = new WritePolicyObservation(reads, Set.of(Privilege.INSERT), PLAIN);
+            assertThrows(SecurityException.class, () ->
+                    ManagedInsertAuthority.authorizeRefresh(TARGET, source, fields, changed));
+        }
+    }
+
+    @Test
     void noOtherWriteOrSourceReadsCanBorrowTheApproval() {
         var source = new TablePermission(TARGET, Set.of("id"), Privilege.SELECT,
                 AuthorizedReadMode.RAW_READ, PolicySnapshot.empty());

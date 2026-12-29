@@ -27,15 +27,17 @@ record MetaIcebergOriginals(ObjectLocation route, CoordinatorMetaCatalogAuthorit
         MetadataReceipt metadata) {
     static MetaIcebergOriginals open(Map<String, String> properties, SecretResolver secrets,
             CoordinatorMetaCatalogAuthority.Access access, Input input) {
-        String warehouse = properties.get("warehouse");
-        String root = input.table().location();
-        String uri = input.table().metadataLocation();
-        StorageObjectScope.directory("s3", warehouse, root);
-        StorageObjectScope.object("s3", root + "/metadata", uri);
-        var receipt = new MetadataReceipt(uri, input.metadata(), input.metadataSha256());
+        return open(properties, secrets, access, input.table().location(),
+                new MetadataReceipt(input.table().metadataLocation(), input.metadata(), input.metadataSha256()));
+    }
+
+    static MetaIcebergOriginals open(Map<String, String> properties, SecretResolver secrets,
+            CoordinatorMetaCatalogAuthority.Access access, String root, MetadataReceipt receipt) {
+        StorageObjectScope.directory("s3", properties.get("warehouse"), root);
+        StorageObjectScope.object("s3", root + "/metadata", receipt.uri());
         var route = CatalogMetadataLocation.s3(properties, secrets, access.tenant(), root,
                 ExactSourceReadContract.ICEBERG_REVISION_PROFILE);
-        route.requireRevisionPath(StorageType.S3, input.metadata());
+        route.requireRevisionPath(StorageType.S3, receipt.revision());
         return new MetaIcebergOriginals(route, access, receipt);
     }
 

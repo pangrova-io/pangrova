@@ -14,6 +14,8 @@ mod namespace;
 mod permit;
 pub use permit::{GeneratedAppend, IcebergCreatePermit, IcebergWritePermit};
 mod table;
+mod work;
+pub use work::{GeneratedWork, GENERATED_WORK_TAG};
 mod tags;
 pub use tags::{ColumnTagChange, ColumnTags};
 mod target;

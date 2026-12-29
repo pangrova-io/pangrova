@@ -65,7 +65,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         assertEquals(evolve, LiveMetaQueryHost.PAIMON_EVOLVE);
         boolean paimon = evolve || args.length == 2 && args[1].equals("--paimon-create");
         assertEquals(paimon, LiveMetaQueryHost.PAIMON_CREATE);
-        boolean iceberg = args.length == 2 && (args[1].equals("--iceberg-create") || args[1].equals("--generated-create"));
+        boolean iceberg = args.length == 2 && (args[1].equals("--iceberg-create") || args[1].equals("--generated-create") || args[1].equals("--generated-append"));
         assertEquals(iceberg, LiveMetaQueryHost.ICEBERG_CREATE);
         boolean materialization = args.length == 2 && args[1].equals("--materialization");
         assertEquals(materialization, LiveMetaQueryHost.MATERIALIZATION);
@@ -123,7 +123,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                             seedBucket, alter, qualityTable, schedule, quality && !remote && !index && !materialization, write, Optional.ofNullable(nativeWarehouse), streamCase));
             if (checkpoint != null) checkpoint.start();
             var worker = new LiveWorkerMembership();
-            var process = remote ? new LiveWorkerProcess(qualityWorker, workerOptions) : null;
+            var process = remote ? new LiveWorkerProcess(qualityWorker || LiveMetaQueryHost.GENERATED_APPEND, workerOptions) : null;
             var scenario = new LiveQueryHostScenario<Journals>(
                     lance ? "0b".repeat(32) : routes.frames().orElse(LiveMetaQueryHost.FRAMES).revisionScopeSha256(),
                     routes.catalog().orElse(LiveMetaQueryHost.CATALOG).revisionScopeSha256(),
@@ -147,7 +147,10 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 System.out.println("PASS " + write + " exact write originals and authenticated restart");
                 return;
             }
-            if (iceberg) {
+            if (LiveMetaQueryHost.GENERATED_APPEND) {
+                qualityTable.orElseThrow().reopenGeneratedAppend();
+                System.out.println("PASS original generated head, one exact row and one deferred cell");
+            } else if (iceberg) {
                 var versions = warehouse.versions();
                 assertEquals(1, versions.size(), "One original Iceberg metadata JSON after duplicate, replay and restart");
                 org.junit.jupiter.api.Assertions.assertTrue(versions.get(0).objectKey().startsWith("private/warehouse/sales/orders-"));
@@ -193,7 +196,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 System.out.println("PASS SQL quality identity matches exact native Iceberg metadata UUID");
             }
             if (qualityWorker) verifyMeasurement(Path.of(args[0]), frames, scheduled);
-            else if (LiveMetaQueryHost.EMBEDDING) {
+            else if (LiveMetaQueryHost.EMBEDDING || LiveMetaQueryHost.GENERATED_APPEND) {
                 var versions = frames.versions();
                 assertEquals(4, versions.size());
                 var windows = new java.util.ArrayList<String>();
@@ -203,7 +206,8 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                     windows.add(verifyTaskWindow(Path.of(args[0]), frames, pair, null, false));
                 }
                 org.assertj.core.api.Assertions.assertThat(windows).containsExactlyInAnyOrder(
-                        "table-free-output/v1", "embedding-output/v1");
+                        "table-free-output/v1", LiveMetaQueryHost.GENERATED_APPEND
+                                ? "iceberg-insert-output/v1" : "embedding-output/v1");
             }
             else if (remote) verifyTaskWindow(Path.of(args[0]), frames, frames.versions(), fault, unresolved);
             if (stream) {
@@ -375,6 +379,12 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var source = observation.issuer().sourceIssuerAuthority(observation.source());
             var reader = observation.issuer().queryJournalAuthority(observation.execution());
             var provider = observation.provider().queryJournalAuthority(observation.execution());
+            if (LiveMetaQueryHost.GENERATED_APPEND) {
+                var id = Files.readString(originalDeployment.directory().resolve("generated-query"));
+                var proof = LiveQueryJournalReadback.verifyWrite(source, reader, provider, routes, id).orElseThrow();
+                org.assertj.core.api.Assertions.assertThat(proof.commitFingerprint()).matches("[0-9a-f]{64}");
+                System.out.println("PASS generated INSERT original redo, proposal and receipt " + id);
+            }
             if (routes.write().enabled()) {
                 var directory = originalDeployment.directory();
                 String id = Files.readString(directory.resolve("insert-query"));
@@ -409,7 +419,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
             boolean semantic = routes.semantic();
             // SHOW and SET always publish two pairs. The third is ALTER, a Native read or the no-capacity failure.
-            int expected = LiveMetaQueryHost.EMBEDDING ? 22 : LiveMetaQueryHost.GENERATED_CREATE ? 18 : tableCreate ? 12 : 6;
+            int expected = LiveMetaQueryHost.EMBEDDING || LiveMetaQueryHost.GENERATED_APPEND ? 22 : LiveMetaQueryHost.GENERATED_CREATE ? 18 : tableCreate ? 12 : 6;
             int total = routes.write().enabled() ? 4 + 2 * routes.write().journalPairs()
                     : LiveMetaQueryHost.INDEX || LiveMetaQueryHost.MATERIALIZATION ? 14 : routes.quality() ? (LiveMetaQueryHost.LANCE_QUALITY ? 18 : process == null ? 22 : scheduled ? 22 : 24) : LiveMetaQueryHost.STREAM ? 14 : semantic ? 16 : expected;
             assertEquals(total, original.size());

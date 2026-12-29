@@ -95,6 +95,25 @@ impl SourceSnapshotContext<'_, '_> {
                     }
                 }
             }
+            SourceCell::GeneratedWork(work) => {
+                use meta_protocol::journal::{
+                    acceptance::{query_acceptance_key, QueryJournalRecord},
+                    provider::MAX_JOURNAL_EVENT_BYTES,
+                };
+                let key = query_acceptance_key(g, &work.owner.execution_id).map_err(err)?;
+                let (_, record) =
+                    QueryJournalRecord::decode(&self.raw(&key)?, MAX_JOURNAL_EVENT_BYTES)
+                        .map_err(err)?;
+                record.require_at(self.applied_log).map_err(err)?;
+                let link = record
+                    .write_commit()
+                    .ok_or_else(|| err("missing generated commit"))?;
+                if link.committed_at.index != version
+                    || link.generated_work().map_err(err)?.as_ref() != Some(work.as_ref())
+                {
+                    return Err(err("orphan generated work index"));
+                }
+            }
             SourceCell::ModelReference(reference) => {
                 let uuid = meta_protocol::managed::iceberg::table_uuid_key(g, reference.table_uuid)
                     .map_err(err)?;

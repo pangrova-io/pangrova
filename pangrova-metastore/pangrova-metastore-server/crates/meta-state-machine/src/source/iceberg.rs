@@ -617,9 +617,22 @@ pub(super) fn plan(
                 head_revision: next_revision,
                 ..existing.clone()
             };
-            let Some(changes) = selected.plan_row(Some(&existing), Some(&record), revision)? else {
+            let Some(mut changes) = selected.plan_row(Some(&existing), Some(&record), revision)?
+            else {
                 return Ok(PlanDecision::Conflict);
             };
+            // This is a unique work index, not a second body or an execution grant.
+            // The enclosing apply also binds the query journal and receipt in this batch.
+            if let Some(work) =
+                meta_protocol::managed::iceberg::GeneratedWork::for_intent(intent).map_err(err)?
+            {
+                let cell = SourceCell::GeneratedWork(Box::new(work));
+                let key = cell.key(g).map_err(err)?;
+                if selected.get(key.clone())?.is_some() {
+                    return Ok(PlanDecision::Conflict);
+                }
+                changes.push(Change::Put(key, cell.encode(revision).map_err(err)?));
+            }
             Ok(PlanDecision::Applied {
                 changes,
                 outcome: ManagedIcebergCatalogOutcome {
