@@ -3,6 +3,8 @@
 //! publication facts. This value does not select, write, publish or expose
 //! a batch and has no independent keyspace or storage entry point.
 use crate::codec::{CodecError, Cursor};
+mod page;
+pub use page::{AttemptPage, AttemptPageBuilder, AttemptPageProgress};
 
 const MAX_OBJECT_KEY_CHARS: usize = 2048;
 const MAX_OBJECT_KEY_BYTES: usize = MAX_OBJECT_KEY_CHARS * 4;
