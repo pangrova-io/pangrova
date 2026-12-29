@@ -5533,7 +5533,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         volatile boolean unavailable;
         volatile boolean includeWorker = true;
         volatile WorkerSoftTelemetry softSample;
-        final AnchorInstant memberRegisteredAt = at(Instant.now().minusMillis(20));
+        final AnchorInstant memberRegisteredAt = at(Instant.now().minusMillis(20).truncatedTo(ChronoUnit.MICROS));
         final AnchorInstant memberExpiry = at(Instant.now().plusSeconds(30).truncatedTo(ChronoUnit.MICROS));
 
         final AtomicInteger telemetryChecks = new AtomicInteger();
