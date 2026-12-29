@@ -266,7 +266,7 @@ final class MetaMaterializationSession {
         var intent = new Intent(binding.owner(), binding.acceptanceSha256(), scope, id.name(), id.catalog(),
                 id.revision(), id.incarnation(), id.dynamic(), id.sources(), epoch, operation);
         CoordinatorMetaSqlSessionAdmission.attestMaterialization(context.session().sqlSessionAdmission().orElseThrow(),
-                access.runtime().sourceIssuerAuthority(), intent, deadline, access.workflow());
+                access.runtime(), intent, deadline, access.workflow());
         requireCurrent();
         return intent;
     }

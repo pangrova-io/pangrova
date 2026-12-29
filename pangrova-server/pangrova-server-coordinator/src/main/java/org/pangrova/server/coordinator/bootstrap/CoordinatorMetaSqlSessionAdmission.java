@@ -178,18 +178,27 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         return intent;
     }
 
-    static void attestMaterialization(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+    static void attestMaterialization(SqlSessionAdmission selection, CoordinatorMetaRuntime runtime,
             org.pangrova.metastore.client.MaterializationDefinitionClient.Intent intent,
             Instant expires, MetaCallDeadline workflow) {
-        if (!initialQueryEvent(selection).acceptanceSha256().equals(intent.acceptanceSha256())) {
+        var admitted = original(selection);
+        if (!admitted.binding.acceptanceSha256().equals(intent.acceptanceSha256())
+                || !admitted.binding.owner().equals(intent.owner())) {
             throw new SecurityException("Materialization admission changed");
         }
-        attestDdl(selection, client, intent.owner(), intent.scope().tenant(), intent.scope().principal(),
-                intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
+        Runnable attest = () -> attestDdl(selection, runtime.sourceIssuerAuthority(), intent.owner(),
+                intent.scope().tenant(), intent.scope().principal(), intent.owner().anchor().executionId(),
+                intent.statementSha256(), expires, workflow);
         if (intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh) {
-            var selected = original(selection).materialization;
-            var prior = selected.compareAndExchange(null, intent);
-            if (prior != null && !prior.equals(intent)) throw new SecurityException("Changed refresh admission");
+            workflow.limit(expires);
+            admitted.materialization.freeze(intent, () -> {
+                attest.run();
+                var result = runtime.materializationAuthority().freeze(intent, expires, workflow);
+                workflow.requireLive();
+                return result;
+            });
+        } else {
+            attest.run();
         }
     }
 
@@ -350,9 +359,7 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         private final Instant deadline;
         private final String commitment;
 
-        private final java.util.concurrent.atomic.AtomicReference<
-                org.pangrova.metastore.client.MaterializationDefinitionClient.Intent> materialization =
-                new java.util.concurrent.atomic.AtomicReference<>();
+        private final MetaRefreshAdmission materialization = new MetaRefreshAdmission();
         private final InitialQueryEvent binding;
         private final Foreground foreground;
 

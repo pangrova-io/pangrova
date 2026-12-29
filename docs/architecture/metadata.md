@@ -1817,7 +1817,14 @@ commit fingerprint to the original journal entries. Ordinary writes still
 require their own signed quality statement.
 
 For a single-source refresh, the Coordinator accepts a private write
-only on the original SQL admission. It reads the registered CREATE head
+only on the original SQL admission. The Coordinator must receive the
+MetaServer freeze receipt for that exact request before exposing the
+private writer. A lost response permits a lookup of the same operation.
+Pending, rejected or expired attempts cannot issue a second mutation or
+switch to a literal INSERT. This check applies to prepared refresh requests.
+It does not enable the foreground SQL command on its own.
+
+The Coordinator reads the registered CREATE head
 and verifies its exact metadata version with the Iceberg SDK. The Worker
 receives a parent with that single metadata member and no snapshot.
 The write receipt binds one INSERT to the exact unfiltered, unmasked

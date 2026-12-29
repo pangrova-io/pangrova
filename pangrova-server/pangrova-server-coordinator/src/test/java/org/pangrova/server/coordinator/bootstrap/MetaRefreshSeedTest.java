@@ -9,7 +9,11 @@ import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec;
 import org.pangrova.metastore.client.MaterializationDefinitionClient;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Frozen;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Name;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Rejected;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Unconfirmed;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Scope;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Source;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Intent;
@@ -69,6 +73,41 @@ class MetaRefreshSeedTest {
                 target("tenant", "alice", 1, MaterializationDefinitionClient.candidate("other")))) {
             assertThrows(SecurityException.class, () -> MetaRefreshSeed.select(admission, target));
         }
+    }
+
+    @Test
+    void privateAdmissionIsInvisibleUntilConfirmedAndCannotBeResubmitted() {
+        var admission = new MetaRefreshAdmission();
+        var intent = refresh(1, List.of(7L));
+        admission.freeze(intent, () -> {
+            assertThrows(IllegalStateException.class, admission::get);
+            assertThrows(IllegalStateException.class, () -> admission.freeze(intent, () -> new Frozen(9)));
+            return new Frozen(8);
+        });
+        assertEquals(intent, admission.get());
+        admission.freeze(intent, () -> { throw new AssertionError("Repeated freeze"); });
+        assertThrows(SecurityException.class,
+                () -> admission.freeze(refresh(1, List.of(8L)), () -> new Frozen(9)));
+    }
+
+    @Test
+    void unknownRejectedAndLateOutcomesNeverExposeOrReissueThePrivateWrite() {
+        var intent = refresh(1, List.of(7L));
+        for (var failure : List.of(new Unconfirmed(), new Frozen(0),
+                new Rejected(SourceAuthorityUnavailable.Reason.UNAVAILABLE))) {
+            var admission = new MetaRefreshAdmission();
+            Class<? extends RuntimeException> expected = failure instanceof Rejected
+                    ? SecurityException.class : IllegalStateException.class;
+            assertThrows(expected, () -> admission.freeze(intent, () -> failure));
+            assertThrows(IllegalStateException.class, admission::get);
+            assertThrows(IllegalStateException.class, () -> admission.freeze(intent, () -> new Frozen(10)));
+        }
+        var expired = new MetaRefreshAdmission();
+        assertThrows(IllegalStateException.class, () -> expired.freeze(intent, () -> {
+            throw new IllegalStateException("Deadline expired after send");
+        }));
+        assertThrows(IllegalStateException.class, expired::get);
+        assertThrows(IllegalStateException.class, () -> expired.freeze(intent, () -> new Frozen(10)));
     }
 
     private static Target target(String tenant, String principal, long revision, String table) {
