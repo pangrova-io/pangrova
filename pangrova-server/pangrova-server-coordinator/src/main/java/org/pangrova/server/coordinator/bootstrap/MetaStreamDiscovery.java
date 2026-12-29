@@ -6,10 +6,12 @@ import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner.SourceOffsets;
 import org.pangrova.coordinator.streaming.MetaCdcPartitionVector;
 import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.MetadataListRequest;
 import org.pangrova.metastore.client.StreamCheckpointClient;
 import org.pangrova.metastore.client.StreamCheckpointClient.Current;
 import org.pangrova.protocol.meta.v1.StreamEnrollment;
 import org.pangrova.protocol.meta.v1.StreamInitialOffset;
+import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.coordinator.CdcSourceRegistry;
@@ -116,8 +118,11 @@ final class MetaStreamDiscovery implements AutoCloseable {
             }
         };
         requireCurrent.run();
-        var authority = runtime.streamDefinitions();
-        var selection = authority.read(row.scope(), Optional.of(row.name()), deadline, workflow);
+        var metadata = runtime.metadataReadScope();
+        var authority = metadata.streamDefinitions();
+        var selection = metadata.readList(
+                MetadataListRequest.streamDefinitions(StreamState.READ_SCHEMA, row.scope(), Optional.of(row.name())),
+                deadline, workflow);
         if (selection.isEmpty()) return;
         var definition = selection.get(0);
         if (!row.checkpoint().equals(definition.checkpoint()) || row.epoch() != definition.epoch()
