@@ -46,13 +46,13 @@ record PaimonSchema(PaimonRetainedPublication.Root root, PaimonInitialSchema see
         var deployment = new SourceCatalogDeployment(row.catalog(), row.incarnation(), row.catalogRevision());
         var root = new PaimonRetainedPublication.Root(deployment, row.tenant(), row.uuid(), "main",
                 row.schema(), row.table(), scope, row.schemaId(), row.fingerprint());
-        var original = PaimonInitialSchema.restore(row.fingerprint(), tableRoot + "/schema/schema-" + row.schemaId(),
-                row.schemaJson(), row.schemaSha256());
+        var original = PaimonInitialSchema.restore(row.fingerprint(),
+                PaimonInitialSchema.expectedUri(tableRoot, row.schemaId()), row.schemaJson(), row.schemaSha256());
         return new PaimonSchema(root, original);
     }
 
     static void requireVersion(PaimonInitialSchema schema, String root, long revision) {
-        if (!schema.objectUri().equals(root + "/schema/schema-" + revision)) {
+        if (!schema.objectUri().equals(PaimonInitialSchema.expectedUri(root, revision))) {
             throw new IllegalArgumentException("Paimon schema belongs to a different root or revision");
         }
         if (schema.wire().length > PaimonCatalogClient.MAX_SCHEMA_BYTES) {

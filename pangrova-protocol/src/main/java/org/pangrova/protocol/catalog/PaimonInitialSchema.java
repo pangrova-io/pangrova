@@ -29,6 +29,15 @@ public record PaimonInitialSchema(String fingerprint, String objectUri, String j
         return json.getBytes(StandardCharsets.UTF_8);
     }
 
+    /**
+     * Expected main-branch schema object name for this business declaration.
+     * This is a purely logical locator, not an observed object version, receipt or publication.
+     * The format SDK independently authors and verifies its actual schema object name.
+     */
+    public static String expectedUri(String tableRoot, long schemaId) {
+        return tableRoot + "/schema/schema-" + schemaId;
+    }
+
     /** Decode the exact stored SDK declaration and verify its immutable wire digest. */
     public static PaimonInitialSchema restore(String fingerprint, String objectUri, byte[] bytes, String sha256) {
         if (bytes.length == 0 || bytes.length > MAX_BYTES) {

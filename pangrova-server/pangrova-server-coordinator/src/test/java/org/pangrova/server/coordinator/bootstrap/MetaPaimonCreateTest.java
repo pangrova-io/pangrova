@@ -38,6 +38,7 @@ class MetaPaimonCreateTest {
         assertThat(declaration.storageNamespace()).matches("[0-9a-f]{64}");
         var schema = declaration.schema();
         assertThat(schema.objectUri()).isEqualTo(declaration.root() + "/schema/schema-0");
+        assertThat(PaimonInitialSchema.expectedUri(declaration.root(), 0)).isEqualTo(schema.objectUri());
         assertThat(schema.json()).contains("event_id", "BIGINT").doesNotContain("fixture");
         assertThat(PaimonInitialSchema.restore(schema.fingerprint(), schema.objectUri(),
                 schema.wire(), schema.sha256()))
@@ -96,11 +97,14 @@ class MetaPaimonCreateTest {
         var initial = previous(created, created.schema(), 0);
         var next = MetaPaimonAlterTask.add(add("score BIGINT"), initial, PROPERTIES, Optional.empty());
         assertThat(next.objectUri()).isEqualTo(created.root() + "/schema/schema-1");
+        assertThat(PaimonInitialSchema.expectedUri(created.root(), 1)).isEqualTo(next.objectUri());
         assertThat(next.fingerprint()).isNotEqualTo(initial.fingerprint());
         var successor = previous(created, next, 1);
         PaimonSchema.installed(Optional.empty(), format -> {
             var zero = PaimonSchema.restore(format, PROPERTIES, initial);
             var one = PaimonSchema.restore(format, PROPERTIES, successor);
+            assertThat(zero.seed()).isEqualTo(created.schema());
+            assertThat(one.seed()).isEqualTo(next);
             assertThat(format.describeUnpublished(zero.root(), zero.seed()).columns()).containsExactly("id", "payload");
             var metadata = format.describeUnpublished(one.root(), one.seed());
             assertThat(metadata.columns()).containsExactly("id", "payload", "score");
