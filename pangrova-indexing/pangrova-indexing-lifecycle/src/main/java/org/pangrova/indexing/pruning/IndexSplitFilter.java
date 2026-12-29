@@ -5,7 +5,7 @@ import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.indexing.api.evaluation.CatalogIndexEvaluation;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents.ObjectScope;
-import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
+import org.pangrova.persistence.indexing.api.metadata.IndexQueryMetadata;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileSelection;
 import org.pangrova.indexing.evaluation.IndexEvaluationFailures;
@@ -58,7 +58,7 @@ public final class IndexSplitFilter implements AutoCloseable {
     /** Skip an index hint when its file mapping coverage is below this fraction. */
     private static final double COVERAGE_SKIP_THRESHOLD = 0.50;
 
-    private final IndexMetadataStore metadataStore;
+    private final IndexQueryMetadata metadataStore;
     private final IndexEvalConfig evalConfig;
     private final ExecutorService evalPool;
 
@@ -69,7 +69,7 @@ public final class IndexSplitFilter implements AutoCloseable {
      * @param evalConfig        evaluation configuration (metrics, timeout, parallelism)
      */
     public IndexSplitFilter(
-            IndexMetadataStore metadataStore,
+            IndexQueryMetadata metadataStore,
             IndexEvalConfig evalConfig) {
         this.metadataStore = Objects.requireNonNull(metadataStore);
         this.evalConfig = Objects.requireNonNull(evalConfig);

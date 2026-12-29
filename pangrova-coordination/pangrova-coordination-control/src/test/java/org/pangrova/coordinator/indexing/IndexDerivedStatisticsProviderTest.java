@@ -8,7 +8,7 @@ import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
-import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
+import org.pangrova.persistence.indexing.api.metadata.IndexQueryMetadata;
 import org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest;
 import org.pangrova.persistence.indexing.api.metadata.ScalarSourceAuthority;
 import org.pangrova.planner.api.statistics.ColumnStatistics;
@@ -99,9 +99,9 @@ class IndexDerivedStatisticsProviderTest {
     @Test
     void resolvedStatisticsAreCachedPerTableAndSnapshot() {
         var reads = new AtomicInteger();
-        var store = (IndexMetadataStore) Proxy.newProxyInstance(
-                IndexMetadataStore.class.getClassLoader(),
-                new Class<?>[] {IndexMetadataStore.class},
+        var store = (IndexQueryMetadata) Proxy.newProxyInstance(
+                IndexQueryMetadata.class.getClassLoader(),
+                new Class<?>[] {IndexQueryMetadata.class},
                 (proxy, method, args) -> {
                     reads.incrementAndGet();
                     return switch (method.getName()) {
@@ -119,7 +119,7 @@ class IndexDerivedStatisticsProviderTest {
     }
 
     private static IndexDerivedStatisticsProvider provider(
-            IndexMetadataStore store, Optional<String> snapshot, boolean appliesDeletes) {
+            IndexQueryMetadata store, Optional<String> snapshot, boolean appliesDeletes) {
         return new IndexDerivedStatisticsProvider(store, TENANT,
                 table -> snapshot,
                 table -> Optional.of(snapshotMetadata(appliesDeletes)));
@@ -137,11 +137,11 @@ class IndexDerivedStatisticsProviderTest {
                 });
     }
 
-    private static IndexMetadataStore store(
+    private static IndexQueryMetadata store(
             List<IndexDescriptor> descriptors, Optional<IndexGenerationManifest> manifest, boolean fail) {
-        return (IndexMetadataStore) Proxy.newProxyInstance(
-                IndexMetadataStore.class.getClassLoader(),
-                new Class<?>[] {IndexMetadataStore.class},
+        return (IndexQueryMetadata) Proxy.newProxyInstance(
+                IndexQueryMetadata.class.getClassLoader(),
+                new Class<?>[] {IndexQueryMetadata.class},
                 (proxy, method, args) -> {
                     if (fail) {
                         throw new IllegalStateException("metadata unavailable");

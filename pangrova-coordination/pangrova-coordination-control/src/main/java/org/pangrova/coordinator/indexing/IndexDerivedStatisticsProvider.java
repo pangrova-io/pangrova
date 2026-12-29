@@ -5,7 +5,7 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
-import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
+import org.pangrova.persistence.indexing.api.metadata.IndexQueryMetadata;
 import org.pangrova.planner.api.statistics.ColumnStatistics;
 import org.pangrova.planner.cost.IndexStatisticsProvider;
 import org.slf4j.Logger;
@@ -32,7 +32,7 @@ public final class IndexDerivedStatisticsProvider implements IndexStatisticsProv
     static final int MAX_CACHED_TABLES = 4096;
     static final double CONFIDENCE = 0.9;
 
-    private final IndexMetadataStore metadataStore;
+    private final IndexQueryMetadata metadataStore;
     private final String tenantId;
     private final Function<QualifiedTableName, Optional<String>> plannedSnapshot;
     private final Function<QualifiedTableName, Optional<SnapshotAwareMetadata>> snapshotMetadata;
@@ -48,7 +48,7 @@ public final class IndexDerivedStatisticsProvider implements IndexStatisticsProv
      * @param snapshotMetadata resolves the connector snapshot facts for a table
      */
     public IndexDerivedStatisticsProvider(
-            IndexMetadataStore metadataStore,
+            IndexQueryMetadata metadataStore,
             String tenantId,
             Function<QualifiedTableName, Optional<String>> plannedSnapshot,
             Function<QualifiedTableName, Optional<SnapshotAwareMetadata>> snapshotMetadata) {

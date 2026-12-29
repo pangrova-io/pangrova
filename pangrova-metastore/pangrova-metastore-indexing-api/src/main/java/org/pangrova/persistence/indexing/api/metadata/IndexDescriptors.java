@@ -134,10 +134,6 @@ public interface IndexDescriptors {
     /** Finds an index by its unique identifier. */
     Optional<IndexDescriptor> findIndex(String indexId);
 
-    /** Lists indexes owned by one tenant for a given table. */
-    List<IndexDescriptor> findIndexesByTable(
-            String tenantId, String catalog, String schema, String table);
-
     /** Lists indexes across tenants for an explicitly global maintenance event. */
     default List<IndexDescriptor> findIndexesByTableForGlobalMaintenance(
             String catalog, String schema, String table) {
@@ -147,16 +143,6 @@ public interface IndexDescriptors {
                 .filter(index -> index.schemaName().equals(schema))
                 .filter(index -> index.tableName().equals(table))
                 .toList();
-    }
-
-    /**
-     * Exact READY candidates whose active publication belongs to the selected
-     * snapshot. Stores unable to prove this contract fail closed.
-     */
-    default List<PublishedIndexCandidate> findPublishedIndexCandidates(
-            String tenantId, String catalog, String schema, String table,
-            String sourceSnapshot, List<String> columns) {
-        return List.of();
     }
 
     /** Marks an index as DROPPED. */

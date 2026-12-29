@@ -10,7 +10,7 @@ import org.pangrova.indexing.pruning.IndexSplitSourceProof;
 import org.pangrova.planner.analysis.ScanPredicates;
 import org.pangrova.coordinator.query.execution.split.SplitFetcher;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
-import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
+import org.pangrova.persistence.indexing.api.metadata.IndexQueryMetadata;
 import org.pangrova.persistence.indexing.api.metadata.PublishedIndexCandidate;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
@@ -50,7 +50,7 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
 
     private final CatalogRegistry catalogRegistry;
     private final IndexSplitFilter splitFilter;
-    private final IndexMetadataStore metadataStore;
+    private final IndexQueryMetadata metadataStore;
     private final IndexPredicateAnalyzer predicateAnalyzer;
     private final IndexSkipRatioRecorder skipRatioRecorder;
 
@@ -64,7 +64,7 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
     public IndexAwareSplitFetcher(
             CatalogRegistry catalogRegistry,
             IndexSplitFilter splitFilter,
-            IndexMetadataStore metadataStore,
+            IndexQueryMetadata metadataStore,
             IndexSkipRatioRecorder skipRatioRecorder) {
         this.catalogRegistry = catalogRegistry;
         this.splitFilter = splitFilter;
