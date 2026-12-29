@@ -19,7 +19,45 @@ pub struct IcebergWritePermit {
     pub commit_fingerprint: Hash,
     pub rule_revision: u64,
     pub stream: Option<crate::source::stream::commit::Commit>,
+    pub generated: Option<Box<GeneratedAppend>>,
     pub proof: Option<WriteQualityProof>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GeneratedAppend {
+    pub parent: Hash,
+    pub policy: Hash,
+    pub head: super::GeneratedColumns,
+}
+
+impl GeneratedAppend {
+    pub fn matches(
+        &self,
+        parent: &super::ManagedIcebergTable,
+        policy: Hash,
+        next: &str,
+        version: u8,
+    ) -> Result<bool, CodecError> {
+        let Some(original) = parent.generated.as_ref() else {
+            return Ok(false);
+        };
+        let Some((id, sequence)) = self.head.snapshot else {
+            return Ok(false);
+        };
+        let commitment = super::IcebergSnapshot::generated_write(parent, policy)?;
+        Ok(self.policy == policy
+            && self.parent == commitment.head_sha256
+            && id != commitment.snapshot_id
+            && sequence == original.snapshot.map_or(0, |(_, seq)| seq) + 1
+            && self.head.declaration == original.declaration
+            && self.head.models == original.models
+            && self.head.metadata.scope_sha256 == original.metadata.scope_sha256
+            && self.head.metadata.object_key != original.metadata.object_key
+            && self
+                .head
+                .require_location(&parent.location, next, version)
+                .is_ok())
+    }
 }
 
 impl IcebergWritePermit {
@@ -77,13 +115,21 @@ impl IcebergWritePermit {
             digest(out, proof.content_sha256)?;
             digest(out, proof.source_sha256)?;
         }
+        if let Some(generated) = &self.generated {
+            if self.stream.is_some() || generated.head.snapshot.is_none() {
+                return Err(CodecError::Inconsistent);
+            }
+            digest(out, generated.parent)?;
+            digest(out, generated.policy)?;
+            generated.head.append(out)?;
+        }
         if let Some(stream) = &self.stream {
             stream.append(out, self.commit_fingerprint)?;
         }
         Ok(())
     }
 
-    pub(super) fn read(r: &mut Cursor<'_>, stream: bool) -> Result<Self, CodecError> {
+    pub(super) fn read(r: &mut Cursor<'_>, tag: u8) -> Result<Self, CodecError> {
         Ok(Self {
             owner: DdlExecutionOwner::read(r)?,
             acceptance_sha256: hash(r)?,
@@ -100,7 +146,16 @@ impl IcebergWritePermit {
                 }),
                 _ => return Err(CodecError::Kind),
             },
-            stream: if stream {
+            generated: if tag == 13 {
+                Some(Box::new(GeneratedAppend {
+                    parent: hash(r)?,
+                    policy: hash(r)?,
+                    head: super::GeneratedColumns::read(r)?,
+                }))
+            } else {
+                None
+            },
+            stream: if tag == 11 {
                 Some(crate::source::stream::commit::Commit::read(r)?)
             } else {
                 None

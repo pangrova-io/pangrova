@@ -69,7 +69,7 @@ final class TaskJournalStoreFixture implements AutoCloseable {
         source.setApplicationName(application);
         authority = new HighAvailabilityCoordinationService(
                 new InMemoryDistributedLease(), new JdbcExecutionAnchorStore(source));
-        journal = new JdbcQueryStateJournal(source, new StateJournalConfig("JDBC", source.getURL(), 20, 20, 24, 50_000));
+        journal = new JdbcQueryStateJournal(source, new StateJournalConfig(20, 20, 50_000));
         authority.start(COORDINATOR_ID);
     }
 

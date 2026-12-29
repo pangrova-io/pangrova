@@ -12,6 +12,131 @@ async fn maintenance_term_excludes_competitors_fences_stale_holders_and_survives
     Box::pin(run_original_query_journal(JournalScenario::Maintenance)).await;
 }
 
+fn table_target(id: u8, attempt: u8) -> owner::LeadershipPurpose {
+    owner::LeadershipPurpose::TableMaintenance {
+        table_id: [id; 16],
+        attempt_id: [attempt; 16],
+    }
+}
+
+fn table_term(db: &GroupDb, id: u8) -> LeadershipTerm {
+    let purpose = owner::LeadershipPurpose::table_lookup([id; 16]).unwrap();
+    let key = purpose.key(generation(db)).unwrap();
+    let raw = value(db, Family::State, &key);
+    assert!(LeadershipTerm::decode_slot(&raw, CoordinatorLeader).is_err());
+    LeadershipTerm::decode_slot(&raw, purpose)
+        .unwrap()
+        .1
+        .unwrap()
+}
+
+fn table_acquire(id: u8, attempt: u8) -> ExecutionAction {
+    ExecutionAction::AcquireLeadership {
+        purpose: table_target(id, attempt),
+        lease_millis: 5000,
+    }
+}
+
+fn table_release(id: u8, attempt: u8, epoch: i64) -> ExecutionAction {
+    ExecutionAction::ReleaseLeadership {
+        purpose: table_target(id, attempt),
+        epoch,
+    }
+}
+
+async fn first_table(
+    db: &GroupDb,
+    sm: &RaftReplica,
+    owner: &mut QualifiedExecutionFixture,
+) -> LeadershipTerm {
+    let term = committed(
+        owner
+            .operation(db, sm, b"table", "", table_acquire(1, 1), 5, 40)
+            .await,
+    );
+    let other = committed(
+        owner
+            .operation(db, sm, b"other-table", "", table_acquire(2, 1), 5, 40)
+            .await,
+    );
+    assert_eq!(table_term(db, 1), term);
+    assert_eq!(table_term(db, 2), other);
+    conflict(
+        owner
+            .operation(db, sm, b"competing-table", "", table_acquire(1, 2), 5, 40)
+            .await,
+    );
+    conflict(
+        owner
+            .operation(
+                db,
+                sm,
+                b"other-attempt",
+                "",
+                table_release(1, 2, term.epoch),
+                5,
+                40,
+            )
+            .await,
+    );
+    conflict(
+        owner
+            .operation(
+                db,
+                sm,
+                b"other-table-id",
+                "",
+                table_release(2, 1, term.epoch),
+                5,
+                40,
+            )
+            .await,
+    );
+    assert!(
+        committed(
+            owner
+                .operation(
+                    db,
+                    sm,
+                    b"end-table",
+                    "",
+                    table_release(2, 1, other.epoch),
+                    5,
+                    40
+                )
+                .await
+        )
+        .released
+    );
+    assert_eq!(table_term(db, 1), term);
+    for id in 2..=8 {
+        let operation = format!("fill-table-{id}");
+        committed(
+            owner
+                .operation(
+                    db,
+                    sm,
+                    operation.as_bytes(),
+                    "",
+                    table_acquire(id, 2),
+                    5,
+                    40,
+                )
+                .await,
+        );
+    }
+    assert!(matches!(
+        owner
+            .operation(db, sm, b"over-table-limit", "", table_acquire(9, 1), 5, 40)
+            .await,
+        TypedResponse::ExecutionOwnerRejected {
+            reason: ExecutionOwnerRejection::Capacity,
+            ..
+        }
+    ));
+    term
+}
+
 fn observed(db: &GroupDb) -> Option<LeadershipTerm> {
     let key = MaintenanceControl.key(generation(db)).unwrap();
     LeadershipTerm::decode_slot(&value(db, Family::State, &key), MaintenanceControl)
@@ -118,6 +243,7 @@ pub(super) async fn transfer(
         std::mem::swap(&mut selected.certificate, cert);
         std::mem::swap(&mut selected.enrollment_revision, revision);
     };
+    let table = Box::pin(first_table(db, sm, &mut peer)).await;
     let original = peer
         .operation(db, sm, b"acquire-maintenance", "", acquire(), 5, 40)
         .await;
@@ -199,6 +325,19 @@ pub(super) async fn transfer(
             .await,
     );
     assert_eq!(observed(db), Some(live));
+    let successor = committed(
+        peer.operation(db, sm, b"table-takeover", "", table_acquire(1, 2), 12, 40)
+            .await,
+    );
+    // The first table is live. Reuse only a different, abandoned slot at the quota boundary.
+    committed(
+        peer.operation(db, sm, b"reclaim-table", "", table_acquire(9, 2), 12, 40)
+            .await,
+    );
+    assert_eq!(table_term(db, 1), successor);
+    assert_eq!(table_term(db, 9).purpose, table_target(9, 2));
+    assert!(successor.epoch > table.epoch);
+    assert_ne!(successor.holder, table.holder);
     let second = committed(
         peer.operation(db, sm, b"takeover", "", acquire(), 12, 40)
             .await,
@@ -238,6 +377,19 @@ pub(super) async fn transfer(
         )
         .await,
     );
+    conflict(
+        peer.operation(
+            db,
+            sm,
+            b"old-table",
+            "",
+            table_release(1, 1, table.epoch),
+            13,
+            40,
+        )
+        .await,
+    );
+    assert_eq!(table_term(db, 1), successor);
     assert_eq!(control(db), Some(next.clone()));
     assert_eq!(observed(db), Some(second.clone()));
     switch(
@@ -255,6 +407,27 @@ pub(super) async fn after_restart(
     owner: &mut QualifiedExecutionFixture,
     active: LeadershipTerm,
 ) {
+    let successor = table_term(db, 1);
+    assert_eq!(successor.holder, active.holder);
+    assert_eq!(successor.purpose, table_target(1, 2));
+    let release_table = table_release(1, 2, successor.epoch);
+    let result = owner
+        .operation(db, sm, b"release-table", "", release_table.clone(), 14, 40)
+        .await;
+    assert!(committed(result.clone()).released);
+    let new = committed(
+        owner
+            .operation(db, sm, b"new-table", "", table_acquire(1, 3), 14, 40)
+            .await,
+    );
+    assert!(new.epoch > successor.epoch);
+    assert_eq!(
+        owner
+            .operation(db, sm, b"release-table", "", release_table, 14, 40)
+            .await,
+        result
+    );
+    assert_eq!(table_term(db, 1), new);
     assert_eq!(observed(db), Some(active.clone()));
     let prior = control(db).unwrap();
     assert_eq!(prior.holder, active.holder);

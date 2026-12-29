@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Commit-time selection for source writes made under a singleton term.
+//! Commit-time selection for source writes made under a global or per-table term.
 //! Every read uses Selected::get. The source writer compares these preimages
 //! together with the business rows, receipt and applied index in its AtomicBatch.
 use super::*;
@@ -45,6 +45,11 @@ impl Selected<'_, '_> {
         let Some(term) = term else {
             return Ok(None);
         };
+        // A table lookup key omits its attempt, so decoding only proves the table ID.
+        // The command must supply the exact granting attempt as well as the epoch.
+        if term.purpose != purpose {
+            return Ok(None);
+        }
         let identity = &term.holder.identity;
         let key =
             coordinator::member_key(self.generation, &identity.coordinator_id).map_err(err)?;

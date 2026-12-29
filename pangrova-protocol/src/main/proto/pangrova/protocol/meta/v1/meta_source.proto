@@ -133,6 +133,7 @@ service SourceAuthorityService {
   // and its externally uploaded immutable write/request frames. No new authority.
   rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
   rpc ReadEmbeddingModels(ReadEmbeddingModelsRequest) returns (ReadEmbeddingModelsResponse);
+  rpc ReadRealtimeEventSlot(ReadRealtimeEventSlotRequest) returns (ReadRealtimeEventSlotResponse);
   rpc ReadRunningStreams(ReadRunningStreamsRequest) returns (ReadRunningStreamsResponse);
   rpc ReadStreamDefinitions(ReadStreamDefinitionsRequest) returns (ReadStreamDefinitionsResponse);
   rpc ReadSecurityAudit(ReadSecurityAuditRequest) returns (ReadSecurityAuditResponse);
@@ -192,6 +193,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_QUALITY_AUDIT = 46;
   SOURCE_INTENT_KIND_LINEAGE_DELIVERY = 48;
   SOURCE_INTENT_KIND_TENANT_MEMBERSHIP = 49;
+  SOURCE_INTENT_KIND_EVENT_SLOT = 65;
   SOURCE_INTENT_KIND_STREAM_CHECKPOINT = 60;
   SOURCE_INTENT_KIND_MATERIALIZATION = 61;
   SOURCE_INTENT_KIND_MATERIALIZATION_REFRESH = 63;
@@ -235,6 +237,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope quality_audit = 27;
     IntentEnvelope lineage_delivery = 29;
     IntentEnvelope tenant_membership = 30;
+    IntentEnvelope event_slot = 46;
     IntentEnvelope stream_checkpoint = 41;
     IntentEnvelope materialization = 42;
     IntentEnvelope materialization_refresh = 44;
@@ -567,6 +570,7 @@ message SourceAuthorityMutationReceipt {
     SourceQualityAuditOutcome quality_audit = 30;
     SourceLineageDeliveryOutcome lineage_delivery = 32;
     SourceTenantMembershipOutcome tenant_membership = 33;
+    bytes event_slot_sha256 = 49;
     bytes stream_checkpoint_sha256 = 44;
     SourceMaterializationOutcome materialization = 45;
     bytes materialization_refresh_sha256 = 47;
@@ -590,6 +594,7 @@ message SourceAuthorityEntered {
     CATALOG_CONFIG = 3;
     NATIVE_PROVIDER = 4;
     MATERIALIZATION = 8;
+    EVENT_SLOT = 9;
     STREAM = 7;
     SEMANTIC = 5;
     QUALITY_RESULT = 6;
@@ -986,6 +991,8 @@ message ReadIcebergInputRequest {
   oneof purpose {
     IcebergMetadataSelection select = 13;
     IcebergQualitySelection quality = 14;
+    // A literal INSERT may select an explicitly authorized empty CREATE parent.
+    IcebergMetadataSelection write = 15;
   }
 }
 
@@ -1027,6 +1034,8 @@ message IcebergInputObservation {
   oneof provenance {
     bytes membership_sha256 = 9;
     bytes signed_metadata_sha256 = 12;
+    // An exact one-UUID write policy. Never a read roster or scan grant.
+    bytes generated_write_sha256 = 20;
   }
   string table_location = 13;
   string metadata_location = 14;
@@ -1181,10 +1190,10 @@ message ReadFileRegistryRequest {
     FileRegistryExternalSnapshots external_snapshots = 16;
     ExternalRegistrationQuery external_registration = 17;
     StageImportQuery stage_import = 18;
+    StageImportWork stage_work = 19;
   }
 }
 
-// Tenant-scoped producer declarations. These establish no table, head or read grant.
 // One existing owner may recover its original import. The selection is input,
 // never evidence of a provider HEAD, durable child write or physical drain.
 message StageImportQuery {
@@ -1198,8 +1207,66 @@ message StageImportObservation {
   bytes canonical_submission = 2;
   uint64 revision = 3;
   optional bool cancel_requested = 4;
+  repeated StageImportHead discovered = 5;
+  StageImportHead rejected = 6;
+  AnchorInstant sealed_at = 7;
+  bool aborted = 8;
 }
 
+message StageImportHead {
+  optional string immutable_version = 1;
+  string etag = 2;
+  optional uint64 size_bytes = 3;
+}
+
+message StageImportWork {
+  oneof selection {
+    StageImportPoll poll = 1;
+    StageImportOwned owned = 2;
+    StageImportTarget target = 3;
+  }
+}
+
+message StageImportTarget {
+  string tenant = 1;
+  string principal = 2;
+  uint64 authorization_revision = 3;
+  string catalog = 4;
+  string incarnation = 5;
+  uint64 catalog_revision = 6;
+  string schema = 7;
+  string table = 8;
+  bytes table_uuid = 9;
+  string physical_id = 10;
+  string dataset_uri = 11;
+}
+
+message StageImportBase {
+  FileRegistryCut cut = 1;
+  StageImportTarget target = 2;
+  optional uint64 current_version = 3;
+}
+
+message StageImportPoll {
+  bool exact = 1;
+  uint64 after = 2;
+  uint32 limit = 3;
+}
+
+message StageImportOwned {
+  bytes import_id = 1;
+  string owner_id = 2;
+  string owner_incarnation = 3;
+  int64 fence = 4;
+}
+
+message StageImportQueue {
+  FileRegistryCut cut = 1;
+  repeated bytes import_id = 2;
+  uint64 next = 3;
+}
+
+// Tenant-scoped producer declarations. These establish no table, head or read grant.
 message FileRegistryExternalSnapshots {
   string dataset_uri = 1;
   optional uint64 version = 2;
@@ -1294,6 +1361,8 @@ message ReadFileRegistryResponse {
     FileRegistrySnapshotListObservation external_snapshots = 8;
     ExternalRegistrationObservation external_registration = 9;
     StageImportObservation stage_import = 10;
+    StageImportQueue stage_queue = 11;
+    StageImportBase stage_base = 12;
     FileRegistryMissing missing = 5;
     SourceAuthorityUnavailable unavailable = 6;
   }
@@ -1844,6 +1913,37 @@ message ReadStreamDefinitionsRequest {
   StreamCommitSelection committed = 7;
   // Exact enrollment, mutually exclusive with name-based listing and pagination.
   optional string event_execution_id = 8;
+}
+// Exact original task fingerprint plus fragment. Observation grants no permission to PUT.
+message ReadRealtimeEventSlotRequest {
+  ReadRoute route = 1;
+  string coordinator_id = 2;
+  string incarnation = 3;
+  bytes seal_sha256 = 4;
+  bytes template_sha256 = 5;
+  AnchorInstant absolute_deadline = 6;
+}
+message RealtimeEventSlotObservation {
+  ReadRealtimeEventSlotRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  bytes reservation = 5;
+  enum Phase {
+    PHASE_UNSPECIFIED = 0;
+    RESERVED = 1;
+    STARTED = 2;
+    ACKNOWLEDGED = 3;
+    VERIFIED = 4;
+  }
+  Phase phase = 6;
+  optional string version_id = 7;
+}
+message ReadRealtimeEventSlotResponse {
+  oneof result {
+    RealtimeEventSlotObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
 }
 // Only the authenticated maintenance holder may visit the current generation.
 // The exclusive cursor is a checkpoint UUID, never an unauthorized name.

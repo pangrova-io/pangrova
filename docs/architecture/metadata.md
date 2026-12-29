@@ -1041,7 +1041,7 @@ if the proposal waited while the signed request and Coordinator lease were
 both valid. The operation ID, canonical intent and archive proof stay
 unchanged. Once dispatched, a missing reply still requires resolution.
 
-The execution group owns separate leadership terms for maintenance
+The execution group owns separate singleton terms for maintenance
 (`MAINTENANCE_CONTROL`) and Coordinator control (`COORDINATOR_LEADER`).
 A Ready Coordinator can acquire either with its registered process fence.
 An epoch issued for one purpose cannot renew or release the other. The
@@ -1051,12 +1051,29 @@ the membership lease. Release requires the live holder and the exact epoch.
 A later acquisition gets a higher epoch, including after a restart.
 
 The `ExecutionOwnerClient.readLeadershipTerm` method requires the exact
-purpose and distinguishes an empty slot from an unavailable read. Released and expired terms remain visible. Check the release flag,
+purpose and distinguishes an empty slot from an unavailable read. Released
+and expired singleton terms remain visible. Check the release flag,
 expiry and full process fence before using a term. The term, execution
 clock and mutation receipt commit in one batch. After a lost reply, resolve
 the original operation. Reading the current term cannot prove the outcome
 of a previous request. An unresolved mutation blocks further mutations for that purpose on
 the same client. The other term and execution anchors can still renew.
+
+Table maintenance uses a separate `TABLE_MAINTENANCE` term for each stable
+table UUID. The key is `table-maintenance:<table UUID>`. The holder is
+`<Coordinator ID>:<attempt UUID>`, backed by the original registered
+Coordinator process fence. Two attempts from the same process compete for
+the same table. Neither can renew or release the other's epoch. A control
+or scheduler term grants no table rights.
+
+Use `ExecutionOwnerClient.readTableTerm` with the 16-byte table UUID to
+observe the current attempt. Releasing the exact grant removes the table
+slot. When a new acquisition reaches the execution record or byte limit,
+MetaServer can reclaim expired table slots in the same atomic batch. An
+empty slot cannot resolve a lost release reply. Resolve the original
+operation by its unchanged intent and operation ID. Term records count
+against the execution budget and are checked during snapshot recovery.
+
 Each protected publication must check its own authority at commit.
 Existing database writes that lock a relational leadership row still
 require that row in the same transaction.
@@ -1560,6 +1577,29 @@ records together. Selected values and absences become conditions of the
 same atomic apply batch as the receipt and applied position. An external
 object upload has its own recorded outcome. A restored generation must
 pass its domain's cross-record checks before it can serve reads.
+
+### External registration in MetaServer
+
+An authenticated QUERY Coordinator resolves the catalog revision, tenant and
+DDL subject before opening the signed format service. An external Iceberg or
+Paimon catalog must declare a separate external read root. A managed Meta
+catalog cannot use this registration path. The host checks the installed
+artifact and loader, asks the format SDK to inspect the requested version,
+and independently reads back the exact object revisions before publication.
+
+Iceberg identifies a primary file under `metadata/` ending in
+`.metadata.json`. Paimon identifies `snapshot/snapshot-<version>`. Lance
+retains its separate Worker manifest proof. The format, catalog incarnation
+and revision, tenant, table key, registration UUID and original observations
+are bound together. The server validates the provider and registration command
+against the original execution and the current authorization revision.
+Unregistering retires the exact registration and leaves external objects intact.
+
+An external registration alone grants no read access. A read requires current
+authorization and the registered identity. A qualified Iceberg read additionally
+requires its signed inventory and the SDK-verified closure. A changed route,
+recreated catalog, another tenant or a replaced registration invalidates the
+selection. Credential material stays in the host's object access configuration.
 
 ### Managed Iceberg read declarations
 
@@ -2217,7 +2257,16 @@ retired: it had no production entry point or bootstrap registration, and its V9
 identity lacked tenant and incarnation dimensions. DROP TABLE goes through
 Table Control and the connector, DROP VIEW delegates to the connector, and
 materialization DROP uses its own tenant-scoped repository and authorization.
-Query lineage uses its durable outbox. The historical V9 migration bytes,
+The Coordinator binds the query journal to its selected MetaServer authority.
+Journal buffer limits control the flush interval, batch size and maximum number
+of resident events. They cannot select a storage backend or change the retention
+of committed records.
+
+Query lineage uses the MetaServer delivery queue. The original execution
+publishes its frozen START and terminal facts. Replaying an acceptance returns
+the original receipt without binding the candidate to the journal or publishing
+a second START. The Coordinator verifies the typed external media read receipt
+and its enclosing event identity before delivery. The historical V9 migration bytes,
 schema and checksums remain intact and are not modified in place.
 
 The Coordinator selects a MetaServer deployment before it accepts publication

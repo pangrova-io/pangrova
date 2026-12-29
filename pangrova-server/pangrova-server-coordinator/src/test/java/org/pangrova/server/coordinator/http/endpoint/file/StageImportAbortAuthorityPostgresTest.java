@@ -99,7 +99,7 @@ class StageImportAbortAuthorityPostgresTest {
         var anchors = new JdbcExecutionAnchorStore(db);
         var child = anchors.tryAcquire(plan.childExecutionId(), "owner", "incarnation", Duration.ofMinutes(5))
                 .orElseThrow();
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 10, 4, 24, 128))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(10, 4, 128))) {
             var request = new QueryAcceptanceRequest("alice", StageImportRows.idempotencyKeyDigest(id),
                     StageImportRows.requestFingerprint(manifest, plan));
             journal.acceptFencedQuerySync(new QueryStateEvent(JournalEventContext.create(1, "owner"),

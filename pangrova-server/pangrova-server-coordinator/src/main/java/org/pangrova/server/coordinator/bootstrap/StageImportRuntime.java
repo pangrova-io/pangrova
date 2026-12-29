@@ -38,7 +38,6 @@ import org.pangrova.file.access.FileSpaceAccessService;
 import org.pangrova.file.worker.WorkerFileClient;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
-import org.pangrova.persistence.file.api.importing.StageImportIntents;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
@@ -87,21 +86,13 @@ final class StageImportRuntime implements AutoCloseable {
     /** Binds the current destination and exact storage authority to the same Stage job owner. */
     @FunctionalInterface
     interface ImportFactory {
-        StageImportStore open(StageImportCurrentAuthority authority, Optional<ObjectLocation> destination,
+        MetaStageImportJobs.Publication open(StageImportCurrentAuthority authority,
+                Optional<ObjectLocation> destination,
                 Optional<ManagedFileCapabilityKeyring> keys);
     }
 
-    /** The checkpoint and publication owner must consume the enrolled FILE request journal. */
-    @FunctionalInterface
-    interface JobFactory {
-        StageImportJobStore open(StageImportIntents requests);
-    }
-
-    record Stores(org.pangrova.persistence.workflow.api.file.StageImportDestinationBaseReader bases,
-            JobFactory jobs, ImportFactory imports) {
+    record Stores(ImportFactory imports) {
         Stores {
-            Objects.requireNonNull(bases, "destination bases");
-            Objects.requireNonNull(jobs, "Stage jobs");
             Objects.requireNonNull(imports, "Stage imports");
         }
     }
@@ -204,12 +195,13 @@ final class StageImportRuntime implements AutoCloseable {
                 files.spaces(), files.profiles(), files.subjects(), access, access, tables::findById, access,
                 StageSubjectGuard.FILE_AUTHORITY);
         authority = exactDestination == null
-                ? new StageImportCurrentAuthority(current, stores.bases(), catalogs, backend, publicationMode)
-                : StageImportCurrentAuthority.privateExact(current, stores.bases(), catalogs,
+                ? new StageImportCurrentAuthority(current, files.stageBases(), catalogs, backend, publicationMode)
+                : StageImportCurrentAuthority.privateExact(current, files.stageBases(), catalogs,
                         exactDestination, exactKeys);
-        jobs = Objects.requireNonNull(stores.jobs().open(files.stageImports()), "Stage jobs");
-        imports = Objects.requireNonNull(stores.imports().open(authority, exactRetirementDestination,
+        var publication = Objects.requireNonNull(stores.imports().open(authority, exactRetirementDestination,
                 Optional.ofNullable(exactKeys)), "Stage imports");
+        imports = publication;
+        jobs = new MetaStageImportJobs(files.stageImports(), publication);
         var context = FileSpaceAccessService.FileSpaceAccessContext.of(
                 System.getProperty("pangrova.files.managed-storage-profile", ""),
                 () -> deps.workers().getActiveWorkers().stream()

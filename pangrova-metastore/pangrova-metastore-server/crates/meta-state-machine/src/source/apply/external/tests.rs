@@ -55,7 +55,7 @@ fn original(id: u8) -> Intent {
                 schema_sha256: [4; 32],
             },
             size: 3,
-            first: page.digest().unwrap(),
+            first: page.digest(RegistrationFormat::Lance).unwrap(),
             id: page.id,
         },
         page: Some(page),
@@ -130,9 +130,14 @@ fn external_registration_statement_and_page_chain_bind_every_original() {
     let mut p = next.page.clone().unwrap();
     p.ordinal = 0;
     p.bytes = vec![9; PAGE_BYTES];
-    p.next = next.page.as_ref().unwrap().digest().unwrap();
+    p.next = next
+        .page
+        .as_ref()
+        .unwrap()
+        .digest(RegistrationFormat::Lance)
+        .unwrap();
     next.original.size += PAGE_BYTES as u32;
-    next.original.first = p.digest().unwrap();
+    next.original.first = p.digest(RegistrationFormat::Lance).unwrap();
     let start = Intent {
         page: Some(p),
         ..next.clone()
@@ -328,4 +333,141 @@ fn external_registration_read_grants_do_not_follow_new_registration_or_survive_r
     assert!(!observe("alice", &original));
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn external_catalog(provider: &str) -> meta_protocol::source::catalog::CatalogDescriptor {
+    use meta_protocol::{
+        managed::format::ManagedNativeAuthority,
+        object::{ImmutableObjectRef, ObjectProvider},
+        source::catalog::{
+            CatalogDescriptor, CatalogState, CatalogStorageContract, CatalogType, DeploymentUse,
+            RoutePolicy,
+        },
+    };
+    CatalogDescriptor {
+        native_format_owner: Some(ManagedNativeAuthority::ExternalProvider),
+        name: "lake".into(),
+        catalog_type: CatalogType::Connector,
+        provider: provider.into(),
+        state: CatalogState::Active,
+        deployment_use: DeploymentUse::Serving,
+        incarnation: "deployment".into(),
+        revision: 4,
+        allowed_tenants: vec!["tenant".into()],
+        storage: Some(CatalogStorageContract {
+            provider: provider.into(),
+            revision: 1,
+            s3: RoutePolicy::RequireStandardBinding,
+            oss: RoutePolicy::RequireStandardBinding,
+            other: RoutePolicy::ValidateOnly,
+        }),
+        content: ImmutableObjectRef {
+            provider: ObjectProvider::S3,
+            scope_sha256: [0x22; 32],
+            object_key: "private/config/descriptor".into(),
+            version_id: "immutable-version".into(),
+            size_bytes: 42,
+            content_sha256: [0x33; 32],
+        },
+        configuration_fingerprint_sha256: [0x44; 32],
+        verified_descriptor_receipt: [0x55; 32],
+    }
+}
+
+#[test]
+fn external_registration_native_format_binds_path_owner_pages_and_receipt() {
+    use meta_protocol::managed::format::ManagedNativeAuthority;
+    let lance = original(6);
+    for (provider, path, other) in [
+        ("iceberg", "metadata/v1.metadata.json", "paimon"),
+        ("paimon", "snapshot/snapshot-7", "iceberg"),
+    ] {
+        let mut intent = lance.clone();
+        intent.original.snapshot.manifest_path = path.into();
+        let format = intent.original.format().unwrap();
+        let page = intent.page.as_ref().unwrap();
+        assert!(page
+            .require(&intent.original, intent.original.first)
+            .is_err());
+        intent.original.first = page.digest(format).unwrap();
+        let catalog = external_catalog(provider);
+        intent.original.require_catalog(&catalog).unwrap();
+        assert!(lance.original.require_catalog(&catalog).is_err());
+        assert!(intent
+            .original
+            .require_catalog(&external_catalog(other))
+            .is_err());
+        let mut invalid = catalog.clone();
+        invalid.native_format_owner = Some(ManagedNativeAuthority::InternalMetaManaged {
+            namespace_id: b"owned".to_vec(),
+        });
+        assert!(intent.original.require_catalog(&invalid).is_err());
+        invalid = catalog.clone();
+        invalid.storage.as_mut().unwrap().s3 =
+            meta_protocol::source::catalog::RoutePolicy::ValidateOnly;
+        assert!(intent.original.require_catalog(&invalid).is_err());
+        invalid = catalog.clone();
+        invalid.allowed_tenants = vec!["other".into()];
+        assert!(intent.original.require_catalog(&invalid).is_err());
+        invalid = catalog.clone();
+        invalid.revision += 1;
+        assert!(intent.original.require_catalog(&invalid).is_err());
+        let source = SourceIntent::External(Box::new(intent.clone()));
+        assert_eq!(
+            SourceIntent::decode_body(57, &source.encode_body().unwrap()).unwrap(),
+            source
+        );
+        assert!(source
+            .require_outcome(&SourceOutcome::External(lance.outcome().unwrap()))
+            .is_err());
+        let header = Header::advance(None, &intent).unwrap();
+        assert!(header.active());
+        let mut retired = intent.clone();
+        retired.page = None;
+        retired.original.id[0] ^= 1;
+        assert!(Header::advance(Some(&header), &retired).is_err());
+        retired.original.id = intent.original.id;
+        assert!(!Header::advance(Some(&header), &retired).unwrap().active());
+        let expected = if provider == "iceberg" {
+            "5953830218f17388bb71c8123f496c751fb5536ae527b0ad5eef6ac28e0dbcce"
+        } else {
+            "9ea9517423483d469b9d22bb40e57161c87e10ecc8e69be5fa9cfa4dc6ed8b27"
+        };
+        assert_eq!(
+            published::hex(&intent.statement_sha256().unwrap()),
+            expected
+        );
+    }
+}
+
+#[test]
+fn external_registration_rejects_aliases_and_wrong_snapshot_versions() {
+    let mut intent = original(6);
+    for path in [
+        "snapshot/snapshot-8",
+        "snapshot/snapshot-07",
+        "snapshot/LATEST",
+        "branch/main/snapshot/snapshot-7",
+        "metadata/.metadata.json",
+        "v1.metadata.json",
+        "metadata/v1.metadata.json?key",
+        "metadata/../v1.metadata.json",
+        "metadata/sub/v1.metadata.json",
+        "metadata/%2fescaped.metadata.json",
+        "_versions/8.manifest",
+        "_versions/07.manifest",
+    ] {
+        intent.original.snapshot.manifest_path = path.into();
+        assert!(intent.original.encode().is_err(), "{path}");
+    }
+    intent.original.snapshot.manifest_path = "snapshot/snapshot-7".into();
+    for root in [
+        "file:///path",
+        "s3://bucket/root/",
+        "oss://bucket/..",
+        "s3://bucket/root%20",
+    ] {
+        intent.original.snapshot.dataset_uri = root.into();
+        assert!(intent.original.encode().is_err(), "{root}");
+    }
 }

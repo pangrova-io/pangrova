@@ -21,7 +21,7 @@ import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.secret.SecretResolver;
-import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory;
+import org.pangrova.server.coordinator.bootstrap.PaimonCatalogFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
@@ -186,15 +186,15 @@ class PaimonPrivateDeploymentUseIntegrationTest {
         ClassLoader loader = PaimonPrivateDeploymentUseIntegrationTest.class.getClassLoader();
         var serving = new PluginConnectorHandleFactory(loader, LITERAL_ONLY, descriptor -> Optional.empty());
         try {
-            var authority = withAuthority ? PaimonAuthoritativeCatalogFactory.create(db, LITERAL_ONLY,
+            var authority = withAuthority ? PaimonCatalogFixture.create(db, LITERAL_ONLY,
                     new JdbcCurrentModelAuthority(),
                     serving.bundledService("paimon", org.pangrova.protocol.catalog.PaimonCatalogFormat.class),
                     stores.control())
-                    : Optional.<PaimonAuthoritativeCatalogFactory>empty();
+                    : Optional.<PaimonCatalogFixture>empty();
             var metadata = MetadataBootstrap.initialize(stores, new PostgresCatalogDeploymentRepository(db),
                     new PostgresTableProjectionRepository(db), new PostgresMetadataProjectionTransactions(db),
                     new PostgresMetadataSyncRepository(db),
-                    PaimonAuthoritativeCatalogFactory.withPrivateMetadata(serving, authority));
+                    PaimonCatalogFixture.withPrivateMetadata(serving, authority));
             return new Started(metadata, serving);
         } catch (RuntimeException | Error failure) {
             serving.shutdown();

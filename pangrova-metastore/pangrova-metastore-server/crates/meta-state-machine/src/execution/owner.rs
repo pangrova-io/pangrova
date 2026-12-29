@@ -540,7 +540,8 @@ pub(crate) fn stage(
             &intent,
             cmd.observed_at,
             authority.membership_expiry,
-            budget.max_lease_millis,
+            budget,
+            snapshot,
             batch,
             &advance,
         );

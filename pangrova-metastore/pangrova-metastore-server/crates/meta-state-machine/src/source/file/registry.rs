@@ -396,7 +396,9 @@ fn read_file_registry(
             *revision,
             get,
         )?),
-        Query::StageImport(_) => return Err(error("missing Stage import authority")),
+        Query::StageImport(_) | Query::StageWork(_) => {
+            return Err(error("missing Stage import authority"))
+        }
         Query::ExternalRegistration(_) => {
             return Err(error("missing external registration authority"))
         }

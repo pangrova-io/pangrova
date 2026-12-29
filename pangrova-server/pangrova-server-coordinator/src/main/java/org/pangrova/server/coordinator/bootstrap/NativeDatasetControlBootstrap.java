@@ -6,9 +6,13 @@ import org.pangrova.coordinator.metadata.NativeDatasetControlClient;
 import org.pangrova.coordinator.metadata.WorkerNativeDatasetControl;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
-import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.protocol.catalog.RealtimeMergeAuthority;
+import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
+import org.pangrova.protocol.catalog.StageFileSnapshotAuthority;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
 
 import java.util.Optional;
@@ -20,11 +24,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final NativeDatasetControlClient client;
     private final java.util.function.Predicate<org.pangrova.coordinator.worker.WorkerInfo> readyForPrivateControl;
     private final WorkerNativeDatasetControl.Dependencies dependencies;
-    private final javax.sql.DataSource metadataDataSource;
-    private final CurrentModelAuthority modelAuthority;
-    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow;
-    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash;
-    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification paimonLookupMor;
+    private final NativeDatasetAuthorities authorities;
     private final org.pangrova.security.api.secret.SecretResolver secrets;
     private boolean closed;
     private TrustedScalarIndexCoordinatorRelease scalarIndexRelease;
@@ -42,41 +42,9 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             java.util.List.of();
 
     NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
-                                 Supplier<HighAvailabilityCoordinationService> coordination,
-                                 javax.sql.DataSource metadataDataSource, CurrentModelAuthority modelAuthority,
-                                 org.pangrova.security.api.secret.SecretResolver secrets) {
-        this(secret, queries, coordination, metadataDataSource, modelAuthority, secrets,
-                org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification.NONE);
-    }
-
-    NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
-            Supplier<HighAvailabilityCoordinationService> coordination, javax.sql.DataSource metadataDataSource,
-            CurrentModelAuthority modelAuthority, org.pangrova.security.api.secret.SecretResolver secrets,
-            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow) {
-        this(secret, queries, coordination, metadataDataSource, modelAuthority, secrets, paimonMow,
-                org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification.NONE);
-    }
-
-    NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
-            Supplier<HighAvailabilityCoordinationService> coordination, javax.sql.DataSource metadataDataSource,
-            CurrentModelAuthority modelAuthority, org.pangrova.security.api.secret.SecretResolver secrets,
-            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
-            org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash) {
-        this(secret, queries, coordination, metadataDataSource, modelAuthority, secrets, paimonMow, paimonDynamicHash,
-                org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification.NONE);
-    }
-
-    NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
-            Supplier<HighAvailabilityCoordinationService> coordination, javax.sql.DataSource metadataDataSource,
-            CurrentModelAuthority modelAuthority, org.pangrova.security.api.secret.SecretResolver secrets,
-            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
-            org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification paimonDynamicHash,
-            org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification paimonLookupMor) {
-        this.paimonLookupMor = java.util.Objects.requireNonNull(paimonLookupMor);
-        this.paimonDynamicHash = java.util.Objects.requireNonNull(paimonDynamicHash);
-        this.paimonMow = java.util.Objects.requireNonNull(paimonMow);
-        this.metadataDataSource = java.util.Objects.requireNonNull(metadataDataSource);
-        this.modelAuthority = java.util.Objects.requireNonNull(modelAuthority, "modelAuthority");
+            Supplier<HighAvailabilityCoordinationService> coordination, NativeDatasetAuthorities authorities,
+            org.pangrova.security.api.secret.SecretResolver secrets) {
+        this.authorities = java.util.Objects.requireNonNull(authorities);
         this.secrets = java.util.Objects.requireNonNull(secrets, "secrets");
         client = new NativeDatasetControlClient(secret);
         readyForPrivateControl = worker ->
@@ -526,7 +494,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 return Optional.empty();
             }
             var owner = query.queryAuthority().orElseThrow();
-            var catalog = catalogAuthority(source.deployment());
+            var catalog = requireAuthority(source.deployment(), NativeDatasetAuthorities.ObservedIndexes.class);
             return dependencies.indexReads().acquire(owner, key, source, catalog,
                     pin -> catalog.pinObservedSearchIndex(key, source, intent.getFieldName(), owner.queryId(), pin))
                     .filter(held -> held.fieldId() == intent.getFieldId())
@@ -554,7 +522,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             if (worker.isEmpty()) return Optional.empty();
             var reader = worker.orElseThrow();
             var owner = query.queryAuthority().orElseThrow();
-            var catalog = catalogAuthority(source.deployment());
+            var catalog = requireAuthority(source.deployment(), NativeDatasetAuthorities.ObservedIndexes.class);
             var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
                     id, reader.workerExecutionIdentity().toProto(), reader.capabilityInventory(), profile);
             if (profile == org.pangrova.protocol.catalog.enums.NativeScalarIndexReadProfile.EXACT_TWO_RESIDUAL) {
@@ -695,8 +663,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         if (closed || realtimeEvents != null) {
             throw new IllegalStateException("Original realtime event release cannot be replaced");
         }
-        var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcRealtimeEventPublicationAuthority(
-                metadataDataSource, modelAuthority, CoordinatorTableWriteAuthority.create());
+        var authority = authorities.eventPublication();
         realtimeEvents = new org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher(
                 runningArtifact, proof, dependencies, client, authority, readyForPrivateControl);
     }
@@ -727,7 +694,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 initializer = realtimeInitializer;
             }
             var proof = initializer.requirePeer(workerId, peer, command);
-            catalogAuthority(proof.source().deployment()).requireRealtimeInitializationProof(proof);
+            requireAuthority(proof.source().deployment(), SourceRealtimeEventInitializationAuthority.class)
+                    .requireRealtimeInitializationProof(proof);
             return command;
         }
         org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher role;
@@ -741,7 +709,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 .RUNTIME_COMMAND_TYPE_LANCE_REALTIME_MERGE) {
             var request = role.mergeControl().requirePeer(workerId, peer, command);
             var source = org.pangrova.protocol.catalog.NativeRealtimeMergeCodec.requireRequest(request).source();
-            catalogAuthority(source.deployment()).realtimeMergeAuthority().requireMergeProof(request);
+            requireAuthority(source.deployment(), RealtimeMergeAuthority.Provider.class)
+                    .realtimeMergeAuthority().requireMergeProof(request);
             return command;
         }
         return role.requireProof(workerId, peer, command);
@@ -768,22 +737,36 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         return Optional.of(sourceCatalog(catalog));
     }
 
-    private JdbcManagedSourceCatalog sourceCatalog(CatalogDescriptor catalog) {
-        return catalogAuthority(new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+    private ManagedSourceCatalog sourceCatalog(CatalogDescriptor catalog) {
+        return catalogAuthority(new SourceCatalogDeployment(
                 catalog.name(), catalog.incarnationId(), catalog.revision()));
     }
 
-    synchronized org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog catalogAuthority(
-            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment) {
+    synchronized ManagedSourceCatalog catalogAuthority(SourceCatalogDeployment deployment) {
         if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
-        return new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(metadataDataSource,
-                deployment,
-                executionId -> requireStarted(dependencies.fencer().get()).currentAnchor(executionId),
-                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
-                        modelAuthority,
-                CoordinatorTableWriteAuthority.create()::requireCurrent, paimonMow,
+        var selected = authorities.catalog(deployment, new NativeDatasetAuthorities.EligibleReads(
                 this::supportsPaimonOssLogicalRoot, this::supportsPaimonHistorySource,
-                this::supportsIcebergEqualityRoot, this::supportsIcebergMixedRoot, paimonDynamicHash, paimonLookupMor);
+                this::supportsIcebergEqualityRoot, this::supportsIcebergMixedRoot));
+        if (!deployment.equals(selected.deployment())) {
+            throw new SecurityException("Native catalog deployment changed");
+        }
+        return selected;
+    }
+
+    StageFileSnapshotAuthority stageFiles(SourceCatalogDeployment deployment) {
+        return requireAuthority(deployment, StageFileSnapshotAuthority.class);
+    }
+
+    LanceOrdinaryFileAuthority ordinaryFiles(SourceCatalogDeployment deployment) {
+        return requireAuthority(deployment, LanceOrdinaryFileAuthority.class);
+    }
+
+    private <T> T requireAuthority(SourceCatalogDeployment deployment, Class<T> capability) {
+        var selected = catalogAuthority(deployment);
+        if (!capability.isInstance(selected)) {
+            throw new IllegalStateException("Catalog does not own " + capability.getSimpleName());
+        }
+        return capability.cast(selected);
     }
 
     private static <T> T requireStarted(T service) {

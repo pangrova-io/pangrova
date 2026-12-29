@@ -175,20 +175,28 @@ fn read(
         .unwrap()
 }
 
+// Tenant, membership, direct roles, base role, delegation overlay (including
+// absence), global revision and exact table policy all debit the pinned view.
+const POLICY_RECORDS: usize = 7;
+
 #[test]
 fn iceberg_read_policy_requires_the_same_uuid_original_pointer_and_current_grant() {
     let (path, db, limits) = source_test_db("iceberg-acl");
     initialize(&db, limits);
-    assert_eq!(read(&db.read_view().unwrap(), &table(), 3, 6), None);
+    assert_eq!(
+        read(&db.read_view().unwrap(), &table(), 3, POLICY_RECORDS),
+        None
+    );
     install(&db, limits, [AclCell::IcebergRead(Box::new(signed()))]);
     let pinned = db.read_view().unwrap();
-    assert_eq!(read(&pinned, &table(), 3, 6), Some(signed()));
+    assert_eq!(read(&pinned, &table(), 3, POLICY_RECORDS), Some(signed()));
+    assert_eq!(read(&pinned, &table(), 3, POLICY_RECORDS - 1), None);
     assert_eq!(read(&pinned, &table(), 3, 5), None);
-    assert_eq!(read(&pinned, &table(), 2, 6), None);
+    assert_eq!(read(&pinned, &table(), 2, POLICY_RECORDS), None);
     let reject = |change: fn(&mut ManagedIcebergTable)| {
         let mut current = table();
         change(&mut current);
-        assert_eq!(read(&pinned, &current, 3, 6), None);
+        assert_eq!(read(&pinned, &current, 3, POLICY_RECORDS), None);
     };
     reject(|t| t.table_uuid = [4; 16]);
     reject(|t| t.table = "archive".into());
@@ -198,15 +206,24 @@ fn iceberg_read_policy_requires_the_same_uuid_original_pointer_and_current_grant
     reject(|t| t.location = "s3://bucket/warehouse/other".into());
     // An old name-only grant cannot follow a replacement table, even with identical metadata.
     install(&db, limits, [grants("events")]);
-    assert_eq!(read(&db.read_view().unwrap(), &table(), 3, 6), None);
+    assert_eq!(
+        read(&db.read_view().unwrap(), &table(), 3, POLICY_RECORDS),
+        None
+    );
     install(
         &db,
         limits,
         [grants("*"), AclCell::AuthorizationRevision(4)],
     );
-    assert_eq!(read(&db.read_view().unwrap(), &table(), 3, 6), None);
-    assert_eq!(read(&db.read_view().unwrap(), &table(), 4, 6), None);
-    assert_eq!(read(&pinned, &table(), 3, 6), Some(signed()));
+    assert_eq!(
+        read(&db.read_view().unwrap(), &table(), 3, POLICY_RECORDS),
+        None
+    );
+    assert_eq!(
+        read(&db.read_view().unwrap(), &table(), 4, POLICY_RECORDS),
+        None
+    );
+    assert_eq!(read(&pinned, &table(), 3, POLICY_RECORDS), Some(signed()));
     drop(pinned);
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
@@ -288,9 +305,9 @@ fn iceberg_read_policy_denies_a_nested_table_sharing_a_parent_metadata_prefix() 
     let pinned = db.read_view().unwrap();
     let mut current = table();
     current.metadata_location = policy.metadata_location.clone();
-    assert_eq!(read(&pinned, &current, 3, 6), None);
+    assert_eq!(read(&pinned, &current, 3, POLICY_RECORDS), None);
     current.location = format!("s3://bucket/{nested}");
-    assert_eq!(read(&pinned, &current, 3, 6), Some(policy));
+    assert_eq!(read(&pinned, &current, 3, POLICY_RECORDS), Some(policy));
     drop(pinned);
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
@@ -386,3 +403,5 @@ fn iceberg_column_tag_requires_the_same_field_and_authority_at_commit() {
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+mod generated;

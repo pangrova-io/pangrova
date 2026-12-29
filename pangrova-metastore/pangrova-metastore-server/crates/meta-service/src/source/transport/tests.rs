@@ -191,6 +191,13 @@ impl SourceRpc for Probe {
     ) -> Result<Response<wire::ReadEmbeddingModelsResponse>, Status> {
         Err(Status::unimplemented("transport probe only"))
     }
+    async fn read_realtime_event_slot(
+        &self,
+        _: Request<wire::ReadRealtimeEventSlotRequest>,
+    ) -> Result<Response<wire::ReadRealtimeEventSlotResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+
     async fn read_running_streams(
         &self,
         _: Request<wire::ReadRunningStreamsRequest>,

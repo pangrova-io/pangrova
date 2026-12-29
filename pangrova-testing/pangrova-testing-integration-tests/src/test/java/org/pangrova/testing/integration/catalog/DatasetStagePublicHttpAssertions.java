@@ -127,13 +127,11 @@ final class DatasetStagePublicHttpAssertions {
 
     private static void withServer(DataSource db, PublishedMedia selected, TrainingDatasetStatementService statements,
             QueryDispatcher dispatch, CoordinatorTaskTracker tracker, HttpScenario scenario) throws Exception {
-        var defaults = StateJournalConfig.NONE;
-        var config = new StateJournalConfig("JDBC", null, defaults.flushIntervalMs(), defaults.batchSize(),
-                defaults.retentionHours(), defaults.maxResidentEvents());
+        var defaults = StateJournalConfig.DEFAULTS;
         String coordinatorId = "dataset-stage-http-coordinator";
         try (var ownership = new HighAvailabilityCoordinationService(
                     new JdbcDistributedLease(db), new JdbcExecutionAnchorStore(db));
-                var durable = new JdbcQueryStateJournal(db, config);
+                var durable = new JdbcQueryStateJournal(db, defaults);
                 var authenticator = new AuthenticationManager(List.of(new StageTestIdentity()))) {
             ownership.start(coordinatorId);
             assertThat(ownership.isLeader(coordinatorId)).isTrue();

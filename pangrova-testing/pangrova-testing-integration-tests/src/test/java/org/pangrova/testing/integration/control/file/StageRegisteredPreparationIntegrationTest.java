@@ -143,7 +143,7 @@ class StageRegisteredPreparationIntegrationTest {
                     workerIdentity.certificateChain(), workerIdentity.privateKey(), tls.root())),
                     worker.manager, TestExchangeTransport.INSTANCE, null, null, null, leases);
             try (var remote = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), new NoOpTracingProvider(), secret);
-                 var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 50, 24, 1000))) {
+                 var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 50, 1000))) {
                 remote.configureCopyTaskTls(new ShuffleTlsConfig(coordinatorIdentity.certificateChain(),
                         coordinatorIdentity.privateKey(), tls.root(), "localhost"));
                 remote.setControlEpochSupplier(() -> 1L);

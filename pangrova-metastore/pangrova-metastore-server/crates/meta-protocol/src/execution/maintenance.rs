@@ -1,4 +1,4 @@
-//! Execution-scope singleton leases use separate slots. Each epoch
+//! Singleton and per-table leases use separate execution-scope slots. Each epoch
 //! is the committed acquisition index, independent of query fencing tokens.
 use super::owner::{self, ExecutionAction, EXECUTION_OWNER_FEATURE};
 use crate::{
@@ -9,23 +9,86 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-const MAX_PAYLOAD: usize = 1 + 2 + 512 + 2 + 256 + 16 + 8 + 12 + 12 + 1;
+const MAX_PAYLOAD: usize = 32 + 1 + 2 + 512 + 2 + 256 + 16 + 8 + 12 + 12 + 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum LeadershipPurpose {
     MaintenanceControl = 1,
     CoordinatorLeader = 2,
+    TableMaintenance {
+        table_id: [u8; 16],
+        attempt_id: [u8; 16],
+    } = 3,
 }
 impl LeadershipPurpose {
     pub fn key(self, generation: u64) -> Result<Vec<u8>, CodecError> {
         let tag = match self {
+            Self::TableMaintenance { table_id, .. } => {
+                if table_id == [0; 16] {
+                    return Err(CodecError::Bounds);
+                }
+                return owner::key(generation, 67, EXECUTION_OWNER_SCOPE, &[&table_id]);
+            }
             Self::MaintenanceControl => 64,
             Self::CoordinatorLeader => 67,
         };
         owner::key(generation, tag, EXECUTION_OWNER_SCOPE, &[])
     }
 
+    /// The framed UUID prefix excludes the singleton coordinator term.
+    pub fn table_range(generation: u64) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
+        let mut start = Self::table_lookup([1; 16])?.key(generation)?;
+        start.truncate(start.len() - 16);
+        let end = crate::state::prefix_upper_bound(&start)?;
+        Ok((start, end))
+    }
+
+    pub fn number(self) -> u8 {
+        match self {
+            Self::MaintenanceControl => 1,
+            Self::CoordinatorLeader => 2,
+            Self::TableMaintenance { .. } => 3,
+        }
+    }
+    pub fn table_lookup(table_id: [u8; 16]) -> Result<Self, CodecError> {
+        if table_id == [0; 16] {
+            return Err(CodecError::Bounds);
+        }
+        Ok(Self::TableMaintenance {
+            table_id,
+            attempt_id: [0; 16],
+        })
+    }
+    pub fn table(self) -> Option<[u8; 16]> {
+        match self {
+            Self::TableMaintenance { table_id, .. } => Some(table_id),
+            _ => None,
+        }
+    }
+    fn same_resource(self, other: Self) -> bool {
+        self.number() == other.number() && self.table() == other.table()
+    }
+    pub(super) fn append_target(self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        if let Self::TableMaintenance {
+            table_id,
+            attempt_id,
+        } = self
+        {
+            if table_id == [0; 16] || attempt_id == [0; 16] {
+                return Err(CodecError::Bounds);
+            }
+            out.extend(table_id);
+            out.extend(attempt_id);
+        }
+        Ok(())
+    }
+    pub(super) fn read_target(c: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        Ok(Self::TableMaintenance {
+            table_id: c.take(16)?.try_into().map_err(|_| CodecError::Bounds)?,
+            attempt_id: c.take(16)?.try_into().map_err(|_| CodecError::Bounds)?,
+        })
+    }
     pub fn decode(value: u8) -> Result<Self, CodecError> {
         match value {
             1 => Ok(Self::MaintenanceControl),
@@ -38,6 +101,7 @@ impl LeadershipPurpose {
         match self {
             Self::MaintenanceControl => original,
             Self::CoordinatorLeader => original + 5,
+            Self::TableMaintenance { .. } => original + 8,
         }
     }
 }
@@ -93,7 +157,8 @@ impl LeadershipTerm {
 
     pub(super) fn append_fields(&self, p: &mut Vec<u8>, revision: u64) -> Result<(), CodecError> {
         self.validate(revision)?;
-        p.push(self.purpose as u8);
+        p.push(self.purpose.number());
+        self.purpose.append_target(p)?;
         p.extend(self.epoch.to_be_bytes());
         self.acquired_at.append(p);
         self.expires_at.append(p);
@@ -107,7 +172,10 @@ impl LeadershipTerm {
     ) -> Result<Self, CodecError> {
         Ok(Self {
             holder,
-            purpose: LeadershipPurpose::decode(c.u8()?)?,
+            purpose: match c.u8()? {
+                3 => LeadershipPurpose::read_target(c)?,
+                value => LeadershipPurpose::decode(value)?,
+            },
             epoch: c.u64()? as i64,
             acquired_at: InstantValue::read(c)?,
             expires_at: InstantValue::read(c)?,
@@ -125,11 +193,14 @@ impl LeadershipTerm {
 
     /// Provision exactly one slot. A missing slot is corruption, never permission to reacquire.
     pub fn empty_slot(revision: u64, purpose: LeadershipPurpose) -> Result<Vec<u8>, CodecError> {
+        if purpose.table().is_some() {
+            return Err(CodecError::Inconsistent);
+        }
         encode(
             Kind::LeadershipTerm,
             revision,
             EXECUTION_OWNER_FEATURE,
-            &[purpose as u8],
+            &[purpose.number()],
             MAX_PAYLOAD,
         )
     }
@@ -163,14 +234,17 @@ impl LeadershipTerm {
         if revision == 0 {
             return Err(CodecError::Inconsistent);
         }
-        if p == [purpose as u8] {
+        if purpose.table().is_none() && p == [purpose.number()] {
             return Ok((revision, None));
         }
         let mut c = Cursor::new(p);
         let holder = coordinator::read_fence(&mut c)?;
         let value = Self::read_fields(&mut c, holder)?;
         c.finish()?;
-        if value.purpose != purpose || value.encode(revision)? != raw {
+        if !value.purpose.same_resource(purpose)
+            || (value.released && purpose.table().is_some())
+            || value.encode(revision)? != raw
+        {
             return Err(CodecError::NonCanonical);
         }
         Ok((revision, Some(value)))

@@ -18,6 +18,9 @@ import org.pangrova.metastore.client.IcebergInputReader.Target;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.security.api.secret.SecretResolver;
+import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.GeneratedAppend;
+import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.GeneratedHead;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
@@ -64,7 +67,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             var input = selected.current();
             var identity = new IcebergOriginalWriteParent.Identity(input.uuid(), input.table().location(),
                     input.table().metadataLocation(), input.snapshot().snapshotId(), selected.lease().sequence,
-                    input.signedRosterSha256().orElseThrow());
+                    input.writeProof().orElseThrow());
             var metadata = new CatalogObjectMembership.ExactReceipt(identity.metadataUri(),
                     input.metadata(), input.metadataSha256());
             return new IcebergOriginalWriteParent(identity, metadata);
@@ -101,7 +104,27 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
     public Approval select(QuerySession session, ConnectorSession connector,
             QualifiedTableName target, WritePolicyObservation observation) {
         var lease = borrow(session, connector, target);
+        if (lease instanceof Lease iceberg && iceberg.generated.isPresent()) {
+            var selected = iceberg.generated.orElseThrow();
+            if (!selected.columns().declaration().equals(observation.declaration().generatedColumnsSha256())) {
+                throw new SecurityException("Managed INSERT declaration changed after selection");
+            }
+            return lease.select(ManagedInsertAuthority.authorize(target, observation, selected.models(),
+                    Optional.of(selected.source())));
+        }
         return lease.select(ManagedInsertAuthority.authorize(target, observation));
+    }
+
+    static Optional<java.util.function.Function<String, GeneratedAppend>> generatedCommit(
+            Approval approval, WriteCommitEntry entry) {
+        if (!entry.authorizationReceipt().declaration().hasGeneratedColumns()) return Optional.empty();
+        if (!(approval instanceof Selected selected) || selected.lease().generated.isEmpty()
+                || !selected.receipt().equals(entry.authorizationReceipt())
+                || !entry.queryId().equals(selected.lease().admission.queryId())
+                || entry.baseSnapshotId() != selected.snapshotId() || entry.cdcSource() != null) {
+            throw new SecurityException("Missing the exact generated INSERT approval");
+        }
+        return Optional.of(selected.lease()::append);
     }
 
     static MetaIcebergOriginals requireStaging(Approval approval, String execution, String tableUuid) {
@@ -149,9 +172,9 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         privateRole.ifPresent(role -> role.requireQualified(descriptor, access.tenant()));
         var target = new Target(access.tenant(), connector.getUser(), access.revision(),
                 catalog.name(), catalog.incarnationId(), catalog.revision(), name.schema(), name.table());
-        var data = access.runtime().managedIcebergCatalogAuthority().inputs().read(target, Optional.empty(),
-                Optional.empty(), Optional.empty(), access.deadline(), access.workflow());
-        if (!(data instanceof Input input) || input.signedRosterSha256().isEmpty()
+        var data = access.runtime().managedIcebergCatalogAuthority().inputs().writeParent(target, Optional.empty(),
+                Optional.empty(), access.deadline(), access.workflow());
+        if (!(data instanceof Input input) || input.writeProof().isEmpty()
                 || input.rowFilter().isPresent() || input.columns().isEmpty()
                 || input.columns().stream().anyMatch(column -> !column.readable() || column.requiresMask())) {
             throw new SecurityException("Managed INSERT requires the exact unrestricted input");
@@ -160,9 +183,23 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         var fields = input.columns().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
                 IcebergInputReader.Column::id, IcebergInputReader.Column::name));
         var decoder = MetaIcebergOriginals.decoder();
-        var selection = decoder.bind(
-                new org.pangrova.connector.api.metadata.table.SchemaTableName(name.schema(), name.table()),
-                input.uuid(), input.table().location(), input.snapshot().snapshotId(), fields, binding.primary());
+        var parent = binding.primary();
+        var schemaTable = new org.pangrova.connector.api.metadata.table.SchemaTableName(name.schema(), name.table());
+        long sequence;
+        java.util.Map<String, String> properties;
+        if (input.snapshot().snapshotId() == -1) {
+            var seed = decoder.publication(input.uuid(), input.table().location(), parent, Optional.empty());
+            if (!seed.fields().equals(fields)) throw new SecurityException("Changed generated field roster");
+            sequence = seed.sequence();
+            properties = seed.properties();
+        } else {
+            var selection = decoder.bind(schemaTable, input.uuid(), input.table().location(),
+                    input.snapshot().snapshotId(), fields, parent);
+            sequence = decoder.snapshotSequence(selection);
+            properties = selection.declaration().requireExactDeclaration().properties();
+        }
+        var generated = input.snapshot().writePolicy().map(ignored ->
+                MetaGeneratedWrite.bind(properties, access, connector.getUser(), parent, name, input));
         access.requireLive();
         var factory = new PluginConnectorHandleFactory(getClass().getClassLoader(), secrets,
                 ignored -> Optional.empty(), ignored -> Optional.empty(), pluginDirectory,
@@ -171,7 +208,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         ConnectorCatalogHandle handle = null;
         try {
             handle = (ConnectorCatalogHandle) factory.create(descriptor);
-            return new Lease(admission, name, target, input, decoder.snapshotSequence(selection),
+            return new Lease(admission, name, target, input, sequence, generated,
                     handle, handle.getMetadata(connector), factory);
         } catch (RuntimeException | Error failure) {
             try {
@@ -201,6 +238,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         private final Target target;
         private final Input input;
         private final long sequence;
+        private final Optional<MetaGeneratedWrite> generated;
         private final ConnectorCatalogHandle handle;
         private final ConnectorMetadata metadata;
         private final PluginConnectorHandleFactory factory;
@@ -208,12 +246,14 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         private boolean connectorClosed;
 
         Lease(SqlSessionAdmission admission, QualifiedTableName name, Target target, Input input, long sequence,
+                Optional<MetaGeneratedWrite> generated,
                 ConnectorCatalogHandle handle, ConnectorMetadata metadata, PluginConnectorHandleFactory factory) {
             this.admission = admission;
             this.name = name;
             this.target = target;
             this.input = input;
             this.sequence = sequence;
+            this.generated = generated;
             this.handle = handle;
             this.metadata = metadata;
             this.factory = factory;
@@ -238,12 +278,30 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
                 throw new SecurityException("Managed INSERT authorization changed");
             }
             privateRole.ifPresent(role -> role.requireQualified(handle.getDescriptor(), access.tenant()));
-            var found = access.runtime().managedIcebergCatalogAuthority().inputs().read(target,
-                    Optional.of(input.uuid()), Optional.of(input.snapshot()), Optional.empty(),
+            var found = access.runtime().managedIcebergCatalogAuthority().inputs().writeParent(target,
+                    Optional.of(input.uuid()), Optional.of(input.snapshot()),
                     access.deadline(), access.workflow());
             var current = sameInput(input, found);
             access.requireLive();
             return current;
+        }
+
+        GeneratedAppend append(String uri) {
+            var current = requireCurrent();
+            var access = authorize(admission, name);
+            var descriptor = handle.getDescriptor();
+            if (access.revision() != target.authorizationRevision()
+                    || !access.catalog(name.catalog()).orElseThrow().matches(descriptor)) {
+                throw new SecurityException("Generated INSERT deployment changed");
+            }
+            var captured = MetaIcebergOriginals.capture(descriptor.properties(), secrets, access,
+                    current.table().location(), uri);
+            var next = MetaIcebergOriginals.decoder().publication(current.uuid(), current.table().location(),
+                    captured, Optional.of(generated.orElseThrow().parent()));
+            access.requireLive();
+            return new GeneratedAppend(current.snapshot().headSha256(), current.snapshot().writePolicy().orElseThrow(),
+                    new GeneratedHead(generated.orElseThrow().columns(), captured.receipt().revision(),
+                            captured.receipt().sha256(), next.snapshot(), next.sequence()));
         }
 
         void requireReceiptSize(long bytes) {

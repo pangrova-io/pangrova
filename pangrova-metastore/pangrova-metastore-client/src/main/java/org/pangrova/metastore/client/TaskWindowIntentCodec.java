@@ -32,6 +32,7 @@ final class TaskWindowIntentCodec {
         MetaWireCodec.requireKnown(input);
         requireOpaque(input.getOperationId());
         requireOpaque(input.getWindowId());
+        CompactionWindow.validate(input);
         AnchorIdentity.requireOrdinaryExecution(input.getExecutionId());
         var deadline = MetaWireCodec.decodeInstant(input.getAbsoluteDeadline());
         ExecutionOwnerIntentCodec.requireMicros(deadline);

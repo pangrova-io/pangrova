@@ -2,7 +2,6 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.enums.NativeWritePreparationOutcome;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
@@ -81,8 +80,8 @@ class NativeDatasetControlBootstrapTest extends ContainerTestBase {
                         anchor.ownerId(), anchor.ownerIncarnation(), Duration.ofSeconds(60));
                  var ownership = new HighAvailabilityCoordinationService(new JdbcDistributedLease(dataSource),
                         new HighAvailabilityCoordinationService.CoordinationConfig(60_000, 20_000), processAuthority.backend());
-                 var bootstrap = new NativeDatasetControlBootstrap("credential", queryRef::get, ownershipRef::get, dataSource,
-                         ModelAuthorityFixtures.models(), ignored -> "fixture")) {
+                 var bootstrap = new NativeDatasetControlBootstrap("credential", queryRef::get, ownershipRef::get,
+                         NativeCatalogFixtures.authorities(dataSource, ownershipRef::get), ignored -> "fixture")) {
                 ownership.bindExecutionAuthority(processAuthority);
                 NativeDatasetControlPlane plane = bootstrap.forCatalog(catalog).orElseThrow();
                 assertThatThrownBy(() -> plane.schemaFingerprint(session, COLUMNS))
@@ -152,8 +151,8 @@ class NativeDatasetControlBootstrapTest extends ContainerTestBase {
                         anchor.ownerId(), anchor.ownerIncarnation(), Duration.ofSeconds(60));
                  var ownership = new HighAvailabilityCoordinationService(new JdbcDistributedLease(dataSource),
                         new HighAvailabilityCoordinationService.CoordinationConfig(60_000, 20_000), processAuthority.backend());
-                 var bootstrap = new NativeDatasetControlBootstrap("credential", queryRef::get, ownershipRef::get, dataSource,
-                         ModelAuthorityFixtures.models(), ignored -> "fixture")) {
+                 var bootstrap = new NativeDatasetControlBootstrap("credential", queryRef::get, ownershipRef::get,
+                         NativeCatalogFixtures.authorities(dataSource, ownershipRef::get), ignored -> "fixture")) {
                 ownership.bindExecutionAuthority(processAuthority); queries.start(); queryRef.set(queries);
                 ownership.start(anchor.ownerId()); ownershipRef.set(ownership);
                 assertThat(ownership.acquireQueryOwnership(anchor.executionId(), anchor.ownerId())).isTrue();

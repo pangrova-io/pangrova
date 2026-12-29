@@ -49,7 +49,7 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-indexing-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-catalog-postgresql</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-client</artifactId></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-jdbc-support</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-jdbc-support</artifactId><scope>test</scope></dependency>
 
 
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metadata-api</artifactId></dependency>
@@ -58,7 +58,7 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-file-postgresql</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-table-memory</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-table-postgresql</artifactId></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-query-postgresql</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-query-postgresql</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-query-memory</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-coordination-api</artifactId></dependency>
 
@@ -71,7 +71,7 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-indexing-strategies-builtin</artifactId><scope>runtime</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-indexing-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-generation-api</artifactId></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-security-postgresql</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-security-postgresql</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-security-memory</artifactId><scope>test</scope></dependency>
   <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-secret-file</artifactId><scope>runtime</scope></dependency>
 
@@ -83,7 +83,7 @@
 
   <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-auth-builtin</artifactId><scope>runtime</scope></dependency>
 
-  <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-jdbc-api</artifactId></dependency>
+  <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-jdbc-api</artifactId><scope>test</scope></dependency>
 
   <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-auth-oauth2</artifactId><scope>runtime</scope></dependency>
 
@@ -586,6 +586,13 @@
                                 <include>org/pangrova/server/coordinator/bootstrap/MaterializedDatasetQualificationMain*.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/RealtimeEventQualificationMain*.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/PaimonPreparedRecoveryProcess*.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/CoordinatorTableWriteAuthority.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/PaimonCatalogFixture.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/PaimonCatalogFixture$*.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/PaimonIssuedWriteFixture.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/PaimonHostCallbacks.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/PaimonHostCallbacks$*.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/PaimonRetainedMemberWindow.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/IcebergInitialPublicationFixture*.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/IcebergInitialSlotFixture*.class</include>
                                 <include>org/pangrova/server/coordinator/bootstrap/IcebergStageDeploymentTestSupport*.class</include>

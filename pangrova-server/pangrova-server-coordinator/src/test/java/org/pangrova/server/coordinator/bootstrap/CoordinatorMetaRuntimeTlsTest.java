@@ -1400,7 +1400,13 @@ final class CoordinatorMetaRuntimeTlsTest {
         final AtomicInteger fileLookups = new AtomicInteger();
         volatile SourceAuthorityMutationRequest lostFileMutation;
         volatile ByteString stageOriginal;
+        volatile org.pangrova.protocol.meta.v1.StageImportPoll stagePoll;
         volatile boolean stageCancelled;
+        volatile org.pangrova.protocol.meta.v1.StageImportHead stageHead;
+        volatile Instant stageSeal;
+        volatile long stageRevision = 7;
+        volatile long stageBase = 7;
+        volatile org.pangrova.protocol.meta.v1.StageImportTarget stageTarget;
         volatile ResolveSourceAuthorityRequest lastFileLookup;
         volatile SourceAuthorityMutationReceipt lostFileReceipt;
         volatile boolean loseProfileDropReply;
@@ -1648,12 +1654,20 @@ final class CoordinatorMetaRuntimeTlsTest {
             if (request.hasStageImport()) {
                 var envelope = request.getStageImport();
                 var body = envelope.getCanonicalOriginalBody();
-                if (envelope.getKind() != 64 || stageOriginal == null || !body.endsWith(stageOriginal)) {
+                var data = body.asReadOnlyByteBuffer().position(40);
+                for (int n = 0; n < 2; n++) {
+                    int size = Short.toUnsignedInt(data.getShort());
+                    data.position(data.position() + size);
+                }
+                long expected = data.getLong();
+                int originalSize = Short.toUnsignedInt(data.getShort());
+                if (envelope.getKind() != 64 || stageOriginal == null
+                        || !body.substring(data.position(), data.position() + originalSize).equals(stageOriginal)) {
                     out.onError(io.grpc.Status.INVALID_ARGUMENT.asRuntimeException());
                     return;
                 }
-                long expected = body.asReadOnlyByteBuffer().getLong(body.size() - stageOriginal.size() - 10);
-                if (expected != 0 && expected != 7) {
+                data.position(data.position() + originalSize);
+                if (expected != 0 && (expected & Long.MAX_VALUE) != stageRevision) {
                     out.onError(io.grpc.Status.ABORTED.asRuntimeException());
                     return;
                 }
@@ -1667,8 +1681,26 @@ final class CoordinatorMetaRuntimeTlsTest {
                     out.onError(io.grpc.Status.UNAVAILABLE.asRuntimeException());
                     return;
                 }
-                stageCancelled = true;
-                receipt.setAppliedRevision(9);
+                if (expected < 0) {
+                    if (data.getLong() != 11) {
+                        out.onError(io.grpc.Status.PERMISSION_DENIED.asRuntimeException());
+                        return;
+                    }
+                    int action = data.get();
+                    if (action == 1 && data.getShort() == 0 && data.getShort() == 2
+                            && data.getShort() == 0x7631 && data.getShort() == 0 && data.getLong() == 9) {
+                        stageHead = org.pangrova.protocol.meta.v1.StageImportHead.newBuilder()
+                                .setImmutableVersion("v1").setSizeBytes(9).build();
+                    } else if (action == 3 && stageHead != null) {
+                        stageSeal = Instant.now().minusMillis(100);
+                    } else {
+                        out.onError(io.grpc.Status.INVALID_ARGUMENT.asRuntimeException());
+                        return;
+                    }
+                } else {
+                    stageCancelled = true;
+                }
+                receipt.setAppliedRevision(++stageRevision);
             } else if (request.hasFileSpace()) {
                 receipt.setFileSpace(org.pangrova.protocol.meta.v1.SourceFileSpaceOutcome.newBuilder()
                         .setAction(1).setChanged(true).setSpace(fileSpaceObservation()));
@@ -1718,10 +1750,29 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .setRoute(request.getRoute());
             var cut = org.pangrova.protocol.meta.v1.FileRegistryCut.newBuilder()
                     .setApplied(log(100)).setObservedAt(at(Instant.now().minusMillis(10)));
-            if (request.hasStageImport() && stageOriginal != null && lostFileReceipt != null) {
-                response.setStageImport(org.pangrova.protocol.meta.v1.StageImportObservation.newBuilder()
-                        .setCut(cut).setCanonicalSubmission(stageOriginal).setRevision(stageCancelled ? 9 : 7)
-                        .setCancelRequested(stageCancelled));
+            if (request.hasStageWork() && request.getStageWork().hasTarget()) {
+                var target = request.getStageWork().getTarget();
+                stageTarget = target;
+                if (target.getAuthorizationRevision() != catalogAclRevision) {
+                    response.setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                            .setReason(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED));
+                } else {
+                    response.setStageBase(org.pangrova.protocol.meta.v1.StageImportBase.newBuilder()
+                            .setCut(cut).setTarget(target).setCurrentVersion(stageBase));
+                }
+            } else if (request.hasStageWork() && request.getStageWork().hasPoll()) {
+                stagePoll = request.getStageWork().getPoll();
+                var queue = org.pangrova.protocol.meta.v1.StageImportQueue.newBuilder().setCut(cut);
+                if (lostFileReceipt != null && stageOriginal != null) queue.addImportId(stageOriginal.substring(1, 17));
+                response.setStageQueue(queue);
+            } else if ((request.hasStageImport() || request.getStageWork().hasOwned())
+                    && stageOriginal != null && lostFileReceipt != null) {
+                var stage = org.pangrova.protocol.meta.v1.StageImportObservation.newBuilder()
+                        .setCut(cut).setCanonicalSubmission(stageOriginal).setRevision(stageRevision)
+                        .setCancelRequested(stageCancelled);
+                if (stageHead != null) stage.addDiscovered(stageHead);
+                if (stageSeal != null) stage.setSealedAt(at(stageSeal));
+                response.setStageImport(stage);
             } else if (request.hasListFileSpaces()) {
                 response.setFileSpaces(org.pangrova.protocol.meta.v1.FileRegistryFileSpaceListObservation
                         .newBuilder().addSpaces(fileSpaceObservation()).setCut(cut));
@@ -3168,26 +3219,16 @@ final class CoordinatorMetaRuntimeTlsTest {
     void privateHostOwnsActualInstalledOssScopeAndNeverRegistersPublicOrChildPorts() throws Exception {
         try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
-            var polls = new AtomicInteger();
-            var jobs = stagePort(StageImportJobStore.class, (method, args) -> {
-                if (!"runnable".equals(method)) throw new AssertionError(method);
-                assertThat(args[0]).isEqualTo(org.pangrova.common.enums.StagePublicationMode.EXACT_VERSIONED);
-                assertThat(args[2]).isEqualTo(false);
-                polls.incrementAndGet();
-                return List.of();
-            });
             var stores = new StageImportRuntime.Stores(
-                    stagePort(org.pangrova.persistence.workflow.api.file.StageImportDestinationBaseReader.class, null),
-                    requests -> {
-                        assertThat(requests).isInstanceOf(MetaStageImportIntents.class);
-                        return jobs;
-                    }, (authority, destination, keys) -> {
+                    (authority, destination, keys) -> {
                         assertThat(destination.orElseThrow().profile().bucket()).isEqualTo("stage-fixture");
                         assertThat(keys).isPresent();
-                        return stagePort(StageImportStore.class, null);
+                        return stagePort(MetaStageImportJobs.Publication.class, null);
                     });
             PrivateExactStageRuntimeTest.verifyPrivateHost(temporary, fixture.runtime, stores);
-            assertThat(polls).hasValue(1);
+            assertThat(fixture.sourceAuthority.stagePoll.getExact()).isTrue();
+            assertThat(fixture.sourceAuthority.stagePoll.getLimit()).isEqualTo(8);
+            assertThat(fixture.sourceAuthority.fileCalls).hasValue(1);
         }
     }
 
@@ -3274,6 +3315,22 @@ final class CoordinatorMetaRuntimeTlsTest {
                             .isEqualTo(io.grpc.Status.Code.UNKNOWN));
             assertThat(fixture.sourceAuthority.fileCalls).hasValue(4);
             assertSingleFileLookup(fixture.sourceAuthority);
+        }
+    }
+
+    @Test
+    void stageWorkUsesTheOriginalExecutionAndSealsOnlyTheObservedSelection() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            fixture.sourceAuthority.stageOriginal = MetaStageImportSubmission.encode(MetaStageImportIntentsTest.original());
+            var physical = stagePort(MetaStageImportJobs.Publication.class, (method, args) -> {
+                if (!"eligible".equals(method)) throw new AssertionError(method);
+                assertThat(args[1]).isEqualTo(false);
+                return true;
+            });
+            MetaStageImportIntentsTest.verifyDiscovery(fixture.runtime, physical);
+            assertSingleFileLookup(fixture.sourceAuthority);
+            assertThat(fixture.sourceAuthority.stageRevision).isEqualTo(9);
         }
     }
 
@@ -4134,16 +4191,19 @@ final class CoordinatorMetaRuntimeTlsTest {
                         tableReads.incrementAndGet();
                         return Optional.of(target).filter(table -> table.tableId().equals(id));
                     }, access, StageSubjectGuard.FILE_AUTHORITY);
-            var base = new AtomicInteger(7);
-            var stage = new StageImportCurrentAuthority(dependencies, (table, tenant) -> {
-                assertThat(table).isSameAs(target);
-                assertThat(tenant).isEqualTo("tenant-a");
-                return base.get();
-            }, registry, "aa".repeat(32), StagePublicationMode.GOVERNED_CONTENT);
+            assertThatThrownBy(() -> subjects.currentStageBase(target, "tenant-a"))
+                    .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+            var stage = new StageImportCurrentAuthority(dependencies, subjects::currentStageBase,
+                    registry, "aa".repeat(32), StagePublicationMode.GOVERNED_CONTENT);
             var request = new StageImportRequest(UUID.randomUUID(), SOURCE_FILE_SPACE_ID, target.tableId(),
                     StageSourceSelection.expectedExact(List.of(new StageSourceSelection.Source("a.png", "v1", 7L))));
             var submission = stage.resolve("tenant-a", alice, request);
             assertThat(submission.destination().baseVersion()).isEqualTo(7);
+            assertThat(source.stageTarget.getPrincipal()).isEqualTo("alice");
+            assertThat(source.stageTarget.getTenant()).isEqualTo("tenant-a");
+            assertThat(source.stageTarget.getPhysicalId()).isEqualTo(target.formatTableUuid());
+            assertThat(source.stageTarget.getDatasetUri()).isEqualTo(target.formatLocation());
+            assertThat(source.stageTarget.getTableUuid().size()).isEqualTo(16);
             assertThat(source.aclReads).hasValue(1);
             var manifest = submission.manifest(now, List.of(new StageImportManifest.Source("a.png", "v1", "e1", 7)));
             assertThat(stage.currentDiscovery(submission)).isEqualTo(alice);
@@ -4152,7 +4212,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThat(source.aclReads).hasValue(3);
             assertThat(stage.resolveStage(manifest, alice).identity()).isEqualTo(alice);
             assertThat(source.aclReads).hasValue(4);
-            base.set(8);
+            source.stageBase = 8;
             assertThat(stage.currentBaseVersion(submission)).isEqualTo(8);
             assertThat(source.aclReads).hasValue(5);
             assertThat(tableReads).hasValue(4);

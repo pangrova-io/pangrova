@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Persist a request, not a discovery result or a grant to publish files.
 use super::*;
+pub mod work;
 use meta_protocol::{
     command::InstantValue,
     source::file::{
@@ -59,6 +60,22 @@ fn current_scope(
     {
         return Ok(None);
     }
+    let target = import::Target {
+        table: o.table.clone(),
+        table_id: o.table_id,
+        physical_table_id: o.physical_table_id.clone(),
+        catalog_incarnation: o.catalog_incarnation.clone(),
+        catalog_revision: o.catalog_revision,
+    };
+    Ok(lance(selected, &target, None)?.filter(|(_, version)| *version >= o.base_version))
+}
+
+fn lance(
+    selected: &mut Selected<'_, '_>,
+    o: &import::Target,
+    dataset: Option<&str>,
+) -> io::Result<Option<([u8; 32], u64)>> {
+    let g = selected.generation;
     let Some(SourceCell::Head(head)) = selected.source(
         published::source_head_identity_key(g, &o.table, &o.catalog_incarnation).map_err(err)?,
     )?
@@ -75,7 +92,7 @@ fn current_scope(
         || head.source.table != o.table
         || head.source.deployment_revision != o.catalog_revision
         || head.source.deployment_incarnation != o.catalog_incarnation
-        || head.version < o.base_version
+        || dataset.is_some_and(|uri| uri != head.source.dataset_uri)
         || c.require_lance_source(
             &o.table,
             &o.catalog_incarnation,
@@ -99,16 +116,21 @@ fn qualified(
     target: &MetaScopeRoute,
     now: InstantValue,
 ) -> io::Result<Option<(InstantValue, [u8; 32], u64)>> {
-    let Some(expiry) = selected.coordinator_owner_purpose(
-        intent.certificate,
-        intent.enrollment,
-        &intent.coordinator,
-        &intent.incarnation,
-        target,
-        now,
-        CoordinatorPurpose::NewQuery,
-    )?
-    else {
+    let Some(expiry) = (if let Some(owner) = intent.owner() {
+        selected
+            .ddl_owner(&owner, target, now)?
+            .map(|owned| owned.member_expires_at.min(owned.anchor.anchor.expires_at))
+    } else {
+        selected.coordinator_owner_purpose(
+            intent.certificate,
+            intent.enrollment,
+            &intent.coordinator,
+            &intent.incarnation,
+            target,
+            now,
+            CoordinatorPurpose::NewQuery,
+        )?
+    }) else {
         return Ok(None);
     };
     Ok(current_scope(selected, &intent.original)?.map(|(scope, version)| (expiry, scope, version)))
@@ -158,20 +180,30 @@ fn transition(
     i: &Intent,
     scope: [u8; 32],
     version: u64,
+    now: InstantValue,
 ) -> Result<Box<Job>, PlanError> {
     match row {
-        None if i.expected == 0 && i.original.base_version == version => Ok(Box::new(Job {
-            original: i.original.clone(),
-            stable_scope: scope,
-            cancelled: false,
-        })),
+        None if i.change.is_none() && i.expected == 0 && i.original.base_version == version => {
+            Ok(Box::new(Job {
+                original: i.original.clone(),
+                stable_scope: scope,
+                cancelled: false,
+                progress: Default::default(),
+            }))
+        }
         Some((revision, mut existing))
             if i.expected == revision
                 && existing.original == i.original
                 && existing.stable_scope == scope
-                && !existing.cancelled =>
+                && !existing.progress.aborted =>
         {
-            existing.cancelled = true;
+            if let Some(step) = &i.change {
+                work::advance(&mut existing, &step.action, now)?;
+            } else if !existing.cancelled {
+                existing.cancelled = true;
+            } else {
+                return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
+            }
             Ok(existing)
         }
         _ => Err(PlanError::Rejected(SourceAuthorityRejection::Conflict)),
@@ -203,17 +235,31 @@ impl Transition<'_> {
             });
         }
         let id = &i.original.import_id;
-        let key = import::key(selected.generation, id).map_err(err)?;
         let row = current(selected, id)?;
         if selected.exhausted {
             return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
         }
         let applied_revision = self.applied.index;
-        let value = SourceCell::StageImport(transition(row, i, scope, version)?)
-            .encode(applied_revision)
-            .map_err(err)?;
+        let job = transition(row.clone(), i, scope, version, cmd.observed_at)?;
+        if let Err(cause) = SourceCell::StageImport(job.clone()).encode(applied_revision) {
+            return if matches!(cause, meta_protocol::storage::CodecError::Bounds) {
+                Err(PlanError::Rejected(SourceAuthorityRejection::Capacity))
+            } else {
+                Err(err(cause).into())
+            };
+        }
+        let before = row.map(|(revision, job)| work::Row(revision, job));
+        let after = work::Row(applied_revision, job);
+        let Some(changes) = selected.plan_row(before.as_ref(), Some(&after), applied_revision)?
+        else {
+            return Err(PlanError::Rejected(if selected.exhausted {
+                SourceAuthorityRejection::Capacity
+            } else {
+                SourceAuthorityRejection::Conflict
+            }));
+        };
         Ok(Mutation {
-            changes: vec![Change::Put(key, value)],
+            changes,
             receipt: SourceAuthorityReceipt {
                 operation_id: cmd.operation_id.clone(),
                 intent_sha256: cmd.intent_sha256,
@@ -227,106 +273,4 @@ impl Transition<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use meta_protocol::source::publication::SourceCell;
-
-    // Same V1 vector as MetaStageImportIntentsTest. It targets a valid empty Lance table.
-    fn command() -> Intent {
-        let mut p = vec![1];
-        p.extend([1; 16]);
-        fn text(p: &mut Vec<u8>, s: &str) {
-            p.extend((s.len() as u16).to_be_bytes());
-            p.extend(s.as_bytes());
-        }
-        for s in ["alice", "tenant", "c", "s", "t"] {
-            text(&mut p, s);
-        }
-        p.extend([2; 16]);
-        p.extend(5u64.to_be_bytes());
-        p.extend(123000u32.to_be_bytes());
-        text(&mut p, "profile");
-        p.extend([3; 16]);
-        p.extend(7u64.to_be_bytes());
-        p.extend([4; 16]);
-        text(&mut p, "catalog-instance");
-        p.extend(8u64.to_be_bytes());
-        p.extend(0u64.to_be_bytes());
-        text(&mut p, "physical");
-        text(&mut p, "blob");
-        p.extend([5; 32]);
-        p.extend([0, 1, 0, 1]);
-        text(&mut p, "p/a");
-        text(&mut p, "v1");
-        p.extend(9u64.to_be_bytes());
-        Intent {
-            certificate: [6; 32],
-            enrollment: 11,
-            coordinator: "coord".into(),
-            incarnation: "process".into(),
-            expected: 0,
-            original: Submission::decode(p).unwrap(),
-        }
-    }
-
-    #[test]
-    fn request_and_receipt_bind_every_original_byte() {
-        let i = command();
-        let hash = i.digest().unwrap();
-        assert_eq!(
-            meta_common::hex::encode_lower(&hash),
-            "bc0552286fd208053a4d67a3c9efed529088a23a13e955a89f65bda6bf090e0f"
-        );
-        let request = SourceIntent::StageImport(Box::new(i.clone()));
-        let mut body = request.encode_body().unwrap();
-        assert_eq!(SourceIntent::decode_body(64, &body).unwrap(), request);
-        body.push(0);
-        assert!(SourceIntent::decode_body(64, &body).is_err());
-        request
-            .require_outcome(&SourceOutcome::StageImport(hash))
-            .unwrap();
-        let mut cancel = i.clone();
-        cancel.expected = 1;
-        assert!(request
-            .require_outcome(&SourceOutcome::StageImport(cancel.digest().unwrap()))
-            .is_err());
-        let mut invalid = i.original.bytes().to_vec();
-        let at = invalid.windows(3).position(|x| x == b"p/a").unwrap();
-        invalid[at..at + 3].copy_from_slice(b"../");
-        assert!(Submission::decode(invalid).is_err());
-    }
-
-    #[test]
-    fn only_the_current_original_can_cancel_after_an_unrelated_head_advance() {
-        let mut i = command();
-        assert!(transition(None, &i, [7; 32], 1).is_err());
-        let Ok(job) = transition(None, &i, [7; 32], 0) else {
-            panic!("initial request rejected")
-        };
-        let cell = SourceCell::StageImport(job.clone());
-        assert_eq!(
-            cell.key(1).unwrap(),
-            import::key(1, &i.original.import_id).unwrap()
-        );
-        assert_eq!(
-            SourceCell::decode(&cell.encode(12).unwrap()).unwrap(),
-            (12, cell)
-        );
-        let row = Some((12, job));
-        assert!(transition(row.clone(), &i, [7; 32], 0).is_err());
-        i.expected = 11;
-        assert!(transition(row.clone(), &i, [7; 32], 1).is_err());
-        i.expected = 12;
-        assert!(transition(row.clone(), &i, [8; 32], 1).is_err());
-        let mut changed = i.original.bytes().to_vec();
-        *changed.last_mut().unwrap() = 10;
-        let mut other = i.clone();
-        other.original = Submission::decode(changed).unwrap();
-        assert!(transition(row.clone(), &other, [7; 32], 1).is_err());
-        let Ok(cancelled) = transition(row, &i, [7; 32], 1) else {
-            panic!("cancel rejected")
-        };
-        assert!(cancelled.cancelled);
-        assert!(transition(Some((13, cancelled)), &i, [7; 32], 1).is_err());
-    }
-}
+mod tests;

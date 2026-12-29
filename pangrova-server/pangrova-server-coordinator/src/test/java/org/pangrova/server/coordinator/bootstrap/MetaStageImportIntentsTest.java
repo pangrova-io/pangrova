@@ -6,7 +6,11 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.enums.StageSourceSelectionMode;
 import org.pangrova.common.file.StageSourceSelection;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore.DiscoveryStep;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.Destination;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.Submission;
 
@@ -31,6 +35,33 @@ final class MetaStageImportIntentsTest {
                 List.of(new StageSourceSelection.Source("p/a", "v1", 9L)));
         return new Submission(id(1), "tenant", "alice", id(2), Instant.ofEpochSecond(5, 123000),
                 "profile", id(3), 7, destination, "05".repeat(32), StagePublicationMode.GOVERNED_CONTENT, selection);
+    }
+
+    static void verifyDiscovery(CoordinatorMetaRuntime runtime, MetaStageImportJobs.Publication physical) {
+        var actor = runtime.sourceActor(Instant.now().plusSeconds(5));
+        var o = original();
+        var anchor = new ExecutionAnchor(o.executionId(), actor.coordinatorId(), actor.coordinatorIncarnation(),
+                11, Instant.now(), Instant.now().plusSeconds(30));
+        var requests = QueryFileServices.fromMeta(runtime).stageImports();
+        var jobs = new MetaStageImportJobs(requests, physical);
+        var user = new UserIdentity("alice", java.util.Set.of(), java.util.Map.of("tenant_id", "tenant"), Instant.EPOCH);
+        jobs.submit(o, user);
+        assertThat(jobs.runnable(StagePublicationMode.GOVERNED_CONTENT, 8)).containsExactly(o.importId());
+        var poll = (DiscoveryStep) jobs.poll(o.importId(), anchor);
+        assertThat(poll.nextPath()).contains("p/a");
+        var source = new StageImportManifest.Source("p/a", "v1", "", 9);
+        var checked = new java.util.concurrent.atomic.AtomicInteger();
+        assertThatThrownBy(() -> jobs.checkpointDiscovery(o.importId(), source, anchor, () -> {
+            throw new IllegalStateException("revoked");
+        })).isInstanceOf(IllegalStateException.class).hasMessage("revoked");
+        jobs.checkpointDiscovery(o.importId(), source, anchor, checked::incrementAndGet);
+        var progress = jobs.sources(o.importId(), "tenant", "alice", 0, 1).orElseThrow();
+        assertThat(progress.sources().get(0).sourceSha256()).isEqualTo(source.sha256());
+        assertThat(jobs.poll(o.importId(), anchor)).isEqualTo(new DiscoveryStep(o, java.util.Optional.empty(), false));
+        var sealed = jobs.sealDiscovery(o.importId(), anchor, checked::incrementAndGet);
+        assertThat(checked).hasValue(2);
+        assertThat(sealed.manifest().orElseThrow().sources()).containsExactly(source);
+        assertThat(sealed.terminal()).isEmpty();
     }
 
     @Test

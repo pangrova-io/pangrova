@@ -1068,7 +1068,7 @@ def system_panorama() -> None:
               "and execution epoch must match on both sides.")
     steps = [
         ("1 · Submit", ["client-http · PangrovaRestClient", "POST /v1/sql-sessions → /v1/query/submit"], BLUE, "HTTP :8080"),
-        ("2 · Session and state", ["QueryManager · QueryStateMachine", "durable journal via QueryStateJournalFactory"], VIOLET, None),
+        ("2 · Session and state", ["QueryManager · QueryStateMachine", "MetaServer query journal"], VIOLET, None),
         ("3 · Authorize", ["security-access · DynamicRbacAccessControl", "row policy + mask compiled into the plan"], VIOLET, None),
         ("4 · Plan", ["SqlCompiler · PangrovaPlanner (Calcite)", "statistics · cost · rules · dynamic filters"], VIOLET, None),
         ("5 · Canonical task", ["protocol v2 TaskRequest + Substrait", "SubmitTaskRequest · application/x-protobuf"], "#1E1B4B", None),

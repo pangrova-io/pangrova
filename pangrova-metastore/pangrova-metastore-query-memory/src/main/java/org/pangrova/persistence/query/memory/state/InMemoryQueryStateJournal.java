@@ -34,7 +34,7 @@ public final class InMemoryQueryStateJournal implements QueryStateJournal {
     private boolean closed;
 
     /** Uses the same finite resident-event policy as the production NONE factory. */
-    public InMemoryQueryStateJournal() { this(StateJournalConfig.NONE.maxResidentEvents()); }
+    public InMemoryQueryStateJournal() { this(StateJournalConfig.DEFAULTS.maxResidentEvents()); }
     /** Creates one process-local owner with an explicit event-count admission limit. */
     public InMemoryQueryStateJournal(int capacity) {
         if (capacity <= 0) throw new IllegalArgumentException("capacity must be positive");

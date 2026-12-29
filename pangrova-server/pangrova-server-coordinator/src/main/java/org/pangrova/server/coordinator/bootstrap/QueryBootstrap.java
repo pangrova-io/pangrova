@@ -341,7 +341,7 @@ final class QueryBootstrap {
     private LanceWorkerStageOperations lanceStageOperations;
 
     synchronized PaimonWorkerStageOperations paimonStageOperations(
-            PaimonAuthoritativeCatalogFactory factory) {
+            PaimonCatalogServices factory) {
         if (compactionStageOperationsClosed || metadataDataSource == null || stateJournal == null) {
             throw new IllegalStateException("Qualified compaction stage control is unavailable");
         }
@@ -397,15 +397,15 @@ final class QueryBootstrap {
 
     /** Route exact old maintenance anchors before HA can classify them as ordinary SQL. */
     synchronized void prepareQualifiedCompactionRecovery(CoordinatorCompactionDeployment deployment,
-            java.util.Optional<PaimonAuthoritativeCatalogFactory> factory) {
+            java.util.Optional<PaimonCatalogServices> factory) {
         if (compactionRecovery != null || recoveredTaskDrains == null || metadataDataSource == null
                 || coordinationService == null || moduleBootstrap == null
-                || moduleBootstrap.getDistributedLease() == null) {
+                || moduleBootstrap.tableMaintenanceLease() == null) {
             throw new IllegalStateException("Qualified compaction recovery composition is unavailable");
         }
         var catalogs = metadataBootstrap.catalogRegistry();
         var paimon = new PaimonCompactionRecoveryRuntime(coordinationService,
-                moduleBootstrap.getDistributedLease(), catalogs.tableMaintenance(), catalogs.tableControl(),
+                moduleBootstrap.tableMaintenanceLease(), catalogs.tableMaintenance(), catalogs.tableControl(),
                 new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement(
                         metadataDataSource), factory, deployment);
         compactionRecovery = new WorkerCompactionRecoveryRuntime(coordinationService,
@@ -427,7 +427,7 @@ final class QueryBootstrap {
                 workerManager::getActiveWorkers, coordinationService::getCurrentEpoch,
                 queryDispatcher, remoteTaskDispatcher);
         nativeReadReceiptPorts.bindRetainedFileWriter(deployment.worker(),
-                coordinationService::requireExecutionAnchor, catalogs::catalogAuthority);
+                coordinationService::requireExecutionAnchor, catalogs::stageFiles);
         retainedStageFileRuns = runs;
     }
 
@@ -440,7 +440,7 @@ final class QueryBootstrap {
 
     /** The transport and Worker route become live before any public query or maintenance entry. */
     synchronized void startQualifiedCompaction(CoordinatorCompactionDeployment deployment,
-            java.util.Optional<PaimonAuthoritativeCatalogFactory> factory,
+            java.util.Optional<PaimonCatalogServices> factory,
             java.util.Optional<IcebergCompactionCatalogs> iceberg, NativeDatasetControlBootstrap lance) {
         requireWorkerCompactionAvailable();
         config.requireAuthenticatedTenancy();
@@ -488,7 +488,7 @@ final class QueryBootstrap {
     private void requireWorkerCompactionAvailable() {
         if (workerCompactionClosed || workerCompactionHost != null || compactionStageTransport != null
                 || metadataDataSource == null || coordinationService == null
-                || moduleBootstrap == null || moduleBootstrap.getDistributedLease() == null
+                || moduleBootstrap == null || moduleBootstrap.tableMaintenanceLease() == null
                 || taskStatusReceiver == null || queryExecutionBootstrap == null || terminalCleanupExecutor == null
                 || !(stateJournal instanceof RecoveredTaskDrainJournal)) {
             throw new IllegalStateException("Qualified distributed compaction composition is unavailable");
@@ -509,7 +509,7 @@ final class QueryBootstrap {
                 taskTracker, taskStatusReceiver, queryDispatcher.workerSelector(), grants,
                 coordinationService::getCurrentEpoch, java.time.Clock.systemUTC());
         var authorities = new org.pangrova.coordinator.query.statement.WorkerCompactionRunHost.Authorities(
-                coordinationService, moduleBootstrap.getDistributedLease(),
+                coordinationService, moduleBootstrap.tableMaintenanceLease(),
                 metadataBootstrap.catalogRegistry().tableMaintenance(), config.coordinatorId());
         var host = new org.pangrova.coordinator.query.statement.WorkerCompactionRunHost(
                 coordinator, authorities, deployment, java.time.Clock.systemUTC(),
@@ -1449,7 +1449,7 @@ final class QueryBootstrap {
                     file.object().size(), file.mimeType());
             return new org.pangrova.coordinator.query.execution.dispatch.RetainedStageFileInsert(
                     table, selection, row, file, source.destinationColumn(),
-                    catalogOwner.catalogAuthority(snapshot.deployment()));
+                    catalogOwner.stageFiles(snapshot.deployment()));
         }
     }
 
@@ -1679,7 +1679,10 @@ final class QueryBootstrap {
     CoordinatorTaskTracker taskTracker() { return taskTracker; }
 
     ExternalIcebergIssuedReadVerifier externalIcebergVerifier(
-            org.pangrova.protocol.catalog.IcebergMixedReadQualification role, ExternalTableMetadataControl external) {
+            org.pangrova.protocol.catalog.IcebergMixedReadQualification role,
+            java.util.function.Function<org.pangrova.protocol.v2.SecurityContext,
+                    ExternalTableMetadataControl> external,
+            java.util.Optional<org.pangrova.protocol.catalog.ExternalPaimonReadQualification> paimon) {
         if (!(stateJournal instanceof CommittedTaskIssuanceReader journal)) {
             throw new IllegalStateException(
                     "External Iceberg reads require the original committed task issuance authority");
@@ -1687,7 +1690,7 @@ final class QueryBootstrap {
         var authority = java.util.Objects.requireNonNull(coordinationService, "Query coordination authority");
         return new ExternalIcebergIssuedReadVerifier(journal, authority::currentDurableExecutionAnchor,
                 taskTracker, workerManager::getActiveWorkers, authority::getCurrentEpoch,
-                role, metadataBootstrap.catalogRegistry(), external);
+                role, metaCatalogProjection, external, paimon);
     }
     CircuitBreakerPolicy circuitBreaker() { return circuitBreaker; }
     /** Exposed for lifecycle tests; this server only carries control-plane statements. */

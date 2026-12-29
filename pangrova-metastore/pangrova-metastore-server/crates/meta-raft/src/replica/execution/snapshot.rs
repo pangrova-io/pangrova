@@ -273,6 +273,7 @@ pub(in crate::replica) struct ExecutionAccounting {
     expected_task_window_rows: u64,
     released_task_records: u64,
     leadership_seen: [bool; 2],
+    table_terms: u64,
     bytes: u64,
 }
 impl ExecutionAccounting {
@@ -391,10 +392,17 @@ impl ExecutionAccounting {
                             ));
                         }
                     }
-                    if std::mem::replace(&mut self.leadership_seen[*purpose as usize - 1], true) {
-                        return Err(err("duplicate leadership term slot"));
+                    if purpose.table().is_some() {
+                        Some(&mut self.table_terms)
+                    } else {
+                        if std::mem::replace(
+                            &mut self.leadership_seen[usize::from(purpose.number()) - 1],
+                            true,
+                        ) {
+                            return Err(err("duplicate leadership term slot"));
+                        }
+                        None
                     }
-                    None
                 }
                 ExecutionRelativeValue::Budget(v) => {
                     if v != &budget {
@@ -624,6 +632,7 @@ impl ExecutionAccounting {
                 || self.task_windows != b.task_windows
                 || self.task_window_slots != b.task_window_slots
                 || self.task_window_credits != b.task_window_credits
+                || self.table_terms != b.table_terms
                 || self.bytes != b.bytes
             {
                 return Err(err(

@@ -6,6 +6,7 @@ import org.pangrova.protocol.meta.v1.ExecutionExpectedOwner;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
 import org.pangrova.protocol.meta.v1.ExecutionTenantPermit;
 import org.pangrova.protocol.meta.v1.LeadershipPurpose;
+import org.pangrova.protocol.meta.v1.TableMaintenanceTarget;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -134,15 +135,49 @@ final class ExecutionOwnerIntentCodec {
     }
 
     static void requirePurpose(LeadershipPurpose purpose) {
-        require(purpose == LeadershipPurpose.MAINTENANCE_CONTROL || purpose == LeadershipPurpose.COORDINATOR_LEADER,
+        require(purpose == LeadershipPurpose.MAINTENANCE_CONTROL || purpose == LeadershipPurpose.COORDINATOR_LEADER
+                || purpose == LeadershipPurpose.TABLE_MAINTENANCE,
                 "Missing or unknown leadership purpose");
+    }
+
+    static TableMaintenanceTarget target(ExecutionOwnerMutationRequest request) {
+        return switch (request.getActionCase()) {
+            case ACQUIRE_LEADERSHIP -> request.getAcquireLeadership().getTable();
+            case RENEW_LEADERSHIP -> request.getRenewLeadership().getTable();
+            case RELEASE_LEADERSHIP -> request.getReleaseLeadership().getTable();
+            default -> throw new IllegalArgumentException("Expected a leadership request");
+        };
+    }
+
+    static void requireUuid(ByteString bytes) {
+        require(bytes.size() == 16 && !bytes.equals(ByteString.copyFrom(new byte[16])),
+                "Expected a nonzero UUID");
+    }
+
+    static void requireTarget(LeadershipPurpose purpose, boolean present, TableMaintenanceTarget target) {
+        require((purpose == LeadershipPurpose.TABLE_MAINTENANCE) == present,
+                "Wrong leadership target");
+        if (present) {
+            requireUuid(target.getTableId());
+            requireUuid(target.getAttemptId());
+        }
     }
 
     private static void leadership(DataOutputStream out, ExecutionOwnerMutationRequest request) throws IOException {
         boolean acquire = request.hasAcquireLeadership();
         boolean release = request.hasReleaseLeadership();
         int action = acquire ? MAINTENANCE_ACQUIRE : release ? MAINTENANCE_RELEASE : MAINTENANCE_RENEW;
-        out.writeByte(purpose(request) == LeadershipPurpose.MAINTENANCE_CONTROL ? action : action + 5);
+        var purpose = purpose(request);
+        var target = target(request);
+        requireTarget(purpose, request.getAcquireLeadership().hasTable() || request.getRenewLeadership().hasTable()
+                || request.getReleaseLeadership().hasTable(), target);
+        if (purpose == LeadershipPurpose.TABLE_MAINTENANCE) {
+            out.writeByte(action + 8);
+            target.getTableId().writeTo(out);
+            target.getAttemptId().writeTo(out);
+        } else {
+            out.writeByte(purpose == LeadershipPurpose.MAINTENANCE_CONTROL ? action : action + 5);
+        }
         if (!acquire) {
             long epoch = release ? request.getReleaseLeadership().getEpoch()
                     : request.getRenewLeadership().getEpoch();

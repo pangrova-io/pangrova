@@ -71,6 +71,7 @@ pub fn source_custody_completion(
         SourceIntent::Task(i) => matches!(&i.action, SourceTaskAction::Finish { .. }),
         SourceIntent::QualityResult(i) => i.custody_only(),
         SourceIntent::Materialization(i) => i.custody_only(),
+        SourceIntent::EventSlot(i) => i.custody_only(),
         SourceIntent::Stream(i) => i.custody_only(),
         SourceIntent::Semantic(i) => i.custody_only(),
         SourceIntent::Catalog(i) => matches!(&i.action, CatalogMutation::Ack { .. }),

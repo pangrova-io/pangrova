@@ -44,7 +44,7 @@ class JournalLiveReadCheckpointIntegrationTest {
             url = connection.getMetaData().getURL();
         }
         var anchors = new JdbcExecutionAnchorStore(db);
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", url, 50, 20, 24, 50_000))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 50_000))) {
             var original = anchors.tryAcquire("original-read", "coordinator", "first", LEASE).orElseThrow();
             var acceptance = accept(journal, original, "a".repeat(64));
             assertThat(journal.freezeLiveReadCheckpoint(original, UUID.randomUUID(), CHECKPOINT)).isFalse();
@@ -73,7 +73,7 @@ class JournalLiveReadCheckpointIntegrationTest {
             url = connection.getMetaData().getURL();
         }
         var anchors = new JdbcExecutionAnchorStore(db);
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", url, 50, 20, 24, 50_000))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 50_000))) {
             var original = anchors.tryAcquire("observed-read", "coordinator", "first", LEASE).orElseThrow();
             var key = "c".repeat(64);
             var retry = new QueryAcceptanceRequest("reader", key, "e".repeat(64));
@@ -112,7 +112,7 @@ class JournalLiveReadCheckpointIntegrationTest {
         var owner = new JdbcExecutionAnchorStore(db)
                 .tryAcquire("racing-read", "coordinator", "first", LEASE).orElseThrow();
         var worker = Executors.newSingleThreadExecutor();
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", url, 50, 20, 24, 50_000));
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 50_000));
                 var dispatched = db.getConnection()) {
             var acceptance = accept(journal, owner, "d".repeat(64));
             dispatched.setAutoCommit(false);
@@ -144,7 +144,7 @@ class JournalLiveReadCheckpointIntegrationTest {
         }
         var anchors = new JdbcExecutionAnchorStore(db);
         var owner = anchors.tryAcquire("exact-shuffle-read", "coordinator", "first", LEASE).orElseThrow();
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", url, 50, 20, 24, 50_000))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 50_000))) {
             var event = accept(journal, owner, "f".repeat(64));
             var registration = new byte[] {15};
             var finalization = new byte[] {17};
@@ -207,7 +207,7 @@ class JournalLiveReadCheckpointIntegrationTest {
                 "graphSha256", graph, "publication", java.util.Map.of("queryId", owner.executionId(),
                         "stageId", 0, "generation", 1, "allocationId", "original-shuffle")));
         var retry = new QueryAcceptanceRequest("reader", "9".repeat(64), "e".repeat(64));
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", url, 50, 20, 24, 50_000))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 50_000))) {
             var event = accept(journal, owner, "9".repeat(64));
             assertThat(journal.freezeLiveReadCheckpoint(owner, event, checkpoint)).isTrue();
             assertThat(journal.recordOriginalShuffle(owner, event, 0, 1, registration, null)).isTrue();
@@ -294,7 +294,7 @@ class JournalLiveReadCheckpointIntegrationTest {
         var anchors = new JdbcExecutionAnchorStore(db);
         var owner = anchors.tryAcquire("adaptive-election", "coordinator", "first", LEASE).orElseThrow();
         var retry = new QueryAcceptanceRequest("reader", "1".repeat(64), "e".repeat(64));
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", url, 50, 20, 24, 50_000))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 50_000))) {
             var event = accept(journal, owner, retry.idempotencyKeyDigest());
             primeAdaptivePredecessor(journal, owner, event);
             assertThat(anchors.yield(owner)).isTrue();
@@ -362,7 +362,7 @@ class JournalLiveReadCheckpointIntegrationTest {
                 finishResult ? "adaptive-cohort-with-result" : "adaptive-cohort", "coordinator", "first", LEASE)
                 .orElseThrow();
         var retry = new QueryAcceptanceRequest("reader", finishResult ? "ab".repeat(32) : "2".repeat(64), "e".repeat(64));
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", url, 50, 20, 24, 50_000))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 50_000))) {
             var event = accept(journal, first, retry.idempotencyKeyDigest());
             primeAdaptivePredecessor(journal, first, event);
             assertThat(anchors.yield(first)).isTrue();

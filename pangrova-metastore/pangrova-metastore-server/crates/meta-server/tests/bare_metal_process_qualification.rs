@@ -2200,6 +2200,12 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
             .await,
     );
     expect_mounted(
+        "SourceAuthorityService/ReadRealtimeEventSlot",
+        source
+            .read_realtime_event_slot(wire::ReadRealtimeEventSlotRequest::default())
+            .await,
+    );
+    expect_mounted(
         "SourceAuthorityService/ReadRunningStreams",
         source
             .read_running_streams(wire::ReadRunningStreamsRequest::default())

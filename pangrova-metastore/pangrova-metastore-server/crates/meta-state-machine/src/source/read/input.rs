@@ -57,7 +57,13 @@ pub fn read_iceberg_input(
     if through <= context.now || selected.exhausted {
         return Ok(None);
     }
-    select(&mut selected, request, context.now, through, false)
+    select(
+        &mut selected,
+        request,
+        context.now,
+        through,
+        request.purpose == IcebergReadPurpose::Write,
+    )
 }
 
 pub(in crate::source) fn select(
@@ -71,6 +77,9 @@ pub(in crate::source) fn select(
     let Some(owned) = load_acl(selected, &request.tenant, &request.principal)? else {
         return Ok(None);
     };
+    if insert != (request.purpose == IcebergReadPurpose::Write) {
+        return Ok(None);
+    }
     if insert {
         let refs = owned.refs();
         let Ok(acl) = owned
@@ -80,11 +89,9 @@ pub(in crate::source) fn select(
             return Ok(None);
         };
         // Name-only grants cannot follow a table recreated under the same name.
-        if !matches!(request.purpose, IcebergReadPurpose::Select)
-            || !["INSERT", "ALTER", "SELECT"].iter().all(|privilege| {
-                iceberg::covers_tables(&acl, &request.catalog, Some(&request.schema), privilege)
-            })
-        {
+        if !["INSERT", "ALTER", "SELECT"].iter().all(|privilege| {
+            iceberg::covers_tables(&acl, &request.catalog, Some(&request.schema), privilege)
+        }) {
             return Ok(None);
         }
     }
@@ -116,6 +123,33 @@ pub(in crate::source) fn select(
         || !rule_matches(selected, request, &table, now)?
     {
         return Ok(None);
+    }
+    if insert && table.generated.is_some() {
+        let Some((policy, proof)) = selected.generated_write_policy(
+            &table,
+            &owned,
+            &request.principal,
+            request.authorization_revision,
+        )?
+        else {
+            return Ok(None);
+        };
+        let snapshot = IcebergSnapshot::generated_write(&table, proof).map_err(err)?;
+        if selected.exhausted
+            || request
+                .snapshot
+                .as_ref()
+                .is_some_and(|wanted| wanted != &snapshot)
+        {
+            return Ok(None);
+        }
+        return Ok(Some(IcebergInput {
+            table,
+            snapshot,
+            provenance: IcebergInputProvenance::GeneratedWrite(proof),
+            policy,
+            valid_through,
+        }));
     }
     let Some(policy) = selected.table_read_policy(
         &table,

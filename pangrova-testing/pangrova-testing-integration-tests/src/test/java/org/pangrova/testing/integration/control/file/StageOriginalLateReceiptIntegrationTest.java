@@ -666,7 +666,7 @@ class StageOriginalLateReceiptIntegrationTest {
             WorkerExecutionIdentity actualWorker) {
         return issueExistingSource(store, jobs, manifest, owner, original, content, deadlineWindow, redeem,
                 actualWorker, event -> {
-                    var config = new StateJournalConfig("JDBC", null, 100, 50, 24, 1000);
+                    var config = new StateJournalConfig(100, 50, 1000);
                     try (var journal = new JdbcQueryStateJournal(db, config)) {
                         journal.appendTaskIssuancesSync(List.of(event));
                     }

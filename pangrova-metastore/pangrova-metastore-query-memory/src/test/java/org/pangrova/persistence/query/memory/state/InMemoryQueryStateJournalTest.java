@@ -14,6 +14,20 @@ import static org.junit.jupiter.api.Assertions.*;
 class InMemoryQueryStateJournalTest {
     private final InMemoryQueryStateJournal journal = new InMemoryQueryStateJournal();
 
+    @Test void independentlyOwnedBuffersNeverShareEventsOrExceedTheirLimit() {
+        var first = query("q-1", "QUEUED", 1000);
+        var settings = new org.pangrova.persistence.query.api.state.StateJournalConfig(100, 50, 1);
+        try (var other = new InMemoryQueryStateJournal(settings.maxResidentEvents())) {
+            assertNotSame(journal, other);
+            other.appendQueryEventSync(first);
+            assertTrue(journal.latestQueryEvent("q-1").isEmpty());
+            assertThrows(JournalWriteException.class,
+                    () -> other.appendQueryEventSync(query("q-2", "QUEUED", 1001)));
+            assertEquals(first, other.latestQueryEvent("q-1").orElseThrow());
+            assertTrue(other.latestQueryEvent("q-2").isEmpty());
+        }
+    }
+
     @Test void appendQueryEventTransfersAndRetainsOneExactFact() {
         QueryStateEvent event = query("q-1", "QUEUED", 1000);
         assertDoesNotThrow(() -> journal.appendQueryEvent(event));

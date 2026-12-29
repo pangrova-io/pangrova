@@ -116,7 +116,7 @@ public final class ReadTaskApproval {
                 || snapshot.snapshotId() != split.getFileDetail().getIceberg().getSnapshotId()) {
             throw new IllegalArgumentException("Missing the exact admitted Iceberg source");
         }
-        return binding(target, input, task, deployment, prefix);
+        return binding(target, input, task, deployment, prefix, false);
     }
 
     /** Sign an INSERT only for the original unfiltered target and the exact physical write binding. */
@@ -126,14 +126,14 @@ public final class ReadTaskApproval {
         var output = task.getExecutionOptions().getWrite().getOutputBinding();
         if (!Sha256Digests.sha256Hex(output.toByteArray()).equals(writeOutputSha256)
                 || !Sha256Digests.isSha256Hex(authorizationSha256) || "0".repeat(64).equals(authorizationSha256)
-                || input.snapshot().snapshotId() <= 0
+                || input.snapshot().snapshotId() <= 0 && input.snapshot().writePolicy().isEmpty()
                 || !String.join(".", target.catalog(), target.schema(), target.table())
                         .equals(task.getExecutionOptions().getWrite().getTargetTable())) {
             throw new IllegalArgumentException("Changed managed INSERT target or authorization");
         }
         var framed = prefix.concat(ByteString.copyFrom(SourceCatalogIntentCodec.encode(
                 out -> out.writeLong(input.snapshot().snapshotId()))));
-        return binding(target, input, task, output.getConnector().getCatalog(), framed)
+        return binding(target, input, task, output.getConnector().getCatalog(), framed, true)
                 .concat(ByteString.copyFrom(HexFormat.of().parseHex(writeOutputSha256)))
                 .concat(ByteString.copyFrom(HexFormat.of().parseHex(authorizationSha256)));
     }
@@ -176,10 +176,11 @@ public final class ReadTaskApproval {
     }
 
     private static ByteString binding(IcebergInputReader.Target target, IcebergInputReader.Input input,
-            TaskRequest task, org.pangrova.protocol.v2.CatalogExecutionBinding deployment, ByteString prefix) {
+            TaskRequest task, org.pangrova.protocol.v2.CatalogExecutionBinding deployment, ByteString prefix,
+            boolean write) {
         var table = input.table();
         var snapshot = input.snapshot();
-        requireUnfilteredSnapshot(input);
+        requireUnfilteredSnapshot(input, write);
         if (!task.getSecurity().getPrincipal().equals(target.principal())
                 || !task.getSecurity().getTenantId().equals(target.tenant())
                 || !deployment.getCatalogName().equals(target.catalog())
@@ -198,7 +199,7 @@ public final class ReadTaskApproval {
             out.writeLong(input.uuid().getLeastSignificantBits());
             out.writeLong(snapshot.headRevision());
             out.write(HexFormat.of().parseHex(snapshot.headSha256()));
-            out.write(HexFormat.of().parseHex(input.signedRosterSha256().orElseThrow()));
+            out.write(HexFormat.of().parseHex(input.writeProof().orElseThrow()));
             text(out, target.catalog());
             text(out, target.incarnation());
             text(out, target.schema());
@@ -206,8 +207,9 @@ public final class ReadTaskApproval {
         }));
     }
 
-    private static void requireUnfilteredSnapshot(IcebergInputReader.Input input) {
-        if (input.signedRosterSha256().isEmpty() || input.membershipSha256().isPresent()
+    private static void requireUnfilteredSnapshot(IcebergInputReader.Input input, boolean write) {
+        if (input.writeProof().isEmpty() || !write && input.snapshot().writePolicy().isPresent()
+                || input.membershipSha256().isPresent()
                 || !Instant.now().isBefore(input.expiresAt()) || input.columns().isEmpty()
                 || input.rowFilter().isPresent() || input.columns().stream().anyMatch(c -> !c.readable()
                         || c.requiresMask())) {

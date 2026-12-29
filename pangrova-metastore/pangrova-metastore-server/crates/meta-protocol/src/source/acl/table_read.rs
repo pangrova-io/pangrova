@@ -68,30 +68,7 @@ impl IcebergReadPolicy {
         self.metadata.append(out, MAX_NATIVE_METADATA_BYTES)?;
         self.append_members(out)?;
         option_text(out, &self.row_filter)?;
-        out.extend((self.columns.len() as u16).to_be_bytes());
-        let mut previous = 0;
-        let mut names = BTreeSet::new();
-        for column in &self.columns {
-            if column.field_id <= previous
-                || column.field_id > i32::MAX as u32
-                || !column.readable && column.mask.is_some()
-                || column.name == "*"
-                || column.name.bytes().any(|c| c.is_ascii_control())
-                || column.name.trim().is_empty()
-                || !names.insert(column.name.to_lowercase())
-            {
-                return Err(CodecError::Inconsistent);
-            }
-            previous = column.field_id;
-            out.extend(column.field_id.to_be_bytes());
-            string(out, &column.name)?;
-            out.push(u8::from(column.readable));
-            option_text(out, &column.mask)?;
-            if out.len() > MAX_ACL_CELL_BYTES {
-                return Err(CodecError::Bounds);
-            }
-        }
-        Ok(())
+        append_columns(out, &self.columns)
     }
 
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -108,19 +85,7 @@ impl IcebergReadPolicy {
         let metadata = ImmutableObjectRef::read(r, MAX_NATIVE_METADATA_BYTES)?;
         let members = Self::read_members(r)?;
         let row_filter = read_option_text(r)?;
-        let count = r.u16()? as usize;
-        if !(1..=MAX_COLUMNS).contains(&count) {
-            return Err(CodecError::Bounds);
-        }
-        let mut columns = Vec::with_capacity(count);
-        for _ in 0..count {
-            columns.push(ReadColumn {
-                field_id: r.u32()?,
-                name: read_string(r)?,
-                readable: boolean(r)?,
-                mask: read_option_text(r)?,
-            });
-        }
+        let columns = read_columns(r)?;
         Ok(Self {
             table,
             catalog_incarnation,
@@ -135,6 +100,118 @@ impl IcebergReadPolicy {
             members,
             row_filter,
             columns,
+        })
+    }
+}
+
+fn append_columns(out: &mut Vec<u8>, columns: &[ReadColumn]) -> Result<(), CodecError> {
+    if !(1..=MAX_COLUMNS).contains(&columns.len()) {
+        return Err(CodecError::Bounds);
+    }
+    out.extend((columns.len() as u16).to_be_bytes());
+    let mut previous = 0;
+    let mut names = BTreeSet::new();
+    for column in columns {
+        if column.field_id <= previous
+            || column.field_id > i32::MAX as u32
+            || !column.readable && column.mask.is_some()
+            || column.name == "*"
+            || column.name.bytes().any(|c| c.is_ascii_control())
+            || column.name.trim().is_empty()
+            || !names.insert(column.name.to_lowercase())
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        previous = column.field_id;
+        out.extend(column.field_id.to_be_bytes());
+        string(out, &column.name)?;
+        out.push(u8::from(column.readable));
+        option_text(out, &column.mask)?;
+        if out.len() > MAX_ACL_CELL_BYTES {
+            return Err(CodecError::Bounds);
+        }
+    }
+    Ok(())
+}
+
+fn read_columns(r: &mut Cursor<'_>) -> Result<Vec<ReadColumn>, CodecError> {
+    let count = r.u16()? as usize;
+    if !(1..=MAX_COLUMNS).contains(&count) {
+        return Err(CodecError::Bounds);
+    }
+    let mut columns = Vec::with_capacity(count);
+    for _ in 0..count {
+        columns.push(ReadColumn {
+            field_id: r.u32()?,
+            name: read_string(r)?,
+            readable: boolean(r)?,
+            mask: read_option_text(r)?,
+        });
+    }
+
+    Ok(columns)
+}
+
+/// An administrator may authorize a specific declaration for one future CREATE.
+/// Its first UUID is consumed atomically and survives removal of the live name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GeneratedWritePolicy {
+    pub table: TableIdentity,
+    pub catalog_incarnation: String,
+    pub catalog_revision: u64,
+    pub declaration: [u8; 32],
+    pub principal: String,
+    pub authorization_revision: u64,
+    pub direct_roles: Vec<String>,
+    pub row_filter: Option<String>,
+    pub columns: Vec<ReadColumn>,
+    pub claimed: Option<[u8; 16]>,
+}
+
+impl GeneratedWritePolicy {
+    pub(super) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        if self.principal == "*"
+            || self.catalog_incarnation == "*"
+            || self.declaration == [0; 32]
+            || !(1..=i64::MAX as u64).contains(&self.catalog_revision)
+            || !(1..=i64::MAX as u64).contains(&self.authorization_revision)
+            || self.direct_roles.is_empty()
+            || self.direct_roles.iter().any(|role| role == "*")
+            || self.claimed == Some([0; 16])
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        self.table.append(out)?;
+        string(out, &self.catalog_incarnation)?;
+        out.extend(self.catalog_revision.to_be_bytes());
+        out.extend(self.declaration);
+        string(out, &self.principal)?;
+        out.extend(self.authorization_revision.to_be_bytes());
+        texts(out, &self.direct_roles, MAX_ROLE_ROSTER)?;
+        option_text(out, &self.row_filter)?;
+        append_columns(out, &self.columns)?;
+        out.push(u8::from(self.claimed.is_some()));
+        if let Some(uuid) = self.claimed {
+            out.extend(uuid);
+        }
+        Ok(())
+    }
+    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            table: TableIdentity::read(r)?,
+            catalog_incarnation: read_string(r)?,
+            catalog_revision: r.u64()?,
+            declaration: r.take(32)?.try_into().map_err(|_| CodecError::Truncated)?,
+            principal: read_string(r)?,
+            authorization_revision: r.u64()?,
+            direct_roles: read_texts(r, MAX_ROLE_ROSTER)?,
+            row_filter: read_option_text(r)?,
+            columns: read_columns(r)?,
+            claimed: if boolean(r)? {
+                Some(r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?)
+            } else {
+                None
+            },
         })
     }
 }

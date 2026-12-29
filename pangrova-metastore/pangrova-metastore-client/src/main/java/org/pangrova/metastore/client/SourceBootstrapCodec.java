@@ -96,6 +96,7 @@ public final class SourceBootstrapCodec {
     private static final int ACL_MEMBERSHIP_TAG = 2;
     private static final int ACL_REVISION_TAG = 6;
     private static final int ACL_ICEBERG_READ_TAG = 7;
+    private static final int ACL_GENERATED_WRITE_TAG = 11;
     private static final int MAX_READ_COLUMNS = 1024;
     private static final int MAX_OBJECT_HOST_BYTES = 253;
     private static final String ZERO_DIGEST = "0".repeat(64);
@@ -539,6 +540,36 @@ public final class SourceBootstrapCodec {
         @Override public String toString() { return "ReadSnapshot[REDACTED]"; }
     }
 
+    /** Signed permission for the first UUID occupying one future generated table name. */
+    public static Row aclGeneratedWrite(String tenant, String catalog, String schema, String table,
+            String catalogIncarnation, long catalogRevision, String declarationSha256, ReadSubject subject,
+            Optional<String> rowFilter, List<ReadColumn> columns) {
+        columns = List.copyOf(columns);
+        if (catalogRevision <= 0 || declarationSha256.equals(ZERO_DIGEST) || columns.isEmpty()
+                || columns.size() > MAX_READ_COLUMNS) {
+            throw new IllegalArgumentException("Invalid generated write policy");
+        }
+        var payload = new ByteArrayOutputStream();
+        payload.write(ACL_GENERATED_WRITE_TAG);
+        for (String value : List.of(tenant, catalog, schema, table, catalogIncarnation)) {
+            frame(payload, policyName(value));
+        }
+        var key = new ByteArrayOutputStream();
+        key.writeBytes(new byte[] {ACL_TAG, 1});
+        frame(key, SOURCE_SCOPE.toByteArray());
+        frame(key, payload.toByteArray());
+        writeU64(payload, catalogRevision);
+        payload.writeBytes(SourceCatalogIntentCodec.digestBytes(declarationSha256));
+        frame(payload, utf8(subject.principal()));
+        writeU64(payload, subject.authorizationRevision());
+        texts(payload, subject.directRoles());
+        writeExpression(payload, rowFilter);
+        writeReadColumns(payload, columns);
+        payload.write(0); // Only MetaServer can consume the slot during CREATE.
+        byte[] value = envelope(KIND_SOURCE_ACL, 1, FEATURE_SOURCE_PUBLICATION, payload.toByteArray());
+        return new Row(key.toByteArray(), value, 1, false);
+    }
+
     /** Additional restrictions on current role grants bound to the exact Iceberg metadata file. */
     public static Row aclIcebergRead(String tenant, String catalog, String schema, String table,
             String catalogIncarnation, UUID tableUuid, ReadSubject subject, ReadSnapshot snapshot,
@@ -768,8 +799,8 @@ public final class SourceBootstrapCodec {
         frame(key, SOURCE_SCOPE.toByteArray());
         try (var in = new DataInputStream(new ByteArrayInputStream(raw, start, length))) {
             int tag = in.readUnsignedByte();
-            if (tag == ACL_ICEBERG_READ_TAG) {
-                Row original = readIcebergPolicy(in);
+            if (tag == ACL_ICEBERG_READ_TAG || tag == ACL_GENERATED_WRITE_TAG) {
+                Row original = readIcebergPolicy(in, tag == ACL_GENERATED_WRITE_TAG);
                 if (in.read() != -1 || !Arrays.equals(relative, original.relativeKey)
                         || !Arrays.equals(raw, original.value)) {
                     throw new IllegalArgumentException("Iceberg read policy differs from original");
@@ -813,13 +844,15 @@ public final class SourceBootstrapCodec {
         }
     }
 
-    private static Row readIcebergPolicy(DataInputStream in) throws IOException {
+    private static Row readIcebergPolicy(DataInputStream in, boolean write) throws IOException {
         String tenant = CatalogCellVerifier.text(in);
         String catalog = CatalogCellVerifier.text(in);
         String schema = CatalogCellVerifier.text(in);
         String table = CatalogCellVerifier.text(in);
         String incarnation = CatalogCellVerifier.text(in);
-        UUID tableUuid = new UUID(in.readLong(), in.readLong());
+        UUID tableUuid = write ? null : new UUID(in.readLong(), in.readLong());
+        long catalogRevision = write ? in.readLong() : 0;
+        String declaration = write ? java.util.HexFormat.of().formatHex(in.readNBytes(32)) : null;
         String principal = CatalogCellVerifier.text(in);
         long revision = in.readLong();
         int roleCount = in.readUnsignedShort();
@@ -827,7 +860,7 @@ public final class SourceBootstrapCodec {
         var roles = new ArrayList<String>(roleCount);
         for (int i = 0; i < roleCount; i++) roles.add(CatalogCellVerifier.text(in));
         var subject = new ReadSubject(principal, revision, roles);
-        var snapshot = new ReadSnapshot(in.readLong(), CatalogCellVerifier.text(in), in.readLong(),
+        var snapshot = write ? null : new ReadSnapshot(in.readLong(), CatalogCellVerifier.text(in), in.readLong(),
                 TransferObject.read(in), IcebergReadRoster.read(in));
         Optional<String> filter = readExpression(in);
         int count = in.readUnsignedShort();
@@ -836,6 +869,11 @@ public final class SourceBootstrapCodec {
         for (int i = 0; i < count; i++) {
             columns.add(new ReadColumn(in.readInt(), CatalogCellVerifier.text(in), in.readBoolean(),
                     readExpression(in)));
+        }
+        if (write) {
+            if (in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed generated write policy");
+            return aclGeneratedWrite(tenant, catalog, schema, table, incarnation, catalogRevision, declaration,
+                    subject, filter, columns);
         }
         return aclIcebergRead(tenant, catalog, schema, table, incarnation, tableUuid, subject, snapshot,
                 filter, columns);

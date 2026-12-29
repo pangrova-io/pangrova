@@ -181,19 +181,30 @@ enum LeadershipPurpose {
   LEADERSHIP_PURPOSE_UNSPECIFIED = 0;
   MAINTENANCE_CONTROL = 1;
   COORDINATOR_LEADER = 2;
+  TABLE_MAINTENANCE = 3;
+}
+
+// A stable table UUID and one acquisition attempt. The Coordinator process
+// remains independently authenticated by the execution-owner fence.
+message TableMaintenanceTarget {
+  bytes table_id = 1;
+  bytes attempt_id = 2;
 }
 message ExecutionAcquireLeadership {
   optional int64 lease_millis = 1;
   LeadershipPurpose purpose = 2;
+  TableMaintenanceTarget table = 3;
 }
 message ExecutionRenewLeadership {
   optional int64 epoch = 1;
   optional int64 lease_millis = 2;
   LeadershipPurpose purpose = 3;
+  TableMaintenanceTarget table = 4;
 }
 message ExecutionReleaseLeadership {
   optional int64 epoch = 1;
   LeadershipPurpose purpose = 2;
+  TableMaintenanceTarget table = 3;
 }
 
 // Resume strictly after the selected expiry key. No authority is conveyed by this cursor.
@@ -228,6 +239,7 @@ message LeadershipTerm {
   optional bool released = 4;
   AnchorInstant acquired_at = 5;
   LeadershipPurpose purpose = 6;
+  TableMaintenanceTarget table = 7;
 }
 
 message ExecutionOwnerMutationRequest {
@@ -386,6 +398,7 @@ message ReadLeadershipTermRequest {
   ReadRoute route = 1;
   AnchorInstant absolute_deadline = 2;
   LeadershipPurpose purpose = 3;
+  bytes table_id = 4;
 }
 
 message LeadershipTermObservation {
@@ -397,6 +410,7 @@ message LeadershipTermObservation {
     CurrentAnchorAbsent missing = 5;
   }
   LeadershipPurpose purpose = 6;
+  bytes table_id = 7;
 }
 
 message ReadLeadershipTermResponse {

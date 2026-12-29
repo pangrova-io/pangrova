@@ -32,6 +32,10 @@ pub(super) fn commit_requires_original_role_and_term(
     for purpose in [
         LeadershipPurpose::CoordinatorLeader,
         LeadershipPurpose::MaintenanceControl,
+        LeadershipPurpose::TableMaintenance {
+            table_id: [1; 16],
+            attempt_id: [2; 16],
+        },
     ] {
         let term_key = purpose.key(1).unwrap();
         let term = LeadershipTerm {
@@ -75,6 +79,22 @@ pub(super) fn commit_requires_original_role_and_term(
             Some(batch)
         };
         let other = match purpose {
+            LeadershipPurpose::TableMaintenance {
+                table_id,
+                attempt_id,
+            } => {
+                let sibling = LeadershipPurpose::TableMaintenance {
+                    table_id: [3; 16],
+                    attempt_id,
+                };
+                assert!(stage(sibling, 6, t(4)).is_none());
+                let lookup = LeadershipPurpose::table_lookup(table_id).unwrap();
+                assert!(stage(lookup, 6, t(4)).is_none());
+                LeadershipPurpose::TableMaintenance {
+                    table_id,
+                    attempt_id: [4; 16],
+                }
+            }
             LeadershipPurpose::CoordinatorLeader => LeadershipPurpose::MaintenanceControl,
             LeadershipPurpose::MaintenanceControl => LeadershipPurpose::CoordinatorLeader,
         };
@@ -83,13 +103,19 @@ pub(super) fn commit_requires_original_role_and_term(
         assert!(stage(purpose, 6, t(2)).is_none());
         assert!(stage(purpose, 6, t(7)).is_none());
         let paused = stage(purpose, 6, t(4)).unwrap();
-        install(
-            &LeadershipTerm {
-                released: true,
-                ..term.clone()
-            },
-            7,
-        );
+        if purpose.table().is_some() {
+            let mut retire = AtomicBatch::new(bounds);
+            retire.delete(Family::State, &term_key).unwrap();
+            assert_eq!(db.commit(retire).unwrap(), CommitOutcome::Applied);
+        } else {
+            install(
+                &LeadershipTerm {
+                    released: true,
+                    ..term.clone()
+                },
+                7,
+            );
+        }
         assert!(stage(purpose, 6, t(4)).is_none());
         // Even a reacquisition by the same member must not rescue the old command.
         install(

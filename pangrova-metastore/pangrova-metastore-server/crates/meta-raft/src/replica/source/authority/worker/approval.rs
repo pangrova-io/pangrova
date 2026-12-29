@@ -82,12 +82,12 @@ impl SignedReadTaskApproval {
             (None, None)
         } else if self.is_insert() {
             input = input.strip_prefix(Self::INSERT)?;
-            let target = iceberg_selection(&mut input)?;
+            let target = iceberg_selection(&mut input, true)?;
             insert = Some([digest(&mut input)?, digest(&mut input)?]);
             (Some(Box::new(target)), None)
         } else if self.is_quality() {
             input = input.strip_prefix(Self::QUALITY)?;
-            let iceberg = iceberg_selection(&mut input)?;
+            let iceberg = iceberg_selection(&mut input, false)?;
             let purpose = quality_selection(&mut input, intent)?;
             (Some(Box::new(iceberg)), Some(purpose))
         } else if self.is_external_lance() {
@@ -107,7 +107,7 @@ impl SignedReadTaskApproval {
             (None, None)
         } else if self.is_iceberg() {
             input = input.strip_prefix(Self::ICEBERG)?;
-            (Some(Box::new(iceberg_selection(&mut input)?)), None)
+            (Some(Box::new(iceberg_selection(&mut input, false)?)), None)
         } else {
             (None, None)
         };
@@ -265,13 +265,19 @@ fn paimon_selection(
 
 fn iceberg_selection(
     input: &mut &[u8],
+    insert: bool,
 ) -> Option<meta_protocol::managed::iceberg::IcebergTaskSelection> {
     use meta_protocol::managed::iceberg::{IcebergSnapshot, IcebergTaskSelection};
     // The Worker verifies the exact Substrait bytes before forwarding the
     // original seal. Both the plan hash and the seal are covered by the signature.
     digest(input)?;
     let data_sha256 = digest(input)?;
-    let snapshot_id = number(input)?;
+    let snapshot_id = if insert && input.starts_with(&(-1i64).to_be_bytes()) {
+        input.split_off(..8)?;
+        0
+    } else {
+        number(input)?
+    };
     Some(IcebergTaskSelection {
         data_sha256,
         authorization_revision: number(input)?,

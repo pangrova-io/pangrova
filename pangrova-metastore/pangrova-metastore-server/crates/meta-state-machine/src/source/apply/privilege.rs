@@ -214,7 +214,7 @@ impl Selected<'_, '_> {
     ) -> Result<Option<([u8; 16], [u8; 32])>, PlanError> {
         use meta_protocol::source::{
             acl::TableIdentity,
-            external::{Cell, Target},
+            external::{Cell, RegistrationFormat, Target},
         };
         if !matches!(change.operation, Operation::Grant { .. })
             || change.object_type != "TABLE"
@@ -229,7 +229,7 @@ impl Selected<'_, '_> {
         let Some(CatalogCell::Current(catalog)) = self.catalog(key)? else {
             return Ok(None);
         };
-        if catalog.provider != "lance" {
+        if RegistrationFormat::catalog(&catalog).is_err() {
             return Ok(None);
         }
         let target = Target {
@@ -257,15 +257,7 @@ impl Selected<'_, '_> {
             return Err(conflict());
         }
         let original = crate::source::external::bound(self, &id, &target, revision)?;
-        if catalog
-            .require_lance_source(
-                &target.table,
-                &target.incarnation,
-                target.revision,
-                &original.snapshot.dataset_uri,
-            )
-            .is_err()
-        {
+        if original.require_catalog(&catalog).is_err() {
             return Err(PlanError::Denied);
         }
         Ok(Some((id, original.digest().map_err(err)?)))

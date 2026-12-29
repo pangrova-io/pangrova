@@ -87,6 +87,7 @@ pub enum SourceBootstrapCell {
 // Only a foreground command can publish a delegation and its original receipt.
 fn require_original_acl(row: &AclCell) -> Result<(), CodecError> {
     match row {
+        AclCell::GeneratedWrite(v) if v.claimed.is_some() => Err(CodecError::Inconsistent),
         AclCell::Delegations(_)
         | AclCell::GrantLocation { .. }
         | AclCell::PrivilegeRecord { .. } => Err(CodecError::Inconsistent),
@@ -118,10 +119,12 @@ impl SourceBootstrapCell {
                 | SourceCell::IcebergRoot(_)
                 | SourceCell::Embedding(_)
                 | SourceCell::ModelReference(_)
+                | SourceCell::EventSlot(_)
                 | SourceCell::EventHead(_)
                 | SourceCell::StreamCheckpoint(_)
                 | SourceCell::Stream(_)
                 | SourceCell::StageImport(_)
+                | SourceCell::StagePending(_)
                 | SourceCell::SecurityAudit(_)
                 | SourceCell::PaimonEvolution(_)
                 | SourceCell::Paimon(_)
@@ -1119,7 +1122,9 @@ impl PendingSourceImportProof {
             crate::source::publication::SourceRelativeValue::Subject(_)
                 | crate::source::publication::SourceRelativeValue::Materialization(_)
                 | crate::source::publication::SourceRelativeValue::Source(
-                    SourceCell::EventHead(_) | SourceCell::StreamCheckpoint(_)
+                    SourceCell::EventSlot(_)
+                        | SourceCell::EventHead(_)
+                        | SourceCell::StreamCheckpoint(_)
                 )
                 | crate::source::publication::SourceRelativeValue::Source(SourceCell::Stream(_))
                 | crate::source::publication::SourceRelativeValue::Source(
@@ -1128,6 +1133,7 @@ impl PendingSourceImportProof {
                         | SourceCell::Embedding(_)
                         | SourceCell::ModelReference(_)
                         | SourceCell::StageImport(_)
+                        | SourceCell::StagePending(_)
                         | SourceCell::SecurityAudit(_)
                 )
                 | crate::source::publication::SourceRelativeValue::Lineage(_)

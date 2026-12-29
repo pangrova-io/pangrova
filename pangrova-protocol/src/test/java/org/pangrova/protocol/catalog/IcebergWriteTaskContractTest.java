@@ -114,10 +114,24 @@ class IcebergWriteTaskContractTest {
     }
 
     private static ByteString approval(TaskRequest task) throws IOException {
+        return approval(task, 88);
+    }
+
+    @Test
+    void onlyAnInitialSentinelOrRealSnapshotCanBeSelectedForInsert() throws IOException {
+        var task = task(33);
+        assertThat(IcebergWriteTaskContract.selected(task, approval(task, -1)).baseSnapshot()).isEqualTo(-1);
+        for (long snapshot : new long[] {0, -2}) {
+            assertThatThrownBy(() -> IcebergWriteTaskContract.selected(task, approval(task, snapshot)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    private static ByteString approval(TaskRequest task, long snapshot) throws IOException {
         var buffer = new ByteArrayOutputStream();
         var out = new DataOutputStream(buffer);
         IcebergWriteTaskContract.prefix(task).writeTo(out);
-        out.writeLong(88);
+        out.writeLong(snapshot);
         out.writeLong(2);
         out.writeLong(5);
         out.writeLong(TABLE.getMostSignificantBits());

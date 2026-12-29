@@ -5,6 +5,8 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.client.IcebergInputReader.Target;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
@@ -14,7 +16,9 @@ import org.pangrova.server.coordinator.bootstrap.MetaQueryJournalPublisher.Initi
 import java.time.Instant;
 import java.util.UUID;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.pangrova.server.coordinator.bootstrap.CoordinatorReadTaskApproval.requireInsertAcceptance;
 
 final class CoordinatorReadTaskApprovalTest {
@@ -42,6 +46,20 @@ final class CoordinatorReadTaskApprovalTest {
         var request = new QueryAcceptanceRequest(actor, "32".repeat(32), FINGERPRINT);
         return new QueryStateEvent(context, QUERY, "INSERT INTO lake.sales.orders VALUES (1)", null,
                 "QUEUED", null, QueryAcceptance.pending(request, QUERY, 10000));
+    }
+
+    @Test
+    void onlyPaimonWritesReopenTheOriginalSdkInventory() {
+        var task = TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_WRITE);
+        assertFalse(CoordinatorReadTaskApproval.paimonInsert(task.build()));
+        var catalog = task.getExecutionOptionsBuilder().getWriteBuilder().getOutputBindingBuilder()
+                .getConnectorBuilder().getCatalogBuilder();
+        catalog.setConnectorProvider("iceberg");
+        assertFalse(CoordinatorReadTaskApproval.paimonInsert(task.build()));
+        catalog.setConnectorProvider("paimon");
+        assertTrue(CoordinatorReadTaskApproval.paimonInsert(task.build()));
+        task.setTaskKind(TaskKind.TASK_KIND_READ);
+        assertFalse(CoordinatorReadTaskApproval.paimonInsert(task.build()));
     }
 
     @Test

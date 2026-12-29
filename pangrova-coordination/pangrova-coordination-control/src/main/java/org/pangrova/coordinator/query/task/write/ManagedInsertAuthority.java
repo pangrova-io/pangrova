@@ -25,16 +25,30 @@ public interface ManagedInsertAuthority {
 
     /** Issue the ordinary authorization format only for the protected literal INSERT observation. */
     static WriteAuthorizationReceipt authorize(QualifiedTableName target, WritePolicyObservation observation) {
+        return authorize(target, observation, List.of(), Optional.empty());
+    }
+
+    /** Bind the selected model revisions and unmasked source grant to this exact declaration. */
+    static WriteAuthorizationReceipt authorize(QualifiedTableName target, WritePolicyObservation observation,
+            List<DeferredAuthorizationScope.ModelSnapshot> models,
+            Optional<DeferredAuthorizationScope.TablePermission> source) {
         var declaration = observation.declaration();
         if (!observation.reads().isEmpty() || !observation.writePrivileges().equals(Set.of(Privilege.INSERT))
-                || !target.equals(declaration.table()) || declaration.hasGeneratedColumns()
+                || !target.equals(declaration.table()) || declaration.hasGeneratedColumns() == models.isEmpty()
+                || declaration.hasGeneratedColumns() != source.isPresent()
+                || source.filter(read -> !target.equals(read.table()) || read.privilege() != Privilege.SELECT
+                        || read.readMode() != AuthorizedReadMode.SECURITY_TRANSFORMED
+                        || read.observedPolicy().rowFilter().isPresent()
+                        || read.observedPolicy().columnMasks().values().stream().anyMatch(Optional::isPresent))
+                        .isPresent()
                 || observation.synchronousInsert().isPresent()) {
-            throw new SecurityException("Managed INSERT requires one plain target and no source reads");
+            throw new SecurityException("Managed INSERT requires one exact target and no source reads");
         }
         var grant = new DeferredAuthorizationScope.TablePermission(target, Set.of(), Privilege.INSERT,
                 AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty());
-        var scope = new DeferredAuthorizationScope(List.of(grant),
-                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of())));
+        var permissions = source.map(read -> List.of(grant, read)).orElse(List.of(grant));
+        var scope = new DeferredAuthorizationScope(permissions,
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, models)));
         return DeferredAuthorizationScopeCodec.encodeWriteReceipt(scope);
     }
 

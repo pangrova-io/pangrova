@@ -56,9 +56,50 @@ class ExternalRegistrationClientTest {
         assertThrows(StatusRuntimeException.class, () -> new Intent(OWNER, "02".repeat(32), foreign, value, true));
     }
 
+    private static Registration nativeSnapshot(String path, int length) {
+        return new Registration(registration(3).id(), new ExternalSnapshot("tenant", "s3://bucket/orders",
+                7, path, fill(32, 3), fill(32, 4)), fill(length, 8));
+    }
+
+    @Test
+    void eachExternalSnapshotPinsItsSdkPathAndRustDigest() {
+        var iceberg = nativeSnapshot("metadata/v1.metadata.json", 3);
+        var paimon = nativeSnapshot("snapshot/snapshot-7", 3);
+        assertEquals("iceberg", iceberg.snapshot().registrationProvider());
+        assertEquals("paimon", paimon.snapshot().registrationProvider());
+        assertEquals("5953830218f17388bb71c8123f496c751fb5536ae527b0ad5eef6ac28e0dbcce",
+                new Intent(OWNER, "02".repeat(32), SCOPE, iceberg, true).statementSha256());
+        assertEquals("9ea9517423483d469b9d22bb40e57161c87e10ecc8e69be5fa9cfa4dc6ed8b27",
+                new Intent(OWNER, "02".repeat(32), SCOPE, paimon, true).statementSha256());
+        for (var value : java.util.List.of(iceberg, paimon)) {
+            assertThrows(StatusRuntimeException.class, () -> ExternalRegistrationClient.taskDigest(SCOPE, value));
+        }
+        assertEquals("lance", nativeSnapshot("_versions/18446744073709551608.manifest", 3)
+                .snapshot().registrationProvider());
+    }
+
+    @Test
+    void registrationRefusesAliasesAndTransientObjects() {
+        for (String path : java.util.List.of("snapshot/snapshot-07", "snapshot/snapshot-8",
+                "branch/main/snapshot/snapshot-7", "snapshot/LATEST", "metadata/.metadata.json",
+                "metadata/sub/v1.metadata.json", "metadata/../v1.metadata.json", "v1.metadata.json",
+                "metadata/%2Fv1.metadata.json", "metadata/v1.metadata.json?key", "_versions/8.manifest")) {
+            assertThrows(IllegalArgumentException.class, () -> nativeSnapshot(path, 3), path);
+        }
+        for (String root : java.util.List.of("file:///dir", "s3://bucket/f/", "oss://bucket/..", "s3://bucket/%20")) {
+            var original = new ExternalSnapshot("tenant", root, 7, "snapshot/snapshot-7", fill(32, 3), fill(32, 4));
+            assertThrows(IllegalArgumentException.class, original::registrationProvider, root);
+        }
+    }
+
     @Test
     void assemblyRequiresAllPagesAtTheOriginalRevisionAndDigest() {
-        var value = registration(32769);
+        verifyAssembly(registration(32769));
+        verifyAssembly(nativeSnapshot("metadata/v1.metadata.json", 32769));
+        verifyAssembly(nativeSnapshot("snapshot/snapshot-7", 32769));
+    }
+
+    private static void verifyAssembly(Registration value) {
         var write = new Intent(OWNER, "02".repeat(32), SCOPE, value, true);
         var first = write.command(0, END);
         assertNotEquals(first.operationId(), write.command(1, END).operationId());

@@ -22,7 +22,12 @@ pub struct IcebergTaskSelection {
 }
 
 impl IcebergTaskSelection {
-    pub fn request(&self, tenant: &str, principal: &str) -> Option<IcebergInputRequest> {
+    pub fn request(
+        &self,
+        tenant: &str,
+        principal: &str,
+        insert: bool,
+    ) -> Option<IcebergInputRequest> {
         let request = IcebergInputRequest {
             tenant: tenant.into(),
             principal: principal.into(),
@@ -34,7 +39,11 @@ impl IcebergTaskSelection {
             table: self.table.clone(),
             table_uuid: Some(self.table_uuid),
             snapshot: Some(self.snapshot.clone()),
-            purpose: IcebergReadPurpose::Select,
+            purpose: if insert {
+                IcebergReadPurpose::Write
+            } else {
+                IcebergReadPurpose::Select
+            },
         };
         request.validate().ok()?;
         Some(request)
@@ -42,6 +51,25 @@ impl IcebergTaskSelection {
 
     /// Reuse the snapshot and policy checks for a write without treating an
     /// output-handle digest as a source file.
+    pub fn matches_write_target(&self, input: &IcebergInput) -> bool {
+        if let IcebergInputProvenance::GeneratedWrite(authorized) = input.provenance {
+            return input.table.generated.is_some()
+                && self.roster_sha256 == authorized
+                && self.snapshot == input.snapshot
+                && self.table_uuid == input.table.table_uuid
+                && !input.table.column_tags.requires_mask()
+                && input.policy.row_filter.is_none()
+                && !input.policy.columns.is_empty()
+                && input.policy.members.is_empty()
+                && input
+                    .policy
+                    .columns
+                    .iter()
+                    .all(|c| c.readable && c.mask.is_none());
+        }
+        self.matches_unfiltered_target(input)
+    }
+
     pub fn matches_unfiltered_target(&self, input: &IcebergInput) -> bool {
         let p = &input.policy;
         if input.provenance != IcebergInputProvenance::SignedMetadata

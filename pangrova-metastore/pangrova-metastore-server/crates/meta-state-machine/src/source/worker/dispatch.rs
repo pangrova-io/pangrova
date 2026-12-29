@@ -5,26 +5,60 @@ use super::*;
 use meta_capability::original_v2::pangrova::protocol::v2::WorkerExecutionIdentity;
 use meta_protocol::{
     source::task::frames::worker_execution_sha256,
-    task::window::{TaskWindowCommand, TaskWindowRejection},
+    task::window::{TaskWindowAction, TaskWindowCommand, TaskWindowIntent, TaskWindowRejection},
     worker::{WorkerEndpoint, WorkerLifecycle},
 };
 
-pub(crate) fn require_dispatch_target(
+pub(crate) fn require_window_authority(
     view: &ReadView<'_>,
     g: u64,
     before: PersistedLogId,
     capacity: CommittedCapacity,
     command: &TaskWindowCommand,
-    target: (&WorkerEndpoint, [u8; 32]),
+    intent: &TaskWindowIntent,
     batch: &mut AtomicBatch,
 ) -> io::Result<Result<(), TaskWindowRejection>> {
+    let target = match &intent.action {
+        TaskWindowAction::Dispatch {
+            worker: Some(target),
+            worker_incarnation_sha256,
+            ..
+        } => Some((target, *worker_incarnation_sha256)),
+        _ => None,
+    };
+    // Only new effects need a current term. The exact original completion or
+    // cancellation remains necessary for draining after the lease has expired.
+    let term = match &intent.action {
+        TaskWindowAction::Open { .. }
+        | TaskWindowAction::Reserve { .. }
+        | TaskWindowAction::Dispatch { .. } => intent.identity.compaction_term().map_err(err)?,
+        _ => None,
+    };
+    if target.is_none() && term.is_none() {
+        return Ok(Ok(()));
+    }
     let raw = view
         .read(Family::HardState, state::APPLIED_MEMBERSHIP_KEY)
         .map_err(err)?
         .ok_or_else(|| err("missing applied membership for dispatch"))?;
     let membership = PersistedStoredMembership::decode(&raw, capacity.membership).map_err(err)?;
     let mut selected = Selected::at_prior_committed(view, g, before, membership, capacity);
-    let allowed = selected.ready_target(&command.route, command.observed_at, target.0, target.1)?;
+    let allowed = if let Some((purpose, epoch)) = term {
+        selected
+            .leadership(&command.route, purpose, epoch, command.observed_at)?
+            .is_some_and(|proof| {
+                proof.holder == intent.owner && proof.valid_through > command.observed_at
+            })
+    } else {
+        true
+    };
+    let allowed = allowed
+        && match target {
+            Some((worker, participant)) => {
+                selected.ready_target(&command.route, command.observed_at, worker, participant)?
+            }
+            None => true,
+        };
     if selected.exhausted {
         return Ok(Err(TaskWindowRejection::Capacity));
     }

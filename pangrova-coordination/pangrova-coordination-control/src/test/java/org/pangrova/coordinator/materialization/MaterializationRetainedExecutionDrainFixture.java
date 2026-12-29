@@ -66,7 +66,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * fixtures; they do not assert real Native execution or a successful output.
  */
 final class MaterializationRetainedExecutionDrainFixture implements AutoCloseable {
-    private static final StateJournalConfig CONFIG = new StateJournalConfig("JDBC", null, 10, 16, 24, 1024);
+    private static final StateJournalConfig CONFIG = new StateJournalConfig(10, 16, 1024);
     private final DataSource db;
     private final MaterializationRuntimeQualification mode;
     private final Path processDirectory;

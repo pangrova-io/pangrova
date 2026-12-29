@@ -54,7 +54,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         if (controlledMaintenance == null) {
             catalogRegistry = catalogs;
             controlledMaintenance = new ControlledTableMaintenance(catalogs, catalogs.tableMaintenance(),
-                    distributedLease, coordinatorId, new OtelExecutionTraceContextFactory());
+                    tableLease, coordinatorId, new OtelExecutionTraceContextFactory());
         }
         return controlledMaintenance;
     }
@@ -98,7 +98,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
 
     // Table maintenance lease. Indexing borrows the maintenance election directly.
     @GuardedBy("this")
-    private org.pangrova.persistence.coordination.api.lease.DistributedLease distributedLease;
+    private org.pangrova.persistence.coordination.api.lease.DistributedLease tableLease;
 
     @Override
     public synchronized void onLeaderElected() {
@@ -277,15 +277,16 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     org.pangrova.server.coordinator.recovery.RecoveryPlaybook getRecoveryPlaybook() { return recoveryPlaybook; }
     IndexingBootstrap getIndexingBootstrap() { return indexingBootstrap; }
     IndexQueryBootstrap getIndexQueryBootstrap() { return indexQueryBootstrap; }
-    synchronized org.pangrova.persistence.coordination.api.lease.DistributedLease getDistributedLease() {
-        return distributedLease;
+    synchronized org.pangrova.persistence.coordination.api.lease.DistributedLease tableMaintenanceLease() {
+        return tableLease;
     }
 
-    synchronized void setDistributedLease(org.pangrova.persistence.coordination.api.lease.DistributedLease lease) {
-        if (controlledMaintenance != null && distributedLease != lease) {
+    synchronized void bindTableMaintenanceLease(
+            org.pangrova.persistence.coordination.api.lease.DistributedLease lease) {
+        if (controlledMaintenance != null && tableLease != lease) {
             throw new IllegalStateException("Cannot replace the live maintenance lease authority");
         }
-        this.distributedLease = lease;
+        this.tableLease = java.util.Objects.requireNonNull(lease, "table maintenance lease");
     }
 
     void startIndexQuery(org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore metadataStore,

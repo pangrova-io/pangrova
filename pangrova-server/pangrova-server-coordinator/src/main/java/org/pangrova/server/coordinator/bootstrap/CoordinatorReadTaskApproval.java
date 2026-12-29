@@ -17,6 +17,7 @@ import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.query.api.journal.QueryStateEvent;
+import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.transport.http.tls.PemMutualTls;
 
@@ -42,8 +43,23 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         return task.getTaskKind() == TaskKind.TASK_KIND_WRITE && writes.managedInserts().isPresent();
     }
 
+    static boolean paimonInsert(TaskRequest task) {
+        return task.getTaskKind() == TaskKind.TASK_KIND_WRITE
+                && "paimon".equals(task.getExecutionOptions().getWrite().getOutputBinding()
+                        .getConnector().getCatalog().getConnectorProvider());
+    }
+
+    /** Reconstruct the same original SDK inventory used by dispatch, never the incoming event's projection. */
+    TaskStateEvent issuance(SubmitTaskRequest request, WorkerInfo worker) {
+        var task = request.taskRequest();
+        if (!paimonInsert(task)) return tasks.issuanceFact(request, worker);
+        var query = task.getAttempt().getQueryOrJobId();
+        var selected = MetaPaimonInsert.accepted(writes, query, writes.peekWriteState(query));
+        return tasks.issuanceFact(request, worker, selected.allocation(task));
+    }
+
     void reserve(CoordinatorMetaRuntime runtime, SubmitTaskRequest request, TaskAdmissionSealRequest seal,
-            WorkerInfo worker, org.pangrova.query.api.journal.TaskStateEvent event) {
+            WorkerInfo worker, TaskStateEvent event) {
         var limit = Instant.ofEpochMilli(Math.min(seal.getDeadlineEpochMs(), Instant.now().plusSeconds(5)
                 .toEpochMilli()));
         var workflow = MetaCallDeadline.start(limit, Duration.ofSeconds(5));
@@ -152,8 +168,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         if (!CanonicalTaskAdmissionSeals.create(task).equals(seal)) {
             throw new SecurityException("Changed managed INSERT task");
         }
-        if ("paimon".equals(task.getExecutionOptions().getWrite().getOutputBinding()
-                .getConnector().getCatalog().getConnectorProvider())) {
+        if (paimonInsert(task)) {
             return paimon(state, task, event);
         }
         var selected = MetaManagedInsert.requireOriginal(writes, event.queryId());

@@ -239,6 +239,22 @@ a generated table’s metadata. A replacement must bind its own declaration
 and model dependencies. The SDK file upload remains an external effect. An uploaded file alone cannot
 publish a table or authorize a generated write.
 
+A managed generated `INSERT` requires a separate administrator-signed write
+policy. The policy names the deployment, database and table, declaration
+checksum, principal, role list, authorization revision and every field. The
+first successful CREATE consumes the slot for its UUID in the same atomic
+batch. A later table at that name cannot reuse the grant. The writer also
+needs current `INSERT`, `ALTER`, `SELECT` and model usage grants. Hidden
+columns, masks, row filters or a changed authority block publication.
+
+The initial write selects the original empty metadata without a snapshot ID.
+The Worker checks the exact metadata and emptiness again before opening the
+sink. The next head must be a direct SDK append with unchanged model bindings,
+schema, generated declaration and object scope. The query journal binds its
+original signed proposal and the quality decision to this same commit.
+Subsequent asynchronous generation and publication of computed values require
+separate execution evidence.
+
 An exact `MANAGE_MODEL` read can check for a managed Iceberg reference without
 exposing table names or counts. Directory and inference reads omit this field.
 Both forms of `DROP EMBEDDING MODEL` fail with `AI-0007` for an existing model.

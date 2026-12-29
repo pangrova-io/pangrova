@@ -33,9 +33,12 @@ final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmit
     /** Commit the admission seal and reserve its durable slot before the dispatch cohort can send. */
     void reserve(TaskStateEvent event, WorkerInfo worker) {
         var request = approvalIssuer.tasks().getTaskRequest(event.taskId());
-        if (worker == null || request == null || !event.equals(approvalIssuer.tasks().issuanceFact(request, worker))
-                || event.issuance().drainIdentity().remoteShuffle() || !usesWindow(request)) {
+        if (worker == null || request == null || event.issuance().drainIdentity().remoteShuffle()
+                || !usesWindow(request)) {
             throw new IllegalStateException("SQL issuance requires the original bound local-output task");
+        }
+        if (!event.equals(approvalIssuer.issuance(request, worker))) {
+            throw new IllegalStateException("SQL issuance differs from the original task allocation");
         }
         var selection = select(request, worker);
         approvalIssuer.reserve(selection.runtime(), request, selection.seal(), worker, event);

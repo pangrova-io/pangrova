@@ -280,7 +280,7 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
         var anchors = new JdbcExecutionAnchorStore(dataSource);
         var lease = Duration.ofMinutes(1);
         var prior = anchors.tryAcquire(intent.queryId(), "original", "original-boot", lease).orElseThrow();
-        var settings = new StateJournalConfig("JDBC", "jdbc:postgresql:journal-test", 20, 20, 24, 1024);
+        var settings = new StateJournalConfig(20, 20, 1024);
         try (var facts = new JdbcQueryStateJournal(dataSource, settings)) {
             facts.appendQueryEventSync(new QueryStateEvent(JournalEventContext.create(101L, prior.ownerId()),
                     intent.queryId(), "INSERT INTO table VALUES (1)", "{}", "RUNNING"));
@@ -320,7 +320,7 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
         var lease = Duration.ofMinutes(1);
         var prior = anchors.tryAcquire("recover-aborted-write", "original", "original-boot", lease).orElseThrow();
         var intent = entry(prior.executionId(), "catalog-a", "schema.table", WriteCommitState.PENDING, 1L, prior);
-        var settings = new StateJournalConfig("JDBC", "jdbc:postgresql:journal-test", 20, 20, 24, 1024);
+        var settings = new StateJournalConfig(20, 20, 1024);
         try (var facts = new JdbcQueryStateJournal(dataSource, settings);
                 var listener = dataSource.getConnection()) {
             var subscription = listenToStaging(listener);

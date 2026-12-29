@@ -42,3 +42,40 @@ pub(super) fn current(
         head.manifest.content_sha256,
     )))
 }
+
+/// Resolve an original slot under the same live authority as a new START,
+/// without consuming that effect or interpreting any read as PUT permission.
+#[allow(clippy::too_many_arguments)]
+pub fn read_realtime_event_slot(
+    view: &ReadView<'_>,
+    generation: u64,
+    applied: meta_protocol::storage::PersistedLogId,
+    target: &MetaScopeRoute,
+    query: &meta_protocol::source::event::slot::Query,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
+) -> io::Result<Option<meta_protocol::source::event::slot::Observation>> {
+    use meta_protocol::source::event::slot::{Action, Command, Observation};
+    let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
+    let request = Command {
+        certificate: transport.certificate_sha256,
+        enrollment: transport.enrollment_revision,
+        actor: query.actor.clone(),
+        incarnation: query.incarnation.clone(),
+        fingerprint: query.fingerprint,
+        template_sha256: query.template_sha256,
+        action: Action::Start,
+    };
+    let Some((valid_through, Some(slot))) =
+        apply::event_slot::authorize(&mut selected, &request, target, now)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Observation {
+        valid_through,
+        reservation: slot.issue.id(),
+        phase: slot.phase,
+    }))
+}

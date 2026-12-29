@@ -4,7 +4,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.config.PangrovaConfiguration;
-import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
@@ -48,7 +47,7 @@ class TrustedRealtimeEventReleaseBootstrapTest {
 
         // Real typed metadata owner installation; no database operation, task or Worker is issued here.
         try (var control = new NativeDatasetControlBootstrap("fixture-credential", () -> null, () -> null,
-                new PGSimpleDataSource(), ModelAuthorityFixtures.models(), ignored -> "fixture")) {
+                NativeCatalogFixtures.authorities(new PGSimpleDataSource(), () -> null), ignored -> "fixture")) {
             roles.install(control);
             assertThat(roles.observedCoordinatorSha256()).contains(s3.observedArtifacts().coordinatorSha256());
         }

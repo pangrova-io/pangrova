@@ -96,7 +96,7 @@ class JdbcPaimonFixedOutputInventoryTest {
                 allocation.outputHandleSha256(), allocation.baseSnapshot(), allocation.executionId(),
                 allocation.generation(), allocation.uri(), allocation.allocationSha256(), allocation.uris());
         var context = JournalEventContext.create(System.currentTimeMillis(), owner.ownerId());
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 16, 1024))) {
             enroll(journal, context, owner, allocation, physical);
             new JdbcPaimonRetainedPublications(db).requireOriginal(admission);
             verifyInventory(db, context.eventId(), allocation);
@@ -155,7 +155,7 @@ class JdbcPaimonFixedOutputInventoryTest {
                 allocation.outputHandleSha256(), allocation.baseSnapshot(), allocation.executionId(),
                 allocation.generation(), allocation.uri(), allocation.allocationSha256(), allocation.uris());
         var context = JournalEventContext.create(System.currentTimeMillis(), owner.ownerId());
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 16, 1024))) {
             enroll(journal, context, owner, allocation, physical);
             new JdbcPaimonRetainedPublications(db).requireOriginal(admission);
             verifyInventory(db, context.eventId(), allocation);

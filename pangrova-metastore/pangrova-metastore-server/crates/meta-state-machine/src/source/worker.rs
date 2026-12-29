@@ -2,7 +2,7 @@
 //! execution authority read. No generic anchor lookup or new dispatch grant.
 use super::*;
 mod dispatch;
-pub(crate) use dispatch::require_dispatch_target;
+pub(crate) use dispatch::require_window_authority;
 use meta_protocol::{
     command::InstantValue,
     source::task::CurrentSourceTask,

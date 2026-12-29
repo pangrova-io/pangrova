@@ -47,18 +47,8 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
             var parent = original(tableUuid, tableRoot, previousObject);
             var base = parent.currentSnapshot();
             if (base == null) requireInitial(parent);
-            var history = current.previousFiles();
-            if (!metadata.receipt().revision().scopeSha256()
-                    .equals(previousObject.receipt().revision().scopeSha256())
-                    || metadata.receipt().uri().equals(previousObject.receipt().uri())
-                    || history.isEmpty()
-                    || !history.get(history.size() - 1).file().equals(previousObject.receipt().uri())
-                    || !current.schema().sameSchema(parent.schema())
-                    || current.currentSchemaId() != parent.currentSchemaId()
-                    || !current.properties().equals(parent.properties())
-                    || current.defaultSpecId() != parent.defaultSpecId()
-                    || current.defaultSortOrderId() != parent.defaultSortOrderId()
-                    || snapshot == null || !org.apache.iceberg.DataOperations.APPEND.equals(snapshot.operation())
+            requireSameTable(metadata, previousObject, current, parent);
+            if (snapshot == null || !org.apache.iceberg.DataOperations.APPEND.equals(snapshot.operation())
                     || !java.util.Objects.equals(snapshot.parentId(), base == null ? null : base.snapshotId())
                     || snapshot.sequenceNumber() != Math.addExact(parent.lastSequenceNumber(), 1)
                     || current.lastSequenceNumber() != snapshot.sequenceNumber()
@@ -70,6 +60,23 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
                 org.apache.iceberg.types.Types.NestedField::fieldId, org.apache.iceberg.types.Types.NestedField::name));
         return new Publication(snapshot == null ? OptionalLong.empty() : OptionalLong.of(snapshot.snapshotId()),
                 current.lastSequenceNumber(), fields, current.properties());
+    }
+
+    private static void requireSameTable(MetadataObject metadata, MetadataObject previousObject,
+            TableMetadata current, TableMetadata parent) {
+        var history = current.previousFiles();
+        if (!metadata.receipt().revision().scopeSha256()
+                .equals(previousObject.receipt().revision().scopeSha256())
+                || metadata.receipt().uri().equals(previousObject.receipt().uri())
+                || history.isEmpty()
+                || !history.get(history.size() - 1).file().equals(previousObject.receipt().uri())
+                || !current.schema().sameSchema(parent.schema())
+                || current.currentSchemaId() != parent.currentSchemaId()
+                || !current.properties().equals(parent.properties())
+                || current.defaultSpecId() != parent.defaultSpecId()
+                || current.defaultSortOrderId() != parent.defaultSortOrderId()) {
+            throw new IllegalArgumentException("Expected a direct managed Iceberg append");
+        }
     }
 
     private static TableMetadata original(UUID uuid, String root, MetadataObject object) {
@@ -84,7 +91,7 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
         return value;
     }
 
-    private static void requireInitial(TableMetadata metadata) {
+    static void requireInitial(TableMetadata metadata) {
         if (metadata.currentSnapshot() != null || metadata.lastSequenceNumber() != 0
                 || !metadata.snapshots().isEmpty() || !metadata.refs().isEmpty()
                 || !metadata.snapshotLog().isEmpty() || !metadata.previousFiles().isEmpty()) {

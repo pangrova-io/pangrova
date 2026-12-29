@@ -17,7 +17,7 @@ import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.policy.PrivilegeGrant;
-import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory;
+import org.pangrova.server.coordinator.bootstrap.PaimonCatalogFixture;
 
 import javax.sql.DataSource;
 import java.time.Duration;
@@ -44,7 +44,7 @@ final class PaimonInitialRegistrationFixture implements AutoCloseable {
         var actor = new UserIdentity("alice", Set.of(), Map.of(), Instant.now());
         anchors = new JdbcExecutionAnchorStore(db);
         anchor = anchors.tryAcquire(queryId, "node", UUID.randomUUID().toString(), Duration.ofMinutes(2)).orElseThrow();
-        journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024));
+        journal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 16, 1024));
         state = new QueryStateMachine(false, actor.principal());
         state.setTenantId(tenant);
         state.bindJournalGrant(anchor);
@@ -73,8 +73,8 @@ final class PaimonInitialRegistrationFixture implements AutoCloseable {
         return new StatementExecutionContext(state, session.queryId(), session);
     }
 
-    static PaimonAuthoritativeCatalogFactory.Created create(DataSource db,
-            PaimonAuthoritativeCatalogFactory.Catalog catalog, String tenant, String sql) {
+    static PaimonCatalogFixture.Created create(DataSource db,
+            PaimonCatalogFixture.Catalog catalog, String tenant, String sql) {
         try (var statement = new PaimonInitialRegistrationFixture(db, tenant, sql, true)) {
             return catalog.create(statement.context());
         }

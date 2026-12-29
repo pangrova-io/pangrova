@@ -19,6 +19,8 @@ import java.util.Optional;
  */
 @Experimental
 public interface ExternalTableMetadataFormat {
+    /** Storage revision scope used by external metadata observation and exact readback. */
+    String OBSERVATION_PROFILE = "external-table-metadata-observation-v1";
     long MAX_OBSERVATION_BYTES = 64L * 1024 * 1024;
 
     Observation observe(Selection selection, MetadataReader reader) throws IOException;

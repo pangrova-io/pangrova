@@ -61,6 +61,7 @@ impl TryFrom<source_authority_mutation_request::Action> for SourceIntent {
             Action::SecurityAudit(v) => (Kind::SecurityAudit, v),
             Action::Index(v) => (Kind::Index, v),
             Action::Embedding(v) => (Kind::Embedding, v),
+            Action::EventSlot(v) => (Kind::EventSlot, v),
             Action::StreamCheckpoint(v) => (Kind::StreamCheckpoint, v),
             Action::MaterializationRefresh(v) => (Kind::MaterializationRefresh, v),
             Action::Materialization(v) => (Kind::Materialization, v),

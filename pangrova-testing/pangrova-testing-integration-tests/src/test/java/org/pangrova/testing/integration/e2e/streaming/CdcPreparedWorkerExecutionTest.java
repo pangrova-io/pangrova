@@ -159,7 +159,7 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
         var tracker = new CoordinatorTaskTracker();
         var completions = new CdcTaskCompletionRegistry(tracker);
         var validator = new CanonicalTaskReportValidator();
-        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 100));
+        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 100));
                 var backend = new CdcWorkerTaskBackend(request -> resources(staged, closed),
                         new CdcWorkerTaskOptions(10, Duration.ofMillis(1), Duration.ofSeconds(2)))) {
             var publishedIntent = new AtomicReference<WriteCommitEntry>();

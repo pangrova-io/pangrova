@@ -12,11 +12,42 @@ import org.pangrova.metadata.api.enums.CatalogType;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 class MetaWorkerCatalogLookupTest {
+    @Test
+    void initialPaimonWriterRequiresTheExactDeploymentAndOnlySecretReferences() {
+        String prefix = "native.storage.s3.";
+        var properties = new HashMap<>(Map.of("type", "meta", "metastore", "pangrova",
+                "warehouse", "s3://bucket/warehouse", prefix + "endpoint", "http://localhost:9000",
+                prefix + "region", "us-east-1", prefix + "tls-enabled", "false",
+                prefix + "path-style-access", "true", prefix + "access-key", "${ENV:ACCESS}",
+                prefix + "secret-key", "${ENV:PRIVATE}"));
+        var storage = new ConnectorStorageContract("paimon", 1, Map.of(
+                WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OTHER, RoutePolicy.REQUIRE_STANDARD_BINDING));
+        java.util.function.Function<String, CatalogDescriptor> descriptor = tenant -> new CatalogDescriptor(
+                "lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE, properties, "", Set.of(tenant),
+                "inc", 1, CatalogDeploymentUse.SERVING, storage);
+        var role = Optional.of(new PaimonOriginalSdkWriteDeployment((binding, tenant) ->
+                "tenant".equals(tenant) && binding.getCatalogName().equals("lake")
+                        && binding.getCatalogRevision() == 1 && binding.getCatalogIncarnationId().equals("inc"),
+                java.nio.file.Path.of(".").toAbsolutePath()));
+        var eligible = descriptor.apply("tenant");
+        assertThat(MetaWorkerCatalogLookup.paimonReferences(eligible, Optional.empty())).isFalse();
+        assertThat(MetaWorkerCatalogLookup.paimonReferences(descriptor.apply("peer"), role)).isFalse();
+        assertThat(MetaWorkerCatalogLookup.paimonReferences(eligible, role)).isTrue();
+        properties.put("native.storage.oss.access-key", "literal");
+        assertThat(MetaWorkerCatalogLookup.paimonReferences(descriptor.apply("tenant"), role)).isFalse();
+        properties.remove("native.storage.oss.access-key");
+        properties.put(prefix + "secret-key", "literal");
+        assertThat(MetaWorkerCatalogLookup.paimonReferences(descriptor.apply("tenant"), role)).isFalse();
+    }
+
     @Test
     void requiresSingleUnresolvedReferencesForAllS3Credentials() {
         String prefix = "native.storage.s3.";

@@ -4,7 +4,7 @@ import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
-import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory;
+import org.pangrova.server.coordinator.bootstrap.PaimonCatalogFixture;
 import org.pangrova.table.api.enums.OwnershipMode;
 import org.pangrova.table.api.enums.TableControlState;
 
@@ -23,8 +23,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 final class PaimonInitialRegistrationTests {
     private PaimonInitialRegistrationTests() {}
 
-    static PaimonAuthoritativeCatalogFactory.Created verify(DataSource db,
-            PaimonAuthoritativeCatalogFactory.Catalog catalog, String sql) throws Exception {
+    static PaimonCatalogFixture.Created verify(DataSource db,
+            PaimonCatalogFixture.Catalog catalog, String sql) throws Exception {
         assertThatThrownBy(() -> PaimonInitialRegistrationFixture.create(db, catalog, "other", sql))
                 .isInstanceOf(SecurityException.class);
         assertThatThrownBy(() -> PaimonInitialRegistrationFixture.create(db, catalog, "tenant", sql))
@@ -75,7 +75,7 @@ final class PaimonInitialRegistrationTests {
         return created;
     }
 
-    private static void verifyRegistrationRollback(DataSource db, PaimonAuthoritativeCatalogFactory.Catalog catalog,
+    private static void verifyRegistrationRollback(DataSource db, PaimonCatalogFixture.Catalog catalog,
             String sql) throws Exception {
         sql(db, "CREATE FUNCTION reject_initial_registration() RETURNS trigger LANGUAGE plpgsql AS $$ "
                 + "BEGIN RAISE EXCEPTION 'fixture registration rejection'; END; $$");
@@ -91,8 +91,8 @@ final class PaimonInitialRegistrationTests {
         }
     }
 
-    private static PaimonAuthoritativeCatalogFactory.Created compete(DataSource db,
-            PaimonAuthoritativeCatalogFactory.Catalog catalog, String sql) throws Exception {
+    private static PaimonCatalogFixture.Created compete(DataSource db,
+            PaimonCatalogFixture.Catalog catalog, String sql) throws Exception {
         var barrier = new CyclicBarrier(2);
         var pool = Executors.newFixedThreadPool(2);
         try {
@@ -107,8 +107,8 @@ final class PaimonInitialRegistrationTests {
         }
     }
 
-    private static Optional<PaimonAuthoritativeCatalogFactory.Created> race(DataSource db,
-            PaimonAuthoritativeCatalogFactory.Catalog catalog, String sql,
+    private static Optional<PaimonCatalogFixture.Created> race(DataSource db,
+            PaimonCatalogFixture.Catalog catalog, String sql,
             CyclicBarrier barrier) throws Exception {
         try (var statement = new PaimonInitialRegistrationFixture(db, "tenant", sql, true)) {
             barrier.await(10, TimeUnit.SECONDS);

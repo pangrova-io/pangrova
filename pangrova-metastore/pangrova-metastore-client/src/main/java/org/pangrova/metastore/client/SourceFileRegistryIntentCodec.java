@@ -3,6 +3,7 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
@@ -218,6 +219,11 @@ public final class SourceFileRegistryIntentCodec {
     /** Immutable producer content, independent of the authority registration clock. */
     public record ExternalSnapshot(String tenant, String datasetUri, long version, String manifestPath,
             ByteString manifestSha256, ByteString schemaSha256) {
+        private static final int MAX_OBJECT_KEY_BYTES = 1024;
+        private static final int MAX_HOST_CHARS = 253;
+        private static final int LANCE_INVERTED_WIDTH = 20;
+        private static final ByteString ZERO = ByteString.copyFrom(new byte[SHA256_BYTES]);
+
         public ExternalSnapshot {
             text(tenant, MAX_PRODUCER_BYTES, false);
             text(datasetUri, MAX_DATASET_URI_BYTES, false);
@@ -225,6 +231,37 @@ public final class SourceFileRegistryIntentCodec {
             if (version <= 0 || !tenant.strip().equals(tenant) || !datasetUri.strip().equals(datasetUri)
                     || !manifestPath.strip().equals(manifestPath)
                     || manifestSha256.size() != SHA256_BYTES || schemaSha256.size() != SHA256_BYTES) throw invalid();
+        }
+
+        /** Resolve only an exact SDK registration. A producer declaration by itself grants no access. */
+        public String registrationProvider() {
+            if ((!datasetUri.startsWith("s3://") && !datasetUri.startsWith("oss://")) || datasetUri.endsWith("/")
+                    || manifestSha256.equals(ZERO) || schemaSha256.equals(ZERO)) throw invalid();
+            String reverse = Long.toUnsignedString(~version);
+            String inverse = "0".repeat(LANCE_INVERTED_WIDTH - reverse.length()) + reverse;
+            if (manifestPath.equals("_versions/" + version + ".manifest")
+                    || manifestPath.equals("_versions/" + inverse + ".manifest")) {
+                return "lance";
+            }
+            requireNativeMetadataObject();
+            if (manifestPath.equals("snapshot/snapshot-" + version)) return "paimon";
+            String prefix = "metadata/";
+            String suffix = ".metadata.json";
+            if (manifestPath.startsWith(prefix) && manifestPath.endsWith(suffix)
+                    && manifestPath.length() > prefix.length() + suffix.length()
+                    && manifestPath.indexOf('/', prefix.length()) < 0) return "iceberg";
+            throw invalid();
+        }
+
+        private void requireNativeMetadataObject() {
+            String scheme = datasetUri.startsWith("s3://") ? "s3" : "oss";
+            var root = StorageObjectScope.canonical(scheme, datasetUri);
+            if (root.getPath().length() <= 1 || root.getHost().length() > MAX_HOST_CHARS
+                    || Arrays.asList(root.getPath().split("/")).contains("..")) {
+                throw invalid();
+            }
+            StorageObjectScope.object(scheme, datasetUri, datasetUri + "/" + manifestPath);
+            text(root.getPath().substring(1) + "/" + manifestPath, MAX_OBJECT_KEY_BYTES, false);
         }
     }
 

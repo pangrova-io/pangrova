@@ -618,9 +618,11 @@ pub enum SourceCell {
     Embedding(Box<crate::source::embedding::Model>),
     ModelReference(Box<crate::managed::iceberg::ModelReference>),
     EventHead(Box<crate::source::event::Head>),
+    EventSlot(Box<crate::source::event::slot::Slot>),
     StreamCheckpoint(Box<crate::source::stream::checkpoint::Enrollment>),
     Stream(Box<crate::source::stream::Cell>),
     StageImport(Box<crate::source::file::import::Job>),
+    StagePending(crate::source::file::import::Pending),
     Cdc(Box<crate::source::cdc::Lease>),
     FileSpace(Box<crate::source::file::FileSpaceState>),
     FileSpaceName(Box<crate::source::file::FileSpaceNameIndex>),
@@ -785,12 +787,20 @@ impl SourceCell {
                 p.push(41);
                 v.append(&mut p)?;
             }
+            Self::EventSlot(v) => {
+                p.push(43);
+                v.append(&mut p)?;
+            }
             Self::StreamCheckpoint(v) => {
                 p.push(37);
                 v.append(&mut p)?;
             }
             Self::Stream(v) => {
                 p.push(33);
+                v.append(&mut p)?;
+            }
+            Self::StagePending(v) => {
+                p.push(44);
                 v.append(&mut p)?;
             }
             Self::StageImport(v) => {
@@ -913,10 +923,12 @@ impl SourceCell {
             )?)),
             35 => Self::Embedding(Box::new(crate::source::embedding::Model::read(&mut r)?)),
             41 => Self::EventHead(Box::new(crate::source::event::Head::read(&mut r)?)),
+            43 => Self::EventSlot(Box::new(crate::source::event::slot::Slot::read(&mut r)?)),
             37 => Self::StreamCheckpoint(Box::new(
                 crate::source::stream::checkpoint::Enrollment::read(&mut r)?,
             )),
             33 => Self::Stream(Box::new(crate::source::stream::Cell::read(&mut r)?)),
+            44 => Self::StagePending(crate::source::file::import::Pending::read(&mut r)?),
             40 => Self::StageImport(Box::new(crate::source::file::import::Job::read(&mut r)?)),
             28 => Self::Cdc(Box::new(crate::source::cdc::Lease::read(&mut r)?)),
             22 => Self::FileSpace(Box::new(crate::source::file::FileSpaceState::read(&mut r)?)),
@@ -1188,8 +1200,10 @@ impl SourceCell {
             Self::Index(v) => crate::source::indexing::key(generation, &v.target),
             Self::Embedding(v) => v.key(generation),
             Self::ModelReference(v) => v.key(generation),
+            Self::EventSlot(v) => v.key(generation),
             Self::StreamCheckpoint(v) => v.key(generation),
             Self::Stream(v) => v.key(generation),
+            Self::StagePending(v) => v.key(generation),
             Self::StageImport(v) => {
                 crate::source::file::import::key(generation, &v.original.import_id)
             }
@@ -1453,6 +1467,7 @@ pub enum SourceIntent {
     SecurityAudit(Box<crate::source::security_audit::AuditIntent>),
     Index(Box<crate::source::indexing::Intent>),
     Embedding(Box<crate::source::embedding::Intent>),
+    EventSlot(Box<crate::source::event::slot::Command>),
     StreamCheckpoint(Box<crate::source::stream::checkpoint::Freeze>),
     MaterializationRefresh(Box<crate::source::materialization::Refresh>),
     Materialization(Box<crate::source::materialization::Intent>),
@@ -1512,6 +1527,7 @@ impl SourceIntent {
             | Self::SecurityAudit(_)
             | Self::Index(_)
             | Self::Embedding(_)
+            | Self::EventSlot(_)
             | Self::StreamCheckpoint(_)
             | Self::MaterializationRefresh(_)
             | Self::Materialization(_)
@@ -1551,6 +1567,7 @@ impl SourceIntent {
             SourceIntent::SecurityAudit(_) => 52,
             SourceIntent::Index(_) => 54,
             SourceIntent::Embedding(_) => 58,
+            SourceIntent::EventSlot(_) => 65,
             SourceIntent::StreamCheckpoint(_) => 60,
             SourceIntent::MaterializationRefresh(_) => 63,
             SourceIntent::Materialization(_) => 61,
@@ -1625,6 +1642,7 @@ impl SourceIntent {
             SourceIntent::SecurityAudit(i) => i.append(p)?,
             SourceIntent::Index(i) => i.append(p)?,
             SourceIntent::Embedding(i) => i.append(p)?,
+            SourceIntent::EventSlot(i) => i.append(p)?,
             SourceIntent::StreamCheckpoint(i) => i.append(p)?,
             SourceIntent::MaterializationRefresh(i) => i.append(p)?,
             SourceIntent::Materialization(i) => i.append(p)?,
@@ -1676,6 +1694,7 @@ impl SourceIntent {
             )),
             54 => SourceIntent::Index(Box::new(crate::source::indexing::Intent::read(r)?)),
             58 => SourceIntent::Embedding(Box::new(crate::source::embedding::Intent::read(r)?)),
+            65 => SourceIntent::EventSlot(Box::new(crate::source::event::slot::Command::read(r)?)),
             60 => SourceIntent::StreamCheckpoint(Box::new(
                 crate::source::stream::checkpoint::Freeze::read(r)?,
             )),
@@ -1892,6 +1911,7 @@ impl SourceIntent {
             (Self::SecurityAudit(i), SourceOutcome::SecurityAudit(d)) => i.event.digest()? == *d,
             (Self::Index(i), SourceOutcome::Index(o)) => &i.outcome() == o,
             (Self::Embedding(i), SourceOutcome::Embedding(d)) => i.model.digest()? == *d,
+            (Self::EventSlot(i), SourceOutcome::EventSlot(o)) => i.operation_id()? == *o,
             (Self::StreamCheckpoint(i), SourceOutcome::StreamCheckpoint(o)) => {
                 i.operation_id()? == *o
             }
@@ -2063,6 +2083,7 @@ impl SourceIntent {
                 Some(i.owner.coordinator_enrollment_revision),
             ),
             Self::Embedding(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
+            Self::EventSlot(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::StreamCheckpoint(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::MaterializationRefresh(i) => (
                 Role::Coordinator,
@@ -2181,6 +2202,7 @@ impl SourceAuthorityCommand {
     ) -> Result<Hash, CodecError> {
         opaque(operation_id)?;
         let required_operation = match intent {
+            SourceIntent::EventSlot(i) => Some(i.operation_id()?),
             SourceIntent::StreamCheckpoint(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationRefresh(i) => Some(i.operation_id()?),
             SourceIntent::Materialization(i) => Some(i.operation_id()?),
@@ -2413,6 +2435,7 @@ pub enum SourceOutcome {
     Index(crate::source::indexing::Outcome),
     Embedding(Hash),
     MaterializationRefresh([u8; 32]),
+    EventSlot([u8; 32]),
     StreamCheckpoint([u8; 32]),
     Materialization(crate::source::materialization::Outcome),
     Stream(crate::source::stream::Outcome),
@@ -2692,6 +2715,11 @@ impl SourceAuthorityReceipt {
             }
             SourceOutcome::Embedding(d) => {
                 p.push(35);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::EventSlot(d) => {
+                p.push(42);
                 crate::source::session::require_hash(&d)?;
                 p.extend(d);
             }
@@ -3006,6 +3034,7 @@ impl SourceAuthorityReceipt {
             29 => SourceOutcome::SecurityAudit(hash(&mut r)?),
             31 => SourceOutcome::Index(crate::source::indexing::Outcome::read(&mut r)?),
             35 => SourceOutcome::Embedding(hash(&mut r)?),
+            42 => SourceOutcome::EventSlot(hash(&mut r)?),
             37 => SourceOutcome::StreamCheckpoint(hash(&mut r)?),
             40 => SourceOutcome::MaterializationRefresh(hash(&mut r)?),
             38 => SourceOutcome::Materialization(crate::source::materialization::Outcome::read(
@@ -3154,6 +3183,7 @@ pub const SOURCE_TAGS: &[u8] = &[
     68,
     69,
     crate::source::file::import::TAG,
+    crate::source::file::import::QUEUE_TAG,
     crate::source::file::FILE_REGISTRY_TAG,
     71,
     crate::source::indexing::TAG,
@@ -3164,6 +3194,7 @@ pub const SOURCE_TAGS: &[u8] = &[
     crate::source::external::TAG,
     crate::source::embedding::TAG,
     crate::managed::iceberg::MODEL_REFERENCE_TAG,
+    crate::source::event::slot::TAG,
     crate::source::stream::checkpoint::KEY_TAG,
     crate::source::stream::TAG,
 ];
@@ -3191,9 +3222,11 @@ pub fn validate_source_relative_record(
         Some(
             31..=33
             | crate::source::file::import::TAG
+            | crate::source::file::import::QUEUE_TAG
             | crate::source::file::FILE_REGISTRY_TAG
             | crate::source::file::declaration::DECLARATION_TAG
             | crate::source::external::TAG
+            | crate::source::event::slot::TAG
             | crate::source::stream::checkpoint::KEY_TAG
             | crate::source::stream::TAG
             | 71

@@ -19,9 +19,44 @@ use meta_protocol::{
 use meta_raft::replica::ReadFailure;
 use prost::Message;
 use tonic::Status;
+fn table_uuid(bytes: Vec<u8>) -> Result<[u8; 16], Status> {
+    let value: [u8; 16] = bytes.try_into().map_err(|_| invalid("maintenance UUID"))?;
+    if value == [0; 16] {
+        return Err(invalid("nil maintenance UUID"));
+    }
+    Ok(value)
+}
+pub(super) fn lookup(
+    raw: i32,
+    table_id: Vec<u8>,
+) -> Result<meta_protocol::execution::owner::LeadershipPurpose, Status> {
+    if raw == wire::LeadershipPurpose::TableMaintenance as i32 {
+        return meta_protocol::execution::owner::LeadershipPurpose::table_lookup(table_uuid(
+            table_id,
+        )?)
+        .map_err(|_| invalid("maintenance table"));
+    }
+    if !table_id.is_empty() {
+        return Err(invalid("foreign maintenance scope"));
+    }
+    purpose(raw, None)
+}
 pub(super) fn purpose(
     raw: i32,
+    table: Option<wire::TableMaintenanceTarget>,
 ) -> Result<meta_protocol::execution::owner::LeadershipPurpose, Status> {
+    if raw == wire::LeadershipPurpose::TableMaintenance as i32 {
+        let target = required(table, "maintenance table")?;
+        return Ok(
+            meta_protocol::execution::owner::LeadershipPurpose::TableMaintenance {
+                table_id: table_uuid(target.table_id)?,
+                attempt_id: table_uuid(target.attempt_id)?,
+            },
+        );
+    }
+    if table.is_some() {
+        return Err(invalid("foreign table target"));
+    }
     meta_protocol::execution::owner::LeadershipPurpose::decode(
         u8::try_from(raw).map_err(|_| invalid("leadership purpose"))?,
     )
@@ -31,7 +66,17 @@ pub(super) fn leadership_term(
     term: meta_protocol::execution::owner::LeadershipTerm,
 ) -> wire::LeadershipTerm {
     wire::LeadershipTerm {
-        purpose: term.purpose as i32,
+        purpose: i32::from(term.purpose.number()),
+        table: match term.purpose {
+            meta_protocol::execution::owner::LeadershipPurpose::TableMaintenance {
+                table_id,
+                attempt_id,
+            } => Some(wire::TableMaintenanceTarget {
+                table_id: table_id.to_vec(),
+                attempt_id: attempt_id.to_vec(),
+            }),
+            _ => None,
+        },
         holder: Some(wire_coordinator_fence(term.holder)),
         acquired_at: Some(wire_time(term.acquired_at)),
         epoch: Some(term.epoch),
@@ -74,16 +119,16 @@ pub(super) fn mutation(
                 .transpose()?,
         },
         A::AcquireLeadership(v) => ExecutionAction::AcquireLeadership {
-            purpose: purpose(v.purpose)?,
+            purpose: purpose(v.purpose, v.table)?,
             lease_millis: required(v.lease_millis, "maintenance lease")?,
         },
         A::RenewLeadership(v) => ExecutionAction::RenewLeadership {
-            purpose: purpose(v.purpose)?,
+            purpose: purpose(v.purpose, v.table)?,
             epoch: required(v.epoch, "maintenance epoch")?,
             lease_millis: required(v.lease_millis, "maintenance lease")?,
         },
         A::ReleaseLeadership(v) => ExecutionAction::ReleaseLeadership {
-            purpose: purpose(v.purpose)?,
+            purpose: purpose(v.purpose, v.table)?,
             epoch: required(v.epoch, "maintenance epoch")?,
         },
         A::AcquireQualityRead(v) => ExecutionAction::AcquireQualityRead {

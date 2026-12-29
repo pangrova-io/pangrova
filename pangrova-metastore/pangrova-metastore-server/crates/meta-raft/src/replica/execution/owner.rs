@@ -551,6 +551,13 @@ pub(crate) async fn read_leadership(
             }
             let key = purpose.key(selected.generation).map_err(err)?;
             let Some(raw) = view.read(Family::State, &key).map_err(err)? else {
+                if purpose.table().is_some() {
+                    return Ok(Ok(LeadershipObservation {
+                        applied,
+                        observed,
+                        term: None,
+                    }));
+                }
                 return inner.corrupt("leadership term slot absent");
             };
             let (revision, term) = LeadershipTerm::decode_slot(&raw, purpose).map_err(err)?;

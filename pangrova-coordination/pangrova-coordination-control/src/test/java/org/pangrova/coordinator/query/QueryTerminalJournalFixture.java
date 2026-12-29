@@ -40,7 +40,7 @@ final class QueryTerminalJournalFixture implements AutoCloseable {
             source.setPassword(password);
             source.setApplicationName(role);
             journal = new JdbcQueryStateJournal(source,
-                    new StateJournalConfig("JDBC", source.getURL(), 20, 20, 24, 50_000));
+                    new StateJournalConfig(20, 20, 50_000));
         } catch (SQLException | RuntimeException | Error failure) {
             try { removeRole(); } catch (SQLException cleanup) { failure.addSuppressed(cleanup); }
             throw failure;

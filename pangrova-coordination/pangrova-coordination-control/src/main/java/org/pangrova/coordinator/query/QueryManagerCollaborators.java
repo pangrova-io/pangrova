@@ -31,16 +31,16 @@ public final class QueryManagerCollaborators {
             AuditEventEmitter emitter, QueryAuditSink service, LineageEventEmitter lineage,
             QueryDispatcher dispatcher, QueryEventDispatcher events) {
         return new QueryAuditDispatcher(QueryAuditDispatcher.createAuditEmitter(emitter, service),
-                lineage, dispatcher, events == null ? QueryEventDispatcher.of() : events, false, null);
+                lineage, dispatcher, events == null ? QueryEventDispatcher.of() : events, null);
     }
 
     /** Production binding: the retained attempt registry also supplies the terminal ledger's measured totals. */
     public static QueryAuditPort audit(
             AuditEventEmitter emitter, QueryAuditSink service, LineageEventEmitter lineage,
-            QueryDispatcher dispatcher, QueryEventDispatcher events, boolean journalCommitsLineage,
+            QueryDispatcher dispatcher, QueryEventDispatcher events,
             OperatorStatsSource operatorStats) {
         return new QueryAuditDispatcher(QueryAuditDispatcher.createAuditEmitter(emitter, service),
-                lineage, dispatcher, events, journalCommitsLineage, operatorStats);
+                lineage, dispatcher, events, operatorStats);
     }
 
     /** Scheduled admission belongs to the Meta journal that commits under the original maintenance term. */

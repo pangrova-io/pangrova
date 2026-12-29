@@ -60,7 +60,7 @@ class CoordinatorStatementCrashRecoveryTest {
                 String query = receipt.queryId();
                 var anchors = new JdbcExecutionAnchorStore(source);
                 var owner = anchors.current(query).orElseThrow();
-                var stateConfig = new StateJournalConfig("JDBC", jdbc.jdbcUrl(), 20, 20, 24, 1024);
+                var stateConfig = new StateJournalConfig(20, 20, 1024);
                 try (var journal = new JdbcQueryStateJournal(source, stateConfig)) {
                     await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
                             assertThat(journal.latestQueryEvent(query)).hasValueSatisfying(event -> {

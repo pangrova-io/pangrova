@@ -26,9 +26,7 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.ExternalIcebergReadDiscovery;
-import org.pangrova.metadata.catalog.registry.CatalogRegistry;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetadata;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.IcebergMixedReadQualification;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
@@ -91,7 +89,7 @@ final class ExternalTableMetadataControl {
     }
 
     record Dependencies(Supplier<ConnectorServiceAccess> formats,
-            Function<SourceCatalogDeployment, JdbcManagedSourceCatalog> catalogs,
+            Function<SourceCatalogDeployment, ExternalMetadataObservation> catalogs,
             SecretResolver secrets, ExternalRegistrationQuery queries) {
         Dependencies {
             Objects.requireNonNull(formats);
@@ -224,7 +222,7 @@ final class ExternalTableMetadataControl {
         return role.map(qualified -> new Registry(catalog, qualified, catalog(catalog)));
     }
 
-    private JdbcManagedSourceCatalog catalog(CatalogDescriptor catalog) {
+    private ExternalMetadataObservation catalog(CatalogDescriptor catalog) {
         return dependencies.catalogs().apply(new SourceCatalogDeployment(
                 catalog.name(), catalog.incarnationId(), catalog.revision()));
     }
@@ -243,9 +241,9 @@ final class ExternalTableMetadataControl {
     private final class Registry implements ExternalSourceRegistrationService, ExternalRegistrationReadDiscovery {
         private final CatalogDescriptor catalog;
         private final Qualification role;
-        private final JdbcManagedSourceCatalog source;
+        private final ExternalMetadataObservation source;
 
-        private Registry(CatalogDescriptor catalog, Qualification role, JdbcManagedSourceCatalog source) {
+        private Registry(CatalogDescriptor catalog, Qualification role, ExternalMetadataObservation source) {
             this.catalog = catalog;
             this.role = role;
             this.source = source;
@@ -334,16 +332,17 @@ final class ExternalTableMetadataControl {
             String externalRoot = catalog.properties().get("external_read_root");
             var route = role.cohort().storage() == StorageType.S3 ? s3Route(catalog, key, externalRoot, location)
                     : ossRoute(catalog, key, externalRoot, location);
-            var owner = new JdbcExternalTableMetadata.Owner(original.anchor(),
+            var owner = new ExternalMetadataObservation.Owner(original.anchor(),
                     original.requireCurrent(), original.requireLocal());
-            var registry = source.externalTableMetadata();
+            var registry = source;
             try {
                 var inventory = role.inventory();
                 var signedId = inventory.isPresent() ? registry.readClosureRegistrationId(key, location, version,
                         inventory.orElseThrow().bytes(), inventory.orElseThrow().sha256()) : Optional.<String>empty();
                 String registrationId = signedId.orElseGet(() -> existing.map(value -> value.registrationId())
                         .orElseGet(() -> UUID.randomUUID().toString()));
-                var intent = new JdbcExternalTableMetadata.Intent(key, registrationId, catalog.provider(), externalRoot,
+                var intent = new ExternalMetadataObservation.Intent(key, registrationId, catalog.provider(),
+                        externalRoot,
                         location, version, route, role.totalObservationBytes(), original.deadline());
                 try (var lease = acquireFormat(catalog.provider())) {
                     role.requireArtifact(lease.requireIsolatedArtifactIdentity());
@@ -371,7 +370,7 @@ final class ExternalTableMetadataControl {
             var registration = source.loadExternal(key).orElseThrow(
                     () -> new IllegalStateException("External table is not registered"));
             try {
-                source.externalTableMetadata().requireRetirement(registration, catalog.provider());
+                ExternalMetadataObservation.requireRetirement(registration, catalog.provider(), source.deployment());
             } catch (IOException failed) {
                 throw new UncheckedIOException("Cannot decode the original external table registration", failed);
             }
@@ -442,7 +441,7 @@ final class ExternalTableMetadataControl {
                 catalog.name(), table.schema(), table.table());
         Objects.requireNonNull(authorized).require(session, resolved);
         var original = dependencies.queries().requireReadOwner(catalog, session, key);
-        var selected = catalog(catalog).externalTableMetadata().selectReadClosure(key);
+        var selected = catalog(catalog).selectReadClosure(key);
         original.run();
         return selected;
     }
@@ -522,7 +521,7 @@ final class ExternalTableMetadataControl {
                         identity -> host.callback(current).run())));
                 requireReadPlanning(selected, readBytes, artifact.requireIsolatedArtifactIdentity());
                 current.run();
-                if (catalog(catalog).externalTableMetadata().selectReadClosure(key, selected.snapshot())
+                if (catalog(catalog).selectReadClosure(key, selected.snapshot())
                         .filter(selected::equals).isEmpty()) {
                     throw new IllegalStateException("External Iceberg registration changed before returning the plan");
                 }
@@ -557,7 +556,8 @@ final class ExternalTableMetadataControl {
      * Checks the current V161 row against the original issued task, without opening a connector or storage.
      * The key must be taken from the protected, post-policy SELECT relation, not parsed from a wire source name.
      */
-    void requireCurrentIssuedIcebergRead(CatalogRegistry catalogs, ExecutionAnchor anchor, TaskRequest issued)
+    void requireCurrentIssuedIcebergRead(MetaCatalogDeploymentProjection catalogs, ExecutionAnchor anchor,
+            TaskRequest issued)
             throws IOException {
         if (issued.getSplitsList().stream().anyMatch(DataSplit::hasExternalPaimonRead)) {
             var proof = paimonRead.orElseThrow();
@@ -568,7 +568,7 @@ final class ExternalTableMetadataControl {
             var scope = requireOriginalIssuedTable(anchor, security, name, source.getSourceId(),
                     selected.snapshot(), selected.registrationSha256());
             if (!selected.table().equals(scope)) throw new SecurityException("External Paimon relation changed");
-            var descriptor = catalogs.requireVisibleDescriptor(name, security.getTenantId());
+            var descriptor = catalogs.getCatalogDescriptor(name).orElseThrow();
             ExternalPaimonPlanning.requireActive(selected, descriptor,
                     catalog(descriptor).loadExternal(selected.key()).orElseThrow());
             if (!scope.equals(requireOriginalIssuedTable(anchor, security, name, source.getSourceId(),
@@ -585,7 +585,7 @@ final class ExternalTableMetadataControl {
         var registrationSha256 = HexFormat.of().formatHex(marker.getRegistrationSha256().toByteArray());
         var scope = requireOriginalIssuedTable(anchor, security, catalog, source.getSourceId(),
                 snapshot, registrationSha256);
-        var descriptor = catalogs.requireVisibleDescriptor(scope.catalog(), security.getTenantId());
+        var descriptor = catalogs.getCatalogDescriptor(scope.catalog()).orElseThrow();
         var key = new SourceTableKey(security.getTenantId(), new SchemaTableName(scope.schema(), scope.table()));
         requireCurrentIssuedIcebergRead(descriptor, key, issued, source);
         if (!scope.equals(requireOriginalIssuedTable(anchor, security, catalog, source.getSourceId(),
@@ -611,7 +611,7 @@ final class ExternalTableMetadataControl {
                 new SourceCatalogDeployment(catalog.name(), catalog.incarnationId(), catalog.revision()),
                 catalog.provider(), catalog.properties(), catalog.allowedTenants(), catalog.storageContract());
         long snapshot = requireOriginalExternalSelection(originalKey, declaration, issued, source);
-        var current = catalog(catalog).externalTableMetadata().selectReadClosure(originalKey, snapshot)
+        var current = catalog(catalog).selectReadClosure(originalKey, snapshot)
                 .orElseThrow(() -> new IllegalStateException("Original external Iceberg registration is unavailable"));
         requireIssuedIcebergReceipts(issued.getSplitsList(), originalKey, current, declaration);
     }
@@ -722,7 +722,7 @@ final class ExternalTableMetadataControl {
         if (!selected.key().equals(key) || !selected.deployment().equals(deployment)) {
             throw new SecurityException("External Iceberg planning no longer matches its original read selection");
         }
-        var registry = catalog(catalog).externalTableMetadata();
+        var registry = catalog(catalog);
         return () -> {
             requireOriginalRead.run();
             try {
@@ -754,13 +754,13 @@ final class ExternalTableMetadataControl {
         var properties = catalog.properties();
         StorageObjectScope.object("s3", externalRoot, metadataUri);
         return CatalogMetadataLocation.s3(properties, dependencies.secrets(), key.tenant(),
-                externalRoot, JdbcExternalTableMetadata.PROFILE);
+                externalRoot, ExternalTableMetadataFormat.OBSERVATION_PROFILE);
     }
 
     private ObjectLocation ossRoute(CatalogDescriptor catalog, SourceTableKey key, String externalRoot,
             String metadataUri) {
         StorageObjectScope.object("oss", externalRoot, metadataUri);
         return CatalogMetadataLocation.oss(catalog.properties(), dependencies.secrets(), key.tenant(),
-                externalRoot, JdbcExternalTableMetadata.PROFILE);
+                externalRoot, ExternalTableMetadataFormat.OBSERVATION_PROFILE);
     }
 }

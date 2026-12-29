@@ -495,11 +495,34 @@ cancellation. Cancellation compares the exact original and the observed row
 revision. A lost reply permits an original operation lookup only. Reading
 the request requires current access after a restart or a role change.
 
-The journal records cancellation intent without declaring a terminal
-state. A Stage host still requires a separately installed checkpoint and
-publication authority to perform discovery, Worker dispatch, physical
-retirement and cleanup. File bytes, part receipts, observed object versions
-and directory pages stay outside Meta Raft.
+The Stage resolver captures the Lance destination base under the same FILE
+subject and ACL revision used for source access. It supplies the logical
+table UUID, physical identifier, dataset URI and catalog incarnation and
+revision. Meta checks the head and current INSERT privilege together.
+A present empty table has version zero. A missing table, revoked subject,
+changed generation or changed physical binding produces no base.
+The resolver repeats the check before the first child write binding.
+
+The Stage host creates its job store directly from this FILE authority.
+A bounded index orders pending imports by publication mode and row
+revision. The state machine updates the request and index in one conditional
+batch. It checks both references at recovery. Polling returns at most eight
+eligible IDs per page. Reading an owned job and committing a HEAD checkpoint
+also require the current Coordinator and its original execution fence.
+
+Discovery advances in the canonical request order. The journal retains
+immutable version, ETag and byte count for each accepted HEAD. It retains
+a rejected HEAD separately and stops the unsealed job on a version or
+size mismatch or missing immutable version. A seal records the authoritative
+time only after all requested paths match. The request and discovery
+prefix share the 64 KiB source record limit. A capacity refusal leaves the
+previous prefix intact and cannot authorize a copy.
+
+Cancellation alone cannot establish physical drain. An unsealed job can
+record an abort under its parent fence before dispatch. After sealing,
+the installed publication authority must supply the physical copy, child
+write and terminal evidence. File bytes, multipart data and directory pages
+stay outside Meta Raft.
 
 ## Stage import retention foundation
 

@@ -59,13 +59,7 @@ impl SourceSnapshotContext<'_, '_> {
                     return Err(invalid());
                 };
                 self.require_catalog_configuration(Some(&c))?;
-                c.require_lance_source(
-                    &t.table,
-                    &t.incarnation,
-                    t.revision,
-                    &o.snapshot.dataset_uri,
-                )
-                .map_err(err)?;
+                o.require_catalog(&c).map_err(err)?;
                 let (last, Cell::Page(page)) = self.external_row(&o.id, Some(h.pages - 1))? else {
                     return Err(invalid());
                 };

@@ -641,7 +641,7 @@ class JdbcLanceCompactionReservationIntegrationTest {
                 owner.ownerId()), owner.executionId(), attempt.getTaskId(), lease.target().workerId(),
                 "SCHEDULED", attempt.getStageId(), 0, issuance);
         try (var journal = new JdbcQueryStateJournal(source,
-                new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+                new StateJournalConfig(50, 20, 50_000))) {
             journal.appendTaskIssuancesSync(List.of(event));
         }
         // This test supplies the original canonical lifecycle receipt without claiming real Native execution.
@@ -924,7 +924,7 @@ class JdbcLanceCompactionReservationIntegrationTest {
         var request = stage.request();
         var seal = CanonicalTaskAdmissionSeals.create(request);
         try (var journal = new JdbcQueryStateJournal(source,
-                new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+                new StateJournalConfig(50, 20, 50_000))) {
             var report = CompactionStageCodec.stageReport(request, receipt);
             var output = new TaskStateEvent.CompactionOutput(stage.event().context().eventId(),
                     receipt.outputInventorySha256(), receipt.receiptReference(), receipt.outputFiles(),

@@ -371,7 +371,7 @@ class StagePrivateOrchestrationIntegrationTest {
                             Sha256Digests.sha256Hex(inventory.toByteArray()));
                     var installed = new FrozenStageReadIssuer.AcceptedWorker(worker.workerId(), local);
                     try (var journal = new JdbcQueryStateJournal(db,
-                            new StateJournalConfig("JDBC", null, 100, 50, 24, 1000))) {
+                            new StateJournalConfig(100, 50, 1000))) {
                         var issuer = new FrozenStageReadIssuer(store,
                                 event -> journal.appendTaskIssuancesSync(List.of(event)), clock);
                         assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
@@ -664,7 +664,7 @@ class StagePrivateOrchestrationIntegrationTest {
         var receipt = QueryAcceptance.pending(request, child, QueryAcceptance.DEFAULT_RETENTION_MS);
         var event = new QueryStateEvent(JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()),
                 child, input.rows().sql(), "{}", "QUEUED", null, receipt);
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 50, 24, 1000))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 50, 1000))) {
             assertThat(journal.acceptFencedQuerySync(event, grant).newExecution()).isTrue();
             var retry = new QueryStateEvent(JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()),
                     child, input.rows().sql(), "{}", "QUEUED", null, receipt);

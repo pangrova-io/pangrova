@@ -91,7 +91,7 @@ class OriginalStageIssuanceBarrierIntegrationTest {
             url = connection.getMetaData().getURL();
         }
         try (var journal = new org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal(database,
-                new org.pangrova.persistence.query.api.state.StateJournalConfig("JDBC", url, 50, 20, 24, 50_000))) {
+                new org.pangrova.persistence.query.api.state.StateJournalConfig(50, 20, 50_000))) {
             var event = new org.pangrova.query.api.journal.QueryStateEvent(JournalEventContext.create(1, "coordinator"),
                     query, "SELECT 1", "{}", "QUEUED", null,
                     org.pangrova.query.api.journal.QueryAcceptance.pending(accepted, query, 1000));

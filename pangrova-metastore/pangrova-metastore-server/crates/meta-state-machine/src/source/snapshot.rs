@@ -518,6 +518,51 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                         return Err(err("orphan tenant grant location"));
                     }
                 }
+                AclCell::GeneratedWrite(policy) => {
+                    let AclCell::AuthorizationRevision(current) =
+                        self.acl(AclIdentity::AuthorizationRevision)?
+                    else {
+                        return Err(err("missing write policy authorization revision"));
+                    };
+                    if current < policy.authorization_revision {
+                        return Err(err("future generated write policy"));
+                    }
+                    if current == policy.authorization_revision {
+                        self.acl(AclIdentity::Membership(
+                            policy.table.tenant.clone(),
+                            policy.principal.clone(),
+                        ))?;
+                        let AclCell::DirectRoles(assigned) =
+                            self.acl(AclIdentity::DirectRoles(policy.principal.clone()))?
+                        else {
+                            return Err(err("missing generated write subject"));
+                        };
+                        if assigned.roles != policy.direct_roles {
+                            return Err(err("generated write policy role mismatch"));
+                        }
+                    }
+                    if let Some(uuid) = policy.claimed {
+                        use meta_protocol::managed::iceberg::{table_uuid_key, IcebergIdentity};
+                        let SourceCell::IcebergUuid(binding) =
+                            self.source(table_uuid_key(self.generation, uuid).map_err(err)?)?
+                        else {
+                            return Err(err("missing claimed generated write UUID"));
+                        };
+                        if let IcebergIdentity::Current {
+                            binding: address, ..
+                        } = binding.as_ref()
+                        {
+                            if address.tenant != policy.table.tenant
+                                || address.catalog != policy.table.catalog
+                                || address.catalog_incarnation != policy.catalog_incarnation
+                            {
+                                return Err(err(
+                                    "generated write policy belongs to another table catalog",
+                                ));
+                            }
+                        }
+                    }
+                }
                 AclCell::IcebergRead(policy) => {
                     // The signed roster can precede native CREATE. An older restriction
                     // remains inert after revocation and must not prevent recovery.
@@ -1691,6 +1736,30 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             SourceRelativeValue::Source(SourceCell::Embedding(model)) => {
                 model.digest().map_err(err)?;
             }
+            SourceRelativeValue::Source(SourceCell::EventSlot(slot)) => {
+                let key = meta_protocol::source::stream::checkpoint::key(
+                    self.generation,
+                    &slot.issue.checkpoint,
+                )
+                .map_err(err)?;
+                let SourceCell::StreamCheckpoint(row) = self.source(key)? else {
+                    return Err(err("missing original realtime stream enrollment"));
+                };
+                let (_, f) = slot.issue.originals().map_err(err)?;
+                if row.identity.subject.tenant != slot.issue.tenant
+                    || row.identity.subject.principal != slot.issue.principal
+                    || row.identity.name != slot.issue.stream
+                    || row.provider != f.source_provider
+                    || row.incarnation != f.source_incarnation
+                    || !row.partitions.iter().any(|p| {
+                        p.topic == f.topic
+                            && p.partition == f.partition as u32
+                            && p.next <= f.first_offset as u64
+                    })
+                {
+                    return Err(err("changed original realtime stream enrollment"));
+                }
+            }
             SourceRelativeValue::Source(SourceCell::StreamCheckpoint(cell)) => {
                 cell.validate().map_err(err)?;
             }
@@ -1775,7 +1844,25 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             }
             // An immutable request can outlive a source, profile or catalog. Recovery
             // validates its exact bytes and key. Live use must recheck current authority.
-            SourceRelativeValue::Source(SourceCell::StageImport(_)) => {}
+            SourceRelativeValue::Source(SourceCell::StageImport(job)) => {
+                if let Some(entry) = job.pending(record.revision) {
+                    if self.source(entry.key(self.generation).map_err(err)?)?
+                        != SourceCell::StagePending(entry)
+                    {
+                        return Err(err("missing Stage work entry"));
+                    }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::StagePending(entry)) => {
+                let key = meta_protocol::source::file::import::key(self.generation, &entry.id)
+                    .map_err(err)?;
+                let SourceCell::StageImport(job) = self.source(key)? else {
+                    return Err(err("missing Stage request"));
+                };
+                if job.pending(record.revision).as_ref() != Some(entry) {
+                    return Err(err("invalid Stage queue row"));
+                }
+            }
             SourceRelativeValue::Source(SourceCell::Cdc(lease)) => {
                 lease.expires().map_err(err)?;
             }
@@ -1878,6 +1965,7 @@ pub struct SourceSnapshotProof {
     children: BTreeMap<u64, Vec<u64>>,
     authorization_revision: bool,
     budget: Option<meta_protocol::source::budget::SourceDomainBudget>,
+    event_tasks: BTreeMap<[u8; 32], meta_protocol::source::event::slot::Inventory>,
     lance_identities: BTreeSet<[u8; 16]>,
     lance_roots: BTreeSet<[u8; 32]>,
     native_heads: BTreeSet<[u8; 32]>,
@@ -1908,6 +1996,7 @@ impl SourceSnapshotProof {
             children: BTreeMap::new(),
             authorization_revision: false,
             budget: None,
+            event_tasks: BTreeMap::new(),
             lance_identities: BTreeSet::new(),
             lance_roots: BTreeSet::new(),
             native_heads: BTreeSet::new(),
@@ -1977,6 +2066,13 @@ impl SourceSnapshotProof {
                 .ok_or_else(|| err("source catalog byte overflow"))?;
         }
         match &r.value {
+            SourceRelativeValue::Source(SourceCell::EventSlot(slot)) => {
+                self.event_tasks
+                    .entry(slot.issue.fingerprint())
+                    .or_default()
+                    .include(&slot.issue)
+                    .map_err(err)?;
+            }
             SourceRelativeValue::Source(
                 cell @ (SourceCell::Head(_) | SourceCell::EventHead(_)),
             ) => {

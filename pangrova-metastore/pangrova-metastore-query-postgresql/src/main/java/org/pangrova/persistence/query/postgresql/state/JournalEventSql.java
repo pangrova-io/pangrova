@@ -3,7 +3,6 @@ package org.pangrova.persistence.query.postgresql.state;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.persistence.query.postgresql.exception.JournalAcceptanceConflictException;
 import org.pangrova.persistence.query.postgresql.exception.JournalPayloadConflictException;
-import org.pangrova.persistence.query.postgresql.exception.LineagePayloadConflictException;
 import org.pangrova.persistence.query.postgresql.journal.JournalEventKey;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.QueryAcceptance;
@@ -15,7 +14,6 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
-import org.pangrova.persistence.query.postgresql.lineage.QueryLineageFactSql;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -159,13 +157,11 @@ final class JournalEventSql {
                         JournalRetainedExecutionDrains.terminal(connection, event.admissionGrant,
                                 event.query.context().eventId(), false);
                     }
-                    appendLineage(connection, event.query);
                     return WriteOutcome.accepted(event.query.acceptance() == null ? null
                             : new QueryAcceptanceAdmission(true, event.query.acceptance()));
                 }
                 var reconciliation = reconcileQuery(connection, event);
                 if (!reconciliation.retryInsert()) {
-                    if (reconciliation.publishLineage()) appendLineage(connection, event.query);
                     return WriteOutcome.accepted(reconciliation.admission());
                 }
             }
@@ -237,28 +233,15 @@ final class JournalEventSql {
         return WriteOutcome.FENCED;
     }
 
-    private static void appendLineage(Connection connection, QueryStateEvent event) throws SQLException {
-        if (event.lineage() == null) return;
-        try {
-            QueryLineageFactSql.append(connection, event.lineage());
-        } catch (LineagePayloadConflictException conflict) {
-            var rejected = new JournalPayloadConflictException(
-                    new JournalEventKey(true, event.context().eventId()));
-            rejected.addSuppressed(conflict);
-            throw rejected;
-        }
-    }
-
     private record QueryReconciliation(
-            QueryAcceptanceAdmission admission, boolean retryInsert, boolean publishLineage) { }
+            QueryAcceptanceAdmission admission, boolean retryInsert) { }
 
     private static QueryReconciliation reconcileQuery(Connection connection,
             JournalPendingWrites.Write event) throws SQLException {
         if (exactQueryEventExists(connection, event)) {
             return event.query.acceptance() == null
-                    ? new QueryReconciliation(null, false, true)
-                    : new QueryReconciliation(new QueryAcceptanceAdmission(true, event.query.acceptance()),
-                            false, true);
+                    ? new QueryReconciliation(null, false)
+                    : new QueryReconciliation(new QueryAcceptanceAdmission(true, event.query.acceptance()), false);
         }
         if (event.query.acceptance() == null) throw new JournalPayloadConflictException(event.key());
         try (PreparedStatement select = connection.prepareStatement(SELECT_ACCEPTANCE)) {
@@ -266,7 +249,7 @@ final class JournalEventSql {
             select.setString(2, event.query.acceptance().idempotencyKeyDigest());
             try (ResultSet rows = select.executeQuery()) {
                 if (!rows.next()) {
-                    return new QueryReconciliation(null, true, false);
+                    return new QueryReconciliation(null, true);
                 }
                 var existing = readQuery(rows);
                 if (rows.next()) throw new JournalPayloadConflictException(event.key());
@@ -280,13 +263,13 @@ final class JournalEventSql {
                 if (!sameQuery && isExpired(connection, existing)) {
                     deleteQueryState(connection, existing.queryId());
                     deleteTaskState(connection, existing.queryId());
-                    return new QueryReconciliation(null, true, false);
+                    return new QueryReconciliation(null, true);
                 }
                 if (!event.query.acceptance().requestFingerprint().equals(accepted.requestFingerprint())) {
                     throw new JournalAcceptanceConflictException(event.key(),
                             "Idempotency key was already used for a different request");
                 }
-                return new QueryReconciliation(new QueryAcceptanceAdmission(sameQuery, accepted), false, false);
+                return new QueryReconciliation(new QueryAcceptanceAdmission(sameQuery, accepted), false);
             }
         }
     }
@@ -369,7 +352,8 @@ final class JournalEventSql {
         statement.setString(offset + 5, event.state());
         statement.setLong(offset + 6, event.context().timestampMs());
         statement.setString(offset + 7, event.context().coordinatorId());
-        statement.setString(offset + 8, event.lineage() == null ? null : QueryLineageFactSql.encode(event.lineage()));
+        statement.setString(offset + 8, event.lineage() == null ? null
+                : CanonicalJsonMapper.writeValueAsStringUnchecked(event.lineage()));
         var acceptance = event.acceptance();
         statement.setString(offset + 9, acceptance == null ? null : acceptance.principal());
         statement.setString(offset + 10, acceptance == null ? null : acceptance.idempotencyKeyDigest());
@@ -430,18 +414,21 @@ final class JournalEventSql {
         var acceptance = readAcceptance(rows);
         return new QueryStateEvent(context(rows), rows.getString("query_id"), rows.getString("sql_text"),
                 rows.getString("session_json"), rows.getString("state"),
-                rows.getString("lineage_payload") == null ? null
-                        : QueryLineageFactSql.decode(rows.getString("lineage_payload")), acceptance,
+                readPayload(rows.getString("lineage_payload"), org.pangrova.query.api.lineage.QueryLineageFact.class),
+                acceptance,
                 readTerminalOutcome(rows.getString("terminal_outcome")));
     }
 
     static QueryTerminalOutcome readTerminalOutcome(String body) throws SQLException {
+        return readPayload(body, QueryTerminalOutcome.class);
+    }
+
+    private static <T> T readPayload(String body, Class<T> type) throws SQLException {
         if (body == null) return null;
         try {
-            return CanonicalJsonMapper.readValue(body.getBytes(StandardCharsets.UTF_8),
-                    QueryTerminalOutcome.class);
+            return CanonicalJsonMapper.readValue(body.getBytes(StandardCharsets.UTF_8), type);
         } catch (IOException | RuntimeException failure) {
-            throw new SQLException("Stored terminal outcome is malformed", failure);
+            throw new SQLException("Stored query event payload is malformed", failure);
         }
     }
 

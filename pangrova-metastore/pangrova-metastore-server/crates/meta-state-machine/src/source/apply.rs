@@ -9,6 +9,7 @@ mod catalog_mutation;
 pub(super) mod cdc;
 pub(super) mod checkpoint;
 pub(super) mod embedding;
+pub(super) mod event_slot;
 mod external;
 mod file_registry;
 pub(super) mod indexing;
@@ -156,6 +157,7 @@ impl Transition<'_> {
             SourceIntent::QualityResult(i) => self.quality_result(selected, i),
             SourceIntent::Index(i) => self.index_mutation(selected, i),
             SourceIntent::Embedding(i) => self.embedding(selected, i),
+            SourceIntent::EventSlot(i) => self.event_slot(selected, i),
             SourceIntent::StreamCheckpoint(i) => self.freeze_checkpoint(selected, i),
             SourceIntent::MaterializationRefresh(i) => self.freeze_refresh(selected, i),
             SourceIntent::Materialization(i) => self.materialization_mutation(selected, i),

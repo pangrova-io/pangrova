@@ -25,15 +25,21 @@ import java.util.Optional;
 import java.util.function.Function;
 import java.util.UUID;
 
-/** Format-specific host integration; never imports the private format SDK or owns new catalog state. */
-final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
+/** Historical Worker issuance and recovery fixture. Not installed by either production host. */
+public final class PaimonIssuedWriteFixture implements OriginalSdkWriteRuntime {
     private final PaimonOriginalSdkWriteDeployment deployment;
-    private final PaimonAuthoritativeCatalogFactory catalogs;
+    private final PaimonCatalogFixture catalogs;
     private final Function<String, Optional<ExecutionAnchor>> currentOwner;
     private final org.pangrova.protocol.catalog.PaimonTaskReadAccess reads;
 
-    PaimonOriginalSdkWriteRuntime(PaimonOriginalSdkWriteDeployment deployment,
-            PaimonAuthoritativeCatalogFactory catalogs, Function<String, Optional<ExecutionAnchor>> currentOwner,
+    public static PaimonIssuedWriteFixture open(PaimonOriginalSdkWriteDeployment deployment,
+            PaimonCatalogFixture catalogs, javax.sql.DataSource data, Function<String, Optional<ExecutionAnchor>> owner) {
+        return new PaimonIssuedWriteFixture(deployment, catalogs, owner,
+                new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications(data));
+    }
+
+    private PaimonIssuedWriteFixture(PaimonOriginalSdkWriteDeployment deployment,
+            PaimonCatalogFixture catalogs, Function<String, Optional<ExecutionAnchor>> currentOwner,
             org.pangrova.protocol.catalog.PaimonTaskReadAccess reads) {
         this.deployment = Objects.requireNonNull(deployment);
         this.catalogs = Objects.requireNonNull(catalogs);
@@ -62,11 +68,13 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         return catalog.dispatchPlan(owner, planned);
     }
 
-    boolean owns(PaimonOriginalSdkWriteDeployment role) { return deployment == role; }
-
-    org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange readExchange(
+    public org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange readExchange(
+            PaimonOriginalSdkWriteDeployment role,
             java.util.function.Function<String, org.pangrova.protocol.rest.task.SubmitTaskRequest> tasks,
             java.util.function.Function<String, String> workers) {
+        if (role != deployment) {
+            throw new IllegalArgumentException("Original read requires the same installed Paimon role");
+        }
         return new org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange(
                 tasks, workers, this::reopenTask, reads);
     }
@@ -174,7 +182,7 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         }
     }
 
-    private PaimonAuthoritativeCatalogFactory.Catalog catalog(CatalogDescriptor descriptor, String tenant) {
+    private PaimonCatalogFixture.Catalog catalog(CatalogDescriptor descriptor, String tenant) {
         if (!qualifies(descriptor, tenant)) {
             throw new IllegalStateException("Original Paimon SDK deployment is no longer qualified");
         }

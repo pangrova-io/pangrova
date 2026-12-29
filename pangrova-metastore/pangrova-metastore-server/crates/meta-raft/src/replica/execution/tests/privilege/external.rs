@@ -123,7 +123,7 @@ pub(in super::super) async fn exercise(
                 schema_sha256: [4; 32],
             },
             size: 3,
-            first: page.digest().unwrap(),
+            first: page.digest(RegistrationFormat::Lance).unwrap(),
             id: page.id,
         };
         let publication = matches!(serial, 40 | 44 | 45);

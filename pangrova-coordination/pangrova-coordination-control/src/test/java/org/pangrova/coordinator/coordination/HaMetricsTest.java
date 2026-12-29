@@ -172,7 +172,7 @@ class HaMetricsTest {
         var config = HighAvailabilityCoordinationService.CoordinationConfig.defaults();
         var lease = new InMemoryDistributedLease();
         try (var journal = new JdbcQueryStateJournal(source,
-                    new StateJournalConfig("JDBC", source.getURL(), 50, 20, 24, 100));
+                    new StateJournalConfig(50, 20, 100));
              var owner = new HighAvailabilityCoordinationService(lease, config, store, metricsProvider);
              var successor = new HighAvailabilityCoordinationService(lease, config, store, metricsProvider)) {
             owner.start("owner");

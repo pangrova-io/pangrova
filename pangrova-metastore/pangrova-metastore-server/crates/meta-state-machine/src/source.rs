@@ -29,8 +29,10 @@ pub mod snapshot;
 pub use admission::{
     prepare_original_task_selection, qualify_source_transport, SourceAuthorization,
 };
+pub use apply::stage_import::work::read_stage_work;
 pub use bootstrap::page::SourceImportView;
 pub use embedding::read_embedding_models;
+pub use event::read_realtime_event_slot;
 pub use file::registry::read_authorized_registry as read_file_registry;
 pub use journal::{
     list_query_terminal_audits, qualify_query_journal_start, qualify_query_journal_transport,
@@ -791,6 +793,10 @@ pub(crate) fn stage_source_authority(
             })
         } else if matches!(cmd.intent, SourceIntent::Materialization(_)) {
             Ok(TypedResponse::MaterializationEntered {
+                receipt: mutation.receipt,
+            })
+        } else if matches!(cmd.intent, SourceIntent::EventSlot(_)) {
+            Ok(TypedResponse::EventSlotEntered {
                 receipt: mutation.receipt,
             })
         } else if matches!(cmd.intent, SourceIntent::Stream(_)) {

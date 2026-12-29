@@ -272,7 +272,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
         };
         let certificate = crate::transport::certificate(&request)?;
         let w = request.into_inner();
-        let purpose = codec::purpose(w.purpose)?;
+        let purpose = codec::lookup(w.purpose, w.table_id.clone())?;
         let r = route(required(w.route, "maintenance route")?)?;
         let absolute = time(required(w.absolute_deadline, "maintenance deadline")?)?;
         if r.scope_id != meta_protocol::root::directory::EXECUTION_OWNER_SCOPE {
@@ -293,6 +293,7 @@ impl wire::execution_owner_service_server::ExecutionOwnerService for ExecutionOw
                 Some(term) => Value::Term(codec::leadership_term(term)),
             };
             let observation = wire::LeadershipTermObservation {
+                table_id: w.table_id,
                 purpose: w.purpose,
                 route: Some(wire_route(r)),
                 applied: Some(wire_log(v.applied)),

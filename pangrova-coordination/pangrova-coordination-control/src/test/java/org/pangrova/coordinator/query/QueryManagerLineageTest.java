@@ -226,7 +226,7 @@ class QueryManagerLineageTest {
         var db = SharedPostgresContainer.migratedDataSource("lineage_internal");
         try (var owner = new HighAvailabilityCoordinationService(
                 new InMemoryDistributedLease(), new JdbcExecutionAnchorStore(db));
-                var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 10, 16, 24, 1024))) {
+                var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(10, 16, 1024))) {
             var manager = buildQueryManagerWithLineage(emitter, journal);
             owner.start("lineage-local");
             manager.setLocalCoordinatorId("lineage-local");

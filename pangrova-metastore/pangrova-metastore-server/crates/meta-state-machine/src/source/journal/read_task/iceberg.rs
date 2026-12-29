@@ -16,7 +16,11 @@ pub(super) fn authorized(
     route: &MetaScopeRoute,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<(InstantValue, Option<Box<IcebergWriteHead>>)>> {
-    let Some(mut request) = input.request(&approval.tenant, &approval.principal) else {
+    let Some(mut request) = input.request(
+        &approval.tenant,
+        &approval.principal,
+        approval.insert.is_some(),
+    ) else {
         return Ok(None);
     };
     if let Some(q) = &approval.quality {
@@ -63,7 +67,7 @@ pub(super) fn authorized(
     if !insert {
         return Ok(input.admits(&actual).then_some((expires, None)));
     }
-    if !input.matches_unfiltered_target(&actual) {
+    if !input.matches_write_target(&actual) {
         return Ok(None);
     }
     let head = IcebergWriteHead {

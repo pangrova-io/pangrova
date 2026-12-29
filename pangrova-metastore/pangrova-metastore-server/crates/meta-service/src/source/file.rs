@@ -17,6 +17,13 @@ fn wire_cut(
         observed_at: Some(wire_time(observed)),
     }
 }
+fn wire_head(head: meta_protocol::source::file::import::Head) -> wire::StageImportHead {
+    wire::StageImportHead {
+        immutable_version: head.version,
+        etag: head.etag,
+        size_bytes: Some(head.size),
+    }
+}
 fn decode_file_query(
     query: wire::read_file_registry_request::Query,
 ) -> Result<FileRegistryQuery, Status> {
@@ -64,6 +71,62 @@ fn decode_file_query(
                 catalog: v.catalog,
                 schema: v.schema,
             }
+        }
+        Q::StageWork(v) => {
+            use meta_protocol::source::file::import::{Work, MAX_POLL};
+            use wire::stage_import_work::Selection;
+            let bad = || invalid("invalid Stage work selection");
+            let work = match v.selection.ok_or_else(bad)? {
+                Selection::Poll(p)
+                    if p.after <= i64::MAX as u64
+                        && (1..=MAX_POLL).contains(&(p.limit as usize)) =>
+                {
+                    Work::List {
+                        exact: p.exact,
+                        after: p.after,
+                        limit: p.limit as usize,
+                    }
+                }
+                Selection::Target(t) => {
+                    use meta_protocol::source::{
+                        acl::TableIdentity,
+                        file::import::{Capture, Target},
+                    };
+                    let request = Capture {
+                        principal: t.principal,
+                        acl: t.authorization_revision,
+                        dataset_uri: t.dataset_uri,
+                        target: Target {
+                            table: TableIdentity {
+                                tenant: t.tenant,
+                                catalog: t.catalog,
+                                schema: t.schema,
+                                table: t.table,
+                            },
+                            table_id: t.table_uuid.try_into().map_err(|_| bad())?,
+                            catalog_incarnation: t.incarnation,
+                            catalog_revision: t.catalog_revision,
+                            physical_table_id: t.physical_id,
+                        },
+                    };
+                    if !request.valid() {
+                        return Err(bad());
+                    }
+                    Work::Base(Box::new(request))
+                }
+                Selection::Owned(o)
+                    if o.fence > 0 && !o.owner_id.is_empty() && !o.owner_incarnation.is_empty() =>
+                {
+                    Work::Owned {
+                        id: o.import_id.try_into().map_err(|_| bad())?,
+                        coordinator: o.owner_id,
+                        incarnation: o.owner_incarnation,
+                        fence: o.fence,
+                    }
+                }
+                _ => return Err(bad()),
+            };
+            FileRegistryQuery::StageWork(Box::new(work))
         }
         Q::StageImport(v) => {
             let bad = || invalid("exact Stage import identity");
@@ -200,12 +263,42 @@ pub(super) async fn read(
             FileRegistryObservation::StorageProfile(None) => {
                 R::Missing(wire::FileRegistryMissing { cut: Some(cut) })
             }
+            FileRegistryObservation::StageBase(capture, base) => {
+                let t = capture.target;
+                let target = wire::StageImportTarget {
+                    tenant: t.table.tenant,
+                    principal: capture.principal,
+                    authorization_revision: capture.acl,
+                    catalog: t.table.catalog,
+                    incarnation: t.catalog_incarnation,
+                    catalog_revision: t.catalog_revision,
+                    schema: t.table.schema,
+                    table: t.table.table,
+                    table_uuid: t.table_id.to_vec(),
+                    physical_id: t.physical_table_id,
+                    dataset_uri: capture.dataset_uri,
+                };
+                R::StageBase(wire::StageImportBase {
+                    cut: Some(cut),
+                    target: Some(target),
+                    current_version: Some(base),
+                })
+            }
+            FileRegistryObservation::StageWork(page) => R::StageQueue(wire::StageImportQueue {
+                cut: Some(cut),
+                import_id: page.ids.into_iter().map(|id| id.to_vec()).collect(),
+                next: page.next,
+            }),
             FileRegistryObservation::StageImport(Some((revision, job))) => {
                 R::StageImport(wire::StageImportObservation {
                     cut: Some(cut),
                     canonical_submission: job.original.bytes().to_vec(),
                     revision,
                     cancel_requested: Some(job.cancelled),
+                    discovered: job.progress.discovered.into_iter().map(wire_head).collect(),
+                    rejected: job.progress.rejected.map(wire_head),
+                    sealed_at: job.progress.sealed.map(wire_time),
+                    aborted: job.progress.aborted,
                 })
             }
             FileRegistryObservation::StageImport(None) => {

@@ -506,7 +506,7 @@ class IcebergIndependentCompactionWireTest {
         var terminal = new TaskStateEvent(new JournalEventContext(UUID.randomUUID(), System.currentTimeMillis(),
                 anchor.ownerId()), event.queryId(), event.taskId(), event.workerId(), "FINISHED", 0, 1,
                 null, new TaskStateEvent.ReportAuthority(anchor.ownerIncarnation(), anchor.fencingToken(), output));
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 50_000))) {
             journal.appendTaskEventSync(terminal);
             journal.retainJoinedTaskDrain(event.queryId(), event.taskId(), anchor.ownerIncarnation(),
                     anchor.fencingToken(), Sha256Digests.sha256Hex(request.getAttempt().toByteArray()), drained);

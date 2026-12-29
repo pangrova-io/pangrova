@@ -16,6 +16,7 @@ use tonic::{Response, Status};
 fn decode(request: wire::ReadIcebergInputRequest) -> Result<IcebergInputRequest, Status> {
     let purpose = match required(request.purpose, "Iceberg input purpose")? {
         Purpose::Select(_) => IcebergReadPurpose::Select,
+        Purpose::Write(_) => IcebergReadPurpose::Write,
         Purpose::Quality(q) => IcebergReadPurpose::Quality {
             parent: DdlExecutionOwner {
                 execution_id: q.parent_execution_id,
@@ -50,7 +51,11 @@ fn decode(request: wire::ReadIcebergInputRequest) -> Result<IcebergInputRequest,
         .map(|s| {
             Ok::<_, Status>(IcebergSnapshot {
                 head_revision: required(s.head_revision, "table head")?,
-                snapshot_id: required(s.snapshot_id, "snapshot")?,
+                snapshot_id: if purpose == IcebergReadPurpose::Write && s.snapshot_id.is_none() {
+                    0
+                } else {
+                    required(s.snapshot_id, "snapshot")?
+                },
                 head_sha256: s
                     .head_sha256
                     .try_into()
@@ -141,13 +146,17 @@ pub(super) async fn read(
                 format_version: value.table.format_version.into(),
                 snapshot: Some(wire::IcebergInputSnapshot {
                     head_revision: Some(value.snapshot.head_revision),
-                    snapshot_id: Some(value.snapshot.snapshot_id),
+                    snapshot_id: (value.snapshot.snapshot_id != 0)
+                        .then_some(value.snapshot.snapshot_id),
                     head_sha256: value.snapshot.head_sha256.to_vec(),
                 }),
                 canonical_metadata_ref,
                 signed_roster_sha256,
                 members,
                 provenance: Some(match value.provenance {
+                    IcebergInputProvenance::GeneratedWrite(digest) => {
+                        Provenance::GeneratedWriteSha256(digest.to_vec())
+                    }
                     IcebergInputProvenance::SignedMetadata => Provenance::SignedMetadataSha256(
                         value.policy.metadata.content_sha256.to_vec(),
                     ),

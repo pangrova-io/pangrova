@@ -39,11 +39,6 @@ public final class ExternalRegistrationClient {
     private static final int MAX_BYTES = 8 * 1024 * 1024;
     private static final int PAGE = 32768;
     private static final ByteString END = ByteString.copyFrom(new byte[32]);
-    private static final byte[] LINK = ascii("PANGROVA-EXTERNAL-LANCE-PAGE-V17\0");
-    private static final byte[] STATEMENT = ascii("PANGROVA-EXTERNAL-LANCE-DDL-V17\0");
-    private static final byte[] OPERATION = ascii("PANGROVA-EXTERNAL-LANCE-OP-V17\0");
-    private static final byte[] COMMIT = ascii("PANGROVA-EXTERNAL-LANCE-COMMIT-V17\0");
-
     private final FileRegistryAuthorityClient authority;
     private final ReadRoute route;
 
@@ -75,13 +70,18 @@ public final class ExternalRegistrationClient {
     /** The selected manifest and exact immutable metadata as originally observed by the Coordinator. */
     public record Registration(UUID id, ExternalSnapshot snapshot, ByteString evidence) {
         public Registration {
-            Objects.requireNonNull(snapshot);
+            snapshot.registrationProvider();
             if (new UUID(0, 0).equals(id) || evidence.isEmpty() || evidence.size() > MAX_BYTES) {
                 throw invalid("Invalid external registration or evidence length");
             }
             Objects.requireNonNull(id);
             evidence = MetaWireCodec.snapshot(evidence);
         }
+    }
+
+    private static byte[] domain(ExternalSnapshot snapshot, String kind) {
+        String provider = snapshot.registrationProvider().toUpperCase(java.util.Locale.ROOT);
+        return ascii("PANGROVA-EXTERNAL-" + provider + "-" + kind + "-V17\0");
     }
 
     /** SELECT authorizes an existing publication. REGISTER and UNREGISTER also require their DDL grant. */
@@ -116,15 +116,21 @@ public final class ExternalRegistrationClient {
 
         public DdlOwner owner() { return owner; }
         public Scope scope() { return scope; }
-        public String statementSha256() { return HexFormat.of().formatHex(hash(STATEMENT, statement)); }
+        public String statementSha256() {
+            return HexFormat.of().formatHex(statementDigest());
+        }
+
+        private byte[] statementDigest() {
+            return hash(domain(value.snapshot(), "DDL"), statement);
+        }
 
         private byte[] page(int index) {
             return ExternalRegistrationClient.page(value, index, links[index + 1]);
         }
 
         SourcePublicationIntentCodec.EncodedIntent command(int index, Instant deadline) {
-            byte[] operation = hash(OPERATION, encode(out -> {
-                out.write(hash(STATEMENT, statement));
+            byte[] operation = hash(domain(value.snapshot(), "OP"), encode(out -> {
+                out.write(statementDigest());
                 if (register) out.writeShort(index);
             }));
             byte[] body = encode(out -> {
@@ -137,6 +143,9 @@ public final class ExternalRegistrationClient {
     }
 
     static byte[] taskDigest(Scope scope, Registration value) {
+        if (!value.snapshot().registrationProvider().equals("lance")) {
+            throw invalid("A Lance task requires its own registration");
+        }
         return org.pangrova.common.crypto.Sha256Digests.sha256().digest(original(scope, value, links(value)[0]));
     }
 
@@ -144,8 +153,9 @@ public final class ExternalRegistrationClient {
         int count = (value.evidence().size() + PAGE - 1) / PAGE;
         var links = new ByteString[count + 1];
         links[count] = END;
+        var link = domain(value.snapshot(), "PAGE");
         for (int i = count - 1; i >= 0; i--) {
-            links[i] = ByteString.copyFrom(hash(LINK, page(value, i, links[i + 1])));
+            links[i] = ByteString.copyFrom(hash(link, page(value, i, links[i + 1])));
         }
         return links;
     }
@@ -198,7 +208,8 @@ public final class ExternalRegistrationClient {
                     deadline).setExternal(encoded.envelope()).build();
             var result = authority.mutate(request, workflow, receipt -> {
                 if (!receipt.getExternalRegistrationSha256().equals(
-                        ByteString.copyFrom(hash(COMMIT, encoded.canonicalOriginalBody().toByteArray())))) {
+                        ByteString.copyFrom(hash(domain(intent.value.snapshot(), "COMMIT"),
+                                encoded.canonicalOriginalBody().toByteArray())))) {
                     throw invalid("Registration receipt differs from its original");
                 }
                 return new Applied<>(receipt.getAppliedRevision(), true);
@@ -272,6 +283,7 @@ public final class ExternalRegistrationClient {
         private long revision;
         private UUID id;
         private ExternalSnapshot snapshot;
+        private byte[] link;
         private ByteString first;
         private ByteString expected;
         private ByteBuffer bytes;
@@ -288,7 +300,7 @@ public final class ExternalRegistrationClient {
                     || revision != item.getCommittedRevision() || revision > item.getCut().getApplied().getIndex()
                     || item.getNextPageSha256().size() != END.size() || item.getPage().isEmpty()
                     || index * PAGE != bytes.position() || item.getPage().size() != Math.min(bytes.remaining(), PAGE)
-                    || !expected.equals(ByteString.copyFrom(hash(LINK,
+                    || !expected.equals(ByteString.copyFrom(hash(link,
                             encodePage(id, index, item.getPage(), item.getNextPageSha256()))))) {
                 throw invalid("Different external registration, cut or page");
             }
@@ -319,6 +331,7 @@ public final class ExternalRegistrationClient {
                 id = new UUID(input.getLong(), input.getLong());
                 snapshot = new ExternalSnapshot(field(input), field(input), input.getLong(), field(input),
                         ByteString.copyFrom(input, END.size()), ByteString.copyFrom(input, END.size()));
+                link = domain(snapshot, "PAGE");
                 int size = input.getInt();
                 first = ByteString.copyFrom(input, END.size());
                 if (!scope.tenant().equals(snapshot.tenant()) || size <= 0 || size > MAX_BYTES

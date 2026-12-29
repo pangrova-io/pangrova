@@ -129,6 +129,50 @@ class IcebergInputReaderTest {
     }
 
     @Test
+    void generatedWritePolicyIsBoundToTheSubjectAndExactName() {
+        var owner = new SourceBootstrapCodec.ReadSubject("reader", 3, List.of("auditor"));
+        var column = new SourceBootstrapCodec.ReadColumn(1, "id", true, Optional.empty());
+        var row = SourceBootstrapCodec.aclGeneratedWrite("tenant", "lake", "raw", "events", "d1", 1,
+                "06".repeat(32), owner, Optional.empty(), List.of(column));
+        assertEquals(1, SourceBootstrapCodec.rosterSummary(List.of(row)).records());
+        assertEquals("e8d756a8f27084a530eb18ccafc04c1b38f3020f3bf133caa0e0af0918304de3",
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(row.value()));
+        var other = SourceBootstrapCodec.aclGeneratedWrite("tenant", "lake", "raw", "other", "d1", 1,
+                "06".repeat(32), owner, Optional.empty(), List.of(column));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(
+                List.of(new SourceBootstrapCodec.Row(other.relativeKey(), row.value(), 1, false))));
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclGeneratedWrite(
+                "tenant", "lake", "raw", "events", "d1", 1, "06".repeat(32), owner,
+                Optional.empty(), List.of(column, column)));
+    }
+
+    @Test
+    void onlyExplicitWritesCanReceiveAnEmptyGeneratedParent() {
+        var write = request.toBuilder().setWrite(IcebergMetadataSelection.getDefaultInstance()).build();
+        var value = observation().setSelection(write).setGeneratedWriteSha256(DIGEST)
+                .setMetadataLocation("s3://bucket/orders/metadata/initial.metadata.json")
+                .setCanonicalMetadataRef(reference(object("orders/metadata/initial.metadata.json", "v1")))
+                .clearPreviousMetadataLocation();
+        value.getSnapshotBuilder().clearSnapshotId().setHeadRevision(1);
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(write, value.build(), deadline));
+        value.getColumnsBuilder(1).setReadable(true);
+        var parent = IcebergInputReader.decode(write, value.build(), deadline);
+        assertEquals(-1, parent.snapshot().snapshotId());
+        assertTrue(!parent.snapshot().wire().hasSnapshotId());
+        assertTrue(parent.members().isEmpty());
+        assertTrue(parent.signedRosterSha256().isEmpty());
+        assertEquals(Optional.of("ab".repeat(32)), parent.writeProof());
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(request,
+                value.clone().setSelection(request).build(), deadline));
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(write,
+                value.clone().setRowFilter("id > 1").build(), deadline));
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(write,
+                value.clone().setSignedRosterSha256(DIGEST).build(), deadline));
+        value.getSnapshotBuilder().setSnapshotId(0);
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(write, value.build(), deadline));
+    }
+
+    @Test
     void distinguishesMetadataFromNativeMembership() {
         var message = observation().setRowFilter("id > 0");
         var input = IcebergInputReader.decode(request, message.build(), deadline);

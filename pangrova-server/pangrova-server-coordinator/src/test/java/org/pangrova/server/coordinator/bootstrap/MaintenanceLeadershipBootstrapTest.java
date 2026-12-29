@@ -72,6 +72,37 @@ class MaintenanceLeadershipBootstrapTest {
     }
 
     @Test
+    void independentTableTermsSelectConcurrentlyWithoutSharingAProcessLock() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(2);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var lease = MetaLeadershipLease.tables(budget -> {
+            entered.countDown();
+            try {
+                assertThat(release.await(budget.remainingNanos(), TimeUnit.NANOSECONDS)).isTrue();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(interrupted);
+            }
+            throw new IllegalStateException("Selection stopped");
+        });
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            Runnable check = () -> assertThatThrownBy(() -> lease.currentHolder(
+                    "table-maintenance:" + java.util.UUID.randomUUID()))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("Selection stopped");
+            var first = pool.submit(check);
+            var second = pool.submit(check);
+            assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+            release.countDown();
+            first.get(2, TimeUnit.SECONDS);
+            second.get(2, TimeUnit.SECONDS);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
     void maintenanceAuthorityCannotServeTableOrFileLeases() {
         var lease = MetaLeadershipLease.maintenance(workflow -> {
             throw new AssertionError("Unexpected execution group lookup");

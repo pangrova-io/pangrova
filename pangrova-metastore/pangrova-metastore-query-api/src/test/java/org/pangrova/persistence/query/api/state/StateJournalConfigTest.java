@@ -4,74 +4,54 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import org.pangrova.persistence.query.api.state.StateJournalConfig;
-
 /**
  * Unit tests for {@link StateJournalConfig} record validation and defaults.
  */
 class StateJournalConfigTest {
 
     @Test
-    void noneDefaultValues() {
-        var config = StateJournalConfig.NONE;
-        assertEquals("NONE", config.type());
-        assertNull(config.jdbcUrl());
+    void defaultBufferLimits() {
+        var config = StateJournalConfig.DEFAULTS;
         assertEquals(100, config.flushIntervalMs());
         assertEquals(50, config.batchSize());
-        assertEquals(24, config.retentionHours());
         assertEquals(50_000, config.maxResidentEvents());
     }
 
     @Test
-    void jdbcConfigCreation() {
-        var config = new StateJournalConfig("JDBC", "jdbc:postgresql://localhost:5432/pangrova", 200, 100, 48, 50_000);
-        assertEquals("JDBC", config.type());
-        assertEquals("jdbc:postgresql://localhost:5432/pangrova", config.jdbcUrl());
+    void explicitBufferLimits() {
+        var config = new StateJournalConfig(200, 100, 50_000);
         assertEquals(200, config.flushIntervalMs());
         assertEquals(100, config.batchSize());
-        assertEquals(48, config.retentionHours());
-    }
-
-    @Test
-    void nullTypeRejected() {
-        assertThrows(NullPointerException.class,
-                () -> new StateJournalConfig(null, null, 100, 50, 24, 50_000));
+        assertEquals(50_000, config.maxResidentEvents());
     }
 
     @Test
     void zeroFlushIntervalRejected() {
         assertThrows(IllegalArgumentException.class,
-                () -> new StateJournalConfig("JDBC", "jdbc:postgresql://localhost:5432/pangrova", 0, 50, 24, 50_000));
+                () -> new StateJournalConfig(0, 50, 50_000));
     }
 
     @Test
     void negativeFlushIntervalRejected() {
         assertThrows(IllegalArgumentException.class,
-                () -> new StateJournalConfig("JDBC", "jdbc:postgresql://localhost:5432/pangrova", -1, 50, 24, 50_000));
+                () -> new StateJournalConfig(-1, 50, 50_000));
     }
 
     @Test
     void zeroBatchSizeRejected() {
         assertThrows(IllegalArgumentException.class,
-                () -> new StateJournalConfig("JDBC", "jdbc:postgresql://localhost:5432/pangrova", 100, 0, 24, 50_000));
+                () -> new StateJournalConfig(100, 0, 50_000));
     }
 
     @Test
-    void zeroRetentionHoursRejected() {
-        assertThrows(IllegalArgumentException.class,
-                () -> new StateJournalConfig("JDBC", "jdbc:postgresql://localhost:5432/pangrova", 100, 50, 0, 50_000));
-    }
-
-    @Test
-    void nullJdbcUrlAllowedForNoneType() {
-        var config = new StateJournalConfig("NONE", null, 100, 50, 24, 50_000);
-        assertNull(config.jdbcUrl());
+    void rejectsNegativeBatchSize() {
+        assertThrows(IllegalArgumentException.class, () -> new StateJournalConfig(100, -1, 50_000));
     }
 
     @Test
     void equalityAndHashCode() {
-        var a = new StateJournalConfig("JDBC", "jdbc:postgresql://localhost:5432/pangrova", 100, 50, 24, 50_000);
-        var b = new StateJournalConfig("JDBC", "jdbc:postgresql://localhost:5432/pangrova", 100, 50, 24, 50_000);
+        var a = new StateJournalConfig(100, 50, 50_000);
+        var b = new StateJournalConfig(100, 50, 50_000);
         assertEquals(a, b);
         assertEquals(a.hashCode(), b.hashCode());
     }
@@ -79,8 +59,8 @@ class StateJournalConfigTest {
     @Test
     void nonPositiveResidentEventLimitRejected() {
         assertThrows(IllegalArgumentException.class,
-                () -> new StateJournalConfig("NONE", null, 100, 50, 24, 0));
+                () -> new StateJournalConfig(100, 50, 0));
         assertThrows(IllegalArgumentException.class,
-                () -> new StateJournalConfig("NONE", null, 100, 50, 24, -1));
+                () -> new StateJournalConfig(100, 50, -1));
     }
 }

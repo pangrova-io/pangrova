@@ -131,7 +131,7 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
                 "staged-receipt", 1, 10);
 
         try (var journal = new JdbcQueryStateJournal(dataSource,
-                new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+                new StateJournalConfig(50, 20, 50_000))) {
             // A journal-only attempt is rejected at commit; the actual workflow transaction retains both facts.
             assertThrows(org.pangrova.persistence.query.api.exception.JournalWriteException.class,
                     () -> journal.appendTaskIssuancesSync(List.of(event)));
@@ -238,7 +238,7 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
         var receipt = new CompactionStage.Receipt(attempt.identity(), Sha256Digests.sha256Hex("second-output"),
                 "second-receipt", 1, 12);
         try (var journal = new JdbcQueryStateJournal(dataSource,
-                new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+                new StateJournalConfig(50, 20, 50_000))) {
             var stageReport = CompactionStageCodec.stageReport(request, receipt);
             var output = new TaskStateEvent.CompactionOutput(event.context().eventId(),
                     receipt.outputInventorySha256(), receipt.receiptReference(),

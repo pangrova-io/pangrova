@@ -34,7 +34,11 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         Optional<MetaSourceObjects> objects, Supplier<CoordinatorQualityQueryRunner.Manual> runner,
         Supplier<QueryManager> queries) implements ManagedWriteQualityGate {
 
-    record Authorization(Permit permit) implements Publication {
+    record Authorization(Permit permit, Optional<java.util.function.Function<String,
+            org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.GeneratedAppend>> generated)
+            implements Publication {
+        Authorization(Permit permit) { this(permit, Optional.empty()); }
+
         Authorization {
             Objects.requireNonNull(permit);
         }
@@ -133,7 +137,8 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
                 throw new UncheckedIOException("Write measurement publication not confirmed", failure);
             }
         }
-        var authorization = new Authorization(new Permit(original, roster.revision(), proof));
+        var authorization = new Authorization(new Permit(original, roster.revision(), proof),
+                MetaManagedInsert.generatedCommit(approval, intent));
         authorization.requireCommit(intent.commitContext());
         return authorization;
     }

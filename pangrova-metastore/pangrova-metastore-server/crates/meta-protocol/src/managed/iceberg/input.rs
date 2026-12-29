@@ -25,6 +25,7 @@ pub struct IcebergInputRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IcebergReadPurpose {
     Select,
+    Write,
     Quality {
         parent: DdlExecutionOwner,
         acceptance_sha256: [u8; 32],
@@ -66,7 +67,9 @@ impl IcebergInputRequest {
         }
         if let Some(expected) = &self.snapshot {
             revision(expected.head_revision)?;
-            revision(expected.snapshot_id)?;
+            if expected.snapshot_id != 0 || self.purpose != IcebergReadPurpose::Write {
+                revision(expected.snapshot_id)?;
+            }
             if expected.head_sha256 == [0; 32] {
                 return Err(CodecError::Inconsistent);
             }
@@ -115,6 +118,7 @@ pub struct IcebergInput {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IcebergInputProvenance {
     SignedMetadata,
+    GeneratedWrite([u8; 32]),
     NativeMembership([u8; 32]),
 }
 
@@ -138,6 +142,24 @@ pub struct IcebergSnapshot {
 }
 
 impl IcebergSnapshot {
+    /// Preserve absence of a native snapshot for generated CREATE. Zero is internal
+    /// only, and is omitted on the wire. It never satisfies a read selection.
+    pub fn generated_write(
+        table: &super::ManagedIcebergTable,
+        policy: [u8; 32],
+    ) -> Result<Self, CodecError> {
+        use sha2::{Digest, Sha256};
+        let head = table.generated.as_ref().ok_or(CodecError::Inconsistent)?;
+        let mut bytes = b"PANGROVA-GENERATED-WRITE-PARENT-V1\0".to_vec();
+        table.append(&mut bytes)?;
+        bytes.extend(policy);
+        Ok(Self {
+            head_revision: table.head_revision,
+            snapshot_id: head.snapshot.map_or(0, |(id, _)| id),
+            head_sha256: Sha256::digest(bytes).into(),
+        })
+    }
+
     pub fn signed_metadata(
         table: &super::ManagedIcebergTable,
         policy: &IcebergReadPolicy,

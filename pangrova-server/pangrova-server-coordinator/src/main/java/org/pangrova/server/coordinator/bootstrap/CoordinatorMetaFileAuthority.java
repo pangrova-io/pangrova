@@ -4,7 +4,9 @@ import io.grpc.StatusRuntimeException;
 import org.pangrova.file.api.authority.FileSpaceAuthority;
 import org.pangrova.file.api.exception.FileStorageException;
 import org.pangrova.file.api.space.FileSpace;
+import org.pangrova.metastore.client.FileRegistryAuthorityClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.StageImportAuthorityClient;
 import org.pangrova.metastore.client.SourceCatalogAclView;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient.VerifiedCatalogAcl;
@@ -12,6 +14,7 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.table.api.ownership.TableControlRecord;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -140,6 +143,40 @@ final class CoordinatorMetaFileAuthority implements FileSpaceAuthority {
         Objects.requireNonNull(check, "check");
         if (!evaluate(user, observation -> observation.authorizedFile(check))) {
             throw new AuthorizationDeniedException(message(user, check));
+        }
+    }
+
+    /** Capture the current managed Lance head only inside the original FILE subject boundary. */
+    long currentStageBase(TableControlRecord target, String tenant) {
+        var scope = activeScope.get();
+        if (scope == null || scope.selected == null || !scope.selected.observation().tenant().equals(tenant)
+                || !target.isUsable() || !"lance".equalsIgnoreCase(target.format()) || target.formatTableUuid() == null
+                || target.catalogIncarnationId() == null || target.catalogRevision() == null
+                || target.formatLocation() == null) {
+            throw new AccessDeniedException("Stage base requires the current FILE subject and exact Lance table");
+        }
+        requireLive(scope);
+        var subject = scope.selected.observation();
+        var destination = new StageImportAuthorityClient.Destination(tenant, subject.principal(),
+                subject.authorizationRevision(), target.catalog(), target.catalogIncarnationId(),
+                target.catalogRevision(), target.schema(), target.table(), target.tableId(), target.formatTableUuid(),
+                target.formatLocation());
+        try {
+            var result = runtime.fileRegistryAuthority().stageImports().currentBase(
+                    destination, scope.deadline, scope.workflow);
+            if (result instanceof FileRegistryAuthorityClient.Found<Long> found) {
+                requireLive(scope);
+                return found.value();
+            }
+            scope.failed = true;
+            if (result instanceof FileRegistryAuthorityClient.Rejected<Long> refused
+                    && refused.reason() != SourceAuthorityUnavailable.Reason.PERMISSION_DENIED) {
+                throw MetaFileRegistryCall.refused("read Stage base", refused.reason());
+            }
+            throw new AccessDeniedException("Stage destination is no longer authorized");
+        } catch (StatusRuntimeException | IllegalStateException failure) {
+            scope.failed = true;
+            throw new FileStorageException("Stage destination head could not be confirmed", failure);
         }
     }
 

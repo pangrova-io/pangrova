@@ -35,6 +35,27 @@ final class ManagedInsertAuthorityTest {
     }
 
     @Test
+    void onlyAnExactModelCohortCanEnterGeneratedInsertReceipts() {
+        var model = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot(
+                "vec", "incarnation", 3, "release", "33".repeat(32));
+        var generated = new WriteDeclarationSnapshot(TARGET, "11".repeat(32), "22".repeat(32), true);
+        var observed = new WritePolicyObservation(List.of(), Set.of(Privilege.INSERT), generated);
+        var source = Optional.of(new TablePermission(TARGET, Set.of("text"), Privilege.SELECT,
+                AuthorizedReadMode.SECURITY_TRANSFORMED,
+                new PolicySnapshot(Optional.empty(), java.util.Map.of("text", Optional.empty()))));
+        assertThrows(SecurityException.class, () ->
+                ManagedInsertAuthority.authorize(TARGET, observed, List.of(model), Optional.empty()));
+        var receipt = ManagedInsertAuthority.authorize(TARGET, observed, List.of(model), source);
+        var scope = DeferredAuthorizationScopeCodec.decode(receipt.authorizationScope());
+        assertEquals(List.of(model), scope.definitionSnapshot().orElseThrow().models());
+        assertEquals(generated, receipt.declaration());
+        assertThrows(IllegalArgumentException.class, () ->
+                ManagedInsertAuthority.authorize(TARGET, observed, List.of(model, model), source));
+        assertThrows(SecurityException.class, () -> ManagedInsertAuthority.authorize(TARGET,
+                new WritePolicyObservation(List.of(), Set.of(Privilege.INSERT), PLAIN), List.of(model), source));
+    }
+
+    @Test
     void noOtherWriteOrSourceReadsCanBorrowTheApproval() {
         var source = new TablePermission(TARGET, Set.of("id"), Privilege.SELECT,
                 AuthorizedReadMode.RAW_READ, PolicySnapshot.empty());

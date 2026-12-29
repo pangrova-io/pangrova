@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.metadata.api.catalog.CatalogDeploymentLookup;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metastore.client.CoordinatorMembershipSession;
@@ -15,7 +16,7 @@ import java.util.Set;
 
 /** The dedicated QUERY host publishes only an exact admitted deployment, never resolved credentials. */
 record MetaWorkerCatalogLookup(CoordinatorMetaRuntime runtime, MetaCatalogDeploymentProjection projection,
-        Set<StorageType> externalRegistrationProviders)
+        Optional<PaimonOriginalSdkWriteDeployment> paimon, Set<StorageType> externalRegistrationProviders)
         implements CatalogDeploymentLookup {
     MetaWorkerCatalogLookup {
         externalRegistrationProviders = Set.copyOf(externalRegistrationProviders);
@@ -27,10 +28,31 @@ record MetaWorkerCatalogLookup(CoordinatorMetaRuntime runtime, MetaCatalogDeploy
         var workflow = MetaCallDeadline.start(MetaCallDeadline.absoluteAfter(budget), budget);
         runtime.requireConfirmedReady(workflow);
         var result = projection.findCatalogDescriptorRevision(name, incarnation, revision)
-                .filter(descriptor -> MetaCatalogDeploymentProjection.managedIceberg(descriptor)
-                        ? referencesOnly(descriptor) : externalReferences(descriptor, externalRegistrationProviders));
+                .filter(this::eligible);
         runtime.requireConfirmedReady(workflow);
         return result;
+    }
+
+    private boolean eligible(CatalogDescriptor descriptor) {
+        if (MetaCatalogDeploymentProjection.managedIceberg(descriptor)) return referencesOnly(descriptor);
+        if (!MetaCatalogDeploymentProjection.managedPaimon(descriptor)) {
+            return externalReferences(descriptor, externalRegistrationProviders);
+        }
+        if (!paimonReferences(descriptor, paimon)) return false;
+        projection.requirePaimonNamespace(descriptor);
+        return true;
+    }
+
+    /** The transport may load one declared revision. Its actual tenant and task still require separate admission. */
+    static boolean paimonReferences(CatalogDescriptor descriptor, Optional<PaimonOriginalSdkWriteDeployment> role) {
+        if (role.isEmpty() || descriptor.storageContract() == null
+                || !MetaCatalogDeploymentProjection.managedPaimon(descriptor)
+                || !"pangrova".equals(descriptor.properties().get("metastore"))
+                || !unresolvedCredentials(descriptor.properties()) || !referencesOnly(descriptor)) return false;
+        CatalogStorageRoutingContract.validateRaw(descriptor.storageContract(), descriptor.properties());
+        var binding = CatalogExecutionBindingFactory.from(descriptor);
+        var qualification = role.orElseThrow().qualification();
+        return descriptor.allowedTenants().stream().anyMatch(tenant -> qualification.test(binding, tenant));
     }
 
     static boolean externalReferences(CatalogDescriptor descriptor, Set<StorageType> providers) {
@@ -50,12 +72,7 @@ record MetaWorkerCatalogLookup(CoordinatorMetaRuntime runtime, MetaCatalogDeploy
         } else {
             CatalogStorageRoutingContract.requireS3Routing(properties);
         }
-        for (String prefix : Set.of("native.storage.s3.", "native.storage.oss.", "external.storage.oss.")) {
-            for (String credential : Set.of("access-key", "secret-key", "security-token")) {
-                var value = properties.getOrDefault(prefix + credential, "");
-                if (!value.isEmpty() && !SecretTemplates.isReference(value)) return false;
-            }
-        }
+        if (!unresolvedCredentials(properties)) return false;
         var managed = StorageObjectScope.remoteProvider(warehouse);
         if (managed.isPresent()) {
             String prefix = managed.get() == StorageType.S3 ? "native.storage.s3." : "native.storage.oss.";
@@ -65,6 +82,16 @@ record MetaWorkerCatalogLookup(CoordinatorMetaRuntime runtime, MetaCatalogDeploy
         return storage.get() != StorageType.S3
                 || SecretTemplates.isReference(properties.get("native.storage.s3.access-key"))
                 && SecretTemplates.isReference(properties.get("native.storage.s3.secret-key"));
+    }
+
+    private static boolean unresolvedCredentials(java.util.Map<String, String> properties) {
+        for (String prefix : Set.of("native.storage.s3.", "native.storage.oss.", "external.storage.oss.")) {
+            for (String credential : Set.of("access-key", "secret-key", "security-token")) {
+                var value = properties.getOrDefault(prefix + credential, "");
+                if (!value.isEmpty() && !SecretTemplates.isReference(value)) return false;
+            }
+        }
+        return true;
     }
 
     static boolean referencesOnly(CatalogDescriptor descriptor) {

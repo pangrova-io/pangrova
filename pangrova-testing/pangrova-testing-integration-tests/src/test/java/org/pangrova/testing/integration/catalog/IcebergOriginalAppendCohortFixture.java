@@ -98,7 +98,7 @@ final class IcebergOriginalAppendCohortFixture {
         resolved.put(prefix + "access-key", "fixture");
         resolved.put(prefix + "secret-key", "fixture");
         var winners = new java.util.ArrayList<byte[]>();
-        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
+        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 16, 1024))) {
             for (int partition = 0; partition < inputs.size(); partition++) {
                 var original = issue(taskJournal, planned, binding, handle, partition);
                 var session = org.pangrova.worker.connector.session.TaskConnectorSession.from(

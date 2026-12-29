@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Authority for immutable, externally owned Lance inventories. A declaration
+//! Authority for immutable, externally owned inventories. A declaration
 //! in the producer registry is intentionally insufficient to resolve a table.
 use super::*;
 use meta_protocol::{
@@ -58,15 +58,7 @@ fn permitted(
     else {
         return Ok(None);
     };
-    if c.incarnation != target.incarnation
-        || c.revision != target.revision
-        || c.provider != "lance"
-        || c.catalog_type != catalog::CatalogType::Connector
-        || c.state != catalog::CatalogState::Active
-        || c.deployment_use != catalog::DeploymentUse::Serving
-        || c.storage.as_ref().is_none_or(|s| s.provider != "lance")
-        || !c.allowed_tenants.is_empty() && !c.allowed_tenants.contains(&table.tenant)
-    {
+    if !target.matches(&c) || RegistrationFormat::catalog(&c).is_err() {
         return Ok(None);
     }
     Ok(Some(c))
@@ -111,16 +103,7 @@ pub(super) fn authorize(
     let Some(catalog) = permitted(selected, t, &intent.principal, purpose)? else {
         return Ok(None);
     };
-    Ok((!selected.exhausted
-        && catalog
-            .require_lance_source(
-                &t.table,
-                &t.incarnation,
-                t.revision,
-                &intent.original.snapshot.dataset_uri,
-            )
-            .is_ok())
-    .then_some(auth))
+    Ok((!selected.exhausted && intent.original.require_catalog(&catalog).is_ok()).then_some(auth))
 }
 
 pub(super) fn header(
@@ -175,6 +158,7 @@ pub(super) fn authorized_task(
     };
     if !current.active()
         || current.original.target.table.tenant != tenant
+        || current.original.format().map_err(err)? != RegistrationFormat::Lance
         || !current.original.snapshot.dataset_uri.starts_with("oss://")
         || current.original.digest().map_err(err)? != approval.original_sha256
     {
@@ -228,16 +212,7 @@ pub(super) fn read(
     {
         return Ok(None);
     }
-    if request.page >= original.count()
-        || catalog
-            .require_lance_source(
-                &t.table,
-                &t.incarnation,
-                t.revision,
-                &original.snapshot.dataset_uri,
-            )
-            .is_err()
-    {
+    if request.page >= original.count() || original.require_catalog(&catalog).is_err() {
         return Ok(None);
     }
     let item = page(selected, &id, request.page, revision)?;

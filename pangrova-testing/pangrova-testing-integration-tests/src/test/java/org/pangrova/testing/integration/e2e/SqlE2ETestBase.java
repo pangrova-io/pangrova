@@ -975,7 +975,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         }
         var audit = org.pangrova.coordinator.query.QueryManagerCollaborators.audit(
                 auditEmitter, null, scenarioLineageEmitter, dispatcher,
-                org.pangrova.query.event.QueryEventDispatcher.of(), false, OPERATOR_STATS);
+                org.pangrova.query.event.QueryEventDispatcher.of(), OPERATOR_STATS);
         return new QueryManagerContext(
                 dispatcher,
                 TRACING_PROVIDER,
@@ -2377,12 +2377,10 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
     private static synchronized org.pangrova.persistence.query.api.state.QueryStateJournal
             durableQueryStateJournal() {
         if (sharedQueryStateJournal == null) {
-            var defaults = org.pangrova.persistence.query.api.state.StateJournalConfig.NONE;
+            var defaults = org.pangrova.persistence.query.api.state.StateJournalConfig.DEFAULTS;
             sharedQueryStateJournal = new org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal(
                     java.util.Objects.requireNonNull(stateStoreDataSource, "E2E state store is not initialized"),
-                    new org.pangrova.persistence.query.api.state.StateJournalConfig("JDBC", null,
-                            defaults.flushIntervalMs(), defaults.batchSize(), defaults.retentionHours(),
-                            defaults.maxResidentEvents()));
+                    defaults);
         }
         return sharedQueryStateJournal;
     }

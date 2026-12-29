@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The immutable Stage request is never a provider observation or an execution grant.
 use super::*;
+mod discovery;
 use crate::index::Hash;
 use crate::source::{
     acl::TableIdentity,
     session::{hash, id, require_hash},
 };
+pub use discovery::*;
 
 pub const TAG: u8 = 83;
 pub const MAX_SUBMISSION: usize = 48 * 1024;
@@ -41,13 +43,13 @@ fn flag(r: &mut Cursor<'_>) -> Result<bool, CodecError> {
         _ => Err(CodecError::NonCanonical),
     }
 }
-fn selection(r: &mut Cursor<'_>) -> Result<(), CodecError> {
+fn selection(r: &mut Cursor<'_>) -> Result<Vec<Path>, CodecError> {
     let exact = flag(r)?;
     let count = r.u16()?;
     if !(1..=4096).contains(&count) {
         return Err(CodecError::Bounds);
     }
-    let mut last = String::new();
+    let mut paths = Vec::<Path>::new();
     for _ in 0..count {
         let path = text(r, 4096)?;
         // StageSourceSelection uses Java String order, including supplementary characters.
@@ -55,16 +57,28 @@ fn selection(r: &mut Cursor<'_>) -> Result<(), CodecError> {
             || path.ends_with(' ')
             || path.contains(['%', '\\', '?', '#'])
             || path.split('/').any(|s| matches!(s, "" | "." | ".."))
-            || !last.encode_utf16().cmp(path.encode_utf16()).is_lt()
+            || paths
+                .last()
+                .is_some_and(|last| !last.name.encode_utf16().cmp(path.encode_utf16()).is_lt())
         {
             return Err(CodecError::NonCanonical);
         }
-        last = path;
-        if exact && (text(r, 4096)? == "null" || r.u64()? > i64::MAX as u64) {
-            return Err(CodecError::Bounds);
-        }
+        let expected = if exact {
+            let version = text(r, 4096)?;
+            let size = r.u64()?;
+            if version == "null" || size > i64::MAX as u64 {
+                return Err(CodecError::Bounds);
+            }
+            Some((version, size))
+        } else {
+            None
+        };
+        paths.push(Path {
+            name: path,
+            expected,
+        });
     }
-    Ok(())
+    Ok(paths)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -82,6 +96,8 @@ pub struct Submission {
     pub catalog_incarnation: String,
     pub catalog_revision: u64,
     pub base_version: u64,
+    pub exact: bool,
+    pub paths: Vec<Path>,
     /// Includes exact managed column, physical identity, backend, publication mode and ordered selection.
     canonical: Vec<u8>,
 }
@@ -115,8 +131,8 @@ impl Submission {
         let physical_table_id = text(&mut r, 4096)?;
         let _managed_column = text(&mut r, 1024)?;
         require_hash(&hash(&mut r)?)?;
-        let _exact = flag(&mut r)?;
-        selection(&mut r)?;
+        let exact = flag(&mut r)?;
+        let paths = selection(&mut r)?;
         r.finish()?;
         Ok(Self {
             import_id,
@@ -132,6 +148,8 @@ impl Submission {
             catalog_incarnation,
             catalog_revision,
             base_version,
+            exact,
+            paths,
             canonical,
         })
     }
@@ -151,6 +169,7 @@ pub struct Intent {
     pub incarnation: String,
     /// Zero creates a new request. Cancellation compares the observed row revision.
     pub expected: u64,
+    pub change: Option<Change>,
     pub original: Submission,
 }
 impl Intent {
@@ -168,17 +187,39 @@ impl Intent {
             valid_named_text(value, MAX_COORDINATOR_TEXT)?;
             framed(p, value.as_bytes())?;
         }
-        p.extend(self.expected.to_be_bytes());
-        self.original.append(p)
+        let encoded = if self.change.is_some() {
+            if self.expected == 0 {
+                return Err(CodecError::Bounds);
+            }
+            self.expected | (1 << 63)
+        } else {
+            self.expected
+        };
+        p.extend(encoded.to_be_bytes());
+        self.original.append(p)?;
+        if let Some(change) = &self.change {
+            change.append(p)?;
+        }
+        Ok(())
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let certificate = hash(r)?;
+        let enrollment = positive(r)?;
+        let coordinator = text(r, 4096)?;
+        let incarnation = text(r, 4096)?;
+        let encoded = r.u64()?;
         Ok(Self {
-            certificate: hash(r)?,
-            enrollment: positive(r)?,
-            coordinator: text(r, 4096)?,
-            incarnation: text(r, 4096)?,
-            expected: r.u64()?,
+            certificate,
+            enrollment,
+            coordinator,
+            incarnation,
+            expected: encoded & i64::MAX as u64,
             original: Submission::decode(read_frame(r, MAX_SUBMISSION)?)?,
+            change: if encoded >> 63 == 1 {
+                Some(Change::read(r)?)
+            } else {
+                None
+            },
         })
     }
     pub fn digest(&self) -> Result<Hash, CodecError> {
@@ -193,6 +234,7 @@ pub struct Job {
     pub original: Submission,
     pub stable_scope: Hash,
     pub cancelled: bool,
+    pub progress: Progress,
 }
 impl Job {
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
@@ -200,13 +242,14 @@ impl Job {
         require_hash(&self.stable_scope)?;
         p.extend(self.stable_scope);
         p.push(self.cancelled.into());
-        Ok(())
+        self.progress.append(p, &self.original, self.cancelled)
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         Ok(Self {
             original: Submission::decode(read_frame(r, MAX_SUBMISSION)?)?,
             stable_scope: hash(r)?,
             cancelled: flag(r)?,
+            progress: Progress::read(r)?,
         })
     }
 }

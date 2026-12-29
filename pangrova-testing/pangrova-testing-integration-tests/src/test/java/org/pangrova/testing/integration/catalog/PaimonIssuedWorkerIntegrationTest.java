@@ -89,9 +89,10 @@ import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
-import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory;
-import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory.Catalog;
-import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory.Planned;
+import org.pangrova.server.coordinator.bootstrap.PaimonCatalogFixture;
+import org.pangrova.server.coordinator.bootstrap.PaimonIssuedWriteFixture;
+import org.pangrova.server.coordinator.bootstrap.PaimonCatalogFixture.Catalog;
+import org.pangrova.server.coordinator.bootstrap.PaimonCatalogFixture.Planned;
 import org.pangrova.testing.integration.e2e.write.IssuedSdkWorkerTestDriver;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
@@ -325,7 +326,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                 Map.of("path-style-access", "true"));
         Path drafts = Files.createDirectory(scratch.resolve("drafts"));
         var retained = new JdbcPaimonRetainedPublications(db);
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024));
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 16, 1024));
              var endpoint = new OriginalCatalogEndpoint(db)) {
             verifyEmptyAppendCohort(db, catalog, table, journal, endpoint, drafts,
                     () -> wire.requests().size(), dispatch);
@@ -548,8 +549,8 @@ public class PaimonIssuedWorkerIntegrationTest {
         restarted.revoke(published, nextPin);
     }
 
-    private static PaimonAuthoritativeCatalogFactory discover(DataSource db) {
-        return PaimonAuthoritativeCatalogFactory.create(db, ignored -> {
+    private static PaimonCatalogFixture discover(DataSource db) {
+        return PaimonCatalogFixture.create(db, ignored -> {
             throw new AssertionError("Literal test catalog needs no secret resolution");
         }, new JdbcCurrentModelAuthority(),
                 BundledPaimonTestFormat.load(PaimonIssuedWorkerIntegrationTest.class.getClassLoader()),
@@ -606,7 +607,7 @@ public class PaimonIssuedWorkerIntegrationTest {
         var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor);
         var originalRole = new org.pangrova.server.coordinator.bootstrap.PaimonOriginalSdkWriteDeployment(
                 (actual, tenant) -> binding.equals(actual) && "tenant".equals(tenant), drafts);
-        var original = originalRole.open(authority, db, new JdbcExecutionAnchorStore(db)::current);
+        var original = PaimonIssuedWriteFixture.open(originalRole, authority, db, new JdbcExecutionAnchorStore(db)::current);
         String sql = "CREATE TABLE lake.db.docs (id BIGINT, payload BIGINT, PRIMARY KEY (id) NOT ENFORCED) WITH "
                 + "('file.format'='parquet','manifest.merge-min-count'='1000','bucket'='2')";
         try (var statement = new PaimonInitialRegistrationFixture(db, "tenant", sql, true)) {
@@ -618,7 +619,7 @@ public class PaimonIssuedWorkerIntegrationTest {
         var registry = new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(db);
         var worker = registerOriginalReaderWorker(registry);
         var task = new java.util.concurrent.atomic.AtomicReference<TaskRequest>();
-        var reads = originalRole.readExchange(original, id -> {
+        var reads = original.readExchange(originalRole, id -> {
             var selected = task.get();
             return selected != null && selected.getAttempt().getTaskId().equals(id)
                     ? SubmitTaskRequest.from(selected) : null;
@@ -630,8 +631,7 @@ public class PaimonIssuedWorkerIntegrationTest {
         var publications = new ArrayList<PaimonRetainedPublication>();
         var owners = new ArrayList<ExecutionAnchor>();
         var pins = new ArrayList<SnapshotPinOwner>();
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16,
-                Math.toIntExact(Duration.ofDays(1).toHours()), 1024));
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 16, 1024));
                 var endpoint = new OriginalCatalogEndpoint(db);
                 var ca = new TestTlsAuthority(scratch);
                 var control = new OrdinaryFileCustodyTestTransport(ca, registry, worker, uninstalledLance,
@@ -720,7 +720,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                     var unrelated = anchors.tryAcquire(UUID.randomUUID().toString(), "unrelated",
                             UUID.randomUUID().toString(), Duration.ofMinutes(2)).orElseThrow();
                     try {
-                        var misrouted = originalRole.open(discover(db), db,
+                        var misrouted = PaimonIssuedWriteFixture.open(originalRole, discover(db), db,
                                 ignored -> anchors.current(unrelated.executionId()));
                         int beforeLookup = providerRequests.getAsInt();
                         assertThat(misrouted.recover(descriptor, issued.handle(), intent, unrelated.fencingToken()))
@@ -729,7 +729,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                     } finally {
                         assertThat(anchors.release(unrelated)).isTrue();
                     }
-                    recoverNonemptyAppend(db, originalRole.open(discover(db), db, anchors::current),
+                    recoverNonemptyAppend(db, PaimonIssuedWriteFixture.open(originalRole, discover(db), db, anchors::current),
                             descriptor, catalog, table,
                             providerRequests, owner, issued, intent, plan, round == 7);
                     continue;
@@ -916,8 +916,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                         + "('file.format'='parquet','manifest.merge-min-count'='1000','bucket'='2','bucket-key'='id')");
         var drafts = Files.createDirectory(scratch.resolve("fixed-drafts"));
         PaimonRetainedPublication latest;
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16,
-                Math.toIntExact(Duration.ofDays(1).toHours()), 1024));
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 16, 1024));
                 var endpoint = new OriginalCatalogEndpoint(db)) {
             latest = fixedGenerations(db, created.root().tableUuid(), catalog, journal, endpoint, drafts,
                     providerRequests, dispatch, descriptor, successorTasks);
@@ -1623,7 +1622,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                 Map.of("path-style-access", properties.getOrDefault(prefix + "path-style-access", "true")));
         var retained = new JdbcPaimonRetainedPublications(db);
         var issuedFiles = new ArrayList<Published>();
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 16, 1024))) {
             var issuer = new Issuer(db, journal, catalog, false);
             for (long value : List.of(7L, 9L)) {
                 var plan = catalog.planAppend(tenant, created.root().tableUuid());

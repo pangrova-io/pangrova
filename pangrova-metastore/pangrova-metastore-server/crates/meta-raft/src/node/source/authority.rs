@@ -543,6 +543,21 @@ impl RunningGroup {
         )
         .await
     }
+    pub async fn read_realtime_event_slot(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::source::event::slot::Query,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::source::event::slot::Observation>,
+        ReadFailure,
+    > {
+        authority::read_realtime_event_slot(&self.raft, route, query, certificate, deadline, clock)
+            .await
+    }
+
     pub async fn read_running_streams(
         &self,
         route: MetaScopeRoute,

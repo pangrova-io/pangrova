@@ -110,7 +110,7 @@ final class KernelRetainedFullAllocationFixture {
         var anchor = anchors.tryAcquire(fixture.actor().queryId(), "kernel-fixture", process.identity().incarnationId(),
                 Duration.ofMinutes(10)).orElseThrow();
         var states = new JdbcQueryStateJournal(fixture.db(),
-                new StateJournalConfig("JDBC", null, 10, 16, 24, 1024), process.identity());
+                new StateJournalConfig(10, 16, 1024), process.identity());
         try {
             assertThat(states.reserveCoordinatorStatement(anchor)).isTrue();
             states.appendFencedAdmissionSync(event(anchor, "QUEUED", null), anchor);

@@ -85,7 +85,7 @@ class RoleBasedDeploymentTest {
         var beforeDispatch = "admitted-before-dispatch";
         var coordinatorStatement = "admitted-local-statement";
         var priorContext = JournalEventContext.create(System.currentTimeMillis(), "prior-coordinator");
-        var journalConfig = new StateJournalConfig("JDBC", jdbc.jdbcUrl(), 20, 20, 24, 1024);
+        var journalConfig = new StateJournalConfig(20, 20, 1024);
         try (var journal = new JdbcQueryStateJournal(source, journalConfig)) {
             journal.appendQueryEventSync(new QueryStateEvent(priorContext, terminal, null, null, "FAILED"));
             journal.appendTaskEventSync(new TaskStateEvent(priorContext, taskOnly,
@@ -203,7 +203,7 @@ class RoleBasedDeploymentTest {
             var context = JournalEventContext.create(System.currentTimeMillis(), prior.ownerId());
             var issuance = new TaskIssuance("127.0.0.1", peer.getAddress().getPort(), prior.ownerIncarnation(),
                     prior.fencingToken(), seal.toByteArray());
-            var journalConfig = new StateJournalConfig("JDBC", jdbc.jdbcUrl(), 20, 20, 24, 1024);
+            var journalConfig = new StateJournalConfig(20, 20, 1024);
             try (var journal = new JdbcQueryStateJournal(source, journalConfig)) {
                 journal.appendQueryEventSync(new QueryStateEvent(context, prior.executionId(), null, null, priorState));
                 journal.appendFencedAdmissionSync(new QueryStateEvent(

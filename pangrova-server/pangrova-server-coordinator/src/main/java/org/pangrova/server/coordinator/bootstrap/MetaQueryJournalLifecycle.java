@@ -231,12 +231,22 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
                 admission.foregroundBinding(), tenant);
         current.run();
         var meta = accepted.accept(queryId, originalSql, session, request, retentionMs, anchor, current);
-        if (!meta.newExecution()) {
-            return meta;
+        return bindAccepted(queryId, meta, receipt -> {
+            var binding = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission);
+            bind(state, binding, request, receipt);
+        });
+    }
+
+    /** A replay has no ownership of the candidate state or its frozen START fact. */
+    static QueryAcceptanceAdmission bindAccepted(String candidate, QueryAcceptanceAdmission result,
+            java.util.function.Consumer<QueryAcceptance> bind) {
+        if (!result.newExecution()) return result;
+        var accepted = result.acceptance();
+        if (!candidate.equals(accepted.receipt().queryId())) {
+            throw new IllegalStateException("Meta returned a different owner for a new admission");
         }
-        var binding = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session.sqlSessionAdmission().orElseThrow());
-        bind(state, binding, request, meta.acceptance());
-        return meta;
+        bind.accept(accepted);
+        return result;
     }
 
     private void bind(QueryStateMachine state, InitialQueryEvent binding,

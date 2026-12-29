@@ -8,15 +8,9 @@ import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
-import org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime;
-import org.pangrova.execution.api.ownership.ExecutionAnchor;
-
-import javax.sql.DataSource;
 
 import java.nio.file.Path;
 import java.util.Objects;
-import java.util.Optional;
-import java.util.function.Function;
 import java.util.function.BiPredicate;
 
 /** Explicit trusted deployment role; ordinary startup neither installs nor discovers this qualification. */
@@ -43,28 +37,5 @@ public record PaimonOriginalSdkWriteDeployment(BiPredicate<CatalogExecutionBindi
                 PaimonCatalogFormat.class)
                 .orElseThrow(() -> new IllegalStateException(
                         "Original SDK writes require the installed Paimon format"));
-    }
-
-    /** Install against the original durable host with its explicit authoritative current-owner reader. */
-    public OriginalSdkWriteRuntime open(PaimonAuthoritativeCatalogFactory catalogs, DataSource data,
-            Function<String, Optional<ExecutionAnchor>> currentOwner) {
-        return openRuntime(catalogs, data, currentOwner);
-    }
-
-    PaimonOriginalSdkWriteRuntime openRuntime(PaimonAuthoritativeCatalogFactory catalogs, DataSource data,
-            Function<String, Optional<ExecutionAnchor>> currentOwner) {
-        return new PaimonOriginalSdkWriteRuntime(this, catalogs, currentOwner,
-                new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications(data));
-    }
-
-    /** The same installed role borrows the exact original registered task tracker. */
-    public org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange readExchange(
-            OriginalSdkWriteRuntime installed,
-            java.util.function.Function<String, org.pangrova.protocol.rest.task.SubmitTaskRequest> tasks,
-            java.util.function.Function<String, String> workers) {
-        if (!(installed instanceof PaimonOriginalSdkWriteRuntime runtime) || !runtime.owns(this)) {
-            throw new IllegalArgumentException("Original read requires the same installed Paimon role");
-        }
-        return runtime.readExchange(tasks, workers);
     }
 }

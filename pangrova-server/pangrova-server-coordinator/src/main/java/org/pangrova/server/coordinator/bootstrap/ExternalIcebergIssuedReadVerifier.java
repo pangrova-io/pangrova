@@ -4,7 +4,9 @@ import org.pangrova.coordination.api.membership.WorkerRegistrationIdentity;
 import org.pangrova.coordinator.enums.ScheduledTaskState;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.WorkerInfo;
-import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
+import org.pangrova.protocol.catalog.ExternalPaimonReadQualification;
+import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.state.CommittedTaskIssuanceReader;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
@@ -31,21 +33,24 @@ final class ExternalIcebergIssuedReadVerifier {
     private final Supplier<List<WorkerInfo>> registeredWorkers;
     private final LongSupplier controlEpoch;
     private final IcebergMixedReadQualification qualification;
-    private final CatalogRegistry catalogs;
-    private final ExternalTableMetadataControl metadata;
+    private final MetaCatalogDeploymentProjection catalogs;
+    private final Function<SecurityContext, ExternalTableMetadataControl> metadata;
+    private final Optional<ExternalPaimonReadQualification> paimon;
 
     ExternalIcebergIssuedReadVerifier(CommittedTaskIssuanceReader journal,
             Function<String, Optional<ExecutionAnchor>> currentAnchor,
             CoordinatorTaskTracker tracker, Supplier<List<WorkerInfo>> registeredWorkers,
             LongSupplier controlEpoch, IcebergMixedReadQualification qualification,
-            CatalogRegistry catalogs, ExternalTableMetadataControl metadata) {
+            MetaCatalogDeploymentProjection catalogs, Function<SecurityContext, ExternalTableMetadataControl> metadata,
+            Optional<ExternalPaimonReadQualification> paimon) {
+        this.paimon = Objects.requireNonNull(paimon);
         this.journal = Objects.requireNonNull(journal);
         this.currentAnchor = Objects.requireNonNull(currentAnchor);
         this.tracker = Objects.requireNonNull(tracker);
         this.registeredWorkers = Objects.requireNonNull(registeredWorkers);
         this.controlEpoch = Objects.requireNonNull(controlEpoch);
         this.qualification = qualification;
-        if (qualification == null && metadata.paimonReader().isEmpty()) {
+        if (qualification == null && paimon.isEmpty()) {
             throw denied();
         }
         this.catalogs = Objects.requireNonNull(catalogs);
@@ -77,7 +82,8 @@ final class ExternalIcebergIssuedReadVerifier {
                 .orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
         requireSameIssuedFact(context, committed, worker, locator);
         // Only the tracker-owned full request may name the protected query and current registration.
-        metadata.requireCurrentIssuedIcebergRead(catalogs, owner, entered.request().taskRequest());
+        var issued = entered.request().taskRequest();
+        metadata.apply(issued.getSecurity()).requireCurrentIssuedIcebergRead(catalogs, owner, issued);
         // Recheck the Worker and exact entered attempt after both durable lookups.
         var currentWorker = requireRegistered(authenticated);
         var current = requireEntered(locator, currentWorker);
@@ -107,7 +113,7 @@ final class ExternalIcebergIssuedReadVerifier {
         var original = entered.request().taskRequest();
         requireExactLocator(original, locator);
         if (original.getSplitsList().stream().anyMatch(split -> split.hasExternalPaimonRead())) {
-            var role = metadata.paimonReader().orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
+            var role = paimon.orElseThrow(ExternalIcebergIssuedReadVerifier::denied);
             if (!role.inventoryMatches(worker.capabilityInventory())) throw denied();
             role.requireTask(original, worker.workerExecutionIdentity());
         } else {
@@ -129,7 +135,7 @@ final class ExternalIcebergIssuedReadVerifier {
         if (!NativeDatasetControlBootstrap.matchesRegisteredPeer(peer, worker)
                 || worker.healthState() != HealthState.ACTIVE
                 || ((qualification == null || !qualification.inventoryMatches(worker.capabilityInventory()))
-                        && metadata.paimonReader().filter(reader -> reader.inventoryMatches(
+                        && paimon.filter(reader -> reader.inventoryMatches(
                                 worker.capabilityInventory())).isEmpty())) {
             throw denied();
         }

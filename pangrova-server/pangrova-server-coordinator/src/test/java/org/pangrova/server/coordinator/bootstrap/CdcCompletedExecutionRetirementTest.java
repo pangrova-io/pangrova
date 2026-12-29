@@ -115,8 +115,7 @@ final class CdcCompletedExecutionRetirementTest extends ContainerTestBase {
         try (var authority = new CoordinatorExecutionAuthority(anchors, owner, UUID.randomUUID().toString(),
                     Duration.ofMinutes(1));
                 var ha = new HighAvailabilityCoordinationService(new JdbcDistributedLease(db), anchors);
-                var stateJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null,
-                        50, 20, 24, 100))) {
+                var stateJournal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 100))) {
             ha.bindExecutionAuthority(authority);
             ha.start(owner);
             String id = executionId();

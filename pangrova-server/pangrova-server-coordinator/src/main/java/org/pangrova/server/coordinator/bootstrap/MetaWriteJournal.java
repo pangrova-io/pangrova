@@ -44,6 +44,9 @@ final class MetaWriteJournal implements ManagedWriteJournal {
             throw new SecurityException("Write intent differs from the original execution owner");
         }
         authorization.requireCommit(entry.commitContext());
+        if (entry.authorizationReceipt().declaration().hasGeneratedColumns() != authorization.generated().isPresent()) {
+            throw new SecurityException("Generated INSERT authorization changed");
+        }
         var stream = evidence(entry);
         var event = event(original, Optional.empty());
         journal.publishWrite(event, MetaWriteFrame.redo(event, entry));
@@ -83,6 +86,14 @@ final class MetaWriteJournal implements ManagedWriteJournal {
             this.authorization = authorization;
         }
 
+        private ManagedIcebergCatalogIntentCodec.GeneratedAppend append;
+
+        synchronized Optional<ManagedIcebergCatalogIntentCodec.GeneratedAppend> generated(String uri) {
+            if (append != null) throw new SecurityException("Generated append already issued");
+            append = authorization.generated().map(prepare -> prepare.apply(uri)).orElse(null);
+            return Optional.ofNullable(append);
+        }
+
         Optional<ManagedIcebergCatalogIntentCodec.StreamCommit> stream() {
             return stream;
         }
@@ -99,7 +110,8 @@ final class MetaWriteJournal implements ManagedWriteJournal {
         void candidate(ManagedIcebergCatalogIntentCodec.Intent intent, ByteString operation, Instant deadline,
                 MetaCallDeadline workflow) {
             if (!(intent.action() instanceof ManagedIcebergCatalogIntentCodec.CommitTable write)
-                    || !stream.equals(write.stream())) {
+                    || !stream.equals(write.stream()) || !Optional.ofNullable(append).equals(write.generated())
+                    || write.generated().isPresent() != authorization.generated().isPresent()) {
                 throw new SecurityException("Original stream projection changed during publication");
             }
             if (!entered.compareAndSet(false, true)) {

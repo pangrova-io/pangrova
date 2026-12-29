@@ -27,7 +27,7 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
     private final TableControlMaintenanceService history;
     private final TableControlService tables;
     private final PaimonCompactionRecoveryRetirement retirement;
-    private final Optional<PaimonAuthoritativeCatalogFactory> factory;
+    private final Optional<PaimonCatalogServices> factory;
     private final Optional<CoordinatorCompactionDeployment.PreparedRecoveryPolicy> publication;
     private final Duration leaseTtl;
     private final Semaphore concurrent;
@@ -35,7 +35,7 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
 
     PaimonCompactionRecoveryRuntime(HighAvailabilityCoordinationService coordination, DistributedLease leases,
             TableControlMaintenanceService history, TableControlService tables,
-            PaimonCompactionRecoveryRetirement retirement, Optional<PaimonAuthoritativeCatalogFactory> factory,
+            PaimonCompactionRecoveryRetirement retirement, Optional<PaimonCatalogServices> factory,
             CoordinatorCompactionDeployment deployment) {
         this.coordination = coordination;
         this.leases = leases;
@@ -130,9 +130,9 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
     }
 
     private CompactionVisit recoverPublication(ExecutionAnchor claim, TableMaintenanceRun run,
-            PaimonAuthoritativeCatalogFactory.PreparedRecovery recovery, boolean abandonedStart) {
+            PaimonCatalogServices.PreparedRecovery recovery, boolean abandonedStart) {
         var acquired = leases.tryAcquire("table-maintenance:" + run.tableId(),
-                claim.ownerId() + ":recovery:" + UUID.randomUUID(), leaseTtl);
+                claim.ownerId() + ":" + UUID.randomUUID(), leaseTtl);
         if (acquired.isEmpty()) return CompactionVisit.RETRY;
         var lease = acquired.orElseThrow();
         try (var guard = new MaintenanceLeaseGuard(leases, lease, leaseTtl)) {

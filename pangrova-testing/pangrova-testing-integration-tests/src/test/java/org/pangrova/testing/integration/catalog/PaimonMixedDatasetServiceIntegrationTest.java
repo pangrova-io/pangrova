@@ -94,7 +94,7 @@ import org.pangrova.security.api.policy.UserRoleAssignment;
 import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
-import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory;
+import org.pangrova.server.coordinator.bootstrap.PaimonCatalogFixture;
 import org.pangrova.testing.testkit.constants.TestObservability;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -197,7 +197,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
         var stores = new PostgresTableStoreFactory().create(Optional.of(db));
         var models = new JdbcCurrentModelAuthority();
         var tableAuthority = new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections());
-        var factory = PaimonAuthoritativeCatalogFactory.create(db, ignored -> {
+        var factory = PaimonCatalogFixture.create(db, ignored -> {
             throw new AssertionError("Fixture credentials are literal");
         }, models, BundledPaimonTestFormat.load(PaimonMixedDatasetServiceIntegrationTest.class.getClassLoader()),
                 stores.control()).orElseThrow();
@@ -218,7 +218,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
     private record ServiceCatalogs(
             org.pangrova.persistence.table.api.provider.TableStores stores,
             JdbcCurrentModelAuthority models, PostgresTableControlWriteAuthority tableAuthority,
-            PaimonAuthoritativeCatalogFactory factory, Table iceberg,
+            PaimonCatalogFixture factory, Table iceberg,
             PaimonRetainedPublication retainedPaimon, String paimonSnapshot) {}
 
     private static void verifyConnectorCohort(DataSource db, PostgresCatalogDeploymentRepository repository,
@@ -292,7 +292,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
     }
 
     private static void verifyService(DataSource db, CatalogRegistry registry, DynamicRbacAccessControl access,
-            GenerationStoreFixture generation, PaimonAuthoritativeCatalogFactory factory,
+            GenerationStoreFixture generation, PaimonCatalogFixture factory,
             Table iceberg, PaimonRetainedPublication selectedPaimon, Map<String, String> snapshots, String sql,
             Optional<S3SdkWireFixture.Session> retainedStage) throws Exception {
         var paimon = factory.datasetSourceAuthority();
@@ -561,7 +561,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
      * not a substitute for the separately qualified Native SQL execution.
      */
     private static void verifySelectedSourceRows(JdbcTrainingDatasetLifecycleStore store, Key key,
-            PaimonAuthoritativeCatalogFactory factory, PaimonRetainedPublication selectedPaimon,
+            PaimonCatalogFixture factory, PaimonRetainedPublication selectedPaimon,
             Table iceberg, Map<String, String> snapshots) throws Exception {
         var holds = store.sourceHolds(key);
         var paimon = holds.stream().map(member -> member.hold())

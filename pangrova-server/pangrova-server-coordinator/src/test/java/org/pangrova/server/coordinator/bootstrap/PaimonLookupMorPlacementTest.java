@@ -95,7 +95,7 @@ class PaimonLookupMorPlacementTest {
                 ConnectorRole.COORDINATOR, Optional.empty(), ConnectorServiceContracts.INSTANCE)) {
             var format = inventory.bundledService("paimon", PaimonCatalogFormat.class);
             var store = new JdbcTableControlStore(data);
-            var active = PaimonAuthoritativeCatalogFactory.create(data, ignored -> {
+            var active = PaimonCatalogFixture.create(data, ignored -> {
                 throw new AssertionError("Constructing HA authority must not resolve a credential");
             }, new JdbcCurrentModelAuthority(), format, store, PaimonCompactionAuthority.MowQualification.NONE,
                     PaimonCompactionAuthority.DynamicHashQualification.NONE, policy).orElseThrow();
@@ -107,7 +107,7 @@ class PaimonLookupMorPlacementTest {
             assertThat(installed.qualifies(original, publication)).isTrue();
             assertThat(installed.qualifies(original, unrelated)).isFalse();
             assertThat(installed.qualifies(changed, publication)).isFalse();
-            var inactive = PaimonAuthoritativeCatalogFactory.create(data, ignored -> {
+            var inactive = PaimonCatalogFixture.create(data, ignored -> {
                 throw new AssertionError("Constructing HA authority must not resolve a credential");
             }, new JdbcCurrentModelAuthority(), format, store).orElseThrow();
             var withheld = (PaimonCompactionAuthority.LookupMorQualification)

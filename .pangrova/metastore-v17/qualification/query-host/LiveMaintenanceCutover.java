@@ -136,6 +136,8 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
                 first::requireConfirmedReady);
         var anchors = new MetaExecutionAnchorStore(budget -> authority, 8,
                 new ProcessIncarnationStore.Identity(UUID.randomUUID().toString(), identity.getIncarnation()));
+        checkTableMaintenance(authority, new MetaExecutionAnchorStore.Authority(
+                other, secondFence, Optional.of(second), second::requireConfirmedReady));
         var member = SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(registry))
                 .coordinatorMembershipClient(identity);
         var process = new MetaQueryOwner() {
@@ -362,6 +364,35 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
                     client.publications(denied, end, workflow));
         }
         System.out.println("PASS publication directory distinguishes an empty tenant from stale ACL, future or foreign");
+    }
+
+    private static void checkTableMaintenance(MetaExecutionAnchorStore.Authority first,
+            MetaExecutionAnchorStore.Authority second) {
+        var primary = MetaLeadershipLease.tables(budget -> first);
+        var peer = MetaLeadershipLease.tables(budget -> second);
+        String key = "table-maintenance:" + UUID.randomUUID();
+        String other = "table-maintenance:" + UUID.randomUUID();
+        String holder = first.fence().getIdentity().getCoordinatorId() + ":" + UUID.randomUUID();
+        String rival = first.fence().getIdentity().getCoordinatorId() + ":" + UUID.randomUUID();
+        String successor = second.fence().getIdentity().getCoordinatorId() + ":" + UUID.randomUUID();
+        Duration duration = Duration.ofSeconds(5);
+        var lease = primary.tryAcquire(key, holder, duration).orElseThrow();
+        assertEquals(lease, peer.currentHolder(key).orElseThrow());
+        assertTrue(peer.currentHolder(other).isEmpty());
+        assertEquals(lease, primary.tryAcquire(key, holder, duration).orElseThrow());
+        assertTrue(primary.tryAcquire(key, rival, duration).isEmpty());
+        assertFalse(primary.tryRenew(key, rival, lease.epoch(), duration));
+        assertFalse(primary.release(key, rival, lease.epoch()));
+        assertTrue(peer.tryAcquire(key, successor, duration).isEmpty());
+        assertTrue(primary.tryRenew(key, holder, lease.epoch(), duration));
+        assertTrue(primary.release(key, holder, lease.epoch()));
+        assertTrue(peer.currentHolder(key).isEmpty());
+        var next = peer.tryAcquire(key, successor, duration).orElseThrow();
+        assertTrue(next.epoch() > lease.epoch());
+        assertFalse(primary.release(key, holder, lease.epoch()));
+        assertEquals(next, primary.currentHolder(key).orElseThrow());
+        assertTrue(peer.release(key, successor, next.epoch()));
+        System.out.println("PASS two real Coordinators kept stable table and attempt fences across takeover");
     }
 
     private static void checkPublicationFence(HighAvailabilityCoordinationService service, String execution,

@@ -13,7 +13,7 @@
 <rect width="2060" height="3930" fill="url(#bg)"/>
 <g font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif">
 <text x="60" y="74" font-size="34" font-weight="800" fill="#111827">Pangrova system panorama</text>
-<text x="60" y="104" font-size="16" fill="#64748B">Runtime topology · Maven module layering (125 artifacts) · statement lifecycle · Java/Native and external-state boundary</text>
+<text x="60" y="104" font-size="16" fill="#64748B">Runtime topology · Maven module layering (124 artifacts) · statement lifecycle · Java/Native and external-state boundary</text>
 <rect x="60" y="150" width="48" height="31" rx="9" fill="#1E1B4B"/>
 <text x="84" y="171" font-size="15" font-weight="800" fill="#FFFFFF" text-anchor="middle">1</text>
 <text x="124" y="173" font-size="22" font-weight="800" fill="#111827">Runtime topology</text>
@@ -181,7 +181,7 @@
 <rect x="68" y="1472" width="4" height="148" rx="2" fill="#0D9488"/>
 <text x="84" y="1496" font-size="14.5" font-weight="700" fill="#111827">PostgreSQL</text>
 <text x="84" y="1516" font-size="12.5" fill="#64748B">remaining SQL stores</text>
-<text x="84" y="1534" font-size="12.5" fill="#64748B">13 domain PostgreSQL modules</text>
+<text x="84" y="1534" font-size="12.5" fill="#64748B">12 domain PostgreSQL modules</text>
 <text x="84" y="1552" font-size="12.5" fill="#64748B">Flyway migrations</text>
 <text x="84" y="1570" font-size="12.5" fill="#64748B">catalog · quotas · workflows</text>
 <rect x="284.6" y="1481" width="76.4" height="23" rx="11.5" fill="#0D9488" fill-opacity="0.10" stroke="#0D9488" stroke-opacity="0.35"/>
@@ -239,7 +239,7 @@
 <rect x="60" y="1654" width="48" height="31" rx="9" fill="#1E1B4B"/>
 <text x="84" y="1675" font-size="15" font-weight="800" fill="#FFFFFF" text-anchor="middle">2</text>
 <text x="124" y="1677" font-size="22" font-weight="800" fill="#111827">Maven module layering</text>
-<text x="124" y="1697" font-size="13.5" fill="#64748B">125 artifacts in 35 families. Cross-module imports are default-deny: POM edge ∧ allowedImports ∧ exports.</text>
+<text x="124" y="1697" font-size="13.5" fill="#64748B">124 artifacts in 35 families. Cross-module imports are default-deny: POM edge ∧ allowedImports ∧ exports.</text>
 <rect x="60" y="1716" width="330" height="58" rx="10" fill="#7C3AED"/>
 <text x="76" y="1741" font-size="14.5" font-weight="800" fill="#FFFFFF">L0 · Foundation contracts</text>
 <text x="76" y="1761" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">wire-free values, types, config, canonical protocol</text>
@@ -361,13 +361,13 @@
 <rect x="60" y="2192" width="330" height="58" rx="10" fill="#E11D48"/>
 <text x="76" y="2217" font-size="14.5" font-weight="800" fill="#FFFFFF">L7 · Persistence ports and backends</text>
 <text x="76" y="2237" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">domain storage seams + canonical schema</text>
-<text x="376" y="2217" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">31</text>
+<text x="376" y="2217" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">30</text>
 <rect x="416" y="2196" width="124.74999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
 <text x="478.375" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">&lt;domain&gt;-api ×9</text>
 <rect x="548.75" y="2196" width="74.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
 <text x="585.75" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">jdbc-api</text>
 <rect x="630.75" y="2196" width="182.74999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
-<text x="722.125" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">&lt;domain&gt;-postgresql ×13</text>
+<text x="722.125" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">&lt;domain&gt;-postgresql ×12</text>
 <rect x="821.5" y="2196" width="146.49999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
 <text x="894.75" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">&lt;domain&gt;-memory ×5</text>
 <rect x="976.0" y="2196" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
@@ -433,7 +433,7 @@
 <rect x="548" y="2688" width="4" height="104" rx="2" fill="#7C3AED"/>
 <text x="564" y="2712" font-size="14.5" font-weight="700" fill="#111827">2 · Session and state</text>
 <text x="564" y="2732" font-size="12.5" fill="#64748B">QueryManager · QueryStateMachine</text>
-<text x="564" y="2750" font-size="12.5" fill="#64748B">durable journal via QueryStateJournalFactory</text>
+<text x="564" y="2750" font-size="12.5" fill="#64748B">MetaServer query journal</text>
 <line x1="1008" y1="2740" x2="1028" y2="2740" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arrow)"/>
 <rect x="1028" y="2688" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.4"/>
 <rect x="1028" y="2688" width="4" height="104" rx="2" fill="#7C3AED"/>

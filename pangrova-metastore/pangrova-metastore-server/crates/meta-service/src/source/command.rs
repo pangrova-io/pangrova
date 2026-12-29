@@ -57,6 +57,12 @@ pub(super) async fn mutate(
                     receipt: Some(receipt(r)?),
                 }))
             }
+            TypedResponse::EventSlotEntered { receipt: r } => {
+                Ok(R::Entered(wire::SourceAuthorityEntered {
+                    kind: wire::source_authority_entered::Kind::EventSlot as i32,
+                    receipt: Some(receipt(r)?),
+                }))
+            }
             TypedResponse::StreamEntered { receipt: r } => {
                 Ok(R::Entered(wire::SourceAuthorityEntered {
                     kind: wire::source_authority_entered::Kind::Stream as i32,

@@ -112,7 +112,7 @@ public final class PaimonPreparedRecoveryProcess {
                      ConnectorRole.COORDINATOR, Optional.empty(), ConnectorServiceContracts.INSTANCE);
                 var ha = new HighAvailabilityCoordinationService(leases,
                         new HighAvailabilityCoordinationService.CoordinationConfig(120_000, 30_000), anchors);
-                var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000));
+                var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 50_000));
                 var poll = new RecoveredTaskDrainPoll(journal, event -> {
                     stages.incrementAndGet();
                     throw new AssertionError("Already joined original Worker must not be contacted again");
@@ -120,7 +120,7 @@ public final class PaimonPreparedRecoveryProcess {
                     genericRetirements.incrementAndGet();
                     throw new AssertionError("Prepared compaction requires its format terminal proof");
                 }, executor, 20)) {
-            var factory = PaimonAuthoritativeCatalogFactory.create(db, value -> {
+            var factory = PaimonCatalogFixture.create(db, value -> {
                 throw new AssertionError("Recovery of retained immutable metadata does not resolve secrets");
             }, new JdbcCurrentModelAuthority(),
                     inventory.bundledService("paimon", PaimonCatalogFormat.class), store).orElseThrow();

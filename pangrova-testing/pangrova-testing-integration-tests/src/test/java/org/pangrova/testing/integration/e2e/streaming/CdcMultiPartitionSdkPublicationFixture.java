@@ -312,7 +312,7 @@ final class CdcMultiPartitionSdkPublicationFixture {
         var tracker = new CoordinatorTaskTracker();
         var completions = new CdcTaskCompletionRegistry(tracker);
         try (var journal = new JdbcQueryStateJournal(context.db(),
-                    new StateJournalConfig("JDBC", null, 50, 20, 24, 100));
+                    new StateJournalConfig(50, 20, 100));
                 var fleet = new WorkerFleet(context, planned.anchor(), tracker, completions, journal)) {
             var execution = new CdcStreamExecution(fleet, completions, stores.writes(),
                     intent -> publish(context, stores, planned, intent),

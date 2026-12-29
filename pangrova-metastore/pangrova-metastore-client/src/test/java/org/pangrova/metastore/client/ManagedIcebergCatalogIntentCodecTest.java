@@ -129,6 +129,40 @@ final class ManagedIcebergCatalogIntentCodecTest {
     }
 
     @Test
+    void generatedAppendBindsTheExactParentAndDoesNotMixWithCdc() {
+        var uuid = UUID.fromString("07070707-0707-0707-0707-070707070707");
+        var owner = new DdlOwner(new ExecutionAnchor("run", "coordinator", "process", 3,
+                Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), "03".repeat(32), 1);
+        var scope = new Scope("tenant-a", "alice", 5, "lake", "inc", "raw", "events", uuid);
+        var original = new WriteQualityRules.Original(owner, "04".repeat(32), scope, 2, 7, "06".repeat(32));
+        var proof = new WriteQualityRules.Proof("09".repeat(32), 10, "0b".repeat(32), "0c".repeat(32));
+        var permit = Optional.of(new WriteQualityRules.Permit(original, 8, Optional.of(proof)));
+        var model = new ManagedIcebergCatalogIntentCodec.ModelBinding("vec",
+                UUID.fromString("06060606-0606-0606-0606-060606060606"), 4, 384, "09".repeat(32));
+        var columns = new ManagedIcebergCatalogIntentCodec.GeneratedColumns("08".repeat(32), List.of(model));
+        var head = new ManagedIcebergCatalogIntentCodec.GeneratedHead(columns,
+                new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
+                        "12".repeat(32), "table/metadata/v2", "version-2", 97),
+                "13".repeat(32), java.util.OptionalLong.of(7), 1);
+        var append = Optional.of(new ManagedIcebergCatalogIntentCodec.GeneratedAppend(
+                "14".repeat(32), "15".repeat(32), head));
+        String base = "s3://bucket/table/metadata/v1";
+        String next = "s3://bucket/table/metadata/v2";
+        var action = new CommitTable("raw", "events", uuid, 7, base, 2, next, permit, Optional.empty(), append);
+        var intent = new ManagedIcebergCatalogIntentCodec.Intent("03".repeat(32), "tenant-a", "alice",
+                "lake", "inc", 2, action);
+        var encoded = ManagedIcebergCatalogIntentCodec.original(intent,
+                ByteString.copyFromUtf8("catalog-operation"), Instant.ofEpochSecond(15));
+        assertEquals("bf2e9bd73d077393fbfe4b2d986ab2a01888c1fc15deb3eaecf9d1f3c25625bd",
+                HexFormat.of().formatHex(encoded.intentSha256().toByteArray()));
+        assertThrows(IllegalArgumentException.class, () -> new CommitTable("raw", "events", uuid, 7, base, 2, next,
+                Optional.empty(), Optional.empty(), append));
+        var cdc = new ManagedIcebergCatalogIntentCodec.StreamCommit(1, 2, ByteString.copyFromUtf8("cdc"));
+        assertThrows(IllegalArgumentException.class, () -> new CommitTable("raw", "events", uuid, 7, base, 2, next,
+                permit, Optional.of(cdc), append));
+    }
+
+    @Test
     void generatedCreateBindsTheSameModelAndDeclarationAsRust() {
         var owner = new DdlOwner(new ExecutionAnchor("run", "coordinator", "process", 3,
                 Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), "03".repeat(32), 1);

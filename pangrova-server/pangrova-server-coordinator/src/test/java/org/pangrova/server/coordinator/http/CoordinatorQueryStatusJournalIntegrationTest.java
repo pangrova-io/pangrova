@@ -22,7 +22,7 @@ class CoordinatorQueryStatusJournalIntegrationTest extends ContainerTestBase {
     @Test
     void versionedOwnerReadsAndWrongPeerMissesNeverBorrowAJournalConnection() throws Exception {
         var source = journalDataSource();
-        var config = new StateJournalConfig("JDBC", source.getURL(), 20, 20, 24, 1000);
+        var config = new StateJournalConfig(20, 20, 1000);
         try (var journal = new JdbcQueryStateJournal(source, config);
              var owner = new CoordinatorQueryStatusWaitHttpTest.Peer(journal);
              var peerJournal = new JdbcQueryStateJournal(source, config);

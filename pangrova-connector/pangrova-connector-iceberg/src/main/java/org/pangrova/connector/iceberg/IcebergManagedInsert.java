@@ -49,7 +49,8 @@ final class IcebergManagedInsert implements ManagedInsertFactory.Sink {
         StorageObjectScope.object("s3", resolved.get("warehouse"), head.tableLocation());
         if (!head.tableLocation().equals(handle.tableLocation()) || !head.metadataLocation().startsWith(
                 head.tableLocation() + "/metadata/") || !IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode())
-                || handle.requiresOriginalSdkPublication() || handle.baseSnapshotId() <= 0
+                || handle.requiresOriginalSdkPublication()
+                || handle.baseSnapshotId() <= 0 && handle.baseSnapshotId() != -1
                 || head.revision().sizeBytes() > IcebergPublicationMetadata.MAX_METADATA_BYTES) {
             throw new IllegalArgumentException("Managed INSERT requires its exact table and metadata scope");
         }
@@ -94,6 +95,7 @@ final class IcebergManagedInsert implements ManagedInsertFactory.Sink {
                 ObjectStoreProviders.openExplicit(profile), Map.of(path, revision),
                 IcebergExactInputFile.MAX_WINDOW_BYTES, 1, this::active)) {
             var base = IcebergPublicationMetadata.read(retained, path);
+            if (handle.baseSnapshotId() == -1) IcebergManagedDeclaration.requireInitial(base);
             IcebergManifestCompatibility.requireWrite(base, retained, handle.baseSnapshotId());
             return base;
         }

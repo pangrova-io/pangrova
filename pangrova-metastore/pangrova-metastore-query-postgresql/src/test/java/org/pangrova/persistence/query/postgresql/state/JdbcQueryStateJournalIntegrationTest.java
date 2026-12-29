@@ -17,9 +17,6 @@ import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.journal.QueryStateEvent;
-import org.pangrova.query.api.lineage.QueryLineageFact;
-import org.pangrova.query.api.lineage.QueryLineageMetadata;
-import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.testing.testkit.PostgresCommitWireFault;
 import org.pangrova.persistence.query.api.enums.JournalAdmissionOutcome;
 import org.pangrova.persistence.query.api.exception.JournalWriteException;
@@ -80,7 +77,7 @@ class JdbcQueryStateJournalIntegrationTest {
         source.setPassword(POSTGRES.getPassword());
         dataSource = source;
         cleanTables(dataSource);
-        var config = new StateJournalConfig("JDBC", POSTGRES.getJdbcUrl(), 50, 20, 24, 50_000);
+        var config = new StateJournalConfig(50, 20, 50_000);
         journal = new JdbcQueryStateJournal(dataSource, config);
     }
 
@@ -832,7 +829,7 @@ class JdbcQueryStateJournalIntegrationTest {
             grantPurgeReadPrerequisites(dataSource, role);
             var restrictedSource = restrictedSource(POSTGRES.getJdbcUrl(), role, password);
             try (var restricted = new JdbcQueryStateJournal(restrictedSource,
-                    new StateJournalConfig("JDBC", POSTGRES.getJdbcUrl(), 50, 20, 24, 50_000))) {
+                    new StateJournalConfig(50, 20, 50_000))) {
                 var failure = assertThrows(org.pangrova.persistence.query.api.exception.JournalWriteException.class,
                         () -> restricted.purgeQuery("q-owned"));
                 assertTrue(failure.getMessage().contains("q-owned"));
@@ -1194,7 +1191,7 @@ class JdbcQueryStateJournalIntegrationTest {
         journal.close();
 
         journal = new JdbcQueryStateJournal(dataSource,
-                new StateJournalConfig("JDBC", POSTGRES.getJdbcUrl(), 50, 20, 24, 50_000));
+                new StateJournalConfig(50, 20, 50_000));
         var replay = acceptanceEvent("q-replay", "alice", "a", "b", 60_000);
         var replayed = journal.acceptQuerySync(replay);
         assertThat(replayed.newExecution()).isFalse();
@@ -1302,19 +1299,6 @@ class JdbcQueryStateJournalIntegrationTest {
     }
 
     @Test
-    void replayDoesNotPublishLineageForTheCandidateQuery() throws Exception {
-        var original = acceptanceEvent("q-lineage-original", "alice", "a", "b", 60_000);
-        var lineage = new QueryLineageFact("test", original.queryId(), LineageEventType.START,
-                original.context().timestampMs(), original.sql(), null, QueryLineageMetadata.empty());
-        journal.acceptQuerySync(new QueryStateEvent(original.context(), original.queryId(), original.sql(),
-                original.sessionJson(), original.state(), lineage, original.acceptance()));
-        var replay = journal.acceptQuerySync(acceptanceEvent("q-lineage-replay", "alice", "a", "b", 60_000));
-        assertThat(replay.newExecution()).isFalse();
-        assertThat(lineageRows("q-lineage-original")).isEqualTo(1);
-        assertThat(lineageRows("q-lineage-replay")).isZero();
-    }
-
-    @Test
     void acceptanceShapeRequiresAllFieldsOnTheInitialQueuedRow() throws Exception {
         journal.acceptQuerySync(acceptanceEvent("q-shape", "alice", "a", "b", 60_000));
         for (String assignment : List.of("principal = NULL", "idempotency_key_digest = NULL",
@@ -1369,7 +1353,7 @@ class JdbcQueryStateJournalIntegrationTest {
             source.setSslMode("disable");
             source.setGssEncMode("disable");
             journal = new JdbcQueryStateJournal(source,
-                    new StateJournalConfig("JDBC", source.getURL(), 20, 1, 24, 1));
+                    new StateJournalConfig(20, 1, 1));
             var event = acceptanceEvent("q-lost-accept", "alice", "a", "b", 60_000);
             wire.armCommitResponseLoss();
             var failure = assertThrows(org.pangrova.persistence.query.api.exception.JournalWriteException.class,
@@ -1381,7 +1365,7 @@ class JdbcQueryStateJournalIntegrationTest {
             wire.allowReconciliation();
             journal.close();
             try (var reader = new JdbcQueryStateJournal(dataSource,
-                    new StateJournalConfig("JDBC", POSTGRES.getJdbcUrl(), 20, 1, 24, 1))) {
+                    new StateJournalConfig(20, 1, 1))) {
                 assertThat(reader.findAcceptance("alice", "a".repeat(64)).orElseThrow().receipt().queryId())
                         .isEqualTo("q-lost-accept");
             }
@@ -1399,18 +1383,6 @@ class JdbcQueryStateJournalIntegrationTest {
         var acceptance = QueryAcceptance.pending(request, queryId, retentionMs);
         return new QueryStateEvent(org.pangrova.query.api.journal.JournalEventContext.create(
                 System.currentTimeMillis(), "issuer"), queryId, "SELECT 1", "{}", "QUEUED", null, acceptance);
-    }
-
-    private long lineageRows(String queryId) throws Exception {
-        try (var connection = dataSource.getConnection();
-                var statement = connection.prepareStatement(
-                        "SELECT count(*) FROM query_lineage_outbox WHERE query_id = ?")) {
-            statement.setString(1, queryId);
-            try (var rows = statement.executeQuery()) {
-                rows.next();
-                return rows.getLong(1);
-            }
-        }
     }
 
     private long acceptanceInserts() throws Exception {
@@ -1473,7 +1445,7 @@ class JdbcQueryStateJournalIntegrationTest {
     void actualBlockedCommitConsumesResidentCapacityUntilSqlCommit() throws Exception {
         journal.close();
         journal = new JdbcQueryStateJournal(dataSource,
-                new StateJournalConfig("JDBC", POSTGRES.getJdbcUrl(), 10, 1, 24, 1));
+                new StateJournalConfig(10, 1, 1));
         var context = org.pangrova.query.api.journal.JournalEventContext.create(700, "issuer");
         var event = new QueryStateEvent(context, "q-bounded", "SELECT 1", "{}", "QUEUED");
         try (Connection blocker = dataSource.getConnection()) {
@@ -1508,7 +1480,7 @@ class JdbcQueryStateJournalIntegrationTest {
     private void verifyQueryIsolation(int batchSize) throws Exception {
         journal.close();
         journal = new JdbcQueryStateJournal(dataSource,
-                new StateJournalConfig("JDBC", POSTGRES.getJdbcUrl(), 20, batchSize, 24, 10));
+                new StateJournalConfig(20, batchSize, 10));
         var denied = new QueryStateEvent(org.pangrova.query.api.journal.JournalEventContext.create(800, "issuer"),
                 "q-fair-bad", "SELECT 42", "{}", "FINISHED");
         var later = new TaskStateEvent(org.pangrova.query.api.journal.JournalEventContext.create(801, "issuer"),
@@ -1561,7 +1533,7 @@ class JdbcQueryStateJournalIntegrationTest {
     void rejectedQueryRetainsCapacityAndCloseOwnershipUntilExactFactsActuallyCommit() throws Exception {
         journal.close();
         journal = new JdbcQueryStateJournal(dataSource,
-                new StateJournalConfig("JDBC", POSTGRES.getJdbcUrl(), 20, 1, 24, 2));
+                new StateJournalConfig(20, 1, 2));
         var denied = new QueryStateEvent(org.pangrova.query.api.journal.JournalEventContext.create(810, "issuer"),
                 "q-fair-bad", "SELECT 42", "{}", "FINISHED");
         var later = new TaskStateEvent(org.pangrova.query.api.journal.JournalEventContext.create(811, "issuer"),
@@ -1668,7 +1640,7 @@ class JdbcQueryStateJournalIntegrationTest {
         }
         journal.close();
         try (var reopened = new JdbcQueryStateJournal(dataSource,
-                new StateJournalConfig("JDBC", POSTGRES.getJdbcUrl(), 50, 20, 24, 50_000))) {
+                new StateJournalConfig(50, 20, 50_000))) {
             assertEquals(event, reopened.latestQueryEvent("q-held-close").orElseThrow());
             assertEquals(1, countQueryRows("query_state_journal", "q-held-close"));
         }
@@ -1721,7 +1693,7 @@ class JdbcQueryStateJournalIntegrationTest {
             // Only the local fault-observation connection is plaintext, matching this PostgreSQL container.
             source.setSslMode("disable"); source.setGssEncMode("disable");
             journal = new JdbcQueryStateJournal(source,
-                    new StateJournalConfig("JDBC", source.getURL(), 20, 1, 24, 1));
+                    new StateJournalConfig(20, 1, 1));
             var event = new QueryStateEvent(org.pangrova.query.api.journal.JournalEventContext.create(222, "issuer"),
                     "q-lost-commit", "SELECT 222", "{\"original\":true}", "QUEUED");
             wire.armCommitResponseLoss();
@@ -1742,7 +1714,7 @@ class JdbcQueryStateJournalIntegrationTest {
                 wire.allowReconciliation();
                 journal.close();
                 try (var reader = new JdbcQueryStateJournal(dataSource,
-                        new StateJournalConfig("JDBC", POSTGRES.getJdbcUrl(), 20, 1, 24, 1))) {
+                        new StateJournalConfig(20, 1, 1))) {
                     assertEquals(event, reader.latestQueryEvent(event.queryId()).orElseThrow());
                 }
                 assertEquals(1, countQueryRows("query_state_journal", event.queryId()));

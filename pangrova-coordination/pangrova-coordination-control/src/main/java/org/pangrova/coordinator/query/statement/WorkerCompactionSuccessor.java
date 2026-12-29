@@ -26,7 +26,7 @@ public record WorkerCompactionSuccessor(WorkerCompactionRunHost.Authorities auth
         var request = recorded.requireSuccessor(admission, target, limits.budget(), claim);
         var leases = authorities.leases();
         var acquired = leases.tryAcquire("table-maintenance:" + admission.tableId(),
-                "compaction-recovery:" + claim.fencingToken() + ":" + UUID.randomUUID(), leaseTtl)
+                claim.ownerId() + ":" + UUID.randomUUID(), leaseTtl)
                 .orElseThrow(() -> new IllegalStateException("Original table maintenance lease is still held"));
         try (var recovery = new MaintenanceLeaseGuard(leases, acquired, leaseTtl)) {
             Runnable checkpoint = () -> {

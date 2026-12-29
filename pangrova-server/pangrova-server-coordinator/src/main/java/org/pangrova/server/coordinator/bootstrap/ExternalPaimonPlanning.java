@@ -5,6 +5,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.metadata.ExternalPaimonReadSnapshot;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataObject;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReader;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
@@ -14,7 +15,6 @@ import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetadata;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 
@@ -87,7 +87,7 @@ final class ExternalPaimonPlanning implements MetadataReader {
         }
         var mapper = JsonMapperFactory.shared();
         var body = mapper.readTree(row.payload());
-        if (!JdbcExternalTableMetadata.PROFILE.equals(body.path("profile").asText())
+        if (!ExternalTableMetadataFormat.OBSERVATION_PROFILE.equals(body.path("profile").asText())
                 || !"paimon".equals(body.path("formatProvider").asText())
                 || !selected.snapshotUuid().equals(body.path("versionIdentity").asText())
                 || !selected.tableRoot().equals(body.path("tableRoot").asText())

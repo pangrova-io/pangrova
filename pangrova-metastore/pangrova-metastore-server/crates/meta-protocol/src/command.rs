@@ -652,6 +652,9 @@ pub enum TypedResponse {
     MaterializationEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },
+    EventSlotEntered {
+        receipt: crate::source::publication::SourceAuthorityReceipt,
+    },
     StreamEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },

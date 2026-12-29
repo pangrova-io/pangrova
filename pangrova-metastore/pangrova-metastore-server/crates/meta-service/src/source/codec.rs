@@ -311,6 +311,7 @@ pub(super) fn receipt(
             generation: Some(o.generation),
             dropped: Some(o.dropped),
         }),
+        SourceOutcome::EventSlot(d) => O::EventSlotSha256(d.to_vec()),
         SourceOutcome::StreamCheckpoint(d) => O::StreamCheckpointSha256(d.to_vec()),
         SourceOutcome::MaterializationRefresh(d) => O::MaterializationRefreshSha256(d.to_vec()),
         SourceOutcome::Materialization(o) => {

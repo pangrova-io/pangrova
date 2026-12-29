@@ -388,7 +388,7 @@ final class PaimonRetainedCompactionStageProbe {
         var terminal = new TaskStateEvent(new JournalEventContext(UUID.randomUUID(), System.currentTimeMillis(),
                 owner.getOwnerId()), event.queryId(), event.taskId(), event.workerId(), "FINISHED", 0, 1,
                 null, new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(), owner.getFencingToken(), output));
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 50_000))) {
             journal.appendTaskEventSync(terminal);
             journal.retainJoinedTaskDrain(event.queryId(), event.taskId(), owner.getOwnerIncarnation(),
                     owner.getFencingToken(), Sha256Digests.sha256Hex(original.toByteArray()), compactDrain);

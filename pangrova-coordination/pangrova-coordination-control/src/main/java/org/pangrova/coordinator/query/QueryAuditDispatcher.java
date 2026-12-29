@@ -31,23 +31,21 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
     private final QueryEventDispatcher events;
     private final boolean lineageEnabled;
     private final LineageEventEmitter lineageEmitter;
-    private final boolean journalCommitsLineage;
     private final OperatorStatsSource operatorStats;
 
     QueryAuditDispatcher(QueryAuditEmitter auditEmitter, LineageEventEmitter lineageEmitter,
             QueryDispatcher queryDispatcher, OperatorStatsSource operatorStats) {
-        this(auditEmitter, lineageEmitter, queryDispatcher, QueryEventDispatcher.of(), false, operatorStats);
+        this(auditEmitter, lineageEmitter, queryDispatcher, QueryEventDispatcher.of(), operatorStats);
     }
 
     QueryAuditDispatcher(QueryAuditEmitter auditEmitter, LineageEventEmitter lineageEmitter,
-            QueryDispatcher queryDispatcher, QueryEventDispatcher events, boolean journalCommitsLineage,
+            QueryDispatcher queryDispatcher, QueryEventDispatcher events,
             OperatorStatsSource operatorStats) {
         this.auditEmitter = auditEmitter;
         this.queryDispatcher = queryDispatcher;
         QueryEventDispatcher parent = events == null ? QueryEventDispatcher.of() : events;
         lineageEnabled = lineageEmitter != null;
         this.lineageEmitter = lineageEmitter;
-        this.journalCommitsLineage = journalCommitsLineage && lineageEnabled && lineageEmitter.isDurable();
         this.events = parent;
         this.operatorStats = operatorStats;
     }
@@ -74,9 +72,7 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
         String principal = session.userIdentity() == null ? "anonymous" : session.userIdentity().principal();
         QueryLineageFact fact = prepareSubmittedLineage(queryId, sql, session, state);
         if (fact != null) {
-            if (journalCommitsLineage && state.hasJournalOwnership() && !state.hasJournalPublisher()) {
-                lineageEmitter.committedFactAvailable();
-            } else if (lineageEmitter.isDurable()) {
+            if (lineageEmitter.isDurable()) {
                 state.commitLineageStart(lineageEmitter::record);
             } else {
                 lineageEmitter.record(fact);
@@ -180,7 +176,7 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
         QueryLineageMetadata lineage = terminalLineage(queryId, state);
         // Durable publisher-owned facts committed under the terminal cleanup owner.
         if (lineageEnabled && fact != null && state.hasJournalOwnership()) {
-            if (state.hasJournalPublisher() ? lineageEmitter.isDurable() : journalCommitsLineage) {
+            if (state.hasJournalPublisher() && lineageEmitter.isDurable()) {
                 lineageEmitter.committedFactAvailable();
             } else {
                 lineageEmitter.record(fact);

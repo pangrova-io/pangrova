@@ -931,6 +931,7 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             task_window_slots: 0,
             task_window_credits: 0,
             released_task_records: 0,
+            table_terms: 0,
         };
         let mut execution_spec = spec(
             RegistryProvisionPolicy::ExecutionOwner {

@@ -51,8 +51,8 @@ import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
-import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory;
-import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory.Planned;
+import org.pangrova.server.coordinator.bootstrap.PaimonCatalogFixture;
+import org.pangrova.server.coordinator.bootstrap.PaimonCatalogFixture.Planned;
 import org.pangrova.server.coordinator.bootstrap.PaimonOriginalSdkWriteDeployment;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -160,7 +160,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
 
     @FunctionalInterface
     private interface ScopedCatalogProof<T> {
-        T verify(PaimonAuthoritativeCatalogFactory.Catalog catalog, ClassLoader owner) throws Exception;
+        T verify(PaimonCatalogFixture.Catalog catalog, ClassLoader owner) throws Exception;
     }
 
     private static <T> T scopedCatalog(DataSource db, Path scratch, Path pluginRoot,
@@ -191,7 +191,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
                 }
                 return selected;
             });
-            var authority = PaimonAuthoritativeCatalogFactory.create(db, ignored -> {
+            var authority = PaimonCatalogFixture.create(db, ignored -> {
                 throw new AssertionError("Literal test catalog needs no secret resolution");
             }, new JdbcCurrentModelAuthority(),
                     Optional.of(lease.scopedService()), new org.pangrova.persistence.table.postgresql.provider
@@ -294,7 +294,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
             PaimonInitialRegistrationFixture.grantCreate(db);
             var drafts = Files.createDirectory(scratch.resolve("issued-drafts"));
             var retained = new JdbcPaimonRetainedPublications(db);
-            try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024));
+            try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 16, 1024));
                  var endpoint = new PaimonIssuedWorkerIntegrationTest.OriginalCatalogEndpoint(db)) {
                 var first = scopedCatalog(db, scratch, coordinatorPlugins, deployment, (catalog, owner) -> {
                     var created = PaimonInitialRegistrationFixture.create(db, catalog, "tenant",
@@ -335,7 +335,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         });
     }
 
-    private static ScopedPublication appendScopedIssued(DataSource db, PaimonAuthoritativeCatalogFactory.Catalog catalog,
+    private static ScopedPublication appendScopedIssued(DataSource db, PaimonCatalogFixture.Catalog catalog,
             ClassLoader coordinatorOwner, UUID table, JdbcQueryStateJournal journal,
             PaimonIssuedWorkerIntegrationTest.OriginalCatalogEndpoint endpoint, JdbcPaimonRetainedPublications retained,
             Path workerPlugins, Path drafts, long row) throws Exception {
@@ -389,7 +389,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         return new ScopedPublication(publication, owner, pin, coordinatorOwner);
     }
 
-    private static List<String> readRetained(PaimonAuthoritativeCatalogFactory.Catalog catalog,
+    private static List<String> readRetained(PaimonCatalogFixture.Catalog catalog,
             PaimonRetainedPublication publication, SnapshotPinOwner pin) throws Exception {
         var result = new ArrayList<String>();
         catalog.read(publication.reference(), pin,
@@ -402,8 +402,8 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         else System.setProperty(name, value);
     }
 
-    private static PaimonAuthoritativeCatalogFactory discover(DataSource db) {
-        return PaimonAuthoritativeCatalogFactory.create(db, ignored -> {
+    private static PaimonCatalogFixture discover(DataSource db) {
+        return PaimonCatalogFixture.create(db, ignored -> {
             throw new AssertionError("Literal test catalog needs no secret resolution");
         }, new JdbcCurrentModelAuthority(),
                 BundledPaimonTestFormat.load(PaimonAuthoritativeCatalogFactoryIntegrationTest.class.getClassLoader()),
@@ -563,7 +563,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
     }
 
     private static void verifyObservedMetadata(DataSource db, OssVersionedObjectFixture wire,
-            PaimonAuthoritativeCatalogFactory.Catalog catalog, PaimonRetainedPublication.ObservedMetadata first,
+            PaimonCatalogFixture.Catalog catalog, PaimonRetainedPublication.ObservedMetadata first,
             PaimonRetainedPublication second) throws Exception {
         int requests = wire.requests().size();
         long owners = count(db, "paimon_retained_publication_owners");
@@ -582,7 +582,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         assertThat(count(db, "paimon_retained_publication_owners")).isEqualTo(owners);
     }
 
-    private static void verifyDatasetInspection(DataSource db, PaimonAuthoritativeCatalogFactory.Catalog catalog,
+    private static void verifyDatasetInspection(DataSource db, PaimonCatalogFixture.Catalog catalog,
             PaimonRetainedPublication publication, ConnectorReadSelection metadata) throws Exception {
         var source = new QualifiedTableName(publication.root().deployment().catalog(),
                 publication.root().schema(), publication.root().table());
@@ -645,7 +645,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         }
     }
 
-    private static Optional<PaimonRetainedPublication> append(PaimonAuthoritativeCatalogFactory.Catalog catalog,
+    private static Optional<PaimonRetainedPublication> append(PaimonCatalogFixture.Catalog catalog,
             UUID table, ExecutionAnchor owner, long id, String region, Path drafts, CyclicBarrier barrier)
             throws Exception {
         barrier.await(30, TimeUnit.SECONDS);

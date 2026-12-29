@@ -51,8 +51,14 @@ import java.util.function.Supplier;
 record MetaExternalRegistrationTask(CoordinatorMetaCatalogAuthority catalogs,
         MetaCatalogDeploymentProjection projection,
         SecretResolver secrets, Deployment deployment) implements MetadataTask<ExternalTableStatement> {
+    @FunctionalInterface
+    interface Metadata {
+        ExternalTableMetadataControl bind(ExternalMetadataObservation observation);
+    }
+
     record Deployment(Map<StorageType, ExternalLanceReleaseAuthority> roles,
-            Supplier<List<WorkerInfo>> workers, Supplier<NativeDatasetControlClient> client) {
+            Supplier<List<WorkerInfo>> workers, Supplier<NativeDatasetControlClient> client,
+            Optional<Metadata> metadata) {
         Deployment {
             roles = Map.copyOf(roles);
         }
@@ -67,7 +73,11 @@ record MetaExternalRegistrationTask(CoordinatorMetaCatalogAuthority catalogs,
                     throw new IllegalStateException("Duplicate external Lance provider release");
                 }
             }
-            return new Deployment(byProvider, workers, client);
+            return new Deployment(byProvider, workers, client, Optional.empty());
+        }
+
+        Deployment withMetadata(Metadata control) {
+            return new Deployment(roles, workers, client, Optional.of(control));
         }
 
         Optional<ExternalLanceReleaseAuthority> role(CatalogDescriptor descriptor) {
@@ -87,8 +97,6 @@ record MetaExternalRegistrationTask(CoordinatorMetaCatalogAuthority catalogs,
         var catalog = access.catalog(parts.get(0)).orElseThrow();
         projection.requireCurrent(actor.tenant(), List.of(catalog));
         var descriptor = projection.getCatalogDescriptor(catalog.name()).orElseThrow();
-        var role = deployment.role(descriptor).orElseThrow(
-                () -> new SecurityException("No external Lance release for the selected catalog"));
         var scope = new Scope(actor.principal(), access.revision(), actor.tenant(), catalog.name(),
                 catalog.incarnationId(), catalog.revision(), parts.get(1), parts.get(2));
         var connector = SessionContextConverter.toConnectorSession(session, catalog.name(), scope.schema());
@@ -103,6 +111,20 @@ record MetaExternalRegistrationTask(CoordinatorMetaCatalogAuthority catalogs,
         };
         try (var ignored = connector.getQueryAuthority().orElseThrow().enterOperation()) {
             var current = new Selection(scope, access, context, guard, purpose);
+            if (!"lance".equals(descriptor.provider())) {
+                var observation = current.observation(descriptor, key);
+                var control = deployment.metadata().orElseThrow(MetaExternalMetadata::denied).bind(observation);
+                var registry = control.forCatalog(descriptor).orElseThrow(MetaExternalMetadata::denied);
+                if (statement instanceof ExternalTableStatement.Register register) {
+                    registry.register(connector, table, register.location(), register.version());
+                } else {
+                    registry.unregister(connector, table);
+                }
+                guard.run();
+                return new StatementResult(List.of(), List.of(), null, StatementCategory.DDL);
+            }
+            var role = deployment.role(descriptor).orElseThrow(
+                    () -> new SecurityException("No external Lance release for the selected catalog"));
             var previous = current.selected();
             var registry = new ExternalLanceRegistry(descriptor, requested -> {
                 if (!key.equals(requested)) throw new SecurityException("Changed external table");
@@ -138,13 +160,32 @@ record MetaExternalRegistrationTask(CoordinatorMetaCatalogAuthority catalogs,
             return access.runtime().fileRegistryAuthority().externalRegistrations();
         }
 
+        ExternalMetadataObservation observation(CatalogDescriptor descriptor, SourceTableKey key) {
+            return new ExternalMetadataObservation(MetaExternalMetadata.deployment(descriptor), requested -> {
+                if (!requested.equals(key)) throw MetaExternalMetadata.denied();
+                return original().map(value -> MetaExternalMetadata.decode(descriptor, key, value));
+            }, Optional.of((row, register, anchor, local) -> {
+                var binding = CoordinatorMetaSqlSessionAdmission.requireDdl(context);
+                if (!binding.owner().anchor().equals(anchor) || !row.key().equals(key)
+                        || register != (purpose == Purpose.REGISTER)) throw MetaExternalMetadata.denied();
+                commit(MetaExternalMetadata.encode(descriptor, row), register, () -> {
+                    local.run();
+                    guard.run();
+                });
+            }));
+        }
+
         Optional<ExternalLanceObservation> selected() {
+            return original().map(value -> decode(scope, value));
+        }
+
+        Optional<Registration> original() {
             var result = client().read(scope, purpose, access.deadline(), access.workflow(), guard);
             if (result instanceof Missing<Registration>) return Optional.empty();
             if (!(result instanceof Found<Registration> found)) {
                 throw new CatalogBackendException("Cannot select authorized external registration");
             }
-            return Optional.of(decode(scope, found.value()));
+            return Optional.of(found.value());
         }
 
         void requireSame(Optional<ExternalLanceObservation> previous) {
@@ -156,17 +197,21 @@ record MetaExternalRegistrationTask(CoordinatorMetaCatalogAuthority catalogs,
         }
 
         void commit(ExternalLanceObservation observed, boolean register, OriginalOwner owner) {
-            owner.requireCurrent().run();
+            commit(encode(observed), register, owner.requireCurrent());
+        }
+
+        void commit(Registration row, boolean register, Runnable current) {
+            current.run();
             var binding = CoordinatorMetaSqlSessionAdmission.requireDdl(context);
             var deadline = access.deadline();
             if (binding.admissionExpiry().isBefore(deadline)) deadline = binding.admissionExpiry();
             var expires = binding.owner().anchor().expiresAt();
             if (expires.isBefore(deadline)) deadline = expires;
             var intent = new ExternalRegistrationClient.Intent(binding.owner(), binding.acceptanceSha256(),
-                    scope, encode(observed), register);
+                    scope, row, register);
             CoordinatorMetaSqlSessionAdmission.attestExternal(context.session().sqlSessionAdmission().orElseThrow(),
                     access.runtime().sourceIssuerAuthority(), intent, deadline, access.workflow());
-            var committed = client().publish(intent, deadline, access.workflow(), owner.requireCurrent());
+            var committed = client().publish(intent, deadline, access.workflow(), current);
             if (!(committed instanceof Applied<Long>)) {
                 throw new CatalogBackendException("External registration was not confirmed");
             }

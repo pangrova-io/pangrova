@@ -1690,7 +1690,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var identity = org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(snapshot);
         if (oss) authority.pinOriginalOssBlobMedia(scope, identity);
         else prior.authority().pinRetainedSnapshot(KEY, identity, pin);
-        var config = new org.pangrova.persistence.query.api.state.StateJournalConfig("JDBC", null, 100, 16, 24, 1024);
+        var config = new org.pangrova.persistence.query.api.state.StateJournalConfig(100, 16, 1024);
         try (var journal = new JdbcQueryStateJournal(prior.source(), config)) {
             journal.appendFencedAdmissionSync(new org.pangrova.query.api.journal.QueryStateEvent(
                     JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()), execution,
@@ -2207,7 +2207,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         boolean singleton = media.isPresent() || file.isPresent();
         long retainedBytes = file.map(value -> value.revision().sizeBytes()).orElse(0L);
         var fragments = new java.util.ArrayList<byte[]>();
-        var config = new StateJournalConfig("JDBC", null, 100, 16, 24, 1024);
+        var config = new StateJournalConfig(100, 16, 1024);
         try (var journal = new JdbcQueryStateJournal(source, config)) {
             // Reverse arrival order, so deterministic cohort order must come from the elected partitions.
             for (int partition : singleton ? List.of(0) : List.of(1, 0)) {

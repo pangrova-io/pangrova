@@ -578,7 +578,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         var issuance = new TaskIssuance("localhost", 8081, owner.ownerIncarnation(), owner.fencingToken(),
                 original.allocation().original().seal().toByteArray(), physical);
         byte[] elected;
-        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
+        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 16, 1024))) {
             taskJournal.appendTaskIssuancesSync(List.of(new TaskStateEvent(context, owner.executionId(), taskId,
                     WORKER, "SCHEDULED", 1, 0, issuance)));
             var registry = new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(db);
@@ -834,7 +834,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         resolved.put(prefix + "access-key", "fixture");
         resolved.put(prefix + "secret-key", "fixture");
         byte[] winner;
-        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
+        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 16, 1024))) {
             var original = issue(taskJournal, planned, binding, handle, 0);
             var selected = authority.parent(draft.declaration().deployment(),
                     new org.pangrova.connector.api.metadata.SourceTableKey("tenant",
@@ -933,7 +933,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         Issued uncertain = null;
         byte[] selected;
         // The real durable pre-dispatch journal exists before any object PUT or logical winner intent.
-        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
+        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 16, 1024))) {
             winner = issue(taskJournal, planned, binding, handle, 0);
             loser = issue(taskJournal, planned, binding, handle, 1);
             cancelled = issue(taskJournal, planned, binding, handle, 2);
@@ -1035,7 +1035,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         Issued empty;
         Issued uncertain = null;
         byte[] selected;
-        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
+        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig(100, 16, 1024))) {
             winner = issue(taskJournal, planned, binding, handle, 0);
             loser = issue(taskJournal, planned, binding, handle, 1);
             cancelled = issue(taskJournal, planned, binding, handle, 2);

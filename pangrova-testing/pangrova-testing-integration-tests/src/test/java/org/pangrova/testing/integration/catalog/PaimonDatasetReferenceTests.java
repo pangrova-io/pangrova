@@ -37,7 +37,7 @@ import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
-import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory;
+import org.pangrova.server.coordinator.bootstrap.PaimonCatalogFixture;
 import org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
@@ -267,8 +267,8 @@ final class PaimonDatasetReferenceTests {
             }
             throw new AssertionError("Unexpected fixture catalog");
         };
-        var factory = explicitlyPrivate ? PaimonAuthoritativeCatalogFactory.withPrivateMetadata(serving,
-                PaimonAuthoritativeCatalogFactory.create(db, ignored -> {
+        var factory = explicitlyPrivate ? PaimonCatalogFixture.withPrivateMetadata(serving,
+                PaimonCatalogFixture.create(db, ignored -> {
                     throw new AssertionError("Literal fixture declaration needs no secrets");
                 }, new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(),
                         BundledPaimonTestFormat.load(PaimonDatasetReferenceTests.class.getClassLoader()),

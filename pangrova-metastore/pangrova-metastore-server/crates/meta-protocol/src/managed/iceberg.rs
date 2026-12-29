@@ -12,7 +12,7 @@ mod input;
 pub use input::*;
 mod namespace;
 mod permit;
-pub use permit::{IcebergCreatePermit, IcebergWritePermit};
+pub use permit::{GeneratedAppend, IcebergCreatePermit, IcebergWritePermit};
 mod table;
 mod tags;
 pub use tags::{ColumnTagChange, ColumnTags};

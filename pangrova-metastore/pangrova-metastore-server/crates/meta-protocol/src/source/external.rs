@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-//! External Lance registrations retain the exact bounded metadata inventory.
+//! External registrations retain the exact bounded metadata inventory.
 //! A signed chain of immutable pages is private until the last page and the
 //! unique name binding commit together. No page authorizes native mutation.
 use crate::{
     command::{framed, read_frame, text},
     index::Hash,
+    managed::format::{canonical_root, ManagedNativeAuthority},
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
     source::{
         acl::TableIdentity,
+        catalog::{CatalogDescriptor, CatalogState, CatalogType, DeploymentUse, RoutePolicy},
         file::declaration::ExternalSnapshot,
         publication::{source_head_identity_key, DdlExecutionOwner},
         session::{hash, require_hash},
@@ -21,6 +23,35 @@ pub(crate) const TAG: u8 = 77;
 pub const PAGE_BYTES: usize = 32768;
 const LIMIT: usize = 8 * 1024 * 1024;
 pub type Id = [u8; 16];
+
+/// Snapshot location is part of the immutable original. Its grammar is
+/// disjoint for each SDK and never overrides a selected catalog's owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegistrationFormat {
+    Lance,
+    Iceberg,
+    Paimon,
+}
+
+impl RegistrationFormat {
+    pub fn catalog(c: &CatalogDescriptor) -> Result<Self, CodecError> {
+        match (c.provider.as_str(), &c.native_format_owner) {
+            ("lance", None) => Ok(Self::Lance),
+            ("iceberg", Some(ManagedNativeAuthority::ExternalProvider)) => Ok(Self::Iceberg),
+            ("paimon", Some(ManagedNativeAuthority::ExternalProvider)) => Ok(Self::Paimon),
+            _ => Err(CodecError::Inconsistent),
+        }
+    }
+
+    fn domain(self, kind: &str) -> Vec<u8> {
+        let format = match self {
+            Self::Lance => "LANCE",
+            Self::Iceberg => "ICEBERG",
+            Self::Paimon => "PAIMON",
+        };
+        format!("PANGROVA-EXTERNAL-{format}-{kind}-V17\0").into_bytes()
+    }
+}
 
 /// A Worker approval binds the full header, including the authenticated page chain.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -51,6 +82,17 @@ pub struct Target {
     pub revision: u64,
 }
 impl Target {
+    pub fn matches(&self, c: &CatalogDescriptor) -> bool {
+        c.name == self.table.catalog
+            && c.incarnation == self.incarnation
+            && c.revision == self.revision
+            && c.catalog_type == CatalogType::Connector
+            && c.state == CatalogState::Active
+            && c.deployment_use == DeploymentUse::Serving
+            && c.storage.as_ref().is_some_and(|s| s.provider == c.provider)
+            && (c.allowed_tenants.is_empty() || c.allowed_tenants.contains(&self.table.tenant))
+    }
+
     fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         self.table.append(p)?;
         field(p, &self.incarnation)?;
@@ -96,6 +138,56 @@ pub struct Original {
     pub first: Hash,
 }
 impl Original {
+    pub fn format(&self) -> Result<RegistrationFormat, CodecError> {
+        let s = &self.snapshot;
+        if s.manifest_path == format!("_versions/{}.manifest", s.version)
+            || s.manifest_path == format!("_versions/{:020}.manifest", !s.version)
+        {
+            return Ok(RegistrationFormat::Lance);
+        }
+        let (_, _, root) = canonical_root(&s.dataset_uri)?;
+        crate::object::require_object_key(&format!("{root}/{}", s.manifest_path))?;
+        if s.manifest_path == format!("snapshot/snapshot-{}", s.version) {
+            return Ok(RegistrationFormat::Paimon);
+        }
+        if s.manifest_path
+            .strip_prefix("metadata/")
+            .and_then(|name| name.strip_suffix(".metadata.json"))
+            .is_some_and(|stem| !stem.is_empty() && !stem.contains('/'))
+        {
+            return Ok(RegistrationFormat::Iceberg);
+        }
+        Err(CodecError::Inconsistent)
+    }
+
+    /// Active resolution and recovery both validate the original catalog revision.
+    pub fn require_catalog(&self, c: &CatalogDescriptor) -> Result<(), CodecError> {
+        let t = &self.target;
+        let format = self.format()?;
+        if RegistrationFormat::catalog(c)? != format {
+            return Err(CodecError::Inconsistent);
+        }
+        if format == RegistrationFormat::Lance {
+            return c.require_lance_source(
+                &t.table,
+                &t.incarnation,
+                t.revision,
+                &self.snapshot.dataset_uri,
+            );
+        }
+        c.commitment()?;
+        let storage = c.storage.as_ref().ok_or(CodecError::Inconsistent)?;
+        let route = if self.snapshot.dataset_uri.starts_with("s3://") {
+            storage.s3
+        } else {
+            storage.oss
+        };
+        if !t.matches(c) || route != RoutePolicy::RequireStandardBinding {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(())
+    }
+
     pub fn digest(&self) -> Result<Hash, CodecError> {
         Ok(Sha256::digest(self.encode()?).into())
     }
@@ -108,11 +200,10 @@ impl Original {
                 .iter()
                 .any(|v| s.dataset_uri.starts_with(v))
             || s.dataset_uri.ends_with('/')
-            || (s.manifest_path != format!("_versions/{}.manifest", s.version)
-                && s.manifest_path != format!("_versions/{:020}.manifest", !s.version))
         {
             return Err(CodecError::Inconsistent);
         }
+        self.format()?;
         record_key(1, &self.id, None)?;
         for digest in [&s.manifest_sha256, &s.schema_sha256, &self.first] {
             require_hash(digest)?;
@@ -168,15 +259,15 @@ impl Page {
             next: hash(r)?,
         })
     }
-    pub fn digest(&self) -> Result<Hash, CodecError> {
-        let mut b = b"PANGROVA-EXTERNAL-LANCE-PAGE-V17\0".to_vec();
+    pub fn digest(&self, format: RegistrationFormat) -> Result<Hash, CodecError> {
+        let mut b = format.domain("PAGE");
         self.append(&mut b)?;
         Ok(Sha256::digest(b).into())
     }
     pub fn require(&self, original: &Original, expected: Hash) -> Result<(), CodecError> {
         let offset = self.ordinal as usize * PAGE_BYTES;
         if self.id != original.id
-            || self.digest()? != expected
+            || self.digest(original.format()?)? != expected
             || self.bytes.len()
                 != (original.size as usize)
                     .saturating_sub(offset)
@@ -214,12 +305,12 @@ impl Intent {
         Ok(())
     }
     pub fn statement_sha256(&self) -> Result<Hash, CodecError> {
-        let mut b = b"PANGROVA-EXTERNAL-LANCE-DDL-V17\0".to_vec();
+        let mut b = self.original.format()?.domain("DDL");
         self.subject(&mut b)?;
         Ok(Sha256::digest(b).into())
     }
     pub fn operation_id(&self) -> Result<Vec<u8>, CodecError> {
-        let mut b = b"PANGROVA-EXTERNAL-LANCE-OP-V17\0".to_vec();
+        let mut b = self.original.format()?.domain("OP");
         b.extend(self.statement_sha256()?);
         if let Some(page) = &self.page {
             b.extend(page.ordinal.to_be_bytes());
@@ -227,7 +318,7 @@ impl Intent {
         Ok(Sha256::digest(b).to_vec())
     }
     pub fn outcome(&self) -> Result<Hash, CodecError> {
-        let mut b = b"PANGROVA-EXTERNAL-LANCE-COMMIT-V17\0".to_vec();
+        let mut b = self.original.format()?.domain("COMMIT");
         self.append(&mut b)?;
         Ok(Sha256::digest(b).into())
     }
@@ -237,7 +328,7 @@ impl Intent {
             let expected = if page.ordinal == 0 {
                 self.original.first
             } else {
-                page.digest()?
+                page.digest(self.original.format()?)?
             };
             page.require(&self.original, expected)?;
             page.append(p)?;

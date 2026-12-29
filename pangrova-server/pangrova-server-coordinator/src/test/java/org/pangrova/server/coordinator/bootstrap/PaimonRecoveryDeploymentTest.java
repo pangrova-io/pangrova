@@ -41,7 +41,7 @@ class PaimonRecoveryDeploymentTest {
                 return Optional.of(discovery);
             }
         };
-        var decorated = PaimonAuthoritativeCatalogFactory.withPrivateMetadata(serving, Optional.empty());
+        var decorated = PaimonCatalogFixture.withPrivateMetadata(serving, Optional.empty());
         assertThat(decorated.externalIcebergReadDiscovery(iceberg)).containsSame(discovery);
     }
 
@@ -55,7 +55,7 @@ class PaimonRecoveryDeploymentTest {
         assertThat(exact(descriptor("lake", "paimon", CatalogState.SUSPENDED, INCARNATION, 4))).isEmpty();
         assertThat(exact(descriptor("lake", "iceberg", CatalogState.ACTIVE, INCARNATION, 4))).isEmpty();
         assertThat(exact(descriptor("other", "paimon", CatalogState.ACTIVE, INCARNATION, 4))).isEmpty();
-        assertThat(PaimonAuthoritativeCatalogFactory.exactRecoveryDeployment(Optional.empty(), ORIGINAL)).isEmpty();
+        assertThat(PaimonCatalogFixture.exactRecoveryDeployment(Optional.empty(), ORIGINAL)).isEmpty();
     }
 
     @Test
@@ -87,7 +87,7 @@ class PaimonRecoveryDeploymentTest {
     }
 
     private static Optional<CatalogDescriptor> exact(CatalogDescriptor descriptor) {
-        return PaimonAuthoritativeCatalogFactory.exactRecoveryDeployment(Optional.of(descriptor), ORIGINAL);
+        return PaimonCatalogFixture.exactRecoveryDeployment(Optional.of(descriptor), ORIGINAL);
     }
 
     private static CatalogDescriptor descriptor(String name, String provider, CatalogState state,

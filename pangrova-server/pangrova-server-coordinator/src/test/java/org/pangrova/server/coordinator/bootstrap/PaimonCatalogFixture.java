@@ -65,13 +65,9 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
 
-/**
- * Trusted bundled coordinator composition for the sole Paimon catalog authority. Its private calls
- * are not registered as public DDL, query or Worker routes. The database and credential resolver
- * are borrowed from the metadata owner; every SDK session owns its own scoped filesystem providers.
- */
+/** Historical catalog setup for regression tests of retained PostgreSQL publications only. */
 @Internal
-public final class PaimonAuthoritativeCatalogFactory {
+public final class PaimonCatalogFixture implements PaimonCatalogServices {
     private final DataSource data;
     private final SecretResolver secrets;
     private final PaimonCatalogFormat format;
@@ -84,7 +80,7 @@ public final class PaimonAuthoritativeCatalogFactory {
     private final TableControlRegistrationTransaction registrations;
     private final AntlrSqlParser createParser = new AntlrSqlParser();
 
-    private PaimonAuthoritativeCatalogFactory(DataSource data, SecretResolver secrets,
+    private PaimonCatalogFixture(DataSource data, SecretResolver secrets,
             CurrentModelAuthority models, PaimonCatalogFormat format,
             TableControlRegistrationTransaction registrations,
             org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification mow,
@@ -104,7 +100,7 @@ public final class PaimonAuthoritativeCatalogFactory {
     }
 
     /** Compose the qualified bundled format selected by the Coordinator's role inventory. */
-    public static Optional<PaimonAuthoritativeCatalogFactory> create(DataSource data, SecretResolver secrets,
+    public static Optional<PaimonCatalogFixture> create(DataSource data, SecretResolver secrets,
             CurrentModelAuthority models, Optional<PaimonCatalogFormat> installed, TableControlStore control) {
         return create(data, secrets, models, installed, control,
                 org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification.NONE,
@@ -112,7 +108,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                 org.pangrova.protocol.catalog.PaimonCompactionAuthority.LookupMorQualification.NONE);
     }
 
-    static Optional<PaimonAuthoritativeCatalogFactory> create(DataSource data, SecretResolver secrets,
+    static Optional<PaimonCatalogFixture> create(DataSource data, SecretResolver secrets,
             CurrentModelAuthority models, Optional<PaimonCatalogFormat> installed, TableControlStore control,
             org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification mow,
             org.pangrova.protocol.catalog.PaimonCompactionAuthority.DynamicHashQualification dynamicHash,
@@ -121,13 +117,13 @@ public final class PaimonAuthoritativeCatalogFactory {
         if (!(control instanceof TableControlRegistrationTransaction registrations)) {
             throw new IllegalStateException("Authoritative Paimon requires the installed atomic table registry");
         }
-        return Optional.of(new PaimonAuthoritativeCatalogFactory(data, secrets, models, installed.orElseThrow(),
+        return Optional.of(new PaimonCatalogFixture(data, secrets, models, installed.orElseThrow(),
                 registrations, mow, dynamicHash, lookupMor));
     }
 
     /** Compose ordinary serving handles with the actual installed private declaration verifier. */
     public static ConnectorHandleFactory withPrivateMetadata(ConnectorHandleFactory serving,
-            Optional<PaimonAuthoritativeCatalogFactory> authoritative) {
+            Optional<PaimonCatalogFixture> authoritative) {
         Objects.requireNonNull(serving);
         Objects.requireNonNull(authoritative);
         return new ConnectorHandleFactory() {
@@ -172,7 +168,7 @@ public final class PaimonAuthoritativeCatalogFactory {
     }
 
     /** Borrow the enrolled publication authority for durable Dataset ownership. */
-    public PaimonSourceAuthority datasetSourceAuthority() {
+    @Override public PaimonSourceAuthority datasetSourceAuthority() {
         return new DatasetAuthority();
     }
 
@@ -284,7 +280,7 @@ public final class PaimonAuthoritativeCatalogFactory {
     }
 
     /** Worker control borrows the exact serving catalog authority; no publication port is exported. */
-    org.pangrova.protocol.catalog.PaimonCompactionAuthority.WorkerAccess stageAccess(
+    @Override public org.pangrova.protocol.catalog.PaimonCompactionAuthority.WorkerAccess stageAccess(
             SourceCatalogDeployment deployment) {
         var descriptor = current(deployment);
         requireStorageDescriptor(descriptor);
@@ -298,7 +294,7 @@ public final class PaimonAuthoritativeCatalogFactory {
     }
 
     /** Exact catalog/tenant qualification of retained original publication, without acquiring a new lease. */
-    Optional<PreparedRecovery> preparedRecovery(
+    @Override public Optional<PreparedRecovery> preparedRecovery(
             org.pangrova.table.api.ownership.TableControlRecord table,
             org.pangrova.table.api.maintenance.TableMaintenanceRun run,
             CoordinatorCompactionDeployment.PreparedRecoveryPolicy qualification) {
@@ -307,7 +303,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                         target.original(), recoveryGrant(claim, lease), format).isPresent());
     }
 
-    Optional<PreparedRecovery> metadataPreparationRecovery(
+    @Override public Optional<PreparedRecovery> metadataPreparationRecovery(
             org.pangrova.table.api.ownership.TableControlRecord table,
             org.pangrova.table.api.maintenance.TableMaintenanceRun run,
             CoordinatorCompactionDeployment.PreparedRecoveryPolicy qualification) {
@@ -366,12 +362,6 @@ public final class PaimonAuthoritativeCatalogFactory {
             org.pangrova.coordination.api.lease.LeaseEntry lease) {
         return new org.pangrova.protocol.catalog.PaimonHostCompactionAuthority.PublicationRecoveryGrant(
                 claim, lease.holderId(), lease.epoch());
-    }
-
-    @FunctionalInterface
-    interface PreparedRecovery {
-        boolean publish(org.pangrova.execution.api.ownership.ExecutionAnchor claim,
-                org.pangrova.coordination.api.lease.LeaseEntry successor, Runnable checkpoint);
     }
 
     private static void requireStorageDescriptor(CatalogDescriptor descriptor) {

@@ -108,6 +108,27 @@ impl TaskWindowAction {
     }
     pub fn validate(&self, identity: &TaskWindowIdentity) -> Result<(), CodecError> {
         identity.validate()?;
+        if identity.compaction_term()?.is_some() {
+            match self {
+                Self::Open {
+                    slot_count: 1,
+                    expected_slots: 1,
+                    reserved_credits: 1,
+                    ..
+                }
+                | Self::Reserve {
+                    sink: TaskWindowSinkContract::ExternalWrites,
+                    ..
+                }
+                | Self::Dispatch {
+                    worker: Some(_), ..
+                }
+                | Self::Complete { .. }
+                | Self::Cancel { .. }
+                | Self::CloseEmpty { .. } => (),
+                _ => return Err(CodecError::Inconsistent),
+            }
+        }
         let owner = self.owner_fence();
         owner.validate()?;
         if owner.execution_id != identity.execution_id {

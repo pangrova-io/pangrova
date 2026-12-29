@@ -489,9 +489,27 @@ pub(super) fn plan(
             )? {
                 return Ok(PlanDecision::Conflict);
             }
-            let Some(changes) = selected.plan_row(None, Some(&record), revision)? else {
+            let Some(mut changes) = selected.plan_row(None, Some(&record), revision)? else {
                 return Ok(PlanDecision::Conflict);
             };
+            // A grant belongs to the first UUID occupying the reserved name. Even
+            // a differently shaped first occupant must prevent subsequent reuse.
+            use meta_protocol::source::acl::{AclCell, AclIdentity};
+            let id = AclIdentity::GeneratedWrite(
+                record.table_identity(),
+                record.catalog_incarnation.clone(),
+            );
+            if let Some(AclCell::GeneratedWrite(mut grant)) = selected.acl(id.clone())? {
+                if grant.claimed.is_none() {
+                    grant.claimed = Some(*table_uuid);
+                    changes.push(Change::Put(
+                        id.key(g).map_err(err)?,
+                        AclCell::GeneratedWrite(grant)
+                            .encode(revision)
+                            .map_err(err)?,
+                    ));
+                }
+            }
             Ok(PlanDecision::Applied {
                 changes,
                 outcome: ManagedIcebergCatalogOutcome {
@@ -547,12 +565,41 @@ pub(super) fn plan(
             {
                 return Ok(PlanDecision::Conflict);
             }
-            // Ordinary, quality and CDC permits bind neither a new
-            // generated declaration nor its model dependencies. Never
-            // carry the prior declaration across an opaque SDK head change.
-            if existing.generated.is_some() {
-                return Ok(PlanDecision::Conflict);
-            }
+            // Neither a generic quality receipt nor a CDC proof can replace a
+            // generated declaration. Rebind the exact parent at the atomic CAS.
+            let generated = match (
+                &existing.generated,
+                permit.as_ref().and_then(|p| p.generated.as_ref()),
+            ) {
+                (None, None) => None,
+                (Some(_), Some(append)) => {
+                    let Some(authorized) = permit.as_ref() else {
+                        return Ok(PlanDecision::Conflict);
+                    };
+                    let Some(owned) = load_acl(selected, &intent.tenant, &intent.principal)? else {
+                        return Ok(PlanDecision::Conflict);
+                    };
+                    let Some((_, proof)) = selected.generated_write_policy(
+                        &existing,
+                        &owned,
+                        &intent.principal,
+                        authorized.authorization_revision,
+                    )?
+                    else {
+                        return Ok(PlanDecision::Conflict);
+                    };
+                    if authorized.stream.is_some()
+                        || existing.catalog_revision != intent.catalog_revision
+                        || !append
+                            .matches(&existing, proof, next_metadata_location, *format_version)
+                            .map_err(err)?
+                    {
+                        return Ok(PlanDecision::Conflict);
+                    }
+                    Some(Box::new(append.head.clone()))
+                }
+                _ => return Ok(PlanDecision::Conflict),
+            };
             // Recheck after receipt replay, in the same snapshot as the head CAS.
             // Neither an earlier empty SQL listing nor ALTER conveys a gate proof.
             if permit.is_none() && !selected.has_no_quality_rules(&intent.tenant, *table_uuid)? {
@@ -564,6 +611,7 @@ pub(super) fn plan(
             let record = ManagedIcebergTable {
                 catalog_revision: intent.catalog_revision,
                 metadata_location: next_metadata_location.clone(),
+                generated,
                 previous_metadata_location: Some(existing.metadata_location.clone()),
                 format_version: *format_version,
                 head_revision: next_revision,

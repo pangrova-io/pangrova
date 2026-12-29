@@ -31,7 +31,7 @@ class QueryJournalLiveReadCheckpointIntegrationTest {
         Flyway.configure().dataSource(db).locations("classpath:db/migration").load().migrate();
         var anchors = new JdbcExecutionAnchorStore(db);
         var ttl = Duration.ofMinutes(1);
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 50_000))) {
             var lifecycle = new QueryJournalLifecycle(journal);
             lifecycle.setOwner("coordinator");
             var unqualified = anchors.tryAcquire("ordinary", "coordinator", "original-incarnation", ttl).orElseThrow();

@@ -476,7 +476,7 @@ final class IcebergRetainedCompactionWorkerFixture {
                 owner.getOwnerId()), issuance.queryId(), issuance.taskId(), issuance.workerId(), "FINISHED", 0,
                 terminal.reportSequence(), null,
                 new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(), owner.getFencingToken(), output));
-        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 50_000))) {
             journal.appendTaskEventSync(event);
             journal.retainJoinedTaskDrain(issuance.queryId(), issuance.taskId(), owner.getOwnerIncarnation(),
                     owner.getFencingToken(), Sha256Digests.sha256Hex(attempt.toByteArray()), compact);

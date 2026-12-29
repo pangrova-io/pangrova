@@ -16,7 +16,7 @@ mod scopes;
 mod table_read;
 pub use read_members::{IcebergReadMember, IcebergReadRole};
 pub use scopes::ScopePrivileges;
-pub use table_read::{IcebergReadPolicy, ReadColumn};
+pub use table_read::{GeneratedWritePolicy, IcebergReadPolicy, ReadColumn};
 
 pub const FEATURE_SOURCE_PUBLICATION: u64 = 256;
 pub const MAX_ACL_CELL_BYTES: usize = 1024 * 1024;
@@ -432,6 +432,7 @@ pub enum AclCell {
     },
     AuthorizationRevision(u64),
     IcebergRead(Box<IcebergReadPolicy>),
+    GeneratedWrite(Box<GeneratedWritePolicy>),
 }
 impl AclCell {
     fn payload(&self) -> Result<Vec<u8>, CodecError> {
@@ -459,6 +460,10 @@ impl AclCell {
             Self::RoleGrants(g) => {
                 p.push(4);
                 g.append(&mut p)?;
+            }
+            Self::GeneratedWrite(policy) => {
+                p.push(11);
+                policy.append(&mut p)?;
             }
             Self::IcebergRead(policy) => {
                 p.push(7);
@@ -582,6 +587,7 @@ impl AclCell {
                 record: privilege::PrivilegeRecord::read(&mut r)?,
             },
             6 => Self::AuthorizationRevision(r.u64()?),
+            11 => Self::GeneratedWrite(Box::new(GeneratedWritePolicy::read(&mut r)?)),
             7 => Self::IcebergRead(Box::new(IcebergReadPolicy::read(&mut r)?)),
             5 => {
                 let parent = r.u64()?;
@@ -619,6 +625,10 @@ impl AclCell {
                 ..
             } => AclIdentity::PrivilegeRecord(tenant.clone(), principal.clone(), request.clone()),
             Self::AuthorizationRevision(_) => AclIdentity::AuthorizationRevision,
+            Self::GeneratedWrite(policy) => AclIdentity::GeneratedWrite(
+                policy.table.clone(),
+                policy.catalog_incarnation.clone(),
+            ),
             Self::IcebergRead(policy) => AclIdentity::IcebergRead(
                 policy.table.tenant.clone(),
                 policy.table_uuid,
@@ -640,6 +650,7 @@ pub enum AclIdentity {
     PrivilegeRecord(String, String, String),
     AuthorizationRevision,
     IcebergRead(String, [u8; 16], String),
+    GeneratedWrite(TableIdentity, String),
 }
 /// Shared exact prefix for every ACL cell in the selected source generation.
 /// No caller may scan another scope through this helper.
@@ -808,6 +819,11 @@ impl AclIdentity {
                 }
             }
             Self::AuthorizationRevision => identity.push(6),
+            Self::GeneratedWrite(table, incarnation) => {
+                identity.push(11);
+                table.append(&mut identity)?;
+                string(&mut identity, incarnation)?;
+            }
             Self::IcebergRead(tenant, uuid, principal) => {
                 if *uuid == [0; 16] || tenant == "*" || principal == "*" {
                     return Err(CodecError::Inconsistent);

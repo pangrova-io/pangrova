@@ -1651,6 +1651,9 @@ impl RelativeValue {
                 _ => C::SourceScopeRecord,
             },
             Self::ExecutionOwner(r) => match &r.value {
+                ExecutionRelativeValue::Leadership(purpose, _) if purpose.table().is_some() => {
+                    C::ExecutionOwned
+                }
                 ExecutionRelativeValue::Leadership(..) => C::ExecutionLeadership,
                 ExecutionRelativeValue::Budget(_) => C::ExecutionBudget,
                 _ => C::ExecutionOwned,
@@ -2179,6 +2182,7 @@ mod tests {
             task_window_slots: 0,
             task_window_credits: 0,
             released_task_records: 0,
+            table_terms: 0,
             max_anchors: 2,
             max_protections: 2,
             max_windows: 2,

@@ -509,6 +509,34 @@ final class TaskWindowRecoveryTest {
     }
 
     @Test
+    void compactionGroupRejectsAnotherExecutionOrSubstitutedAttemptBeforeAnyCall() throws Exception {
+        try (var f = new Fixture()) {
+            var run = java.util.UUID.fromString("02020202-0202-0202-0202-020202020202");
+            var table = java.util.UUID.fromString("01010101-0101-0101-0101-010101010101");
+            var key = new CompactionWindow(table, run, 7, 3, 4);
+            var encoded = ByteString.copyFromUtf8("table-compaction/v1\0").concat(ByteString.copyFrom(
+                    java.util.HexFormat.of().parseHex("01".repeat(16) + "02".repeat(16)
+                            + "000000000000000700000000000000030000000000000004")));
+            assertEquals(encoded, key.id());
+            var draft = f.open().toBuilder().setExecutionId(run.toString()).setWindowId(key.id());
+            draft.getOpenBuilder().setSlotCount(1).setExpectedSlots(1).setReservedCredits(1)
+                    .getOwnerFenceBuilder().setExecutionId(run.toString());
+            var request = draft.build();
+            assertEquals(key.id(), f.recovery.begin(request).original().getWindowId());
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.begin(
+                    request.toBuilder().setExecutionId(table.toString()).build()));
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.begin(
+                    request.toBuilder().setWindowAttemptNumber(2).build()));
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.begin(
+                    request.toBuilder().setWindowId(encoded.substring(0, encoded.size() - 1)).build()));
+            var dispatch = f.dispatch().toBuilder().setExecutionId(run.toString()).setWindowId(key.id());
+            dispatch.getDispatchBuilder().getOwnerFenceBuilder().setExecutionId(run.toString());
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.dispatch(dispatch.build()));
+            assertEquals(0, f.service.mutations.get());
+        }
+    }
+
+    @Test
     void openAndReserveFreezeTheOriginalBeforeTheOnlySubmission() throws Exception {
         try (var f = new Fixture()) {
             for (var draft : new TaskWindowMutationRequest[] {f.open(), f.reserve()}) {

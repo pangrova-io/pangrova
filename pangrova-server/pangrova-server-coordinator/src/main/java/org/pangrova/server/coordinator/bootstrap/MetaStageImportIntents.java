@@ -1,6 +1,11 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.exception.FileStorageException;
+import org.pangrova.metastore.client.StageImportAuthorityClient.Head;
+import org.pangrova.metastore.client.StageImportAuthorityClient.Owner;
+import org.pangrova.metastore.client.StageImportAuthorityClient.Page;
+import org.pangrova.metastore.client.StageImportAuthorityClient.Step;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.Found;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.Missing;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.Refused;
@@ -54,15 +59,50 @@ final class MetaStageImportIntents implements StageImportIntents {
     public Job cancel(UUID id, String tenant, UserIdentity identity) {
         requireActor(identity, tenant, identity.principal());
         var row = current(id, tenant, identity.principal()).orElseThrow(MetaStageImportIntents::denied);
-        if (row.stored().cancelRequested()) return row.job();
+        if (row.stored().cancelRequested() || row.stored().aborted()) return row.job();
         var outcome = MetaFileRegistryCall.invoke(runtime, "cancel Stage import",
                 (client, actor, deadline, workflow) -> client.stageImports().cancel(
                         actor, row.stored(), deadline, workflow));
         if (outcome instanceof Refused<Long> refused) throw refusal(refused.reason());
-        return request(row.job().submission(), true);
+        return MetaStageImportProgress.job(row.job().submission(), row.stored(), true);
     }
 
-    private record Request(Stored stored, Job job) {}
+    record Request(Stored stored, Job job) {}
+
+    private static Owner owner(UUID id, ExecutionAnchor anchor) {
+        if (!anchor.executionId().equals("stage-import:" + id)) throw denied();
+        return new Owner(anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken());
+    }
+
+    Request owned(UUID id, ExecutionAnchor anchor) {
+        var owner = owner(id, anchor);
+        var selected = MetaFileRegistryCall.invoke(runtime, "read owned Stage import",
+                (client, actor, deadline, workflow) -> client.stageImports().owned(
+                        id, actor, owner, deadline, workflow));
+        if (selected instanceof Rejected<Stored> rejected) throw refusal(rejected.reason());
+        if (!(selected instanceof Found<Stored> found)) throw denied();
+        var row = found.value();
+        var original = MetaStageImportSubmission.decode(row.original());
+        if (!original.importId().equals(id)) throw denied();
+        return new Request(row, MetaStageImportProgress.job(original, row, row.cancelRequested()));
+    }
+
+    void advance(Request row, ExecutionAnchor anchor, Step step, Head head) {
+        var owner = owner(row.job().submission().importId(), anchor);
+        var changed = MetaFileRegistryCall.invoke(runtime, "advance Stage import",
+                (client, actor, deadline, workflow) -> client.stageImports().advance(
+                        actor, owner, row.stored(), step, head, deadline, workflow));
+        if (changed instanceof Refused<Long> refused) throw refusal(refused.reason());
+    }
+
+    Page pending(boolean exact, long after, int limit) {
+        var selected = MetaFileRegistryCall.invoke(runtime, "select Stage imports",
+                (client, actor, deadline, workflow) -> client.stageImports().runnable(
+                        exact, after, limit, deadline, workflow));
+        if (selected instanceof Rejected<Page> rejected) throw refusal(rejected.reason());
+        if (!(selected instanceof Found<Page> found)) throw denied();
+        return found.value();
+    }
 
     private Optional<Request> current(UUID id, String tenant, String principal) {
         var selected = MetaFileRegistryCall.invoke(runtime, "read Stage import",
@@ -74,7 +114,7 @@ final class MetaStageImportIntents implements StageImportIntents {
         var original = MetaStageImportSubmission.decode(row.original());
         if (!original.importId().equals(id) || !original.tenantId().equals(tenant)
                 || !original.principal().equals(principal)) throw denied();
-        return Optional.of(new Request(row, request(original, row.cancelRequested())));
+        return Optional.of(new Request(row, MetaStageImportProgress.job(original, row, row.cancelRequested())));
     }
 
     private static Job request(Submission original, boolean cancelled) {

@@ -292,7 +292,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
         var tracker = new CoordinatorTaskTracker();
         var completions = new CdcTaskCompletionRegistry(tracker);
         var validator = new CanonicalTaskReportValidator();
-        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 100));
+        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig(50, 20, 100));
                 var backend = new CdcWorkerTaskBackend(provider,
                         new CdcWorkerTaskOptions("kafka".equals(stream.sourceProvider()) ? 1 : 10,
                                 Duration.ofMillis(250), Duration.ofSeconds(30)))) {

@@ -25,8 +25,6 @@ import static org.pangrova.common.lifecycle.ResourceCloser.present;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
-import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
-import javax.sql.DataSource;
 
 /**
  * Encapsulates the Coordinator shutdown sequence and dead-worker handling.
@@ -44,7 +42,7 @@ final class CoordinatorShutdownSequence {
                     org.pangrova.protocol.catalog.PaimonCatalogFormat> paimonFormatLease,
             PluginConnectorHandleFactory connectorHandleFactory,
             org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority executionAuthority,
-            DataSource metadataDataSource, SecurityBootstrap security, ObservabilityBootstrap observability,
+            SecurityBootstrap security, ObservabilityBootstrap observability,
             CoordinatorMetaRuntime metaRuntime, ObjectStoreAccessorProvider catalogConfig,
             ObjectStoreAccessorProvider sourceFrames, ObjectStoreAccessorProvider queryJournal) {}
 
@@ -121,8 +119,6 @@ final class CoordinatorShutdownSequence {
                 org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority::close));
         ResourceCloser.closeAll(primary,
                 () -> closeMetaOwners(lifecycle, owners),
-                () -> lifecycle.step("datasource",
-                        present(owners.metadataDataSource(), CoordinatorShutdownSequence::closeDataSource)),
                 () -> lifecycle.step("security", present(owners.security(), SecurityBootstrap::shutdown)),
                 () -> lifecycle.step("observability",
                         present(owners.observability(), ObservabilityBootstrap::shutdown)));
@@ -231,25 +227,6 @@ final class CoordinatorShutdownSequence {
         if (cleanup == null) return;
         cleanup.close();
         LOG.info("event=phase_closed phase=branch_ttl_cleanup");
-    }
-
-    static void closeMetadata(MetadataBootstrap bootstrap,
-                               PluginConnectorHandleFactory factory,
-                               DataSource dataSource) {
-        if (bootstrap != null) {
-            bootstrap.shutdown();
-        }
-        if (factory != null) {
-            factory.shutdown();
-        }
-        closeDataSource(dataSource);
-        LOG.info("Phase: metadata — closed");
-    }
-
-    static void closeDataSource(DataSource dataSource) {
-        if (dataSource != null) {
-            PooledDataSourceFactory.close(dataSource);
-        }
     }
 
     static void closeObservability(TelemetryInitializer initializer) {

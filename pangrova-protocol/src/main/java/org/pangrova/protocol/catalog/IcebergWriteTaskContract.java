@@ -55,6 +55,10 @@ public final class IcebergWriteTaskContract {
         if (!approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)
                 || approval.size() > SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES
                 || approval.size() <= PREFIX_BYTES + 6 * Long.BYTES + 2 * 32) throw denied();
+        return parse(task, approval);
+    }
+
+    private static Target parse(TaskRequest task, ByteString approval) {
         var bytes = approval.asReadOnlyByteBuffer();
         bytes.position(PREFIX_BYTES);
         var write = task.getExecutionOptions().getWrite();
@@ -75,7 +79,7 @@ public final class IcebergWriteTaskContract {
         // by the verified approval, including the canonical request and this exact output.
         digest(bytes);
         var security = task.getSecurity();
-        if (snapshot <= 0 || authorization <= 0 || head <= 0 || uuid.equals(new UUID(0, 0))
+        if (snapshot <= 0 && snapshot != -1 || authorization <= 0 || head <= 0 || uuid.equals(new UUID(0, 0))
                 || revision != deployment.getCatalogRevision() || !catalog.equals(deployment.getCatalogName())
                 || !incarnation.equals(deployment.getCatalogIncarnationId())
                 || !String.join(".", catalog, schema, table).equals(write.getTargetTable())

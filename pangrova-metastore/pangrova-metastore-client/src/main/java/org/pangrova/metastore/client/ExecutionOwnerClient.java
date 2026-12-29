@@ -66,9 +66,17 @@ public final class ExecutionOwnerClient {
     private final MetaRoute route;
     private final CoordinatorProcessFence owner;
     private final int maxAnchors;
+
     // Each leadership purpose owns a distinct pending slot, independent of anchor renewals.
-    private final Map<LeadershipPurpose, ExecutionOwnerOperation> pendingTerms =
-            new java.util.EnumMap<>(LeadershipPurpose.class);
+    private record TermKey(LeadershipPurpose purpose, ByteString tableId) {
+        static TermKey of(ExecutionOwnerOperation operation) {
+            var request = operation.original();
+            return new TermKey(ExecutionOwnerIntentCodec.purpose(request),
+                    ExecutionOwnerIntentCodec.target(request).getTableId());
+        }
+    }
+
+    private final Map<TermKey, ExecutionOwnerOperation> pendingTerms = new HashMap<>();
     private ExecutionOwnerOperation pendingQuality;
     private final Map<String, ExecutionOwnerOperation> pending = new HashMap<>();
 
@@ -149,20 +157,33 @@ public final class ExecutionOwnerClient {
     /** An expired or released term remains visible. An absent result is distinct from unavailable. */
     public ReadLeadershipTermResponse readLeadershipTerm(LeadershipPurpose purpose, Instant deadline) {
         ExecutionOwnerIntentCodec.requirePurpose(purpose);
-        var request = ReadLeadershipTermRequest.newBuilder().setPurpose(purpose)
+        require(purpose != LeadershipPurpose.TABLE_MAINTENANCE, "Table maintenance requires a stable table ID");
+        return readTerm(purpose, ByteString.EMPTY, deadline);
+    }
+
+    public ReadLeadershipTermResponse readTableTerm(ByteString tableId, Instant deadline) {
+        tableId = MetaWireCodec.snapshot(tableId);
+        ExecutionOwnerIntentCodec.requireUuid(tableId);
+        return readTerm(LeadershipPurpose.TABLE_MAINTENANCE, tableId, deadline);
+    }
+
+    private ReadLeadershipTermResponse readTerm(LeadershipPurpose purpose, ByteString tableId, Instant deadline) {
+        var request = ReadLeadershipTermRequest.newBuilder().setPurpose(purpose).setTableId(tableId)
                 .setRoute(MetaWireCodec.encodeRoute(route))
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline.truncatedTo(ChronoUnit.MICROS))).build();
         return unary(READ_TERM, request, MetaWireCodec.decodeInstant(request.getAbsoluteDeadline()), response -> {
             switch (response.getResultCase()) {
                 case OBSERVATION -> {
                     var cut = response.getObservation();
-                    require(cut.getPurpose() == purpose && cut.getRoute().equals(request.getRoute())
+                    require(cut.getPurpose() == purpose && tableId.equals(cut.getTableId())
+                            && cut.getRoute().equals(request.getRoute())
                             && cut.hasObservedAt() && cut.hasApplied(),
                             "Wrong leadership observation");
                     requireApplied(cut.getApplied());
                     Instant observed = requireObserved(cut.getObservedAt(), request.getAbsoluteDeadline());
                     if (cut.hasTerm()) {
                         var acquired = requireTerm(cut.getTerm(), cut.getApplied().getIndex(), purpose);
+                        require(tableId.equals(cut.getTerm().getTable().getTableId()), "Changed leadership table");
                         require(!acquired.isAfter(observed), "Leadership acquired after observed cut");
                     } else {
                         require(cut.hasMissing(), "Missing leadership observation outcome");
@@ -176,6 +197,7 @@ public final class ExecutionOwnerClient {
 
     private static Instant requireTerm(LeadershipTerm term, long applied, LeadershipPurpose purpose) {
         require(term.getPurpose() == purpose, "Changed leadership purpose");
+        ExecutionOwnerIntentCodec.requireTarget(purpose, term.hasTable(), term.getTable());
         require(term.hasHolder() && term.hasEpoch() && term.getEpoch() > 0
                 && Long.compareUnsigned(term.getEpoch(), applied) <= 0
                 && term.hasAcquiredAt() && term.hasExpiresAt() && term.hasReleased(), "Incomplete leadership term");
@@ -211,8 +233,12 @@ public final class ExecutionOwnerClient {
             return;
         }
         if (operation.isLeadership()) {
-            var purpose = ExecutionOwnerIntentCodec.purpose(operation.original());
-            if (pendingTerms.putIfAbsent(purpose, operation) != null) {
+            var key = TermKey.of(operation);
+            if (!key.tableId().isEmpty()
+                    && pendingTerms.keySet().stream().filter(k -> !k.tableId().isEmpty()).count() >= maxAnchors) {
+                throw new IllegalStateException("Too many unresolved table terms");
+            }
+            if (pendingTerms.putIfAbsent(key, operation) != null) {
                 throw new IllegalStateException("Original leadership term still unresolved");
             }
             return;
@@ -243,7 +269,7 @@ public final class ExecutionOwnerClient {
             return;
         }
         if (operation.isLeadership()) {
-            if (!pendingTerms.remove(ExecutionOwnerIntentCodec.purpose(operation.original()), operation)) {
+            if (!pendingTerms.remove(TermKey.of(operation), operation)) {
                 throw new IllegalStateException("Different original leadership operation");
             }
             return;
@@ -352,6 +378,7 @@ public final class ExecutionOwnerClient {
             ExecutionOwnerMutationReceipt receipt) {
         require(receipt.hasLeadership(), "Missing exact leadership receipt");
         var term = receipt.getLeadership();
+        require(ExecutionOwnerIntentCodec.target(original).equals(term.getTable()), "Wrong original table attempt");
         Instant acquired = requireTerm(term, receipt.getAppliedRevision(), ExecutionOwnerIntentCodec.purpose(original));
         require(acquired.isBefore(MetaWireCodec.decodeInstant(original.getAbsoluteDeadline())),
                 "Leadership acquired after original deadline");

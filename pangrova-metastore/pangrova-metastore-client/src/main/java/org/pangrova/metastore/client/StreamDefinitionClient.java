@@ -80,6 +80,10 @@ public final class StreamDefinitionClient extends SourceObjectTransfer<StreamDef
                              Optional<org.pangrova.protocol.meta.v1.StreamEnrollment> enrollment,
                              Optional<org.pangrova.protocol.meta.v1.StreamCommitProgress> progress) {}
 
+    public RealtimeEventSlotClient eventSlots() {
+        return new RealtimeEventSlotClient(channel, route);
+    }
+
     public StreamCheckpointClient checkpoints() {
         return new StreamCheckpointClient(channel, route);
     }

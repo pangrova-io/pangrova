@@ -64,15 +64,24 @@ public final class IcebergInputReader {
         }
     }
 
-    public record Snapshot(long headRevision, long snapshotId, String headSha256) {
+    /** Only the verified empty INSERT parent uses the SDK's -1 sentinel. It is absent on the wire. */
+    public record Snapshot(long headRevision, long snapshotId, String headSha256, Optional<String> writePolicy) {
+        public Snapshot(long headRevision, long snapshotId, String headSha256) {
+            this(headRevision, snapshotId, headSha256, Optional.empty());
+        }
         public Snapshot {
             digestBytes(headSha256);
-            if (headRevision <= 0 || snapshotId <= 0) throw new IllegalArgumentException("Invalid snapshot");
+            writePolicy.ifPresent(SourceCatalogIntentCodec::digestBytes);
+            if (headRevision <= 0 || snapshotId <= 0 && (snapshotId != -1 || writePolicy.isEmpty())) {
+                throw new IllegalArgumentException("Invalid snapshot");
+            }
         }
 
         IcebergInputSnapshot wire() {
-            return IcebergInputSnapshot.newBuilder().setHeadRevision(headRevision).setSnapshotId(snapshotId)
-                    .setHeadSha256(ByteString.copyFrom(digestBytes(headSha256))).build();
+            var wire = IcebergInputSnapshot.newBuilder().setHeadRevision(headRevision)
+                    .setHeadSha256(ByteString.copyFrom(digestBytes(headSha256)));
+            if (snapshotId > 0) wire.setSnapshotId(snapshotId);
+            return wire.build();
         }
     }
 
@@ -125,13 +134,34 @@ public final class IcebergInputReader {
         public Input {
             columns = List.copyOf(columns);
             members = List.copyOf(members);
+            if (snapshot.writePolicy().isPresent() && (signedRosterSha256.isPresent()
+                    || membershipSha256.isPresent() || !members.isEmpty())) {
+                throw new IllegalArgumentException("A generated write cannot also claim a scan roster");
+            }
+        }
+
+        public Optional<String> writeProof() {
+            return snapshot.writePolicy().or(() -> signedRosterSha256);
         }
     }
 
     /** Read the current declaration or recheck the exact snapshot using the original deadline. */
     public Result read(Target target, Optional<UUID> uuid, Optional<Snapshot> snapshot, Optional<Child> child,
             Instant deadline, MetaCallDeadline workflow) {
+        return read(target, uuid, snapshot, child, deadline, workflow, false);
+    }
+
+    public Result writeParent(Target target, Optional<UUID> uuid, Optional<Snapshot> snapshot,
+            Instant deadline, MetaCallDeadline workflow) {
+        return read(target, uuid, snapshot, Optional.empty(), deadline, workflow, true);
+    }
+
+    private Result read(Target target, Optional<UUID> uuid, Optional<Snapshot> snapshot, Optional<Child> child,
+            Instant deadline, MetaCallDeadline workflow, boolean write) {
         workflow.limit(deadline);
+        if (!write && snapshot.flatMap(Snapshot::writePolicy).isPresent()) {
+            throw new IllegalArgumentException("A generated write parent cannot select data");
+        }
         var request = ReadIcebergInputRequest.newBuilder().setRoute(route).setTenant(target.tenant())
                 .setPrincipal(target.principal()).setAuthorizationRevision(target.authorizationRevision())
                 .setCatalog(target.catalog()).setCatalogIncarnation(target.incarnation())
@@ -143,7 +173,9 @@ public final class IcebergInputReader {
                     .putLong(value.getLeastSignificantBits()).array()));
         });
         snapshot.ifPresent(value -> request.setSnapshot(value.wire()));
-        if (child.isEmpty()) {
+        if (write) {
+            request.setWrite(IcebergMetadataSelection.getDefaultInstance());
+        } else if (child.isEmpty()) {
             request.setSelect(IcebergMetadataSelection.getDefaultInstance());
         } else {
             var owner = child.orElseThrow();
@@ -165,12 +197,7 @@ public final class IcebergInputReader {
     }
 
     static Input decode(ReadIcebergInputRequest request, IcebergInputObservation value, Instant deadline) {
-        if (!value.hasSelection() || !request.equals(value.getSelection()) || value.getTableUuid().size() != 16
-                || request.hasTableUuid() && !request.getTableUuid().equals(value.getTableUuid())
-                || !value.hasSnapshot() || request.hasSnapshot() && !request.getSnapshot().equals(value.getSnapshot())
-                || value.getColumnsCount() == 0 || value.getColumnsCount() > MAX_COLUMNS) {
-            throw invalid("Changed Iceberg selection");
-        }
+        requireSelection(request, value);
         var observed = ReadObservationChecks.requireReadCut(request.getRoute(), value.getRoute(),
                 value.getApplied(), value.getObservedAt(), deadline);
         var expires = ReadObservationChecks.requireExpiry(observed, value.getObservationExpiresAt(), deadline,
@@ -178,18 +205,19 @@ public final class IcebergInputReader {
         var bytes = value.getTableUuid().asReadOnlyByteBuffer();
         var uuid = new UUID(bytes.getLong(), bytes.getLong());
         if (uuid.equals(new UUID(0, 0))) throw invalid("Missing Iceberg table UUID");
-        var header = value.getSnapshot();
         try {
-            var snapshot = new Snapshot(header.getHeadRevision(), header.getSnapshotId(), hex(header.getHeadSha256()));
+            var snapshot = snapshot(request, value);
             var metadata = ImmutableRootRefCodec.decodeObject(value.getCanonicalMetadataRef().toByteArray(),
                     Long.MAX_VALUE);
             digestBytes(metadata.contentSha256());
             var fields = columns(value);
+            if (snapshot.writePolicy().isPresent()) requireGeneratedFields(value, metadata.revision(), fields);
             var table = new Table(request.getSchema(), request.getTable(), uuid.toString(), value.getTableLocation(),
                     value.getMetadataLocation(), value.hasPreviousMetadataLocation()
                             ? value.getPreviousMetadataLocation() : null,
                     value.getFormatVersion(), snapshot.headRevision());
-            var membership = membership(value, metadata.contentSha256());
+            var membership = snapshot.writePolicy().isPresent()
+                    ? Optional.<String>empty() : membership(value, metadata.contentSha256());
             var members = IcebergReadRoster.decode(value, uuid,
                     new TransferObject(metadata.revision(), metadata.contentSha256()));
             var roster = members.isEmpty() ? Optional.<String>empty() : Optional.of(hex(value.getSignedRosterSha256()));
@@ -198,6 +226,40 @@ public final class IcebergInputReader {
                     value.getColumnTagRevision(), expires);
         } catch (IOException | IllegalArgumentException malformed) {
             throw invalid("Invalid Iceberg input metadata or policy");
+        }
+    }
+
+    private static void requireSelection(ReadIcebergInputRequest request, IcebergInputObservation value) {
+        if (!value.hasSelection() || !request.equals(value.getSelection()) || value.getTableUuid().size() != 16
+                || request.hasTableUuid() && !request.getTableUuid().equals(value.getTableUuid())
+                || !value.hasSnapshot() || request.hasSnapshot() && !request.getSnapshot().equals(value.getSnapshot())
+                || value.getColumnsCount() == 0 || value.getColumnsCount() > MAX_COLUMNS) {
+            throw invalid("Changed Iceberg selection");
+        }
+    }
+
+    private static Snapshot snapshot(ReadIcebergInputRequest request, IcebergInputObservation value) {
+        var header = value.getSnapshot();
+        var policy = value.hasGeneratedWriteSha256() ? Optional.of(hex(value.getGeneratedWriteSha256()))
+                : Optional.<String>empty();
+        if (policy.isPresent() && (!request.hasWrite() || value.hasRowFilter()
+                || value.hasSignedRosterSha256() || value.getMembersCount() != 0
+                || header.hasSnapshotId() != value.hasPreviousMetadataLocation()
+                || header.hasSnapshotId() && header.getSnapshotId() <= 0)) {
+            throw invalid("Mixed or incomplete generated write evidence");
+        }
+        return new Snapshot(header.getHeadRevision(), header.hasSnapshotId() ? header.getSnapshotId() : -1,
+                hex(header.getHeadSha256()), policy);
+    }
+
+    private static void requireGeneratedFields(IcebergInputObservation value, ExactObjectRevision revision,
+            List<Column> fields) {
+        if (value.getFormatVersion() != 2
+                || fields.stream().anyMatch(field -> !field.readable() || field.requiresMask())
+                || !value.getMetadataLocation().startsWith(value.getTableLocation() + "/metadata/")
+                || !org.pangrova.common.file.StorageObjectScope.canonical("s3", value.getMetadataLocation())
+                        .getRawPath().equals("/" + revision.objectKey())) {
+            throw invalid("Invalid generated INSERT policy or metadata");
         }
     }
 

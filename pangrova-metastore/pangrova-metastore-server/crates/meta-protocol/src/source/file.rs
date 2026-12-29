@@ -1121,6 +1121,7 @@ pub enum FileRegistryQuery {
     },
     ListStorageProfiles,
     StageImport(Box<import::Query>),
+    StageWork(Box<import::Work>),
     ExternalRegistration(Box<crate::source::external::Query>),
     ExternalSnapshots {
         tenant: String,
@@ -1137,6 +1138,8 @@ pub enum FileRegistryObservation {
     StorageProfile(Option<StorageProfileState>),
     StorageProfiles(Vec<StorageProfileState>),
     StageImport(import::Observation),
+    StageWork(import::Page),
+    StageBase(Box<import::Capture>, u64),
     ExternalRegistration(Option<Box<crate::source::external::Observation>>),
     ExternalSnapshots(Vec<declaration::SnapshotRegistration>),
 }

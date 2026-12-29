@@ -8,6 +8,7 @@ mod catalog;
 mod codec;
 mod command;
 mod embedding;
+mod event_slot;
 mod file;
 mod iceberg_input;
 mod indexing;
@@ -124,6 +125,14 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
         let (certificate, _permit) = self.admit(&request)?;
         embedding::read(self, certificate, request.into_inner()).await
     }
+    async fn read_realtime_event_slot(
+        &self,
+        request: Request<wire::ReadRealtimeEventSlotRequest>,
+    ) -> Result<Response<wire::ReadRealtimeEventSlotResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        event_slot::read(self, certificate, request.into_inner()).await
+    }
+
     async fn read_running_streams(
         &self,
         request: Request<wire::ReadRunningStreamsRequest>,

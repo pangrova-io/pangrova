@@ -183,7 +183,7 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
         boolean present() { return !formats.isEmpty(); }
 
         void requireDeployment(CoordinatorBootstrapConfig config) {
-            if (present() && (!config.role().isQuery() || !config.metadataEnabled() || !config.securityEnabled()
+            if (present() && (!config.role().isQuery() || !config.tenantEnabled() || !config.securityEnabled()
                     || config.securityConfig() == null || !config.securityConfig().authenticatesClients()
                     || config.core().pluginDirectory().isEmpty())) {
                 throw new IllegalStateException(

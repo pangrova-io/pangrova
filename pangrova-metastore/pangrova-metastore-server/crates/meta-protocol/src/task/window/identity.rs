@@ -2,6 +2,7 @@
 use super::codec::bound_text;
 use crate::codec::{CodecError, Cursor};
 use crate::command::{framed, opaque, read_frame, MetaScopeRoute};
+use crate::execution::owner::LeadershipPurpose;
 use crate::root::directory::EXECUTION_OWNER_SCOPE;
 use crate::state::{execution_owner_scope, AnchorState};
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,38 @@ pub struct TaskWindowIdentity {
     pub attempt_number: u32,
 }
 impl TaskWindowIdentity {
+    /// A compaction group uses its original run as both execution and lease holder.
+    /// Page and group are part of the key; a successor never issues another group.
+    pub fn compaction_term(&self) -> Result<Option<(LeadershipPurpose, i64)>, CodecError> {
+        let Some(raw) = self.window_id.strip_prefix(b"table-compaction/v1\0") else {
+            return Ok(None);
+        };
+        let mut c = Cursor::new(raw);
+        let table_id = c.take(16)?.try_into().map_err(|_| CodecError::Bounds)?;
+        let attempt_id: [u8; 16] = c.take(16)?.try_into().map_err(|_| CodecError::Bounds)?;
+        let epoch = i64::try_from(c.u64()?).map_err(|_| CodecError::Bounds)?;
+        let _page = i64::try_from(c.u64()?).map_err(|_| CodecError::Bounds)?;
+        let _group = i64::try_from(c.u64()?).map_err(|_| CodecError::Bounds)?;
+        c.finish()?;
+        if table_id == [0; 16]
+            || attempt_id == [0; 16]
+            || epoch == 0
+            || self.attempt_number != 1
+            || !crate::command::canonical_uuid(&self.execution_id)
+            || meta_common::hex::encode_lower(&attempt_id) != self.execution_id.replace('-', "")
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(Some((
+            LeadershipPurpose::TableMaintenance {
+                table_id,
+                attempt_id,
+            },
+            epoch,
+        )))
+    }
     pub fn validate(&self) -> Result<(), CodecError> {
+        self.compaction_term()?;
         if execution_owner_scope(&self.execution_id)? != EXECUTION_OWNER_SCOPE {
             return Err(CodecError::Inconsistent);
         }
@@ -170,5 +202,47 @@ impl TaskWindowScopeFence {
         };
         value.validate()?;
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compaction_group_requires_the_original_run_and_term() {
+        let mut key = b"table-compaction/v1\0".to_vec();
+        key.extend([1; 16]);
+        key.extend([2; 16]);
+        for number in [7i64, 3, 4] {
+            key.extend(number.to_be_bytes());
+        }
+        let id = TaskWindowIdentity {
+            execution_id: "02020202-0202-0202-0202-020202020202".into(),
+            window_id: key,
+            attempt_number: 1,
+        };
+        let expected = LeadershipPurpose::TableMaintenance {
+            table_id: [1; 16],
+            attempt_id: [2; 16],
+        };
+        assert_eq!(id.compaction_term().unwrap(), Some((expected, 7)));
+        id.validate().unwrap();
+        let mut changed = id.clone();
+        changed.execution_id = "03030303-0303-0303-0303-030303030303".into();
+        assert!(changed.validate().is_err());
+        let mut changed = id.clone();
+        changed.window_id.push(0);
+        assert!(changed.validate().is_err());
+        let mut changed = id.clone();
+        changed.attempt_number = 2;
+        assert!(changed.validate().is_err());
+        let mut changed = id.clone();
+        let start = changed.window_id.len() - 24;
+        changed.window_id[start..start + 8].fill(0);
+        assert!(changed.validate().is_err());
+        let mut changed = id;
+        changed.window_id[start + 8] = 0x80;
+        assert!(changed.validate().is_err());
     }
 }

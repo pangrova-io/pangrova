@@ -8,6 +8,7 @@ use crate::{
     storage::{CodecError, Cursor},
 };
 
+pub mod slot;
 const MAX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DATA_BYTES: u64 = 64 * 1024 * 1024;
 

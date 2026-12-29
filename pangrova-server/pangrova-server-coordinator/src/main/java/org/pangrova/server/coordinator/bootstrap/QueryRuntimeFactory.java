@@ -98,7 +98,6 @@ final class QueryRuntimeFactory {
                     auditEmitter, null,
                     dependencies.moduleBootstrap().getLineageEmitter(),
                     queryDispatcher, org.pangrova.query.event.QueryEventDispatcher.of(),
-                    stateJournal.commitsLineageFacts(),
                     dependencies.operatorStats());
             QueryJournalLifecyclePort journal = org.pangrova.coordinator.query.QueryManagerCollaborators
                     .journal(stateJournal, audit);

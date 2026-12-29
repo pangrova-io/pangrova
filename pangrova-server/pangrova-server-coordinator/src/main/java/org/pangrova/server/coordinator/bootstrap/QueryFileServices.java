@@ -1,9 +1,9 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.file.api.authority.FileSpaceAuthority;
-import org.pangrova.persistence.file.api.importing.StageImportIntents;
 import org.pangrova.persistence.file.api.profile.StorageProfileRegistry;
 import org.pangrova.persistence.file.api.space.FileSpaceRegistry;
+import org.pangrova.persistence.workflow.api.file.StageImportDestinationBaseReader;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
 
@@ -14,7 +14,7 @@ final class QueryFileServices {
     private final MetaFileSpaceRegistry spaces;
     private final MetaStorageProfileRegistry profiles;
     private final CoordinatorMetaFileAuthority subjects;
-    private final StageImportIntents requests;
+    private final MetaStageImportIntents requests;
 
     private QueryFileServices(CoordinatorMetaRuntime meta) {
         spaces = new MetaFileSpaceRegistry(meta);
@@ -35,7 +35,11 @@ final class QueryFileServices {
         return profiles;
     }
 
-    StageImportIntents stageImports() {
+    StageImportDestinationBaseReader stageBases() {
+        return subjects::currentStageBase;
+    }
+
+    MetaStageImportIntents stageImports() {
         return requests;
     }
 

@@ -185,6 +185,15 @@ rows. A merged S3 base (version 3) also requires one exact data object. A blob
 extent pack or an imported table alone cannot establish an event base. These
 read constraints do not enable live event initialization or publication.
 
+A realtime fragment requires its original sealed CDC task, open external-write
+window, current Worker and matching maintenance term. The private file exchange
+reserves distinct fragments under each seal and charges their aggregate size
+against the original Worker grant. Only the direct response to a newly committed
+START can authorize a PUT. After a lost response the caller can resolve the
+original receipt and inspect the slot, but cannot send another PUT. The original
+actor can retain an exact, late provider ACK after execution expiry. An ACK
+does not establish independent readback, a terminal event or offset progress.
+
 ## 0. Product Positioning
 
 The Pangrova streaming module is a **declarative incremental data transformation** engine.

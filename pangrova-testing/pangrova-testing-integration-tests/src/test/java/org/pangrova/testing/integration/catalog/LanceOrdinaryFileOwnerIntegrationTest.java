@@ -673,7 +673,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
         var attempt = task.getAttempt();
         var owner = attempt.getExecutionOwner();
         String execution = attempt.getQueryOrJobId();
-        var config = new StateJournalConfig("JDBC", "", 50, 20, 24, 50000);
+        var config = new StateJournalConfig(50, 20, 50000);
         try (var journal = new JdbcQueryStateJournal(db, config)) {
             journal.appendTaskEventSync(new TaskStateEvent(JournalEventContext.create(System.currentTimeMillis(),
                     owner.getOwnerId()), execution, attempt.getTaskId(), original.worker().id(), "FINISHED", 1, 1,
@@ -1146,7 +1146,7 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
 
     private static void issue(DataSource db, ExecutionAnchor owner, Worker worker,
             LanceOrdinaryFileAuthority.Issued issued, FixtureActor actor) {
-        var config = new StateJournalConfig("JDBC", "", 50, 20, 24, 50000);
+        var config = new StateJournalConfig(50, 20, 50000);
         try (var journal = new JdbcQueryStateJournal(db, config)) {
             var acceptance = QueryAcceptance.pending(new QueryAcceptanceRequest(actor.principal(), Sha256Digests.sha256Hex(
                     owner.executionId().getBytes(java.nio.charset.StandardCharsets.UTF_8)), "b".repeat(64)), owner.executionId(), QueryAcceptance.DEFAULT_RETENTION_MS);

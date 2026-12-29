@@ -145,12 +145,12 @@ final class LiveJournalQualification {
             out.writeBytes("PANGROVA-META-ORIGINAL-ROOT-SCOPE-POLICY-V17\0");
             out.writeByte(3);
             // Kind 59 has feature bits RenewOwned, TaskWindow and QueryJournal.
-            // Provisioning starts with no live quota usage or retained task rows.
+            // Provisioning starts with no live quota usage, retained task rows or table terms.
             frame(out, envelope(59, 0, 1 | 512 | 1024, longs(execution.getMaxAnchors(),
                     execution.getMaxProtections(), execution.getMaxWindows(), execution.getMaxWindowsPerExecution(),
                     execution.getMaxBytes(), execution.getMaxLeaseMillis(), 0, 0, 0, 0, execution.getMaxJournalRecords(),
                     execution.getMaxJournalBytes(), journal.getMaximumEventBytes(), 0, 0, 0, execution.getMaxTaskWindows(),
-                    execution.getMaxTaskWindowSlots(), execution.getMaxTaskWindowCredits(), 0, 0, 0, 0)));
+                    execution.getMaxTaskWindowSlots(), execution.getMaxTaskWindowCredits(), 0, 0, 0, 0, 0)));
             policy(out, journal);
             frame(out, envelope(17, 0, 0, encode(data -> {
                 data.writeInt(receipt.getMaxRosterAnchors());

@@ -169,9 +169,10 @@ pub struct ExecutionOwnerBudget {
     pub task_window_credits: u64,
     /// Released roots and their actual slots remain readable after custody ends.
     pub released_task_records: u64,
+    pub table_terms: u64,
 }
 impl ExecutionOwnerBudget {
-    const PAYLOAD_BYTES: usize = 23 * 8;
+    const PAYLOAD_BYTES: usize = 24 * 8;
 
     pub fn validate(self) -> Result<(), CodecError> {
         if self.max_anchors == 0
@@ -186,7 +187,8 @@ impl ExecutionOwnerBudget {
             || self.windows > self.max_windows
             || self.bytes > self.max_bytes
             || self.protections < self.anchors
-            || (self.protections == 0) != (self.bytes == 0)
+            || self.table_terms > self.max_anchors
+            || (self.protections == 0 && self.table_terms == 0) != (self.bytes == 0)
             || self.windows > 0 && self.protections == 0
             || (self.max_task_windows == 0
                 || self.max_task_window_slots == 0
@@ -263,7 +265,33 @@ impl ExecutionOwnerBudget {
             self.task_windows,
             self.task_window_slots,
         );
-        reserved + u128::from(self.released_task_records) <= self.record_limit()
+        reserved + u128::from(self.table_terms) + u128::from(self.released_task_records)
+            <= self.record_limit()
+    }
+
+    /// Active table grants share the existing record and byte ceilings. Retiring a grant
+    /// frees its row, while its acquisition index remains below all future terms.
+    pub fn replace_table_term(
+        self,
+        old_bytes: u64,
+        new_bytes: u64,
+    ) -> Result<Option<Self>, CodecError> {
+        self.validate()?;
+        let mut next = self;
+        next.bytes = self
+            .bytes
+            .checked_sub(old_bytes)
+            .and_then(|v| v.checked_add(new_bytes))
+            .ok_or(CodecError::Bounds)?;
+        next.table_terms = self
+            .table_terms
+            .checked_sub(u64::from(old_bytes != 0))
+            .and_then(|v| v.checked_add(u64::from(new_bytes != 0)))
+            .ok_or(CodecError::Bounds)?;
+        if next.bytes > next.max_bytes || next.table_terms > next.max_anchors {
+            return Ok(None);
+        }
+        next.admit()
     }
 
     fn admit(self) -> Result<Option<Self>, CodecError> {
@@ -325,6 +353,7 @@ impl ExecutionOwnerBudget {
             self.task_window_slots,
             self.task_window_credits,
             self.released_task_records,
+            self.table_terms,
         ] {
             p.extend(v.to_be_bytes())
         }
@@ -371,6 +400,7 @@ impl ExecutionOwnerBudget {
             task_window_slots: c.u64()?,
             task_window_credits: c.u64()?,
             released_task_records: c.u64()?,
+            table_terms: c.u64()?,
         };
         c.finish()?;
         if features != (base | v.task_window_features()) {
@@ -1306,6 +1336,7 @@ impl ExecutionOwnerIntent {
                     return Err(bad());
                 }
                 p.push(purpose.action_tag(11));
+                purpose.append_target(p)?;
                 p.extend(lease_millis.to_be_bytes());
             }
             ExecutionAction::RenewLeadership {
@@ -1317,6 +1348,7 @@ impl ExecutionOwnerIntent {
                     return Err(bad());
                 }
                 p.push(purpose.action_tag(12));
+                purpose.append_target(p)?;
                 p.extend(epoch.to_be_bytes());
                 p.extend(lease_millis.to_be_bytes());
             }
@@ -1325,6 +1357,7 @@ impl ExecutionOwnerIntent {
                     return Err(bad());
                 }
                 p.push(purpose.action_tag(13));
+                purpose.append_target(p)?;
                 p.extend(epoch.to_be_bytes());
             }
             ExecutionAction::AcquireFresh { lease_millis } => {
@@ -1434,16 +1467,20 @@ impl ExecutionOwnerIntent {
                 maintenance_epoch: c.u64()? as i64,
                 after: ScheduledQualityCursor::read(c)?,
             },
-            tag @ (11 | 16) => ExecutionAction::AcquireLeadership {
-                purpose: if tag == 11 {
+            tag @ (11 | 16 | 19) => ExecutionAction::AcquireLeadership {
+                purpose: if tag == 19 {
+                    LeadershipPurpose::read_target(c)?
+                } else if tag == 11 {
                     LeadershipPurpose::MaintenanceControl
                 } else {
                     LeadershipPurpose::CoordinatorLeader
                 },
                 lease_millis: c.u64()? as i64,
             },
-            tag @ (12 | 17) => ExecutionAction::RenewLeadership {
-                purpose: if tag == 12 {
+            tag @ (12 | 17 | 20) => ExecutionAction::RenewLeadership {
+                purpose: if tag == 20 {
+                    LeadershipPurpose::read_target(c)?
+                } else if tag == 12 {
                     LeadershipPurpose::MaintenanceControl
                 } else {
                     LeadershipPurpose::CoordinatorLeader
@@ -1451,8 +1488,10 @@ impl ExecutionOwnerIntent {
                 epoch: c.u64()? as i64,
                 lease_millis: c.u64()? as i64,
             },
-            tag @ (13 | 18) => ExecutionAction::ReleaseLeadership {
-                purpose: if tag == 13 {
+            tag @ (13 | 18 | 21) => ExecutionAction::ReleaseLeadership {
+                purpose: if tag == 21 {
+                    LeadershipPurpose::read_target(c)?
+                } else if tag == 13 {
                     LeadershipPurpose::MaintenanceControl
                 } else {
                     LeadershipPurpose::CoordinatorLeader
@@ -2065,8 +2104,14 @@ pub fn validate_relative_record(
         (64 | 67, false) => {
             let purpose = if tag == 64 {
                 LeadershipPurpose::MaintenanceControl
-            } else {
+            } else if c.rest.is_empty() {
                 LeadershipPurpose::CoordinatorLeader
+            } else {
+                LeadershipPurpose::table_lookup(
+                    read_frame(&mut c, 16)?
+                        .try_into()
+                        .map_err(|_| CodecError::Bounds)?,
+                )?
             };
             let (r, term) = LeadershipTerm::decode_slot(value, purpose)?;
             (

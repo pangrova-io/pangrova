@@ -31,6 +31,7 @@ import java.util.UUID;
 public final class ManagedIcebergCatalogIntentCodec {
     private static final int CDC_PUBLICATION = 11;
     private static final int GENERATED_CREATE = 12;
+    private static final int GENERATED_APPEND = 13;
     private static final int MAX_DIMENSION = 65_535;
     private static final int MAX_STREAM_BYTES = 48 * 1024;
     private static final int MAX_IDENTIFIER_BYTES = 256;
@@ -189,11 +190,32 @@ public final class ManagedIcebergCatalogIntentCodec {
         }
     }
 
+    public record GeneratedAppend(String parent, String policy, GeneratedHead head) {
+        public GeneratedAppend {
+            SourceCatalogIntentCodec.digestBytes(parent);
+            SourceCatalogIntentCodec.digestBytes(policy);
+            if (head.snapshot().isEmpty()) throw invalid("missing generated append snapshot");
+        }
+
+        private void write(DataOutputStream out) throws IOException {
+            out.write(SourceCatalogIntentCodec.digestBytes(parent));
+            out.write(SourceCatalogIntentCodec.digestBytes(policy));
+            head.write(out);
+        }
+    }
+
     public record CommitTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
                               String expectedMetadataLocation, int formatVersion,
                               String nextMetadataLocation,
                               Optional<WriteQualityRules.Permit> permit,
-                              Optional<StreamCommit> stream) implements Action {
+                              Optional<StreamCommit> stream, Optional<GeneratedAppend> generated) implements Action {
+        public CommitTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
+                           String expectedMetadataLocation, int formatVersion, String nextMetadataLocation,
+                           Optional<WriteQualityRules.Permit> permit, Optional<StreamCommit> stream) {
+            this(namespace, table, tableUuid, expectedHeadRevision, expectedMetadataLocation,
+                    formatVersion, nextMetadataLocation, permit, stream, Optional.empty());
+        }
+
         public CommitTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
                            String expectedMetadataLocation, int formatVersion, String nextMetadataLocation,
                            Optional<WriteQualityRules.Permit> permit) {
@@ -203,6 +225,12 @@ public final class ManagedIcebergCatalogIntentCodec {
 
         public CommitTable {
             Objects.requireNonNull(permit);
+            if (generated.isPresent()) {
+                if (permit.isEmpty() || stream.isPresent() || formatVersion != 2) {
+                    throw invalid("invalid generated append permit");
+                }
+                generated.orElseThrow().head().requireLocation(nextMetadataLocation);
+            }
             if (stream.isPresent()) {
                 var digest = org.pangrova.common.crypto.Sha256Digests.sha256Hex(
                         stream.orElseThrow().transcript().toByteArray());
@@ -287,6 +315,12 @@ public final class ManagedIcebergCatalogIntentCodec {
                     && !coordinatorCertificate.equals(create.permit().orElseThrow().owner().coordinatorCertificate())) {
                 throw invalid("CREATE owner belongs to another issuer");
             }
+            requireCommitTarget(action, coordinatorCertificate, tenant, principal,
+                    catalog, catalogIncarnation, catalogRevision);
+        }
+
+        private static void requireCommitTarget(Action action, String coordinatorCertificate,
+                String tenant, String principal, String catalog, String catalogIncarnation, long catalogRevision) {
             if (action instanceof CommitTable commit && commit.permit().isPresent()) {
                 var original = commit.permit().orElseThrow().original();
                 var scope = original.scope();
@@ -355,6 +389,7 @@ public final class ManagedIcebergCatalogIntentCodec {
         out.writeByte(a.formatVersion());
         writeLocation(out, a.nextMetadataLocation());
         if (a.permit().isPresent()) writePermit(out, a.permit().orElseThrow());
+        if (a.generated().isPresent()) a.generated().orElseThrow().write(out);
         if (a.stream().isPresent()) {
             var stream = a.stream().orElseThrow();
             out.writeLong(stream.streamEpoch());
@@ -369,9 +404,15 @@ public final class ManagedIcebergCatalogIntentCodec {
             out.writeByte(create.permit().orElseThrow().generated().isPresent() ? GENERATED_CREATE : 10);
         } else if (action instanceof CommitTable commit && commit.stream().isPresent()) {
             out.writeByte(CDC_PUBLICATION);
+        } else if (action instanceof CommitTable commit && commit.generated().isPresent()) {
+            out.writeByte(GENERATED_APPEND);
         } else {
             out.writeByte(action instanceof CommitTable c && c.permit().isPresent() ? 8 : action.tag());
         }
+        writeBody(out, action);
+    }
+
+    private static void writeBody(DataOutputStream out, Action action) throws IOException {
         if (action instanceof CreateNamespace a) {
             bounded(out, a.namespace(), MAX_IDENTIFIER_BYTES);
             writeProperties(out, a.properties());

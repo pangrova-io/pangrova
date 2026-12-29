@@ -114,7 +114,9 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
                 namespace, table, UUID.fromString(tableUuid), expectedHeadRevision,
                 expectedMetadataLocation, formatVersion, nextMetadataLocation, evidence,
                 actor.publication() instanceof MetaWriteJournal.Selected pending
-                        ? pending.stream() : java.util.Optional.empty()));
+                        ? pending.stream() : java.util.Optional.empty(),
+                actor.publication() instanceof MetaWriteJournal.Selected pending
+                        ? pending.generated(nextMetadataLocation) : java.util.Optional.empty()));
     }
 
     @Override

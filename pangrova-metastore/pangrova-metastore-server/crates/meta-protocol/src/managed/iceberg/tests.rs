@@ -722,6 +722,7 @@ fn guarded_commit_carries_a_single_unambiguous_target_and_proof() {
     use crate::source::{publication::DdlExecutionOwner, quality::WriteQualityProof};
     let (mut intent, outcome) = catalog_case(5);
     let evidence = IcebergWritePermit {
+        generated: None,
         stream: None,
         owner: DdlExecutionOwner {
             execution_id: "run".into(),
@@ -751,7 +752,56 @@ fn guarded_commit_carries_a_single_unambiguous_target_and_proof() {
     let ManagedIcebergCatalogAction::CommitTable { permit, .. } = &mut intent.action else {
         unreachable!()
     };
-    *permit = Some(Box::new(evidence));
+    *permit = Some(Box::new(evidence.clone()));
+    let mut generated = intent.clone();
+    let ManagedIcebergCatalogAction::CommitTable {
+        expected_metadata_location,
+        next_metadata_location,
+        format_version,
+        permit: Some(e),
+        ..
+    } = &mut generated.action
+    else {
+        unreachable!()
+    };
+    *expected_metadata_location = "s3://bucket/table/metadata/v1".into();
+    *next_metadata_location = "s3://bucket/table/metadata/v2".into();
+    *format_version = 2;
+    e.generated = Some(Box::new(GeneratedAppend {
+        parent: [20; 32],
+        policy: [21; 32],
+        head: GeneratedColumns {
+            declaration: [8; 32],
+            models: vec![ModelBinding {
+                name: "vec".into(),
+                incarnation: [6; 16],
+                version: 4,
+                dimension: 384,
+                digest: [9; 32],
+            }],
+            metadata: crate::object::ImmutableObjectRef {
+                provider: crate::object::ObjectProvider::S3,
+                scope_sha256: [18; 32],
+                object_key: "table/metadata/v2".into(),
+                version_id: "version-2".into(),
+                size_bytes: 97,
+                content_sha256: [19; 32],
+            },
+            snapshot: Some((7, 1)),
+        },
+    }));
+    let write = SourceIntent::ManagedIcebergCatalog(generated);
+    let mut raw = write.encode_body().unwrap();
+    assert_eq!(
+        SourceIntent::decode_body(write.discriminator(), &raw).unwrap(),
+        write
+    );
+    raw.pop();
+    assert!(SourceIntent::decode_body(write.discriminator(), &raw).is_err());
+    assert_eq!(
+        meta_common::hex::encode_lower(&digest(write)),
+        "bf2e9bd73d077393fbfe4b2d986ab2a01888c1fc15deb3eaecf9d1f3c25625bd"
+    );
     assert!(intent.matches_outcome(&outcome));
     let request = SourceIntent::ManagedIcebergCatalog(intent);
     let mut bytes = request.encode_body().unwrap();

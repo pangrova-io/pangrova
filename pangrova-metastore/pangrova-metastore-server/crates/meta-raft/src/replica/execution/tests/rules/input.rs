@@ -283,7 +283,7 @@ fn verify_read_task(found: &IcebergInput, request: &IcebergInputRequest) {
         roster_sha256: found.policy.roster_sha256().unwrap(),
     };
     assert!(task.admits(found));
-    let replay = task.request(&request.tenant, &request.principal).unwrap();
+    let replay = task.request(&request.tenant, &request.principal, false).unwrap();
     assert_eq!(replay.table_uuid, Some(found.table.table_uuid));
     assert_eq!(replay.snapshot.as_ref(), Some(&found.snapshot));
     for change in 0..10 {
