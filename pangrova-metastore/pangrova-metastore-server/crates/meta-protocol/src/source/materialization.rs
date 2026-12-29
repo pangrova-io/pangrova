@@ -28,6 +28,11 @@ const CAPTURE: u8 = 8;
 const SEED: u8 = 9;
 const SEED_ROOT: u8 = 10;
 const SEED_UUID: u8 = 11;
+// Persistent payload versions carrying the actual accepted timestamp.
+// REFRESH/CAPTURE remain the established physical key tags. Old payloads
+// fail explicitly instead of silently becoming missing records.
+const ACCEPTED_REFRESH_PAYLOAD: u8 = 12;
+const ACCEPTED_CAPTURE_PAYLOAD: u8 = 13;
 const DECLARED: u8 = 4;
 const PENDING: u8 = 5;
 const RETIRED: u8 = 6;
@@ -226,7 +231,10 @@ pub enum MaterializationCell {
     Head(Box<MaterializationHead>),
     Seed(Box<SeedSlot>),
     SeedClaim(SeedClaim),
-    Refresh(Box<Refresh>),
+    Refresh {
+        original: Box<Refresh>,
+        accepted_at: InstantValue,
+    },
     Capture(Box<Capture>),
     Declared(Box<Declaration>),
     Pending(Box<Pending>),
@@ -241,7 +249,9 @@ impl MaterializationCell {
             Self::Head(head) => head.id.head_key(generation),
             Self::SeedClaim(claim) => claim.key(generation),
             Self::Seed(row) => seed_key(generation, &row.seed.request.owner.execution_id),
-            Self::Refresh(row) => refresh_key(generation, &row.request.owner.execution_id),
+            Self::Refresh { original, .. } => {
+                refresh_key(generation, &original.request.owner.execution_id)
+            }
             Self::Capture(row) => row.key(generation),
             Self::Declared(row) => row.identity.key(generation),
             Self::Pending(row) => pending_key(generation, &row.request.owner.execution_id),
@@ -269,12 +279,17 @@ impl MaterializationCell {
                 p.push(SEED);
                 row.append(&mut p, revision)?;
             }
-            Self::Refresh(row) => {
-                p.push(REFRESH);
-                row.append(&mut p)?;
+            Self::Refresh {
+                original,
+                accepted_at,
+            } => {
+                p.push(ACCEPTED_REFRESH_PAYLOAD);
+                original.append(&mut p)?;
+                accepted_at.validate()?;
+                accepted_at.append(&mut p);
             }
             Self::Capture(row) => {
-                p.push(CAPTURE);
+                p.push(ACCEPTED_CAPTURE_PAYLOAD);
                 row.append(&mut p)?;
             }
             Self::Declared(row) => {
@@ -315,8 +330,12 @@ impl MaterializationCell {
             HEAD => Self::Head(Box::new(MaterializationHead::read(&mut r)?)),
             tag @ (SEED_ROOT | SEED_UUID) => Self::SeedClaim(SeedClaim::read(tag, &mut r)?),
             SEED => Self::Seed(Box::new(SeedSlot::read(&mut r)?)),
-            REFRESH => Self::Refresh(Box::new(Refresh::read(&mut r)?)),
-            CAPTURE => Self::Capture(Box::new(Capture::read(&mut r)?)),
+            REFRESH | CAPTURE => return Err(CodecError::Schema),
+            ACCEPTED_REFRESH_PAYLOAD => Self::Refresh {
+                original: Box::new(Refresh::read(&mut r)?),
+                accepted_at: InstantValue::read(&mut r)?,
+            },
+            ACCEPTED_CAPTURE_PAYLOAD => Self::Capture(Box::new(Capture::read(&mut r)?)),
             DECLARED => Self::Declared(Box::new(Declaration::read(&mut r)?)),
             PENDING => Self::Pending(Box::new(Pending::read(&mut r)?)),
             RETIRED => Self::Retired(Box::new(Declaration::read(&mut r)?)),

@@ -162,7 +162,13 @@ pub(in crate::source) fn writer_deadline(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<InstantValue>> {
     let key = refresh_key(selected.generation, &query.owner.execution_id).map_err(err)?;
-    let Some((revision, Cell::Refresh(refresh))) = selected.table_cell(key)? else {
+    let Some((
+        revision,
+        Cell::Refresh {
+            original: refresh, ..
+        },
+    )) = selected.table_cell(key)?
+    else {
         return Ok(None);
     };
     if !refresh.owns_write_target(query) {
@@ -213,7 +219,13 @@ pub(in crate::source) fn task_authority(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<(InstantValue, Box<crate::source::worker::IcebergWriteHead>)>> {
     let key = refresh_key(selected.generation, &owner.execution_id).map_err(err)?;
-    let Some((revision, Cell::Refresh(refresh))) = selected.table_cell(key)? else {
+    let Some((
+        revision,
+        Cell::Refresh {
+            original: refresh, ..
+        },
+    )) = selected.table_cell(key)?
+    else {
         return Ok(None);
     };
     let req = &refresh.request;
@@ -326,7 +338,10 @@ impl Transition<'_> {
         }
         active(selected, &refresh.seed(), cmd.observed_at)?;
         let g = selected.generation;
-        let entry = Cell::Refresh(Box::new(refresh.clone()));
+        let entry = Cell::Refresh {
+            original: Box::new(refresh.clone()),
+            accepted_at: cmd.observed_at,
+        };
         if selected
             .table_cell::<Cell>(entry.key(g).map_err(err)?)?
             .is_some()
@@ -451,7 +466,14 @@ pub(super) fn publish(
     };
     let g = selected.generation;
     let key = refresh_key(g, &permit.owner.execution_id).map_err(err)?;
-    let Some((_, Cell::Refresh(refresh))) = selected.table_cell::<Cell>(key.clone())? else {
+    let Some((
+        _,
+        Cell::Refresh {
+            original: refresh,
+            accepted_at,
+        },
+    )) = selected.table_cell::<Cell>(key.clone())?
+    else {
         return if reserved(&output.namespace, &output.table) {
             Err(PlanError::Denied)
         } else {
@@ -487,6 +509,7 @@ pub(super) fn publish(
         metadata_location_sha256: Sha256::digest(output.metadata_location.as_bytes()).into(),
         commit_fingerprint: permit.commit_fingerprint,
         applied,
+        accepted_at,
         redo: original(&references.canonical_redo_ref)?,
         published_at: cmd.observed_at,
         proposal: original(&references.canonical_proposal_ref)?,

@@ -267,6 +267,8 @@ pub struct Capture {
     pub metadata_location_sha256: Hash,
     pub commit_fingerprint: Hash,
     pub applied: PersistedLogId,
+    /// The original Meta freeze acceptance, not SQL submission or declaration creation.
+    pub accepted_at: InstantValue,
     pub published_at: InstantValue,
     pub redo: ImmutableObjectRef,
     pub proposal: ImmutableObjectRef,
@@ -314,6 +316,7 @@ impl Capture {
             || self.head_revision != 2
             || !self.refresh.current(&self.declaration)
             || self.published_at < self.declaration.updated
+            || self.published_at < self.accepted_at
             || self
                 .declaration
                 .active
@@ -332,6 +335,8 @@ impl Capture {
         p.extend(self.metadata_location_sha256);
         p.extend(self.commit_fingerprint);
         self.applied.append_payload(p);
+        self.accepted_at.validate()?;
+        self.accepted_at.append(p);
         self.published_at.validate()?;
         self.published_at.append(p);
         self.redo.append(p, MAX_BODY)?;
@@ -346,6 +351,7 @@ impl Capture {
             metadata_location_sha256: hash(r)?,
             commit_fingerprint: hash(r)?,
             applied: PersistedLogId::read_payload(r)?,
+            accepted_at: InstantValue::read(r)?,
             published_at: InstantValue::read(r)?,
             redo: ImmutableObjectRef::read(r, MAX_BODY)?,
             proposal: ImmutableObjectRef::read(r, MAX_BODY)?,
@@ -491,10 +497,37 @@ mod tests {
             crate::source::publication::hex(&id.as_slice().try_into().unwrap()),
             "e604ca768e3d51ba2df19aac583a96b5ac71984d1f3993f8e4c5cc16e6ec3756"
         );
-        let cell = MaterializationCell::Refresh(Box::new(original.clone()));
+        let accepted_at = InstantValue {
+            epoch_second: 101,
+            nano: 123_456_000,
+        };
+        let cell = MaterializationCell::Refresh {
+            original: Box::new(original.clone()),
+            accepted_at,
+        };
+        assert_eq!(
+            cell.key(1).unwrap(),
+            refresh_key(1, &original.request.owner.execution_id).unwrap()
+        );
         let bytes = cell.encode(13).unwrap();
         assert_eq!(MaterializationCell::decode(&bytes).unwrap(), (13, cell));
         assert!(MaterializationCell::decode(&bytes[..bytes.len() - 1]).is_err());
+        // The original persisted key remains the same, but old cells did not
+        // carry the authoritative acceptance time and must fail explicitly.
+        let mut legacy = vec![REFRESH];
+        original.append(&mut legacy).unwrap();
+        let legacy = storage::encode(
+            Kind::SourceMaterialization,
+            13,
+            FEATURE_SOURCE_PUBLICATION,
+            &legacy,
+            MAX_CELL,
+        )
+        .unwrap();
+        assert_eq!(
+            MaterializationCell::decode(&legacy),
+            Err(CodecError::Schema)
+        );
         assert!(original.owns_metadata("s3://bucket/root/gen/metadata/v2.json"));
         assert!(!original.owns_metadata("s3://bucket/root/gen/metadata/../../other.json"));
         assert!(!original.owns_metadata("s3://bucket/root/other/metadata/v2.json"));
@@ -555,14 +588,31 @@ mod tests {
                 .verified(cut(4))
                 .unwrap(),
         };
+        let accepted = MaterializationCell::Refresh {
+            original: Box::new(request.clone()),
+            accepted_at: at(103),
+        };
+        let accepted_key = accepted.key(1).unwrap();
+        let accepted_bytes = accepted.encode(11).unwrap();
+        let (revision, decoded) = MaterializationCell::decode(&accepted_bytes).unwrap();
+        assert_eq!(revision, 11);
+        assert_eq!(decoded.key(1).unwrap(), accepted_key);
+        let MaterializationCell::Refresh {
+            original,
+            accepted_at,
+        } = decoded
+        else {
+            panic!("stored record is not the accepted refresh");
+        };
         let capture = Capture {
-            refresh: request.clone(),
+            refresh: *original,
             declaration: row.clone(),
             table_uuid: uuid(5, 9),
             head_revision: 2,
             metadata_location_sha256: [9; 32],
             commit_fingerprint: [8; 32],
             applied: cut(12),
+            accepted_at,
             published_at: at(109),
             redo: reference("redo", 7),
             proposal: reference("proposal", 6),
@@ -589,6 +639,41 @@ mod tests {
             let bytes = cell.encode(n).unwrap();
             assert_eq!(MaterializationCell::decode(&bytes).unwrap(), (n, cell));
         }
+        assert_eq!(capture.accepted_at, at(103));
+        assert_eq!(capture.published_at, at(109));
+        assert_ne!(capture.accepted_at, capture.declaration.created);
+        // A historical capture without an acceptance clock has the retired
+        // payload tag. Neither successful decoding nor a silent miss is valid.
+        let mut legacy = vec![CAPTURE];
+        capture.refresh.append(&mut legacy).unwrap();
+        capture.declaration.append(&mut legacy).unwrap();
+        legacy.extend(capture.table_uuid);
+        legacy.extend(capture.head_revision.to_be_bytes());
+        legacy.extend(capture.metadata_location_sha256);
+        legacy.extend(capture.commit_fingerprint);
+        capture.applied.append_payload(&mut legacy);
+        capture.published_at.append(&mut legacy);
+        capture.redo.append(&mut legacy, MAX_BODY).unwrap();
+        capture.proposal.append(&mut legacy, MAX_BODY).unwrap();
+        let legacy = storage::encode(
+            Kind::SourceMaterialization,
+            12,
+            FEATURE_SOURCE_PUBLICATION,
+            &legacy,
+            MAX_CELL,
+        )
+        .unwrap();
+        assert_eq!(
+            MaterializationCell::decode(&legacy),
+            Err(CodecError::Schema)
+        );
+        let mut impossible = capture.clone();
+        impossible.accepted_at = at(110);
+        assert_eq!(
+            MaterializationCell::Capture(Box::new(impossible)).encode(12),
+            Err(CodecError::Inconsistent)
+        );
+
         row.identity.incarnation = uuid(5, 6);
         assert!(!capture.matches(&row, 12));
         let mut torn = capture.clone();

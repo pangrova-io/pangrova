@@ -85,7 +85,9 @@ impl SourceSnapshotContext<'_, '_> {
                     return Err(err("materialization seed owner changed"));
                 }
             }
-            Cell::Refresh(refresh) => {
+            Cell::Refresh {
+                original: refresh, ..
+            } => {
                 let target = refresh.prepared_key(self.generation).map_err(err)?;
                 if !matches!(self.source(target)?,super::SourceCell::ManagedIcebergTable(row) if row==refresh.prepared)
                 {
