@@ -450,7 +450,11 @@ class CatalogMetadataClientFlightTest {
         }
     }
 
-    record Data(List<String> columns, List<List<Object>> rows) {}
+    record Data(List<String> columns, List<List<Object>> rows, Map<String, Integer> declaredTypes) {
+        Data(List<String> columns, List<List<Object>> rows) {
+            this(columns, rows, Map.of());
+        }
+    }
 
     private static final class Query {
         final String id = UUID.randomUUID().toString();
@@ -481,6 +485,8 @@ class CatalogMetadataClientFlightTest {
         private volatile boolean wrongSchema;
         volatile Data extendedDescribeOverride;
         volatile Data storageProfilesOverride;
+        volatile Data semanticViewsOverride;
+        volatile Data embeddingModelsOverride;
         volatile boolean wrongStorageProfileRegionType;
         private volatile boolean emptyFileSpaces;
         private volatile boolean emptyTableControls;
@@ -598,6 +604,10 @@ class CatalogMetadataClientFlightTest {
                     new Data(List.of("partition", "record_count"), List.of());
                 case "SHOW TABLE CONTROLS FROM \"lake\".\"raw\"" -> tableControls();
                 case "SHOW STORAGE PROFILES" -> java.util.Objects.requireNonNull(storageProfilesOverride);
+                case "SHOW SEMANTIC VIEWS", "SHOW SEMANTIC VIEWS FROM \"sales\"",
+                        "SHOW SEMANTIC VIEWS FROM \"lake\".\"sales\"" ->
+                    java.util.Objects.requireNonNull(semanticViewsOverride);
+                case "SHOW EMBEDDING MODELS" -> java.util.Objects.requireNonNull(embeddingModelsOverride);
                 case "SHOW MATERIALIZATIONS" -> CatalogMaterializationMetadataFlightTest.materializations(
                         emptyMaterializations, wrongMaterializationName);
                 case "SHOW STREAMS" -> streams(false);
@@ -703,24 +713,36 @@ class CatalogMetadataClientFlightTest {
             }
 
             private void write(Query query, ServerStreamListener listener) {
-                FieldVector[] vectors = query.data.columns().stream().map(name -> switch (name) {
-                    case "revision", "snapshot_id", "parent_id", "schema_id", "file_size_in_bytes", "length",
-                            "record_count", "metadata_revision", "stats_version", "stats_row_count", "stats_data_size",
-                            "published_source_objects", "current_files", "covered_files", "definition_revision",
-                            "active_attempt_definition_revision", "active_attempt_base_object_revision",
-                            "published_definition_revision", "schedule_version" -> new BigIntVector(name, allocator);
-                    case "object_revision" -> wrongMaterializationRevision
-                            ? new VarCharVector(name, allocator) : new BigIntVector(name, allocator);
-                    case "partition_spec_id", "generation", "min_snapshots_to_keep", "publication_generation",
-                            "consecutive_failures" -> new IntVector(name, allocator);
-                    case "coverage_ratio" -> wrongIndexStatusRatio
-                            ? new VarCharVector(name, allocator) : new Float8Vector(name, allocator);
-                    case "region" -> wrongStorageProfileRegionType
-                            ? new IntVector(name, allocator) : new VarCharVector(name, allocator);
-                    case "lower_bound" -> new VarBinaryVector(name, allocator);
-                    case "directory_enabled", "active_attempt_matches_current_revision", "published_readable"
-                            -> new BitVector(name, allocator);
-                    default -> new VarCharVector(name, allocator);
+                FieldVector[] vectors = query.data.columns().stream().map(name -> {
+                    Integer type = query.data.declaredTypes().get(name);
+                    if (type != null) {
+                        return switch (type) {
+                            case Types.BIGINT -> new BigIntVector(name, allocator);
+                            case Types.INTEGER -> new IntVector(name, allocator);
+                            case Types.BOOLEAN -> new BitVector(name, allocator);
+                            case Types.VARCHAR -> new VarCharVector(name, allocator);
+                            default -> throw new IllegalArgumentException("Unexpected declared test column type");
+                        };
+                    }
+                    return switch (name) {
+                        case "revision", "snapshot_id", "parent_id", "schema_id", "file_size_in_bytes", "length",
+                                "record_count", "metadata_revision", "stats_version", "stats_row_count", "stats_data_size",
+                                "published_source_objects", "current_files", "covered_files", "definition_revision",
+                                "active_attempt_definition_revision", "active_attempt_base_object_revision",
+                                "published_definition_revision", "schedule_version" -> new BigIntVector(name, allocator);
+                        case "object_revision" -> wrongMaterializationRevision
+                                ? new VarCharVector(name, allocator) : new BigIntVector(name, allocator);
+                        case "partition_spec_id", "generation", "min_snapshots_to_keep", "publication_generation",
+                                "consecutive_failures" -> new IntVector(name, allocator);
+                        case "coverage_ratio" -> wrongIndexStatusRatio
+                                ? new VarCharVector(name, allocator) : new Float8Vector(name, allocator);
+                        case "region" -> wrongStorageProfileRegionType
+                                ? new IntVector(name, allocator) : new VarCharVector(name, allocator);
+                        case "lower_bound" -> new VarBinaryVector(name, allocator);
+                        case "directory_enabled", "active_attempt_matches_current_revision", "published_readable"
+                                -> new BitVector(name, allocator);
+                        default -> new VarCharVector(name, allocator);
+                    };
                 }).toArray(FieldVector[]::new);
                 try (var root = VectorSchemaRoot.of(vectors)) {
                     root.allocateNew();

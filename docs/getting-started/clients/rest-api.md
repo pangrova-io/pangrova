@@ -1665,7 +1665,13 @@ the [description row](../../sql-reference/streaming.md#describe-stream).
 Worker capacity is sampled for the requesting tenant. Provider configuration
 and private runtime diagnostics stay on the Coordinator. `listIndexes`
 returns actual native index descriptors, including the 32-bit generation
-field. `listBranches` and `listTags` retain their connector-defined native
+field. `listSemanticViews` submits `SHOW SEMANTIC VIEWS` using the session
+namespace or a supplied schema or catalog/schema sequence. Its ten columns
+retain 64-bit versions and publication epochs, boolean activity and SQL null
+for an unpublished active version. `listEmbeddingModels` submits the existing
+`SHOW EMBEDDING MODELS` and validates its eight public columns, including
+32-bit dimension, batch size and version. Both validate the exact schema even
+when no rows are visible. `listBranches` and `listTags` retain their connector-defined native
 schemas. Unavailable relations are reported by the actual query; the client
 does not emulate them.
 

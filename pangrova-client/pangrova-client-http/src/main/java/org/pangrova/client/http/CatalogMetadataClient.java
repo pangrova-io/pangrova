@@ -95,6 +95,19 @@ public final class CatalogMetadataClient {
             new CatalogMetadataPlan.Field("consecutive_failures", Types.INTEGER), textField("created_at"),
             textField("updated_at"));
 
+    private static final List<CatalogMetadataPlan.Field> SEMANTIC_VIEW = List.of(
+            textField("catalog_name"), textField("schema_name"), textField("view_name"),
+            bigintField("version"), new CatalogMetadataPlan.Field("active", Types.BOOLEAN),
+            bigintField("active_version"), bigintField("publication_epoch"), textField("validation_state"),
+            textField("owner"), textField("created_at"));
+
+    private static final List<CatalogMetadataPlan.Field> EMBEDDING_MODEL = List.of(
+            textField("name"), textField("provider"), textField("endpoint"),
+            new CatalogMetadataPlan.Field("dimension", Types.INTEGER),
+            new CatalogMetadataPlan.Field("max_batch_size", Types.INTEGER),
+            new CatalogMetadataPlan.Field("version", Types.INTEGER),
+            textField("deployment_version"), textField("deployment_signature_sha256"));
+
     private static final List<CatalogMetadataPlan.Field> STORAGE_PROFILE = List.of(
             textField("name"), textField("type"), textField("bucket"), textField("region"), textField("endpoint"));
 
@@ -307,6 +320,26 @@ public final class CatalogMetadataClient {
     /** Visible storage profile metadata from the existing SQL listing, including native SQL nulls. */
     public CatalogMetadataCursor<CatalogMetadataRow> listStorageProfiles(Duration timeout) {
         return fixedMetadata("SHOW STORAGE PROFILES", STORAGE_PROFILE, ignored -> true, timeout);
+    }
+
+    /** Visible Semantic View versions in the session namespace, retaining SQL nulls. */
+    public CatalogMetadataCursor<CatalogMetadataRow> listSemanticViews(Duration timeout) {
+        return fixedMetadata("SHOW SEMANTIC VIEWS", SEMANTIC_VIEW, ignored -> true, timeout);
+    }
+
+    /** Visible Semantic View versions in one schema or a catalog-qualified schema. */
+    public CatalogMetadataCursor<CatalogMetadataRow> listSemanticViews(List<String> namespace, Duration timeout) {
+        var scope = List.copyOf(namespace);
+        if (scope.size() != 1 && scope.size() != 2) {
+            throw new IllegalArgumentException("Expected schema or catalog and schema");
+        }
+        return fixedMetadata("SHOW SEMANTIC VIEWS FROM " + qualified(scope), SEMANTIC_VIEW,
+                ignored -> true, timeout);
+    }
+
+    /** The existing public embedding model listing with exact integer and text fields. */
+    public CatalogMetadataCursor<CatalogMetadataRow> listEmbeddingModels(Duration timeout) {
+        return fixedMetadata("SHOW EMBEDDING MODELS", EMBEDDING_MODEL, ignored -> true, timeout);
     }
 
     /** Tenant-visible, read-only materialization status, including unpublished objects and native SQL nulls. */
