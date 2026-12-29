@@ -24,7 +24,6 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
-import org.pangrova.connector.api.metadata.table.TableStatistics;
 
 import java.io.IOException;
 import java.util.HexFormat;
@@ -149,7 +148,8 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
         var owner = new PhysicalSourceOwner(IcebergReadBinder.identity(original, null));
         return new ConnectorReadSelection(new Declaration(identity, receipt, original.currentSchemaId(),
                 original.currentSnapshot().sequenceNumber()),
-                new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
+                new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT),
+                IcebergStatisticsCollector.summaryEstimates(original.currentSnapshot()),
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshotId), sourceIdentity(original, receipt),
                 Optional.of(schema), Optional.empty(), Optional.of(owner));
     }

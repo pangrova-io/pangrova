@@ -244,6 +244,12 @@ must identify the submitted metadata location and expected next revision.
 A mismatch leaves the commit outcome unknown. Preserve the files and check
 the authoritative table state before attempting another operation.
 
+Planning from an already selected Meta-managed snapshot uses the original
+SDK metadata summary's row-count and file-size values as costing estimates.
+Missing or invalid summary values remain unknown. These estimates are not
+exact COUNT results; the declaration alone does not establish source work
+units or column-level statistics without the original manifest inventory.
+
 Keep `write.metadata.delete-after-commit.enabled` disabled. The managed
 catalog rejects automatic deletion of old metadata and direct SDK snapshot
 expiration, including transactional expiration. Use the connector's

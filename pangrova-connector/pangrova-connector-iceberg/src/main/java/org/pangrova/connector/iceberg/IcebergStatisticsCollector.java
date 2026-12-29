@@ -69,6 +69,16 @@ final class IcebergStatisticsCollector {
         return new TableStatistics(rowCount, dataSize, sourceWorkUnits, columns.get());
     }
 
+    /**
+     * Costing estimates from one selected snapshot's immutable metadata only.
+     * Without its reconciled manifest inventory, source work units and column metrics remain unknown.
+     */
+    static TableStatistics summaryEstimates(Snapshot snapshot) {
+        var summary = snapshot.summary();
+        return new TableStatistics(optionalCount(summary, SnapshotSummary.TOTAL_RECORDS_PROP),
+                optionalCount(summary, SnapshotSummary.TOTAL_FILE_SIZE_PROP));
+    }
+
     /** Optional summary metrics are estimates; one unavailable metric does not hide the others. */
     private static long optionalCount(Map<String, String> summary, String key) {
         if (summary == null) return -1;

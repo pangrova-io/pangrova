@@ -1,12 +1,17 @@
 package org.pangrova.connector.iceberg;
 
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.IcebergGenerics;
+import org.apache.iceberg.data.parquet.GenericParquetWriter;
+import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -21,11 +26,13 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
@@ -39,6 +46,59 @@ class IcebergManagedDeclarationTest {
     private static final Map<Integer, String> FIELDS = Map.of(1, "id");
     private final ManagedIcebergDeclaration decoder = ServiceLoader.load(ManagedIcebergDeclaration.class)
             .findFirst().orElseThrow();
+
+    @Test
+    void managedSnapshotEstimatesComeFromTheSelectedNativeMetadataGeneration() throws Exception {
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+        try (var catalog = new InMemoryCatalog()) {
+            catalog.initialize("lake", Map.of("warehouse", "s3://bucket/lake"));
+            catalog.createNamespace(Namespace.of("sales"));
+            var table = (BaseTable) catalog.createTable(TableIdentifier.of("sales", "orders"), schema,
+                    PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+            var first = appendStatisticsFile(table, "first", -7, 9_007_199_254_740_993L);
+            var earlier = table.operations().current();
+            var firstBytes = read(table, earlier.metadataFileLocation());
+            var firstId = earlier.currentSnapshot().snapshotId();
+            var second = appendStatisticsFile(table, "second", 11, 12, 13);
+            var latest = table.operations().current();
+            var uuid = UUID.fromString(latest.uuid());
+            var firstSelected = decoder.bind(TABLE, uuid, earlier.location(), firstId, FIELDS, firstBytes);
+            var latestSelected = decoder.bind(TABLE, uuid, latest.location(), latest.currentSnapshot().snapshotId(),
+                    FIELDS, read(table, latest.metadataFileLocation()));
+
+            assertThat(readStatisticsRows(table, firstId))
+                    .containsExactlyInAnyOrder(-7L, 9_007_199_254_740_993L);
+            assertThat(readStatisticsRows(table, latest.currentSnapshot().snapshotId()))
+                    .containsExactlyInAnyOrder(-7L, 9_007_199_254_740_993L, 11L, 12L, 13L);
+            assertThat(firstSelected.statistics()).isEqualTo(new TableStatistics(2, first.fileSizeInBytes()));
+            assertThat(latestSelected.statistics()).isEqualTo(
+                    new TableStatistics(5, Math.addExact(first.fileSizeInBytes(), second.fileSizeInBytes())));
+        }
+    }
+
+    private static DataFile appendStatisticsFile(BaseTable table, String name, long... ids) throws Exception {
+        org.apache.iceberg.io.DataWriter<org.apache.iceberg.data.Record> writer = Parquet.writeData(
+                table.io().newOutputFile(table.location() + "/data/" + name + ".parquet"))
+                .schema(table.schema()).withSpec(table.spec()).createWriterFunc(GenericParquetWriter::create).build();
+        try (writer) {
+            for (long id : ids) {
+                var row = GenericRecord.create(table.schema());
+                row.setField("id", id);
+                writer.write(row);
+            }
+        }
+        var file = writer.toDataFile();
+        table.newFastAppend().appendFile(file).commit();
+        return file;
+    }
+
+    private static List<Long> readStatisticsRows(BaseTable table, long snapshot) throws Exception {
+        var result = new ArrayList<Long>();
+        try (var rows = IcebergGenerics.read(table).useSnapshot(snapshot).build()) {
+            for (var row : rows) result.add((Long) row.getField("id"));
+        }
+        return result;
+    }
 
     @Test
     void preparesPrivateMetadataWithoutACatalogNamespaceAndVerifiesTheExactEmptyParent() throws Exception {

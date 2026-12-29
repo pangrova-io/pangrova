@@ -86,6 +86,24 @@ class IcebergOptionalSummaryStatisticsTest {
     }
 
     @Test
+    void metadataOnlyEstimatesKeepMissingInvalidAndUnreconciledMetricsUnknown() throws Exception {
+        try (var fixture = new Fixture(2)) {
+            var missingRows = fixture.read(snapshot -> summary(snapshot).remove(SnapshotSummary.TOTAL_RECORDS_PROP));
+            assertEquals(new TableStatistics(-1, 128),
+                    IcebergStatisticsCollector.summaryEstimates(missingRows.currentSnapshot()));
+            var badBytes = fixture.read(snapshot -> summary(snapshot)
+                    .put(SnapshotSummary.TOTAL_FILE_SIZE_PROP, "9223372036854775808"));
+            assertEquals(new TableStatistics(12, -1),
+                    IcebergStatisticsCollector.summaryEstimates(badBytes.currentSnapshot()));
+            var negative = fixture.read(snapshot -> summary(snapshot)
+                    .put(SnapshotSummary.TOTAL_RECORDS_PROP, "-1")
+                    .put(SnapshotSummary.TOTAL_FILE_SIZE_PROP, "-2"));
+            assertEquals(TableStatistics.UNKNOWN,
+                    IcebergStatisticsCollector.summaryEstimates(negative.currentSnapshot()));
+        }
+    }
+
+    @Test
     void incrementalReadStatisticsDoNotUseEndSnapshotTotals() throws Exception {
         try (var fixture = new Fixture(2)) {
             Table selected = fixture.read(snapshot -> summary(snapshot)
