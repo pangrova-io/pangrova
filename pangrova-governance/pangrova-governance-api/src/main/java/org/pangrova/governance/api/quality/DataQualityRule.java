@@ -25,6 +25,8 @@ public record DataQualityRule(
     QualityExecutionIdentity executionIdentity,
     java.util.UUID tableId
 ) {
+    public static final MetadataReadSchema GET_SCHEMA = new MetadataReadSchema("quality", "rule", 1);
+
     public static final MetadataReadSchema PAGE_SCHEMA = new MetadataReadSchema("quality", "rules", 1);
 
     public static final MetadataWriteSchema WRITE_SCHEMA =

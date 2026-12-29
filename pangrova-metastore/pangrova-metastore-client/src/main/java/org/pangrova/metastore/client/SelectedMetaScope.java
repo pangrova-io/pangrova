@@ -98,6 +98,12 @@ public final class SelectedMetaScope {
         return client.readPage(route, request, deadline, workflow);
     }
 
+    /** Read one exact registered business record on the original selected scope. */
+    public <P, E extends Exception> P get(
+            MetadataGetRequest<P, E> request, Instant deadline, MetaCallDeadline workflow) throws E {
+        return client.get(route, request, deadline, workflow);
+    }
+
     /** Submit one registered business command on the original selected scope. */
     public <M, R, E extends Exception> M write(
             MetadataWriteRequest<M, R, E> request, MetaCallDeadline workflow) throws E {

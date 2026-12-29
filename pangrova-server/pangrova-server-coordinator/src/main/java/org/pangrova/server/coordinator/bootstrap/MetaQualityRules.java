@@ -12,6 +12,7 @@ import org.pangrova.governance.runtime.quality.ManualQualityMeasurement;
 import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
 import org.pangrova.governance.api.quality.QualityExecutionIdentity;
 import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.MetadataGetRequest;
 import org.pangrova.metastore.client.MetadataPageRequest;
 import org.pangrova.metastore.client.MetadataWriteRequest;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient;
@@ -89,7 +90,7 @@ final class MetaQualityRules {
         var table = (QualityRuleAuthorityClient.TableIdentity) result;
         var deadline = earlier(access.deadline(), table.expiresAt());
         access.requireLive();
-        return new Selection(table.scope(), catalog.revision(), access, metadata, rules, deadline);
+        return new Selection(table.scope(), catalog.revision(), access, metadata, deadline);
     }
 
     private StatementResult create(DataQualityStatement.Create statement, StatementExecutionContext context) {
@@ -192,7 +193,7 @@ final class MetaQualityRules {
     }
 
     private record Selection(Scope scope, long revision, CoordinatorMetaCatalogAuthority.Access access,
-                             SelectedMetaScope metadata, QualityRuleAuthorityClient client, Instant deadline) {
+                             SelectedMetaScope metadata, Instant deadline) {
         DataQualityRule row(Rule rule) {
             return MetaQualityRules.row(scope, rule);
         }
@@ -203,7 +204,8 @@ final class MetaQualityRules {
 
         QualityRuleAuthorityClient.Page lookup(String name) {
             access.requireLive();
-            var result = client.find(scope, revision, name, deadline, access.workflow());
+            var result = metadata.get(MetadataGetRequest.qualityRule(
+                    DataQualityRule.GET_SCHEMA, scope, revision, name), deadline, access.workflow());
             if (result instanceof Unavailable error) throw rejected(error.reason());
             access.requireLive();
             var page = (QualityRuleAuthorityClient.Page) result;

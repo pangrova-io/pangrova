@@ -280,7 +280,6 @@ final class QualityRuleAuthorityClientTlsTest {
     @Test
     void unavailableRuleAuthorityCannotBecomeAnEmptyListingOrMissingRule() throws Exception {
         try (var fixture = new Fixture()) {
-            var client = fixture.api();
             var selected = SelectedMetaScope.bind(fixture.client, MetaWireCodec.encodeRoute(ROUTE));
             var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10));
             for (var reason : List.of(SourceAuthorityUnavailable.Reason.NO_QUORUM,
@@ -290,7 +289,7 @@ final class QualityRuleAuthorityClientTlsTest {
                 fixture.service.unavailable = reason;
                 var page = readRules(selected, Optional.empty(), 1, end, workflow(end));
                 assertEquals(reason, assertInstanceOf(Unavailable.class, page).reason());
-                var lookup = client.find(SCOPE, 2, "mine", end, workflow(end));
+                var lookup = getRule(selected, "mine", end, workflow(end));
                 assertEquals(reason, assertInstanceOf(Unavailable.class, lookup).reason());
             }
         }
@@ -318,24 +317,33 @@ final class QualityRuleAuthorityClientTlsTest {
     @Test
     void exactLookupDoesNotAcceptNeighboursOrPagination() throws Exception {
         try (var fixture = new Fixture()) {
-            var client = fixture.api();
+            var selected = SelectedMetaScope.bind(fixture.client, MetaWireCodec.encodeRoute(ROUTE));
             var service = fixture.service;
             var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10));
             service.value = page -> page.addRows(row("mine", 9));
-            var found = assertInstanceOf(Page.class, client.find(SCOPE, 2, "mine", end, workflow(end)));
+            var found = assertInstanceOf(Page.class, getRule(selected, "mine", end, workflow(end)));
             assertEquals(9, found.rows().get(0).ruleId());
+            assertEquals(10, found.ruleRevision());
+            assertEquals(service.lastPageExpiry, MetaWireCodec.encodeInstant(found.expiresAt()));
+            assertTrue(found.next().isEmpty());
             assertEquals("mine", service.last.getExactName());
             assertEquals(1, service.last.getLimit());
             assertFalse(service.last.hasAfterName());
             assertFalse(service.last.hasExpectedRuleRevision());
             service.value = page -> page.clearRows();
-            var empty = assertInstanceOf(Page.class, client.find(SCOPE, 2, "missing", end, workflow(end)));
+            var empty = assertInstanceOf(Page.class, getRule(selected, "missing", end, workflow(end)));
             assertTrue(empty.rows().isEmpty());
             service.value = page -> page.addRows(row("other", 9));
-            assertThrows(StatusRuntimeException.class, () -> client.find(SCOPE, 2, "mine", end, workflow(end)));
+            assertThrows(StatusRuntimeException.class, () -> getRule(selected, "mine", end, workflow(end)));
             service.value = page -> page.addRows(row("mine", 9)).setNextName("mine");
-            assertThrows(StatusRuntimeException.class, () -> client.find(SCOPE, 2, "mine", end, workflow(end)));
+            assertThrows(StatusRuntimeException.class, () -> getRule(selected, "mine", end, workflow(end)));
         }
+    }
+
+    private static QualityRuleAuthorityClient.ReadResult getRule(SelectedMetaScope selected, String name,
+            Instant deadline, MetaCallDeadline workflow) {
+        return selected.get(MetadataGetRequest.qualityRule(new MetadataReadSchema("quality", "rule", 1),
+                SCOPE, 2, name), deadline, workflow);
     }
 
     @Test
