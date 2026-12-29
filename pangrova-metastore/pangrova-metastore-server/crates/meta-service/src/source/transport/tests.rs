@@ -182,6 +182,13 @@ impl SourceRpc for Probe {
     ) -> Result<Response<wire::ReadEmbeddingModelsResponse>, Status> {
         Err(Status::unimplemented("transport probe only"))
     }
+    async fn read_stream_definitions(
+        &self,
+        _: Request<wire::ReadStreamDefinitionsRequest>,
+    ) -> Result<Response<wire::ReadStreamDefinitionsResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+
     async fn read_security_audit(
         &self,
         _: Request<wire::ReadSecurityAuditRequest>,

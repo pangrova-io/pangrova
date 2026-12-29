@@ -62,6 +62,7 @@ public final class LiveMetaQueryHost {
     public static final String READER = "dedicated-history-reader";
     private static final String PRINCIPAL = "lake-owner";
     public static final boolean PAIMON_CREATE = "--paimon-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+    public static final boolean STREAM = "--stream".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean LANCE_QUALITY = "--lance-quality".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     static final String TENANT = LANCE_QUALITY ? "tenant" : "tenant-a";
     private static final String SESSIONS = "/v1/sql-sessions";
@@ -194,7 +195,8 @@ public final class LiveMetaQueryHost {
             assertThat(versions).hasSize(beforeDispatch.size() + added).containsAll(beforeDispatch);
             assertThat(versions).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             if (PAIMON_CREATE) LivePaimonCreateSql.verify(issuer, port, false);
-            if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
+            if (STREAM) verifyStream(issuer, port, false);
+            else if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
             boolean scheduled = remote && setup.routes().quality() && setup.identity().catalogConfigProvider().isEmpty();
             if (setup.routes().quality()) {
                 LiveQualityRuleSql.verify(issuer, port, setup.directory(), false, remote, scheduled ? host : null,
@@ -202,7 +204,7 @@ public final class LiveMetaQueryHost {
             }
             var witnessed = storage.versions();
             int addedVersions = setup.routes().write().enabled() ? 2 * setup.routes().write().journalPairs()
-                    : PAIMON_CREATE ? 8 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
+                    : PAIMON_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
             assertThat(witnessed).hasSize(versions.size() + addedVersions).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
@@ -296,7 +298,7 @@ public final class LiveMetaQueryHost {
                 LiveSecurityAudit.verify(host, id, PRINCIPAL, true);
                 verifyConsumer(issuer, host.getHttpPort(), setup.directory(), true);
             }
-            if (setup.routes().semantic()) {
+            if (!STREAM && setup.routes().semantic()) {
                 String semantic = Files.readString(setup.directory().resolve("semantic-query-id"));
                 assertThat(host.getQueryManager().getStateMachine(semantic)).isNull();
                 var diagnostic = URI.create(base + semantic + "/state?history=true");
@@ -359,7 +361,8 @@ public final class LiveMetaQueryHost {
                 LiveQualityRuleSql.verify(issuer, host.getHttpPort(), setup.directory(), true, false, null,
                         setup.routes().write());
             }
-            if (setup.routes().semantic()) {
+            if (STREAM) verifyStream(issuer, host.getHttpPort(), true);
+            else if (setup.routes().semantic()) {
                 var after = bearer(HttpRequest.newBuilder(URI.create(base + "submit")), member)
                         .header("Idempotency-Key", "semview-after-restart").header("Content-Type", "application/json")
                         .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(Map.of("query",
@@ -688,6 +691,52 @@ public final class LiveMetaQueryHost {
         execute(client, bearer(heartbeat.copy(), other), 403);
         execute(client, bearer(heartbeat, member), 204);
         System.out.println("PASS CDC authenticated heartbeat, restarted=" + resume);
+    }
+
+    private static void verifyStream(SignedOidcIssuer issuer, int port, boolean restarted) throws Exception {
+        var client = HttpClient.newHttpClient();
+        var member = issuer.token("pangrova", true, PRINCIPAL);
+        var outsider = issuer.token("pangrova", true, "lake-owne");
+        String base = "http://127.0.0.1:" + port;
+        var json = JsonMapperFactory.shared();
+        String key = restarted ? "stream-restart-" : "stream-new-";
+        var opened = json.readValue(execute(client, bearer(post(URI.create(base + SESSIONS), key + "session"),
+                member), 200), SqlSessionRevisionResponse.class);
+        var commands = restarted ? List.of("SHOW STREAMS", "DROP STREAM order_changes") : List.of(
+                "CREATE STREAM order_changes FROM kafka ('bootstrap.servers'='unused:9092', 'topic'='orders')"
+                        + " FORMAT 'debezium-json' INTO lake.sales.orders",
+                "ALTER STREAM order_changes SUSPEND", "DESCRIBE STREAM order_changes",
+                "ALTER STREAM order_changes RESUME", "SHOW STREAMS");
+        for (int i = 0; i < commands.size(); i++) {
+            String sql = commands.get(i);
+            var request = HttpRequest.newBuilder(URI.create(base + "/v1/query/submit"))
+                    .header("Idempotency-Key", key + i).header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(
+                            Map.of("query", sql, "sql_session", Map.of("session_id", opened.sessionId(),
+                                    "revision", opened.revision())))));
+            execute(client, request.copy(), 401);
+            execute(client, bearer(request.copy(), outsider), 403);
+            var original = bearer(request, member);
+            var accepted = json.readValue(execute(client, original, 200), SubmitQueryResponse.class);
+            var state = base + "/v1/query/" + accepted.queryId() + "/state";
+            var ready = readState(client, state + "?afterVersion=0&waitMs=5000&until=RESULT_OR_TERMINAL", member);
+            assertThat(ready.error()).as("stream operation %s %s", key, i).isNull();
+            try (var fetcher = new FlightResultFetcher();
+                 var cursor = fetcher.open(ready.resultEndpoint(), System.currentTimeMillis() + 10_000)) {
+                assertThat(cursor.next()).isTrue();
+                if (sql.startsWith("SHOW") || sql.startsWith("DESCRIBE")) {
+                    assertEquals("order_changes", cursor.value(0).toString());
+                    assertEquals(TENANT, cursor.value(1).toString());
+                    assertEquals(sql.startsWith("DESCRIBE") ? "SUSPENDED" : "RUNNING", cursor.value(2).toString());
+                    assertEquals("lake.sales.orders", cursor.value(3).toString());
+                }
+                assertThat(cursor.next()).isFalse();
+            }
+            await().atMost(CALL).until(() -> Boolean.TRUE.equals(readState(client, state, member).drained()));
+            assertEquals("FINISHED", readState(client, state, member).state());
+            assertEquals(accepted, json.readValue(execute(client, original, 200), SubmitQueryResponse.class));
+            System.out.println("PASS Stream SQL " + key + i + " 401/403, original and exact replay");
+        }
     }
 
     private static void verifySemantic(SignedOidcIssuer issuer,

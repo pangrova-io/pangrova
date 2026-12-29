@@ -117,6 +117,7 @@ impl SourceBootstrapCell {
                 | SourceCell::ManagedIcebergNamespace(_)
                 | SourceCell::IcebergRoot(_)
                 | SourceCell::Embedding(_)
+                | SourceCell::Stream(_)
                 | SourceCell::SecurityAudit(_)
                 | SourceCell::Paimon(_)
                 | SourceCell::IcebergUuid(_)
@@ -1112,6 +1113,7 @@ impl PendingSourceImportProof {
             record.value,
             crate::source::publication::SourceRelativeValue::Subject(_)
                 | crate::source::publication::SourceRelativeValue::Materialization(_)
+                | crate::source::publication::SourceRelativeValue::Source(SourceCell::Stream(_))
                 | crate::source::publication::SourceRelativeValue::Source(
                     SourceCell::Paimon(_) | SourceCell::Embedding(_) | SourceCell::SecurityAudit(_)
                 )

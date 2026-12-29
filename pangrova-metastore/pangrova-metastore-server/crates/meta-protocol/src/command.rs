@@ -125,7 +125,7 @@ macro_rules! typed_tag_pattern {
         $lit
     };
     (dynamic) => {
-        22..=31 | 37 | 40..=46 | 48..=53 | 55 | 58
+        22..=31 | 37 | 40..=46 | 48..=53 | 55..=58
     };
 }
 
@@ -647,6 +647,9 @@ pub enum TypedResponse {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },
     QualityResultEntered {
+        receipt: crate::source::publication::SourceAuthorityReceipt,
+    },
+    StreamEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },
     SemanticEntered {

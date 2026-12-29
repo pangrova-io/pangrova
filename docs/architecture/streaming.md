@@ -11,9 +11,9 @@ sidebar_label: "Streaming & CDC"
 > than implemented support. For current behavior, code wiring and end-to-end tests
 > take precedence.
 
-> **Current CDC boundary.** A COMBINED Coordinator dispatches admitted CDC ranges
-> to Workers. A MAINTENANCE Coordinator stages the same ranges locally. Both roles
-> journal the write and acknowledge source offsets after catalog publication.
+> **Current CDC boundary.** The MetaServer QUERY path supports stream definitions
+> and consumer leases. The execution path still needs durable offset, watermark
+> and catalog publication integration before it can consume a running definition.
 > Sections 2.4–2.5 describe the execution and recovery paths. See
 > [distributed writes](./distributed-writes.md#worker-cdc-publication-and-recovery)
 > for the remaining process-level acceptance criteria.
@@ -24,7 +24,7 @@ sidebar_label: "Streaming & CDC"
 > `api.{aggregation,cdc,checkpoint,commit,source,watermark}` and `core.*`
 > (including `store/memory` and `coordinator`). CDC format and writer providers
 > live under `org.pangrova.streaming.{format,writer}`.
-> MetaServer owns consumer registrations and lease renewal. Checkpoints,
+> MetaServer owns stream definitions, consumer registrations and lease renewal. Checkpoints,
 > committed offsets and watermarks have a separate lifecycle.
 
 Both Coordinator and Worker composition roots install the Kafka source and builtin
@@ -243,6 +243,26 @@ Flink-style barrier checkpointing is not needed for CDC offset-based recovery.
 ---
 
 ## 2. CDC Data Ingestion
+
+### Stream definitions in MetaServer
+
+The QUERY Coordinator registers stream DDL when streaming is enabled. The SQL
+session supplies the authenticated tenant, principal and original execution.
+The server checks current target INSERT access, name ownership, checkpoint
+identity and the previous epoch in the same applied view. A fresh creation
+derives its checkpoint identity from the accepted query. Suspension and
+resumption advance the epoch without rewriting the definition. A drop retires
+the exact previous reference and removes its current name in one transaction.
+
+Creating or changing a definition requires an enrolled definition provider,
+a protected source frame route and policy purpose bit 128. Purpose bit 16 alone
+does not admit stream definitions. The provider writes at most 1 MiB under
+`streams/definitions/` after the original START receipt. Only the exact verified
+object version can become current. A missing version fails the read. MetaServer
+stores the identity, state, epoch and reference. Each tenant has at most 64
+current names. A listing reads one bounded tenant prefix and returns only
+definitions still visible to their creators.
+
 
 The [CDC consumer endpoints](../getting-started/clients/rest-api.md) resolve
 the current QUERY Coordinator and active tenant for each request. MetaServer

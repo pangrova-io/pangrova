@@ -8,6 +8,7 @@ use meta_protocol::storage::PersistedLogId;
 mod catalog_mutation;
 pub(super) mod cdc;
 pub(super) mod embedding;
+mod external;
 mod file_registry;
 mod lineage;
 mod managed;
@@ -18,6 +19,7 @@ mod quality_result;
 mod security_audit;
 mod semantic;
 mod session;
+mod stream;
 mod task;
 pub(super) mod tenant;
 mod write;
@@ -147,10 +149,12 @@ impl Transition<'_> {
             SourceIntent::LineageDelivery(i) => self.lineage_delivery(selected, i),
             SourceIntent::QualityResult(i) => self.quality_result(selected, i),
             SourceIntent::Embedding(i) => self.embedding(selected, i),
+            SourceIntent::Stream(i) => self.stream_mutation(selected, i),
             SourceIntent::Cdc(i) => self.cdc(selected, i),
             SourceIntent::Privilege(i) => self.privilege(selected, i),
             SourceIntent::PaimonCreate(i) => self.paimon_create(selected, i),
             SourceIntent::TenantMembership(i) => self.tenant_membership(selected, i),
+            SourceIntent::External(i) => self.external_registration(selected, i),
             SourceIntent::Quality(i) => self.quality_mutation(selected, i),
             SourceIntent::Semantic(i) => self.semantic_mutation(selected, i),
             SourceIntent::ManagedIcebergCatalog(i) => self.managed_iceberg_catalog(selected, i),

@@ -11,8 +11,8 @@ Stream syntax and dynamic-table syntax have different maturity boundaries.
 
 | Surface | Current wiring |
 |---|---|
-| Stream DDL | Registered when the streaming bootstrap supplies its executor |
-| CDC ingestion | COMBINED dispatches bounded `CDC_INGEST` tasks to Workers. MAINTENANCE stages the admitted ranges locally. Both roles journal the connector publication before acknowledging source offsets |
+| Stream DDL | Enabled on QUERY with streaming and an authenticated MetaServer SQL session |
+| CDC ingestion | Saving a stream definition does not yet activate end-to-end ingestion through MetaServer |
 | Continuous-query refresh | `CREATE CONTINUOUS QUERY ... REFRESH EVERY <interval>` creates a durable Dynamic Table whose full refresh is driven by the materialization schedule |
 | Dynamic-table DDL and lifecycle | Create/alter/drop/show/describe handlers are served by the unified materialization kernel when durable metadata publication is configured; refreshes execute Native CTAS and publish immutable generations |
 | Materialized-view DDL and lifecycle | The same kernel serves create/alter/refresh/drop/show/describe; published views are eligible for transparent query rewrite |
@@ -27,6 +27,12 @@ execution and recovery details.
 ## Stream DDL
 
 ### CREATE STREAM
+
+A creator needs current INSERT access to the target. Use a fully qualified
+target and a [protected definition provider](../architecture/streaming.md#stream-definitions-in-metaserver).
+The session owner can inspect, suspend, resume and drop the stream while that
+access remains current. Reusing the name after a drop creates a fresh checkpoint.
+Avoid inline credentials in SQL or source properties.
 
 ```sql
 CREATE STREAM IF NOT EXISTS clickstream_ingest

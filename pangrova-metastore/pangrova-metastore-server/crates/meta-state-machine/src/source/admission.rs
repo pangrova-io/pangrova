@@ -596,8 +596,21 @@ pub fn qualify_source_transport(
             };
             auth
         }
+        SourceIntent::External(i) => {
+            let Some(auth) = external::authorize(&mut selected, i, target, now, provider)? else {
+                no!()
+            };
+            auth
+        }
         SourceIntent::Quality(i) => {
             let Some((auth, _)) = quality::authorize(&mut selected, i, target, now, provider)?
+            else {
+                no!()
+            };
+            auth
+        }
+        SourceIntent::Stream(i) => {
+            let Some(auth) = stream::authorize(&mut selected, i, target, now, &policy, provider)?
             else {
                 no!()
             };

@@ -199,6 +199,26 @@ impl RunningGroup {
         )
         .await
     }
+
+    pub async fn read_stream_definitions(
+        &self,
+        route: meta_protocol::command::MetaScopeRoute,
+        query: meta_protocol::source::stream::StreamQuery,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<crate::replica::source::stream::SelectedStreams, ReadFailure> {
+        crate::replica::source::stream::read_stream_definitions(
+            &self.raft,
+            route,
+            query,
+            certificate,
+            deadline,
+            clock,
+        )
+        .await
+    }
+
     pub async fn read_security_audit(
         &self,
         route: meta_protocol::command::MetaScopeRoute,

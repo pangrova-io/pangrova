@@ -92,6 +92,11 @@ and Worker shutdown completion in that order. Reacquiring the local
 admission lock alone cannot establish a successful drain. Run the membership
 scenario separately to exercise denial of an unselected task.
 
+Use `--stream` to verify authenticated SQL creation, suspension, description,
+resumption and listing on QUERY. After a MetaServer restart a second JVM lists
+and drops the original stream. The test checks the single protected MinIO version,
+denied callers and repeated SQL submission keys. It does not start a Kafka source.
+
 Run the same command with `--semantic` to start a dedicated definition provider and a versioned
 FRAMES bucket. This mode checks authenticated CREATE, PUBLISH and SHOW, same-key replay,
 two publishers racing on one epoch, independent restart, and the exact retained definition.

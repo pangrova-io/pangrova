@@ -95,6 +95,10 @@ public final class SelectedMetaScope {
         return client.lineageDelivery(route);
     }
 
+    public StreamDefinitionClient streamDefinitions() {
+        return client.streamDefinitions(route);
+    }
+
     public SecurityAuditClient securityAudit() {
         return client.securityAudit(route);
     }

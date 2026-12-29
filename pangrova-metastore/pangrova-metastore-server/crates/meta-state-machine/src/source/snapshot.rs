@@ -1,6 +1,7 @@
 //! Original source/security snapshot closure. Each record links to exact
 //! selected canonical records from the same inactive/pinned generation.
 //! No provider IO, current ACL replay override, or compatibility row parser.
+mod external;
 mod iceberg;
 mod lineage;
 mod materialization;
@@ -1678,11 +1679,17 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             SourceRelativeValue::Source(SourceCell::Embedding(model)) => {
                 model.digest().map_err(err)?;
             }
+            SourceRelativeValue::Source(SourceCell::Stream(cell)) => {
+                cell.validate().map_err(err)?;
+            }
             SourceRelativeValue::Source(SourceCell::Cdc(lease)) => {
                 lease.expires().map_err(err)?;
             }
             // A producer declaration has no foreign keys. The source decoder has
             // already checked the row, digest-bound URI, version and applied cut.
+            SourceRelativeValue::Source(SourceCell::External(cell)) => {
+                self.external(cell, record.revision)?
+            }
             SourceRelativeValue::Source(SourceCell::SnapshotRegistration(_)) => {}
             SourceRelativeValue::Source(SourceCell::FileSpace(v)) => {
                 v.validate().map_err(err)?;

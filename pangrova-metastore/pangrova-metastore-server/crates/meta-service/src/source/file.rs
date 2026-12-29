@@ -65,6 +65,41 @@ fn decode_file_query(
                 schema: v.schema,
             }
         }
+        Q::ExternalRegistration(v) => {
+            use meta_protocol::source::{
+                acl::TableIdentity,
+                external::{Purpose, Query, Target},
+            };
+            let bad = || invalid("exact external registration");
+            let request = Query {
+                target: Target {
+                    table: TableIdentity {
+                        tenant: v.tenant,
+                        catalog: v.catalog,
+                        schema: v.schema,
+                        table: v.table,
+                    },
+                    incarnation: v.incarnation,
+                    revision: v.catalog_revision,
+                },
+                principal: v.principal,
+                authorization_revision: v.expected_authorization_revision,
+                page: v.page.try_into().map_err(|_| bad())?,
+                id: if v.registration_id.is_empty() {
+                    None
+                } else {
+                    Some(v.registration_id.try_into().map_err(|_| bad())?)
+                },
+                purpose: match v.purpose {
+                    1 => Purpose::Select,
+                    2 => Purpose::Register,
+                    3 => Purpose::Unregister,
+                    _ => return Err(bad()),
+                },
+            };
+            request.validate().map_err(|_| bad())?;
+            FileRegistryQuery::ExternalRegistration(Box::new(request))
+        }
         Q::ExternalSnapshots(v) => {
             if v.principal.trim().is_empty()
                 || v.principal.len() > 1024
@@ -153,6 +188,18 @@ pub(super) async fn read(
                 })
             }
             FileRegistryObservation::StorageProfile(None) => {
+                R::Missing(wire::FileRegistryMissing { cut: Some(cut) })
+            }
+            FileRegistryObservation::ExternalRegistration(Some(item)) => {
+                R::ExternalRegistration(wire::ExternalRegistrationObservation {
+                    cut: Some(cut),
+                    canonical_original: item.original,
+                    committed_revision: item.revision,
+                    page: item.page.bytes,
+                    next_page_sha256: item.page.next.to_vec(),
+                })
+            }
+            FileRegistryObservation::ExternalRegistration(None) => {
                 R::Missing(wire::FileRegistryMissing { cut: Some(cut) })
             }
             FileRegistryObservation::ExternalSnapshots(values) => {

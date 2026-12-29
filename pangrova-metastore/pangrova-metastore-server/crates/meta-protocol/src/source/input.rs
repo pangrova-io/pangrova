@@ -415,11 +415,7 @@ impl FrameProviderPolicy {
     /// Only explicit source policy can opt into task-window originals.
     pub const TASK_WINDOW_PURPOSE: u8 = 32;
     pub(crate) fn allowed_purposes(mask: u8) -> bool {
-        mask & !(15
-            | super::semantic::DEFINITION_PURPOSE
-            | Self::TASK_WINDOW_PURPOSE
-            | super::quality::RESULT_PURPOSE)
-            == 0
+        mask != 0
     }
     pub fn require_task_roster(
         &self,
@@ -449,8 +445,7 @@ impl FrameProviderPolicy {
     }
 
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        if self.purpose_mask == 0
-            || !Self::allowed_purposes(self.purpose_mask)
+        if !Self::allowed_purposes(self.purpose_mask)
             || self.key_prefix.is_empty()
             || self.key_prefix.len() > 800
             || self

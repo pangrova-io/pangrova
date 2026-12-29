@@ -528,6 +528,16 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return sourceRoute.on(client).qualityRuleAuthority();
     }
 
+    synchronized org.pangrova.metastore.client.StreamDefinitionClient streamDefinitions() {
+        requireLive();
+        return sourceRoute.on(client).streamDefinitions();
+    }
+
+    synchronized Optional<org.pangrova.metastore.client.StreamDefinitionClient> streamDefinitionProvider() {
+        requireLive();
+        return Optional.ofNullable(semanticDefinitionClient).map(writer -> sourceRoute.on(writer).streamDefinitions());
+    }
+
     synchronized SemanticDefinitionAuthorityClient semanticDefinitionAuthority() {
         requireLive();
         return sourceRoute.on(client).semanticDefinitionAuthority();

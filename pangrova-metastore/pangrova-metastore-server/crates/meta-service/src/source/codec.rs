@@ -258,6 +258,7 @@ pub(super) fn receipt(
             space: space.as_deref().map(wire_file_space),
             changed,
         }),
+        SourceOutcome::External(v) => O::ExternalRegistrationSha256(v.to_vec()),
         SourceOutcome::SnapshotRegistration(v, created) => {
             O::SnapshotRegistration(wire::SourceSnapshotRegistrationOutcome {
                 registration: Some(wire_registration(&v)),
@@ -300,6 +301,12 @@ pub(super) fn receipt(
                 claim_expires_at: o.expires_at.map(wire_time),
             })
         }
+        SourceOutcome::Stream(o) => O::Stream(wire::SourceStreamOutcome {
+            action: u32::from(o.action),
+            checkpoint: o.checkpoint.to_vec(),
+            epoch: o.epoch,
+            start_sha256: o.start.map(|s| s.to_vec()).unwrap_or_default(),
+        }),
         SourceOutcome::Cdc(o) => O::Cdc(wire::SourceCdcOutcome {
             stream_id: o.stream_id.to_vec(),
             registered: o.registered,

@@ -320,6 +320,10 @@ pub fn read_authorized_registry(
     membership: meta_protocol::storage::PersistedStoredMembership,
     limits: crate::ApplyLimits,
 ) -> io::Result<Option<FileRegistryObservation>> {
+    if let FileRegistryQuery::ExternalRegistration(request) = query {
+        let mut selected = super::Selected::at_prior(view, generation, applied, membership, limits);
+        return crate::source::external::read(&mut selected, request);
+    }
     if let FileRegistryQuery::ExternalSnapshots {
         tenant, principal, ..
     } = query
@@ -388,6 +392,9 @@ fn read_file_registry(
             *revision,
             get,
         )?),
+        Query::ExternalRegistration(_) => {
+            return Err(error("missing external registration authority"))
+        }
         Query::ExternalSnapshots {
             tenant,
             dataset,

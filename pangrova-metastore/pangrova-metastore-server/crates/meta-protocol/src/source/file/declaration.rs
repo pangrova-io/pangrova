@@ -54,7 +54,7 @@ pub struct ExternalSnapshot {
 }
 
 impl ExternalSnapshot {
-    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         declaration_key(1, &self.tenant, &self.dataset_uri, self.version)?;
         framed(p, self.tenant.as_bytes())?;
         text(&self.manifest_path, MAX_PATH_BYTES)?;
@@ -66,7 +66,7 @@ impl ExternalSnapshot {
         Ok(())
     }
 
-    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let value = Self {
             tenant: read_string(r, 1024, false)?,
             dataset_uri: read_string(r, MAX_URI_BYTES, false)?,

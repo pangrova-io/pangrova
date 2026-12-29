@@ -1119,6 +1119,7 @@ pub enum FileRegistryQuery {
         revision: u64,
     },
     ListStorageProfiles,
+    ExternalRegistration(Box<crate::source::external::Query>),
     ExternalSnapshots {
         tenant: String,
         principal: String,
@@ -1133,6 +1134,7 @@ pub enum FileRegistryObservation {
     FileSpaces(Vec<FileSpaceState>),
     StorageProfile(Option<StorageProfileState>),
     StorageProfiles(Vec<StorageProfileState>),
+    ExternalRegistration(Option<Box<crate::source::external::Observation>>),
     ExternalSnapshots(Vec<declaration::SnapshotRegistration>),
 }
 

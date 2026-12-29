@@ -341,6 +341,7 @@ final class QueryExecutionBootstrap {
             registerSecurityTasks();
             registerMetaGovernanceTasks();
             registerSemanticViewTasks(metadataFactory);
+            registerStreamTasks();
             registerDataCatalogTasks(queryDispatcherRef);
             if (writeCommitTracker != null && writeCommitTracker.managedInserts().isPresent()) {
                 var inserts = org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory.managedInsert(
@@ -546,13 +547,11 @@ final class QueryExecutionBootstrap {
             AtomicReference<QueryDispatcher> queryDispatcherRef) {
         if (metaCatalogAuthority != null) {
             registerSemanticViewTasks(metadataFactory);
+            registerStreamTasks();
         }
         registerDataCatalogTasks(queryDispatcherRef);
         if (indexing != null && indexing.getDdlExecutor() != null) {
             registerIndexTasks(metadataFactory, indexing.getDdlExecutor());
-        }
-        if (streamingBootstrap != null && streamingBootstrap.getDdlExecutor() != null) {
-            registerStreamTasks(metadataFactory, streamingBootstrap.getDdlExecutor());
         }
         if (metadataBootstrap.materializationRepository() != null && accessControl != null
                 && coordinationService != null && metadataDataSource != null) {
@@ -663,20 +662,37 @@ final class QueryExecutionBootstrap {
                 new org.pangrova.coordinator.query.execution.dispatch.task.AlterIndexTask(indexExecutor));
     }
 
-    private void registerStreamTasks(
-            org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory,
-            org.pangrova.streaming.coordinator.StreamDdlExecutor streamExecutor) {
-        factory.registerTask(org.pangrova.parser.api.ast.statement.stream.CreateStreamStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.stream.CreateStreamTask(streamExecutor));
-        factory.registerTask(org.pangrova.parser.api.ast.statement.stream.AlterStreamStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.stream.AlterStreamTask(streamExecutor));
-        factory.registerTask(org.pangrova.parser.api.ast.statement.stream.DropStreamStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.stream.DropStreamTask(streamExecutor));
-        factory.registerTask(org.pangrova.parser.api.ast.statement.stream.ShowStreamsStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.stream.ShowStreamsTask(streamExecutor));
-        factory.registerTask(org.pangrova.parser.api.ast.statement.stream.DescribeStreamStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.stream.DescribeStreamTask(
-                        streamExecutor, streamingBootstrap::eventWorkerCapacity));
+    private void registerStreamTasks() {
+        if (!config.streamingEnabled()
+                || !(metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority)) {
+            return;
+        }
+        var loader = StreamingBootstrap.class.getClassLoader();
+        var sources = org.pangrova.streaming.coordinator.CdcSourceRegistry.discover(loader);
+        var converters = org.pangrova.streaming.cdc.CdcRecordConverterRegistry.discover(loader);
+        java.util.function.Function<StatementExecutionContext, org.pangrova.streaming.coordinator.StreamDdlExecutor>
+                stream = context -> new org.pangrova.streaming.coordinator.StreamDdlExecutor(
+                        new org.pangrova.streaming.coordinator.StreamDdlContext(
+                                new MetaStreamDefinitions(context, authority, sourceObjects), converters, sources));
+        java.util.function.Function<String, org.pangrova.coordinator.streaming.enums.EventWorkerCapacity> capacity =
+                tenant -> streamingBootstrap == null
+                        ? org.pangrova.coordinator.streaming.enums.EventWorkerCapacity.UNOBSERVED
+                        : streamingBootstrap.eventWorkerCapacity(tenant);
+        metadataFactory.registerTask(org.pangrova.parser.api.ast.statement.stream.CreateStreamStatement.class,
+                (stmt, ctx) -> new org.pangrova.coordinator.query.execution.dispatch.task.stream.CreateStreamTask(
+                        stream.apply(ctx)).execute(stmt, ctx));
+        metadataFactory.registerTask(org.pangrova.parser.api.ast.statement.stream.AlterStreamStatement.class,
+                (stmt, ctx) -> new org.pangrova.coordinator.query.execution.dispatch.task.stream.AlterStreamTask(
+                        stream.apply(ctx)).execute(stmt, ctx));
+        metadataFactory.registerTask(org.pangrova.parser.api.ast.statement.stream.DropStreamStatement.class,
+                (stmt, ctx) -> new org.pangrova.coordinator.query.execution.dispatch.task.stream.DropStreamTask(
+                        stream.apply(ctx)).execute(stmt, ctx));
+        metadataFactory.registerTask(org.pangrova.parser.api.ast.statement.stream.ShowStreamsStatement.class,
+                (stmt, ctx) -> new org.pangrova.coordinator.query.execution.dispatch.task.stream.ShowStreamsTask(
+                        stream.apply(ctx)).execute(stmt, ctx));
+        metadataFactory.registerTask(org.pangrova.parser.api.ast.statement.stream.DescribeStreamStatement.class,
+                (stmt, ctx) -> new org.pangrova.coordinator.query.execution.dispatch.task.stream.DescribeStreamTask(
+                        stream.apply(ctx), capacity).execute(stmt, ctx));
     }
 
     private void registerDynamicTableTasks(

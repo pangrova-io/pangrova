@@ -132,6 +132,7 @@ service SourceAuthorityService {
   // and its externally uploaded immutable write/request frames. No new authority.
   rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
   rpc ReadEmbeddingModels(ReadEmbeddingModelsRequest) returns (ReadEmbeddingModelsResponse);
+  rpc ReadStreamDefinitions(ReadStreamDefinitionsRequest) returns (ReadStreamDefinitionsResponse);
   rpc ReadSecurityAudit(ReadSecurityAuditRequest) returns (ReadSecurityAuditResponse);
   rpc ReadFileRegistry(ReadFileRegistryRequest) returns (ReadFileRegistryResponse);
 }
@@ -189,12 +190,14 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_QUALITY_AUDIT = 46;
   SOURCE_INTENT_KIND_LINEAGE_DELIVERY = 48;
   SOURCE_INTENT_KIND_TENANT_MEMBERSHIP = 49;
+  SOURCE_INTENT_KIND_STREAM = 56;
   SOURCE_INTENT_KIND_SECURITY_AUDIT = 52;
   SOURCE_INTENT_KIND_PAIMON_CREATE = 55;
   SOURCE_INTENT_KIND_PRIVILEGE = 50;
   SOURCE_INTENT_KIND_EMBEDDING = 58;
   SOURCE_INTENT_KIND_CDC = 51;
   SOURCE_INTENT_KIND_DECLARE_SNAPSHOT = 53;
+  SOURCE_INTENT_KIND_EXTERNAL = 57;
 }
 
 message SourceAuthorityMutationRequest {
@@ -224,12 +227,14 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope quality_audit = 27;
     IntentEnvelope lineage_delivery = 29;
     IntentEnvelope tenant_membership = 30;
+    IntentEnvelope stream = 37;
     IntentEnvelope security_audit = 33;
     IntentEnvelope paimon_create = 36;
     IntentEnvelope privilege = 31;
     IntentEnvelope embedding = 39;
     IntentEnvelope cdc = 32;
     IntentEnvelope declare_snapshot = 34;
+    IntentEnvelope external = 38;
   }
 }
 
@@ -478,6 +483,7 @@ message SourceAuthorityMutationReceipt {
     SourceFileSpaceOutcome file_space = 24;
     SourceStorageProfileOutcome storage_profile = 25;
     SourceSnapshotRegistrationOutcome snapshot_registration = 37;
+    bytes external_registration_sha256 = 41;
     ManagedIcebergCatalogOutcome managed_iceberg_catalog = 26;
     SourceSemanticOutcome semantic = 27;
     SourceQualityRuleOutcome quality_rule = 28;
@@ -485,6 +491,7 @@ message SourceAuthorityMutationReceipt {
     SourceQualityAuditOutcome quality_audit = 30;
     SourceLineageDeliveryOutcome lineage_delivery = 32;
     SourceTenantMembershipOutcome tenant_membership = 33;
+    SourceStreamOutcome stream = 40;
     SourceSecurityAuditOutcome security_audit = 36;
     SourcePaimonCreateOutcome paimon_create = 39;
     SourcePrivilegeOutcome privilege = 34;
@@ -500,6 +507,7 @@ message SourceAuthorityEntered {
     TASK = 2;
     CATALOG_CONFIG = 3;
     NATIVE_PROVIDER = 4;
+    STREAM = 7;
     SEMANTIC = 5;
     QUALITY_RESULT = 6;
   }
@@ -1058,6 +1066,7 @@ message ReadFileRegistryRequest {
     FileRegistryStorageProfileRevision storage_profile_revision = 14;
     FileRegistryListStorageProfiles list_storage_profiles = 15;
     FileRegistryExternalSnapshots external_snapshots = 16;
+    ExternalRegistrationQuery external_registration = 17;
   }
 }
 
@@ -1067,6 +1076,34 @@ message FileRegistryExternalSnapshots {
   optional uint64 version = 2;
   string tenant = 3;
   string principal = 4;
+}
+
+// A bounded page is usable only together with the committed registration and digest.
+message ExternalRegistrationQuery {
+  string tenant = 1;
+  string principal = 2;
+  string catalog = 3;
+  string incarnation = 4;
+  uint64 catalog_revision = 5;
+  string schema = 6;
+  string table = 7;
+  uint32 page = 8;
+  bytes registration_id = 9;
+  enum Purpose {
+    PURPOSE_UNSPECIFIED = 0;
+    PURPOSE_SELECT = 1;
+    PURPOSE_REGISTER = 2;
+    PURPOSE_UNREGISTER = 3;
+  }
+  Purpose purpose = 10;
+  uint64 expected_authorization_revision = 11;
+}
+message ExternalRegistrationObservation {
+  FileRegistryCut cut = 1;
+  bytes canonical_original = 2;
+  uint64 committed_revision = 3;
+  bytes page = 4;
+  bytes next_page_sha256 = 5;
 }
 
 message SourceSnapshotRegistrationOutcome {
@@ -1126,6 +1163,7 @@ message ReadFileRegistryResponse {
     FileRegistryStorageProfileObservation storage_profile = 3;
     FileRegistryStorageProfileListObservation storage_profiles = 4;
     FileRegistrySnapshotListObservation external_snapshots = 8;
+    ExternalRegistrationObservation external_registration = 9;
     FileRegistryMissing missing = 5;
     SourceAuthorityUnavailable unavailable = 6;
   }
@@ -1583,4 +1621,46 @@ message ReadSecurityAuditResponse {
 // Paimon snapshot or writer permission is implied by this declaration.
 message SourcePaimonCreateOutcome {
   bytes declaration_sha256 = 1;
+}
+
+// Stream definitions belong to the authenticated SQL owner. The object body
+// and source configuration never cross the Raft command boundary.
+message SourceStreamOutcome {
+  uint32 action = 1;
+  bytes checkpoint = 2;
+  uint64 epoch = 3;
+  bytes start_sha256 = 4;
+}
+message ReadStreamDefinitionsRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  string tenant = 3;
+  string principal = 4;
+  uint64 authorization_revision = 5;
+  optional string name = 6;
+}
+message StreamDefinitionRecord {
+  string name = 1;
+  bytes checkpoint = 2;
+  uint64 epoch = 3;
+  bool suspended = 4;
+  string catalog = 5;
+  string schema = 6;
+  string table = 7;
+  bytes original = 8;
+  AnchorInstant created_at = 9;
+  AnchorInstant updated_at = 10;
+}
+message StreamDefinitionPage {
+  ReadStreamDefinitionsRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  repeated StreamDefinitionRecord rows = 5;
+}
+message ReadStreamDefinitionsResponse {
+  oneof result {
+    StreamDefinitionPage page = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
 }

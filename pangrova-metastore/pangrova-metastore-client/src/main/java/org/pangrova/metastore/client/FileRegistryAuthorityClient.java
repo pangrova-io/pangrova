@@ -291,7 +291,12 @@ public final class FileRegistryAuthorityClient {
         };
     }
 
-    private <T> MutationOutcome<T> mutate(SourceAuthorityMutationRequest original, MetaCallDeadline workflow,
+    /** The same selected Coordinator and source route own external table metadata. */
+    public ExternalRegistrationClient externalRegistrations() {
+        return new ExternalRegistrationClient(this, route);
+    }
+
+    <T> MutationOutcome<T> mutate(SourceAuthorityMutationRequest original, MetaCallDeadline workflow,
             Function<SourceAuthorityMutationReceipt, Applied<T>> decode) {
         Instant deadline = MetaWireCodec.decodeInstant(original.getAbsoluteDeadline());
         workflow.limit(deadline);
@@ -504,7 +509,7 @@ public final class FileRegistryAuthorityClient {
         };
     }
 
-    private ReadFileRegistryResponse read(ReadFileRegistryRequest request, Instant deadline,
+    ReadFileRegistryResponse read(ReadFileRegistryRequest request, Instant deadline,
             MetaCallDeadline workflow) {
         workflow.limit(deadline);
         var response = MetaClient.unary(channel, READ, request, MAX_REQUEST, workflow);
@@ -527,7 +532,7 @@ public final class FileRegistryAuthorityClient {
         return receipt;
     }
 
-    private void requireCut(FileRegistryCut cut, Instant deadline) {
+    void requireCut(FileRegistryCut cut, Instant deadline) {
         if (!cut.hasApplied() || !cut.hasObservedAt()) throw invalid("Incomplete file registry read cut");
         ReadObservationChecks.requireObservation(route, cut.getApplied(), cut.getObservedAt(), deadline);
     }

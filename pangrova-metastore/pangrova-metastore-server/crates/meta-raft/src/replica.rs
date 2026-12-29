@@ -54,6 +54,7 @@ pub(crate) mod source {
     pub(crate) mod file;
     pub(crate) mod security_audit;
     pub(super) mod snapshot;
+    pub(crate) mod stream;
     #[cfg(test)]
     mod tests {
         mod archive;

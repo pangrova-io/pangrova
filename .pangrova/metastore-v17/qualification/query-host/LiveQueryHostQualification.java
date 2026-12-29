@@ -57,7 +57,8 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         boolean paimon = args.length == 2 && args[1].equals("--paimon-create");
         assertEquals(paimon, LiveMetaQueryHost.PAIMON_CREATE);
         boolean quality = qualityWorker || lance || args.length == 2 && args[1].equals("--quality");
-        boolean semantic = args.length == 2 && args[1].equals("--semantic");
+        boolean stream = args.length == 2 && args[1].equals("--stream");
+        boolean semantic = stream || args.length == 2 && args[1].equals("--semantic");
         if (!remote && !alter && !semantic && !quality && !paimon && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
         LiveMetaQueryHost.verifyDedicatedStoreSelection();
         ensureDockerAvailable();
@@ -125,7 +126,18 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             }
             if (qualityWorker) verifyMeasurement(Path.of(args[0]), frames, scheduled);
             else if (remote) verifyTaskWindow(Path.of(args[0]), frames, frames.versions(), fault, unresolved);
-            if (semantic) {
+            if (stream) {
+                var definitions = frames.versions();
+                assertEquals(1, definitions.size());
+                var original = definitions.get(0);
+                org.assertj.core.api.Assertions.assertThat(original.objectKey())
+                        .startsWith(frames.location().baseKey() + "/streams/definitions/");
+                var json = org.pangrova.common.json.JsonMapperFactory.shared().readTree(
+                        frames.readExact(original, java.time.Duration.ofSeconds(5)));
+                assertEquals("lake.sales.orders", json.get("target").asText());
+                assertEquals("order_changes", json.get("name").asText());
+                assertEquals("orders", json.get("source").get("topic").asText());
+            } else if (semantic) {
                 var definitions = frames.versions();
                 assertEquals(1, definitions.size());
                 var actual = definitions.get(0);
@@ -317,7 +329,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             // SHOW and SET always publish two pairs. The third is ALTER, a Native read or the no-capacity failure.
             int expected = LiveMetaQueryHost.PAIMON_CREATE ? 12 : 6;
             int total = routes.write().enabled() ? 4 + 2 * routes.write().journalPairs()
-                    : routes.quality() ? (LiveMetaQueryHost.LANCE_QUALITY ? 18 : process == null ? 22 : scheduled ? 22 : 24) : semantic ? 16 : expected;
+                    : routes.quality() ? (LiveMetaQueryHost.LANCE_QUALITY ? 18 : process == null ? 22 : scheduled ? 22 : 24) : LiveMetaQueryHost.STREAM ? 14 : semantic ? 16 : expected;
             assertEquals(total, original.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {
@@ -330,7 +342,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                         .containsAll(remaining).hasSize(remaining.size() + 4);
             } else if (semantic || routes.quality()) {
                 org.assertj.core.api.Assertions.assertThat(bucket.versions())
-                        .containsAll(remaining).hasSize(remaining.size() + (routes.write().enabled() ? 4 : routes.quality() ? 6 : 2));
+                        .containsAll(remaining).hasSize(remaining.size() + (LiveMetaQueryHost.STREAM ? 4 : routes.write().enabled() ? 4 : routes.quality() ? 6 : 2));
             } else {
                 assertEquals(remaining, bucket.versions());
             }

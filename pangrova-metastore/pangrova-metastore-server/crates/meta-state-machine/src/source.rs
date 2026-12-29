@@ -5,6 +5,7 @@ pub(crate) mod activation;
 pub(crate) mod admission;
 mod apply;
 mod embedding;
+mod external;
 mod file;
 mod iceberg;
 pub(crate) mod journal;
@@ -17,6 +18,7 @@ mod security_audit;
 mod selection;
 mod semantic;
 mod statement;
+mod stream;
 mod table;
 pub(crate) mod worker;
 
@@ -51,6 +53,7 @@ pub use read::{
     IcebergInputContext, SourceActiveTenantRead, SourceSqlSessionRead,
 };
 pub use security_audit::{read_security_audit, AuditPage};
+pub use stream::read_stream_definitions;
 pub use worker::{
     read_worker_execution_authority, SelectedWorkerExecutionProof, WorkerExecutionProofIntent,
 };
@@ -783,6 +786,10 @@ pub(crate) fn stage_source_authority(
     if mutation.entered_now {
         if matches!(cmd.intent, SourceIntent::QualityResult(_)) {
             Ok(TypedResponse::QualityResultEntered {
+                receipt: mutation.receipt,
+            })
+        } else if matches!(cmd.intent, SourceIntent::Stream(_)) {
+            Ok(TypedResponse::StreamEntered {
                 receipt: mutation.receipt,
             })
         } else if matches!(cmd.intent, SourceIntent::Semantic(_)) {

@@ -26,6 +26,8 @@ const SELF_ACTOR_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadCurrentSourceActor";
 const EMBEDDING_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadEmbeddingModels";
+const STREAM_READ_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadStreamDefinitions";
 const SECURITY_AUDIT_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSecurityAudit";
 const FILE_REGISTRY_READ_PATH: &str =
@@ -65,6 +67,7 @@ const RECEIPT_REPLY_BYTES: usize = meta_protocol::source::publication::MAX_SOURC
 const FILE_REGISTRY_REPLY_BYTES: usize = 4 * 1024 * 1024 + 64 * 1024;
 pub struct SourceAuthorityTransport<T: SourceRpc> {
     ordinary: SourceAuthorityServiceServer<T>,
+    stream: SourceAuthorityServiceServer<T>,
     security_audit: SourceAuthorityServiceServer<T>,
     file_registry: SourceAuthorityServiceServer<T>,
     source: SourceAuthorityServiceServer<T>,
@@ -80,6 +83,7 @@ impl<T: SourceRpc> Clone for SourceAuthorityTransport<T> {
         Self {
             ordinary: self.ordinary.clone(),
             file_registry: self.file_registry.clone(),
+            stream: self.stream.clone(),
             security_audit: self.security_audit.clone(),
             source: self.source.clone(),
             receipt: self.receipt.clone(),
@@ -98,6 +102,9 @@ impl<T: SourceRpc> SourceAuthorityTransport<T> {
             ordinary: SourceAuthorityServiceServer::from_arc(inner.clone())
                 .max_decoding_message_size(ORDINARY_BYTES)
                 .max_encoding_message_size(ORDINARY_BYTES),
+            stream: SourceAuthorityServiceServer::from_arc(inner.clone())
+                .max_decoding_message_size(ORDINARY_BYTES)
+                .max_encoding_message_size(512 * 1024),
             security_audit: SourceAuthorityServiceServer::from_arc(inner.clone())
                 .max_decoding_message_size(ORDINARY_BYTES)
                 .max_encoding_message_size(512 * 1024),
@@ -146,6 +153,7 @@ where
         let service = match req.uri().path() {
             MUTATE_PATH | RESOLVE_PATH => &mut self.receipt,
             EMBEDDING_READ_PATH | SECURITY_AUDIT_READ_PATH => &mut self.security_audit,
+            STREAM_READ_PATH => &mut self.stream,
             FILE_REGISTRY_READ_PATH => &mut self.file_registry,
             SELF_ACTOR_PATH | SQL_SESSION_READ_PATH | QUALITY_RESULT_PATH => &mut self.ordinary,
             CATALOG_ACL_READ_PATH => &mut self.catalog_acl,

@@ -15,6 +15,7 @@ mod quality;
 mod security_audit;
 mod semantic;
 mod session;
+mod stream;
 mod task;
 mod transport;
 
@@ -122,6 +123,14 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
         let (certificate, _permit) = self.admit(&request)?;
         embedding::read(self, certificate, request.into_inner()).await
     }
+    async fn read_stream_definitions(
+        &self,
+        request: Request<wire::ReadStreamDefinitionsRequest>,
+    ) -> Result<Response<wire::ReadStreamDefinitionsResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        stream::read(self, certificate, request.into_inner()).await
+    }
+
     async fn read_security_audit(
         &self,
         request: Request<wire::ReadSecurityAuditRequest>,

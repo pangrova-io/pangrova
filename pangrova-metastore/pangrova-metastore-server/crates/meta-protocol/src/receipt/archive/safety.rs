@@ -596,6 +596,7 @@ fn terminal_source_receipt(r: &crate::source::publication::SourceAuthorityReceip
   |O::TenantMembership(_)
   |O::SecurityAudit(_)
   |O::Embedding(_)
+  |O::Stream(_)
   |O::Cdc(_)
   |O::PaimonCreate(_)
   |O::Privilege(_)
