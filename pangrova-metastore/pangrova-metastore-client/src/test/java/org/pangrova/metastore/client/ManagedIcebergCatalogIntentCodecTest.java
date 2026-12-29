@@ -109,4 +109,22 @@ final class ManagedIcebergCatalogIntentCodecTest {
         assertEquals("32965a7d745bad41238b74f0a86f09ea1382f0358088c77db90f0c10ef99099f",
                 HexFormat.of().formatHex(encoded.intentSha256().toByteArray()));
     }
+
+    @Test
+    void originalCreateMatchesRustAndRejectsDifferentCoordinator() {
+        var uuid = UUID.fromString("07070707-0707-0707-0707-070707070707");
+        var owner = new DdlOwner(new ExecutionAnchor("run", "coordinator", "process", 3,
+                Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), "03".repeat(32), 1);
+        var permit = new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, "04".repeat(32), 5);
+        var action = new ManagedIcebergCatalogIntentCodec.CreateTable("raw", "events", uuid, "s3://bucket/table",
+                "s3://bucket/v1", 2, Optional.of(permit));
+        var intent = new ManagedIcebergCatalogIntentCodec.Intent("03".repeat(32), "tenant-a", "alice",
+                "lake", "inc", 2, action);
+        assertEquals("cfe48ef47d587a1d828e63ca8ff932e1dc8dbfe30805901d363f5b055c98f395",
+                ManagedIcebergCatalogIntentCodec.createStatementSha256(intent));
+        assertThrows(IllegalArgumentException.class, () -> new ManagedIcebergCatalogIntentCodec.Intent(
+                "06".repeat(32), "tenant-a", "alice", "lake", "inc", 2, action));
+        assertThrows(IllegalArgumentException.class, () ->
+                new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, "04".repeat(32), 0));
+    }
 }

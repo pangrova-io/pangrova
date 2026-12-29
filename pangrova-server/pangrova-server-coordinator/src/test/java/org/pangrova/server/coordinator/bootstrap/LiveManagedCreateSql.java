@@ -22,19 +22,20 @@ import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.post;
 import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.readState;
 
 /** Authenticated DDL and Flight reads against two separately enrolled Coordinators. */
-record LivePaimonCreateSql(HttpClient client, String root, String member, String outsider) {
+record LiveManagedCreateSql(HttpClient client, String root, String member, String outsider) {
+    private static final String FORMAT = LiveMetaQueryHost.ICEBERG_CREATE ? "Iceberg" : "Paimon";
     private static final String CREATE = "CREATE TABLE lake.sales.orders (id BIGINT)";
     private static final String PRIMARY = "CREATE TABLE lake.sales.orders (id BIGINT, payload BIGINT, "
             + "PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet','bucket'='1')";
     private static final String DESCRIBE = "DESCRIBE TABLE lake.sales.orders";
 
     static void verify(SignedOidcIssuer issuer, int port, boolean restart) throws Exception {
-        var sql = new LivePaimonCreateSql(HttpClient.newHttpClient(), "http://127.0.0.1:" + port + "/v1/",
+        var sql = new LiveManagedCreateSql(HttpClient.newHttpClient(), "http://127.0.0.1:" + port + "/v1/",
                 issuer.token("pangrova", true, "lake-owner"), issuer.token("pangrova", true, "lake-owne"));
         if (!restart) {
             var sessions = URI.create(sql.root + "sql-sessions");
             var session = JsonMapperFactory.shared().readValue(execute(sql.client,
-                    bearer(post(sessions, "paimon-session"), sql.member), 200), SqlSessionRevisionResponse.class);
+                    bearer(post(sessions, FORMAT + "-session"), sql.member), 200), SqlSessionRevisionResponse.class);
             if (LiveMetaQueryHost.PAIMON_EVOLVE) {
                 sql.run("create", PRIMARY, session, null);
                 sql.run("describe-initial", DESCRIBE, session, "id,payload");
@@ -59,7 +60,7 @@ record LivePaimonCreateSql(HttpClient client, String root, String member, String
             String expected) throws Exception {
         var json = JsonMapperFactory.shared();
         var query = root + "query/";
-        var request = HttpRequest.newBuilder(URI.create(query + "submit")).header("Idempotency-Key", "paimon-" + key)
+        var request = HttpRequest.newBuilder(URI.create(query + "submit")).header("Idempotency-Key", FORMAT + "-" + key)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(session == null
                         ? Map.of("query", statement)
@@ -75,13 +76,13 @@ record LivePaimonCreateSql(HttpClient client, String root, String member, String
                 .atMost(Duration.ofSeconds(20)).until(() -> readState(client, wait, member),
                         state -> state.resultEndpoint() != null || state.error() != null || state.drained());
         boolean duplicate = key.equals("duplicate");
-        System.out.println("PAIMON key=" + key + " anonymous=401 outsider=403 query=" + accepted.queryId()
+        System.out.println(FORMAT + " key=" + key + " anonymous=401 outsider=403 query=" + accepted.queryId()
                 + " state=" + result.state() + " error=" + result.error());
         if (duplicate) {
             assertThat(result.error()).isNotNull();
             assertEquals(org.pangrova.common.enums.PangrovaErrorCode.METADATA_METASTORE_ERROR.getCode(),
                     result.error().errorCode());
-            assertEquals("Paimon CREATE rejected: CONFLICT", result.error().message());
+            assertEquals(FORMAT + " CREATE rejected: CONFLICT", result.error().message());
             assertThat(result.resultEndpoint()).isNull();
         } else {
             assertThat(result.error()).isNull();

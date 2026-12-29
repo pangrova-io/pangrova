@@ -448,6 +448,13 @@ receipt delivery. A lookup miss proceeds through normal admission and
 the final journal check, so concurrent submissions cannot both publish
 the same request. An unavailable authority cannot establish a miss.
 
+When a different Coordinator receives a retry, it requests the original
+process's HTTP address from MetaServer. One registry read must confirm
+both Ready leases and match the original incarnation, certificate digest
+and enrollment revision. A changed credential or an expired lease prevents
+redirection. The ingress cannot substitute its own HTTP address or submit
+the statement again.
+
 Coordinators that serve receipt recovery must share the same query peer
 signing key and have access to the original versioned journal route. Retain
 both immutable object versions throughout the receipt window. Rotation that

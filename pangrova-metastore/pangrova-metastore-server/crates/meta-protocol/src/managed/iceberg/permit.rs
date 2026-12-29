@@ -111,3 +111,28 @@ fn digest(out: &mut Vec<u8>, bytes: Hash) -> Result<(), CodecError> {
 fn hash(r: &mut Cursor<'_>) -> Result<Hash, CodecError> {
     r.take(32)?.try_into().map_err(|_| CodecError::Truncated)
 }
+
+/// Proof for an SQL CREATE, signed over the final SDK pointer as well as the original execution.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IcebergCreatePermit {
+    pub owner: DdlExecutionOwner,
+    pub acceptance_sha256: Hash,
+    pub authorization_revision: u64,
+}
+
+impl IcebergCreatePermit {
+    pub(super) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.owner.append(out)?;
+        digest(out, self.acceptance_sha256)?;
+        out.extend(revision(self.authorization_revision)?.to_be_bytes());
+        Ok(())
+    }
+
+    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            owner: DdlExecutionOwner::read(r)?,
+            acceptance_sha256: hash(r)?,
+            authorization_revision: r.u64()?,
+        })
+    }
+}

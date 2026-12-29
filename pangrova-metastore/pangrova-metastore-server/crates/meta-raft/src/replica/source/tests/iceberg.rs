@@ -648,6 +648,7 @@ async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
                 properties: vec![],
             },
             ManagedIcebergCatalogAction::CreateTable {
+                permit: None,
                 namespace: "raw".into(),
                 table: name.into(),
                 table_uuid: [(i + 1) as u8; 16],
@@ -1097,6 +1098,7 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     let create_table = intent(
         &f,
         ManagedIcebergCatalogAction::CreateTable {
+            permit: None,
             namespace: "raw".into(),
             table: "events".into(),
             table_uuid: [7; 16],
@@ -1105,6 +1107,47 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
             format_version: 2,
         },
     );
+    // An active catalog owner and CREATE_TABLE grant alone cannot publish a foreground SQL result.
+    let mut unadmitted = create_table.clone();
+    let ManagedIcebergCatalogAction::CreateTable { permit, .. } = &mut unadmitted.action else {
+        unreachable!()
+    };
+    *permit = Some(Box::new(
+        meta_protocol::managed::iceberg::IcebergCreatePermit {
+            owner: meta_protocol::source::publication::DdlExecutionOwner {
+                execution_id: "unadmitted-query".into(),
+                owner_id: "coordinator".into(),
+                owner_incarnation: "original".into(),
+                fence: 3,
+                coordinator_certificate_sha256: f.certificate,
+                coordinator_enrollment_revision: 1,
+            },
+            acceptance_sha256: [4; 32],
+            authorization_revision: 5,
+        },
+    ));
+    let denied = apply_intent(
+        &sm,
+        &mut f,
+        &db,
+        &route,
+        activation,
+        unadmitted,
+        b"table-create-without-admission",
+        4,
+    )
+    .await;
+    assert!(
+        matches!(
+            denied,
+            TypedResponse::SourceAuthorityRejected {
+                reason: SourceAuthorityRejection::PermissionDenied,
+                ..
+            }
+        ),
+        "{denied:?}"
+    );
+    // The following declaration of the very same UUID, root and name proves there was no partial claim.
     let response = apply_intent(
         &sm,
         &mut f,
@@ -1427,6 +1470,7 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
         let create = intent(
             &f,
             ManagedIcebergCatalogAction::CreateTable {
+                permit: None,
                 namespace: "raw".into(),
                 table: "events_v2".into(),
                 table_uuid: uuid,
@@ -1489,6 +1533,7 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     let missing = intent(
         &f,
         ManagedIcebergCatalogAction::CreateTable {
+            permit: None,
             namespace: "raw".into(),
             table: "t".into(),
             table_uuid: [8; 16],
@@ -1643,6 +1688,7 @@ async fn actual_managed_iceberg_pointer_replicates_and_survives_restart() {
         intent(
             &f,
             ManagedIcebergCatalogAction::CreateTable {
+                permit: None,
                 namespace: "raw".into(),
                 table: "events".into(),
                 table_uuid: [7; 16],
@@ -1808,6 +1854,7 @@ async fn actual_managed_iceberg_identity_is_exclusive_across_restart_and_recreat
     let wildcard = original_grant(1, "ALL", "CATALOG", "lake");
     install_grants(&db, &fixture, vec![wildcard.clone(), exact.clone()]);
     let create = |table: &str, uuid: u8, root: &str| ManagedIcebergCatalogAction::CreateTable {
+        permit: None,
         namespace: "raw".into(),
         table: table.into(),
         table_uuid: [uuid; 16],
@@ -2101,6 +2148,7 @@ async fn visible_namespaces_pin_acl_and_project_only_selectable_names_after_reop
         let create = intent(
             &f,
             ManagedIcebergCatalogAction::CreateTable {
+                permit: None,
                 namespace: "raw".into(),
                 table: table.into(),
                 table_uuid: [uuid; 16],

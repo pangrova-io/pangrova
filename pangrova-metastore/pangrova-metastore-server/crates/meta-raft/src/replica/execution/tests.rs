@@ -46,6 +46,7 @@ use openraft::storage::RaftStateMachine;
 use std::{fs, path::PathBuf, sync::Arc};
 mod ddl;
 mod embedding;
+mod iceberg;
 mod maintenance;
 mod paimon;
 mod parent;
@@ -513,7 +514,7 @@ pub(in crate::replica) enum SourceFixture {
     Standard,
     Semantic,
     Rules(bool),
-    Paimon,
+    ManagedCatalog(&'static str),
     Privilege,
     Embedding,
     TenantAdmin,
@@ -548,8 +549,8 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
         // evidence. Every current pending signature is freshly verified here.
         let (_, mut policy) = SourceScopePolicy::decode(&hex(source_vectors::POLICY)).unwrap();
         let mut page = SourceBootstrapImportPage::decode(&hex(source_vectors::PAGE)).unwrap();
-        if matches!(source, SourceFixture::Paimon) {
-            paimon::configure(&mut policy, &mut page);
+        if let SourceFixture::ManagedCatalog(provider) = source {
+            ddl::configure_catalog(&mut policy, &mut page, provider);
         }
         if matches!(source, SourceFixture::Embedding) {
             embedding::configure(&mut policy, &mut page);
@@ -631,7 +632,7 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             | SourceFixture::TenantLimits(_) => {}
             SourceFixture::FullQuota
             | SourceFixture::Semantic
-            | SourceFixture::Paimon
+            | SourceFixture::ManagedCatalog(_)
             | SourceFixture::Embedding
             | SourceFixture::Privilege
             | SourceFixture::TenantAdmin
@@ -2354,6 +2355,7 @@ enum JournalScenario {
     Semantic,
     Rules(rules::Case),
     Paimon,
+    Iceberg,
     Privilege(bool),
     Embedding,
     SecurityAudit,
@@ -2654,6 +2656,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             | JournalScenario::Parent
             | JournalScenario::Rules(_)
             | JournalScenario::Paimon
+            | JournalScenario::Iceberg
             | JournalScenario::Privilege(_)
             | JournalScenario::TenantAdmin
             | JournalScenario::Semantic
@@ -2663,7 +2666,9 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         if let JournalScenario::Rules(named) = scenario {
             SourceFixture::Rules(matches!(named, rules::Case::Named))
         } else if matches!(scenario, JournalScenario::Paimon) {
-            SourceFixture::Paimon
+            SourceFixture::ManagedCatalog("paimon")
+        } else if matches!(scenario, JournalScenario::Iceberg) {
+            SourceFixture::ManagedCatalog("iceberg")
         } else if matches!(scenario, JournalScenario::Embedding) {
             SourceFixture::Embedding
         } else if matches!(scenario, JournalScenario::Privilege(_)) {
@@ -2871,6 +2876,8 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         "actual-quality-parent"
     } else if matches!(scenario, JournalScenario::Paimon) {
         "actual-paimon"
+    } else if matches!(scenario, JournalScenario::Iceberg) {
+        "actual-iceberg"
     } else if matches!(scenario, JournalScenario::Privilege(_)) {
         "actual-privilege"
     } else if matches!(scenario, JournalScenario::TenantAdmin) {
@@ -2992,6 +2999,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
                 scenario,
                 JournalScenario::Rules(_)
                     | JournalScenario::Paimon
+                    | JournalScenario::Iceberg
                     | JournalScenario::Privilege(_)
                     | JournalScenario::TenantAdmin
                     | JournalScenario::Parent
@@ -3359,17 +3367,24 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         parent::recover(&db, &mut sm, &mut f, standby.unwrap(), proof).await;
         return;
     }
-    if matches!(scenario, JournalScenario::Paimon) {
+    if matches!(scenario, JournalScenario::Paimon | JournalScenario::Iceberg) {
         let foreground = ddl::Foreground {
             db: &db,
             route: &source,
             issuer: &issuer,
             journal_actor: actor,
         };
-        Box::pin(paimon::exercise(
-            &mut sm, &mut f, foreground, owner, admission,
-        ))
-        .await;
+        if matches!(scenario, JournalScenario::Iceberg) {
+            Box::pin(iceberg::exercise(
+                &mut sm, &mut f, foreground, owner, admission,
+            ))
+            .await;
+        } else {
+            Box::pin(paimon::exercise(
+                &mut sm, &mut f, foreground, owner, admission,
+            ))
+            .await;
+        }
         return;
     }
     if let JournalScenario::Privilege(profile) = scenario {

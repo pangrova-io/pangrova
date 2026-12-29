@@ -74,7 +74,7 @@ public final class LiveScheduledRule {
         authorities = new MetaQueryJournalPublisher.Authorities(process, member::requireConfirmedReady,
                 member::requireConfirmedRegistration, workflow -> {
                     throw new AssertionError("Unexpected redirection of an original query");
-                }, catalog.on(issuer).sourceIssuerAuthority(),
+                }, registration::readEndpoint, catalog.on(issuer).sourceIssuerAuthority(),
                 new MetaTenantMembership(catalog.sourceCatalogAuthority(), member::requireConfirmedReady),
                 execution.queryJournalAuthority(), execution.on(issuer).queryJournalAuthority(),
                 execution.on(provider).queryJournalAuthority());

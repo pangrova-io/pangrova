@@ -330,9 +330,12 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             System.arraycopy(manifestBody, 0, signedManifest, 0, manifestBody.length);
             System.arraycopy(manifestSig, 0, signedManifest, manifestBody.length, manifestSig.length);
             Path signedManifestPath = writePrivate(work.resolve("manifest.signed"), signedManifest);
+            boolean peersSelected = host.isPresent()
+                    && host.orElseThrow().participants() instanceof LiveQueryHostScenario.Peers<?>;
             Path configPath = writePrivate(work.resolve("config-0.json"),
                     nodeConfigJson(storageRoot, peerPort, userPort, providerPort, authority.root(), peerId, userId,
-                            adminId, providerLeafHex).getBytes(StandardCharsets.UTF_8));
+                            adminId, providerLeafHex, peersSelected)
+                            .getBytes(StandardCharsets.UTF_8));
 
             // 1. Real fresh-root process; operator root recovery authority provisions the root backup provider.
             LiveMetaServerProcess fresh = LiveMetaServerProcess.start(binary, List.of("fresh-root",
@@ -428,6 +431,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     : catalogSeed.isPresent() ? catalogSeed.orElseThrow().initialRows()
                     : embedding ? LiveEmbeddingGrants.signedRows()
                     : host.isPresent() ? LiveManagedIcebergCatalog.emptyCatalogRows() : LiveManagedIcebergCatalog.rows();
+            if (peersSelected) {
+                var signed = new java.util.ArrayList<>(sourceRows);
+                signed.add(SourceBootstrapCodec.aclMember("tenant-a", "bob"));
+                sourceRows = java.util.List.copyOf(signed);
+            }
             var qualityPolicy = catalogSeed.isPresent() ? catalogSeed.orElseThrow().prepareReadPolicy()
                     : Optional.<SourceBootstrapCodec.Row>empty();
             if (qualityPolicy.isPresent()) {
@@ -736,6 +744,21 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                                 RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                                 identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
                                 "enroll-dedicated-host", deadline(10)));
+                if (participants instanceof LiveQueryHostScenario.Peers<T> peers) {
+                    var ingress = authority.issueForMappedEndpoint("query-ingress", "localhost", loopback);
+                    var leaf = HexFormat.of().parseHex(leafSha256Hex(ingress.certificateChain()));
+                    var peer = new MetaClientConfig("localhost", userPort, "localhost", CLUSTER, GROUP,
+                            authority.root(), ingress.certificateChain(), ingress.privateKey(), userLeafHex);
+                    peers.verify().run(deployment, new LiveQueryHostScenario.Deployment(work, rootRoute, peer,
+                            issuerId, journalId, catalogProvider, definition, results,
+                            identity -> enroll(enrolled, actor(leaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                    identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
+                                    "enroll-query-ingress", deadline(10))), coordRoute);
+                    clients.forEach(MetaClient::close);
+                    clients.clear();
+                    server.stopGracefully();
+                    return;
+                }
                 if (participants instanceof LiveQueryHostScenario.Lifecycle<T> lifecycle) {
                     lifecycle.verify().run(deployment, worker);
                     clients.forEach(MetaClient::close);
@@ -1943,7 +1966,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
 
     private static String nodeConfigJson(Path storageRoot, int peerPort, int userPort, int providerPort,
             Path caPem, TestTlsAuthority.Identity peer, TestTlsAuthority.Identity user,
-            TestTlsAuthority.Identity admin, String providerLeafHex) {
+            TestTlsAuthority.Identity admin, String providerLeafHex, boolean twoQueryHosts) {
+        // Each Ready host has its own HTTP/2 channel. Share the existing eight source
+        // slots using stream flow control and keep every caller's original deadline.
+        int streams = twoQueryHosts ? 4 : 16;
         long valueCap = 5L * 1024 * 1024;
         return "{"
                 + "\"cluster_incarnation_hex\":\"" + hex(CLUSTER) + "\","
@@ -1955,7 +1981,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                 + "\"user_listener\":{\"bind\":\"127.0.0.1:" + userPort + "\","
                 + "\"tls\":{\"ca_pem\":\"" + caPem + "\",\"certificate_pem\":\"" + user.certificateChain()
                 + "\",\"private_key_pem\":\"" + user.privateKey() + "\"},"
-                + "\"requests\":32,\"per_connection\":16,\"admin_requests\":16,\"provider_control_requests\":2,"
+                + "\"requests\":32,\"per_connection\":" + streams + ",\"admin_requests\":16,\"provider_control_requests\":2,"
                 + "\"admission\":{\"max_connections\":16,\"worker_list_sessions\":4,\"worker_scan_bytes\":8388608,"
                 + "\"catalog_sessions\":2,\"catalog_capture_records\":512,\"catalog_capture_bytes\":8388608,"
                 + "\"catalog_total_bytes\":100663296,\"catalog_workflow_millis\":60000,"

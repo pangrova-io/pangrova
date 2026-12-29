@@ -222,6 +222,21 @@ warehouse. Meta stores only small namespace bindings and the current/previous
 metadata-location pointer with a monotonic head revision. A concurrent
 writer whose expected pointer or revision is stale receives a commit conflict.
 
+To create a table, use the fully qualified name of an existing namespace.
+The authenticated principal needs `CREATE_TABLE` on that schema or a broader
+scope. For example, in the `lake` catalog run
+
+```sql
+CREATE TABLE lake.sales.orders (id BIGINT);
+```
+
+This path accepts ordinary column declarations without defaults, embeddings,
+Z-ordering or `IF NOT EXISTS`. The Coordinator binds the SDK metadata to the
+original SQL request and its execution owner. MetaServer publishes the name,
+table UUID, warehouse root and first head revision together. Replaying the
+original request returns its receipt. A new request for the same name fails
+with a conflict.
+
 On load and refresh, the SDK checks the table UUID, warehouse root,
 metadata location and format version against the catalog binding. Managed
 tables cannot move to a different root. A create or update acknowledgement

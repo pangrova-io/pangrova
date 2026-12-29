@@ -211,6 +211,22 @@ final class SourceBootstrapCodecTest {
     }
 
     @Test
+    void membershipMatchesRustPrincipalIndexAndCannotMoveBetweenTenants() throws java.io.IOException {
+        var original = LiveManagedIcebergCatalog.emptyCatalogRows().get(3);
+        var member = SourceBootstrapCodec.aclMember("tenant-a", "lake-owner");
+        assertArrayEquals(original.relativeKey(), member.relativeKey());
+        assertArrayEquals(original.value(), member.value());
+        var moved = SourceBootstrapCodec.aclMember("tenant-b", "lake-owner");
+        var peer = SourceBootstrapCodec.aclMember("tenant-a", "bob");
+        assertEquals(3, SourceBootstrapCodec.rosterSummary(List.of(member, moved, peer)).records());
+        for (var other : List.of(moved, peer)) {
+            var forged = new SourceBootstrapCodec.Row(other.relativeKey(), member.value(), 1, false);
+            assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.rosterSummary(List.of(forged)));
+        }
+        assertThrows(IllegalArgumentException.class, () -> SourceBootstrapCodec.aclMember("tenant-a", ""));
+    }
+
+    @Test
     void signedTenantLimitIsRequiredAndBoundedEvenForChecksummedRows() throws GeneralSecurityException {
         var zero = SourceBootstrapCodec.aclTenant("tenant-a", true, List.of(), List.of(),
                         new TenantQueryLimits(0, 0, 0, 0));

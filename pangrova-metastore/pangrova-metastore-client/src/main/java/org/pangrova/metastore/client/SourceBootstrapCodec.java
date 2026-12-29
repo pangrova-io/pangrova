@@ -397,6 +397,34 @@ public final class SourceBootstrapCodec {
         return new Row(key.toByteArray(), value, 1, false);
     }
 
+    /** An active tenant member without implicit catalog privileges. */
+    public static Row aclMember(String tenant, String principal) {
+        requireText(tenant, "tenant", MAX_NAME_BYTES);
+        requireText(principal, "principal", MAX_NAME_BYTES);
+        byte[] tenantBytes = utf8(tenant);
+        byte[] principalBytes = utf8(principal);
+        var payload = new ByteArrayOutputStream();
+        payload.write(ACL_MEMBERSHIP_TAG);
+        frame(payload, tenantBytes);
+        frame(payload, principalBytes);
+        frame(payload, utf8("MEMBER"));
+        requireAclSize(payload.size());
+        var key = new ByteArrayOutputStream();
+        key.writeBytes(new byte[] {ACL_TAG, 1});
+        frame(key, SOURCE_SCOPE.toByteArray());
+        membershipIdentity(key, principalBytes, tenantBytes);
+        return new Row(key.toByteArray(), envelope(KIND_SOURCE_ACL, 1, FEATURE_SOURCE_PUBLICATION,
+                payload.toByteArray()), 1, false);
+    }
+
+    private static void membershipIdentity(ByteArrayOutputStream key, byte[] principal, byte[] tenant) {
+        // The empty identity frame selects the principal-first membership index.
+        writeU16(key, 0);
+        key.write(ACL_MEMBERSHIP_TAG);
+        frame(key, principal);
+        frame(key, tenant);
+    }
+
     /** The signed query limits bind the admission policy to the tenant roster. */
     public static Row aclTenant(String tenant, boolean active, List<String> allowedCatalogs,
             List<String> allowedSchemas, TenantQueryLimits limits) {
@@ -747,11 +775,7 @@ public final class SourceBootstrapCodec {
                 byte[] principal = aclIdentityText(in);
                 aclIdentityText(in);
                 if (in.read() != -1) throw new IllegalArgumentException("Trailing ACL membership bytes");
-                // The empty identity frame selects the principal-first physical membership index.
-                writeU16(key, 0);
-                key.write(tag);
-                frame(key, principal);
-                frame(key, tenant);
+                membershipIdentity(key, principal, tenant);
             } else {
                 var identity = new ByteArrayOutputStream();
                 identity.write(tag);

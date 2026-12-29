@@ -63,9 +63,11 @@ public final class LiveMetaQueryHost {
     private static final String PRINCIPAL = "lake-owner";
     public static final boolean EMBEDDING = "--embedding".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean PAIMON_EVOLVE = "--paimon-evolve".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+    public static final boolean ICEBERG_CREATE = "--iceberg-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean PAIMON_CREATE = PAIMON_EVOLVE
             || "--paimon-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean INDEX = "--index".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+    private static final boolean TABLE_CREATE = ICEBERG_CREATE || PAIMON_CREATE;
     public static final boolean STREAM = "--stream".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean LANCE_QUALITY = "--lance-quality".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     static final String TENANT = LANCE_QUALITY ? "tenant" : "tenant-a";
@@ -145,7 +147,7 @@ public final class LiveMetaQueryHost {
             MetaSqlSessionSettings sessions, Routes routes, Consumer<CoordinatorProcessIdentity> enroll) {}
 
     @FunctionalInterface
-    private interface Verification<T> {
+    interface Verification<T> {
         T run(CoordinatorBootstrap host, CoordinatorProcessIdentity identity, SignedOidcIssuer issuer) throws Exception;
     }
 
@@ -162,9 +164,9 @@ public final class LiveMetaQueryHost {
             assertThat(storage.versions()).isEmpty();
             boolean semantic = setup.routes().semantic();
             boolean alter = setup.identity().catalogConfigProvider().isPresent() && !semantic
-                    && !setup.routes().quality() && !PAIMON_CREATE;
+                    && !setup.routes().quality() && !TABLE_CREATE;
             var journal = verifyShowCatalogs(issuer, port, storage, host,
-                    alter || semantic || setup.routes().quality() || PAIMON_CREATE);
+                    alter || semantic || setup.routes().quality() || TABLE_CREATE);
             var session = verifySessions(issuer, port, alter);
             var beforeDispatch = storage.versions();
             assertThat(beforeDispatch).hasSize(alter ? 6 : 4).containsAll(journal.versions());
@@ -199,7 +201,7 @@ public final class LiveMetaQueryHost {
             assertThat(versions).hasSize(beforeDispatch.size() + added).containsAll(beforeDispatch);
             assertThat(versions).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             if (EMBEDDING) LiveEmbeddingSql.verify(issuer, port, false);
-            if (PAIMON_CREATE) LivePaimonCreateSql.verify(issuer, port, false);
+            if (TABLE_CREATE) LiveManagedCreateSql.verify(issuer, port, false);
             if (STREAM) verifyStream(issuer, port, false);
             else if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
             boolean scheduled = remote && setup.routes().quality() && setup.identity().catalogConfigProvider().isEmpty();
@@ -211,7 +213,7 @@ public final class LiveMetaQueryHost {
             }
             var witnessed = storage.versions();
             int addedVersions = setup.routes().write().enabled() ? 2 * setup.routes().write().journalPairs()
-                    : EMBEDDING ? 14 : INDEX ? 10 : PAIMON_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
+                    : EMBEDDING ? 14 : INDEX ? 10 : TABLE_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
             assertThat(witnessed).hasSize(versions.size() + addedVersions).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
@@ -364,7 +366,7 @@ public final class LiveMetaQueryHost {
 
             removeVersion.run();
             if (EMBEDDING) LiveEmbeddingSql.verify(issuer, host.getHttpPort(), true);
-            if (PAIMON_CREATE) LivePaimonCreateSql.verify(issuer, host.getHttpPort(), true);
+            if (TABLE_CREATE) LiveManagedCreateSql.verify(issuer, host.getHttpPort(), true);
             if (INDEX) {
                 LiveIndexSql.verify(issuer, host.getHttpPort(), setup.directory(), true);
             } else if (setup.routes().quality()) {
@@ -412,74 +414,80 @@ public final class LiveMetaQueryHost {
 
     private static <T> T withHost(String id, Configuration setup, LiveReceiptRecovery receipts,
             int httpPort, String internalKey, List<String> initialWorkers, Verification<T> verification) throws Exception {
+        try (var issuer = new SignedOidcIssuer()) {
+            return withHost(id, setup, receipts, httpPort, internalKey, initialWorkers, issuer, verification);
+        }
+    }
+
+    static <T> T withHost(String id, Configuration setup, LiveReceiptRecovery receipts,
+            int httpPort, String internalKey, List<String> initialWorkers, SignedOidcIssuer issuer,
+            Verification<T> verification) throws Exception {
         var selected = setup.identity();
         var storage = setup.routes();
-        try (var issuer = new SignedOidcIssuer()) {
-            var ledger = setup.directory().resolve(id);
-            var config = dedicatedQueryConfig(issuer, id, receipts.peerKey(), httpPort, internalKey,
-                    selected.qualityResultProvider().isPresent() && selected.catalogConfigProvider().isEmpty(),
-                    setup.routes().quality());
-            var host = new CoordinatorBootstrap(config, ledger);
-            host.configureMetaDeployment(selected);
-            host.configureMetaSqlSession(setup.sessions());
-            host.configureMetaQueryJournalProvider(storage.location(), storage.newProvider().get());
-            host.configureMetaCatalogConfigProvider(storage.catalog().orElse(CATALOG),
-                    storage.catalog().map(route -> ObjectStoreProviders.openExplicit(route.profile()))
-                            .orElseGet(storage.unusedProvider()));
-            host.configureMetaSourceFrameProvider(storage.frames().orElse(FRAMES),
-                    storage.frames().map(route -> ObjectStoreProviders.openExplicit(route.profile()))
-                            .orElseGet(storage.unusedProvider()));
-            ProcessIncarnationStore.Identity process;
-            T result;
-            var starter = ManagedExecutorFactory.newSingleThreadExecutor("rust-meta-query-host");
-            // Preserve the first assertion if draining this process also fails.
-            try (AutoCloseable shutdown = host::shutdown;
-                    AutoCloseable stopStarter = () -> {
-                        starter.shutdownNow();
-                        assertThat(starter.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
-                    }) {
-                var started = starter.submit(host::start);
-                process = await().atMost(CALL).ignoreException(NoSuchFileException.class).until(() -> {
-                    if (started.isDone()) {
-                        started.get();
-                        throw new AssertionError("Host started without enrollment");
-                    }
-                    return ProcessIncarnationStore.readPublishedIdentity(ledger);
-                }, Objects::nonNull);
-                assertThat(host.isStarted()).isFalse();
-                var identity = CoordinatorProcessIdentity.newBuilder().setCoordinatorId(id)
-                        .setIncarnation(process.incarnationId()).build();
-                setup.enroll().accept(identity);
-                Files.createFile(selected.enrollmentReadyDirectory().resolve(process.ownershipDomainId()
-                                + "." + process.incarnationId() + "." + selected.leafSha256() + ".ready"),
-                        PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-                started.get(45, TimeUnit.SECONDS);
-                assertThat(host.isStarted()).isTrue();
-                assertThat(host.metadataDataSource()).isNull();
-                assertThat(host.metaRuntime().currentProcessFence().getIdentity().getIncarnation())
-                        .isEqualTo(process.incarnationId());
-                assertThat(host.getQueryManager()).isNotNull();
-                assertThatThrownBy(() -> ProcessIncarnationStore.open(ledger))
-                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("already owned");
-                int port = host.getHttpPort();
-                assertThat(port).isPositive();
-                assertThat(host.queryOwnerEndpoint(port)).isEqualTo(new QueryOwnerEndpoint(id,
-                        process.incarnationId(), config.coordinatorTransportAdvertisedHost(), port));
-                assertThat(host.getWorkerManager().getActiveWorkers()).extracting(WorkerInfo::workerId)
-                        .containsExactlyElementsOf(initialWorkers);
-                System.out.println("PASS real CoordinatorBootstrap Ready, Rust discovery and no JDBC authority");
-                if (WRITER.equals(id)) verifyActiveTenant(host, config, issuer);
-                result = verification.run(host, identity, issuer);
-            }
+        var ledger = setup.directory().resolve(id);
+        var config = dedicatedQueryConfig(issuer, id, receipts.peerKey(), httpPort, internalKey,
+                selected.qualityResultProvider().isPresent() && selected.catalogConfigProvider().isEmpty(),
+                setup.routes().quality());
+        var host = new CoordinatorBootstrap(config, ledger);
+        host.configureMetaDeployment(selected);
+        host.configureMetaSqlSession(setup.sessions());
+        host.configureMetaQueryJournalProvider(storage.location(), storage.newProvider().get());
+        host.configureMetaCatalogConfigProvider(storage.catalog().orElse(CATALOG),
+                storage.catalog().map(route -> ObjectStoreProviders.openExplicit(route.profile()))
+                        .orElseGet(storage.unusedProvider()));
+        host.configureMetaSourceFrameProvider(storage.frames().orElse(FRAMES),
+                storage.frames().map(route -> ObjectStoreProviders.openExplicit(route.profile()))
+                        .orElseGet(storage.unusedProvider()));
+        ProcessIncarnationStore.Identity process;
+        T result;
+        var starter = ManagedExecutorFactory.newSingleThreadExecutor("rust-meta-query-host");
+        // Preserve the first assertion if draining this process also fails.
+        try (AutoCloseable shutdown = host::shutdown;
+                AutoCloseable stopStarter = () -> {
+                    starter.shutdownNow();
+                    assertThat(starter.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+                }) {
+            var started = starter.submit(host::start);
+            process = await().atMost(CALL).ignoreException(NoSuchFileException.class).until(() -> {
+                if (started.isDone()) {
+                    started.get();
+                    throw new AssertionError("Host started without enrollment");
+                }
+                return ProcessIncarnationStore.readPublishedIdentity(ledger);
+            }, Objects::nonNull);
             assertThat(host.isStarted()).isFalse();
-            var next = ProcessIncarnationStore.open(ledger);
-            try {
-                assertThat(next.isRetired(process)).isTrue();
-            } finally {
-                next.closeAfterDrain(() -> {});
-            }
-            return result;
+            var identity = CoordinatorProcessIdentity.newBuilder().setCoordinatorId(id)
+                    .setIncarnation(process.incarnationId()).build();
+            setup.enroll().accept(identity);
+            Files.createFile(selected.enrollmentReadyDirectory().resolve(process.ownershipDomainId()
+                            + "." + process.incarnationId() + "." + selected.leafSha256() + ".ready"),
+                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+            started.get(45, TimeUnit.SECONDS);
+            assertThat(host.isStarted()).isTrue();
+            assertThat(host.metadataDataSource()).isNull();
+            assertThat(host.metaRuntime().currentProcessFence().getIdentity().getIncarnation())
+                    .isEqualTo(process.incarnationId());
+            assertThat(host.getQueryManager()).isNotNull();
+            assertThatThrownBy(() -> ProcessIncarnationStore.open(ledger))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("already owned");
+            int port = host.getHttpPort();
+            assertThat(port).isPositive();
+            assertThat(host.queryOwnerEndpoint(port)).isEqualTo(new QueryOwnerEndpoint(id,
+                    process.incarnationId(), config.coordinatorTransportAdvertisedHost(), port));
+            assertThat(host.getWorkerManager().getActiveWorkers()).extracting(WorkerInfo::workerId)
+                    .containsExactlyElementsOf(initialWorkers);
+            System.out.println("PASS real CoordinatorBootstrap Ready, Rust discovery and no JDBC authority");
+            if (WRITER.equals(id)) verifyActiveTenant(host, config, issuer);
+            result = verification.run(host, identity, issuer);
         }
+        assertThat(host.isStarted()).isFalse();
+        var next = ProcessIncarnationStore.open(ledger);
+        try {
+            assertThat(next.isRetired(process)).isTrue();
+        } finally {
+            next.closeAfterDrain(() -> {});
+        }
+        return result;
     }
 
     private static void verifyActiveTenant(CoordinatorBootstrap host, CoordinatorBootstrapConfig config,

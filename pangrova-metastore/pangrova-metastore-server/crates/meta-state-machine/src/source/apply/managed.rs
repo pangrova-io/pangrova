@@ -13,9 +13,12 @@ impl Transition<'_> {
         let revision = self.applied.index;
         let clock = self.cmd.observed_at;
         Ok({
-            if iceberg::authorize(selected, i, route, clock)?.is_none() {
+            if iceberg::authorize(selected, i, route, clock, self.provider)?.is_none() {
                 return Err(PlanError::Denied);
             }
+            // The signed CREATE reads the SQL freeze receipt during authorization.
+            // Its budget comparison belongs to the common gate or writer, including on replay.
+            Self::transfer_receipt_budget(selected)?;
             let replay = self.admit(selected)?;
             let old = replay.as_ref();
             if let Some(old_receipt) = old {

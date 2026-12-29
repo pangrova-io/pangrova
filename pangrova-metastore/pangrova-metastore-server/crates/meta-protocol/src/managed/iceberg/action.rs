@@ -3,7 +3,7 @@ use super::{
     catalog::{append_name, read_name, revision},
     namespace::{append_properties, append_removals, read_properties, read_removals},
     table::{append_location, checked_format, read_location, require_advance, uuid_bytes},
-    IcebergWritePermit,
+    IcebergCreatePermit, IcebergWritePermit,
 };
 use crate::storage::{CodecError, Cursor};
 
@@ -32,6 +32,7 @@ pub enum ManagedIcebergCatalogAction {
         location: String,
         metadata_location: String,
         format_version: u8,
+        permit: Option<Box<IcebergCreatePermit>>,
     },
     CommitTable {
         namespace: String,
@@ -85,19 +86,15 @@ impl ManagedIcebergCatalogAction {
 
     pub(super) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
         // Keep the original receipt kind and use a distinct request tag for guarded writes.
-        out.push(
-            if matches!(
-                self,
-                Self::CommitTable {
-                    permit: Some(_),
-                    ..
-                }
-            ) {
-                8
-            } else {
-                self.tag()
-            },
-        );
+        out.push(match self {
+            Self::CommitTable {
+                permit: Some(_), ..
+            } => 8,
+            Self::CreateTable {
+                permit: Some(_), ..
+            } => 10,
+            _ => self.tag(),
+        });
         match self {
             Self::CreateNamespace {
                 namespace,
@@ -131,6 +128,7 @@ impl ManagedIcebergCatalogAction {
                 location: root,
                 metadata_location,
                 format_version,
+                permit,
             } => {
                 append_name(out, namespace)?;
                 append_name(out, table)?;
@@ -139,6 +137,9 @@ impl ManagedIcebergCatalogAction {
                 append_location(out, root)?;
                 append_location(out, metadata_location)?;
                 out.push(checked_format(*format_version)?);
+                if let Some(evidence) = permit {
+                    evidence.append(out)?;
+                }
             }
             Self::CommitTable {
                 namespace,
@@ -236,7 +237,7 @@ impl ManagedIcebergCatalogAction {
                 namespace: read_name(r)?,
                 expected_revision: r.u64()?,
             },
-            4 => {
+            tag @ (4 | 10) => {
                 let namespace = read_name(r)?;
                 let table = read_name(r)?;
                 let table_uuid: [u8; 16] =
@@ -251,6 +252,11 @@ impl ManagedIcebergCatalogAction {
                     location: root,
                     metadata_location,
                     format_version,
+                    permit: if tag == 10 {
+                        Some(Box::new(IcebergCreatePermit::read(r)?))
+                    } else {
+                        None
+                    },
                 }
             }
             tag @ (5 | 8) => {

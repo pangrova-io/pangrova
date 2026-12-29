@@ -125,16 +125,18 @@ final class CoordinatorMembershipClientTlsTest {
             assertEquals("leader", endpoint.owner().host());
             assertEquals(8081, endpoint.owner().port());
             assertEquals(43L, endpoint.lastProcessedInvalidationId());
+            assertEquals("61".repeat(32), endpoint.certificateSha256());
+            assertEquals(1L, endpoint.enrollmentRevision());
             assertThrows(IllegalArgumentException.class, () ->
                     client.readEndpoint(predecessor(), target, deadline(), workflow()));
             int mutations = fixture.service.mutations;
-            for (int fault = 1; fault <= 11; fault++) {
+            for (int fault = 1; fault <= 15; fault++) {
                 fixture.service.endpointFault = fault;
                 assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                         () -> client.readEndpoint(ready.getFence(), target, deadline(), workflow()))
                         .getStatus().getCode(), "fault " + fault);
             }
-            fixture.service.endpointFault = 12;
+            fixture.service.endpointFault = 16;
             assertEquals("http://[::1]:8081", client.readEndpoint(ready.getFence(), target, deadline(), workflow())
                     .owner().origin("http").toString());
             assertEquals(mutations, fixture.service.mutations);
@@ -1558,6 +1560,8 @@ final class CoordinatorMembershipClientTlsTest {
                 var selected = cut(request.getAbsoluteDeadline()).toBuilder().setRoute(request.getRoute());
                 var result = CurrentCoordinatorEndpoint.newBuilder().setRequester(point.getRequester())
                         .setTarget(remote).setHost("leader").setHttpPort(8081).setCut(selected)
+                        .setTargetCertificateSha256(ByteString.copyFromUtf8("a".repeat(32)))
+                        .setTargetEnrollmentRevision(1)
                         .setRegisteredAtMs(now.minusSeconds(10).toEpochMilli())
                         .setLastHeartbeatMs(now.minusSeconds(1).toEpochMilli()).setLastProcessedInvalidationId(43);
                 switch (endpointFault) {
@@ -1571,7 +1575,11 @@ final class CoordinatorMembershipClientTlsTest {
                     case 9 -> result.setCut(selected.setExpiresAt(at(now.plusSeconds(60))));
                     case 10 -> result.setHost("peer@foreign");
                     case 11 -> result.setHost("peer/path");
-                    case 12 -> result.setHost("::1");
+                    case 12 -> result.clearTargetCertificateSha256();
+                    case 13 -> result.clearTargetEnrollmentRevision();
+                    case 14 -> result.setTargetEnrollmentRevision(0);
+                    case 15 -> result.setTargetEnrollmentRevision(selected.getApplied().getIndex() + 1);
+                    case 16 -> result.setHost("::1");
                     default -> { }
                 }
                 out.onNext(ReadCoordinatorEnrollmentResponse.newBuilder().setEndpoint(result).build());

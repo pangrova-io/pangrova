@@ -58,6 +58,7 @@ public final class LiveQualityTable {
 
     private String warehouse() {
         String root = tableRoot();
+        if (org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.ICEBERG_CREATE) return root;
         assertTrue(root.endsWith("/sales/orders"));
         return root.substring(0, root.length() - "/sales/orders".length());
     }
@@ -163,6 +164,25 @@ public final class LiveQualityTable {
 
     public TableMetadata verify() throws IOException {
         return original(5);
+    }
+
+    public TableMetadata reopenCreate() throws IOException {
+        var inventory = bucket.versions();
+        assertEquals(1, inventory.size());
+        var original = inventory.get(0);
+        String metadata = "s3://" + bucket.location().profile().bucket() + "/" + original.objectKey();
+        assertTrue(metadata.startsWith(warehouse() + "/sales/orders-"));
+        assertTrue(metadata.endsWith(".metadata.json"));
+        try (var exact = IcebergRetainedFileIO.open(warehouse(), bucket.location(), bucket.newProvider(),
+                Map.of(metadata, original), 64 * 1024, 8)) {
+            var table = TableMetadataParser.read(exact, metadata);
+            assertTrue(metadata.startsWith(table.location() + "/metadata/"));
+            assertTrue(table.previousFiles().isEmpty());
+            assertTrue(table.snapshots().isEmpty());
+            assertEquals(List.of("id"), table.schema().columns().stream().map(Types.NestedField::name).toList());
+            assertEquals(Types.LongType.get(), table.schema().findType("id"));
+            return table;
+        }
     }
 
     public TableMetadata verifyWrite(boolean committed) throws IOException {

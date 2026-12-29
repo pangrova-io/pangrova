@@ -48,6 +48,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.metastore.client.TransferTarget;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.MetaClientConfig;
+import org.pangrova.metastore.client.CoordinatorMembershipClient.ReadyEndpoint;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
 import org.pangrova.metastore.client.QueryJournalIntentCodec;
@@ -1068,6 +1069,25 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertThatThrownBy(retry::retained).isInstanceOf(QueryRejectedException.class)
                     .hasMessageContaining("Original Meta query owner is unavailable");
 
+            var router = fixture.state;
+            router.currentFence = original.toBuilder()
+                    .setIdentity(original.getIdentity().toBuilder().setCoordinatorId("router")).build();
+            var endpoint = retained.receipt().ownerEndpoint();
+            long revision = router.coordinatorEnrollmentRevision;
+            var live = Instant.now().plusSeconds(30);
+            router.peer = Optional.of(new ReadyEndpoint(endpoint, 1, 1, -1, live, router.coordinatorLeaf, revision));
+            assertThat(retry.retained()).contains(retained);
+            router.peer = Optional.of(new ReadyEndpoint(endpoint, 1, 1, -1, live, router.issuerLeaf, revision));
+            assertThatThrownBy(retry::retained).isInstanceOf(QueryRejectedException.class);
+            router.peer = Optional.of(new ReadyEndpoint(endpoint, 1, 1, -1, live, router.coordinatorLeaf, revision + 1));
+            assertThatThrownBy(retry::retained).isInstanceOf(QueryRejectedException.class);
+            router.peer = Optional.of(new ReadyEndpoint(endpoint, 1, 1, -1, Instant.now().minusSeconds(1),
+                    router.coordinatorLeaf, revision));
+            assertThatThrownBy(retry::retained).isInstanceOf(QueryRejectedException.class);
+            router.peer = Optional.of(new ReadyEndpoint(endpoint, 1, 1, -1, live, router.coordinatorLeaf, revision));
+            router.afterEnrollment = () -> router.currentFence = original;
+            assertThatThrownBy(retry::retained).isInstanceOf(QueryRejectedException.class);
+            router.afterEnrollment = () -> {};
             var changed = ordinaryRequest(fixture, "SELECT 2");
             String changedId = UUID.randomUUID().toString();
             var changedProof = proof(issuer, fixture.authentication, changedId, changed.requestFingerprint());
@@ -2088,7 +2108,14 @@ final class MetaSqlSessionEndToEndTlsTest {
                         admissionChecks.add(workflow);
                         requireReady();
                     },
-                            this::requireExistingExecution, ignored -> state.readyQueryOwner(), issuer,
+                            this::requireExistingExecution, ignored -> state.readyQueryOwner(),
+                            (requester, target, deadline, workflow) -> {
+                                assertThat(requester).isEqualTo(state.currentFence);
+                                assertThat(target.ownerId()).isEqualTo(COORDINATOR_ID);
+                                assertThat(target.incarnation()).isEqualTo(INCARNATION);
+                                state.afterEnrollment.run();
+                                return state.peer.orElseThrow(() -> new IllegalStateException("Peer not Ready"));
+                            }, issuer,
                             new MetaTenantMembership(SelectedMetaScope.bind(coordinatorClient, sourceRoute)
                                     .sourceCatalogAuthority(),
                                     ignored -> requireReady()),
@@ -2281,6 +2308,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         final AtomicLong freezeWrites = new AtomicLong();
         final AtomicLong admissionReads = new AtomicLong();
         final AtomicLong setRequests = new AtomicLong();
+        volatile Optional<ReadyEndpoint> peer = Optional.empty();
         volatile boolean coordinatorEnrolled = true;
         volatile String currentEnrollmentLeaf;
         volatile CoordinatorProcessFence currentFence = CoordinatorProcessFence.newBuilder()

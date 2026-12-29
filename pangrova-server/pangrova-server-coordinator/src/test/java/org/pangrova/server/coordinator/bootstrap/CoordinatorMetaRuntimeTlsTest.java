@@ -5069,6 +5069,8 @@ final class CoordinatorMetaRuntimeTlsTest {
                             .setRequester(current.getFence()).setTarget(CoordinatorProcessFence.newBuilder()
                                     .setIdentity(lookup.getTarget()).setGeneration(1).setToken(17))
                             .setHost("remote.example").setHttpPort(8090).setLastProcessedInvalidationId(19)
+                            .setTargetCertificateSha256(ByteString.copyFromUtf8("p".repeat(32)))
+                            .setTargetEnrollmentRevision(11)
                             .setLastHeartbeatMs(now.minusSeconds(2).toEpochMilli())
                             .setRegisteredAtMs(now.minusSeconds(5).toEpochMilli()));
                 } else {

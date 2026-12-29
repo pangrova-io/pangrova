@@ -74,9 +74,21 @@ public final class ManagedIcebergCatalogIntentCodec {
         @Override public int tag() { return 3; }
     }
 
+    /** Original foreground owner and the exact accepted SQL event. */
+    public record CreatePermit(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256,
+                               long authorizationRevision) {
+        public CreatePermit {
+            Objects.requireNonNull(owner);
+            SourceCatalogIntentCodec.digestBytes(acceptanceSha256);
+            if (authorizationRevision <= 0) throw invalid("CREATE authorization revision");
+        }
+    }
+
     public record CreateTable(String namespace, String table, UUID tableUuid, String location,
-                              String metadataLocation, int formatVersion) implements Action {
+                              String metadataLocation, int formatVersion,
+                              Optional<CreatePermit> permit) implements Action {
         public CreateTable {
+            Objects.requireNonNull(permit);
             identifier(namespace, "namespace");
             identifier(table, "table");
             nonZero(tableUuid);
@@ -166,6 +178,10 @@ public final class ManagedIcebergCatalogIntentCodec {
             identifier(catalogIncarnation, "catalog incarnation");
             if (catalogRevision <= 0) throw invalid("catalog revision");
             Objects.requireNonNull(action, "action");
+            if (action instanceof CreateTable create && create.permit().isPresent()
+                    && !coordinatorCertificate.equals(create.permit().orElseThrow().owner().coordinatorCertificate())) {
+                throw invalid("CREATE owner belongs to another issuer");
+            }
             if (action instanceof CommitTable commit && commit.permit().isPresent()) {
                 var original = commit.permit().orElseThrow().original();
                 var scope = original.scope();
@@ -180,6 +196,16 @@ public final class ManagedIcebergCatalogIntentCodec {
                 }
             }
         }
+    }
+
+    /** Sign exactly what the authority will apply, including the final SDK metadata pointer. */
+    public static String createStatementSha256(Intent intent) {
+        if (!(intent.action() instanceof CreateTable create) || create.permit().isEmpty()) {
+            throw invalid("Missing CREATE statement");
+        }
+        byte[] domain = "PANGROVA-META-ORIGINAL-ICEBERG-CREATE-DDL-V17\0".getBytes(StandardCharsets.US_ASCII);
+        byte[] body = SourceCatalogIntentCodec.encode(out -> write(out, intent));
+        return java.util.HexFormat.of().formatHex(SourceCatalogIntentCodec.hash(domain, body));
     }
 
     public static EncodedIntent original(Intent intent, ByteString operation, Instant deadline) {
@@ -216,7 +242,11 @@ public final class ManagedIcebergCatalogIntentCodec {
     }
 
     private static void writeAction(DataOutputStream out, Action action) throws IOException {
-        out.writeByte(action instanceof CommitTable c && c.permit().isPresent() ? 8 : action.tag());
+        if (action instanceof CreateTable create && create.permit().isPresent()) {
+            out.writeByte(10);
+        } else {
+            out.writeByte(action instanceof CommitTable c && c.permit().isPresent() ? 8 : action.tag());
+        }
         if (action instanceof CreateNamespace a) {
             bounded(out, a.namespace(), MAX_IDENTIFIER_BYTES);
             writeProperties(out, a.properties());
@@ -240,6 +270,12 @@ public final class ManagedIcebergCatalogIntentCodec {
             writeLocation(out, a.location());
             writeLocation(out, a.metadataLocation());
             out.writeByte(a.formatVersion());
+            if (a.permit().isPresent()) {
+                var evidence = a.permit().orElseThrow();
+                SourceCatalogIntentCodec.writeOwner(out, evidence.owner());
+                out.write(SourceCatalogIntentCodec.digestBytes(evidence.acceptanceSha256()));
+                out.writeLong(evidence.authorizationRevision());
+            }
         } else if (action instanceof CommitTable a) {
             bounded(out, a.namespace(), MAX_IDENTIFIER_BYTES);
             bounded(out, a.table(), MAX_IDENTIFIER_BYTES);

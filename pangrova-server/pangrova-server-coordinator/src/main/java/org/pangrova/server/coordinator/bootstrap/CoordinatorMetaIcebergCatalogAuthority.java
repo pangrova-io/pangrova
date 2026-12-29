@@ -35,8 +35,15 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
     private final String catalog;
     private final String incarnation;
     private final long revision;
+    private final java.util.Optional<MetaIcebergCreation> creation;
 
     CoordinatorMetaIcebergCatalogAuthority(CoordinatorMetaRuntime runtime, CatalogDescriptor descriptor) {
+        this(runtime, descriptor, java.util.Optional.empty());
+    }
+
+    CoordinatorMetaIcebergCatalogAuthority(CoordinatorMetaRuntime runtime, CatalogDescriptor descriptor,
+            java.util.Optional<MetaIcebergCreation> creation) {
+        this.creation = Objects.requireNonNull(creation);
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         Objects.requireNonNull(descriptor, "descriptor");
         if (!"iceberg".equals(descriptor.provider())) {
@@ -88,8 +95,10 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
     @Override
     public Receipt createTable(Actor actor, String namespace, String table, String tableUuid,
                                String location, String metadataLocation, int formatVersion) {
-        return mutate(actor, new ManagedIcebergCatalogIntentCodec.CreateTable(
-                namespace, table, UUID.fromString(tableUuid), location, metadataLocation, formatVersion));
+        var selected = creation.orElseThrow(() -> new SecurityException("No original Iceberg CREATE statement"));
+        var permit = selected.permit(actor, catalog, namespace, table);
+        return mutate(actor, new ManagedIcebergCatalogIntentCodec.CreateTable(namespace, table,
+                UUID.fromString(tableUuid), location, metadataLocation, formatVersion, java.util.Optional.of(permit)));
     }
 
     @Override
@@ -156,7 +165,9 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
             var call = begin();
             var client = client(call.workflow());
             var intent = client.intent(actor.tenant(), actor.principal(), catalog, incarnation, revision, action);
-            var operation = ManagedIcebergCatalogAuthorityClient.newOperation();
+            var operation = creation.isPresent()
+                    ? creation.orElseThrow().attest(intent, call.deadline(), call.workflow())
+                    : ManagedIcebergCatalogAuthorityClient.newOperation();
             var pending = actor.publication() instanceof MetaWriteJournal.Selected selected ? selected : null;
             if (pending != null) {
                 if (!(action instanceof ManagedIcebergCatalogIntentCodec.CommitTable write)

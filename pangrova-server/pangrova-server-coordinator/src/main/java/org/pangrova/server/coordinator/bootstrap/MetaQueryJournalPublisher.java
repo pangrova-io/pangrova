@@ -10,6 +10,9 @@ import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.SqlSessionProperties;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.execution.api.ownership.ExecutionProcess;
+import org.pangrova.metastore.client.CoordinatorMembershipClient.ReadyEndpoint;
+import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.metastore.client.MetaCallDeadline;
@@ -79,11 +82,17 @@ final class MetaQueryJournalPublisher {
     private static final Duration DEFAULT_CALL_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration MAX_CALL_TIMEOUT = Duration.ofSeconds(10);
 
+    @FunctionalInterface
+    interface PeerLookup {
+        ReadyEndpoint read(CoordinatorProcessFence requester, ExecutionProcess target, Instant deadline,
+                MetaCallDeadline workflow);
+    }
+
     /** Exact selected channels/roles; never an inferred or fallback authority. */
     record Authorities(MetaQueryOwner process, Consumer<MetaCallDeadline> requireReady,
             Consumer<MetaCallDeadline> requireExistingExecution,
             Function<MetaCallDeadline, QueryOwnerEndpoint> readyOwner,
-            SourceIssuerAuthorityClient issuer,
+            PeerLookup peers, SourceIssuerAuthorityClient issuer,
             MetaTenantMembership tenants,
             QueryJournalAuthorityClient coordinatorJournal, QueryJournalAuthorityClient issuerJournal,
             QueryJournalAuthorityClient providerJournal) {
@@ -92,6 +101,7 @@ final class MetaQueryJournalPublisher {
             Objects.requireNonNull(requireReady, "requireReady");
             Objects.requireNonNull(requireExistingExecution, "requireExistingExecution");
             Objects.requireNonNull(readyOwner, "readyOwner");
+            Objects.requireNonNull(peers, "peers");
             Objects.requireNonNull(issuer, "issuer");
             Objects.requireNonNull(tenants, "tenants");
             Objects.requireNonNull(coordinatorJournal, "coordinatorJournal");
@@ -129,7 +139,7 @@ final class MetaQueryJournalPublisher {
         Objects.requireNonNull(accessorProvider, "accessorProvider");
         return new Authorities(MetaQueryOwner.from(runtime),
                 runtime::requireConfirmedReady, runtime::requireExistingExecutionLease, runtime::readyQueryOwner,
-                runtime.sourceIssuerAuthority(),
+                runtime::readReadyEndpoint, runtime.sourceIssuerAuthority(),
                 new MetaTenantMembership(runtime.sourceCatalogAuthority(), runtime::requireTenantReady),
                 runtime.coordinatorQueryJournalAuthority(), runtime.issuerQueryJournalAuthority(),
                 runtime.queryJournalProviderAuthority());
@@ -738,36 +748,48 @@ final class MetaQueryJournalPublisher {
         }
     }
 
-    // The retained owner has no HTTP coordinates. The enrollment RPC proves the selected
-    // channel's own process only. Never borrow the submitter's endpoint or routing ticket.
+    // A retained record has no HTTP coordinates. Resolve the exact original process under
+    // its retained certificate and enrollment. Never borrow the submitter's address or ticket.
     private Optional<QueryOwnerEndpoint> replayOwner(HistoricalOwner original, Instant deadline,
             MetaCallDeadline workflow) {
         var process = authorities.process();
         try {
             var fence = process.currentProcessFence();
             var identity = fence.getIdentity();
-            if (!fence.hasGeneration() || fence.getGeneration() == 0 || !fence.hasToken() || fence.getToken() <= 0
-                    || !original.coordinatorId().equals(identity.getCoordinatorId())
-                    || !original.coordinatorIncarnation().equals(identity.getIncarnation())) {
+            if (!fence.hasGeneration() || fence.getGeneration() == 0 || !fence.hasToken() || fence.getToken() <= 0) {
                 return Optional.empty();
             }
-            Instant remaining = Instant.now().plusNanos(workflow.remainingNanos()).truncatedTo(ChronoUnit.MICROS);
-            var selected = process.readEnrollment(remaining.isBefore(deadline) ? remaining : deadline);
-            if (!selected.hasIdentity() || !selected.getIdentity().equals(identity)
-                    || !selected.hasEnrollmentRevision()
-                    || selected.getEnrollmentRevision() != original.originalEnrollmentRevision()
-                    || !original.originalCertificateSha256().equals(
-                            HexFormat.of().formatHex(selected.getCertificateSha256().toByteArray()))) {
-                return Optional.empty();
+            QueryOwnerEndpoint endpoint;
+            if (original.coordinatorId().equals(identity.getCoordinatorId())) {
+                if (!original.coordinatorIncarnation().equals(identity.getIncarnation())) return Optional.empty();
+                Instant remaining = Instant.now().plusNanos(workflow.remainingNanos()).truncatedTo(ChronoUnit.MICROS);
+                var selected = process.readEnrollment(remaining.isBefore(deadline) ? remaining : deadline);
+                if (!selected.hasIdentity() || !selected.getIdentity().equals(identity)
+                        || !selected.hasEnrollmentRevision()
+                        || selected.getEnrollmentRevision() != original.originalEnrollmentRevision()
+                        || !original.originalCertificateSha256().equals(
+                                HexFormat.of().formatHex(selected.getCertificateSha256().toByteArray()))) {
+                    return Optional.empty();
+                }
+                endpoint = authorities.readyOwner().apply(workflow);
+            } else {
+                var target = new ExecutionProcess(original.coordinatorId(), original.coordinatorIncarnation());
+                var peer = authorities.peers().read(fence, target, deadline, workflow);
+                workflow.limit(peer.expiresAt());
+                if (peer.enrollmentRevision() != original.originalEnrollmentRevision()
+                        || !original.originalCertificateSha256().equals(peer.certificateSha256())) {
+                    return Optional.empty();
+                }
+                endpoint = peer.owner();
             }
-            var endpoint = authorities.readyOwner().apply(workflow);
+            authorities.requireReady().accept(workflow);
             if (endpoint == null || endpoint.routeTicket() != null
-                    || !endpoint.coordinatorId().equals(identity.getCoordinatorId())
-                    || !endpoint.incarnation().equals(identity.getIncarnation())
+                    || !endpoint.coordinatorId().equals(original.coordinatorId())
+                    || !endpoint.incarnation().equals(original.coordinatorIncarnation())
                     || !fence.equals(process.currentProcessFence())) {
                 return Optional.empty();
             }
-            authorities.requireReady().accept(workflow);
+            workflow.requireLive();
             return Optional.of(endpoint);
         } catch (IllegalStateException unavailable) {
             return Optional.empty();

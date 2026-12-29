@@ -115,6 +115,9 @@ message CurrentCoordinatorEndpoint {
   optional int64 last_heartbeat_ms = 6;
   optional int64 registered_at_ms = 7;
   optional int64 last_processed_invalidation_id = 8;
+  // From the same Ready cut as target, for exact original-owner replay.
+  bytes target_certificate_sha256 = 9;
+  optional uint64 target_enrollment_revision = 10;
 }
 
 message CurrentCoordinatorEnrollment {

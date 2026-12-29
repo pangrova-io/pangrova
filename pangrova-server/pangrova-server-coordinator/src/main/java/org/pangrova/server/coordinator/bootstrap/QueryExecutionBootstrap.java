@@ -351,7 +351,8 @@ final class QueryExecutionBootstrap {
                 var paimon = new MetaPaimonTables(authority, metaCatalogProjection, metaSecrets,
                         config.core().pluginDirectory());
                 tasks.put(org.pangrova.parser.api.ast.statement.CreateTableStatement.class,
-                        new MetaPaimonCreateTask(paimon));
+                        new MetaCreateTableTask(authority, metaCatalogProjection, metaSecrets,
+                                config.core().pluginDirectory(), new MetaPaimonCreateTask(paimon)));
                 tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn.class,
                         new MetaPaimonAlterTask(paimon));
                 tasks.put(org.pangrova.parser.api.ast.statement.DescribeTableStatement.class,

@@ -293,6 +293,7 @@ pub(super) async fn exercise(
         )
     };
     let create_table = |uuid| Action::CreateTable {
+        permit: None,
         namespace: "raw".into(),
         table: "events".into(),
         table_uuid: [uuid; 16],

@@ -155,7 +155,7 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
         var authorities = new MetaQueryJournalPublisher.Authorities(process, first::requireConfirmedReady,
                 first::requireConfirmedRegistration, workflow -> {
                     throw new AssertionError("A scheduled read cannot redirect the client");
-                }, sessions, new MetaTenantMembership(catalog.sourceCatalogAuthority(), first::requireConfirmedReady),
+                }, member::readEndpoint, sessions, new MetaTenantMembership(catalog.sourceCatalogAuthority(), first::requireConfirmedReady),
                 route.queryJournalAuthority(), reader, storage);
 
         try (var access = bucket.newProvider()) {

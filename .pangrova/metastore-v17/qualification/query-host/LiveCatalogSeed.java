@@ -1,5 +1,7 @@
 package org.pangrova.metastore.client;
 
+import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost;
+
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.config.MetaDeploymentSettings;
@@ -63,7 +65,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
 
     @Override
     public Optional<SourceBootstrapCodec.Row> prepareReadPolicy() throws IOException {
-        if (warehouse.isEmpty()) return Optional.empty();
+        if (warehouse.isEmpty() || LiveMetaQueryHost.ICEBERG_CREATE) return Optional.empty();
         var original = warehouse.orElseThrow();
         var metadata = original.publish();
         var descriptor = descriptor(1);
@@ -189,7 +191,12 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         assertTrue(current.getRetirementReady(), current::toString);
         var exit = owners.begin(LiveCoordinatorWork.retireRequest(current.getOwner(), "catalog").build(), end).submit();
         assertTrue(exit.hasReceipt() && exit.getReceipt().getAnchor().getRetired(), exit::toString);
-        if (warehouse.isPresent()) createQualityTable(coordinator.managedIcebergCatalogAuthority(source));
+        if (LiveMetaQueryHost.ICEBERG_CREATE) {
+            commit(coordinator.managedIcebergCatalogAuthority(source),
+                    new ManagedIcebergCatalogIntentCodec.CreateNamespace("sales", Map.of()));
+        } else if (warehouse.isPresent() && !LiveMetaQueryHost.ICEBERG_CREATE) {
+            createQualityTable(coordinator.managedIcebergCatalogAuthority(source));
+        }
         session.beginDrain(end);
         assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, session.retire(end).getLifecycle());
         System.out.println("PASS initial catalog revision published through authenticated SDK and MinIO");
@@ -201,7 +208,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         String previous = table.previousFiles().get(0).file();
         commit(client, new ManagedIcebergCatalogIntentCodec.CreateNamespace("sales", Map.of()));
         var created = commit(client, new ManagedIcebergCatalogIntentCodec.CreateTable(
-                "sales", "orders", uuid, table.location(), previous, 2));
+                "sales", "orders", uuid, table.location(), previous, 2, Optional.empty()));
         var updated = commit(client, new ManagedIcebergCatalogIntentCodec.CommitTable("sales", "orders", uuid,
                 created.headRevision(), previous, 2, table.metadataFileLocation(), Optional.empty()));
         assertTrue(updated.headRevision() > created.headRevision());
@@ -299,13 +306,34 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             verifyPublication(coordinator.managedIcebergCatalogAuthority(source));
             reader.beginDrain(end);
             assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, reader.retire(end).getLifecycle());
-        } else if (warehouse.isPresent()) {
+        } else if (warehouse.isPresent() && !LiveMetaQueryHost.ICEBERG_CREATE) {
             verifyRevocation(reader, coordinator, source, revokeReader);
         } else {
+            if (LiveMetaQueryHost.ICEBERG_CREATE) {
+                verifyInitialHead(coordinator.managedIcebergCatalogAuthority(source));
+            }
             reader.beginDrain(end);
             assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, reader.retire(end).getLifecycle());
         }
         System.out.println("PASS independent restart observed revision " + lastRevision + " and every exact MinIO version");
+    }
+
+    private void verifyInitialHead(ManagedIcebergCatalogAuthorityClient client) throws IOException {
+        var table = warehouse.orElseThrow().reopenCreate();
+        var expected = new ManagedIcebergCatalogAuthorityClient.Table("sales", "orders", table.uuid(),
+                table.location(), table.metadataFileLocation(), null, table.formatVersion(), 1);
+        var end = MetaCallDeadline.absoluteAfter(LIMIT);
+        for (var query : List.of(new ManagedIcebergCatalogAuthorityClient.LoadTable("sales", "orders"),
+                new ManagedIcebergCatalogAuthorityClient.TableById(java.util.UUID.fromString(table.uuid())))) {
+            var result = client.read("tenant-a", "lake-owner", "lake", "iceberg-inc", 1, query, end,
+                    MetaCallDeadline.start(end, LIMIT));
+            var view = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Observation.class, result,
+                    result::toString).value();
+            assertTrue(view.present());
+            assertEquals(List.of(expected), view.tables());
+        }
+        System.out.println("PASS recovered Iceberg name and UUID both resolve to exact SDK metadata "
+                + table.uuid() + " head=1");
     }
 
     private void verifyPublication(ManagedIcebergCatalogAuthorityClient client) throws IOException {

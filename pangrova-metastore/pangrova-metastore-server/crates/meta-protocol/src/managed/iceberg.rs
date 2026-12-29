@@ -10,7 +10,7 @@ mod input;
 pub use input::*;
 mod namespace;
 mod permit;
-pub use permit::IcebergWritePermit;
+pub use permit::{IcebergCreatePermit, IcebergWritePermit};
 mod table;
 mod tags;
 pub use tags::{ColumnTagChange, ColumnTags};
@@ -61,7 +61,31 @@ pub struct ManagedIcebergCatalogIntent {
 }
 
 impl ManagedIcebergCatalogIntent {
+    pub fn create_statement_sha256(&self) -> Result<[u8; 32], CodecError> {
+        use sha2::{Digest, Sha256};
+        if !matches!(
+            &self.action,
+            ManagedIcebergCatalogAction::CreateTable {
+                permit: Some(_),
+                ..
+            }
+        ) {
+            return Err(CodecError::Kind);
+        }
+        let mut bytes = b"PANGROVA-META-ORIGINAL-ICEBERG-CREATE-DDL-V17\0".to_vec();
+        self.append(&mut bytes)?;
+        Ok(Sha256::digest(bytes).into())
+    }
+
     fn validate_catalog(&self) -> Result<(), CodecError> {
+        if let ManagedIcebergCatalogAction::CreateTable {
+            permit: Some(p), ..
+        } = &self.action
+        {
+            if p.owner.coordinator_certificate_sha256 != self.coordinator_certificate_sha256 {
+                return Err(CodecError::Inconsistent);
+            }
+        }
         revision(self.catalog_revision)?;
         if self.coordinator_certificate_sha256 == [0; 32] {
             return Err(CodecError::Bounds);

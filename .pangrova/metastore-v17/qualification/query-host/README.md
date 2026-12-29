@@ -25,6 +25,16 @@ must remain acknowledged. Each scope reserves 64 stream identities, 32 ready
 rows and six operation receipts per pair. This
 checks transport and delivery state independently of the external Marquez suite.
 
+## Managed Iceberg creation
+
+Run `--iceberg-create` with the same QUERY host classpath. The catalog seed
+creates only an empty namespace. An authenticated SQL session must publish a
+new table through the Iceberg SDK, reject duplicate creation and replay the
+first receipt. A second Coordinator lists the recovered binding after restart.
+The warehouse must still contain exactly one initial metadata version.
+
+Run with `--peer-routing` to enroll two authenticated QUERY Coordinators with distinct keys and process identities on the same MetaServer. Each host must read the other's exact Ready endpoint. A second signed member in the same tenant has no access to the owner's queries. Both hosts share the original eight source request slots with four concurrent HTTP/2 streams per connection. The test submits 32 concurrent HTTP reads and requires every response with no extra journal lookup. The ingress relays signed waits, profiles and cancellation. The scenario counts journal commits, coordinator work reservations and receipt lookups on both channels. It checks duplicate waits, cross-user and forged-ticket rejection, replay of the same submission key, pending recovery while planning is paused, Flight drain and exact terminal recovery after the owner exits.
+
 ## Run
 
 Use JDK 17, the workspace Rust toolchain, Python 3.11 or newer and Docker. Build the client, Worker, Coordinator, S3 provider and Rust executable at the same revision. Keep the dependency classpath and all class directories unchanged until the command finishes. Run from the repository root in a shell with `JAVA_HOME` and `PATH` set for JDK 17.

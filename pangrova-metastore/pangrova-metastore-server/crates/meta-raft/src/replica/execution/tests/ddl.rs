@@ -439,3 +439,34 @@ impl Foreground<'_> {
         }
     }
 }
+
+pub(super) fn configure_catalog(
+    policy: &mut SourceScopePolicy,
+    page: &mut SourceBootstrapImportPage,
+    provider: &str,
+) {
+    use meta_protocol::{
+        managed::format::ManagedNativeAuthority,
+        source::{
+            bootstrap::import::SourceBootstrapCell as Cell,
+            catalog::{CatalogCell, CatalogStorageContract, RoutePolicy},
+        },
+    };
+    privilege::configure(policy, page);
+    for row in &mut page.rows {
+        if let Cell::Catalog(CatalogCell::Current(d) | CatalogCell::Revision(d)) = row {
+            d.provider = provider.into();
+            d.storage = Some(CatalogStorageContract {
+                provider: d.provider.clone(),
+                revision: 2,
+                s3: RoutePolicy::RequireStandardBinding,
+                oss: RoutePolicy::RequireStandardBinding,
+                other: RoutePolicy::ValidateOnly,
+            });
+            d.native_format_owner = Some(ManagedNativeAuthority::InternalMetaManaged {
+                namespace_id: b"warehouse".to_vec(),
+            });
+        }
+    }
+    rebuild_source_roster(policy, page);
+}

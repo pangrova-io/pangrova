@@ -1063,6 +1063,11 @@ async fn qualify_endpoint(
     .await
     .unwrap();
     assert_eq!(live.target, member.member);
+    assert_eq!(live.target_certificate, f.certificate);
+    assert_eq!(
+        live.target_enrollment_revision,
+        member.enrollment.enrollment_revision
+    );
     assert_eq!(live.requester, f.coordinator);
     assert_eq!(live.expires, caller_limit);
     published.check(&FixtureClock).unwrap();

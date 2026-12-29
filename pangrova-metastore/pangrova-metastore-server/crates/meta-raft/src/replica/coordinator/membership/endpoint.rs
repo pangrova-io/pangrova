@@ -27,6 +27,8 @@ pub struct CurrentCoordinatorEndpoint {
     pub expires: InstantValue,
     pub requester: CoordinatorFence,
     pub target: CoordinatorMember,
+    pub target_certificate: [u8; 32],
+    pub target_enrollment_revision: u64,
 }
 
 fn ready(
@@ -120,6 +122,8 @@ pub(crate) async fn read_endpoint(
                 requester,
                 expires: local.member.expires_at.min(remote.member.expires_at),
                 target: remote.member,
+                target_certificate: peer.certificate,
+                target_enrollment_revision: peer.enrollment_revision,
             }))
         },
     )

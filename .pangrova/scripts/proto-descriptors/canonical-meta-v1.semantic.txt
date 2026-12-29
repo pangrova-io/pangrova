@@ -1238,10 +1238,13 @@ file {
     field { name: "last_heartbeat_ms" number: 6 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 1 json_name: "lastHeartbeatMs" proto3_optional: true }
     field { name: "registered_at_ms" number: 7 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 2 json_name: "registeredAtMs" proto3_optional: true }
     field { name: "last_processed_invalidation_id" number: 8 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 3 json_name: "lastProcessedInvalidationId" proto3_optional: true }
+    field { name: "target_certificate_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "targetCertificateSha256" }
+    field { name: "target_enrollment_revision" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 4 json_name: "targetEnrollmentRevision" proto3_optional: true }
     oneof_decl { name: "_http_port" }
     oneof_decl { name: "_last_heartbeat_ms" }
     oneof_decl { name: "_registered_at_ms" }
     oneof_decl { name: "_last_processed_invalidation_id" }
+    oneof_decl { name: "_target_enrollment_revision" }
   }
   message_type {
     name: "CurrentCoordinatorEnrollment"

@@ -203,6 +203,7 @@ pub(super) async fn create_bindings(
         .map(|(i, table)| {
             let location = format!("/warehouse/lake/raw/{table}");
             Action::CreateTable {
+                permit: None,
                 namespace: "raw".into(),
                 table,
                 table_uuid: [(i + 1) as u8; 16],
@@ -266,6 +267,7 @@ pub(super) async fn create_bindings(
                 assert!(outcome.table.is_empty());
             }
             Action::CreateTable {
+                permit: None,
                 table,
                 table_uuid,
                 metadata_location,

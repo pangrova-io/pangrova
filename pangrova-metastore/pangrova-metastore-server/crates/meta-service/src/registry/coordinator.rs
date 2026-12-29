@@ -329,6 +329,8 @@ impl wire::coordinator_membership_service_server::CoordinatorMembershipService
                     last_heartbeat_ms: Some(member.last_heartbeat_ms),
                     registered_at_ms: Some(member.registered_at_ms),
                     target: Some(wire_coordinator_fence(member.fence)),
+                    target_certificate_sha256: v.target_certificate.to_vec(),
+                    target_enrollment_revision: Some(v.target_enrollment_revision),
                     host: member.registration.host,
                     http_port: Some(member.registration.http_port.into()),
                 };

@@ -28,6 +28,7 @@ import org.pangrova.protocol.meta.v1.WorkerUnavailable;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.Objects;
 import java.util.function.Consumer;
 
@@ -93,7 +94,8 @@ public final class CoordinatorMembershipClient {
 
     /** Observed endpoint only. The control election independently determines its leadership. */
     public record ReadyEndpoint(QueryOwnerEndpoint owner, long lastHeartbeatMs, long registeredAtMs,
-            long lastProcessedInvalidationId, Instant expiresAt) {}
+            long lastProcessedInvalidationId, Instant expiresAt,
+            String certificateSha256, long enrollmentRevision) {}
 
     /** Selects one exact Ready process under the current caller's authenticated Ready fence. */
     public ReadyEndpoint readEndpoint(CoordinatorProcessFence requester, ExecutionProcess target, Instant deadline,
@@ -123,7 +125,9 @@ public final class CoordinatorMembershipClient {
         workflow.limit(expiry);
         return new ReadyEndpoint(new QueryOwnerEndpoint(target.ownerId(), target.incarnation(), value.getHost(),
                 value.getHttpPort()), value.getLastHeartbeatMs(), value.getRegisteredAtMs(),
-                value.getLastProcessedInvalidationId(), expiry);
+                value.getLastProcessedInvalidationId(), expiry,
+                HexFormat.of().formatHex(value.getTargetCertificateSha256().toByteArray()),
+                value.getTargetEnrollmentRevision());
     }
 
     private static void requireEndpoint(ReadCoordinatorEnrollmentRequest request, CurrentCoordinatorEndpoint value) {
@@ -138,6 +142,10 @@ public final class CoordinatorMembershipClient {
                     || value.getTarget().equals(selected.getRequester()))
                 && Long.compareUnsigned(cut.getApplied().getIndex(), cut.getRoute().getDirectoryRevision()) >= 0,
                 "foreign Coordinator endpoint observation");
+        require(value.getTargetCertificateSha256().size() == 32 && value.hasTargetEnrollmentRevision()
+                && value.getTargetEnrollmentRevision() != 0
+                && Long.compareUnsigned(cut.getApplied().getIndex(), value.getTargetEnrollmentRevision()) >= 0,
+                "invalid Coordinator endpoint enrollment");
         require(value.hasLastHeartbeatMs() && value.hasRegisteredAtMs() && value.hasLastProcessedInvalidationId()
                 && value.getLastProcessedInvalidationId() >= -1
                 && value.getLastHeartbeatMs() >= value.getRegisteredAtMs()

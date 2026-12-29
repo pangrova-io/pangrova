@@ -640,7 +640,7 @@ pub fn qualify_source_transport(
             auth
         }
         SourceIntent::ManagedIcebergCatalog(i) => {
-            let Some(expires) = iceberg::authorize(&mut selected, i, target, now)? else {
+            let Some(expires) = iceberg::authorize(&mut selected, i, target, now, provider)? else {
                 no!()
             };
             SourceAuthorization {

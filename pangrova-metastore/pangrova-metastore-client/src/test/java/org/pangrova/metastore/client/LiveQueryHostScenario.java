@@ -23,12 +23,21 @@ record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String j
         String journalPrefix, boolean semantic, boolean taskWindows, boolean qualityResults,
         Optional<CatalogSeed> seed, Participants<T> participants) {
 
-    sealed interface Participants<T> permits Query, Lifecycle {
+    sealed interface Participants<T> permits Query, Lifecycle, Peers {
         String workerId();
     }
 
     record Query<T>(WorkerStart worker, Start<T> host) implements Participants<T> {
         @Override public String workerId() { return "worker-alpha"; }
+    }
+
+    record Peers<T>(PeerHosts verify) implements Participants<T> {
+        @Override public String workerId() { return "worker-alpha"; }
+    }
+
+    @FunctionalInterface
+    interface PeerHosts {
+        void run(Deployment owner, Deployment ingress, MetaRoute registry) throws Exception;
     }
 
     record Lifecycle<T>(String workerId, WorkerLifecycle verify) implements Participants<T> {}

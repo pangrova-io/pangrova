@@ -2,11 +2,10 @@
 //! DDL, original acceptance, subject, work anchor and a closed Paimon declaration.
 use super::{ddl::*, *};
 use meta_protocol::{
-    managed::format::{ManagedFormat, ManagedNativeAuthority, NativeNameIndex},
+    managed::format::{ManagedFormat, NativeNameIndex},
     source::{
         acl::{AclCell, AclIdentity, TableIdentity},
-        bootstrap::import::SourceBootstrapCell as Cell,
-        catalog::{CatalogCell, CatalogStorageContract, RoutePolicy},
+        catalog::CatalogCell,
         paimon::{CreateIntent, PaimonCell, PaimonDeclaration},
         publication::{DdlExecutionOwner, SourceCell},
         query::OriginalQueryAdmission,
@@ -19,25 +18,6 @@ async fn paimon_creation_requires_original_and_restores_all_reservations() {
     Box::pin(run_original_query_journal(JournalScenario::Paimon)).await;
 }
 
-pub(super) fn configure(policy: &mut SourceScopePolicy, page: &mut SourceBootstrapImportPage) {
-    privilege::configure(policy, page);
-    for row in &mut page.rows {
-        if let Cell::Catalog(CatalogCell::Current(d) | CatalogCell::Revision(d)) = row {
-            d.provider = "paimon".into();
-            d.storage = Some(CatalogStorageContract {
-                provider: d.provider.clone(),
-                revision: 2,
-                s3: RoutePolicy::RequireStandardBinding,
-                oss: RoutePolicy::RequireStandardBinding,
-                other: RoutePolicy::ValidateOnly,
-            });
-            d.native_format_owner = Some(ManagedNativeAuthority::InternalMetaManaged {
-                namespace_id: b"warehouse".to_vec(),
-            });
-        }
-    }
-    rebuild_source_roster(policy, page);
-}
 fn command(
     foreground: &Foreground<'_>,
     f: &QualifiedExecutionFixture,

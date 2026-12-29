@@ -43,6 +43,8 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
     }
 
     static void run(String[] args, java.util.Map<String, String> workerOptions) throws Exception {
+        boolean peers = args.length == 2 && args[1].equals("--peer-routing");
+        var calls = peers ? LivePeerCalls.install() : null;
         boolean unresolved = args.length == 2 && args[1].equals("--native-worker-unresolved");
         boolean loss = unresolved || args.length == 2 && args[1].equals("--native-worker-lost-replies");
         var fault = loss ? LostTaskWindowReplies.install(unresolved) : null;
@@ -62,30 +64,43 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         assertEquals(evolve, LiveMetaQueryHost.PAIMON_EVOLVE);
         boolean paimon = evolve || args.length == 2 && args[1].equals("--paimon-create");
         assertEquals(paimon, LiveMetaQueryHost.PAIMON_CREATE);
+        boolean iceberg = args.length == 2 && args[1].equals("--iceberg-create");
+        assertEquals(iceberg, LiveMetaQueryHost.ICEBERG_CREATE);
         boolean index = args.length == 2 && args[1].equals("--index");
         assertEquals(index, LiveMetaQueryHost.INDEX);
         boolean quality = qualityWorker || index || lance || args.length == 2 && args[1].equals("--quality");
         boolean stream = args.length == 2 && args[1].equals("--stream");
         boolean semantic = stream || args.length == 2 && args[1].equals("--semantic");
-        if (!remote && !alter && !semantic && !quality && !paimon && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
+        if (!peers && !remote && !alter && !semantic && !quality && !paimon && !iceberg && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
         LiveMetaQueryHost.verifyDedicatedStoreSelection();
         ensureDockerAvailable();
         try (var bucket = VersionedTestBucket.start("query-journal");
              var frames = semantic || remote ? VersionedTestBucket.start("source-frame") : null;
-             var warehouse = quality && !lance ? VersionedTestBucket.start(
+             var warehouse = (quality || iceberg) && !lance ? VersionedTestBucket.start(
                      org.pangrova.protocol.source.ExactSourceReadContract.ICEBERG_REVISION_PROFILE,
-                     "private/warehouse/sales/orders",
+                     iceberg ? "private/warehouse" : "private/warehouse/sales/orders",
                      System.getenv("PANGROVA_QUALITY_ACCESS"), System.getenv("PANGROVA_QUALITY_SECRET")) : null;
              var nativeWarehouse = paimon ? VersionedTestBucket.start(
                      org.pangrova.protocol.source.ExactSourceReadContract.PAIMON_REVISION_PROFILE,
                      "private/warehouse", System.getenv("PANGROVA_QUALITY_ACCESS"),
                      System.getenv("PANGROVA_QUALITY_SECRET")) : null;
-             var catalog = alter || semantic || quality || paimon ? VersionedTestBucket.start("catalog-config") : null) {
+             var catalog = alter || semantic || quality || paimon || iceberg ? VersionedTestBucket.start("catalog-config") : null) {
             var location = bucket.location();
             var storage = new JournalStorage(location, bucket::versions, bucket::readExact);
             var routes = new Routes(location, bucket::newProvider, VersionedTestBucket::unusedProvider,
                     Optional.ofNullable(frames).map(VersionedTestBucket::location),
                     Optional.ofNullable(catalog).map(VersionedTestBucket::location), quality, write);
+            if (peers) {
+                var scenario = new LiveQueryHostScenario<Void>(LiveMetaQueryHost.FRAMES.revisionScopeSha256(),
+                        LiveMetaQueryHost.CATALOG.revisionScopeSha256(), location.revisionScopeSha256(),
+                        location.baseKey(), false, false, false, Optional.empty(),
+                        new LiveQueryHostScenario.Peers<>((owner, ingress, registry) ->
+                                org.pangrova.server.coordinator.bootstrap.LiveQueryPeers.verify(
+                                        configuration(owner, routes), configuration(ingress, routes),
+                                        calls, (a, b) -> LivePeerCalls.verifyEndpoints(owner, ingress, registry, a, b))));
+                RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario));
+                return;
+            }
             var qualityTable = Optional.ofNullable(warehouse).map(LiveQualityTable::new);
             var schedule = quality && !lance && !index ? Optional.of(new LiveCatalogSeed.Schedule(bucket, scheduled ? Optional.empty() : Optional.ofNullable(frames))) : Optional.<LiveCatalogSeed.Schedule>empty();
             Optional<LiveQueryHostScenario.CatalogSeed> seed =
@@ -116,6 +131,13 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 LiveWriteEvidence.verify(Path.of(args[0]), frames, qualityTable.orElseThrow(), write);
                 System.out.println("PASS " + write + " exact write originals and authenticated restart");
                 return;
+            }
+            if (iceberg) {
+                var versions = warehouse.versions();
+                assertEquals(1, versions.size(), "One original Iceberg metadata JSON after duplicate, replay and restart");
+                org.junit.jupiter.api.Assertions.assertTrue(versions.get(0).objectKey().startsWith("private/warehouse/sales/orders-"));
+                org.junit.jupiter.api.Assertions.assertTrue(versions.get(0).objectKey().endsWith(".metadata.json"));
+                System.out.println("PASS Iceberg CREATE retained the original version through independent restart");
             }
             if (paimon) {
                 assertEquals(java.util.List.of(), nativeWarehouse.versions(),
@@ -299,6 +321,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                         member -> assertEquals(worker.identity(), member.workerExecutionIdentity()))
                 : LiveMetaQueryHost.verify(configuration(deployment, routes), storage,
                         process.coordinatorPort(), process.internalKey(), unresolved, process::verify);
+        boolean tableCreate = LiveMetaQueryHost.PAIMON_CREATE || LiveMetaQueryHost.ICEBERG_CREATE;
         return new LiveQueryHostScenario.Publication<>(published.identity(), observation -> {
             if (!routes.write().enabled()) {
                 schedule.ifPresent(value -> value.observe(originalDeployment, observation, published.journal().versions()));
@@ -322,7 +345,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var show = published.journal().verify(source, reader, provider,
                     observation.enrollment(), storage);
             assertEquals(routes.catalog().isPresent() && !routes.semantic() && !routes.quality()
-                    && !LiveMetaQueryHost.PAIMON_CREATE, published.alteration().isPresent());
+                    && !tableCreate, published.alteration().isPresent());
             if (published.alteration().isEmpty()) return new Journals(show, Optional.empty());
             var alteration = published.alteration().orElseThrow().verify(source, reader, provider,
                     observation.enrollment(), storage);
@@ -340,7 +363,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
             boolean semantic = routes.semantic();
             // SHOW and SET always publish two pairs. The third is ALTER, a Native read or the no-capacity failure.
-            int expected = LiveMetaQueryHost.EMBEDDING ? 20 : LiveMetaQueryHost.PAIMON_CREATE ? 12 : 6;
+            int expected = LiveMetaQueryHost.EMBEDDING ? 20 : tableCreate ? 12 : 6;
             int total = routes.write().enabled() ? 4 + 2 * routes.write().journalPairs()
                     : LiveMetaQueryHost.INDEX ? 14 : routes.quality() ? (LiveMetaQueryHost.LANCE_QUALITY ? 18 : process == null ? 22 : scheduled ? 22 : 24) : LiveMetaQueryHost.STREAM ? 14 : semantic ? 16 : expected;
             assertEquals(total, original.size());
@@ -353,7 +376,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             if (LiveMetaQueryHost.EMBEDDING) {
                 org.assertj.core.api.Assertions.assertThat(bucket.versions())
                         .containsAll(remaining).hasSize(remaining.size() + 2);
-            } else if (LiveMetaQueryHost.PAIMON_CREATE) {
+            } else if (tableCreate) {
                 org.assertj.core.api.Assertions.assertThat(bucket.versions())
                         .containsAll(remaining).hasSize(remaining.size() + (LiveMetaQueryHost.PAIMON_EVOLVE ? 2 : 4));
             } else if (semantic || routes.quality()) {

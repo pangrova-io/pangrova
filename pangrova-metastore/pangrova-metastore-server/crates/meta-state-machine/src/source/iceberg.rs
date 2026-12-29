@@ -169,6 +169,7 @@ pub(super) fn authorize(
     intent: &ManagedIcebergCatalogIntent,
     target: &MetaScopeRoute,
     now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<InstantValue>> {
     let Some((current, _)) = selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)? else {
         return Ok(None);
@@ -179,8 +180,8 @@ pub(super) fn authorize(
     if !clock_floor(selected, now)? {
         return Ok(None);
     }
-    // No execution anchor accompanies this request. A draining process
-    // cannot start a new mutation or disclose a previous receipt.
+    // All mutations require a current non-draining Coordinator. SQL table creation
+    // also requires its original query owner and the signed SDK result below.
     let Some(expires) = selected.coordinator_lease(
         intent.coordinator_certificate_sha256,
         None,
@@ -236,7 +237,41 @@ pub(super) fn authorize(
         }
         ManagedIcebergCatalogAction::DropTable { namespace, .. } => check(Some(namespace), "DROP"),
     };
-    Ok(allowed.then_some(expires))
+    if !allowed {
+        return Ok(None);
+    }
+    if let ManagedIcebergCatalogAction::CreateTable {
+        permit: Some(permit),
+        ..
+    } = &intent.action
+    {
+        let query = permit.owner.execution_id.as_bytes();
+        let Some(subject) = selected.subject(query)? else {
+            return Ok(None);
+        };
+        if subject.query_operation_id != query
+            || subject.tenant != intent.tenant
+            || subject.principal != intent.principal
+            || intent.create_statement_sha256().ok() != Some(subject.statement_sha256)
+        {
+            return Ok(None);
+        }
+        let Some(current) = super::statement::authorize(
+            selected,
+            &permit.owner,
+            permit.acceptance_sha256,
+            subject,
+            permit.authorization_revision,
+            target,
+            now,
+            provider,
+        )?
+        else {
+            return Ok(None);
+        };
+        return Ok(current.expires_at.map(|until| expires.min(until)));
+    }
+    Ok(Some(expires))
 }
 
 pub(super) fn plan(
@@ -398,6 +433,7 @@ pub(super) fn plan(
             location,
             metadata_location,
             format_version,
+            ..
         } => {
             let ns_key = namespace_key(
                 g,

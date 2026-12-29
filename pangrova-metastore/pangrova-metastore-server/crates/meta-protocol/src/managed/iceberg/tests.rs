@@ -196,6 +196,7 @@ fn catalog_case(tag: u8) -> (ManagedIcebergCatalogIntent, ManagedIcebergCatalogO
             expected_revision: 5,
         },
         4 => CreateTable {
+            permit: None,
             namespace,
             table,
             table_uuid,
@@ -825,4 +826,50 @@ fn iceberg_column_tags_follow_uuid_and_field_across_replay_and_clear() {
         table
     );
     assert!(binding().column_tags.bindings.is_empty());
+}
+
+#[test]
+fn original_iceberg_create_binds_the_statement_and_the_exact_sdk_pointer() {
+    use crate::source::publication::DdlExecutionOwner;
+    let (mut intent, outcome) = catalog_case(4);
+    assert!(intent.create_statement_sha256().is_err());
+    let ManagedIcebergCatalogAction::CreateTable { permit, .. } = &mut intent.action else {
+        unreachable!()
+    };
+    *permit = Some(Box::new(IcebergCreatePermit {
+        owner: DdlExecutionOwner {
+            execution_id: "run".into(),
+            owner_id: "coordinator".into(),
+            owner_incarnation: "process".into(),
+            fence: 3,
+            coordinator_certificate_sha256: [3; 32],
+            coordinator_enrollment_revision: 1,
+        },
+        acceptance_sha256: [4; 32],
+        authorization_revision: 5,
+    }));
+    let expected = intent.create_statement_sha256().unwrap();
+    assert!(intent.matches_outcome(&outcome));
+    let request = SourceIntent::ManagedIcebergCatalog(intent.clone());
+    let mut bytes = request.encode_body().unwrap();
+    assert_eq!(
+        SourceIntent::decode_body(request.discriminator(), &bytes).unwrap(),
+        request
+    );
+    bytes.pop();
+    assert!(SourceIntent::decode_body(request.discriminator(), &bytes).is_err());
+    let ManagedIcebergCatalogAction::CreateTable {
+        metadata_location, ..
+    } = &mut intent.action
+    else {
+        unreachable!()
+    };
+    metadata_location.push('x');
+    assert_ne!(intent.create_statement_sha256().unwrap(), expected);
+    intent.coordinator_certificate_sha256 = [4; 32];
+    assert!(intent.create_statement_sha256().is_err());
+    assert_eq!(
+        meta_common::hex::encode_lower(&expected),
+        "cfe48ef47d587a1d828e63ca8ff932e1dc8dbfe30805901d363f5b055c98f395"
+    );
 }

@@ -19,6 +19,7 @@ import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.CoordinatorCatalogBaselineClient;
+import org.pangrova.metastore.client.CoordinatorMembershipClient.ReadyEndpoint;
 import org.pangrova.metastore.client.CoordinatorMembershipSession;
 import org.pangrova.metastore.client.ExecutionOwnerClient;
 import org.pangrova.metastore.client.MetaClient;
@@ -337,15 +338,21 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return registeredQueryOwner;
     }
 
+    ReadyEndpoint readReadyEndpoint(CoordinatorProcessFence requester, ExecutionProcess target,
+            Instant deadline, MetaCallDeadline workflow) {
+        requireConfirmedReady(workflow);
+        if (!requester.equals(currentProcessFence())) throw new IllegalStateException("Requester replaced");
+        return coordinatorRegistryRoute.coordinatorMembershipClient(requester.getIdentity())
+                .readEndpoint(requester, target, deadline, workflow);
+    }
+
     /** The control lease selects the exact peer. Meta supplies only its live HTTP registration. */
     Optional<LeaderRegistration> readLeaderEndpoint(ExecutionProcess target) {
         try {
             var deadline = MetaCallDeadline.absoluteAfter(tuning.callBudget());
             var workflow = MetaCallDeadline.start(deadline, tuning.callBudget());
-            requireConfirmedReady(workflow);
             var requester = currentProcessFence();
-            var peer = coordinatorRegistryRoute.coordinatorMembershipClient(requester.getIdentity())
-                    .readEndpoint(requester, target, deadline, workflow);
+            var peer = readReadyEndpoint(requester, target, deadline, workflow);
             return Optional.of(epoch -> {
                 try {
                     requireConfirmedReady(workflow);

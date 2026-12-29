@@ -4,6 +4,7 @@ import io.grpc.StatusRuntimeException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.server.coordinator.bootstrap.MetaQueryJournalPublisher.InitialQueryEvent;
+import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.SemanticDefinitionAuthorityClient;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec;
@@ -121,6 +122,22 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         }
         attestDdl(selection, client, intent.owner(), intent.tenant(), intent.actor(),
                 intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
+    }
+
+    static void attestIcebergCreate(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            ManagedIcebergCatalogIntentCodec.Intent intent,
+            Instant expires, MetaCallDeadline workflow) {
+        if (!(intent.action() instanceof ManagedIcebergCatalogIntentCodec.CreateTable create)
+                || create.permit().isEmpty()) {
+            throw new SecurityException("Missing Iceberg CREATE admission");
+        }
+        var permit = create.permit().orElseThrow();
+        if (!initialQueryEvent(selection).acceptanceSha256().equals(permit.acceptanceSha256())) {
+            throw new SecurityException("Iceberg CREATE admission changed");
+        }
+        var statement = ManagedIcebergCatalogIntentCodec.createStatementSha256(intent);
+        attestDdl(selection, client, permit.owner(), intent.tenant(), intent.principal(),
+                permit.owner().anchor().executionId(), statement, expires, workflow);
     }
 
     static void attestPaimon(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
