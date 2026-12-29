@@ -15,6 +15,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.api.MetadataReadSchema;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.CreateNamespace;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.Intent;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
@@ -530,6 +531,56 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
         assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                 () -> client.visibleTables("tenant-a", "alice", "lake", "raw", "inc", 3, 7, deadline,
                         workflow(deadline))).getStatus().getCode());
+    }
+
+    @Test
+    void registeredCatalogListsRetainOriginalNameResultsAndRequests() throws Exception {
+        try (var f = new Fixture()) {
+            var client = f.client.managedIcebergCatalogAuthority(ROUTE);
+            var namespaces = new MetadataReadSchema("catalog", "visible-namespaces", 1);
+            var tables = new MetadataReadSchema("catalog", "visible-tables", 1);
+            var namespaceRead = MetadataCatalogListRequest.visibleNamespaces(
+                    namespaces, "tenant-a", "alice", "lake", "inc", 3, 7);
+            var tableRead = MetadataCatalogListRequest.visibleTables(
+                    tables, "tenant-a", "alice", "lake", "raw", "inc", 3, 7);
+            assertEquals(namespaces, namespaceRead.schema());
+            assertEquals(tables, tableRead.schema());
+            var boundary = java.util.stream.IntStream.range(0, 1024).mapToObj(i -> "n" + (1000 + i)).toList();
+            for (var names : List.of(List.<String>of(), List.of("a", "é", "雪", "\uE000", "🌱"), boundary)) {
+                var deadline = Instant.now().plusSeconds(20);
+                int reads = f.service.reads.get();
+                f.service.projectedTables = null;
+                f.service.projected = ManagedIcebergNamespaceNames.newBuilder()
+                        .setAuthorizationRevision(7).addAllNames(names).build();
+                var originalNamespaces = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.VisibleNamespaces.class,
+                        client.visibleNamespaces("tenant-a", "alice", "lake", "inc", 3, 7, deadline,
+                                workflow(deadline)));
+                var originalNamespaceRequest = f.service.lastRead;
+                var selectedNamespaces = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.VisibleNamespaces.class,
+                        client.readList(namespaceRead, deadline, workflow(deadline)));
+                assertEquals(names, originalNamespaces.names());
+                assertEquals(originalNamespaces.names(), selectedNamespaces.names());
+                assertEquals(originalNamespaceRequest, f.service.lastRead);
+
+                f.service.projected = null;
+                f.service.projectedTables = tableNames(names);
+                var originalTables = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.VisibleTables.class,
+                        client.visibleTables("tenant-a", "alice", "lake", "raw", "inc", 3, 7, deadline,
+                                workflow(deadline)));
+                var originalTableRequest = f.service.lastRead;
+                var selectedTables = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.VisibleTables.class,
+                        client.readList(tableRead, deadline, workflow(deadline)));
+                assertEquals(names, originalTables.names());
+                assertEquals(originalTables.names(), selectedTables.names());
+                assertEquals(originalTableRequest, f.service.lastRead);
+                assertEquals(reads + 4, f.service.reads.get());
+            }
+            int reads = f.service.reads.get();
+            assertThrows(IllegalArgumentException.class, () -> MetadataCatalogListRequest.visibleNamespaces(
+                    new MetadataReadSchema("catalog", "visible-namespaces", 2),
+                    "tenant-a", "alice", "lake", "inc", 3, 7));
+            assertEquals(reads, f.service.reads.get());
+        }
     }
 
     @Test

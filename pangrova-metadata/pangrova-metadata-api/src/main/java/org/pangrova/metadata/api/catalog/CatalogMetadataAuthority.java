@@ -1,6 +1,7 @@
 package org.pangrova.metadata.api.catalog;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.metastore.api.MetadataReadSchema;
 
 import java.util.List;
 import java.util.Optional;
@@ -14,6 +15,9 @@ import java.util.Set;
  */
 @Experimental
 public interface CatalogMetadataAuthority {
+    MetadataReadSchema VISIBLE_NAMESPACES_SCHEMA = new MetadataReadSchema("catalog", "visible-namespaces", 1);
+    MetadataReadSchema VISIBLE_TABLES_SCHEMA = new MetadataReadSchema("catalog", "visible-tables", 1);
+
     /** Reads one fresh authoritative view for the authenticated session identity. */
     CatalogAccess read(String tenantId, String principal);
 

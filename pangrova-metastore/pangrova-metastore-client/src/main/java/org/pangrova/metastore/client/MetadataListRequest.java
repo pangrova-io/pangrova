@@ -14,7 +14,8 @@ import java.util.Optional;
  * defines its own result and overflow semantics. This is not a paged scan.
  */
 @Internal
-public abstract sealed class MetadataListRequest<R, E extends Exception> {
+public abstract sealed class MetadataListRequest<R, E extends Exception>
+        extends MetadataBoundedListRequest<R, E> {
     private static final MetadataReadSchema SEMANTIC_STATUS = new MetadataReadSchema("semantic", "view-version-status", 1);
 
     private static final MetadataReadSchema STREAM_DEFINITIONS = new MetadataReadSchema("streaming", "stream-definitions", 1);
@@ -22,14 +23,8 @@ public abstract sealed class MetadataListRequest<R, E extends Exception> {
     private static final MetadataReadSchema MATERIALIZATION_PUBLICATIONS =
             new MetadataReadSchema("materialization", "publications", 1);
 
-    private final MetadataReadSchema schema;
-
     private MetadataListRequest(MetadataReadSchema schema) {
-        this.schema = schema;
-    }
-
-    public final MetadataReadSchema schema() {
-        return schema;
+        super(schema);
     }
 
     abstract R execute(MetaClient client, MetaRoute route, Instant deadline, MetaCallDeadline workflow) throws E;

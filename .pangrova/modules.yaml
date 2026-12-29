@@ -1259,7 +1259,7 @@ artifacts:
     moduleName: org.pangrova.metadata.api
     packageRoots: [org.pangrova.metadata.api, org.pangrova.persistence.catalog.api]
     exports: [org.pangrova.metadata.api, org.pangrova.persistence.catalog.api]
-    allowedImports: [pangrova-common, pangrova-connector-api, pangrova-table]
+    allowedImports: [pangrova-common, pangrova-connector-api, pangrova-table, pangrova-metastore-api]
     forbiddenImports: [pangrova-metadata-catalog, pangrova-coordination-control, pangrova-worker, pangrova-server-coordinator, pangrova-planner]
     providers: {}
 

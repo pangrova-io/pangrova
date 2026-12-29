@@ -200,8 +200,20 @@ public final class ManagedIcebergCatalogAuthorityClient {
         }
     }
 
+    /** Execute the registered bounded namespace list on this already selected catalog reader. */
+    public VisibleNamespacesResult readList(MetadataCatalogListRequest.NamespaceNames request,
+            Instant deadline, MetaCallDeadline workflow) {
+        return Objects.requireNonNull(request).readOn(this, deadline, workflow);
+    }
+
+    /** Execute the registered bounded table list on this already selected catalog reader. */
+    public VisibleTablesResult readList(MetadataCatalogListRequest.TableNames request,
+            Instant deadline, MetaCallDeadline workflow) {
+        return Objects.requireNonNull(request).readOn(this, deadline, workflow);
+    }
+
     /** Read only SQL-visible namespace names at the caller's exact catalog and authorization revisions. */
-    public VisibleNamespacesResult visibleNamespaces(String tenant, String principal, String catalog,
+    VisibleNamespacesResult visibleNamespaces(String tenant, String principal, String catalog,
             String incarnation, long catalogRevision, long authorizationRevision,
             Instant deadline, MetaCallDeadline workflow) {
         if (authorizationRevision <= 0) throw new IllegalArgumentException("Invalid authorization revision");
@@ -223,7 +235,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
     }
 
     /** Read SQL names only. An absent namespace is never an authorized empty roster. */
-    public VisibleTablesResult visibleTables(String tenant, String principal, String catalog, String namespace,
+    VisibleTablesResult visibleTables(String tenant, String principal, String catalog, String namespace,
             String incarnation, long catalogRevision, long authorizationRevision,
             Instant deadline, MetaCallDeadline workflow) {
         if (authorizationRevision <= 0) throw new IllegalArgumentException("Invalid authorization revision");

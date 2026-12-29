@@ -2069,12 +2069,14 @@ artifacts:
       pangrova-batch: test
       pangrova-common: compile
       pangrova-connector-api: compile
+      pangrova-metastore-api: compile
       pangrova-table: compile
       pangrova-types: test
     imports:
       main:
         - pangrova-common
         - pangrova-connector-api
+        - pangrova-metastore-api
         - pangrova-table
       test:
         - pangrova-batch

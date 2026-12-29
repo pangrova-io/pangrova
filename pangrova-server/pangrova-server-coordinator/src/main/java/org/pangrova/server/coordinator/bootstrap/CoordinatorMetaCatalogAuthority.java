@@ -10,6 +10,7 @@ import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ReadUn
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.VisibleNamespaces;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.VisibleTables;
 import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.MetadataCatalogListRequest;
 import org.pangrova.metastore.client.SourceCatalogAuthorityClient;
 import org.pangrova.metastore.client.SourceCatalogAclView;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
@@ -317,10 +318,12 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
                 var actor = verified.observation().principal();
                 var client = runtime.managedIcebergCatalogAuthority();
                 var result = schema.isPresent()
-                        ? client.visibleTables(tenant(), actor, catalog.name(), schema.get(), catalog.incarnationId(),
-                                catalog.revision(), revision(), deadline(), workflow)
-                        : client.visibleNamespaces(tenant(), actor, catalog.name(), catalog.incarnationId(),
-                                catalog.revision(), revision(), deadline(), workflow);
+                        ? client.readList(MetadataCatalogListRequest.visibleTables(VISIBLE_TABLES_SCHEMA,
+                                tenant(), actor, catalog.name(), schema.get(), catalog.incarnationId(),
+                                catalog.revision(), revision()), deadline(), workflow)
+                        : client.readList(MetadataCatalogListRequest.visibleNamespaces(VISIBLE_NAMESPACES_SCHEMA,
+                                tenant(), actor, catalog.name(), catalog.incarnationId(),
+                                catalog.revision(), revision()), deadline(), workflow);
                 if (result instanceof ReadUnavailable error) {
                     if (error.reason() == Reason.PERMISSION_DENIED) {
                         throw new AccessDeniedException("Managed catalog listing denied");
