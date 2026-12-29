@@ -20,6 +20,8 @@ import java.util.Optional;
 public abstract sealed class MetadataPageRequest<P, E extends Exception> {
     private static final MetadataReadSchema RUNNING_STREAMS = new MetadataReadSchema("streaming", "running-streams", 1);
 
+    private static final MetadataReadSchema QUALITY_RULES = new MetadataReadSchema("quality", "rules", 1);
+
     private final MetadataReadSchema schema;
 
     private MetadataPageRequest(MetadataReadSchema schema) {
@@ -58,6 +60,39 @@ public abstract sealed class MetadataPageRequest<P, E extends Exception> {
         MetadataPage<StreamCheckpointClient.Current, ByteString> execute(
                 MetaClient client, MetaRoute route, Instant deadline, MetaCallDeadline workflow) throws IOException {
             return client.streamDefinitions(route).checkpoints().discover(holder, term, after, deadline, workflow);
+        }
+    }
+
+    /** One original Quality Rule listing page, including its rule revision or unavailable result. */
+    public static MetadataPageRequest<QualityRuleAuthorityClient.ReadResult, RuntimeException> qualityRules(
+            MetadataReadSchema schema, QualityRuleAuthorityClient.Scope scope, long catalogRevision,
+            Optional<QualityRuleAuthorityClient.Cursor> after, int limit) {
+        if (!QUALITY_RULES.equals(schema)) {
+            throw new IllegalArgumentException("Unsupported quality rules page schema");
+        }
+        return new QualityRules(schema, scope, catalogRevision, after, limit);
+    }
+
+    private static final class QualityRules
+            extends MetadataPageRequest<QualityRuleAuthorityClient.ReadResult, RuntimeException> {
+        private final QualityRuleAuthorityClient.Scope scope;
+        private final long catalogRevision;
+        private final Optional<QualityRuleAuthorityClient.Cursor> after;
+        private final int limit;
+
+        private QualityRules(MetadataReadSchema schema, QualityRuleAuthorityClient.Scope scope, long catalogRevision,
+                Optional<QualityRuleAuthorityClient.Cursor> after, int limit) {
+            super(schema);
+            this.scope = scope;
+            this.catalogRevision = catalogRevision;
+            this.after = after;
+            this.limit = limit;
+        }
+
+        @Override
+        QualityRuleAuthorityClient.ReadResult execute(
+                MetaClient client, MetaRoute route, Instant deadline, MetaCallDeadline workflow) {
+            return client.qualityRuleAuthority(route).read(scope, catalogRevision, after, limit, deadline, workflow);
         }
     }
 }

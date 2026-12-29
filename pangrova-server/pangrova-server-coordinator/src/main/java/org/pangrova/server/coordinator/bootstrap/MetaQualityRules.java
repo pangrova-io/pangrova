@@ -12,6 +12,7 @@ import org.pangrova.governance.runtime.quality.ManualQualityMeasurement;
 import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
 import org.pangrova.governance.api.quality.QualityExecutionIdentity;
 import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.MetadataPageRequest;
 import org.pangrova.metastore.client.MetadataWriteRequest;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Committed;
@@ -213,7 +214,8 @@ final class MetaQualityRules {
 
         QualityRuleAuthorityClient.Page page(Optional<QualityRuleAuthorityClient.Cursor> cursor) {
             access.requireLive();
-            var result = client.read(scope, revision, cursor, PAGE_SIZE, deadline, access.workflow());
+            var result = metadata.readPage(MetadataPageRequest.qualityRules(
+                    DataQualityRule.PAGE_SCHEMA, scope, revision, cursor, PAGE_SIZE), deadline, access.workflow());
             if (result instanceof Unavailable error) throw rejected(error.reason());
             var page = (QualityRuleAuthorityClient.Page) result;
             access.workflow().limit(page.expiresAt());

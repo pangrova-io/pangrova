@@ -198,7 +198,7 @@ public final class QualityRuleAuthorityClient {
     }
 
     /** Read one caller-owned page on the original catalog and table binding within the same statement budget. */
-    public ReadResult read(Scope scope, long catalogRevision, Optional<Cursor> after, int limit,
+    ReadResult read(Scope scope, long catalogRevision, Optional<Cursor> after, int limit,
             Instant absoluteDeadline, MetaCallDeadline workflow) {
         return select(scope, catalogRevision, after, limit, Optional.empty(), absoluteDeadline, workflow);
     }

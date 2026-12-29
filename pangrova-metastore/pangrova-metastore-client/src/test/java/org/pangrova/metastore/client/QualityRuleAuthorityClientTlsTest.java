@@ -15,6 +15,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.api.MetadataReadSchema;
 import org.pangrova.metastore.api.MetadataWriteSchema;
 import org.pangrova.metastore.client.QualityResultAuthorityClient.ReadResult;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Committed;
@@ -280,13 +281,14 @@ final class QualityRuleAuthorityClientTlsTest {
     void unavailableRuleAuthorityCannotBecomeAnEmptyListingOrMissingRule() throws Exception {
         try (var fixture = new Fixture()) {
             var client = fixture.api();
+            var selected = SelectedMetaScope.bind(fixture.client, MetaWireCodec.encodeRoute(ROUTE));
             var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10));
             for (var reason : List.of(SourceAuthorityUnavailable.Reason.NO_QUORUM,
                     SourceAuthorityUnavailable.Reason.ARCHIVE_UNAVAILABLE,
                     SourceAuthorityUnavailable.Reason.CAPACITY,
                     SourceAuthorityUnavailable.Reason.PERMISSION_DENIED)) {
                 fixture.service.unavailable = reason;
-                var page = client.read(SCOPE, 2, Optional.empty(), 1, end, workflow(end));
+                var page = readRules(selected, Optional.empty(), 1, end, workflow(end));
                 assertEquals(reason, assertInstanceOf(Unavailable.class, page).reason());
                 var lookup = client.find(SCOPE, 2, "mine", end, workflow(end));
                 assertEquals(reason, assertInstanceOf(Unavailable.class, lookup).reason());
@@ -371,35 +373,43 @@ final class QualityRuleAuthorityClientTlsTest {
     @Test
     void readBindsTableOwnerAndImmutablePageRevisionInUtf8Order() throws Exception {
         try (var fixture = new Fixture()) {
-            var client = fixture.api();
+            var selected = SelectedMetaScope.bind(fixture.client, MetaWireCodec.encodeRoute(ROUTE));
             var service = fixture.service;
             var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10));
             var budget = workflow(end);
             service.value = page -> page.addRows(row("\ue000", 9)).addRows(row("😀", 8)).setNextName("😀");
-            var first = assertInstanceOf(Page.class, client.read(SCOPE, 2, Optional.empty(), 2, end, budget));
+            var first = assertInstanceOf(Page.class, readRules(selected, Optional.empty(), 2, end, budget));
             assertFalse(service.last.hasAfterName());
             assertFalse(service.last.hasExpectedRuleRevision());
             assertEquals(new Cursor("😀", 10), first.next().orElseThrow());
             assertEquals(Severity.WARNING, first.rows().get(0).definition().severity());
+            assertEquals(service.lastPageExpiry, MetaWireCodec.encodeInstant(first.expiresAt()));
             assertThrows(UnsupportedOperationException.class, first.rows()::clear);
             service.value = page -> page.addRows(row("😁", 10));
-            var second = assertInstanceOf(Page.class, client.read(SCOPE, 2, first.next(), 2, end, workflow(end)));
+            var second = assertInstanceOf(Page.class, readRules(selected, first.next(), 2, end, workflow(end)));
             assertEquals(10, second.ruleRevision());
+            assertEquals(service.lastPageExpiry, MetaWireCodec.encodeInstant(second.expiresAt()));
             assertEquals("😀", service.last.getAfterName());
             assertEquals(10, service.last.getExpectedRuleRevision());
             assertTrue(second.next().isEmpty());
             service.value = page -> page.setRuleRevision(0);
-            var empty = assertInstanceOf(Page.class, client.read(SCOPE, 2, Optional.empty(), 1, end, workflow(end)));
+            var empty = assertInstanceOf(Page.class, readRules(selected, Optional.empty(), 1, end, workflow(end)));
             assertEquals(0, empty.ruleRevision());
             assertTrue(empty.rows().isEmpty());
             service.unavailable = SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
-            var denied = client.read(SCOPE, 2, first.next(), 1, end, workflow(end));
+            var denied = readRules(selected, first.next(), 1, end, workflow(end));
             assertEquals(service.unavailable, assertInstanceOf(Unavailable.class, denied).reason());
             for (int size : List.of(0, 65)) {
                 assertThrows(IllegalArgumentException.class,
-                        () -> client.read(SCOPE, 2, Optional.empty(), size, end, workflow(end)));
+                        () -> readRules(selected, Optional.empty(), size, end, workflow(end)));
             }
         }
+    }
+
+    private static QualityRuleAuthorityClient.ReadResult readRules(SelectedMetaScope selected, Optional<Cursor> after,
+            int limit, Instant deadline, MetaCallDeadline workflow) {
+        return selected.readPage(MetadataPageRequest.qualityRules(
+                new MetadataReadSchema("quality", "rules", 1), SCOPE, 2, after, limit), deadline, workflow);
     }
 
     @Test
@@ -497,6 +507,7 @@ final class QualityRuleAuthorityClientTlsTest {
 
     private static final class FixtureService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
         volatile ReadQualityRulesRequest last;
+        volatile org.pangrova.protocol.meta.v1.AnchorInstant lastPageExpiry;
         volatile Consumer<QualityRulesObservation.Builder> value;
         volatile SourceAuthorityUnavailable.Reason unavailable;
         volatile SourceAuthorityMutationRequest original;
@@ -575,6 +586,7 @@ final class QualityRuleAuthorityClientTlsTest {
                         .setCatalogRevision(request.getCatalogRevision()).setRuleRevision(10)
                         .setAuthorizationRevision(request.getExpectedAuthorizationRevision());
                 value.accept(page);
+                lastPageExpiry = page.getObservationExpiresAt();
                 result.setObservation(page);
             }
             out.onNext(result.build());

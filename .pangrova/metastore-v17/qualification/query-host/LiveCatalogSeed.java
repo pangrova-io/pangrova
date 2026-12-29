@@ -12,6 +12,7 @@ import org.pangrova.connector.api.enums.WarehouseRoute;
 import org.pangrova.connector.iceberg.IcebergConnectorFactory;
 import org.pangrova.connector.iceberg.LiveQualityTable;
 import org.pangrova.filesystem.s3.object.VersionedTestBucket;
+import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.materialization.api.domain.MaterializationDeclaration;
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.QualityWrite;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
@@ -524,7 +525,10 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
                 java.util.UUID.fromString(metadata.uuid()));
         verified.requireLive();
         var client = coordinator.qualityRuleAuthority(source);
-        var result = client.read(scope, 1, Optional.empty(), 2, end, MetaCallDeadline.start(end, LIMIT));
+        var rulePageScope = SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(source));
+        var result = rulePageScope.readPage(MetadataPageRequest.qualityRules(
+                DataQualityRule.PAGE_SCHEMA, scope, 1, Optional.empty(), 2),
+                end, MetaCallDeadline.start(end, LIMIT));
         assertTrue(result instanceof QualityRuleAuthorityClient.Page, result::toString);
         var rules = ((QualityRuleAuthorityClient.Page) result).rows();
         var work = schedule.orElseThrow();
