@@ -388,6 +388,8 @@ final class MetaSqlSessionEndToEndTlsTest {
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("peer key");
             assertThatThrownBy(() -> factory.buildQueryManager(null, journal, null, Optional.empty(), null))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("selected Meta SQL session");
+            assertThatThrownBy(() -> factory.buildQueryManager(null, journal, null, Optional.empty(), fixture.store))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("selected Meta journal");
             var port = factory.tenantAdmission();
             var state = fixture.state;
             var lookups = new AtomicLong();
@@ -1513,11 +1515,17 @@ final class MetaSqlSessionEndToEndTlsTest {
             var state = fixture.admissionOwner(queryId);
             state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
             state.bindJournalGrant(anchor);
-            var journal = new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal();
+            var live = new java.util.concurrent.atomic.AtomicReference<>(state);
+            java.util.function.Function<String, QueryStateMachine> states = id -> queryId.equals(id) ? live.get() : null;
+            var tasks = CoordinatorBootstrap.metaTaskSelectionEmitter(() -> {
+                throw new AssertionError("SET cannot dispatch a Worker task");
+            }, fixture.location, fixture.objects, new org.pangrova.coordinator.task.CoordinatorTaskTracker(),
+                    new org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker(), states, temporary);
+            var factory = fixture.queryRuntime(issuer, UUID.randomUUID().toString());
+            var journal = factory.createStateJournal(new org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity(
+                    "domain", INCARNATION), tasks, ignored -> null, states);
             var local = org.pangrova.coordinator.query.QueryManagerCollaborators.journal(journal, null);
-            var lifecycle = new MetaQueryJournalLifecycle.Authority(fixture.provider,
-                    id -> Optional.of(anchor), fixture.authentication,
-                    (grant, expiry) -> anchor.equals(grant), fixture.exits::add).open(local, null);
+            var lifecycle = fixture.journalAuthority().open(local, null);
             lifecycle.setOwner(COORDINATOR_ID);
             assertThat(lifecycle.acceptSession(queryId, sql, session, state, request, 600_000L, anchor,
                     fixture.tenant(session.userIdentity()))
@@ -1526,6 +1534,10 @@ final class MetaSqlSessionEndToEndTlsTest {
             var context = new QueryTerminalCleanup.Context(queryId, state, "finished");
             fixture.state.terminalFault = fault;
             assertSqlSessionFailure(() -> lifecycle.terminal(context), SqlSessionFailureReason.UNAVAILABLE);
+            var admission = journal.latestQueryEvent(queryId).orElseThrow();
+            assertThat(admission.state()).isEqualTo("QUEUED");
+            assertThatThrownBy(() -> journal.appendQueryEventSync(admission))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("original Meta admission");
             var terminal = fixture.state.journal(queryId).terminal;
             assertThat(terminal.phase).isEqualTo(expectedPhase);
             assertThat(terminal.acknowledgedReads).isEqualTo(fault == TerminalFault.MISSING_ACK ? 0 : 1);
@@ -1549,7 +1561,13 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertThat(fixture.state.terminalStarts).hasValue(1);
             assertThat(fixture.state.terminalCommits).hasValue(committed ? 1 : 0);
             assertThat(fixture.objects.puts).hasValue(2);
+            assertThat(journal.latestQueryEvent(queryId).orElseThrow().state())
+                    .isEqualTo(committed ? "FINISHED" : "QUEUED");
+            live.set(null);
             assertThat(journal.latestQueryEvent(queryId)).isEmpty();
+            lifecycle.close();
+            assertThat(journal.isDrained()).isTrue();
+            assertThatThrownBy(() -> journal.latestQueryEvent(queryId)).isInstanceOf(IllegalStateException.class);
         }
     }
 

@@ -50,7 +50,7 @@ final class HttpBootstrap {
             stageImportSourceResource;
     private final org.pangrova.security.api.tenant.ActiveTenantResolver tenantResolver;
     private final org.pangrova.security.api.authorization.AccessControl accessControl;
-    private final org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource;
+    private final CoordinatorHttpServerContext.GovernanceRoutes governance;
     private final org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource lanceSnapshotResource;
 
     private CoordinatorHttpServer httpServer;
@@ -84,7 +84,8 @@ final class HttpBootstrap {
         this.stageImportSourceResource = queryBootstrap.stageImportSourceResource();
         this.tenantResolver = queryBootstrap.tenantResolver();
         this.accessControl = queryBootstrap.accessControl();
-        this.lineageResource = queryBootstrap.lineageResource();
+        this.governance = new CoordinatorHttpServerContext.GovernanceRoutes(
+                queryBootstrap.lineageResource(), queryBootstrap.qualityMeasurementResource());
         var snapshotDataSource = coordinatorBootstrap.metadataDataSource();
         this.lanceSnapshotResource = snapshotDataSource != null
                 ? new org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource(
@@ -107,7 +108,7 @@ final class HttpBootstrap {
                     coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider,
                     CoordinatorHttpServerContext.datasetRoutes(trainingDatasetsResource),
                     stageImportsResource, stageImportSourceResource, sqlSessionResource,
-                    tenantResolver, accessControl, lineageResource, lanceSnapshotResource);
+                    tenantResolver, accessControl, governance, lanceSnapshotResource);
             String peerKey = config.securityConfig() == null ? null : config.securityConfig().queryPeerKey();
             if (peerKey != null) {
                 queryPeers = new QueryPeerRouting(peerKey);

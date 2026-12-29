@@ -52,6 +52,10 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         this.selected = Objects.requireNonNull(selected, "selected");
     }
 
+    MetaTenantAdministration tenantAdministration() {
+        return new MetaTenantAdministration(selected);
+    }
+
     /** The security SPI has no session tenant. Meta resolves membership on the same ACL cut. */
     Access read(UserIdentity user) {
         return read(user, Optional.empty());

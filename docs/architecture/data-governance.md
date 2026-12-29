@@ -168,16 +168,10 @@ the rule; a new table under a released name cannot inherit it. A non-ACTIVE tabl
 replaced catalog deployment cannot execute the rule. Scheduled callbacks reload the
 rule by ID before evaluating it, so a captured diagnostic name is not policy authority.
 
-`quality_rule_identity` retains the table owner after rule deletion. A numeric rule ID
-cannot be reassigned to a different table UUID; new targets require new rule IDs.
-Bound definitions and audit results reference that permanent owner. Results retain
-the captured UUID, including an evaluation finishing after its rule was deleted.
-
-V101 preserves historical name-only definitions and results as unbound. It neither
-claims a current table nor changes historical counts/expressions. Enabled unbound
-rules fail closed in the production adapter until an administrator verifies and
-explicitly binds their intended owner or retires them. Assigning every old rule the
-UUID currently found at its name is not a supported migration.
+MetaServer retains the original table UUID after rule deletion. A numeric rule
+ID cannot move to a different table. A previously committed measurement stays
+bound to its original definition and table UUID. A subsequent read requires
+current authorization and the original active rule.
 
 These ownership checks do not qualify actual data evaluation or candidate-write
 validation. Production bootstrap rejects attempted checks without an authorized
@@ -187,11 +181,8 @@ literal append inputs described in the write validation section below.
 
 ## Quality read contract and execution identity
 
-Enabled rules require a persisted principal and tenant. V74 preserves old rules but
-disables definitions without an execution subject; an authorized administrative
-operation must assign that subject before re-enabling them. The store persists
-replacement identities across restarts. An identity is not an authorization grant:
-the execution adapter must recheck current privileges and policies.
+Each rule records the creating principal and tenant. Every evaluation checks
+current membership, privileges and policies for that identity.
 
 `SHOW DATA QUALITY RULES` and `RUN DATA QUALITY CHECK` select only rules owned
 by the current principal in the active tenant. The authorized catalog, schema,
@@ -216,19 +207,13 @@ inside literals as data. Saved predicates retain the grouping of operands
 under `NOT` and `IS NULL`. For example, `NOT (id <= 0 OR id = 99)` rejects
 a row containing 99 during both admission and a later manual check.
 A FALSE or NULL result is a violation. Sample SQL uses the engine's LIMIT
-syntax and specifies the columns explicitly. PostgreSQL validates the
-predicate separately from the Native execution tests.
-
-Legacy cron callbacks reload their own rule by ID, skip disabled or deleted rules,
-and record failed evaluations as FAILED. A leader Boolean gates admission but
-does not guarantee exactly-once execution across coordinator replacement.
-`GovernanceContext.initialize(false)` permits a process host to supply a separate
-durable scheduler. These primitives do not establish production SQL/REST rule
-management, durable execution wiring or candidate-write validation.
+syntax and specifies the columns explicitly. The Coordinator delegates
+measurements to the authorized query runner. A scheduled execution also
+requires a live maintenance term. A stale term cannot publish a result.
 
 ## 1. Data Governance Architecture Overview
 
-![Data governance pipeline: query and table facts feed lineage, quality, and classification; durable records live in PostgreSQL, the lineage backend, and query audit](../../website/static/img/diagrams/governance-pipeline.svg)
+![Data governance pipeline: query and table facts feed lineage, quality, and classification; durable records live in MetaServer, the lineage backend, and query audit](../../website/static/img/diagrams/governance-pipeline.svg)
 
 ---
 
@@ -509,83 +494,27 @@ subject to the candidate check.
 
 ### 4.3 Quality Rule Storage
 
-`org.pangrova.persistence.governance.postgresql.JdbcQualityRuleStore` owns the
-PostgreSQL `quality_rules` and `quality_check_results` tables; governance is the
-single owner of the store, while metadata decorates it with the stable
-table-identity projection (`org.pangrova.metadata.governance`). V53 converges the old
-CDC-prefixed tables into this authority. Rule definitions may be updated;
-execution results append history. During Coordinator assembly, the PostgreSQL provider checks that the canonical rule, identity and result relations resolve before exposing the store. The check reads no rows and creates no schema objects.
+MetaServer owns definitions, rule identities and committed measurement
+receipts. A rule name is unique within a tenant and a stable table UUID.
+Two tenants can use the same name on a shared table. Within one tenant,
+a second principal cannot replace the first principal's definition by
+creating a rule with the same name.
 
-V382 records each measured SQL result with its exact UTF-8 JSON
-`rule_definition`, `rule_sha256`, the complete `source_snapshots` map from the
-read and an `includes_append` flag. A true flag includes the additional verified
-literal input in the counts. The version still describes the committed read.
-A delayed result keeps its captured definition even if DROP completes first.
-The database checks the digest and identifiers and rejects updates to versioned
-rows. Results without SQL evidence carry NULL in all four fields. Restrict access
-to this audit table because it contains predicates, principal names and physical
-source identities. RUN only returns measurements authorized for its caller.
+The Coordinator publishes the exact measurement through the configured
+quality result provider. The receipt binds the immutable object version
+and digest to the original execution. Manual RUN reads the committed
+result before returning rows. A lost response requires checking the
+original operation. The Coordinator cannot submit another measurement
+on the strength of a missing response.
 
-V363 scopes rule-name uniqueness to the stable table UUID and execution tenant.
-Two tenants sharing a table can each define a rule named `positive`. Within
-one tenant the name is reserved across principals because the write gate
-enforces that tenant's rules together. A duplicate creation fails without
-changing the original predicate, owner, or history. SHOW and manual RUN remain
-private to the creating principal in that tenant.
+The retired PostgreSQL provider has no runtime or test dependency.
+Migration V435 requires READ COMMITTED isolation, locks all four former
+governance tables and removes them only if every table is empty. A
+remaining rule, retained identity, result or audit record stops migration
+without deleting any of the four tables. Historical rows are never assigned
+to a table based on its current name.
 
-A producer's `resultId=0` requests a new database-issued identity, including
-across processes and store restarts. Existing explicit result IDs are preserved;
-a duplicate insert reports SQLSTATE `23505` and leaves the original result intact.
-V67 upgrades the result identity allocator beyond the existing positive high-water
-mark, retaining legacy rows, including a row with ID zero. Apply the production
-Flyway migrations before using the new writer. Fresh standalone schemas use the
-same identity definition below.
-
-```sql
-CREATE TABLE IF NOT EXISTS quality_rules (
-    rule_id            BIGINT        NOT NULL PRIMARY KEY,
-    rule_name          VARCHAR(512)  NOT NULL,
-    catalog_name       VARCHAR(255)  NOT NULL,
-    schema_name        VARCHAR(255)  NOT NULL,
-    table_name         VARCHAR(255)  NOT NULL,
-    check_expression   TEXT          NOT NULL,
-    severity           VARCHAR(32)   NOT NULL,
-    message            TEXT,
-    enabled            BOOLEAN       NOT NULL DEFAULT TRUE,
-    schedule           VARCHAR(255),
-    created_at         TIMESTAMP     NOT NULL,
-    updated_at         TIMESTAMP     NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS quality_check_results (
-    result_id          BIGINT        GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-    rule_id            BIGINT        NOT NULL,
-    rule_name          VARCHAR(512)  NOT NULL,
-    table_name         VARCHAR(255)  NOT NULL,
-    severity           VARCHAR(32)   NOT NULL,
-    check_time         TIMESTAMP     NOT NULL,
-    passed             BOOLEAN       NOT NULL,
-    total_rows         BIGINT        NOT NULL DEFAULT 0,
-    failed_rows        BIGINT        NOT NULL DEFAULT 0,
-    execution_time_ms  BIGINT        NOT NULL DEFAULT 0,
-    error_message      TEXT,
-    table_id           UUID,
-    rule_definition    TEXT,
-    rule_sha256        TEXT,
-    source_snapshots   JSONB,
-    includes_append    BOOLEAN
-);
-```
-
-PostgreSQL's [sequence allocator](https://www.postgresql.org/docs/16/functions-sequence.html)
-issues distinct values across concurrent sessions. Sequence gaps are valid;
-result IDs are identities, not execution counts. Data-plane quality evaluation
-and its complete SQL/CDC chain remain in the acceptance inventory.
-
-**Write-time gate.** When governance is enabled, the coordinator installs a
-`RuleBasedWriteQualityGate` on the distributed write path
-(`pangrova.governance.write-quality-gate.enabled`, default `true`). Before a
-write records its durable commit intent and calls the connector, the gate
+**Write-time gate.** Before a managed Iceberg write can publish, the Coordinator
 uses the effective tenant bound to the write intent. It evaluates all enabled
 rules owned by that tenant on the target table, including rules created by
 another principal in the same tenant. Rules from other tenants sharing the
@@ -600,7 +529,7 @@ rejects the write even if the table has no rules.
 - Measured `WARNING` and `INFO` violations are recorded but do not block.
 - A gate that cannot evaluate its rules (store unavailable, no recoverable
   target table, runner failure) rejects the write regardless of severity.
-- Measured rule results are appended to `quality_check_results`. An execution
+- MetaServer records the committed measurement receipt. An execution
   error propagates without creating a result containing fabricated zero counts.
 
 The gate uses the coordinator's configured `QualityRuleExecutor`. After query
@@ -620,19 +549,7 @@ table UUID in the same state-machine view as the expected table head. A rule
 added after planning blocks that change, even for a caller with ALTER access.
 An exact replay of an already accepted operation returns the original receipt.
 
-The pre-commit callback receives the tenant, catalog, schema and table name.
-The connector has yet to publish the attempt's files. The installed runner
-executes a SELECT against the target table through ordinary query admission;
-that read observes committed rows. With V362 installed, a manual check or write
-holds its tenant slot while a single quality read uses that reservation. The
-coordinator revalidates membership and the parent grant. PostgreSQL binds a
-fresh child execution to the exact live owner, incarnation, fencing token and
-tenant. The count and sample reads retire in sequence. A second child, a
-nested child, or a stale parent cannot acquire this reservation. An interrupted
-parent retains the charge until recovery can retire it after the reader drains.
-Scheduled checks acquire their own capacity under the maintenance term.
-
-On the MetaServer path, the Coordinator obtains a separately fenced child
+The Coordinator obtains a separately fenced child for each authorized read
 through the execution owner API. A child cannot reserve Coordinator work,
 start an ordinary statement or lend the slot again. The parent retains its
 charge through expiry and recorded work exit until the child has drained and
@@ -656,9 +573,19 @@ more than 64 rules. SHOW and manual RUN still select only the caller's rules.
 The gate pins the table UUID, catalog revision, head revision, original
 execution and commit fingerprint. With rules present it publishes one
 protected result with ordered counts and the source digest, even for a
-measured failure. The result is private to the gate. At publication Meta
+measured failure. The complete result object stays private to the gate. At publication Meta
 checks the roster revision even for an empty roster. A missing result,
 changed head, changed rule or failed ERROR rule prevents publication.
+
+An authenticated writer who also owns the rule can retrieve its measurement
+using `GET /v1/query/{execution}/quality/{rule}` with the query parameters
+`catalog`, `schema`, `table` and `table_id` (canonical table UUID).
+The lookup rechecks tenant membership, current table access and rule ownership.
+It returns `rule_id`, `committed_revision`, `total_rows`, `failed_rows` and
+`passed`. A warning can fail its measurement while the write still commits.
+The response excludes sibling rules and storage addresses. A missing or hidden
+measurement returns HTTP 404. An unavailable authority cannot produce a
+successful empty measurement.
 
 When the committed read passes, the write gate also checks a provable literal
 append. An eligible INSERT has one elected connector PageSink task, one closed
@@ -696,9 +623,8 @@ Only a final TRUE passes, matching the committed read's `IS NOT TRUE` failure
 count. A failing `ERROR` check stops the entire append before the journal
 records an intent. Candidate values never enter the sample query.
 
-Write-time diagnostics in `quality_check_results.error_message` begin with
-a scope marker even for passing checks. Read `passed` for the outcome.
-The coordinator records the same scope in `write_quality_measured` by query ID.
+The protected measurement records whether the candidate append was included.
+The write response excludes private rule diagnostics.
 
 | Scope | Rows counted |
 |---|---|
@@ -904,7 +830,7 @@ while the outcome is uncertain. Registry mutation, name reservations and invalid
 commit atomically. Successful rename preserves classification identity; ambiguous
 connector exceptions retain RENAMING for reconciliation, rather than inferring failure
 from one observation that the old path still exists. Automatic crash reconciliation and
-stable identity for authored row policies/quality rules require separate completion.
+stable identity for authored row policies require separate completion.
 
 ---
 

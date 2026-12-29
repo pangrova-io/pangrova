@@ -105,11 +105,6 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-metastore-governance-postgresql</artifactId>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-governance-lineage-openlineage</artifactId>
             <scope>test</scope>
         </dependency>

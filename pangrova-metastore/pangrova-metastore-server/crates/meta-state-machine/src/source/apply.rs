@@ -14,6 +14,7 @@ mod quality_result;
 mod semantic;
 mod session;
 mod task;
+pub(super) mod tenant;
 mod write;
 
 pub(super) enum PlanError {
@@ -139,6 +140,7 @@ impl Transition<'_> {
             SourceIntent::QualityAudit(i) => self.quality_audit(selected, i),
             SourceIntent::LineageDelivery(i) => self.lineage_delivery(selected, i),
             SourceIntent::QualityResult(i) => self.quality_result(selected, i),
+            SourceIntent::TenantMembership(i) => self.tenant_membership(selected, i),
             SourceIntent::Quality(i) => self.quality_mutation(selected, i),
             SourceIntent::Semantic(i) => self.semantic_mutation(selected, i),
             SourceIntent::ManagedIcebergCatalog(i) => self.managed_iceberg_catalog(selected, i),

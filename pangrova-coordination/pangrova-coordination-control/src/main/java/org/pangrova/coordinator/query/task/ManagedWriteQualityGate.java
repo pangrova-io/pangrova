@@ -13,6 +13,13 @@ import java.util.function.Supplier;
 
 /** Retain an opaque publication capability only for this intent and this catalog call. */
 public interface ManagedWriteQualityGate {
+    /** A confirmed, durably measured ERROR rule rejected the write. Carries no private rule data. */
+    final class Rejected extends RuntimeException {
+        public Rejected() {
+            super("Write blocked by quality rules");
+        }
+    }
+
     boolean managed(CatalogDescriptor descriptor);
 
     Publication authorize(ExecutionAnchor anchor, SqlSessionAdmission session, WriteCommitEntry intent,

@@ -12,15 +12,18 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class WriteCommitFencingTest {
 
     @Test
-    void missingAuthorityNeverSelectsAProcessLocalJournalOrQuarantine() {
-        assertThatThrownBy(() -> WriteCommitComponentFactory.createJournal(null))
-                .isInstanceOf(NullPointerException.class).hasMessage("metadataDataSource");
-        assertThatThrownBy(() -> WriteCommitComponentFactory.createQuarantineStore(null))
-                .isInstanceOf(NullPointerException.class).hasMessage("metadataDataSource");
+    void missingAuthorityCannotConstructACommitJournalOrFencer() {
         assertThatThrownBy(() -> WriteCommitComponentFactory.createFencer(null))
                 .isInstanceOf(NullPointerException.class).hasMessage("coordinationService");
         assertThatThrownBy(() -> WriteCommitComponentFactory.managedJournal(null))
                 .isInstanceOf(NullPointerException.class).hasMessage("Meta journal");
+    }
+
+    @Test
+    void sqlCommitAssemblyHasNoDatabaseOrQuarantineEntryPoint() {
+        assertThat(WriteCommitComponentFactory.class.getDeclaredMethods())
+                .extracting(java.lang.reflect.Method::getName)
+                .doesNotContain("createJournal", "createQuarantineStore", "createRecoveryService");
     }
 
     @Test

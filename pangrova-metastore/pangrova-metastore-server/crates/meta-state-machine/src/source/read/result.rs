@@ -57,6 +57,7 @@ pub fn read_quality_result(
     }
     let key = quality_execution_key(generation, &query.execution_id).map_err(err)?;
     let state = match selected.table_cell::<QualityCell>(key)? {
+        None if query.write_measurement => return Ok(None),
         None => QualityResultState::Absent,
         Some((
             _,
@@ -75,7 +76,11 @@ pub fn read_quality_result(
                 return Err(err("quality execution lost its result"));
             };
             let request = &event.request;
-            if request.write_gate.is_some()
+            if request.write_gate.is_some() != query.write_measurement
+                || request
+                    .write_gate
+                    .as_ref()
+                    .is_some_and(|gate| gate.catalog_revision != scope.catalog_revision)
                 || request.principal != scope.principal
                 || request.authorization_revision != scope.authorization_revision
                 || request.target != scope.target
@@ -88,13 +93,15 @@ pub fn read_quality_result(
             }
             // The returned original contains the whole batch. Do not disclose
             // a retired or reassigned sibling through a surviving rule.
-            for &id in &request.rule_ids {
-                if id != query.rule_id && !active(&mut selected, id)? {
-                    return Ok(if selected.exhausted {
-                        unavailable()
-                    } else {
-                        None
-                    });
+            if !query.write_measurement {
+                for &id in &request.rule_ids {
+                    if id != query.rule_id && !active(&mut selected, id)? {
+                        return Ok(if selected.exhausted {
+                            unavailable()
+                        } else {
+                            None
+                        });
+                    }
                 }
             }
             if request.scheduled_issuer.is_some() {
@@ -116,14 +123,17 @@ pub fn read_quality_result(
                         None
                     });
                 };
+                let statement = match &request.write_gate {
+                    Some(gate) => gate.selection(request).statement_sha256(),
+                    None => event
+                        .intent(QualityResultAction::Reserve)
+                        .statement_sha256(),
+                }
+                .map_err(err)?;
                 if subject.principal != request.principal
                     || subject.tenant != request.target.tenant
                     || subject.query_operation_id != query.execution_id.as_bytes()
-                    || event
-                        .intent(QualityResultAction::Reserve)
-                        .statement_sha256()
-                        .map_err(err)?
-                        != subject.statement_sha256
+                    || statement != subject.statement_sha256
                 {
                     return Ok(None);
                 }
@@ -143,7 +153,7 @@ pub fn read_quality_result(
                 return Ok(None);
             }
             event.require_at(applied).map_err(err)?;
-            audit(&mut selected, target, &event, now)?
+            audit(&mut selected, target, &event, query.rule_id, now)?
         }
         Some(_) => return Err(err("expected quality execution index")),
     };
@@ -161,6 +171,7 @@ fn audit(
     selected: &mut Selected<'_, '_>,
     target: &MetaScopeRoute,
     event: &QualityEvent,
+    rule_id: u64,
     now: InstantValue,
 ) -> io::Result<QualityResultState> {
     let Some((cut, committed)) = event.committed else {
@@ -202,6 +213,24 @@ fn audit(
         || !intent.matches_outcome(outcome)
     {
         return Err(err("quality result differs from original commit"));
+    }
+    if let Some(gate) = &event.request.write_gate {
+        // A permit covers the whole roster. Return only the caller-owned row
+        // selected above, after its original immutable commit has been proved.
+        let measurement = event
+            .request
+            .rule_ids
+            .binary_search(&rule_id)
+            .ok()
+            .and_then(|position| gate.measurements.get(position))
+            .ok_or_else(|| err("quality write selection has no matching measurement"))?;
+        return Ok(QualityResultState::WriteMeasurement {
+            rule_revision: event.request.rule_revision,
+            committed_revision: cut.index,
+            committed_at: committed,
+            total_rows: measurement.total_rows,
+            failed_rows: measurement.failed_rows,
+        });
     }
     Ok(QualityResultState::Committed {
         receipt: Box::new(receipt),

@@ -28,6 +28,8 @@ pub struct QualityResultQuery {
     pub scope: super::QualityScope,
     pub execution_id: String,
     pub rule_id: u64,
+    /// The shared write object can contain measurements owned by other users.
+    pub write_measurement: bool,
 }
 
 impl QualityResultQuery {
@@ -46,6 +48,13 @@ pub struct QualityResultRead {
 pub enum QualityResultState {
     Absent,
     Pending(u64),
+    WriteMeasurement {
+        rule_revision: u64,
+        committed_revision: u64,
+        committed_at: InstantValue,
+        total_rows: u64,
+        failed_rows: u64,
+    },
     Committed {
         receipt: Box<crate::source::publication::SourceAuthorityReceipt>,
         canonical_object_ref: Vec<u8>,

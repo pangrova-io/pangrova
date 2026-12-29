@@ -9,6 +9,8 @@ import org.pangrova.governance.quality.executor.sql.SqlQualityRuleExecutor;
 import org.junit.jupiter.api.Test;
 import org.pangrova.governance.api.enums.Severity;
 import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.parser.api.ast.statement.DataQualityStatement;
+import org.pangrova.parser.syntax.AntlrSqlParser;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -19,6 +21,7 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Executes generated quality SQL against PostgreSQL; not Native or public SQL E2E. */
 class QualityPredicateSqlIntegrationTest extends ContainerTestBase {
@@ -51,6 +54,54 @@ class QualityPredicateSqlIntegrationTest extends ContainerTestBase {
             assertThat(samples).containsExactlyInAnyOrder(
                     List.of("2", "-1"), List.of("3", "0"), List.of("4", "null"));
             assertThat(result.errorMessage()).contains("3 of 4");
+        }
+    }
+
+    @Test
+    void storedRuleNegatesTheEntireDisjunctionForNullableRows() throws Exception {
+        var postgres = QualityPostgres.POSTGRES;
+        String schema = "quality_grouped_" + UUID.randomUUID().toString().replace("-", "");
+        try (var connection = DriverManager.getConnection(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+                var statement = connection.createStatement()) {
+            statement.execute("CREATE SCHEMA " + schema);
+            statement.execute("CREATE TABLE " + schema + ".rows (id BIGINT, amount BIGINT)");
+            statement.execute("INSERT INTO " + schema + ".rows VALUES (1,1), (2,2), (3,3), (4,-1), (5,NULL)");
+            var target = connection.getCatalog() + "." + schema + ".rows";
+            var predicate = "NOT (amount <= 0 OR amount = 3) AND (amount IS NULL OR amount > 0)";
+            String ddl = "CREATE DATA QUALITY RULE grouped ON " + target
+                    + " CHECK (" + predicate + ") SEVERITY WARNING";
+            var create = (DataQualityStatement.Create) new AntlrSqlParser().parse(ddl);
+            var expression = QualityRuleStatements.expression(create, connection.getCatalog(), schema, "rows", TABLE_ID);
+            assertThat(QualityReadSql.expression(expression)).isEqualTo(QualityReadSql.expression(predicate));
+            var now = Instant.now();
+            var rule = new DataQualityRule(1, "grouped", connection.getCatalog(), schema, "rows",
+                    expression, Severity.WARNING, "nullable group", true, null, now, now,
+                    new QualityExecutionIdentity("alice", "tenant"), TABLE_ID);
+            var samples = new ArrayList<List<String>>();
+            var executor = new SqlQualityRuleExecutor((request, identity) ->
+                    executeSql(connection, QualityReadSql.render(request), samples));
+            var result = QualityRuleStatements.runResult(List.of(executor.execute(rule)));
+            assertThat(result.rows()).singleElement().satisfies(row -> {
+                assertThat(row.getLong("rule_id")).isEqualTo(rule.ruleId());
+                assertThat(row.getLong("total_rows")).isEqualTo(5);
+                assertThat(row.getLong("failed_rows")).as("3, -1 and SQL NULL").isEqualTo(3);
+                assertThat(row.getBoolean("passed")).isFalse();
+            });
+            assertThat(samples).containsExactlyInAnyOrder(List.of("3", "3"), List.of("4", "-1"), List.of("5", "null"));
+            statement.execute("DROP TABLE " + schema + ".rows");
+            assertThatThrownBy(() -> executor.execute(rule)).isInstanceOf(GovernanceQueryException.class)
+                    .hasRootCauseInstanceOf(SQLException.class);
+        }
+    }
+
+    @Test
+    void invalidPredicatesAreRejectedBeforePersistentAdmission() {
+        for (var invalid : List.of("amount > ?", "COUNT(*) > 0")) {
+            String ddl = "CREATE DATA QUALITY RULE bad ON warehouse.raw.orders CHECK (" + invalid + ") SEVERITY ERROR";
+            var create = (DataQualityStatement.Create) new AntlrSqlParser().parse(ddl);
+            assertThatThrownBy(() -> QualityRuleStatements.expression(create, "warehouse", "raw", "orders", TABLE_ID))
+                    .isInstanceOf(RuntimeException.class);
         }
     }
 

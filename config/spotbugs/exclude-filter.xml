@@ -1738,12 +1738,6 @@
         <Field name="columnMaskStore" type="org.pangrova.persistence.security.api.mask.ColumnMaskStore"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
-    <Match>
-        <Class name="org.pangrova.persistence.governance.postgresql.JdbcQualityRuleStore"/>
-        <Method name="&lt;init&gt;" params="javax.sql.DataSource" returns="void"/>
-        <Field name="dataSource" type="javax.sql.DataSource"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
     <!-- RetryPolicy uses ThreadLocalRandom solely for retry delay jitter, never keys,
          identifiers, authorization tokens or confidentiality. Classify this exact method;
          other predictable randomness and security findings remain checked. -->

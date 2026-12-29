@@ -2930,6 +2930,7 @@ file {
     field { name: "quality_result" number: 26 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "qualityResult" }
     field { name: "quality_audit" number: 27 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "qualityAudit" }
     field { name: "lineage_delivery" number: 29 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "lineageDelivery" }
+    field { name: "tenant_membership" number: 30 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "tenantMembership" }
     oneof_decl { name: "action" }
     reserved_range { start: 5 end: 10 }
   }
@@ -3153,6 +3154,13 @@ file {
     oneof_decl { name: "_publication_epoch" }
   }
   message_type {
+    name: "SourceTenantMembershipOutcome"
+    field { name: "changed" number: 1 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "changed" proto3_optional: true }
+    field { name: "authorization_revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "authorizationRevision" proto3_optional: true }
+    oneof_decl { name: "_changed" }
+    oneof_decl { name: "_authorization_revision" }
+  }
+  message_type {
     name: "SourceAuthorityMutationReceipt"
     field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
     field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
@@ -3180,6 +3188,7 @@ file {
     field { name: "quality_result" number: 29 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualityResultOutcome" oneof_index: 0 json_name: "qualityResult" }
     field { name: "quality_audit" number: 30 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualityAuditOutcome" oneof_index: 0 json_name: "qualityAudit" }
     field { name: "lineage_delivery" number: 32 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceLineageDeliveryOutcome" oneof_index: 0 json_name: "lineageDelivery" }
+    field { name: "tenant_membership" number: 33 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceTenantMembershipOutcome" oneof_index: 0 json_name: "tenantMembership" }
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
     reserved_range { start: 5 end: 10 }
@@ -4019,6 +4028,17 @@ file {
     field { name: "absolute_deadline" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
     field { name: "execution_id" number: 12 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
     field { name: "rule_id" number: 13 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "ruleId" }
+    field { name: "write_measurement" number: 14 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "writeMeasurement" }
+  }
+  message_type {
+    name: "QualityWriteMeasurement"
+    field { name: "rule_revision" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "ruleRevision" }
+    field { name: "committed_revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "committedRevision" }
+    field { name: "committed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "committedAt" }
+    field { name: "total_rows" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "totalRows" proto3_optional: true }
+    field { name: "failed_rows" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "failedRows" proto3_optional: true }
+    oneof_decl { name: "_total_rows" }
+    oneof_decl { name: "_failed_rows" }
   }
   message_type {
     name: "CommittedQualityResult"
@@ -4039,6 +4059,7 @@ file {
     field { name: "absent" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "absent" }
     field { name: "pending_revision" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "pendingRevision" }
     field { name: "committed" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.CommittedQualityResult" oneof_index: 0 json_name: "committed" }
+    field { name: "write_measurement" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.QualityWriteMeasurement" oneof_index: 0 json_name: "writeMeasurement" }
     oneof_decl { name: "state" }
   }
   message_type {
@@ -4159,6 +4180,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_QUALITY_RESULT" number: 45 }
     value { name: "SOURCE_INTENT_KIND_QUALITY_AUDIT" number: 46 }
     value { name: "SOURCE_INTENT_KIND_LINEAGE_DELIVERY" number: 48 }
+    value { name: "SOURCE_INTENT_KIND_TENANT_MEMBERSHIP" number: 49 }
   }
   enum_type {
     name: "CatalogConfigTransferReadPurpose"

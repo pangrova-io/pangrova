@@ -66,8 +66,14 @@ public final class CoordinatorCdcTestDriver {
         return StreamingBootstrap.sessionFor(stream);
     }
 
+    static StreamingBootstrap streamingBootstrap(DataSource source) {
+        return new StreamingBootstrap(new org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore(source),
+                new org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore(source),
+                CoordinatorBootstrapConfig.RealtimeEventIoBudget.disabled());
+    }
+
     public static StreamingFixture streaming(DataSource dataSource) {
-        var bootstrap = new StreamingBootstrap(dataSource);
+        var bootstrap = streamingBootstrap(dataSource);
         return new StreamingFixture(bootstrap.getDdlExecutor(), bootstrap.stateStore(), bootstrap.offsetStore(),
                 bootstrap.sourceRegistry(), bootstrap.converterRegistry());
     }

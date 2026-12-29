@@ -15,6 +15,12 @@ public interface QueryStateJournalPort extends QueryStateJournalReader, AutoClos
 
     void appendTaskEventSync(TaskStateEvent event);
 
+    /**
+     * Accepts a validated logical outcome during report publication. A physical owner
+     * may still be executing. Only its subsequent joined receipt can release the slot.
+     */
+    default void observeTaskTerminal(TaskStateEvent event) { appendTaskEventSync(event); }
+
     void purgeQuery(String queryId);
 
     @Override

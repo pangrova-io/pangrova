@@ -279,7 +279,10 @@ public final class CoordinatorHttpServer {
         }
         registerStageResources(config, deps);
         registerSqlSessionResource(config, deps, queryPeers);
-        registerIfPresent(config, deps.lineageResource(), resource -> resource);
+        if (deps.governance() != null) {
+            registerIfPresent(config, deps.governance().lineage(), resource -> resource);
+            registerIfPresent(config, deps.governance().measurements(), resource -> resource);
+        }
         registerIfPresent(config, deps.lanceSnapshotResource(), resource -> resource);
         registerQueryResources(config, deps, statusWaits, ownerEndpoint, queryPeers);
     }

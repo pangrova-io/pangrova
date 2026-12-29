@@ -2846,6 +2846,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return openJdbc(ProcessSecurityAuthority.PEER_WRITER, security.writerPassword());
     }
 
+    ProcessQualityMeasurements peerQualityHistory() {
+        return new ProcessQualityMeasurements(this, ProcessSecurityAuthority.SECOND_USER, security.peerPassword());
+    }
+
     java.sql.Connection openSecondTenantJdbc() throws java.sql.SQLException {
         return openJdbc(ProcessSecurityAuthority.SECOND_USER, security.peerPassword());
     }

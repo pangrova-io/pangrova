@@ -21,7 +21,6 @@ import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.server.coordinator.enums.AuditWriterConfig;
 import org.pangrova.server.coordinator.assembly.security.audit.AuditWriterFactory;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
-import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.observability.api.tracing.TracingProvider;
@@ -59,16 +58,14 @@ final class QueryRuntimeFactory {
                 () -> new IllegalStateException("Worker discovery requires MetaServer"));
     }
 
-    QueryStateJournal createStateJournal(
-            org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity processIdentity) {
-        if (dependencies.metadataDataSource() == null) {
-            return new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal();
-        }
-        var config = new StateJournalConfig("JDBC", null, StateJournalConfig.NONE.flushIntervalMs(),
-                StateJournalConfig.NONE.batchSize(), StateJournalConfig.NONE.retentionHours(),
-                StateJournalConfig.NONE.maxResidentEvents());
-        return org.pangrova.server.coordinator.bootstrap.query.state.QueryStateJournalFactory.create(
-                config, dependencies.metadataDataSource(), processIdentity);
+    MetaQueryStateJournal createStateJournal(
+            org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity processIdentity,
+            CoordinatorMetaTaskSelectionEmitter tasks,
+            java.util.function.Function<String, org.pangrova.coordinator.worker.WorkerInfo> workers,
+            java.util.function.Function<String, org.pangrova.query.lifecycle.QueryStateMachine> states) {
+        dependencies.selectedMetaMembership();
+        return new MetaQueryStateJournal(dependencies.metaQueryJournal().orElseThrow(), tasks, workers, states,
+                dependencies.config().coordinatorId(), processIdentity.incarnationId());
     }
 
     MetaSqlSessionStore createSqlSessionStore(boolean durableStatementOwner) {
@@ -116,6 +113,10 @@ final class QueryRuntimeFactory {
         if (meta.store() != sqlSessions) {
             throw new IllegalStateException("Query admission requires the selected Meta SQL session store");
         }
+        var selected = dependencies.metaQueryJournal().orElseThrow();
+        if (!(stateJournal instanceof MetaQueryStateJournal sql) || !sql.belongsTo(selected)) {
+            throw new IllegalStateException("Query dispatch requires the selected Meta journal");
+        }
         var tenant = tenantAdmission();
         AsyncSubmitConfig asyncConfig = AsyncSubmitConfig.defaultEnabled();
         ExecutorService asyncExecutor = createAsyncSubmitExecutor();
@@ -134,7 +135,7 @@ final class QueryRuntimeFactory {
                     dependencies.operatorStats());
             QueryJournalLifecyclePort journal = org.pangrova.coordinator.query.QueryManagerCollaborators
                     .journal(stateJournal, audit);
-            journal = dependencies.metaQueryJournal().orElseThrow().open(journal, dependencies.operatorStats());
+            journal = selected.open(journal, dependencies.operatorStats());
             QueryManagerContext context = new QueryManagerContext(
                     queryDispatcher, dependencies.tracingProvider(), dependencies.metricsProvider(),
                     tenant, admission, audit, journal,

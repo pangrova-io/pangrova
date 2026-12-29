@@ -22,7 +22,7 @@ class QualityExecutionIdentityMigrationIntegrationTest {
                     + "check_expression,severity,enabled,schedule,created_at,updated_at) VALUES "
                     + "(1,'legacy','catalog','schema','orders','amount > 0','ERROR',true,'0 * * * *',now(),now())");
         }
-        Flyway.configure().dataSource(source).locations("classpath:db/migration").load().migrate();
+        Flyway.configure().dataSource(source).locations("classpath:db/migration").target("434").load().migrate();
         try (var connection = source.getConnection(); var statement = connection.createStatement();
                 var rule = statement.executeQuery("SELECT rule_id,enabled,execution_principal,execution_tenant,"
                         + "check_expression FROM quality_rules WHERE rule_id=1 OR enabled")) {
@@ -47,7 +47,8 @@ class QualityExecutionIdentityMigrationIntegrationTest {
 
     @Test
     void definitionUpdatePersistsReplacementIdentityAcrossConnections() throws Exception {
-        var source = SharedPostgresContainer.migratedDataSource("quality_identity_store");
+        var source = SharedPostgresContainer.isolatedDataSource("quality_identity_store");
+        Flyway.configure().dataSource(source).locations("classpath:db/migration").target("434").load().migrate();
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
             statement.execute("INSERT INTO quality_rules (rule_id,rule_name,catalog_name,schema_name,table_name,"
                     + "check_expression,severity,enabled,schedule,created_at,updated_at,execution_principal,"

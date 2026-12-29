@@ -4,7 +4,9 @@ import com.google.protobuf.ByteString;
 import io.grpc.StatusRuntimeException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.metastore.client.ReadTaskWindow;
 import org.pangrova.metastore.client.TaskWindowRecovery;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationReceipt;
@@ -35,23 +37,47 @@ final class CoordinatorReadTaskWindows {
         tasks.addQueryRetirementListener(this::retire);
     }
 
-    void issue(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, ReadTaskWindow.Source source,
+    record Permit(ByteString approval, TaskStateEvent event, MetaCallDeadline workflow, Instant deadline,
+            Runnable requireCurrent) { }
+
+    void reserve(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, ReadTaskWindow.Source source,
             TaskAdmissionSealRequest seal,
-            String tenant, Instant expiry, Instant deadline, MetaCallDeadline workflow) throws IOException {
+            String tenant, Instant expiry, Permit permit) throws IOException {
+        var workflow = permit.workflow();
         String execution = seal.getAttempt().getQueryOrJobId();
         var custody = TaskWindowCustody.begin(admission, seal.getAttempt().getExecutionOwner().getOwnerIncarnation(),
                 execution);
         var roster = objects.put(custody, tenant, execution, TaskWindowObjects.Purpose.ROSTER, seal.toByteArray(),
                 workflow, () -> runtime.requireConfirmedReady(workflow));
         var window = windows.readOutput(source, seal, roster.revision(), roster.sha256(), expiry);
-        var pending = new Pending(runtime, windows, window, seal, tenant, custody);
+        var pending = new Pending(runtime, windows, window, seal, tenant, custody, permit);
         synchronized (outstanding) {
             if (outstanding.size() >= CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS
                     || outstanding.putIfAbsent(execution, pending) != null) {
                 throw new IllegalStateException("Duplicate or excessive outstanding read window");
             }
         }
-        pending.dispatch(deadline, workflow);
+        pending.reserve();
+    }
+
+    private Pending required(String execution) {
+        synchronized (outstanding) {
+            var pending = outstanding.get(execution);
+            if (pending == null) throw new IllegalStateException("Missing reserved SQL task window");
+            return pending;
+        }
+    }
+
+    ByteString dispatch(CoordinatorMetaRuntime runtime, TaskAdmissionSealRequest seal, WorkerInfo worker) {
+        try {
+            return required(seal.getAttempt().getQueryOrJobId()).dispatch(runtime, seal, worker);
+        } catch (IOException failure) {
+            throw new IllegalStateException("Cannot establish original SQL task dispatch", failure);
+        }
+    }
+
+    void requireDispatched(TaskStateEvent event) {
+        required(event.queryId()).requireDispatched(event);
     }
 
     private void drain(TaskReport report) {
@@ -67,7 +93,7 @@ final class CoordinatorReadTaskWindows {
         }
     }
 
-    private void retire(String execution) {
+    void retire(String execution) {
         synchronized (outstanding) {
             var pending = outstanding.get(execution);
             if (pending != null && pending.released) outstanding.remove(execution);
@@ -85,6 +111,10 @@ final class CoordinatorReadTaskWindows {
         private final TaskAdmissionSealRequest seal;
         private final String tenant;
         private final TaskWindowCustody custody;
+        private final String workerId;
+        private final int stageId;
+        private Permit permit;
+        private boolean reserved;
         private boolean dispatched;
         private TaskWindowMutationRequest terminal;
         private String terminalDigest;
@@ -92,7 +122,10 @@ final class CoordinatorReadTaskWindows {
         private volatile boolean released;
 
         private Pending(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, ReadTaskWindow window,
-                TaskAdmissionSealRequest seal, String tenant, TaskWindowCustody custody) {
+                TaskAdmissionSealRequest seal, String tenant, TaskWindowCustody custody, Permit permit) {
+            this.permit = permit;
+            this.workerId = permit.event().workerId();
+            this.stageId = permit.event().stageId();
             this.runtime = runtime;
             this.windows = windows;
             this.window = window;
@@ -101,11 +134,48 @@ final class CoordinatorReadTaskWindows {
             this.custody = custody;
         }
 
-        synchronized void dispatch(Instant deadline, MetaCallDeadline workflow) throws IOException {
+        synchronized void reserve() throws IOException {
+            var deadline = permit.deadline();
+            var workflow = permit.workflow();
             submit(window.open(operation(), deadline), deadline, workflow);
             submit(window.reserve(operation(), deadline), deadline, workflow);
-            submit(window.dispatch(operation(), deadline), deadline, workflow);
+            reserved = true;
+        }
+
+        synchronized ByteString dispatch(CoordinatorMetaRuntime selected, TaskAdmissionSealRequest original,
+                WorkerInfo worker) throws IOException {
+            if (!reserved || permit == null || runtime != selected || !seal.equals(original)
+                    || !workerId.equals(worker.workerId())
+                    || !permit.event().issuance().workerHost().equals(worker.host())
+                    || permit.event().issuance().workerHttpPort() != worker.httpPort()) {
+                throw new IllegalStateException("Missing or changed original SQL task reservation");
+            }
+            var selectedPermit = permit;
+            // Consume before entering the mutation. An unknown outcome may only be resolved from custody.
+            permit = null;
+            selectedPermit.requireCurrent().run();
+            var deadline = selectedPermit.deadline();
+            submit(window.dispatch(operation(), deadline), deadline, selectedPermit.workflow());
             dispatched = true;
+            selectedPermit.requireCurrent().run();
+            return selectedPermit.approval();
+        }
+
+        // The tracker notifies drain listeners only after report publication exits. The first
+        // logical terminal may precede Native release and must never complete the durable slot.
+        synchronized void requireDispatched(TaskStateEvent event) {
+            var attempt = seal.getAttempt();
+            var owner = attempt.getExecutionOwner();
+            var authority = new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(), owner.getFencingToken());
+            if (!dispatched || !attempt.getTaskId().equals(event.taskId())
+                    || !workerId.equals(event.workerId()) || event.stageId() != stageId
+                    || event.reportSequence() <= 0 || !authority.equals(event.reportAuthority())
+                    || !event.context().equals(org.pangrova.coordinator.task.TaskJournalEventContext.create(
+                            attempt, event.reportSequence(), event.context().timestampMs()))
+                    || !("FINISHED".equals(event.state()) || "FAILED".equals(event.state())
+                            || "CANCELLED".equals(event.state()))) {
+                throw new IllegalStateException("SQL task terminal differs from its dispatched window");
+            }
         }
 
         private TaskWindowMutationReceipt submit(TaskWindowRecovery.Operation operation, Instant deadline,

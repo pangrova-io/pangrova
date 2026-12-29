@@ -272,6 +272,12 @@ pub(super) fn receipt(
                 claim_expires_at: o.expires_at.map(wire_time),
             })
         }
+        SourceOutcome::TenantMembership(o) => {
+            O::TenantMembership(wire::SourceTenantMembershipOutcome {
+                changed: Some(o.changed),
+                authorization_revision: Some(o.authorization_revision),
+            })
+        }
         SourceOutcome::QualityAudit(o) => O::QualityAudit(wire::SourceQualityAuditOutcome {
             occurrence_sha256: o.occurrence_sha256.to_vec(),
             epoch: o.epoch,

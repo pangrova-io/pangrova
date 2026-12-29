@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.coordinator.query.task.ManagedWriteQualityGate;
 import org.pangrova.governance.api.enums.Severity;
 import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.governance.api.quality.QualityMeasurementPayload;
@@ -66,7 +67,7 @@ record MetaWriteQualityResults(WriteQualityRules.Original original, WriteQuality
         var body = new Body("write-quality-v1", execution, original.statementSha256(), original.commitFingerprint(),
                 source, roster.revision(), List.copyOf(rows));
         var proof = publish(issuer, rules.stream().map(DataQualityRule::ruleId).toList(), body);
-        if (blocked) throw new SecurityException("Write blocked by quality rules");
+        if (blocked) throw new ManagedWriteQualityGate.Rejected();
         return proof;
     }
 

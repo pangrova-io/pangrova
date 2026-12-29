@@ -53,6 +53,7 @@ mod rules;
 mod semantic;
 #[path = "../../../../testing/source_bootstrap.rs"]
 mod source_vectors;
+mod tenant;
 use source_vectors::hex;
 fn generation(db: &GroupDb) -> u64 {
     state::decode_active_generation(
@@ -508,6 +509,7 @@ pub(in crate::replica) enum SourceFixture {
     Standard,
     Semantic,
     Rules(bool),
+    TenantAdmin,
     IncompletePage,
     FullQuota,
     ImportedAdmission(fn() -> meta_protocol::source::query::OriginalQueryAdmission),
@@ -539,6 +541,9 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
         // evidence. Every current pending signature is freshly verified here.
         let (_, mut policy) = SourceScopePolicy::decode(&hex(source_vectors::POLICY)).unwrap();
         let mut page = SourceBootstrapImportPage::decode(&hex(source_vectors::PAGE)).unwrap();
+        if matches!(source, SourceFixture::TenantAdmin) {
+            tenant::configure(&mut policy, &mut page);
+        }
         if let SourceFixture::Rules(named) = source {
             rules::configure(&mut policy, &mut page, named);
         }
@@ -608,9 +613,10 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             | SourceFixture::ImportedAdmission(_)
             | SourceFixture::SessionDomainLimit(_)
             | SourceFixture::TenantLimits(_) => {}
-            SourceFixture::FullQuota | SourceFixture::Semantic | SourceFixture::Rules(_) => {
-                source_spec.receipt_budget.max_count = 160
-            }
+            SourceFixture::FullQuota
+            | SourceFixture::Semantic
+            | SourceFixture::TenantAdmin
+            | SourceFixture::Rules(_) => source_spec.receipt_budget.max_count = 160,
             SourceFixture::ReceiptLimit(max) => {
                 source_spec.receipt_budget.max_receipt_payload = max
             }
@@ -2328,6 +2334,7 @@ enum JournalScenario {
     Maintenance,
     Semantic,
     Rules(rules::Case),
+    TenantAdmin,
     SharedReceiptReserve,
     RetirementHistory,
     DelayedExit,
@@ -2623,12 +2630,15 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             JournalScenario::Quality(_)
             | JournalScenario::Parent
             | JournalScenario::Rules(_)
+            | JournalScenario::TenantAdmin
             | JournalScenario::Semantic
             | JournalScenario::Maintenance => MIN_EXECUTION_RECEIPTS + 80,
             _ => MIN_EXECUTION_RECEIPTS,
         },
         if let JournalScenario::Rules(named) = scenario {
             SourceFixture::Rules(matches!(named, rules::Case::Named))
+        } else if matches!(scenario, JournalScenario::TenantAdmin) {
+            SourceFixture::TenantAdmin
         } else if matches!(scenario, JournalScenario::Semantic) {
             SourceFixture::Semantic
         } else {
@@ -2804,6 +2814,8 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     };
     let query = if matches!(scenario, JournalScenario::Parent) {
         "actual-quality-parent"
+    } else if matches!(scenario, JournalScenario::TenantAdmin) {
+        "actual-grant-member"
     } else if matches!(scenario, JournalScenario::Rules(_)) {
         "actual-create-quality"
     } else if quality.is_some() {
@@ -2919,7 +2931,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             || quality.is_some()
             || matches!(
                 scenario,
-                JournalScenario::Rules(_) | JournalScenario::Parent
+                JournalScenario::Rules(_) | JournalScenario::TenantAdmin | JournalScenario::Parent
             ) {
             None
         } else {
@@ -3282,6 +3294,19 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         .unwrap();
         assert_eq!(sm.applied_state().await.unwrap(), selected);
         parent::recover(&db, &mut sm, &mut f, standby.unwrap(), proof).await;
+        return;
+    }
+    if matches!(scenario, JournalScenario::TenantAdmin) {
+        let foreground = ddl::Foreground {
+            db: &db,
+            route: &source,
+            issuer: &issuer,
+            journal_actor: actor,
+        };
+        Box::pin(tenant::exercise(
+            &mut sm, &mut f, foreground, owner, admission,
+        ))
+        .await;
         return;
     }
     if let JournalScenario::Rules(named) = scenario {

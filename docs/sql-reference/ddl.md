@@ -717,7 +717,7 @@ The tenant identifier is its exact ID, not its display name or a catalog/schema 
 Both names are single identifiers; quote dots or other punctuation. A statement changes
 one principal. GRANT adds MEMBER access; an existing membership in the same tenant is
 preserved. REVOKE removes MEMBER access only. Both return `tenant_id`, `principal` and
-`changed`; a successful authorized replay returns `changed=false`.
+`changed`. A new statement requesting the existing membership state returns `changed=false`.
 
 The authenticated actor must currently be OWNER or ADMIN of that exact ACTIVE tenant.
 Checks and mutations are atomic. Caller group claims and a previously resolved session
@@ -725,8 +725,9 @@ role do not establish authority. Cross-tenant transfer and removal of OWNER/ADMI
 rejected; tenant bootstrap/ownership administration remains a separate trusted operation.
 Namespace restrictions, quotas and tenant properties are unchanged.
 
-Production SQL administration requires authentication and configured PostgreSQL persistence.
-Disabled security, NOOP authentication and an absent database do not select a memory fallback.
-A lost commit acknowledgement is reported as an unknown outcome: confirm current membership
-before another action. Unlike privilege mutation receipts, membership operations do not expose
-a historical per-request receipt; current membership is not proof of a particular request.
+The Coordinator requires authenticated SQL admission for the selected tenant.
+MetaServer verifies the original DDL, current administrator and authorization
+revision together. The membership change and its authorization revision commit
+atomically. On a lost reply, the client looks up the receipt for that exact
+operation within the original deadline. An unresolved outcome remains unknown.
+Submitting a new statement creates a separate operation.

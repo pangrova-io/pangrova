@@ -593,6 +593,7 @@ fn terminal_source_receipt(r: &crate::source::publication::SourceAuthorityReceip
   // actions; task action 5 shares its tag with TaskFrame Reserve (a pure
   // pre-I/O reservation commitment). Task Issue/FreezePlan and TaskFrame
   // Start/Ack/Verify progress remain held for in-flight/UNKNOWN externals.
+  |O::TenantMembership(_)
   |O::TaskProgress{action:3|4|5,..}|O::QualityAudit(_)|O::LineageDelivery(_)
     )
 }

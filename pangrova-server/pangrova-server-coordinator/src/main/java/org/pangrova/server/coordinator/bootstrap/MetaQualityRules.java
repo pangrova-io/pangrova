@@ -10,7 +10,6 @@ import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.governance.api.quality.QualityMeasurementPayload;
 import org.pangrova.governance.runtime.quality.ManualQualityMeasurement;
 import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
-import org.pangrova.server.coordinator.governance.CoordinatorQualityStatements;
 import org.pangrova.governance.api.quality.QualityExecutionIdentity;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
@@ -149,7 +148,7 @@ final class MetaQualityRules {
                 throw rejected(Reason.PERMISSION_DENIED);
             }
         });
-        if (rules.isEmpty()) return CoordinatorQualityStatements.runResult(List.of());
+        if (rules.isEmpty()) return QualityRuleStatements.runResult(List.of());
         var subject = rules.get(0).executionIdentity();
         var payload = ManualQualityMeasurement.execute(context.queryId(), subject, revision, rules, rule ->
                 runner.forRule(binding.owner().anchor(), context.session(), rule, revision, request -> {
@@ -165,7 +164,7 @@ final class MetaQualityRules {
                     authority.revision(), authority.deadline());
             var rows = store.publish(context, binding, rules, payload).results();
             scheduled.ifPresent(run -> run.measured(rows.get(0)));
-            return CoordinatorQualityStatements.runResult(rows);
+            return QualityRuleStatements.runResult(rows);
         } catch (IOException failure) {
             throw new PangrovaException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
                     "Quality result was not confirmed", failure);

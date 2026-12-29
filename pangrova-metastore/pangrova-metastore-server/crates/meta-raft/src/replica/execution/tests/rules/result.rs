@@ -288,6 +288,7 @@ pub(super) async fn exercise(
         scope: scope.clone(),
         execution_id: request.owner.execution_id.clone(),
         rule_id,
+        write_measurement: false,
     };
     assert!(matches!(
         observe(input, f, &query),
@@ -385,6 +386,24 @@ pub(super) async fn exercise(
     assert_eq!(receipt(submit(sm, f, &start).await), started);
     if write {
         assert!(observe(input, f, &query).is_none());
+        let mut single = query.clone();
+        single.write_measurement = true;
+        assert!(matches!(observe(input, f, &single),
+            Some(QualityResultState::WriteMeasurement {
+                total_rows: 3, failed_rows: 1, committed_revision, rule_revision, ..
+            }) if committed_revision == committed.applied_revision && rule_revision == rule_id));
+        let mut foreign = single.clone();
+        foreign.scope.principal = "foreign-owner".into();
+        assert!(observe(input, f, &foreign).is_none());
+        let mut revoked = single.clone();
+        revoked.scope.authorization_revision += 1;
+        assert!(observe(input, f, &revoked).is_none());
+        let mut other = single.clone();
+        other.rule_id += 1;
+        assert!(observe(input, f, &other).is_none());
+        let mut tenant = single;
+        tenant.scope.target.tenant = "other-tenant".into();
+        assert!(observe(input, f, &tenant).is_none());
         let state = Committed {
             query,
             cmd: commit,

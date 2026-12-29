@@ -406,6 +406,10 @@ final class MetaQueryJournalLifecycle implements QueryJournalLifecyclePort {
         local.appendTaskEventSync(event);
     }
 
+    @Override public void observeTaskTerminal(TaskStateEvent event) {
+        local.observeTaskTerminal(event);
+    }
+
     @Override public void purgeQuery(String queryId) {
         local.purgeQuery(queryId);
     }

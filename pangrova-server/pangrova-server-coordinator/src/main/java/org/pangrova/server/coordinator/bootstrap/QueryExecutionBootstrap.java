@@ -341,6 +341,7 @@ final class QueryExecutionBootstrap {
                         new MetaAlterCatalogTask(authority, metaCatalogProjection));
             }
             metadataFactory = new MetadataExecutionFactory(tasks);
+            registerTenantTasks();
             registerMetaGovernanceTasks();
             registerSemanticViewTasks(metadataFactory);
             if (writeCommitTracker != null && writeCommitTracker.managedInserts().isPresent()) {
@@ -418,7 +419,8 @@ final class QueryExecutionBootstrap {
                 catalog, dmlDispatch, ctas, queryDispatcherRef::get);
         registerOptionalMetadataTasks(indexing, ctas, queryDispatcherRef);
         registerBranchTasks(metadataFactory, catalog, accessControl);
-        SecurityAdministrationBootstrap.register(metadataFactory, config, metadataDataSource);
+        SecurityAdministrationBootstrap.registerPrivileges(metadataFactory, config, metadataDataSource);
+        registerTenantTasks();
         registerStorageProfileTasks(metadataFactory, accessControl);
         registerFileSpaceTasks(metadataFactory, accessControl, metadataDataSource, auditEmitter);
         registerMetaGovernanceTasks();
@@ -832,6 +834,12 @@ final class QueryExecutionBootstrap {
         return SemanticViewService.forStatement(
                 new MetaSemanticViewStore(selected, sourceObjects.map(SemanticDefinitionObjects::new), context),
                 selected);
+    }
+
+    private void registerTenantTasks() {
+        SecurityAdministrationBootstrap.registerTenants(metadataFactory, config,
+                metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority
+                        ? Optional.of(authority.tenantAdministration()) : Optional.empty());
     }
 
     private void registerMetaGovernanceTasks() {

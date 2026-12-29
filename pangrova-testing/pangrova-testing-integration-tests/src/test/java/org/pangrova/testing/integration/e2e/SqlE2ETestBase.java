@@ -2911,8 +2911,9 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
     /** Production tenant SQL adapter, on the same authenticated HTTP pipeline and canonical database. */
     protected static void installTenantSqlRuntime() {
         var factory = new org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory(Map.of());
+        var tenants = new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(stateStoreDataSource());
         new org.pangrova.server.coordinator.sql.tenant.TenantStatementTasks(java.util.Optional.of(
-                new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(stateStoreDataSource())))
+                (context, change) -> tenants.mutateMembership(context.session().userIdentity(), change)))
                 .register(factory);
         java.util.Objects.requireNonNull(sharedStatementDispatcher, "E2E dispatcher is not initialized")
                 .registerFactory(factory);

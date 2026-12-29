@@ -65,6 +65,12 @@ public interface QueryStateJournal extends QueryStateJournalReader, AutoCloseabl
     void appendTaskEvent(TaskStateEvent event);
     /** Commits the exact frozen task event or reports an unestablished outcome for retry. */
     void appendTaskEventSync(TaskStateEvent event);
+
+    /**
+     * Accepts a validated logical outcome during report publication. A physical owner
+     * may still be executing. Only its subsequent joined receipt can release the slot.
+     */
+    default void observeTaskTerminal(TaskStateEvent event) { appendTaskEventSync(event); }
     /** Upper bound on one dispatch cohort of exact issuance facts. */
     int MAX_TASK_ISSUANCE_BATCH = 16;
 

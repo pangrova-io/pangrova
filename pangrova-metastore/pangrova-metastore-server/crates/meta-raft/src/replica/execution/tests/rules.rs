@@ -8,11 +8,20 @@ mod schedule;
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Case {
     Named,
+    Relocate,
     Gate,
     PublishGate,
     WarnGate,
     Manual,
     Scheduled,
+}
+
+#[tokio::test]
+async fn rename_and_name_reuse_preserve_only_the_original_tables_rule_and_owner() {
+    Box::pin(run_original_query_journal(JournalScenario::Rules(
+        Case::Relocate,
+    )))
+    .await;
 }
 
 #[tokio::test]
@@ -105,7 +114,14 @@ pub(super) fn configure(
         match row {
             Cell::Acl(AclCell::Tenant(t)) => t.allowed_catalogs.push("warehouse".into()),
             Cell::Acl(AclCell::RoleGrants(g)) => {
-                for privilege in ["CREATE_SCHEMA", "CREATE_TABLE", "DROP", "SELECT", "ALTER"] {
+                for privilege in [
+                    "CREATE_SCHEMA",
+                    "CREATE_TABLE",
+                    "RENAME_TABLE",
+                    "DROP",
+                    "SELECT",
+                    "ALTER",
+                ] {
                     let mut grant = g.grants[0].clone();
                     grant.id += g.grants.len() as u64;
                     grant.catalog = Some("warehouse".into());
@@ -400,6 +416,38 @@ pub(super) async fn exercise(
         },
     ] {
         assert!(observed(f, &candidate).is_none());
+    }
+    if matches!(case, Case::Relocate) {
+        let rename = managed(
+            f,
+            Action::RenameTable {
+                namespace: target.schema.clone(),
+                table: target.table.clone(),
+                table_uuid: target.table_uuid,
+                expected_head_revision: 1,
+                expected_metadata_location: "s3://bucket/warehouse/17/metadata/1.json".into(),
+                new_namespace: target.schema.clone(),
+                new_table: "renamed".into(),
+            },
+            "rename-with-rules",
+        );
+        receipt(Box::pin(submit(sm, f, &rename)).await);
+        assert!(observed(f, &scope).is_none());
+        let replacement = managed(f, create_table(18), "same-name-different-uuid");
+        receipt(Box::pin(submit(sm, f, &replacement)).await);
+        Box::pin(snapshot(sm, f)).await;
+        assert!(observed(f, &scope).is_none());
+        let mut renamed = scope.clone();
+        renamed.target.table = "renamed".into();
+        let original = observed(f, &renamed).unwrap();
+        assert_eq!(original.rows, rows.rows);
+        assert_eq!(original.rule_revision, rule_id);
+        let mut recreated = scope.clone();
+        recreated.target.table_uuid = [18; 16];
+        let fresh = observed(f, &recreated).unwrap();
+        assert!(fresh.rows.is_empty());
+        assert_eq!(fresh.rule_revision, 0);
+        return;
     }
     let discovery = schedule::Discovery {
         db,

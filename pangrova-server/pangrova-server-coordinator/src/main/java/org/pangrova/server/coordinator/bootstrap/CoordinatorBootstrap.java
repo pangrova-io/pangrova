@@ -12,8 +12,6 @@ import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.security.api.authentication.AuthenticationRequest;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
-import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
-import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.persistence.table.api.provider.TableStoreFactory;
 import org.pangrova.persistence.table.api.provider.TableStores;
@@ -36,8 +34,6 @@ import org.pangrova.protocol.catalog.IcebergEqualityReadQualification;
 import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
 import org.pangrova.server.bootstrap.MetaEnrollmentReadiness;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
-import org.pangrova.persistence.streaming.postgresql.JdbcRunningStreamFeed;
-import org.pangrova.streaming.api.checkpoint.RunningStreamFeed;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.security.secret.resolution.SecretResolverRegistry;
 import org.pangrova.observability.api.tracing.TracingProvider;
@@ -141,8 +137,6 @@ public final class CoordinatorBootstrap {
     private DataSource metadataDataSource;
     private SecurityBootstrap security;
     private ModuleIntegrationBootstrap moduleBootstrap;
-    private StreamingBootstrap streamingBootstrap;
-    private JournaledCdcRuntime cdcRuntime;
     private QueryBootstrap query;
     private CoordinatorRetainedStageFileDeployment retainedStageFileRead;
     private CoordinatorNativeIndexRetirementDeployment nativeIndexRetirement;
@@ -561,7 +555,6 @@ public final class CoordinatorBootstrap {
         if (scheduledQuality) {
             query.installMetaQualitySchedules(metaRuntime, verifiedQualityTerm(maintenanceLeaderElection));
         }
-        startCdcWorkerRuntime();
         http.start();
         if (scheduledQuality) startMaintenanceLeadership();
     }
@@ -572,43 +565,6 @@ public final class CoordinatorBootstrap {
         }
         return new LanceRecordedCompactionDeployment.HostedCatalogs(metadataBootstrap.catalogRegistry(),
                 connectorHandleFactory, secretResolver, nativeDatasetControl::sourceForCatalog);
-    }
-
-    private void startCdcWorkerRuntime() {
-        if (streamingBootstrap == null) {
-            return;
-        }
-        var workers = query.cdcWorkerDispatch(ha.haService(),
-                java.util.Optional.ofNullable(originalIcebergRuntime));
-        cdcRuntime = new JournaledCdcRuntime(streamingBootstrap, metadataBootstrap.catalogRegistry(),
-                query.writeCommitJournal(),
-                query.queryDispatcher().writeAuthorityResolver(),
-                executionAuthority, workers, null, maintenanceLeadership, cdcStreamFeed());
-        streamingBootstrap.attachJournaledRuntime(cdcRuntime);
-        LOG.info("event=cdc_worker_runtime_started");
-    }
-
-    private void startLocalCdcRuntime() {
-        var catalogs = metadataBootstrap.catalogRegistry();
-        var journal = WriteCommitComponentFactory.createJournal(metadataDataSource);
-        var quarantine = WriteCommitComponentFactory.createQuarantineStore(metadataDataSource);
-        var recovery = WriteCommitComponentFactory.createRecoveryService(journal, catalogs, quarantine);
-        var resolver = GeneratedValueMaterializationCoordinator.writeAuthoritySupplier(
-                catalogs, metadataDataSource, null, jdbcStores.models(),
-                        new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
-                        AuthorizationTransactionGate::lockPublication,
-                        CoordinatorTableWriteAuthority.create());
-        cdcRuntime = new JournaledCdcRuntime(streamingBootstrap, catalogs, journal, resolver,
-                executionAuthority, null, new LocalCdcBatchExecutor(journal, executionAuthority, recovery, quarantine,
-                        streamingBootstrap.converterRegistry()),
-                maintenanceLeadership, cdcStreamFeed());
-        streamingBootstrap.attachJournaledRuntime(cdcRuntime);
-        LOG.info("event=cdc_local_journaled_runtime_started");
-    }
-
-    private RunningStreamFeed cdcStreamFeed() {
-        var jdbc = config.metadataJdbcConfig();
-        return new JdbcRunningStreamFeed(jdbc.jdbcUrl(), jdbc.username(), jdbc.password());
     }
 
     private boolean hasDurableExternalRegistrationOwner() {
@@ -633,7 +589,7 @@ public final class CoordinatorBootstrap {
         var result = new QueryBootstrap(config,
                 observability.tracingProvider(), observability.metricsProvider(),
                 security.accessControl(),
-                metadataBootstrap, moduleBootstrap, metadataDataSource, streamingBootstrap,
+                metadataBootstrap, moduleBootstrap, metadataDataSource, java.util.Optional.empty(),
                 ha.haService(),
                 secretResolver, dataCatalog.stores(), jdbcStores, paimonSourceAuthority,
                 releasePolicies, metaRuntime);
@@ -783,7 +739,7 @@ public final class CoordinatorBootstrap {
 
     private void closeOwnedResources() {
         CoordinatorShutdownSequence.closeOwnedResources(lifecycle, new CoordinatorShutdownSequence.ShutdownOwners(
-                query, ha, maintenanceLeadership, branchTtlCleanupTask, cdcRuntime,
+                query, ha, maintenanceLeadership, branchTtlCleanupTask,
                 http, moduleBootstrap,
                 nativeDatasetControl, metadataBootstrap, paimonFormatLease, connectorHandleFactory,
                 executionAuthority, metadataDataSource, security, observability,
@@ -1046,20 +1002,6 @@ public final class CoordinatorBootstrap {
         }
     }
 
-    private void startStreamingBootstrap() {
-        if (!config.streamingEnabled() || metadataDataSource == null) {
-            LOG.info("event=phase_skipped phase=streaming_bootstrap reason={}",
-                    !config.streamingEnabled() ? "not_enabled" : "no_datasource");
-            return;
-        }
-        try {
-            streamingBootstrap = new StreamingBootstrap(metadataDataSource, config.realtimeEventIoBudget());
-            LOG.info("event=phase_started phase=streaming_bootstrap");
-        } catch (Exception e) {
-            LOG.warn("event=phase_failed phase=streaming_bootstrap error={}", e.getMessage(), e);
-        }
-    }
-
     private MetaExecutionAnchorStore.Authority metaAuthority(
             org.pangrova.metastore.client.MetaCallDeadline workflow) {
         var runtime = metaRuntime;
@@ -1094,9 +1036,6 @@ public final class CoordinatorBootstrap {
         }
         maintenanceLeadership = new MaintenanceLeadershipBootstrap(
                 maintenanceLeaderElection, moduleBootstrap);
-        if (!config.role().isQuery() && streamingBootstrap != null) {
-            startLocalCdcRuntime();
-        }
         maintenanceLeadership.start(java.util.Optional.of(new MetaScheduledQualityRecovery(this::metaAuthority)));
     }
 

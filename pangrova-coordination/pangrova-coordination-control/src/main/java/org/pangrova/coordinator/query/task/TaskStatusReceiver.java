@@ -487,7 +487,7 @@ public final class TaskStatusReceiver {
                 report.queryId(), report.taskId(), report.workerId(), report.state(),
                 report.stageId(), report.reportSequence(), null,
                 new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(), owner.getFencingToken()));
-        stateJournal.appendTaskEventSync(event);
+        stateJournal.observeTaskTerminal(event);
     }
 
     private static boolean isBackgroundTask(SubmitTaskRequest expectedRequest) {

@@ -1,11 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import javax.sql.DataSource;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.streaming.enums.EventWorkerCapacity;
-import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
-import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.StreamOffsetStore;
 import org.pangrova.streaming.api.checkpoint.StreamStateStore;
@@ -29,15 +26,12 @@ final class StreamingBootstrap {
     private volatile JournaledCdcRuntime journaledRuntime;
     private boolean leaderActive;
 
-    StreamingBootstrap(DataSource dataSource) {
-        this(dataSource, CoordinatorBootstrapConfig.RealtimeEventIoBudget.disabled());
-    }
-
-    StreamingBootstrap(DataSource dataSource, CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget) {
+    StreamingBootstrap(StreamStateStore states, StreamOffsetStore offsets,
+            CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget) {
         this.eventIoBudget = java.util.Objects.requireNonNull(eventIoBudget);
         var loader = StreamingBootstrap.class.getClassLoader();
-        stateStore = new JdbcStreamStateStore(dataSource);
-        offsetStore = new JdbcStreamOffsetStore(dataSource);
+        stateStore = java.util.Objects.requireNonNull(states, "stream states");
+        offsetStore = java.util.Objects.requireNonNull(offsets, "stream checkpoints");
         sources = CdcSourceRegistry.discover(loader);
         converters = CdcRecordConverterRegistry.discover(loader);
         ddlExecutor = new StreamDdlExecutor(new StreamDdlContext(

@@ -42,6 +42,7 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
     static void start() throws Exception {
         processes = new IndependentLocalProcesses();
         try {
+            processes.enableSecondTenant();
             processes.startCoordinatorAndFirstWorker();
             String suffix = UUID.randomUUID().toString().replace("-", "");
             orders = "spec_catalog.default.local_orders_" + suffix;
@@ -80,33 +81,27 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
                 assertThat(rule.next()).isFalse();
             }
 
-            // Persist a sibling rule on the same stable table. Its subject has no membership
-            // in this deployment, so dispatching it would reject an otherwise valid write.
-            var storage = new org.pangrova.persistence.governance.postgresql.JdbcQualityRuleStore(
-                    processes.metadataDataSource());
-            var local = storage.getRule(localId).orElseThrow();
-            assertThat(local.executionIdentity().tenantId()).isEqualTo(ProcessSecurityAuthority.TENANT);
-            long foreignId = java.util.concurrent.ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE);
-            var now = java.time.Instant.now();
-            storage.createRule(new org.pangrova.governance.api.quality.DataQualityRule(foreignId,
-                    "foreign_only", local.catalogName(), local.schemaName(), local.tableName(), "id > 100",
-                    local.severity(), "private", true, null, now, now,
-                    new org.pangrova.governance.api.quality.QualityExecutionIdentity(
-                            local.executionIdentity().principal(), "unrelated-tenant"), tableId));
-            assertThat(storage.getRules(tableId)).extracting(org.pangrova.governance.api.quality.DataQualityRule::ruleId)
-                    .containsExactlyInAnyOrder(localId, foreignId);
-            var write = processes.command("INSERT INTO " + tableName + " VALUES (2)", ResultProtocol.GRPC_TLS);
-            try (var connection = processes.metadataDataSource().getConnection();
-                    var query = connection.prepareStatement(
-                            "SELECT rule_id, passed FROM quality_check_results WHERE table_id=?")) {
-                query.setObject(1, tableId);
-                try (var results = query.executeQuery()) {
-                    assertThat(results.next()).isTrue();
-                    assertThat(results.getLong("rule_id")).isEqualTo(localId);
-                    assertThat(results.getBoolean("passed")).isTrue();
-                    assertThat(results.next()).isFalse();
+            long foreignId;
+            try (var connection = processes.openSecondTenantJdbc(); var sql = connection.createStatement()) {
+                try (var hidden = sql.executeQuery("SHOW DATA QUALITY RULES ON " + tableName)) {
+                    assertThat(hidden.next()).isFalse();
+                }
+                try (var rule = sql.executeQuery("CREATE DATA QUALITY RULE foreign_only ON " + tableName
+                        + " CHECK (id > 100) SEVERITY ERROR")) {
+                    assertThat(rule.next()).isTrue();
+                    foreignId = rule.getLong("rule_id");
+                    assertThat(foreignId).isNotEqualTo(localId);
+                    assertThat(rule.getString("table_id")).isEqualTo(tableId.toString());
+                    assertThat(rule.next()).isFalse();
                 }
             }
+            var write = processes.command("INSERT INTO " + tableName + " VALUES (2)", ResultProtocol.GRPC_TLS);
+            var result = ProcessQualityMeasurements.read(processes, write.queryId(), tableName, tableId, localId);
+            assertThat(result.ruleId()).isEqualTo(localId);
+            assertThat(result.passed()).isTrue();
+            assertThat(result.totalRows()).isEqualTo(2);
+            assertThat(result.failedRows()).isZero();
+            ProcessQualityMeasurements.assertHidden(processes, write.queryId(), tableName, tableId, foreignId);
             try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
                 var table = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
                 var snapshot = table.currentSnapshot();

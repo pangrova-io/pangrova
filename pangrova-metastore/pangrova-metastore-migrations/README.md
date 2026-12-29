@@ -497,3 +497,9 @@ V434 retires the two empty Semantic View tables created by the immutable V26
 migration. It requires PostgreSQL READ COMMITTED isolation and holds both tables
 under exclusive locks until commit. If either table contains data, migration
 stops and retains both tables. The V26 evaluation tables remain in use.
+
+V435 retires the quality definitions, retained rule identities, measured results
+and governance audit trail. The migration locks all four tables before checking
+for rows and requires READ COMMITTED isolation. Any remaining row, including
+a deleted rule's retained identity, blocks the entire change. The migration
+does not import historical rows or touch other domains.

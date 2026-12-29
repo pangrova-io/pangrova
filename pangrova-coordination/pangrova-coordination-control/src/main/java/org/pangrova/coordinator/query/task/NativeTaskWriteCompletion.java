@@ -389,6 +389,8 @@ final class NativeTaskWriteCompletion {
             if (gate == null) return null;
             allowed = gate.apply(anchor, () -> writeState.qualityRows(anchor, intent.fragments()))
                     .allowsWrite(intent.tenantId(), intent.catalogName(), table.schema(), table.table());
+        } catch (ManagedWriteQualityGate.Rejected rejected) {
+            allowed = false;
         } catch (RuntimeException failure) {
             // A writer need not own the rule. Preserve the cause for operators only.
             String message = failure instanceof GovernanceQueryException query && query.runnerUnavailable()

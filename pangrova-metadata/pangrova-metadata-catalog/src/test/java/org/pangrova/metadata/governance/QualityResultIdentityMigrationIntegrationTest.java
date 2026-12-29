@@ -17,7 +17,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 class QualityResultIdentityMigrationIntegrationTest extends ContainerTestBase {
     @Test
     void generatedIdsSurviveConnectionReopen() throws Exception {
-        DataSource dataSource = SharedPostgresContainer.migratedDataSource("quality_result_identity");
+        DataSource dataSource = SharedPostgresContainer.isolatedDataSource("quality_result_identity");
+        Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").target("434").load().migrate();
         insert(dataSource, "before");
         insert(dataSource, "after");
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement();
@@ -33,7 +34,8 @@ class QualityResultIdentityMigrationIntegrationTest extends ContainerTestBase {
 
     @Test
     void concurrentNewExecutionsNeverOverwriteEachOther() throws Exception {
-        DataSource dataSource = SharedPostgresContainer.migratedDataSource("quality_result_concurrent");
+        DataSource dataSource = SharedPostgresContainer.isolatedDataSource("quality_result_concurrent");
+        Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").target("434").load().migrate();
         var executor = Executors.newFixedThreadPool(4);
         var start = new CountDownLatch(1);
         try {
@@ -73,7 +75,7 @@ class QualityResultIdentityMigrationIntegrationTest extends ContainerTestBase {
                     + "(0,1,'legacy-zero','orders','ERROR',timestamp '2026-01-01',false,10,2,1),"
                     + "(501,1,'legacy-high','orders','ERROR',timestamp '2026-01-01',false,10,2,1)");
         }
-        Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").load().migrate();
+        Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").target("434").load().migrate();
         insert(dataSource, "new-first");
         insert(dataSource, "new-second");
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement();

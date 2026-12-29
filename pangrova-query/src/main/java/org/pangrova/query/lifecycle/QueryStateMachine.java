@@ -429,6 +429,15 @@ public class QueryStateMachine {
             throw new IllegalStateException("Terminal event does not belong to the accepted query");
         }
         writer.terminal().accept(terminal);
+        journalTerminalPublished = true;
+    }
+
+    private volatile boolean journalTerminalPublished;
+
+    /** Resident projection of accepted receipts. A frozen terminal awaiting its first receipt is not published. */
+    public java.util.Optional<QueryStateEvent> publishedJournalEvent() {
+        if (!hasJournalOwnership() || journalPublisher == null) return java.util.Optional.empty();
+        return java.util.Optional.of(journalTerminalPublished ? terminalJournalFact : admissionJournalFact);
     }
 
     /** Only the terminal cleanup owner may record a joined execution while publication is pending. */

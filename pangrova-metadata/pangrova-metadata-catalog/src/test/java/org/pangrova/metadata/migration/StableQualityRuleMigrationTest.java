@@ -23,7 +23,7 @@ class StableQualityRuleMigrationTest {
                     + "VALUES (1,'positive','orders','ERROR',now(),false,2,1,10,'original failure')");
         }
         long revision = revision(source);
-        Flyway.configure().dataSource(source).locations("classpath:db/migration").load().migrate();
+        Flyway.configure().dataSource(source).locations("classpath:db/migration").target("434").load().migrate();
         try (var connection = source.getConnection(); var statement = connection.createStatement();
                 var row = statement.executeQuery("SELECT table_id,enabled,check_expression,execution_principal "
                         + "FROM quality_rules WHERE rule_id=1")) {

@@ -992,11 +992,6 @@
                 <artifactId>pangrova-governance-lineage-openlineage</artifactId>
                 <version>${project.version}</version>
             </dependency>
-            <dependency>
-                <groupId>org.pangrova</groupId>
-                <artifactId>pangrova-metastore-governance-postgresql</artifactId>
-                <version>${project.version}</version>
-            </dependency>
 
             <dependency>
                 <groupId>org.pangrova</groupId>

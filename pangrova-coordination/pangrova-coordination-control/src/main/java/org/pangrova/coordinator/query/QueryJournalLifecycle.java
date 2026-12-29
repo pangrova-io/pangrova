@@ -58,6 +58,7 @@ final class QueryJournalLifecycle
     @Override public void appendQueryEventSync(QueryStateEvent event) { journal.appendQueryEventSync(event); }
     @Override public void appendTaskEvent(TaskStateEvent event) { journal.appendTaskEvent(event); }
     @Override public void appendTaskEventSync(TaskStateEvent event) { journal.appendTaskEventSync(event); }
+    @Override public void observeTaskTerminal(TaskStateEvent event) { journal.observeTaskTerminal(event); }
     @Override public void purgeQuery(String queryId) { journal.purgeQuery(queryId); }
     @Override public void close() { journal.close(); }
     @Override public boolean isDrained() { return journal.isDrained(); }

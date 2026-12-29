@@ -106,6 +106,9 @@ public final class QualityResultAuthorityClient
             }
         }
 
+        record WriteMeasurement(long ruleRevision, long committedRevision, Instant committedAt,
+                long totalRows, long failedRows, Instant expiresAt) implements ReadResult {}
+
         record Pending(long revision, Instant expiresAt) implements ReadResult {}
 
         record Absent(Instant expiresAt) implements ReadResult {}
@@ -116,6 +119,17 @@ public final class QualityResultAuthorityClient
     /** Read the original event only. This method never submits a measurement or resumes a transfer. */
     public ReadResult read(Scope scope, long catalogRevision, String executionId, long ruleId,
             Instant absoluteDeadline, MetaCallDeadline workflow) {
+        return select(scope, catalogRevision, executionId, ruleId, absoluteDeadline, workflow, false);
+    }
+
+    /** Read one measurement owned by the original writer. No batch or object locator is disclosed. */
+    public ReadResult readWriteMeasurement(Scope scope, long catalogRevision, String executionId, long ruleId,
+            Instant absoluteDeadline, MetaCallDeadline workflow) {
+        return select(scope, catalogRevision, executionId, ruleId, absoluteDeadline, workflow, true);
+    }
+
+    private ReadResult select(Scope scope, long catalogRevision, String executionId, long ruleId,
+            Instant absoluteDeadline, MetaCallDeadline workflow, boolean write) {
         if (catalogRevision <= 0) throw new IllegalArgumentException("Invalid catalog revision");
         if (ruleId <= 0) throw new IllegalArgumentException("Invalid rule ID");
         QualityResultIntentCodec.requireExecution(executionId);
@@ -129,7 +143,7 @@ public final class QualityResultAuthorityClient
                         .putLong(uuid.getLeastSignificantBits()).array()))
                 .setExpectedAuthorizationRevision(scope.authorizationRevision())
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(absoluteDeadline))
-                .setExecutionId(executionId).setRuleId(ruleId).build();
+                .setExecutionId(executionId).setRuleId(ruleId).setWriteMeasurement(write).build();
         var response = MetaClient.unary(channel, READ, request, READ_BYTES, workflow);
         if (response.hasUnavailable()) {
             return new ReadResult.Unavailable(SourceAuthorityChecks.requireReason(response.getUnavailable()));
@@ -143,9 +157,27 @@ public final class QualityResultAuthorityClient
                 row.getObservedAt(), absoluteDeadline);
         var expiry = ReadObservationChecks.requireExpiry(at, row.getObservationExpiresAt(), absoluteDeadline,
                 "Invalid quality result observation expiry");
-        var result = decode(row, ruleId, at, expiry);
+        var result = write ? writeMeasurement(row, ruleId, at, expiry) : decode(row, ruleId, at, expiry);
         workflow.limit(expiry);
         return result;
+    }
+
+    private static ReadResult writeMeasurement(QualityResultObservation row, long ruleId, Instant at, Instant expiry) {
+        long applied = row.getApplied().getIndex();
+        if (row.hasPendingRevision() && row.getPendingRevision() > ruleId && row.getPendingRevision() <= applied) {
+            return new ReadResult.Pending(row.getPendingRevision(), expiry);
+        }
+        var value = row.getWriteMeasurement();
+        if (!row.hasWriteMeasurement() || !value.hasCommittedAt()
+                || value.getRuleRevision() < ruleId || value.getCommittedRevision() <= value.getRuleRevision()
+                || value.getCommittedRevision() > applied || !value.hasTotalRows() || !value.hasFailedRows()
+                || value.getFailedRows() < 0 || value.getTotalRows() < value.getFailedRows()) {
+            throw invalid("Invalid write measurement");
+        }
+        var committed = ReadObservationChecks.requireInstant(value.getCommittedAt(), "Invalid measurement time");
+        if (committed.isAfter(at)) throw invalid("Future write measurement");
+        return new ReadResult.WriteMeasurement(value.getRuleRevision(), value.getCommittedRevision(), committed,
+                value.getTotalRows(), value.getFailedRows(), expiry);
     }
 
     private static ReadResult decode(QualityResultObservation row, long ruleId,

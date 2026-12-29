@@ -626,8 +626,25 @@ fn resolve_principal_tenant(
     selected: &mut Selected<'_, '_>,
     principal: &str,
 ) -> io::Result<Option<TenantMembership>> {
+    match membership_lookup(selected, principal)? {
+        MembershipLookup::Unique(member) => Ok(Some(member)),
+        MembershipLookup::Absent => Ok(None),
+        MembershipLookup::Ambiguous => Err(err("duplicate principal tenant membership")),
+    }
+}
+
+pub(super) enum MembershipLookup {
+    Absent,
+    Unique(TenantMembership),
+    Ambiguous,
+}
+
+pub(super) fn membership_lookup(
+    selected: &mut Selected<'_, '_>,
+    principal: &str,
+) -> io::Result<MembershipLookup> {
     if !selected.has_record_capacity() {
-        return Ok(None);
+        return Ok(MembershipLookup::Absent);
     }
     let prefix = source_membership_prefix(selected.generation, principal).map_err(err)?;
     let end = state::prefix_upper_bound(&prefix).map_err(err)?;
@@ -642,10 +659,10 @@ fn resolve_principal_tenant(
         .next_page(1, selected.max_bytes)
         .map_err(err)?;
     if page.has_more {
-        return Err(err("duplicate principal tenant membership"));
+        return Ok(MembershipLookup::Ambiguous);
     }
     let Some(record) = page.records.into_iter().next() else {
-        return Ok(None);
+        return Ok(MembershipLookup::Absent);
     };
     let (revision, cell) = AclCell::decode(&record.value).map_err(err)?;
     prior(revision, selected.previous)?;
@@ -664,9 +681,9 @@ fn resolve_principal_tenant(
         .cache_preimage((Family::State, record.key), Some(record.value))?
         .is_none()
     {
-        return Ok(None);
+        return Ok(MembershipLookup::Absent);
     }
-    Ok(Some(membership))
+    Ok(MembershipLookup::Unique(membership))
 }
 fn selected_acl_reader(
     selected: &mut Selected<'_, '_>,

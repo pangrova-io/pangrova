@@ -5,7 +5,7 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
-import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.query.api.journal.TaskStateEvent;
 
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -30,8 +30,57 @@ final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmit
         this.registrar = registrar;
     }
 
+    /** Commit the admission seal and reserve its durable slot before the dispatch cohort can send. */
+    void reserve(TaskStateEvent event, WorkerInfo worker) {
+        var request = approvalIssuer.tasks().getTaskRequest(event.taskId());
+        if (worker == null || request == null || !event.equals(approvalIssuer.tasks().issuanceFact(request, worker))
+                || event.issuance().drainIdentity().remoteShuffle() || !usesWindow(request)) {
+            throw new IllegalStateException("SQL issuance requires the original bound local-output task");
+        }
+        var selection = select(request, worker);
+        approvalIssuer.reserve(selection.runtime(), request, selection.seal(), worker, event);
+    }
+
+    void requireDispatched(TaskStateEvent event) {
+        approvalIssuer.windows().requireDispatched(event);
+    }
+
+    void retire(String queryId) {
+        approvalIssuer.windows().retire(queryId);
+    }
+
     @Override
     public com.google.protobuf.ByteString emit(SubmitTaskRequest exactRequest, WorkerInfo worker) {
+        var selection = select(exactRequest, worker);
+        var selected = selection.runtime();
+        var canonicalSeal = selection.seal();
+        var identity = selected.currentProcessFence().getIdentity();
+        com.google.protobuf.ByteString approval;
+        if (usesWindow(exactRequest)) {
+            if (approvalIssuer == null) throw new IllegalStateException("Missing table-free read authority");
+            approval = approvalIssuer.windows().dispatch(selected, canonicalSeal, worker);
+        } else {
+            registerWrite(selected, exactRequest, canonicalSeal, worker);
+            approval = com.google.protobuf.ByteString.EMPTY;
+        }
+        var attempt = exactRequest.taskRequest().getAttempt();
+        if (!canonicalSeal.getAttempt().equals(attempt)
+                || selected.executionAuthorityEpoch() != attempt.getControlEpoch()
+                || !selected.currentProcessFence().getIdentity().equals(identity)) {
+            throw new IllegalStateException("Meta task selection changed while emitting the exact task");
+        }
+        return approval;
+    }
+
+    private boolean usesWindow(SubmitTaskRequest request) {
+        var task = request.taskRequest();
+        return task.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ
+                || approvalIssuer != null && approvalIssuer.managedInsert(task);
+    }
+
+    private record Selection(CoordinatorMetaRuntime runtime, TaskAdmissionSealRequest seal) { }
+
+    private Selection select(SubmitTaskRequest exactRequest, WorkerInfo worker) {
         Objects.requireNonNull(exactRequest, "exactRequest");
         Objects.requireNonNull(worker, "worker");
         var task = exactRequest.taskRequest();
@@ -70,21 +119,7 @@ final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmit
         if (owner.getFencingToken() <= 0) {
             throw new IllegalStateException("Meta task selection requires a positive execution fencing token");
         }
-        com.google.protobuf.ByteString approval;
-        if (task.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ
-                || approvalIssuer != null && approvalIssuer.managedInsert(task)) {
-            if (approvalIssuer == null) throw new IllegalStateException("Missing table-free read authority");
-            approval = approvalIssuer.issue(selected, exactRequest, canonicalSeal, worker);
-        } else {
-            registerWrite(selected, exactRequest, canonicalSeal, worker);
-            approval = com.google.protobuf.ByteString.EMPTY;
-        }
-        TaskAttemptId sealedAttempt = canonicalSeal.getAttempt();
-        if (!sealedAttempt.equals(attempt) || selected.executionAuthorityEpoch() != authorityEpoch
-                || !selected.currentProcessFence().getIdentity().equals(identity)) {
-            throw new IllegalStateException("Meta task selection changed while emitting the exact task");
-        }
-        return approval;
+        return new Selection(selected, canonicalSeal);
     }
 
     private void registerWrite(CoordinatorMetaRuntime selected, SubmitTaskRequest exactRequest,

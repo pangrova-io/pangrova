@@ -16,7 +16,9 @@ class SynchronousGeneratedWriteBootstrapTest {
     void ordinaryStartupRetainsUnavailableGeneratedOwnerWithoutInventingEvidence() {
         var config = CoordinatorBootstrapConfig.withDefaults("ordinary-generated", 0);
         var ordinary = new QueryMaterializationFactory(dependencies(config, Optional.empty()));
-        assertThat(ordinary.createGeneratedValue(null)).isNull();
+        assertThat(ordinary.createGeneratedValue(null, () -> {
+            throw new AssertionError("No generated journal without a durable owner");
+        })).isNull();
     }
 
     @Test
@@ -30,7 +32,9 @@ class SynchronousGeneratedWriteBootstrapTest {
         var dependencies = dependencies(config, installed);
         assertThat(dependencies.synchronousGeneratedWrites()).containsSame(fixture);
         var factory = new QueryMaterializationFactory(dependencies);
-        assertThatThrownBy(() -> factory.createGeneratedValue(null))
+        assertThatThrownBy(() -> factory.createGeneratedValue(null, () -> {
+            throw new AssertionError("No generated journal without a durable owner");
+        }))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("require the durable owner");
     }
 

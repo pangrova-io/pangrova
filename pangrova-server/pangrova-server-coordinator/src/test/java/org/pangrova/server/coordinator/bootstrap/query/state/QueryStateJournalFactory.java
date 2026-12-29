@@ -11,7 +11,7 @@ import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 /**
- * Creates the appropriate {@link QueryStateJournal} implementation
+ * Test fixture for the independent storage contracts. Creates a {@link QueryStateJournal}
  * based on {@link StateJournalConfig#type()}.
  *
  * <ul>
@@ -19,7 +19,7 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  *   <li>{@code "JDBC"} → {@link JdbcQueryStateJournal} (PostgreSQL-backed)</li>
  * </ul>
  */
-public final class QueryStateJournalFactory {
+final class QueryStateJournalFactory {
 
     private QueryStateJournalFactory() {
         // utility class

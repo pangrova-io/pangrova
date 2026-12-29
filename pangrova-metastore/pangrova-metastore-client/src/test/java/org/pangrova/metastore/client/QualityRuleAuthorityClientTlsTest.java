@@ -29,6 +29,7 @@ import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CommittedQualityResult;
 import org.pangrova.protocol.meta.v1.QualityResultObservation;
+import org.pangrova.protocol.meta.v1.QualityWriteMeasurement;
 import org.pangrova.protocol.meta.v1.ReadQualityResultRequest;
 import org.pangrova.protocol.meta.v1.ReadQualityResultResponse;
 import org.pangrova.protocol.meta.v1.SourceQualityResultOutcome;
@@ -88,6 +89,59 @@ final class QualityRuleAuthorityClientTlsTest {
     private static final CoordinatorProcessFence HOLDER = CoordinatorProcessFence.newBuilder()
             .setIdentity(CoordinatorProcessIdentity.newBuilder().setCoordinatorId("maint").setIncarnation("one"))
             .setGeneration(3).setToken(7).build();
+
+    @Test
+    void writeProjectionIsBoundToAnExactExecutionAndBothCountsAreRequired() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = SelectedMetaScope.bind(fixture.client, MetaWireCodec.encodeRoute(ROUTE))
+                    .qualityResultAuthority();
+            var source = fixture.service;
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(20));
+            var proof = QualityWriteMeasurement.newBuilder().setRuleRevision(10).setCommittedRevision(11)
+                    .setCommittedAt(MetaWireCodec.encodeInstant(CREATED)).setTotalRows(5).setFailedRows(2).build();
+            source.audit = row -> row.setWriteMeasurement(proof);
+            var observed = assertInstanceOf(ReadResult.WriteMeasurement.class,
+                    client.readWriteMeasurement(SCOPE, 3, "write", 9, end, workflow(end)));
+            assertEquals(10, observed.ruleRevision());
+            assertEquals(11, observed.committedRevision());
+            assertEquals(CREATED, observed.committedAt());
+            assertEquals(5, observed.totalRows());
+            assertEquals(2, observed.failedRows());
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> client.read(SCOPE, 3, "write", 9, end, workflow(end))).getStatus().getCode());
+            List<Consumer<QualityResultObservation.Builder>> invalid = List.of(
+                    row -> row.getSelectionBuilder().setWriteMeasurement(false),
+                    row -> row.getSelectionBuilder().setPrincipal("other"),
+                    row -> row.getSelectionBuilder().setExecutionId("other"),
+                    row -> row.getSelectionBuilder().setRuleId(10),
+                    row -> row.getWriteMeasurementBuilder().clearTotalRows(),
+                    row -> row.getWriteMeasurementBuilder().clearFailedRows(),
+                    row -> row.getWriteMeasurementBuilder().setFailedRows(-1),
+                    row -> row.getWriteMeasurementBuilder().setFailedRows(6),
+                    row -> row.getWriteMeasurementBuilder().setRuleRevision(8),
+                    row -> row.getWriteMeasurementBuilder().setCommittedRevision(10),
+                    row -> row.getWriteMeasurementBuilder().setCommittedRevision(13),
+                    row -> row.getWriteMeasurementBuilder().setCommittedAt(
+                            MetaWireCodec.encodeInstant(Instant.now().plusSeconds(10))),
+                    row -> row.setAbsent(true), row -> row.setPendingRevision(9),
+                    row -> row.setCommitted(CommittedQualityResult.getDefaultInstance()));
+            for (var corrupt : invalid) {
+                source.audit = row -> {
+                    row.setWriteMeasurement(proof);
+                    corrupt.accept(row);
+                };
+                var failure = assertThrows(StatusRuntimeException.class,
+                        () -> client.readWriteMeasurement(SCOPE, 3, "write", 9, end, workflow(end)));
+                assertEquals(Status.Code.DATA_LOSS, failure.getStatus().getCode());
+            }
+            source.audit = row -> row.setPendingRevision(11);
+            assertInstanceOf(ReadResult.Pending.class,
+                    client.readWriteMeasurement(SCOPE, 3, "write", 9, end, workflow(end)));
+            source.unavailable = SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
+            assertEquals(new ReadResult.Unavailable(source.unavailable),
+                    client.readWriteMeasurement(SCOPE, 3, "write", 9, end, workflow(end)));
+        }
+    }
 
     @Test
     void readsOnlyTheExactPublishedMeasurementAndNeverResumesAnIncompleteTransfer() throws Exception {

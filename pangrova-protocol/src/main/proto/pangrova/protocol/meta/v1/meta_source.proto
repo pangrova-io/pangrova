@@ -186,6 +186,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_QUALITY_RESULT = 45;
   SOURCE_INTENT_KIND_QUALITY_AUDIT = 46;
   SOURCE_INTENT_KIND_LINEAGE_DELIVERY = 48;
+  SOURCE_INTENT_KIND_TENANT_MEMBERSHIP = 49;
 }
 
 message SourceAuthorityMutationRequest {
@@ -214,6 +215,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope quality_result = 26;
     IntentEnvelope quality_audit = 27;
     IntentEnvelope lineage_delivery = 29;
+    IntentEnvelope tenant_membership = 30;
   }
 }
 
@@ -419,6 +421,11 @@ message SourceSemanticOutcome {
   AnchorInstant committed_at = 7;
 }
 
+message SourceTenantMembershipOutcome {
+  optional bool changed = 1;
+  optional uint64 authorization_revision = 2;
+}
+
 message SourceAuthorityMutationReceipt {
   bytes operation_id = 1;
   bytes intent_sha256 = 2;
@@ -448,6 +455,7 @@ message SourceAuthorityMutationReceipt {
     SourceQualityResultOutcome quality_result = 29;
     SourceQualityAuditOutcome quality_audit = 30;
     SourceLineageDeliveryOutcome lineage_delivery = 32;
+    SourceTenantMembershipOutcome tenant_membership = 33;
   }
 }
 
@@ -1298,6 +1306,15 @@ message ReadQualityResultRequest {
   AnchorInstant absolute_deadline = 11;
   string execution_id = 12;
   uint64 rule_id = 13;
+  // One authenticated rule of the caller's own write. Never returns the batch object.
+  bool write_measurement = 14;
+}
+message QualityWriteMeasurement {
+  uint64 rule_revision = 1;
+  uint64 committed_revision = 2;
+  AnchorInstant committed_at = 3;
+  optional uint64 total_rows = 4;
+  optional uint64 failed_rows = 5;
 }
 message CommittedQualityResult {
   SourceAuthorityMutationReceipt receipt = 1;
@@ -1317,6 +1334,7 @@ message QualityResultObservation {
     bool absent = 6;
     uint64 pending_revision = 7;
     CommittedQualityResult committed = 8;
+    QualityWriteMeasurement write_measurement = 9;
   }
 }
 message ReadQualityResultResponse {

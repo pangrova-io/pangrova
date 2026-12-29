@@ -129,6 +129,7 @@ pub fn source_dispatch_time_mut(command: &mut SourceAuthorityCommand) -> Option<
             | SourceIntent::Quality(_)
             | SourceIntent::QualityResult(_)
             | SourceIntent::QualityAudit(_)
+            | SourceIntent::TenantMembership(_)
             | SourceIntent::LineageDelivery(_)
             | SourceIntent::Semantic(_)
     ) {

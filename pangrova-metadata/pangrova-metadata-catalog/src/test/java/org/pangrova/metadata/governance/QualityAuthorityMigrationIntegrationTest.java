@@ -125,7 +125,7 @@ class QualityAuthorityMigrationIntegrationTest {
 
     private int migrate() {
         return Flyway.configure().dataSource(dataSource).locations("classpath:db/migration")
-                .load().migrate().migrationsExecuted;
+                .target("434").load().migrate().migrationsExecuted;
     }
 
     private void insertLegacyRule() throws Exception {

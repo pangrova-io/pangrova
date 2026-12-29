@@ -80,19 +80,14 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
             assertThatThrownBy(() -> sql.execute("INSERT INTO " + TABLE + " VALUES (3, 20, 100)"))
                     .isInstanceOf(SQLException.class).hasMessageContaining("GOVERNANCE-0002")
                     .hasMessageContaining("Write blocked by quality rules").hasMessageNotContaining("positive");
-        }
-        try (var connection = processes.metadataDataSource().getConnection();
-                var sql = connection.prepareStatement("""
-                        SELECT count(*), bool_and(NOT passed AND total_rows=2 AND failed_rows=1)
-                        FROM quality_check_results WHERE table_id=? AND rule_id=?
-                        """)) {
-            sql.setObject(1, tableId);
-            sql.setLong(2, ruleId);
-            try (var rows = sql.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getLong(1)).as("manual and write-time checks").isEqualTo(2);
-                assertThat(rows.getBoolean(2)).isTrue();
-            }
+            var rejected = sql.unwrap(PangrovaStatement.class).lastAcceptedSubmission().orElseThrow().queryId();
+            assertThat(rejected).isNotEqualTo(manual);
+            var measured = ProcessQualityMeasurements.read(processes, rejected, TABLE, tableId, ruleId);
+            assertThat(measured.ruleId()).isEqualTo(ruleId);
+            assertThat(measured.committedRevision()).isPositive();
+            assertThat(measured.totalRows()).isEqualTo(2);
+            assertThat(measured.failedRows()).isOne();
+            assertThat(measured.passed()).isFalse();
         }
         var snapshot = format.equals("paimon") ? paimon(processes) : lance(processes);
         LoggerFactory.getLogger(IndependentQualityFormatsE2ETest.class).info(

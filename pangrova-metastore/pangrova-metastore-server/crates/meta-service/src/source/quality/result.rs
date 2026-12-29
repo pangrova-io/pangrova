@@ -27,6 +27,7 @@ fn decode(r: &wire::ReadQualityResultRequest) -> Result<QualityResultQuery, Stat
         },
         execution_id: r.execution_id.clone(),
         rule_id: r.rule_id,
+        write_measurement: r.write_measurement,
     };
     query
         .validate()
@@ -54,6 +55,19 @@ pub(in crate::source) async fn read(
         let state = match read.value.state {
             QualityResultState::Absent => State::Absent(true),
             QualityResultState::Pending(revision) => State::PendingRevision(revision),
+            QualityResultState::WriteMeasurement {
+                rule_revision,
+                committed_revision,
+                committed_at,
+                total_rows,
+                failed_rows,
+            } => State::WriteMeasurement(wire::QualityWriteMeasurement {
+                rule_revision,
+                committed_revision,
+                committed_at: Some(wire_time(committed_at)),
+                total_rows: Some(total_rows),
+                failed_rows: Some(failed_rows),
+            }),
             QualityResultState::Committed {
                 receipt,
                 canonical_object_ref,

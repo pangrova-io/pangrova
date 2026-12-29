@@ -43,7 +43,7 @@ import java.util.function.Supplier;
  * @param metricsProvider       process metrics provider (nullable for standalone tests)
  * @param tenantResolver        tenant resolution for authenticated identities (nullable)
  * @param accessControl         authorization decisions for authenticated identities (nullable)
- * @param lineageResource       optional query lineage lookup endpoint (nullable)
+ * @param governance            authorized lineage and quality observations (nullable)
  * @param lanceSnapshotResource optional Lance snapshot registration endpoint (nullable)
  */
 public record CoordinatorHttpServerContext(
@@ -68,8 +68,13 @@ public record CoordinatorHttpServerContext(
         SqlSessionResource sqlSessionResource,
         org.pangrova.security.api.tenant.ActiveTenantResolver tenantResolver,
         org.pangrova.security.api.authorization.AccessControl accessControl,
-        org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource,
+        GovernanceRoutes governance,
         org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource lanceSnapshotResource) {
+
+    /** Authenticated reads do not start a scheduler or require an HTTP delivery backend. */
+    public record GovernanceRoutes(
+            org.pangrova.server.coordinator.http.endpoint.LineageResource lineage,
+            org.pangrova.server.coordinator.http.endpoint.QualityMeasurementResource measurements) {}
 
     public CoordinatorHttpServerContext {
         checkNotNull(receiver, "receiver must not be null");

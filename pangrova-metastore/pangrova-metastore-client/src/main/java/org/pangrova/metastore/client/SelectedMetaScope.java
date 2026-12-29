@@ -95,6 +95,10 @@ public final class SelectedMetaScope {
         return client.lineageDelivery(route);
     }
 
+    public TenantMembershipClient tenantMembership() {
+        return client.tenantMembership(route);
+    }
+
     public QualityRuleAuthorityClient qualityRuleAuthority() {
         return client.qualityRuleAuthority(route);
     }

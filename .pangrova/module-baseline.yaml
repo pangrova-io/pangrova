@@ -2138,7 +2138,6 @@ artifacts:
       pangrova-metastore-file-postgresql: test
       pangrova-metastore-generation-api: test
       pangrova-metastore-generation-postgresql: test
-      pangrova-metastore-governance-postgresql: test
       pangrova-metastore-jdbc-api: test
       pangrova-metastore-jdbc-support: test
       pangrova-metastore-migrations: runtime
@@ -2167,7 +2166,6 @@ artifacts:
         - pangrova-cache-api
         - pangrova-common
         - pangrova-connector-api
-        - pangrova-governance-api
         - pangrova-governance-runtime
         - pangrova-metadata-api
         - pangrova-metadata-codec
@@ -2200,7 +2198,6 @@ artifacts:
         - pangrova-metastore-file-postgresql
         - pangrova-metastore-generation-api
         - pangrova-metastore-generation-postgresql
-        - pangrova-metastore-governance-postgresql
         - pangrova-metastore-jdbc-api
         - pangrova-metastore-jdbc-support
         - pangrova-metastore-query-api
@@ -2229,7 +2226,6 @@ artifacts:
       - org.pangrova.metadata.connector
       - org.pangrova.metadata.event
       - org.pangrova.metadata.file
-      - org.pangrova.metadata.governance
       - org.pangrova.metadata.outbox
       - org.pangrova.metadata.resolution
       - org.pangrova.metadata.schema
@@ -2718,24 +2714,6 @@ artifacts:
       - org.pangrova.persistence.generation.postgresql.publication
       - org.pangrova.persistence.generation.postgresql.publication.submission
       - org.pangrova.persistence.generation.postgresql.query
-    providers:
-      {}
-  pangrova-metastore-governance-postgresql:
-    path: pangrova-metastore/pangrova-metastore-governance-postgresql
-    mainPackages:
-      - org.pangrova.persistence.governance.postgresql
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-governance-api: compile
-      pangrova-security-api: compile
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-governance-api
-        - pangrova-security-api
-      test: []
-    exportedPackages:
-      - org.pangrova.persistence.governance.postgresql
     providers:
       {}
   pangrova-metastore-indexing-api:
@@ -4369,7 +4347,6 @@ artifacts:
       pangrova-metastore-file-postgresql: compile
       pangrova-metastore-generation-api: compile
       pangrova-metastore-generation-postgresql: compile
-      pangrova-metastore-governance-postgresql: test
       pangrova-metastore-indexing-api: compile
       pangrova-metastore-indexing-postgresql: compile
       pangrova-metastore-jdbc-api: compile
@@ -4530,7 +4507,6 @@ artifacts:
         - pangrova-metastore-file-api
         - pangrova-metastore-file-postgresql
         - pangrova-metastore-generation-api
-        - pangrova-metastore-governance-postgresql
         - pangrova-metastore-indexing-api
         - pangrova-metastore-indexing-postgresql
         - pangrova-metastore-jdbc-api
@@ -5170,7 +5146,6 @@ artifacts:
       pangrova-metastore-file-postgresql: test
       pangrova-metastore-generation-api: test
       pangrova-metastore-generation-postgresql: test
-      pangrova-metastore-governance-postgresql: test
       pangrova-metastore-indexing-api: test
       pangrova-metastore-indexing-postgresql: test
       pangrova-metastore-jdbc-api: test
@@ -5278,7 +5253,6 @@ artifacts:
         - pangrova-metastore-file-postgresql
         - pangrova-metastore-generation-api
         - pangrova-metastore-generation-postgresql
-        - pangrova-metastore-governance-postgresql
         - pangrova-metastore-indexing-api
         - pangrova-metastore-indexing-postgresql
         - pangrova-metastore-jdbc-api

@@ -38,7 +38,6 @@ final class CoordinatorShutdownSequence {
     record ShutdownOwners(QueryBootstrap query, HighAvailabilityBootstrap ha,
             MaintenanceLeadershipBootstrap maintenanceLeadership,
             org.pangrova.coordinator.ai.branch.BranchTtlCleanupTask branchTtlCleanupTask,
-            JournaledCdcRuntime cdcRuntime,
             HttpBootstrap http, ModuleIntegrationBootstrap moduleBootstrap,
             NativeDatasetControlBootstrap nativeDatasetControl, MetadataBootstrap metadataBootstrap,
             org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease<
@@ -91,8 +90,6 @@ final class CoordinatorShutdownSequence {
         ResourceCloser.closeAll(null,
                 () -> lifecycle.step("branch",
                         present(owners.branchTtlCleanupTask(), CoordinatorShutdownSequence::closeBranchCleanup)),
-                () -> lifecycle.step("cdc-runtime",
-                        present(owners.cdcRuntime(), JournaledCdcRuntime::close)),
                 () -> lifecycle.step("query-drain", present(owners.query(), QueryBootstrap::drainQueries)));
         if (owners.query() != null) owners.query().joinSchedulingOwners();
     }

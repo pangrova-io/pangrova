@@ -48,12 +48,22 @@ term remains valid. An ordinary source hold also requires the exact process
 that owns the execution to hold the control lease. It rechecks that lease
 and the execution and attempt deadlines before recording the observation.
 
-Query persistence has separate PostgreSQL and process-local Memory artifacts under
-`pangrova-metastore-query-*`. HA receives its anchor store explicitly and cannot replace
-that backend when binding the process authority. Task completion also requires an explicit
-write journal; Core cannot create an implicit Memory fallback. PostgreSQL write journal
-construction checks the canonical schema and performs no DDL. Memory provides no restart
-or multi-process durability.
+The SQL Coordinator uses MetaServer for authenticated query acceptance,
+execution grants, task windows and terminal receipts. It selects the same
+authority for admission and dispatch. The live query projects the original
+admission until MetaServer confirms the terminal event. After restart,
+history and recovery require the original subject and the corresponding
+authorization or signed ticket. The SQL path creates neither a JDBC state
+journal nor a process-local journal.
+
+For a single-output read or managed INSERT, the Coordinator checks the
+prepared request against its Worker and execution grant, saves the canonical
+seal, then opens and reserves the window before entering dispatch. It
+consumes that reservation once, records Dispatch and rechecks the original
+selection before sending. A logical terminal report can arrive before Native
+releases the output. Only the separate physical drain notification supplies
+the joined report for Complete or Cancel. A lost mutation reply is resolved
+from the original saved request. It cannot authorize another send.
 
 The V17 Rust MetaServer adds an execution-scoped TaskWindow runtime through the
 typed TaskWindow RPC service on the production mTLS user listener. Window ownership

@@ -50,7 +50,7 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
                     FOR EACH ROW EXECUTE FUNCTION audit_stream_ddl_write()
                     """);
         }
-        var streaming = new StreamingBootstrap(source);
+        var streaming = CoordinatorCdcTestDriver.streamingBootstrap(source);
 
         streaming.getDdlExecutor().create(createStatement(), TENANT, "creator");
 
@@ -72,8 +72,8 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
     @Test
     void anotherCoordinatorCanFenceAndResumeTheSameCheckpoint() throws Exception {
         var source = SharedPostgresContainer.migratedDataSource("stream_ddl_authority");
-        var owner = new StreamingBootstrap(source);
-        var ddlCoordinator = new StreamingBootstrap(source);
+        var owner = CoordinatorCdcTestDriver.streamingBootstrap(source);
+        var ddlCoordinator = CoordinatorCdcTestDriver.streamingBootstrap(source);
         var ddl = ddlCoordinator.getDdlExecutor();
         ddl.create(createStatement(), TENANT, "creator");
         var original = owner.stateStore().loadState(STREAM).orElseThrow();
@@ -116,7 +116,7 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
     @Test
     void reconnectRebuildsFromCommittedDefinitions() throws Exception {
         var source = SharedPostgresContainer.migratedDataSource("stream_feed_reconnect");
-        var ddl = new StreamingBootstrap(source).getDdlExecutor();
+        var ddl = CoordinatorCdcTestDriver.streamingBootstrap(source).getDdlExecutor();
         ddl.create(createStatement(), TENANT, "creator");
         String application = "cdc_feed_reconnect";
         try (var feed = startFeed(source, application)) {
@@ -146,7 +146,7 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
 
     static void verifyCommittedFeedWakeup(DataSource source) throws Exception {
         var jdbc = source.unwrap(PGSimpleDataSource.class);
-        var streaming = new StreamingBootstrap(source);
+        var streaming = CoordinatorCdcTestDriver.streamingBootstrap(source);
         var ddl = streaming.getDdlExecutor();
         var observed = new java.util.concurrent.LinkedBlockingQueue<Map<String,
                 org.pangrova.streaming.api.checkpoint.StreamState>>();
@@ -178,7 +178,7 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
 
     static void verifyFiniteIdleSweep(DataSource source) throws Exception {
         var jdbc = source.unwrap(PGSimpleDataSource.class);
-        var streaming = new StreamingBootstrap(source);
+        var streaming = CoordinatorCdcTestDriver.streamingBootstrap(source);
         var names = java.util.stream.IntStream.range(0, 9).mapToObj(index -> "orders_" + index).toList();
         for (String name : names) {
             streaming.getDdlExecutor().create(new CreateStreamStatement(Identifier.of(name), false, "kafka",

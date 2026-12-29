@@ -18,4 +18,5 @@ pub mod session;
 pub mod stage;
 pub mod subject;
 pub mod task;
+pub mod tenant;
 pub mod transport;

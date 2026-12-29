@@ -42,8 +42,8 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         return task.getTaskKind() == TaskKind.TASK_KIND_WRITE && writes.managedInserts().isPresent();
     }
 
-    ByteString issue(CoordinatorMetaRuntime runtime, SubmitTaskRequest request, TaskAdmissionSealRequest seal,
-            WorkerInfo worker) {
+    void reserve(CoordinatorMetaRuntime runtime, SubmitTaskRequest request, TaskAdmissionSealRequest seal,
+            WorkerInfo worker, org.pangrova.query.api.journal.TaskStateEvent event) {
         var limit = Instant.ofEpochMilli(Math.min(seal.getDeadlineEpochMs(), Instant.now().plusSeconds(5)
                 .toEpochMilli()));
         var workflow = MetaCallDeadline.start(limit, Duration.ofSeconds(5));
@@ -77,12 +77,14 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                 throw new IllegalStateException("Original task admission expired during selection");
             }
             var expiry = approvalExpiry(original, current, Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
-            windows.issue(runtime, recovery, source, seal, subject.getTenantId(), expiry, expires, workflow);
-            runtime.requireConfirmedReady(workflow);
-            if (!chosen.same(select(state, request, seal))) {
-                throw new IllegalStateException("Lost original task acceptance before send");
-            }
-            return approval;
+            var permit = new CoordinatorReadTaskWindows.Permit(approval, event, workflow, expires, () -> {
+                runtime.requireConfirmedReady(workflow);
+                if (!Instant.now().isBefore(expires) || states.apply(event.queryId()) != state
+                        || !chosen.same(select(state, request, seal))) {
+                    throw new IllegalStateException("Lost original task acceptance before send");
+                }
+            });
+            windows.reserve(runtime, recovery, source, seal, subject.getTenantId(), expiry, permit);
         } catch (IOException | GeneralSecurityException failure) {
             throw new IllegalStateException("Cannot prepare original Coordinator task approval", failure);
         }

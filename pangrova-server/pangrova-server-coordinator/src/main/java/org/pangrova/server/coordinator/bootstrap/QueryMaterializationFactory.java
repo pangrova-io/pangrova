@@ -4,7 +4,7 @@ import org.pangrova.protocol.catalog.IcebergOssGeneratedSourceQualification;
 
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 
-import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
+import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 
 import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
 
@@ -96,7 +96,8 @@ final class QueryMaterializationFactory {
         icebergOssGeneratedSource = java.util.Objects.requireNonNull(installed);
     }
 
-    GeneratedValueMaterializationCoordinator createGeneratedValue(CatalogRegistry catalog) {
+    GeneratedValueMaterializationCoordinator createGeneratedValue(CatalogRegistry catalog,
+            java.util.function.Supplier<WriteCommitJournal> authority) {
         IndexingBootstrap indexing = dependencies.moduleBootstrap() == null
                 ? null : dependencies.moduleBootstrap().getIndexingBootstrap();
         if (catalog == null || dependencies.metadataDataSource() == null
@@ -109,6 +110,7 @@ final class QueryMaterializationFactory {
                     + "reason=durable_commit_processor_unavailable");
             return null;
         }
+        var writes = Objects.requireNonNull(authority.get(), "Generated-value publication authority");
         var submissions = artifactStores.generatedSubmissions(dependencies.metadataDataSource());
         var service = new DurableGeneratedValueBuildService(
                 dependencies.artifactBuildStore(), submissions,
@@ -120,8 +122,7 @@ final class QueryMaterializationFactory {
                     dependencies.config().trainingDatasetSourceReadBytesPerTask());
         }
         var coordinator = new GeneratedValueMaterializationCoordinator(catalog, service,
-                dependencies.metadataDataSource(), new JdbcWriteCommitJournal(
-                        dependencies.metadataDataSource()), dependencies.jdbcStores().models(),
+                dependencies.metadataDataSource(), writes, dependencies.jdbcStores().models(),
                 new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
                 org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
                 CoordinatorTableWriteAuthority.create(), dependencies.synchronousGeneratedWrites()
