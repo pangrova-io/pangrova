@@ -4,9 +4,11 @@ import java.util.function.Consumer;
 
 import org.apache.arrow.flight.FlightProducer.ServerStreamListener;
 import org.apache.arrow.memory.ArrowBuf;
+import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.message.IpcOption;
+import org.pangrova.query.dispatch.StatementResult;
 
 /** Captures the batch passed to a test Flight listener while the caller holds its lease. */
 public final class CoordinatorResultTestAccess {
@@ -16,6 +18,15 @@ public final class CoordinatorResultTestAccess {
         var listener = new CapturingListener();
         stream.accept(listener);
         return listener.root;
+    }
+
+    /** Inspect the actual Flight batch while the writer still owns the Arrow allocation. */
+    public static void withControlResult(StatementResult result, Consumer<VectorSchemaRoot> check) {
+        try (var allocator = new RootAllocator(8L * 1024 * 1024);
+                var batch = new CoordinatorResultWriter(allocator)
+                        .buildBatch(result.rows(), result.columnNames(), result.columnTypes())) {
+            check.accept(streamedRoot(batch::streamTo));
+        }
     }
 
     private static final class CapturingListener implements ServerStreamListener {

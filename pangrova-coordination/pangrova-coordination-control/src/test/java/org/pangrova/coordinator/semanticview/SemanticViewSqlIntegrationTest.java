@@ -17,6 +17,8 @@
  */
 package org.pangrova.coordinator.semanticview;
 
+import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.BitVector;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -69,6 +71,7 @@ import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
+import static org.pangrova.coordinator.result.CoordinatorResultTestAccess.withControlResult;
 import static org.pangrova.coordinator.testinfra.CoordinatorRoleFixtures.mappedRoles;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -93,6 +96,39 @@ class SemanticViewSqlIntegrationTest {
                 new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
+    }
+
+    @Test
+    void showPreservesEmptyAndNullFirstArrowTypes() {
+        var completed = new AtomicReference<StatementResult>();
+        var dispatcher = dispatcher(fullAccess(), completed);
+        dispatch(dispatcher, "SHOW SEMANTIC VIEWS", "empty", session);
+        withControlResult(completed.get(), root -> {
+            assertThat(root.getRowCount()).isZero();
+            assertThat(root.getVector("version")).isInstanceOf(BigIntVector.class);
+            assertThat(root.getVector("active")).isInstanceOf(BitVector.class);
+            assertThat(root.getVector("active_version")).isInstanceOf(BigIntVector.class);
+            assertThat(root.getVector("publication_epoch")).isInstanceOf(BigIntVector.class);
+        });
+
+        long version = 9_007_199_254_740_993L;
+        dispatch(dispatcher, createSql(version, false, "gross_revenue"), "create", session);
+        dispatch(dispatcher, "SHOW SEMANTIC VIEWS", "unpublished", session);
+        var unpublished = completed.get().rows().get(0);
+        dispatch(dispatcher, "ALTER SEMANTIC VIEW revenue PUBLISH VERSION " + version, "publish", session);
+        dispatch(dispatcher, "SHOW SEMANTIC VIEWS", "published", session);
+        var published = completed.get();
+        var mixed = new StatementResult(List.of(unpublished, published.rows().get(0)),
+                published.columnNames(), null, published.category(), published.columnTypes());
+        withControlResult(mixed, root -> {
+            assertThat(root.getRowCount()).isEqualTo(2);
+            assertThat(root.getVector("active").getObject(0)).isEqualTo(false);
+            assertThat(root.getVector("active").getObject(1)).isEqualTo(true);
+            assertThat(root.getVector("active_version").isNull(0)).isTrue();
+            assertThat(root.getVector("active_version").getObject(1)).isEqualTo(version);
+            assertThat(root.getVector("publication_epoch").getObject(0)).isEqualTo(0L);
+            assertThat(root.getVector("publication_epoch").getObject(1)).isEqualTo(1L);
+        });
     }
 
     @Test

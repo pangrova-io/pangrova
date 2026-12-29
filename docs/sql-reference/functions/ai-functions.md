@@ -808,11 +808,15 @@ SHOW EMBEDDING MODELS;
 in one snapshot. If the directory exceeds this bound or the read budget,
 the command fails without returning a partial list.
 
+The result columns, in order, are `name`, `provider`, `endpoint`, `dimension`,
+`max_batch_size`, `version`, `deployment_version`, and `deployment_signature_sha256`.
+The dimension, batch size, and model version are INTEGER; the other columns are
+VARCHAR. An empty result has the same column types.
+
 **Example:**
 
 ```sql
 SHOW EMBEDDING MODELS;
--- Returns: model_name, provider, endpoint, dimension, max_batch_size, max_rps, version
 ```
 
 ---

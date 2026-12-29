@@ -451,8 +451,10 @@ publication. A missing version or a changed definition blocks publication.
 returns an error, so an empty listing means there are no stored versions
 in that schema.
 
-`SHOW SEMANTIC VIEWS` returns one row per stored version. Before publication,
-`active` is false, `active_version` is null and `publication_epoch` is 0.
+`SHOW SEMANTIC VIEWS` returns one row per stored version. The `version`,
+`active_version`, and `publication_epoch` columns are BIGINT; `active` is
+BOOLEAN. These types also apply to empty results. Before publication, `active`
+is false, `active_version` is null and `publication_epoch` is 0.
 Omit `EXPECTING EPOCH` for the first publication. It sets the epoch to 1, even if
 the first published version is 7. Every row for the view then reports the same
 `active_version` and `publication_epoch`. Only the active version has `active` set
