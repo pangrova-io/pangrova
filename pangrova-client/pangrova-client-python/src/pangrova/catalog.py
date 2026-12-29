@@ -102,6 +102,34 @@ class StorageProfileDescription(TypedDict):
     endpoint: str | None
 
 
+class SemanticViewStatus(TypedDict):
+    """Visible Semantic View version and publication status, retaining SQL nulls."""
+
+    catalog_name: str | None
+    schema_name: str | None
+    view_name: str | None
+    version: int | None
+    active: bool | None
+    active_version: int | None
+    publication_epoch: int | None
+    validation_state: str | None
+    owner: str | None
+    created_at: str | None
+
+
+class EmbeddingModelDescription(TypedDict):
+    """Visible embedding model descriptor from SHOW EMBEDDING MODELS."""
+
+    name: str | None
+    provider: str | None
+    endpoint: str | None
+    dimension: int | None
+    max_batch_size: int | None
+    version: int | None
+    deployment_version: str | None
+    deployment_signature_sha256: str | None
+
+
 # Exact ordered SQL metadata schemas, including the physical integer widths.
 # Keep Arrow optional until the cursor opens its result.
 INDEX_DESCRIPTOR_FIELDS = (
@@ -132,6 +160,17 @@ MATERIALIZATION_STATUS_FIELDS = (
     ("schedule_state", "string"), ("schedule_version", "int64"), ("target_lag", "string"),
     ("next_due_at", "string"), ("last_success_at", "string"), ("consecutive_failures", "int32"),
     ("created_at", "string"), ("updated_at", "string"),
+)
+
+SEMANTIC_VIEW_FIELDS = (
+    ("catalog_name", "string"), ("schema_name", "string"), ("view_name", "string"),
+    ("version", "int64"), ("active", "bool"), ("active_version", "int64"), ("publication_epoch", "int64"),
+    ("validation_state", "string"), ("owner", "string"), ("created_at", "string"),
+)
+EMBEDDING_MODEL_FIELDS = (
+    ("name", "string"), ("provider", "string"), ("endpoint", "string"),
+    ("dimension", "int32"), ("max_batch_size", "int32"), ("version", "int32"),
+    ("deployment_version", "string"), ("deployment_signature_sha256", "string"),
 )
 
 STORAGE_PROFILE_FIELDS = (

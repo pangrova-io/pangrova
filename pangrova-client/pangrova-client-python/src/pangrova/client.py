@@ -22,8 +22,10 @@ from ._flight import FlightBatchStream, DEFAULT_FLIGHT_MESSAGE_BYTES, MAXIMUM_FL
 from ._file_worker_http import FileWorkerHttp
 from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, ExtendedColumnDescription,
                       IndexStatus, MaterializationStatus, StorageProfileDescription,
+                      SemanticViewStatus, EmbeddingModelDescription,
                       DEFAULT_COLLECTION_LIMITS, MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES,
                       INDEX_DESCRIPTOR_FIELDS, INDEX_STATUS_FIELDS, MATERIALIZATION_STATUS_FIELDS, STORAGE_PROFILE_FIELDS,
+                      SEMANTIC_VIEW_FIELDS, EMBEDDING_MODEL_FIELDS,
                       collect, remaining, require_schema_bounds, sorted_unique)
 from ._http import RestTransport
 from ._arrow_ipc import require_ipc_output, write_ipc_batches
@@ -829,6 +831,29 @@ class Client:
     def list_storage_profiles(self, *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
                               timeout: float | None = None) -> list[StorageProfileDescription]:
         return collect(self.iter_storage_profiles(timeout=timeout), limits)
+
+    def iter_semantic_views(self, namespace: Sequence[str] | None = None, *,
+                            timeout: float | None = None) -> CatalogMetadataCursor[SemanticViewStatus]:
+        """Read visible Semantic View versions and publication status through the existing SQL listing."""
+        sql = "SHOW SEMANTIC VIEWS"
+        if namespace is not None:
+            if isinstance(namespace, (str, bytes)) or len(namespace) not in (1, 2):
+                raise ValueError("Semantic View metadata requires schema or catalog and schema")
+            sql += " FROM " + _qualified_name(namespace)
+        return self._metadata_cursor(sql, expected_fields=SEMANTIC_VIEW_FIELDS, timeout=timeout)
+
+    def list_semantic_views(self, namespace: Sequence[str] | None = None, *,
+                            limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                            timeout: float | None = None) -> list[SemanticViewStatus]:
+        return collect(self.iter_semantic_views(namespace, timeout=timeout), limits)
+
+    def iter_embedding_models(self, *, timeout: float | None = None) -> CatalogMetadataCursor[EmbeddingModelDescription]:
+        """Read the existing visible embedding model listing, with its exact public columns."""
+        return self._metadata_cursor("SHOW EMBEDDING MODELS", expected_fields=EMBEDDING_MODEL_FIELDS, timeout=timeout)
+
+    def list_embedding_models(self, *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                              timeout: float | None = None) -> list[EmbeddingModelDescription]:
+        return collect(self.iter_embedding_models(timeout=timeout), limits)
 
     def iter_materializations(self, *, timeout: float | None = None) -> CatalogMetadataCursor[MaterializationStatus]:
         """Stream the tenant-visible read-only status of materializations, including unpublished objects."""

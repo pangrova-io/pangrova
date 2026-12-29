@@ -433,7 +433,8 @@ Additional governed metadata methods: `describe_catalog`, `list_views`,
 `list_stages`, `describe_stage`, `list_volumes`, `describe_volume`,
 `list_table_controls`, `list_snapshots`, `list_data_files`, `list_manifests`,
 `list_partitions`, `list_indexes`, `list_indexes_with_status`, `list_branches`, `list_tags`,
-`list_materializations`, `list_streams` and `describe_stream`. Each stream description includes
+`list_materializations`, `list_semantic_views`, `list_embedding_models`, `list_streams`
+and `describe_stream`. Each stream description includes
 `target_kind` and `event_worker_capacity`. See the
 [capacity states](../../sql-reference/streaming.md#describe-stream)
 before interpreting a running stream's current placement limits.
@@ -451,6 +452,16 @@ coverage ratio, and SQL nulls for unknown or restricted measurements.
 unpublished objects, exact integer revisions and boolean publication status.
 A null is returned as `None`, never a fabricated zero or false. Both methods
 report the original query failure rather than substituting a different relation.
+
+Use `iter_semantic_views()` or `list_semantic_views()` to submit
+`SHOW SEMANTIC VIEWS`, or pass a one-component schema or two-component
+catalog/schema sequence to scope the existing listing. The ten columns
+retain exact BIGINT versions and publication epochs, BOOLEAN activity, and
+`None` for an unpublished active version. `iter_embedding_models()` or
+`list_embedding_models()` submit `SHOW EMBEDDING MODELS` with its eight
+public columns, including INTEGER dimension, batch size and version.
+Both methods validate the ordered SQL result types even when the result is
+empty; they do not modify models or view definitions.
 
 ```python
 import os
