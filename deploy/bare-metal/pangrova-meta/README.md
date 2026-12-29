@@ -16,24 +16,31 @@ JDBC or Java recovery-daemon service, secret or configuration key.
 | `provision.py` | Stages one voter input bundle into the canonical host layout, validates config/env/probes and installs templates |
 | `validate-deployment.py` | Fail-closed operator config, env, systemd unit and container path validator |
 
-Run validation and staging from a checkout of the exact release source commit:
+Run validation and staging from a checkout of the exact release source commit.
+On the actual host, run as root after initializing the service account and parent
+directories. Provisioning assigns the staged voter inputs and state directory to
+`pangrova-meta`, keeping credential files owner-only.
 
 ```bash
-python3 deploy/bare-metal/pangrova-meta/validate-deployment.py config \
-  --config /etc/pangrova-meta/root/config.json --expect-authority root --check-files
-python3 deploy/bare-metal/pangrova-meta/validate-deployment.py env \
-  --env /etc/pangrova-meta/root/meta-server.env --expect-authority root
-python3 deploy/bare-metal/pangrova-meta/validate-deployment.py unit \
-  --unit deploy/bare-metal/pangrova-meta/pangrova-meta@.service
+systemd-sysusers "$PWD/deploy/bare-metal/pangrova-meta/pangrova-meta.sysusers"
+systemd-tmpfiles --create "$PWD/deploy/bare-metal/pangrova-meta/pangrova-meta.tmpfiles"
+
 python3 deploy/bare-metal/pangrova-meta/provision.py stage \
-  --source-dir /path/to/voter-bundle --instance root --mode serve \
+  --source-dir /path/to/voter-bundle --instance root --mode fresh-root \
   --group-hex 726f6f74 --process-hex 726f6f742d70726f632d30 \
   --release-binary /path/to/verified/pangrova-meta/bin/meta-server \
+  --operator-signer-sha256-hex <64-hex-public-key-sha256> \
   --probe-tls-server-name meta-0.example.invalid \
   --probe-server-leaf-sha256-hex <64-hex-user-leaf-sha256> \
   --probe-directory-revision <committed-genesis-directory-revision> \
   --probe-owner-epoch <committed-owner-epoch> \
   --probe-authority-epoch <committed-authority-epoch>
+python3 deploy/bare-metal/pangrova-meta/validate-deployment.py config \
+  --config /etc/pangrova-meta/root/config.json --expect-authority root --check-files
+python3 deploy/bare-metal/pangrova-meta/validate-deployment.py env \
+  --env /etc/pangrova-meta/root/meta-server.env --expect-authority root
+python3 deploy/bare-metal/pangrova-meta/validate-deployment.py unit \
+  --unit /etc/systemd/system/pangrova-meta@.service
 ```
 
 Legacy PostgreSQL, ZooKeeper, etcd, JDBC and recovery-daemon keys or service URIs

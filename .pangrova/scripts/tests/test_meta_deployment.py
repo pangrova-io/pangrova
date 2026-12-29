@@ -11,6 +11,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -18,6 +21,9 @@ DEPLOY = ROOT / "deploy/bare-metal/pangrova-meta"
 SPEC = importlib.util.spec_from_file_location("meta_deployment", DEPLOY / "meta_deployment.py")
 deployment = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(deployment)
+PROVISION_SPEC = importlib.util.spec_from_file_location("meta_provision", DEPLOY / "provision.py")
+provision = importlib.util.module_from_spec(PROVISION_SPEC)
+PROVISION_SPEC.loader.exec_module(provision)
 SCHEMA = ROOT / "pangrova-metastore/pangrova-metastore-server/config/operator-config.schema.json"
 ROOT_EXAMPLE = SCHEMA.parent / "operator-config.example.json"
 REMOTE_EXAMPLE = SCHEMA.parent / "operator-config.remote.example.json"
@@ -252,6 +258,37 @@ class MetaDeploymentTest(unittest.TestCase):
         path = self.base / name
         path.write_text(text)
         return path
+
+    def test_live_host_stage_assigns_the_service_account_without_loosening_permissions(self):
+        bundle = self.base / "ownership-bundle"
+        binary = build_bundle(bundle, self.root_config(), profile="root")
+        host = self.base.resolve() / "ownership-host"
+        host.mkdir()
+        # Inject the live-host identity selection for an isolated host root.
+        # Call real chown with the executable's own IDs, requiring no privilege
+        # and never modifying the cloud computer's actual system directories.
+        uid, gid = os.geteuid(), os.getegid()
+        with patch.object(provision, "host_service_owner", return_value=(uid, gid)) as owner, \
+                patch.object(provision.os, "chown", wraps=os.chown) as chown, redirect_stdout(StringIO()):
+            status = provision.main([
+                "stage", "--source-dir", str(bundle), "--instance", "root", "--mode", "fresh-root",
+                "--group-hex", "726f6f74", "--process-hex", "726f6f742d70726f632d30",
+                "--host-root", str(host), "--release-binary", str(binary),
+                "--operator-signer-sha256-hex", "c" * 64,
+                "--probe-tls-server-name", "meta-0.example.invalid", "--probe-server-leaf-sha256-hex", "d" * 64,
+                "--probe-owner-epoch", "1", "--probe-directory-revision", "1", "--probe-authority-epoch", "1",
+            ])
+        self.assertEqual(status, 0)
+        owner.assert_called_once_with(host)
+        inputs = host / "etc/pangrova-meta/root"
+        state = host / "var/lib/pangrova-meta/root"
+        self.assertEqual({invocation.args for invocation in chown.call_args_list},
+                         {(path, uid, gid) for path in [inputs, state, *inputs.iterdir()]})
+        for path in inputs.iterdir():
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
+        for path in (state, inputs):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o750, path)
+        self.assertNotIn(host / "usr/local/bin/meta-server", {call.args[0] for call in chown.call_args_list})
 
     def test_root_voter_staging_layout_env_validation_and_missing_inputs(self):
         bundle = self.base / "root-bundle"

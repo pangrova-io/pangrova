@@ -107,7 +107,7 @@ pub(super) async fn exercise(
     let n = Box::pin(submit(sm, f, &ns)).await;
     receipt(n);
     let declaration = if let Some(stale) = generated {
-        use meta_protocol::managed::iceberg::{GeneratedColumns, ModelBinding};
+        use meta_protocol::managed::iceberg::{GeneratedColumns, PinnedModelRevision};
         let model = super::embedding::base_model(tenant);
         let mut register = ns.clone();
         register.operation_id = vec![47; 32];
@@ -134,7 +134,7 @@ pub(super) async fn exercise(
             },
             snapshot: None,
             declaration: [22; 32],
-            models: vec![ModelBinding {
+            models: vec![PinnedModelRevision {
                 name: model.name.clone(),
                 incarnation: model.incarnation,
                 version: model.version,

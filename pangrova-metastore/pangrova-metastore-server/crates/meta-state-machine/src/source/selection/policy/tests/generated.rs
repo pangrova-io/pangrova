@@ -8,7 +8,7 @@ use meta_protocol::{
     managed::iceberg::{
         GeneratedAppend, GeneratedColumns, IcebergCreatePermit, IcebergSnapshot,
         ManagedIcebergCatalogAction as Action, ManagedIcebergCatalogIntent as Intent,
-        ManagedIcebergNamespace, ModelBinding,
+        ManagedIcebergNamespace, PinnedModelRevision,
     },
     source::{
         acl::GeneratedWritePolicy,
@@ -89,7 +89,7 @@ fn original() -> ManagedIcebergTable {
         metadata: signed().metadata,
         snapshot: None,
         declaration: [6; 32],
-        models: vec![ModelBinding {
+        models: vec![PinnedModelRevision {
             name: model.name.clone(),
             incarnation: model.incarnation,
             version: model.version,

@@ -164,7 +164,7 @@ final class ManagedIcebergCatalogIntentCodecTest {
         var original = new WriteQualityRules.Original(owner, "04".repeat(32), scope, 2, 7, "06".repeat(32));
         var proof = new WriteQualityRules.Proof("09".repeat(32), 10, "0b".repeat(32), "0c".repeat(32));
         var permit = Optional.of(new WriteQualityRules.Permit(original, 8, Optional.of(proof)));
-        var model = new ManagedIcebergCatalogIntentCodec.ModelBinding("vec",
+        var model = new ManagedIcebergCatalogIntentCodec.PinnedModelRevision("vec",
                 UUID.fromString("06060606-0606-0606-0606-060606060606"), 4, 384, "09".repeat(32));
         var columns = new ManagedIcebergCatalogIntentCodec.GeneratedColumns("08".repeat(32), List.of(model));
         var head = new ManagedIcebergCatalogIntentCodec.GeneratedHead(columns,
@@ -193,7 +193,7 @@ final class ManagedIcebergCatalogIntentCodecTest {
     void generatedCreateBindsTheSameModelAndDeclarationAsRust() {
         var owner = new DdlOwner(new ExecutionAnchor("run", "coordinator", "process", 3,
                 Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), "03".repeat(32), 1);
-        var model = new ManagedIcebergCatalogIntentCodec.ModelBinding("vec",
+        var model = new ManagedIcebergCatalogIntentCodec.PinnedModelRevision("vec",
                 UUID.fromString("06060606-0606-0606-0606-060606060606"), 4, 384, "09".repeat(32));
         var generated = new ManagedIcebergCatalogIntentCodec.GeneratedColumns("08".repeat(32), List.of(model));
         var permit = new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, "04".repeat(32), 5,

@@ -208,14 +208,21 @@ copied binary from another worktree in place of the approved release artifact.
 Prepare a voter bundle directory containing `config.json`, every CA/certificate/key
 file referenced by the config with the exact installed basename, `probe-cert.pem` and
 `probe-key.pem` for root hosts, and the mode-specific bootstrap inputs. Then run the
-production provisioning script against the verified release binary:
+production provisioning script against the verified release binary. On the actual
+systemd host, run the following as root. Initialize the service account and parent
+directories first; staging assigns the private voter inputs and writable state to
+the same non-root account used by the unit, without widening file permissions.
 
 ```bash
-# Example root voter, ordinary serve (omit bootstrap arguments).
+systemd-sysusers "$PWD/deploy/bare-metal/pangrova-meta/pangrova-meta.sysusers"
+systemd-tmpfiles --create "$PWD/deploy/bare-metal/pangrova-meta/pangrova-meta.tmpfiles"
+
+# Example first installation of a root voter; use its issued bootstrap inputs.
 python3 deploy/bare-metal/pangrova-meta/provision.py stage \
-  --source-dir /path/to/root-voter-bundle --instance root --mode serve \
+  --source-dir /path/to/root-voter-bundle --instance root --mode fresh-root \
   --group-hex 726f6f74 --process-hex 726f6f742d70726f632d30 \
   --host-root / --release-binary /path/to/verified/pangrova-meta/bin/meta-server \
+  --operator-signer-sha256-hex <64-hex-public-key-sha256> \
   --probe-tls-server-name meta-0.example.invalid \
   --probe-server-leaf-sha256-hex <64-hex-user-listener-leaf-sha256> \
   --probe-directory-revision <committed-genesis-directory-revision> \
@@ -234,7 +241,10 @@ reject root probe flags instead of ignoring them. `provision.py` rejects legacy
 config, mismatched profile/mode, missing or malformed TLS/PEM files, non-owner-only
 private keys, wrong storage root, missing bootstrap/probe inputs, validates the whole
 bundle before writing and rolls back on failure, so validation failures write no
-partial host layout.
+partial host layout. After successful bootstrap, retain the installed layout and
+change the environment to `META_MODE=serve` with an empty `META_EXTRA_ARGS` for
+ordinary restarts. Do not stage over an existing voter or start `serve` on a new
+empty store.
 
 The staged service uses:
 

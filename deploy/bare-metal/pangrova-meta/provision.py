@@ -10,17 +10,21 @@ read-only readiness probe client certificate/key named `probe-cert.pem` and
 from __future__ import annotations
 
 import argparse
+import grp
 from importlib import import_module
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
+import stat
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 meta = import_module("meta_deployment")
 meta_release = meta.meta_release
+SERVICE_ACCOUNT = "pangrova-meta"
 
 
 def require(condition: bool, message: str) -> None:
@@ -129,6 +133,26 @@ def probe_values(config: dict, instance: str, source_dir: Path, args, target_dir
     }
 
 
+def host_service_owner(root: Path) -> tuple[int, int] | None:
+    """Real host installation must match the systemd unit's account."""
+    if root != Path("/"):
+        # Isolated release staging is not installation; keep the caller's IDs.
+        return None
+    require(os.geteuid() == 0, "real host installation must run as root")
+    try:
+        user = pwd.getpwnam(SERVICE_ACCOUNT)
+        gid = grp.getgrnam(SERVICE_ACCOUNT).gr_gid
+    except KeyError as error:
+        raise ValueError("initialize the MetaServer service account with systemd-sysusers first") from error
+    require(user.pw_uid != 0 and gid != 0 and user.pw_gid == gid, "unexpected MetaServer service account identity")
+    for path, uid in ((Path(meta.INPUT_ROOT), 0), (Path(meta.STATE_ROOT), user.pw_uid)):
+        meta.check_canonical_directory(path, "systemd-tmpfiles parent")
+        status = path.stat()
+        require((status.st_uid, status.st_gid, stat.S_IMODE(status.st_mode)) == (uid, gid, 0o750),
+                f"initialize the canonical MetaServer parent with systemd-tmpfiles: {path}")
+    return user.pw_uid, gid
+
+
 def stage(args) -> dict:
     instance = args.instance
     require(meta.INSTANCE_RE.fullmatch(instance) is not None, "invalid instance name")
@@ -155,6 +179,7 @@ def stage(args) -> dict:
     require(args.group_hex in group_ids, "--group-hex must name one configured local group")
     root = args.host_root.resolve()
     require(root.is_dir(), f"host root directory must exist: {root}")
+    service_owner = host_service_owner(root)
     target_dir = f"{input_root}"
     staged_input = root / input_root.lstrip("/")
     staged_storage = root / storage_root.lstrip("/")
@@ -280,6 +305,11 @@ def stage(args) -> dict:
             if install_file(templates / source_name, destination, mode_bit):
                 created_files.append(destination)
         meta.validate_systemd_unit((root / "etc/systemd/system/pangrova-meta@.service").read_text())
+        if service_owner is not None:
+            # Private inputs remain mode 0600 inside the unit's read-only
+            # mount, but the service account must be able to read them.
+            for path in [*staged_input.iterdir(), staged_input, staged_storage]:
+                os.chown(path, *service_owner)
     except BaseException:
         for path in reversed(created_files):
             try:

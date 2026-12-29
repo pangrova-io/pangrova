@@ -25,7 +25,7 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     private final UserIdentity user;
     private final CoordinatorMetaCatalogAuthority catalogs;
     private final Map<QualifiedTableName, Policy> selected = new HashMap<>();
-    private final Map<QualifiedTableName, MetaReadPolicyScopes.Binding> metadata;
+    private final Map<QualifiedTableName, MetaReadPolicyScopes.ScopedPolicyReader> metadata;
     private CoordinatorMetaCatalogAuthority.Access access;
 
     MetaTableReadAuthorization(UserIdentity user, CoordinatorMetaCatalogAuthority catalogs) {
@@ -33,7 +33,7 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     }
 
     MetaTableReadAuthorization(UserIdentity user, CoordinatorMetaCatalogAuthority catalogs,
-            Map<QualifiedTableName, MetaReadPolicyScopes.Binding> metadata) {
+            Map<QualifiedTableName, MetaReadPolicyScopes.ScopedPolicyReader> metadata) {
         this.metadata = Map.copyOf(metadata);
         this.user = user;
         this.catalogs = catalogs;
