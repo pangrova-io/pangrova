@@ -136,7 +136,7 @@ final class MetaMaterializationSession {
 
     private Observation directory() {
         requireCurrent();
-        var result = access.runtime().metadataReadScope().readList(
+        var result = access.runtime().metadataScope().readList(
                 MetadataListRequest.materializationPublications(MaterializationDeclaration.READ_SCHEMA, scope),
                 deadline, access.workflow());
         if (!(result instanceof Observation observed)) throw denied();

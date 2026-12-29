@@ -98,6 +98,18 @@ public final class SelectedMetaScope {
         return client.readPage(route, request, deadline, workflow);
     }
 
+    /** Submit one registered business command on the original selected scope. */
+    public <M, R, E extends Exception> M write(
+            MetadataWriteRequest<M, R, E> request, MetaCallDeadline workflow) throws E {
+        return client.write(route, request, workflow);
+    }
+
+    /** Confirm the original registered command without submitting it again. */
+    public <M, R, E extends Exception> R resolveWrite(
+            MetadataWriteRequest<M, R, E> request, Instant statusDeadline, MetaCallDeadline workflow) throws E {
+        return client.resolveWrite(route, request, statusDeadline, workflow);
+    }
+
     public SemanticViewAuthorityClient semanticViewAuthority() {
         return client.semanticViewAuthority(route);
     }

@@ -349,7 +349,7 @@ public final class QualityRuleAuthorityClient {
     }
 
     /** Submit once. Resolve any ambiguous result using the same original intent and deadline. */
-    public MutationResult mutate(Intent intent, Instant originalDeadline, MetaCallDeadline workflow) {
+    MutationResult mutate(Intent intent, Instant originalDeadline, MetaCallDeadline workflow) {
         requireChannel(intent);
         workflow.limit(originalDeadline);
         var request = QualityRuleIntentCodec.request(route, intent, originalDeadline);
@@ -363,7 +363,7 @@ public final class QualityRuleAuthorityClient {
     }
 
     /** Query the immutable original operation. A missing receipt cannot grant a second submission. */
-    public ResolutionResult resolve(Intent intent, Instant originalDeadline, Instant statusDeadline,
+    ResolutionResult resolve(Intent intent, Instant originalDeadline, Instant statusDeadline,
             MetaCallDeadline workflow) {
         requireChannel(intent);
         workflow.limit(statusDeadline);

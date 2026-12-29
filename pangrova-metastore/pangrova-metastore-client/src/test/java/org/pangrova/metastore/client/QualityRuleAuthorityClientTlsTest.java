@@ -15,6 +15,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.api.MetadataWriteSchema;
 import org.pangrova.metastore.client.QualityResultAuthorityClient.ReadResult;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Committed;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Create;
@@ -433,24 +434,29 @@ final class QualityRuleAuthorityClientTlsTest {
     @Test
     void resolveUsesOnlyTheOriginalRequestWhenAReplyIsLost() throws Exception {
         try (var fixture = new Fixture()) {
-            var api = fixture.api();
+            var selected = SelectedMetaScope.bind(fixture.client, MetaWireCodec.encodeRoute(ROUTE));
+            var schema = new MetadataWriteSchema("quality", "rule-definition", 1);
             var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10));
             var anchor = new ExecutionAnchor("quality", "coord", "inc", 3, CREATED, end.plusSeconds(30));
             var action = new Create("id", "id > 0", Severity.WARNING, Optional.empty(), Optional.empty());
             var foreign = new Intent(new DdlOwner(anchor, "19".repeat(32), 1), "21".repeat(32), SCOPE, action);
             assertEquals(Status.Code.PERMISSION_DENIED, assertThrows(StatusRuntimeException.class,
-                    () -> api.mutate(foreign, end, workflow(end))).getStatus().getCode());
+                    () -> selected.write(MetadataWriteRequest.qualityRuleDefinition(schema, foreign, end),
+                            workflow(end))).getStatus().getCode());
             var intent = new Intent(new DdlOwner(anchor, fixture.local, 1), "21".repeat(32), SCOPE, action);
-            var lost = assertThrows(StatusRuntimeException.class, () -> api.mutate(intent, end, workflow(end)));
+            var command = MetadataWriteRequest.qualityRuleDefinition(schema, intent, end);
+            assertEquals(schema, command.schema());
+            assertEquals(end, command.originalDeadline());
+            var lost = assertThrows(StatusRuntimeException.class, () -> selected.write(command, workflow(end)));
             assertEquals(Status.Code.UNAVAILABLE, lost.getStatus().getCode());
             var status = end.plusSeconds(1);
-            var original = api.resolve(intent, end, status, workflow(status));
+            var original = selected.resolveWrite(command, status, workflow(status));
             assertEquals(9, assertInstanceOf(Committed.class, original).receipt().getQualityRule().getRuleId());
             assertEquals(fixture.service.original, fixture.service.lookup.getOriginal());
             assertEquals(status, MetaWireCodec.decodeInstant(fixture.service.lookup.getStatusDeadline()));
             assertEquals(1, fixture.service.mutations.get());
             var drop = new Intent(intent.owner(), intent.acceptanceSha256(), SCOPE, new Drop("id", 9));
-            var result = api.mutate(drop, end, workflow(end));
+            var result = selected.write(MetadataWriteRequest.qualityRuleDefinition(schema, drop, end), workflow(end));
             assertEquals(10, assertInstanceOf(Committed.class, result).receipt().getAppliedRevision());
             assertEquals(2, fixture.service.mutations.get());
         }

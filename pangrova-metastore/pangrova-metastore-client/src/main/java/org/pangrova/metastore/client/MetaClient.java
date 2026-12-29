@@ -214,6 +214,17 @@ public final class MetaClient implements AutoCloseable {
         return Objects.requireNonNull(request).execute(this, route, deadline, workflow);
     }
 
+    <M, R, E extends Exception> M write(
+            MetaRoute route, MetadataWriteRequest<M, R, E> request, MetaCallDeadline workflow) throws E {
+        return Objects.requireNonNull(request).execute(this, route, workflow);
+    }
+
+    <M, R, E extends Exception> R resolveWrite(
+            MetaRoute route, MetadataWriteRequest<M, R, E> request, Instant statusDeadline,
+            MetaCallDeadline workflow) throws E {
+        return Objects.requireNonNull(request).resolve(this, route, statusDeadline, workflow);
+    }
+
     /** Bounded Semantic View observations on the selected source channel. */
     SemanticViewAuthorityClient semanticViewAuthority(MetaRoute route) {
         requireRoute(route);

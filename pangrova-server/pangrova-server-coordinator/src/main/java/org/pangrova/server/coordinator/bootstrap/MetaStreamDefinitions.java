@@ -59,7 +59,7 @@ final class MetaStreamDefinitions implements StreamStateStore {
         if (claim != null && !claim.equals(tenant)) throw denied();
         this.access = catalog.read(tenant, identity.principal());
         this.scope = new Scope(tenant, identity.principal(), access.revision());
-        this.metadata = access.runtime().metadataReadScope();
+        this.metadata = access.runtime().metadataScope();
         this.authority = metadata.streamDefinitions();
         this.deadline = List.of(access.deadline(), binding.admissionExpiry(), binding.owner().anchor().expiresAt())
                 .stream().min(Instant::compareTo).orElseThrow();

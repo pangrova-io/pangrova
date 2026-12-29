@@ -12,6 +12,7 @@ import org.pangrova.governance.runtime.quality.ManualQualityMeasurement;
 import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
 import org.pangrova.governance.api.quality.QualityExecutionIdentity;
 import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.MetadataWriteRequest;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Committed;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Create;
@@ -19,6 +20,7 @@ import org.pangrova.metastore.client.QualityRuleAuthorityClient.Intent;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Rule;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Scope;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Unavailable;
+import org.pangrova.metastore.client.SelectedMetaScope;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.parser.api.ast.statement.DataQualityStatement;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
@@ -77,7 +79,8 @@ final class MetaQualityRules {
         var catalog = access.catalog(target.catalog()).orElseThrow(() -> rejected(Reason.PERMISSION_DENIED));
         projection.requireCurrent(session.tenantId(), List.of(catalog));
         var principal = session.userIdentity().principal();
-        var rules = access.runtime().qualityRuleAuthority();
+        var metadata = access.runtime().metadataScope();
+        var rules = metadata.qualityRuleAuthority();
         var result = rules.resolveTable(session.tenantId(), principal, access.revision(), target.catalog(),
                 catalog.incarnationId(), catalog.revision(), target.schema(), target.table(),
                 access.deadline(), access.workflow());
@@ -85,7 +88,7 @@ final class MetaQualityRules {
         var table = (QualityRuleAuthorityClient.TableIdentity) result;
         var deadline = earlier(access.deadline(), table.expiresAt());
         access.requireLive();
-        return new Selection(table.scope(), catalog.revision(), access, rules, deadline);
+        return new Selection(table.scope(), catalog.revision(), access, metadata, rules, deadline);
     }
 
     private StatementResult create(DataQualityStatement.Create statement, StatementExecutionContext context) {
@@ -188,7 +191,7 @@ final class MetaQualityRules {
     }
 
     private record Selection(Scope scope, long revision, CoordinatorMetaCatalogAuthority.Access access,
-                             QualityRuleAuthorityClient client, Instant deadline) {
+                             SelectedMetaScope metadata, QualityRuleAuthorityClient client, Instant deadline) {
         DataQualityRule row(Rule rule) {
             return MetaQualityRules.row(scope, rule);
         }
@@ -243,16 +246,17 @@ final class MetaQualityRules {
             if (!binding.equals(MetaScheduledQualityRun.binding(context))) {
                 throw new AccessDeniedException("Quality rule admission changed");
             }
-            var result = submitOnce(client, intent, until, workflow);
+            var result = submitOnce(metadata, intent, until, workflow);
             access.requireLive();
             return result;
         }
     }
 
-    private static Committed submitOnce(QualityRuleAuthorityClient client, Intent intent,
+    private static Committed submitOnce(SelectedMetaScope metadata, Intent intent,
             Instant deadline, MetaCallDeadline workflow) {
+        var request = MetadataWriteRequest.qualityRuleDefinition(DataQualityRule.WRITE_SCHEMA, intent, deadline);
         try {
-            var result = client.mutate(intent, deadline, workflow);
+            var result = metadata.write(request, workflow);
             if (result instanceof Committed committed) return committed;
             var error = (Unavailable) result;
             if (error.reason() != Reason.UNAVAILABLE) throw rejected(error.reason());
@@ -261,7 +265,7 @@ final class MetaQualityRules {
             if (code != Status.Code.UNAVAILABLE && code != Status.Code.DEADLINE_EXCEEDED) throw failure;
         }
         workflow.requireLive();
-        var result = client.resolve(intent, deadline, deadline, workflow);
+        var result = metadata.resolveWrite(request, deadline, workflow);
         if (result instanceof Committed committed) return committed;
         throw rejected(result instanceof Unavailable error ? error.reason() : Reason.UNAVAILABLE);
     }

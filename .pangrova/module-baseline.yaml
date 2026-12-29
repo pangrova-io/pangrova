@@ -1632,9 +1632,11 @@ artifacts:
       - org.pangrova.governance.api.quality
     pomDependencies:
       pangrova-common: compile
+      pangrova-metastore-api: compile
     imports:
       main:
         - pangrova-common
+        - pangrova-metastore-api
       test:
         - pangrova-common
     exportedPackages:

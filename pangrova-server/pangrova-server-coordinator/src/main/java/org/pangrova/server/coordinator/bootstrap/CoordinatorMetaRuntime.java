@@ -593,7 +593,7 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                 .map(writer -> sourceRoute.on(writer).qualityResultAuthority());
     }
 
-    synchronized SelectedMetaScope metadataReadScope() {
+    synchronized SelectedMetaScope metadataScope() {
         requireLive();
         return sourceRoute.on(client);
     }

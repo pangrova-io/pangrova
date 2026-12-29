@@ -397,7 +397,7 @@ artifacts:
     moduleName: org.pangrova.governance.api
     packageRoots: [org.pangrova.governance.api]
     exports: [org.pangrova.governance.api]
-    allowedImports: [pangrova-common]
+    allowedImports: [pangrova-common, pangrova-metastore-api]
     forbiddenImports: [pangrova-governance-runtime, pangrova-governance-lineage-log, pangrova-governance-lineage-openlineage, pangrova-coordination-control, pangrova-worker, pangrova-planner]
     providers: {}
 

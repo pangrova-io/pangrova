@@ -49,7 +49,7 @@ final class MetaSemanticViewStore implements SemanticViewStore {
         if (context.queryId().isBlank() || !context.queryId().equals(session.queryId())) {
             throw new AccessDeniedException("Semantic View statement differs from the selected query");
         }
-        metadata = selected.access().runtime().metadataReadScope();
+        metadata = selected.access().runtime().metadataScope();
         client = metadata.semanticViewAuthority();
     }
 

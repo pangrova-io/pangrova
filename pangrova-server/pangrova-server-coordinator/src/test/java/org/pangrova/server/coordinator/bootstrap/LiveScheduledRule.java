@@ -7,9 +7,11 @@ import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
+import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.metastore.client.CoordinatorMembershipSession;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.MetaClient;
+import org.pangrova.metastore.client.MetadataWriteRequest;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalState;
@@ -47,7 +49,7 @@ public final class LiveScheduledRule {
     private final MetaExecutionAnchorStore anchors;
     private final MetaQueryJournalPublisher journal;
     private final MetaQueryJournalPublisher.Authorities authorities;
-    private final QualityRuleAuthorityClient rules;
+    private final SelectedMetaScope metadata;
     private final MetaSqlSessionStore sessions;
 
     public LiveScheduledRule(SelectedMetaScope registry, SelectedMetaScope catalog, SelectedMetaScope execution,
@@ -80,7 +82,9 @@ public final class LiveScheduledRule {
                 execution.on(provider).queryJournalAuthority());
         journal = new MetaQueryJournalPublisher(authorities, location, access, LIMIT);
         sessions = new MetaSqlSessionStore(authorities.issuer(), query -> Optional.empty());
-        rules = catalog.qualityRuleAuthority();
+        // Preserve the original constructor-time route check.
+        catalog.qualityRuleAuthority();
+        metadata = catalog;
     }
 
     public long mutate(QualityRuleAuthorityClient.Scope scope, QualityRuleAuthorityClient.Action action,
@@ -140,7 +144,8 @@ public final class LiveScheduledRule {
         workflow.limit(end);
         CoordinatorMetaSqlSessionAdmission.attestQualityRule(admission, authorities.issuer(), intent, end, workflow);
         requireCurrent.run();
-        var result = rules.mutate(intent, end, workflow);
+        var writeRequest = MetadataWriteRequest.qualityRuleDefinition(DataQualityRule.WRITE_SCHEMA, intent, end);
+        var result = metadata.write(writeRequest, workflow);
         var committed = assertInstanceOf(QualityRuleAuthorityClient.Committed.class, result, result::toString);
         var finished = Instant.now();
         var audit = new MetaQueryAudit(statement, 0, null, null, null, null,

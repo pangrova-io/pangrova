@@ -33,7 +33,7 @@ record MetaRetainedEventSource(CoordinatorMetaCatalogAuthority catalog, MetaSour
             throw new AccessDeniedException("Event history requires the current tenant");
         }
         var scope = new Scope(session.tenantId(), identity.principal(), access.revision());
-        var metadata = access.runtime().metadataReadScope();
+        var metadata = access.runtime().metadataScope();
         var definitions = metadata.streamDefinitions();
         try {
             var result = observe(() -> {
@@ -67,7 +67,7 @@ record MetaRetainedEventSource(CoordinatorMetaCatalogAuthority catalog, MetaSour
             throw new AccessDeniedException("Event history requires the current tenant");
         }
         var scope = new Scope(session.tenantId(), identity.principal(), access.revision());
-        var metadata = access.runtime().metadataReadScope();
+        var metadata = access.runtime().metadataScope();
         var definitions = metadata.streamDefinitions();
         try {
             access.requireLive();

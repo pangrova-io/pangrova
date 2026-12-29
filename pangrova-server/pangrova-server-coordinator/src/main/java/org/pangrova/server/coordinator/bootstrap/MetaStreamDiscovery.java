@@ -95,7 +95,7 @@ final class MetaStreamDiscovery implements AutoCloseable {
             var workflow = MetaCallDeadline.start(deadline, BUDGET);
             runtime.requireConfirmedReady(workflow);
             var holder = runtime.currentProcessFence();
-            var page = runtime.metadataReadScope().readPage(
+            var page = runtime.metadataScope().readPage(
                     MetadataPageRequest.runningStreams(StreamState.RUNNING_PAGE_SCHEMA,
                             holder, term.getAsLong(), scan.cursor()),
                     deadline, workflow);
@@ -122,7 +122,7 @@ final class MetaStreamDiscovery implements AutoCloseable {
             }
         };
         requireCurrent.run();
-        var metadata = runtime.metadataReadScope();
+        var metadata = runtime.metadataScope();
         var authority = metadata.streamDefinitions();
         var selection = metadata.readList(
                 MetadataListRequest.streamDefinitions(StreamState.READ_SCHEMA, row.scope(), Optional.of(row.name())),
