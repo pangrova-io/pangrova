@@ -1,8 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
 import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
-import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
-import org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority;
 
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 
@@ -59,7 +57,6 @@ import org.pangrova.parser.api.ast.SetSessionStatement;
 import org.pangrova.coordinator.query.execution.dispatch.task.SetSessionTask;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.security.api.authorization.AccessControl;
-import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.shuffle.api.coordinator.ShuffleCoordinatorSession;
 import org.pangrova.observability.api.tracing.TracingProvider;
@@ -160,6 +157,7 @@ final class QueryExecutionBootstrap {
             materializationKernels;
 
     private final QueryFileServices fileServices;
+    private final Optional<org.pangrova.persistence.file.api.copy.CopySourceReadAdmissions> copySourceReads;
 
     // This internal composition root binds the exact optional execution owners.
     @SuppressWarnings("checkstyle:ParameterNumber")
@@ -181,9 +179,9 @@ final class QueryExecutionBootstrap {
                          org.pangrova.shuffle.api.ShuffleExecutionOwnerResolver shuffleOwnerResolver,
                          javax.sql.DataSource metadataDataSource,
                          org.pangrova.security.audit.AuditEventEmitter auditEmitter,
-                         CurrentModelAuthority modelAuthority,
                          org.pangrova.query.api.session.SqlSessionStore sqlSessions,
-                         QueryFileServices fileServices) {
+                         QueryFileServices fileServices,
+                         Optional<org.pangrova.persistence.file.api.copy.CopySourceReadAdmissions> copySourceReads) {
         this.config = config;
         this.tracingProvider = tracingProvider;
         this.accessControl = accessControl;
@@ -195,15 +193,11 @@ final class QueryExecutionBootstrap {
         this.metadataDataSource = metadataDataSource;
         this.sqlSessions = sqlSessions;
         this.fileServices = fileServices;
+        this.copySourceReads = java.util.Objects.requireNonNull(copySourceReads);
         this.writeCommitTracker = writeCommitTracker;
         this.generatedValueMaterialization = generatedValueMaterialization;
-        var catalogs = metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry();
-        this.writeAuthoritySupplier = catalogs == null || metadataDataSource == null ? null
-                : org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
-                        .writeAuthoritySupplier(catalogs, metadataDataSource, generatedValueMaterialization,
-                                modelAuthority,
-                                new PostgresDeferredTenantAuthority(),
-                                AuthorizationTransactionGate::lockPublication, CoordinatorTableWriteAuthority.create());
+        this.writeAuthoritySupplier = generatedValueMaterialization == null
+                ? null : generatedValueMaterialization::writeAuthority;
         this.featureViewServiceFactory = featureViewServiceFactory;
         this.trainingDatasetServiceFactory = trainingDatasetServiceFactory;
         this.embeddingModelRegistry = embeddingModelRegistry;
@@ -268,11 +262,12 @@ final class QueryExecutionBootstrap {
         if (metaTaskSelectionEmitter != null) {
             rtd.setMetaTaskSelectionEmitter(metaTaskSelectionEmitter);
         }
-        if (metadataDataSource != null && accessControl != null && coordinationService != null) {
-            rtd.setCopySourceBinder(new CopySourceTaskBinder(
-                    CoordinatorJdbcStores.copySourceReads(metadataDataSource, accessControl),
-                    coordinationService::requireExecutionAnchor));
-        }
+        copySourceReads.ifPresent(admissions -> {
+            if (accessControl == null || coordinationService == null) {
+                throw new IllegalStateException("COPY source reads require guarded execution ownership");
+            }
+            rtd.setCopySourceBinder(new CopySourceTaskBinder(admissions, coordinationService::requireExecutionAnchor));
+        });
         this.remoteTaskDispatcher = rtd;
         shuffleSession = CoordinatorShuffleProviders.open(config, shuffleOwnerResolver);
         var security = new org.pangrova.coordinator.query.execution.SecurityContextBundle(

@@ -403,16 +403,17 @@ final class MetaQueryJournalPublisher {
     /** A current tenant grant and exact provider redemption precede every retained profile object read. */
     Optional<QueryAuditRecord> profileHistory(String queryId, QueryAccess access) {
         return terminalEvidence(queryId, access).map(row ->
-                row.audit().record(queryId, row.owner(), row.state() == QueryState.FINISHED));
+                row.audit().record(row.owner().tenant(), row.event()));
     }
 
     /** Project the same authenticated event and immutable owner as the profile, without exposing its SQL. */
     Optional<OwnedFact> lineageHistory(String queryId, QueryAccess access) {
         return terminalEvidence(queryId, access).flatMap(row ->
-                row.audit().terminalLineage(queryId, row.owner(), row.state()));
+                row.audit().terminalLineage(queryId, row.owner(), row.event().finalState()));
     }
 
-    private record TerminalEvidence(SourceIssuerIntentCodec.Owner owner, QueryState state, MetaQueryAudit audit) {}
+    private record TerminalEvidence(SourceIssuerIntentCodec.Owner owner,
+            org.pangrova.query.api.event.QueryCompletedEvent event, MetaQueryAudit audit) {}
 
     private Optional<TerminalEvidence> terminalEvidence(String queryId, QueryAccess access) {
         access.requireCurrent();
@@ -436,7 +437,7 @@ final class MetaQueryJournalPublisher {
                     issuer, provider, actor, workflow, accepted -> {
                         var row = terminalEvidence(accepted, actor, selected, access).orElseThrow();
                         var id = accepted.record().owner().queryId();
-                        row.audit().terminalLineage(id, row.owner(), row.state()).ifPresent(matches::add);
+                        row.audit().terminalLineage(id, row.owner(), row.event().finalState()).ifPresent(matches::add);
                     });
             authorities.tenants().resolve(caller.principal(), caller.tenantId(),
                     OptionalLong.of(selected.active().authorizationRevision()), deadline, workflow);
@@ -465,7 +466,10 @@ final class MetaQueryJournalPublisher {
                 () -> new QueryRejectedException("Query evidence exceeded the retained frame budget"));
         access.requireCurrent();
         frames.requireLive(workflow);
-        return Optional.of(new TerminalEvidence(record.subject(), recordedState(record), audit));
+        var event = audit.completed(record.owner().queryId(), record.subject(), recordedState(record),
+                record.accepted().timestampMillis(), record.terminal().orElseThrow().timestampMillis(),
+                terminal.outcome());
+        return Optional.of(new TerminalEvidence(record.subject(), event, audit));
     }
 
     private QueryJournalAuthorityClient.VerifiedAcceptedFrame redeem(VerifiedAcceptance accepted,

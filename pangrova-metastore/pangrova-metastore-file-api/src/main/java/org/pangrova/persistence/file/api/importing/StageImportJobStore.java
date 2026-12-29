@@ -24,6 +24,9 @@ import java.util.UUID;
 /** Durable public Stage import intent and immutable per-path discovery checkpoint. */
 @Experimental
 public interface StageImportJobStore {
+    /** Expires only unsealed, undispatched drafts. No file deletion or publication may be issued. */
+    int expireUnsealedIntakes(int limit);
+
     /** Submit once, or return only an identical previously accepted intent. */
     Job submit(Submission submission, UserIdentity identity);
     /** Resolve only the submitting tenant and principal; callers revalidate current access. */

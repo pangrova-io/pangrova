@@ -282,21 +282,12 @@ the statement publishes its control-plane result. Synchronous callers await the
 same completion. Cancellation and the existing deadline settle the owned
 execution and leave physical cleanup with the task and query owners.
 
-If a Paimon write is fenced before catalog publication begins, the abort
-registers a staging cleanup obligation on the original journal fingerprint.
-The abort proves that the output can never become visible. The existing
-Worker and Coordinator exit check records the exact execution token that
-proves staging has stopped. Local retirement can record the same proof from
-its completed drain. The proof and staged object receipts survive execution
-retirement together. The same transaction makes observed staging eligible
-for a separate cleanup lease. Query retirement can return its task, Shuffle,
-and tenant resources after the handoff. File release has its own completion
-record for the exact fingerprint. Coordinators subscribe before discovering
-pending work, then claim by committed notification or lease deadline. An
-empty queue does not require periodic database queries. A Coordinator that
-cannot access the original namespace defers its own claim while giving peers
-immediate eligibility. After interruption, another claim can start when the
-lease expires, including after retirement of the execution anchor.
+The MetaServer SQL host does not start a PostgreSQL staging listener. An
+unconfirmed Paimon publication retains its original staging evidence until
+an authorized recovery owner verifies the publication barrier, the execution
+token and physical exit of every writer. Query retirement alone never permits
+file removal. Remote Shuffle requires a dedicated cleanup authority at startup.
+Without one the Coordinator rejects that role before opening dispatch.
 
 For observed SDK files in the same Linux local storage namespace, the cleanup
 holder verifies identity before unlinking.
@@ -416,11 +407,19 @@ catalog handle before admitting the read. The checks bracket both snapshot bindi
 and split enumeration. A physical identity mismatch still follows the table
 control quarantine path.
 
-`QueryBootstrap` creates the published-artifact reader and obtains the generated-value
-reader from `QueryMaterializationFactory`. It passes both readers explicitly into
-Query/DAG construction. Dispatch borrows the readers independently of whether index
-pruning is enabled. Storage connections, current authorization, transaction fencing
-and publication facts retain their existing owners.
+A generation role supplies the job, stage, exchange, multipart, submission and
+publication stores as one unit. The Coordinator shares the stage store between
+dispatch and Worker reports and uses the same publication source for generated
+reads and training exports. Readers are passed into Query and DAG construction
+independently of index pruning.
+
+The generated-value owner checks the protected read policies, tenant, write
+privileges, declaration and model contracts before allocating output. The SQL
+dispatcher uses that owner's decision. The names in the approved model versions
+must match the declaration exactly. A missing, duplicated or substituted version
+prevents the receipt from being issued. The default MetaServer SQL host does
+not supply a Generation role. A release requiring one fails at startup until
+its owner is installed. Managed table INSERT retains its own original approval.
 
 The Coordinator owns `StageSplitSource` and the stage binder. Their inputs include
 live Planner and session types. Published generation binding resolves resource
@@ -433,10 +432,11 @@ from DDL command handling.
 
 SQL session defaults are not authentication sessions or tenant-wide preferences.
 An explicitly opened client session has a server-issued UUID, authenticated
-tenant/principal scope, finite database-clock lifetime, and a monotonic revision.
-V184 places the head and immutable revisions in the existing PostgreSQL query
-persistence domain. A revision records the exact accepted `SET` query ID and
-assignment; the head advance and receipt commit atomically. A competing
+tenant/principal scope, a lifetime measured by the MetaServer command clock
+and a monotonic revision. MetaServer's source authority owns the head and
+immutable revisions. A revision records the exact accepted `SET` query ID and
+assignment. The state machine commits the head advance and receipt atomically.
+A competing
 assignment against the same revision fails; a retry with the same query ID and
 assignment returns the original revision, even after a later assignment or
 closure. No closed identity is reopened.
@@ -453,13 +453,12 @@ properties are `catalog`, `schema`, `timezone`, and `locale`. Generic or
 authority-bearing request properties are not persisted. `SET` is a distinct
 session operation, not catalog DDL or a cluster-wide cache invalidation.
 
-The query composition root creates one PostgreSQL session authority only when
-metadata, authenticated tenant resolution, signed peer routing and the durable
-statement process owner are present. It shares that authority across exact
-query admission, the SET metadata task and the HTTP lifecycle resource.
-New active heads are serialized under tenant quota locks; exact open replay
-and immutable assignment receipts do not consume capacity. A bounded logical
-replay deadline retains historical identity markers rather than reissuing keys.
+The SQL host requires an authenticated tenant, signed peer routing, a durable
+statement process owner and the selected MetaServer membership. Query admission,
+the SET task and the HTTP lifecycle resource share the same session authority.
+MetaServer checks issuer enrollment and tenant membership when applying a
+command. The tenant roster limits active sessions. An exact replay does not
+open another session. Source record and receipt storage have separate limits.
 
 Local integration executes real HTTP and Coordinator Arrow Flight SET results
 with two signed, authenticated Coordinators and durable execution retirement.

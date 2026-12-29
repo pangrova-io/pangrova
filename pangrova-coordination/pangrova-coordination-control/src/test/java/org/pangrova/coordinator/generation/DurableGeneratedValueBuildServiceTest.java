@@ -15,6 +15,8 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.ai.embedding.DurableGeneratedValueBuildService;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
+import org.pangrova.coordinator.ai.embedding.GeneratedWriteAuthorityFixture;
+import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueCleanupRecoveryFixture;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.persistence.generation.api.enums.SnapshotPinState;
@@ -444,11 +446,10 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
             var columns = sql.startsWith("SELECT \"title\"") ? List.of("title") : List.of("body");
             return GeneratedProtectedInputFixtures.compiled(columns, fields, columns);
         }));
-        var coordinator = new GeneratedValueMaterializationCoordinator(registry, buildService, db, journal,
-                ModelAuthorityFixtures.models(),
-                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
-                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
-                TableWriteAuthorityFixture.create());
+        var coordinator = new GeneratedValueMaterializationCoordinator(
+                registry, buildService, journal,
+                new GeneratedWriteAuthorityFixture(db, ModelAuthorityFixtures.models(),
+                        TableWriteAuthorityFixture.create()), SynchronousGeneratedWritePolicy.unavailable());
         coordinator.bindCommitSubscription("lake"::equals);
         String fingerprint = GeneratedAuthorityTestFixtures.recordCommit(journal, scope);
         String later = GeneratedAuthorityTestFixtures.recordCommit(journal, scope, "second-generated-write");
@@ -774,11 +775,10 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
     private static void verifyOwnedBackfillSql(javax.sql.DataSource db, FixedCatalogRegistry registry,
             DurableGeneratedValueBuildService service, JdbcWriteCommitJournal journal) {
         grantGeneratedMaintenance(db);
-        var owner = new GeneratedValueMaterializationCoordinator(registry, service, db, journal,
-                ModelAuthorityFixtures.models(),
-                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
-                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
-                TableWriteAuthorityFixture.create());
+        var owner = new GeneratedValueMaterializationCoordinator(
+                registry, service, journal,
+                new GeneratedWriteAuthorityFixture(db, ModelAuthorityFixtures.models(),
+                        TableWriteAuthorityFixture.create()), SynchronousGeneratedWritePolicy.unavailable());
         var access = new DynamicRbacAccessControl(new JdbcGrantStore(db), new JdbcRoleStore(db),
                 new RowLevelSecurityFilter(new JdbcRowPolicyStore(db)),
                 new ColumnMaskingProcessor(new JdbcColumnMaskStore(db)));
@@ -854,10 +854,9 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 new InventoryWorkerSelector(worker(true)),
                 "file:///warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         var coordinator = new GeneratedValueMaterializationCoordinator(
-                new FixedCatalogRegistry(catalogHandle), service, dataSource, writeJournal,
-                        ModelAuthorityFixtures.models(),
-                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
-                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create());
+                new FixedCatalogRegistry(catalogHandle), service, writeJournal,
+                new GeneratedWriteAuthorityFixture(dataSource, ModelAuthorityFixtures.models(),
+                        TableWriteAuthorityFixture.create()), SynchronousGeneratedWritePolicy.unavailable());
         coordinator.bindCommitSubscription("lake"::equals);
         bindCompiler(service);
 
@@ -910,10 +909,9 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 new InventoryWorkerSelector(worker(true)), "file:///warehouse/system",
                 new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         var coordinator = new GeneratedValueMaterializationCoordinator(
-                new FixedCatalogRegistry(catalogHandle), service, dataSource, writeJournal,
-                        ModelAuthorityFixtures.models(),
-                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
-                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create());
+                new FixedCatalogRegistry(catalogHandle), service, writeJournal,
+                new GeneratedWriteAuthorityFixture(dataSource, ModelAuthorityFixtures.models(),
+                        TableWriteAuthorityFixture.create()), SynchronousGeneratedWritePolicy.unavailable());
         coordinator.bindCommitSubscription("lake"::equals);
         var compilations = new AtomicInteger();
         service.bindSourceCompiler(selectedCompiler((sql, actor) -> {
@@ -945,10 +943,10 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 store, submissions, splitPlanner, selector,
                 "file:///warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         var registry = new FixedCatalogRegistry(catalogHandle);
-        var coordinator = new GeneratedValueMaterializationCoordinator(registry, service, dataSource, writeJournal,
-                ModelAuthorityFixtures.models(),
-                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
-                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create());
+        var coordinator = new GeneratedValueMaterializationCoordinator(
+                registry, service, writeJournal,
+                new GeneratedWriteAuthorityFixture(dataSource, ModelAuthorityFixtures.models(),
+                        TableWriteAuthorityFixture.create()), SynchronousGeneratedWritePolicy.unavailable());
         coordinator.bindCommitSubscription("lake"::equals);
         AtomicInteger dispatches = new AtomicInteger();
         var factory = new PlanExecutionFactory(new PlanExecutionFactoryContext(
@@ -1006,10 +1004,9 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 new InventoryWorkerSelector(worker(true)),
                 "file:///warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         var coordinator = new GeneratedValueMaterializationCoordinator(
-                new FixedCatalogRegistry(catalogHandle), service, dataSource, writeJournal,
-                        ModelAuthorityFixtures.models(),
-                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
-                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create());
+                new FixedCatalogRegistry(catalogHandle), service, writeJournal,
+                new GeneratedWriteAuthorityFixture(dataSource, ModelAuthorityFixtures.models(),
+                        TableWriteAuthorityFixture.create()), SynchronousGeneratedWritePolicy.unavailable());
         coordinator.bindCommitSubscription("lake"::equals);
         GeneratedColumnSet sync = definitions().toBuilder()
                 .setDefinitions(0, definitions().getDefinitions(0).toBuilder()
@@ -1028,10 +1025,9 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 new InventoryWorkerSelector(worker(true)),
                 "file:///warehouse/system", new FixedCatalogRegistry(catalogHandle), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         var coordinator = new GeneratedValueMaterializationCoordinator(
-                new FixedCatalogRegistry(catalogHandle), service, dataSource, writeJournal,
-                        ModelAuthorityFixtures.models(),
-                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
-                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create());
+                new FixedCatalogRegistry(catalogHandle), service, writeJournal,
+                new GeneratedWriteAuthorityFixture(dataSource, ModelAuthorityFixtures.models(),
+                        TableWriteAuthorityFixture.create()), SynchronousGeneratedWritePolicy.unavailable());
 
         assertThatThrownBy(() -> coordinator.requireWriteAdmission(
                 TABLE, definitions(), null, "MERGE"))

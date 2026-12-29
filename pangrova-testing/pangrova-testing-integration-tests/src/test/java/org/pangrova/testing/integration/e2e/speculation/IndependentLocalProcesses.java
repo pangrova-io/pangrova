@@ -2624,20 +2624,15 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return Files.readString(coordinator.log()).contains(marker);
     }
 
-    boolean hasAttributedQueryAudit(String queryId) throws java.sql.SQLException {
-        try (var connection = security.dataSource().getConnection();
-             var statement = connection.prepareStatement(
-                     "SELECT user_id, tenant_id FROM query_audit_records WHERE query_id = ?")) {
-            statement.setString(1, queryId);
-            try (var result = statement.executeQuery()) {
-                if (!result.next()) {
-                    return false;
-                }
-                return ProcessSecurityAuthority.USER.equals(result.getString("user_id"))
-                        && ProcessSecurityAuthority.TENANT.equals(result.getString("tenant_id"));
-            }
+    /** The authenticated profile route requires both the active tenant and the exact submitting principal. */
+    boolean hasAttributedQueryAudit(String queryId) {
+        try (var client = coordinatorClientBuilder().build()) {
+            var profile = client.queryDiagnostics().profile(queryId,
+                    org.pangrova.client.http.enums.QueryProfileSource.DURABLE_HISTORY);
+            return queryId.equals(profile.queryId());
         }
     }
+
     Path retainDiagnostics() {
         preserveDiagnostics = true;
         return workspace;

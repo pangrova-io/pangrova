@@ -646,6 +646,15 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             acquireAdmissionHealthProbe(sm);
             incrementCounter(querySubmitCounter);
             lifecycleMetrics.observeRunningStart(sm);
+            if (qualityParent != null && ownership.anchor() != null) {
+                var child = ownership.anchor();
+                boolean sameOwner = qualityParent.ownerId().equals(child.ownerId())
+                        && qualityParent.ownerIncarnation().equals(child.ownerIncarnation());
+                LOG.info("event=quality_read_admitted parentId={} childId={} sameOwner={} "
+                                + "localActive={} tenantLimit={}",
+                        qualityParent.executionId(), child.executionId(), sameOwner,
+                        queries.tenantUsage(tenantId).concurrentQueries(), tenant.maxConcurrentQueries());
+            }
             LOG.info("event=query_submitted queryId={}", queryId);
             auditBridge.emitAuditSubmitted(queryId, sm.getSql(), enriched, sm);
         } catch (RuntimeException | Error failure) {

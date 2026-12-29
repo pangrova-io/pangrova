@@ -162,9 +162,25 @@ public final class LiveQualityTable {
     }
 
     public TableMetadata verify() throws IOException {
+        return original(5);
+    }
+
+    public TableMetadata verifyWrite(boolean committed) throws IOException {
+        var metadata = original(committed ? 9 : 6);
+        if (!committed) {
+            var staged = bucket.versions().stream()
+                    .filter(it -> originals.values().stream().noneMatch(row -> row.revision().equals(it))).toList();
+            assertEquals(1, staged.size());
+            String key = staged.get(0).objectKey();
+            assertTrue(key.startsWith(bucket.location().baseKey() + "/data/") && key.endsWith(".parquet"));
+        }
+        return metadata;
+    }
+
+    private TableMetadata original(int expected) throws IOException {
         assertEquals(5, originals.size());
         var inventory = bucket.versions();
-        assertEquals(originals.size(), inventory.size());
+        assertEquals(expected, inventory.size());
         Map<String, ExactObjectRevision> retained = new LinkedHashMap<>();
         for (var entry : originals.entrySet()) {
             var original = entry.getValue();
@@ -202,6 +218,25 @@ public final class LiveQualityTable {
             System.out.println("PASS exact Iceberg table=" + table.uuid() + " snapshot=" + snapshotId
                     + " metadataSha256=" + originals.get(current).sha256() + " objects=5 rows=5 failed=2");
             return table;
+        }
+    }
+
+    public void verifyAppend(String next) throws IOException {
+        var retained = new LinkedHashMap<String, ExactObjectRevision>();
+        for (var version : bucket.versions()) {
+            String uri = "s3://" + bucket.location().profile().bucket() + "/" + version.objectKey();
+            assertFalse(retained.containsKey(uri));
+            retained.put(uri, version);
+        }
+        assertEquals(9, retained.size());
+        try (var exact = IcebergRetainedFileIO.open(tableRoot(), bucket.location(), bucket.newProvider(),
+                retained, 64 * 1024, 16)) {
+            var after = TableMetadataParser.read(exact, next);
+            var snapshot = after.currentSnapshot();
+            assertEquals(snapshotId, snapshot.parentId().longValue());
+            assertEquals(2, snapshot.sequenceNumber());
+            assertEquals("6", snapshot.summary().get("total-records"));
+            assertEquals("1", snapshot.summary().get("added-records"));
         }
     }
 

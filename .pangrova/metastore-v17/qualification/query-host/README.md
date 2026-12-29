@@ -206,3 +206,15 @@ It must discover the SQL rule, run it on its UTC timer and drain the original
 execution before shutdown. Check the accepted occurrence, Worker output and
 immutable result across restart before deleting the rule. Allow time for a
 discovery pass and the next minute boundary.
+
+Use `--quality-write-warning` and `--quality-write-error` separately with the
+same Native Worker and versioned object stores. Both perform COUNT, CREATE
+and an INSERT against five real rows with two violations. The warning case
+withholds the confirmed head change and its first status reply. Recovery
+must prove exactly one publication, the two original journal frames and an
+Iceberg snapshot with six rows. The error case requires a failed execution,
+no publication frames, no head change and no committed receipt. One staged
+Parquet object remains outside the snapshot for independent reclamation.
+Both modes read one authorized measurement before and after restart. The
+fixture reads the private object separately and checks its exact key, owner,
+rule definition, source snapshot and counts.

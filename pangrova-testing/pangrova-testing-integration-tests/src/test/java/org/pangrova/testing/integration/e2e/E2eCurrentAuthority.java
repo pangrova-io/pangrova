@@ -7,6 +7,8 @@ import org.pangrova.testing.integration.control.ai.ModelAuthorityFixtures;
 import org.pangrova.coordinator.ai.embedding.DurableGeneratedValueBuildService;
 import org.pangrova.ai.control.embedding.EmbeddingModelRegistry;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
+import org.pangrova.coordinator.ai.embedding.GeneratedWriteAuthorityFixture;
+import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.scheduler.placement.DefaultWorkerSelector;
 import org.pangrova.scheduler.api.resource.SpillBudget;
@@ -135,10 +137,10 @@ final class E2eCurrentAuthority {
                 services.accessControl());
         var builds = new DurableGeneratedValueBuildService(services.builds(), submissions,
                 new SnapshotGenerationSplitPlanner(services.catalogs()), selector, services.artifactUri(), services.catalogs(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
-        return new GeneratedValueMaterializationCoordinator(services.catalogs(), builds,
-                services.dataSource(), services.journal(), ModelAuthorityFixtures.models(),
-                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
-                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create());
+        return new GeneratedValueMaterializationCoordinator(
+                services.catalogs(), builds, services.journal(),
+                new GeneratedWriteAuthorityFixture(services.dataSource(), ModelAuthorityFixtures.models(),
+                        TableWriteAuthorityFixture.create()), SynchronousGeneratedWritePolicy.unavailable());
     }
 
     private static JdbcRoleStore roles(DataSource dataSource) {

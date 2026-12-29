@@ -7,7 +7,6 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -262,19 +261,11 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
             assertThat(source.currentSnapshot().snapshotId()).isEqualTo(before);
         }
         check(processes, rejected, "spec_catalog.default." + name, tableId, localId, 4, 1);
-        try (var connection = processes.metadataDataSource().getConnection();
-                var query = connection.prepareStatement("""
-                        SELECT (SELECT count(*) FROM write_commit_journal WHERE query_id=?),
-                               (SELECT count(*) FROM write_commit_receipts WHERE query_id=?)
-                        """)) {
-            query.setString(1, rejected);
-            query.setString(2, rejected);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getInt(1)).as("no publication intent").isZero();
-                assertThat(rows.getInt(2)).as("no durable receipt").isZero();
-            }
-        }
+        // The isolated Meta qualification reads the terminal journal and the two publication
+        // frame selectors directly. The ordinary SQL user sees only its own drained failure.
+        var terminal = processes.status(rejected);
+        assertThat(terminal.state()).isEqualTo("FAILED");
+        assertThat(terminal.resultEndpoint()).isNull();
         return rejected;
     }
 
@@ -359,22 +350,19 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
     }
 
     private static void verifyAdmission(IndependentLocalProcesses processes) throws Exception {
-        var tenants = new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(
-                processes.metadataDataSource());
-        var tenant = tenants.getTenant(ProcessSecurityAuthority.TENANT).orElseThrow();
-        assertThat(tenant.quota().maxConcurrentQueries()).isOne();
         String name = "quality_slot_" + UUID.randomUUID().toString().replace("-", "");
         String table = "spec_catalog.default." + name;
         processes.command("CREATE TABLE " + table + " (id BIGINT)", ResultProtocol.GRPC_TLS);
         processes.command("INSERT INTO " + table + " VALUES (7),(-1)", ResultProtocol.GRPC_TLS);
-        observeReadAdmissions(processes);
         String manual;
+        UUID tableId;
         long ruleId;
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             try (var rule = sql.executeQuery("CREATE DATA QUALITY RULE positive ON " + table
                     + " CHECK (id > 0) SEVERITY WARNING")) {
                 assertThat(rule.next()).isTrue();
                 ruleId = rule.getLong("rule_id");
+                tableId = UUID.fromString(rule.getString("table_id"));
             }
             try (var results = sql.executeQuery("RUN DATA QUALITY CHECK ON " + table)) {
                 assertThat(results.next()).isTrue();
@@ -387,24 +375,27 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
             manual = sql.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
                     .lastAcceptedSubmission().orElseThrow().queryId();
         }
-        awaitRetirement(processes);
+        awaitRetirement(processes, manual);
         var write = processes.command("INSERT INTO " + table + " VALUES (8)", ResultProtocol.GRPC_TLS);
-        awaitRetirement(processes);
-        try (var connection = processes.metadataDataSource().getConnection();
-                var query = connection.prepareStatement("""
-                        SELECT parent_id, count(DISTINCT child_id), min(active_count), max(active_count),
-                               bool_and(exact_owner) FROM quality_admissions GROUP BY parent_id
-                        """); var rows = query.executeQuery()) {
-            List<String> parents = new ArrayList<>();
-            while (rows.next()) {
-                parents.add(rows.getString(1));
-                assertThat(rows.getInt(2)).as("distinct counts and samples").isEqualTo(2);
-                assertThat(rows.getInt(3)).isOne();
-                assertThat(rows.getInt(4)).isOne();
-                assertThat(rows.getBoolean(5)).isTrue();
+        awaitRetirement(processes, write.queryId());
+        var measured = ProcessQualityMeasurements.read(processes, write.queryId(), table, tableId, ruleId);
+        assertThat(measured.totalRows()).isEqualTo(2);
+        assertThat(measured.failedRows()).isOne();
+        assertScope(processes, write.queryId(), ruleId, "COMMITTED_ONLY", 2, 1);
+        var children = new java.util.HashSet<String>();
+        var log = processes.coordinatorLog();
+        for (var parent : List.of(manual, write.queryId())) {
+            String prefix = "event=quality_read_admitted parentId=" + parent + " childId=";
+            var admissions = log.lines().filter(line -> line.contains(prefix)).toList();
+            assertThat(admissions).as("count and sample share a single durable grant").hasSize(2);
+            for (var line : admissions) {
+                var id = line.substring(line.indexOf(prefix) + prefix.length()).split(" ", 2)[0];
+                assertThat(id).isNotBlank().isNotIn(manual, write.queryId());
+                assertThat(children.add(id)).isTrue();
+                assertThat(line).contains("sameOwner=true localActive=1 tenantLimit=1");
             }
-            assertThat(parents).containsExactlyInAnyOrder(manual, write.queryId());
         }
+        assertThat(children).hasSize(4);
         try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
             var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
             var snapshot = source.currentSnapshot();
@@ -421,31 +412,8 @@ class IndependentQualityAdmissionE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void awaitRetirement(IndependentLocalProcesses processes) {
+    private static void awaitRetirement(IndependentLocalProcesses processes, String queryId) {
         org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30))
-                .untilAsserted(() -> assertThat(processes.activeTenantReservations()).isZero());
-    }
-
-    private static void observeReadAdmissions(IndependentLocalProcesses processes) throws Exception {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement()) {
-            statement.execute("""
-                    CREATE TABLE quality_admissions(parent_id text, child_id text, active_count int, exact_owner boolean);
-                    CREATE FUNCTION observe_quality_reader() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN
-                        INSERT INTO quality_admissions
-                        SELECT a.execution_id, NEW.execution_id, s.active_count,
-                               a.fencing_token=NEW.quality_parent_token AND a.owner_id=NEW.owner_id
-                               AND a.owner_incarnation=NEW.owner_incarnation AND q.execution_bound
-                        FROM execution_anchor a JOIN tenant_concurrency_queries q ON q.query_id=a.execution_id
-                        JOIN tenant_concurrency_slots s USING (tenant_id)
-                        WHERE a.execution_id=NEW.quality_parent_id;
-                        RETURN NEW;
-                    END;
-                    $$;
-                    CREATE TRIGGER observe_quality_reader AFTER INSERT ON execution_anchor
-                    FOR EACH ROW WHEN (NEW.quality_parent_id IS NOT NULL) EXECUTE FUNCTION observe_quality_reader()
-                    """);
-        }
+                .untilAsserted(() -> assertThat(processes.status(queryId).drained()).isTrue());
     }
 }

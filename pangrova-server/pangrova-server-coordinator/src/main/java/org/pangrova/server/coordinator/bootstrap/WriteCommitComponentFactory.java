@@ -1,11 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
-import org.pangrova.coordinator.query.task.DefaultWriteCommitReconciler;
 import org.pangrova.coordinator.query.task.write.WriteCommitFencer;
-import org.pangrova.metadata.catalog.registry.CatalogRegistry;
-import org.pangrova.metadata.api.exception.CatalogNotFoundException;
-import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 
 /** Binds SQL commits to the accepted Meta query and its live execution anchor. */
 final class WriteCommitComponentFactory {
@@ -16,18 +12,6 @@ final class WriteCommitComponentFactory {
     }
 
     private WriteCommitComponentFactory() {
-    }
-
-    static boolean reclaimObservedStaging(CatalogRegistry catalog,
-            org.pangrova.persistence.query.api.commit.WriteCommitEntry entry) {
-        if (catalog == null) return false;
-        try {
-            var handle = catalog.getCatalog(entry.catalogName());
-            return handle instanceof ConnectorCatalogHandle connector
-                    && DefaultWriteCommitReconciler.reclaimObservedStaging(entry, connector);
-        } catch (CatalogNotFoundException removed) {
-            return false;
-        }
     }
 
     /**

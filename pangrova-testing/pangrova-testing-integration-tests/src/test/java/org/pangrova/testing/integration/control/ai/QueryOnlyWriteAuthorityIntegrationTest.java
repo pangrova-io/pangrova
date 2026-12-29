@@ -25,6 +25,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
+import org.pangrova.coordinator.ai.embedding.GeneratedWriteAuthorityFixture;
 import org.pangrova.query.api.write.WriteAuthorityResolver;
 import org.pangrova.query.api.write.WriteAuthorityRequest;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
@@ -117,10 +118,9 @@ class QueryOnlyWriteAuthorityIntegrationTest extends ContainerTestBase {
         catalogs.register(new CatalogDescriptor(TABLE.catalog(), CatalogType.CONNECTOR, "iceberg",
                 CatalogState.ACTIVE, Map.of("warehouse", warehouse.toString()), "", Set.of(TENANT)));
         metadata = catalogs.getCatalog(TABLE.catalog()).getMetadata(SESSION);
-        authority = GeneratedValueMaterializationCoordinator.writeAuthoritySupplier(
-                catalogs, dataSource, null, ModelAuthorityFixtures.models(),
-                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
-                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create());
+        authority = GeneratedValueMaterializationCoordinator.writeAuthoritySupplier(catalogs,
+                new GeneratedWriteAuthorityFixture(dataSource, ModelAuthorityFixtures.models(),
+                        TableWriteAuthorityFixture.create()));
     }
 
     @AfterEach

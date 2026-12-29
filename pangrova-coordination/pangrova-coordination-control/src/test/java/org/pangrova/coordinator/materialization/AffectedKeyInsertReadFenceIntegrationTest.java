@@ -94,6 +94,7 @@ import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.metadata.DistributedWritePublicationMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
+import org.pangrova.coordinator.ai.embedding.GeneratedWriteAuthorityFixture;
 import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.materialization.api.domain.CommandId;
@@ -126,8 +127,6 @@ import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
-import org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority;
-import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.query.api.write.WriteAuthorityRequest;
 import org.pangrova.query.api.write.WriteAuthorityResolver;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
@@ -739,11 +738,11 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
     }
 
     static WriteAuthorityResolver authorityResolver(Fixture fixture) {
-        return GeneratedValueMaterializationCoordinator.writeAuthoritySupplier(fixture.registry(), fixture.db(), null,
-                new JdbcCurrentModelAuthority(), new PostgresDeferredTenantAuthority(),
-                AuthorizationTransactionGate::lockPublication, (connection, principal, scope) -> {
-                    throw new AssertionError("Reserved internal generation never uses the ordinary external-table gate");
-                });
+        return GeneratedValueMaterializationCoordinator.writeAuthoritySupplier(fixture.registry(),
+                new GeneratedWriteAuthorityFixture(fixture.db(), new JdbcCurrentModelAuthority(),
+                        (connection, principal, scope) -> {
+                            throw new AssertionError("Reserved internal generation cannot use the external-table gate");
+                        }));
     }
 
     static WriteCommitEntry intent(Reserved reserved, Allocation allocated, List<byte[]> fragments) {

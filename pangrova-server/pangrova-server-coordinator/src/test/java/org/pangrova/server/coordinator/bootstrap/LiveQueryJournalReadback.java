@@ -19,6 +19,7 @@ import org.pangrova.metastore.client.QueryJournalIntentCodec;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.EventFields;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalFields;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalState;
+import org.pangrova.metastore.client.QueryJournalWrite;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
@@ -43,6 +44,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -161,6 +163,54 @@ public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContex
         assertEquals(versions, objects.versions());
         if (countQuery.isPresent()) verifyDataset(source, reader, storage, objects, countQuery.orElseThrow());
         return new Journal(record, frame.observation().getPrimaryRevision(), policy);
+    }
+
+    /** Read by the original execution ID both before and after restart, never by a new write. */
+    public static Optional<QueryJournalWrite> verifyWrite(SourceIssuerAuthorityClient source,
+            QueryJournalAuthorityClient reader, QueryJournalAuthorityClient provider,
+            LiveMetaQueryHost.Routes routes, String execution) throws Exception {
+        var deadline = MetaCallDeadline.absoluteAfter(CALL);
+        var workflow = MetaCallDeadline.start(deadline, CALL);
+        var actor = provider.currentProviderActor(deadline, workflow);
+        var history = reader.readQueryHistory(source, SUBJECT, execution, source.currentIssuerActor(deadline, workflow),
+                provider, actor, deadline, workflow);
+        var accepted = assertInstanceOf(VerifiedAcceptance.class, history);
+        assertEquals(SUBJECT, accepted.record().subject());
+        assertEquals(execution, accepted.record().owner().queryId());
+        assertEquals(Optional.of(true), accepted.executionRetired(workflow));
+        var frames = assertInstanceOf(VerifiedAcceptedFrame.class,
+                provider.redeemAcceptedFrame(accepted, actor, deadline, workflow));
+        assertEquals(accepted.record(), frames.record());
+        var disposition = accepted.record().terminal().orElseThrow().state();
+        var receipt = accepted.committedWrite(workflow);
+        var originals = frames.committedWriteOriginals(workflow);
+        if (routes.write() == LiveMetaQueryHost.QualityWrite.ERROR) {
+            assertEquals(TerminalState.FAILED.tag(), disposition);
+            assertThat(receipt).isEmpty();
+            assertThat(originals).isEmpty();
+            assertThat(frames.observation().hasWriteFrames()).isFalse();
+            return Optional.empty();
+        }
+        assertEquals(LiveMetaQueryHost.QualityWrite.WARNING, routes.write());
+        assertEquals(TerminalState.FINISHED.tag(), disposition);
+        assertThat(receipt).isPresent();
+        var exact = originals.orElseThrow();
+        try (var accessor = routes.newProvider().get()) {
+            var transfer = new MetaQueryJournalTransfer(provider, provider, call -> call.requireLive(),
+                    call -> call.requireLive(), routes.location(), accessor, CALL);
+            Runnable current = () -> provider.requireProviderActor(actor, workflow);
+            var redo = transfer.readWrite(frames, exact.redo(), workflow, current);
+            var proposal = transfer.readWrite(frames, exact.proposal(), workflow, current);
+            MetaWriteFrame.requireOriginals(frames.record(), exact, redo, proposal);
+            redo[redo.length - 1] ^= 1;
+            assertThatThrownBy(() -> MetaWriteFrame.requireOriginals(frames.record(), exact, redo, proposal))
+                    .isInstanceOf(IllegalArgumentException.class);
+            redo[redo.length - 1] ^= 1;
+            proposal[proposal.length - 1] ^= 1;
+            assertThatThrownBy(() -> MetaWriteFrame.requireOriginals(frames.record(), exact, redo, proposal))
+                    .isInstanceOf(io.grpc.StatusRuntimeException.class).hasMessageContaining("DATA_LOSS");
+        }
+        return receipt;
     }
 
     private void verifyDataset(SourceIssuerAuthorityClient source, QueryJournalAuthorityClient reader,

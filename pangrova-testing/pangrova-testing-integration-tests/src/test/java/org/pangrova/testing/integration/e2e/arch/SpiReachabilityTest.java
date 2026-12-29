@@ -18,7 +18,6 @@ import java.util.Map;
 import java.util.UUID;
 import org.pangrova.batch.api.block.Block;
 import org.pangrova.governance.runtime.lineage.LineageQueryEventListener;
-import org.pangrova.persistence.query.postgresql.event.JdbcQueryEventListener;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.event.QueryCompletedEvent;
 import org.pangrova.query.api.event.QueryCreatedEvent;
@@ -210,7 +209,7 @@ class SpiReachabilityTest {
         assertThat(implementsSpiInterface(new ClassFileImporter().importClasses(ExternalBlock.class)
                 .get(ExternalBlock.class))).isTrue();
         assertThat(independentLibraryImplementations).containsExactlyInAnyOrder(
-                JdbcQueryEventListener.class.getName(), LineageQueryEventListener.class.getName(),
+                LineageQueryEventListener.class.getName(),
                 "org.pangrova.persistence.catalog.postgresql.projection.PostgresSchemaProjectionRepository",
                 InMemoryWatermarkStore.class.getName(), JdbcWatermarkPositionStore.class.getName(),
                 JdbcCdcCommitStateStore.class.getName());
@@ -246,23 +245,18 @@ class SpiReachabilityTest {
     private abstract static class ExternalBlock implements Block {}
 
     @Test
-    void explicitQueryObserversConsumePublishedEvents() throws java.sql.SQLException {
-        var source = MigratedPostgres.create();
+    void explicitQueryObserversConsumePublishedEvents() {
         var events = new CopyOnWriteArrayList<LineageEvent>();
         var id = UUID.randomUUID().toString();
         var terminal = new QueryCompletedEvent(id, "SELECT 1", "alice", QueryState.FINISHED,
                 10, 15, new QueryStatistics(5L, 3L, 1L, 8L), java.util.Optional.empty());
-        try (var audit = new JdbcQueryEventListener(source);
-             var emitter = new LineageEventEmitter(new LineageBackend() {
+        try (var emitter = new LineageEventEmitter(new LineageBackend() {
                  public void send(LineageEvent event) { events.add(event); }
                  public void close() {}
              })) {
-            var observers = QueryEventDispatcher.of(audit, new LineageQueryEventListener(emitter));
+            var observers = QueryEventDispatcher.of(new LineageQueryEventListener(emitter));
             observers.fireQueryCreated(new QueryCreatedEvent(id, "SELECT 1", "alice", 10));
             observers.fireQueryCompleted(terminal);
-        }
-        try (var reopened = new JdbcQueryEventListener(source)) {
-            assertThat(reopened.findByQueryId(id)).contains(terminal);
         }
         assertThat(events).extracting(LineageEvent::eventType)
                 .containsExactly(LineageEventType.START, LineageEventType.COMPLETE);

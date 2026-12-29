@@ -19,6 +19,7 @@ import org.pangrova.filesystem.s3.object.VersionedTestBucket;
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost;
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.JournalStorage;
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.Routes;
+import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.QualityWrite;
 import org.pangrova.server.coordinator.bootstrap.LiveQueryJournalReadback;
 import org.pangrova.server.worker.bootstrap.LiveWorkerMembership;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -42,7 +43,13 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         boolean loss = unresolved || args.length == 2 && args[1].equals("--native-worker-lost-replies");
         var fault = loss ? LostTaskWindowReplies.install(unresolved) : null;
         boolean scheduled = args.length == 2 && args[1].equals("--scheduled-quality");
-        boolean qualityWorker = scheduled || args.length == 2 && args[1].equals("--quality-worker");
+        var write = switch (args.length == 2 ? args[1] : "") {
+            case "--quality-write-warning" -> QualityWrite.WARNING;
+            case "--quality-write-error" -> QualityWrite.ERROR;
+            default -> QualityWrite.NONE;
+        };
+        if (write.enabled()) LostWriteReplies.install();
+        boolean qualityWorker = write.enabled() || scheduled || args.length == 2 && args[1].equals("--quality-worker");
         boolean remote = loss || qualityWorker || args.length == 2 && args[1].equals("--native-worker");
         boolean alter = args.length == 2 && args[1].equals("--catalog-alter");
         boolean quality = qualityWorker || args.length == 2 && args[1].equals("--quality");
@@ -61,12 +68,12 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var storage = new JournalStorage(location, bucket::versions, bucket::readExact);
             var routes = new Routes(location, bucket::newProvider, VersionedTestBucket::unusedProvider,
                     Optional.ofNullable(frames).map(VersionedTestBucket::location),
-                    Optional.ofNullable(catalog).map(VersionedTestBucket::location), quality);
+                    Optional.ofNullable(catalog).map(VersionedTestBucket::location), quality, write);
             var qualityTable = Optional.ofNullable(warehouse).map(LiveQualityTable::new);
             var schedule = quality ? Optional.of(new LiveCatalogSeed.Schedule(bucket, scheduled ? Optional.empty() : Optional.ofNullable(frames))) : Optional.<LiveCatalogSeed.Schedule>empty();
             Optional<LiveQueryHostScenario.CatalogSeed> seed =
                     Optional.ofNullable(catalog).map(seedBucket -> new LiveCatalogSeed(
-                            seedBucket, alter, qualityTable, schedule, quality && !remote));
+                            seedBucket, alter, qualityTable, schedule, quality && !remote, write));
             var worker = new LiveWorkerMembership();
             var process = remote ? new LiveWorkerProcess(qualityWorker) : null;
             var scenario = new LiveQueryHostScenario<Journals>(
@@ -86,6 +93,11 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 assertEquals(0, refusal.getSuppressed().length);
             } else {
                 RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario));
+            }
+            if (write.enabled()) {
+                LiveWriteEvidence.verify(Path.of(args[0]), frames, qualityTable.orElseThrow(), write);
+                System.out.println("PASS " + write + " exact write originals and authenticated restart");
+                return;
             }
             if (quality) {
                 var metadata = qualityTable.orElseThrow().verify();
@@ -245,10 +257,24 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 : LiveMetaQueryHost.verify(configuration(deployment, routes), storage,
                         process.coordinatorPort(), process.internalKey(), unresolved, process::verify);
         return new LiveQueryHostScenario.Publication<>(published.identity(), observation -> {
-            schedule.ifPresent(value -> value.observe(originalDeployment, observation, published.journal().versions()));
+            if (!routes.write().enabled()) {
+                schedule.ifPresent(value -> value.observe(originalDeployment, observation, published.journal().versions()));
+            }
             var source = observation.issuer().sourceIssuerAuthority(observation.source());
             var reader = observation.issuer().queryJournalAuthority(observation.execution());
             var provider = observation.provider().queryJournalAuthority(observation.execution());
+            if (routes.write().enabled()) {
+                var directory = originalDeployment.directory();
+                String id = Files.readString(directory.resolve("insert-query"));
+                var proof = LiveQueryJournalReadback.verifyWrite(source, reader, provider, routes, id);
+                LostWriteReplies.verify(routes.write(), proof);
+                if (proof.isPresent()) {
+                    var path = directory.resolve("exact-fingerprint");
+                    var fingerprint = proof.orElseThrow().commitFingerprint();
+                    if (Files.exists(path)) assertEquals(Files.readString(path), fingerprint);
+                    else Files.writeString(path, fingerprint);
+                }
+            }
             published.requireClosed(source);
             var show = published.journal().verify(source, reader, provider,
                     observation.enrollment(), storage);
@@ -263,7 +289,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             assertEquals(published.journal().terminal().eventId(), terminal.eventId());
             var missing = terminal.reference().revision();
             var original = published.journal().versions();
-            var extra = schedule.map(LiveCatalogSeed.Schedule::versions).orElseGet(java.util.List::of);
+            var extra = schedule.filter(ignored -> !routes.write().enabled()).map(LiveCatalogSeed.Schedule::versions).orElseGet(java.util.List::of);
             var all = bucket.versions();
             assertEquals(original, all.stream().filter(item -> !extra.contains(item)).toList());
             assertEquals(original.size() + extra.size(), all.size());
@@ -271,7 +297,9 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             boolean semantic = routes.semantic();
             // SHOW and SET always publish two pairs. The third is ALTER, a Native read or the no-capacity failure.
             int expected = 6;
-            assertEquals(routes.quality() ? (process == null ? 22 : scheduled ? 22 : 24) : semantic ? 16 : expected, original.size());
+            int total = routes.write().enabled() ? 4 + 2 * routes.write().journalPairs()
+                    : routes.quality() ? (process == null ? 22 : scheduled ? 22 : 24) : semantic ? 16 : expected;
+            assertEquals(total, original.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {
                 assertEquals(all, bucket.versions());
@@ -280,7 +308,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             });
             if (semantic || routes.quality()) {
                 org.assertj.core.api.Assertions.assertThat(bucket.versions())
-                        .containsAll(remaining).hasSize(remaining.size() + (routes.quality() ? 6 : 2));
+                        .containsAll(remaining).hasSize(remaining.size() + (routes.write().enabled() ? 4 : routes.quality() ? 6 : 2));
             } else {
                 assertEquals(remaining, bucket.versions());
             }

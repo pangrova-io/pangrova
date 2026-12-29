@@ -31,11 +31,60 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
     private static final String SHOW = "SHOW DATA QUALITY RULES ON lake.sales.orders";
     private static final String DROP = "DROP DATA QUALITY RULE positive ON lake.sales.orders";
 
+    private void verifyWrite(String rule) throws Exception {
+        String execution = Files.readString(directory.resolve("insert-query"));
+        var parts = rule.split("/");
+        var route = root + "query/" + execution + "/quality/" + parts[1]
+                + "?catalog=lake&schema=sales&table=orders&table_id=";
+        var request = HttpRequest.newBuilder(URI.create(route + parts[0])).GET();
+        execute(client, request.copy(), 401);
+        var m = JsonMapperFactory.shared().readTree(execute(client, bearer(request.copy(), member), 200));
+        assertEquals(5, m.size());
+        assertEquals(Long.parseLong(parts[1]), m.required("rule_id").longValue());
+        assertEquals(5L, m.required("total_rows").longValue());
+        assertEquals(2L, m.required("failed_rows").longValue());
+        assertThat(m.required("committed_revision").longValue()).isPositive();
+        assertThat(m.required("passed").booleanValue()).isFalse();
+        execute(client, bearer(HttpRequest.newBuilder(URI.create(route + UUID.randomUUID())).GET(), member), 404);
+        System.out.println("PASS private write measurement authenticated rule and 5/2 " + execution);
+    }
+
+    private void verifyReceipt(boolean blocked) throws Exception {
+        var json = JsonMapperFactory.shared();
+        var id = Files.readString(directory.resolve("insert-query"));
+        var original = directory.resolve("insert-original-ticket");
+        var uri = URI.create(root + "query/" + id + "/receipt-recovery");
+        var query = HttpRequest.newBuilder(uri).GET().header(
+                org.pangrova.common.client.query.QueryOwnerEndpoint.ROUTE_HEADER, Files.readString(original));
+        Files.delete(original);
+        execute(client, query.copy(), 401);
+        execute(client, bearer(HttpRequest.newBuilder(uri).GET(), member), 404);
+        execute(client, bearer(query.copy(), outsider), 404);
+        var first = execute(client, bearer(query.copy(), member), 200);
+        var result = json.readValue(first,org.pangrova.common.client.query.QueryStatusResponse.class);
+        assertEquals(id, result.queryId());
+        assertEquals(blocked ? "FAILED" : "FINISHED", result.state());
+        assertThat(result.recovered()).isTrue();
+        assertThat(result.drained()).isTrue();
+        if (!blocked) assertThat(result.error()).isNull();
+        assertThat(result.resultEndpoint()).isNull();
+        if (!blocked) assertEquals("NONE", result.resultDisposition().name());
+        assertEquals(first,execute(client,bearer(query.copy(),member),200));
+        System.out.println("PASS independent coordinator original INSERT HTTP 401, outsider 404, missing ticket 404, original proof twice recovered and drained");
+    }
+
     static void verify(SignedOidcIssuer issuer, int port, Path directory, boolean restart, boolean remote,
-            CoordinatorBootstrap scheduled) throws Exception {
+            CoordinatorBootstrap scheduled, LiveMetaQueryHost.QualityWrite write) throws Exception {
         var sql = new LiveQualityRuleSql(HttpClient.newHttpClient(), "http://127.0.0.1:" + port + "/v1/",
                 issuer.token("pangrova", true, "lake-owner"), issuer.token("pangrova", true, "lake-owne"), directory);
         var state = directory.resolve("quality-owner-binding");
+        if (restart && write.enabled()) {
+            sql.verifyWrite(Files.readString(state));
+            sql.verifyReceipt(write == LiveMetaQueryHost.QualityWrite.ERROR);
+            assertEquals("sales", sql.executeRule("schemas-restart", "SHOW SCHEMAS IN lake", null));
+            assertEquals("orders", sql.executeRule("tables-restart", "SHOW TABLES IN lake.sales", null));
+            return;
+        }
         if (restart) {
             assertEquals(Files.readString(state), sql.executeRule("restart", SHOW, null));
             assertEquals("sales", sql.executeRule("schemas-restart", "SHOW SCHEMAS IN lake", null));
@@ -51,6 +100,17 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
             var column = "ALTER TABLE lake.sales.orders ALTER COLUMN id ";
             sql.executeRule("tag-set", column + "SET TAG sensitivity_level = 'RESTRICTED'", session);
             sql.executeRule("tag-unset", column + "UNSET TAG sensitivity_level", session);
+        }
+        if (write.enabled()) {
+            boolean blocked = write == LiveMetaQueryHost.QualityWrite.ERROR;
+            String rule = sql.executeRule(blocked ? "create-error" : "create",
+                    blocked ? CREATE.replace("WARNING", "ERROR") : CREATE, session);
+            Files.writeString(state, rule);
+            sql.executeRule(blocked ? "insert-blocked" : "insert", "INSERT INTO lake.sales.orders VALUES (9)", session);
+            sql.verifyWrite(rule);
+            execute(sql.client, bearer(HttpRequest.newBuilder(URI.create(uri + "/" + session.sessionId()))
+                    .DELETE(), sql.member), 204);
+            return;
         }
         var rule = sql.executeRule("create", scheduled == null ? CREATE : CREATE + " SCHEDULE '* * * * *'", session);
         if (scheduled != null) verifyScheduled(scheduled, directory, rule);
@@ -118,13 +178,27 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
         System.out.println("QUALITY key=" + key + " anonymous=401 outsider=403 query=" + accepted.queryId()
                 + " state=" + ready.state() + " error=" + ready.error());
         String binding = "";
-        boolean denied = key.equals("duplicate");
+        boolean denied = key.equals("duplicate") || key.equals("insert-blocked");
         if ((key.equals("count") || key.equals("run")) && ready.error() != null) {
             var cleanup = path + "?afterVersion=0&waitMs=5000&until=DRAINED";
             await().atMost(Duration.ofSeconds(25))
                     .until(() -> Boolean.TRUE.equals(readState(client, cleanup, member).drained()));
         }
-        if (denied) {
+        if (key.equals("insert")) {
+            assertEquals("FINISHED", ready.state());
+            assertThat(ready.error()).isNull();
+            assertThat(ready.resultEndpoint()).isNull();
+            assertEquals("NONE", ready.resultDisposition().name());
+            assertEquals(1L, ready.stats().rowsWritten().longValue());
+            assertEquals(1L, ready.stats().affectedRows().longValue());
+        } else if (key.equals("insert-blocked")) {
+            assertEquals("FAILED", ready.state());
+            assertThat(ready.error()).isNotNull();
+            assertEquals(org.pangrova.common.enums.PangrovaErrorCode.GOVERNANCE_QUALITY_CHECK_FAILED.getCode(),
+                    ready.error().errorCode());
+            assertEquals("Write blocked by quality rules", ready.error().message());
+            assertThat(ready.resultEndpoint()).isNull();
+        } else if (denied) {
             assertEquals("FAILED", ready.state());
             assertThat(ready.error()).isNotNull();
             assertEquals(org.pangrova.common.enums.PangrovaErrorCode.METADATA_METASTORE_ERROR.getCode(),
@@ -182,7 +256,7 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
                         binding += "/" + second;
                         System.out.println("PASS same snapshot, 5 rows, 2 and 3 failures on two ordered rules");
                     } else {
-                        assertEquals("WARNING", cursor.value(4).toString());
+                        assertEquals(key.equals("create-error") ? "ERROR" : "WARNING", cursor.value(4).toString());
                     }
                 }
                 assertThat(cursor.next()).isFalse();
@@ -195,6 +269,10 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
                 .until(() -> Boolean.TRUE.equals(readState(client, drain, member).drained()));
         assertEquals(denied ? "FAILED" : "FINISHED", readState(client, path, member).state());
         assertEquals(accepted, json.readValue(execute(client, original, 200), SubmitQueryResponse.class));
+        if (key.startsWith("insert")) {
+            Files.writeString(directory.resolve("insert-query"), accepted.queryId());
+            Files.writeString(directory.resolve("insert-original-ticket"), accepted.ownerEndpoint().routeTicket());
+        }
         if (key.equals("count")) Files.writeString(directory.resolve("audit-count-id"), accepted.queryId());
         return binding;
     }

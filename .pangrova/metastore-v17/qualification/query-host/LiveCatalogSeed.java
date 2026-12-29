@@ -9,6 +9,7 @@ import org.pangrova.connector.api.enums.WarehouseRoute;
 import org.pangrova.connector.iceberg.IcebergConnectorFactory;
 import org.pangrova.connector.iceberg.LiveQualityTable;
 import org.pangrova.filesystem.s3.object.VersionedTestBucket;
+import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.QualityWrite;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogState;
@@ -39,7 +40,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Publish a first revision with the real SDK before a separately enrolled SQL process alters it. */
 record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQualityTable> warehouse,
-        Optional<Schedule> schedule, boolean columnTags) implements LiveQueryHostScenario.CatalogSeed {
+        Optional<Schedule> schedule, boolean columnTags, QualityWrite write) implements LiveQueryHostScenario.CatalogSeed {
     private static final long ORDERS_HEAD = 2;
     private static final String QUERY = "catalog-create";
     private static final Duration LIMIT = Duration.ofSeconds(10);
@@ -278,13 +279,39 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             }
         }
         reader.markReady(baseline, end);
-        if (warehouse.isPresent()) {
+        if (write.enabled()) {
+            verifyPublication(coordinator.managedIcebergCatalogAuthority(source));
+            reader.beginDrain(end);
+            assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, reader.retire(end).getLifecycle());
+        } else if (warehouse.isPresent()) {
             verifyRevocation(reader, coordinator, source, revokeReader);
         } else {
             reader.beginDrain(end);
             assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, reader.retire(end).getLifecycle());
         }
         System.out.println("PASS independent restart observed revision " + lastRevision + " and every exact MinIO version");
+    }
+
+    private void verifyPublication(ManagedIcebergCatalogAuthorityClient client) throws IOException {
+        boolean committed = write == QualityWrite.WARNING;
+        var actual = warehouse.orElseThrow();
+        var table = actual.verifyWrite(committed);
+        if (!committed) {
+            assertEquals(ORDERS_HEAD, requireHead(client, table, 0));
+            return;
+        }
+        var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
+        var read = client.read("tenant-a", "lake-owner", "lake", "iceberg-inc", 1,
+                new ManagedIcebergCatalogAuthorityClient.TableById(java.util.UUID.fromString(table.uuid())),
+                deadline, MetaCallDeadline.start(deadline, LIMIT));
+        var rows = assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Observation.class, read).value().tables();
+        assertEquals(1, rows.size());
+        var head = rows.get(0);
+        assertEquals(table.uuid(), head.tableUuid());
+        assertEquals(ORDERS_HEAD + 1, head.headRevision());
+        assertEquals(table.metadataFileLocation(), head.previousMetadataLocation());
+        assertTrue(!head.metadataLocation().equals(head.previousMetadataLocation()));
+        actual.verifyAppend(head.metadataLocation());
     }
 
     private void verifyRevocation(CoordinatorMembershipSession reader, MetaClient coordinator, MetaRoute source,

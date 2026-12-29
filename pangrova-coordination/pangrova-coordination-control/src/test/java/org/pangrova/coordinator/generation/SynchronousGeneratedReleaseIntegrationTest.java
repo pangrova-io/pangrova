@@ -20,6 +20,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.iceberg.IcebergConnector;
 import org.pangrova.coordinator.ai.embedding.DurableGeneratedValueBuildService;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
+import org.pangrova.coordinator.ai.embedding.GeneratedWriteAuthorityFixture;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.coordinator.query.statement.DdlExecutor;
@@ -41,8 +42,6 @@ import org.pangrova.parser.api.enums.EmbeddingMode;
 import org.pangrova.parser.build.type.RawSqlTypeParser;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
-import org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority;
-import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.planner.analysis.PangrovaPlanner;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.substrait.SubstraitConverter;
@@ -109,9 +108,10 @@ class SynchronousGeneratedReleaseIntegrationTest extends org.pangrova.testing.te
         var service = new DurableGeneratedValueBuildService(artifacts.builds(db), artifacts.generatedSubmissions(db),
                 new SnapshotGenerationSplitPlanner(registry), workerSelector, warehouse.toString(), registry,
                 new OtelExecutionTraceContextFactory());
-        var coordinator = new GeneratedValueMaterializationCoordinator(registry, service, db,
-                new JdbcWriteCommitJournal(db), ModelAuthorityFixtures.models(), new PostgresDeferredTenantAuthority(),
-                AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create(), policy);
+        var coordinator = new GeneratedValueMaterializationCoordinator(
+                registry, service, new JdbcWriteCommitJournal(db),
+                new GeneratedWriteAuthorityFixture(db, ModelAuthorityFixtures.models(),
+                        TableWriteAuthorityFixture.create()), policy);
         coordinator.bindCommitSubscription("lake"::equals);
         var actor = new QuerySession("fixture-create", Map.of("catalog", "lake", "schema", "sales"),
                 new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),

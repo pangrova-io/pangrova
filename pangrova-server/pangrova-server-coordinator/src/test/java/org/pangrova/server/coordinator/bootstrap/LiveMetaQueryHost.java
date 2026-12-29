@@ -83,10 +83,27 @@ public final class LiveMetaQueryHost {
                 "https://fixture.invalid", "us-east-1", Map.of(), Map.of());
     }
 
+    /** Separate modes preserve the original manual and scheduled rule scenarios. */
+    public enum QualityWrite {
+        NONE, WARNING, ERROR;
+
+        public boolean enabled() { return this != NONE; }
+
+        public int journalPairs() {
+            // COUNT, CREATE, INSERT plus the accepted write's two publication objects.
+            return switch (this) {
+                case ERROR -> 3;
+                case WARNING -> 4;
+                case NONE -> throw new IllegalStateException("No managed write selected");
+            };
+        }
+    }
+
     /** Each host owns its own provider. Only the parent process runs the independent inventory and byte checks. */
     public record Routes(ObjectLocation location, Supplier<ObjectStoreAccessorProvider> newProvider,
             Supplier<ObjectStoreAccessorProvider> unusedProvider,
-            Optional<ObjectLocation> frames, Optional<ObjectLocation> catalog, boolean quality) {
+            Optional<ObjectLocation> frames, Optional<ObjectLocation> catalog, boolean quality,
+            QualityWrite write) {
         boolean membershipOnly() {
             return !quality && catalog.isEmpty() && frames.isEmpty();
         }
@@ -172,10 +189,13 @@ public final class LiveMetaQueryHost {
             if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
             boolean scheduled = remote && setup.routes().quality() && setup.identity().catalogConfigProvider().isEmpty();
             if (setup.routes().quality()) {
-                LiveQualityRuleSql.verify(issuer, port, setup.directory(), false, remote, scheduled ? host : null);
+                LiveQualityRuleSql.verify(issuer, port, setup.directory(), false, remote, scheduled ? host : null,
+                        setup.routes().write());
             }
             var witnessed = storage.versions();
-            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? (scheduled ? 18 : remote ? 20 : 18) : 0)).containsAll(versions);
+            int addedVersions = setup.routes().write().enabled() ? 2 * setup.routes().write().journalPairs()
+                    : semantic ? 12 : setup.routes().quality() ? (scheduled ? 18 : remote ? 20 : 18) : 0;
+            assertThat(witnessed).hasSize(versions.size() + addedVersions).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
                     journal.originalEndpoint(), journal.outcome(), witnessed, journal.selection(), journal.audit(),
@@ -324,7 +344,8 @@ public final class LiveMetaQueryHost {
 
             removeVersion.run();
             if (setup.routes().quality()) {
-                LiveQualityRuleSql.verify(issuer, host.getHttpPort(), setup.directory(), true, false, null);
+                LiveQualityRuleSql.verify(issuer, host.getHttpPort(), setup.directory(), true, false, null,
+                        setup.routes().write());
             }
             if (setup.routes().semantic()) {
                 var after = bearer(HttpRequest.newBuilder(URI.create(base + "submit")), member)

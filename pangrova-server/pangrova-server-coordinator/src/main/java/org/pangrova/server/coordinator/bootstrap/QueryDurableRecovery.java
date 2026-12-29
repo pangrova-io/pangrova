@@ -1,64 +1,39 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import javax.sql.DataSource;
+import java.util.Optional;
 
 import org.pangrova.config.enums.ShuffleMode;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.persistence.query.api.lifecycle.ShuffleCleanupIntentStore;
-import org.pangrova.persistence.query.postgresql.shuffle.JdbcShuffleCleanupIntentStore;
-import org.pangrova.persistence.query.postgresql.transaction.JdbcObservedWriteStaging;
-import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.shuffle.api.ShuffleExecutionOwner;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 
-/** Owns durable shuffle cleanup and observed write staging, without selecting a commit authority. */
-final class QueryDurableRecovery implements AutoCloseable {
+/** Owns execution grants and wires the remote cleanup authority before first dispatch. */
+final class QueryDurableRecovery {
 
-    private final CoordinatorBootstrapConfig config;
-    private final DataSource metadataDataSource;
     private final HighAvailabilityCoordinationService coordination;
-    private ObservedWriteStagingRecovery observedStaging;
-
-    private ShuffleCleanupIntentStore shuffleCleanupIntents;
+    private final ShuffleCleanupIntentStore shuffleCleanupIntents;
     private QueryDispatcher queryDispatcher;
 
-    QueryDurableRecovery(
-            CoordinatorBootstrapConfig config,
-            DataSource metadataDataSource,
+    QueryDurableRecovery(ShuffleMode mode, Optional<ShuffleCleanupIntentStore> cleanup,
             HighAvailabilityCoordinationService coordination) {
-        this.config = config;
-        this.metadataDataSource = metadataDataSource;
+        if ((mode == ShuffleMode.REMOTE) != cleanup.isPresent()) {
+            throw new IllegalStateException("Only remote Shuffle requires its own Meta cleanup authority");
+        }
         this.coordination = coordination;
+        shuffleCleanupIntents = cleanup.orElse(null);
     }
 
     void installShuffleCleanup(QueryManager queryManager, QueryDispatcher dispatcher) {
-        if (config.shuffleMode() != ShuffleMode.REMOTE) {
-            return;
+        if (shuffleCleanupIntents == null) return;
+        if (queryDispatcher != null) {
+            throw new IllegalStateException("Remote Shuffle cleanup is already bound");
         }
-        if (metadataDataSource == null) {
-            throw new IllegalStateException(
-                    "remote Shuffle requires shared PostgreSQL execution authority");
-        }
-        shuffleCleanupIntents = new JdbcShuffleCleanupIntentStore(metadataDataSource);
         queryManager.setShuffleCleanupPending(shuffleCleanupIntents::markPending);
         dispatcher.setShuffleCleanupIntents(shuffleCleanupIntents);
         queryDispatcher = dispatcher;
-    }
-
-    void startObservedStaging(CatalogRegistry catalog) {
-        var jdbc = config.metadataJdbcConfig();
-        if (catalog == null || metadataDataSource == null || jdbc == null) return;
-        var journal = new JdbcObservedWriteStaging(metadataDataSource);
-        observedStaging = new ObservedWriteStagingRecovery(journal, jdbc, config.coordinatorId(),
-                entry -> WriteCommitComponentFactory.reclaimObservedStaging(catalog, entry));
-        observedStaging.start();
-    }
-
-    @Override
-    public void close() {
-        if (observedStaging != null) observedStaging.close();
     }
 
     ShuffleExecutionOwner resolveShuffleOwner(String queryId) {

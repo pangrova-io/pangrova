@@ -178,6 +178,10 @@ final class QueryBootstrap {
         return metaCatalogAuthority;
     }
 
+    Optional<org.pangrova.persistence.file.api.copy.CopySourceReadAdmissions> copySourceReads() {
+        return publications.flatMap(PublicationServices::copy);
+    }
+
     QueryFileServices fileServices() {
         return fileServices;
     }
@@ -253,7 +257,7 @@ final class QueryBootstrap {
     private RetainedStageFileRuns retainedStageFileRuns;
     private RetainedStageFileQueryRead retainedStageFileQueryRead;
     private TaskScheduler taskScheduler;
-    private org.pangrova.persistence.generation.api.job.GenerationJobStore artifactBuildStore;
+    private final GenerationServices generation;
     private org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
             generatedValueMaterialization;
     private org.pangrova.ai.control.embedding.EmbeddingModelRegistry
@@ -582,11 +586,23 @@ final class QueryBootstrap {
     private NativeWriteCommitTracker writeCommitTracker;
 
     /** Explicit domain capabilities. The SQL host cannot manufacture a second store for these roles. */
-    record PublicationServices(org.pangrova.persistence.query.api.commit.WriteCommitJournal commits,
+    record PublicationServices(
+            java.util.Optional<org.pangrova.persistence.query.api.commit.WriteCommitJournal> commits,
+            java.util.Optional<org.pangrova.persistence.query.api.lifecycle.ShuffleCleanupIntentStore> shuffle,
+            java.util.Optional<StageImportRuntime.Stores> stage,
+            java.util.Optional<org.pangrova.persistence.file.api.copy.CopySourceReadAdmissions> copy,
+            java.util.Optional<GenerationServices> generation,
             java.util.Optional<StreamingBootstrap> streaming) {
         PublicationServices {
             java.util.Objects.requireNonNull(commits, "publication journal");
+            java.util.Objects.requireNonNull(shuffle, "shuffle");
+            java.util.Objects.requireNonNull(stage, "stage");
+            java.util.Objects.requireNonNull(copy, "copy");
+            java.util.Objects.requireNonNull(generation, "generation");
             java.util.Objects.requireNonNull(streaming, "streaming");
+            if ((streaming.isPresent() || generation.isPresent() || stage.isPresent()) && commits.isEmpty()) {
+                throw new IllegalStateException("This publication role requires an explicit commit journal");
+            }
         }
     }
 
@@ -636,10 +652,11 @@ final class QueryBootstrap {
                 java.util.Objects.requireNonNull(metaQueryJournal, "Meta journal").publisher()
                         .profileHistory(id, access), metricsProvider);
         this.publications = java.util.Objects.requireNonNull(publications, "publications");
+        this.generation = publications.flatMap(PublicationServices::generation).orElse(null);
         this.streamingBootstrap = publications.flatMap(PublicationServices::streaming).orElse(null);
         this.coordinationService = coordinationService;
-        durableRecovery = new QueryDurableRecovery(
-                config, metadataDataSource, coordinationService);
+        durableRecovery = new QueryDurableRecovery(config.shuffleMode(),
+                publications.flatMap(PublicationServices::shuffle), coordinationService);
         this.secretResolver = secretResolver;
         this.dataCatalogStores = dataCatalogStores;
         this.jdbcStores = metadataDataSource == null ? null
@@ -698,15 +715,12 @@ final class QueryBootstrap {
         SqlCompiler compiler = compilerFactory.buildSqlCompiler(source, metaCatalogProjection,
                 new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver));
         taskScheduler = QueryPlacementFactory.createShared(config.query().placementProvider());
-        if (metadataDataSource != null) {
-            artifactBuildStore = jdbcStores.generations().builds(
-                    metadataDataSource);
-        }
         embeddingModelRegistry = runtimeFactory.createEmbeddingModelRegistry();
         auditEmitter = runtimeFactory.createAuditEmitter();
         stageImports = new StageImportRuntime.Dependencies(
-                metadataDataSource, catalog, accessControl, config, workerManager, auditEmitter,
-                tenantResolver(), coordinationService, fileServices).open(releasePolicies.exactStage(), secretResolver);
+                publications.flatMap(PublicationServices::stage), catalog, accessControl, config,
+                workerManager, auditEmitter, coordinationService, fileServices)
+                .open(releasePolicies.exactStage(), secretResolver);
         wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog, skipRatios), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
                 queryDispatcher, stateJournal, auditEmitter,
@@ -772,7 +786,6 @@ final class QueryBootstrap {
             qualityReads = org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner.manual(
                     queryManager, traces, qualityResults, timeout);
         }
-        durableRecovery.startObservedStaging(catalog);
         LOG.info("event=query_bootstrap_complete speculation={} embedding={}",
                 config.speculationEnabled(),
                 config.embeddingEnabled());
@@ -810,7 +823,7 @@ final class QueryBootstrap {
     QueryMaterializationFactory materializationFactory() {
         var materializationFactory = new QueryMaterializationFactory(
                 new QueryMaterializationFactory.Dependencies(
-                        config, moduleBootstrap, metadataDataSource, artifactBuildStore,
+                        config, moduleBootstrap, metadataDataSource, generation,
                         workerManager, taskScheduler, cacheAffinityAssigner,
                         dataCatalogStores, accessControl, embeddingModelRegistry, jdbcStores, secretResolver,
                         paimonSourceAuthority, releasePolicies,
@@ -834,9 +847,9 @@ final class QueryBootstrap {
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog, this::writeCommitJournal);
         var generatedValueReads = materializationFactory.createGeneratedValueReads(
                 this::validateArtifactSnapshot, catalog);
-        var publishedReads = artifactBuildStore == null ? null
+        var publishedReads = generation == null ? null
                 : new org.pangrova.generation.publication.read.PublishedGenerationBindingResolver(
-                        artifactBuildStore);
+                        generation.jobs());
         if (publishedReads != null && generatedAnnRead != null) {
             publishedReads.installGeneratedAnnRead(generatedAnnRead);
         }
@@ -849,8 +862,7 @@ final class QueryBootstrap {
                         catalog, auditEmitter(), this::validateArtifactSnapshot),
                 embeddingModelRegistry,
                 durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter,
-                jdbcStores == null ? null : jdbcStores.models(), sqlSessions,
-                fileServices);
+                sqlSessions, fileServices, copySourceReads());
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (metaCatalogAuthority != null) {
             queryExecutionBootstrap.configureMetaCatalogAuthority(
@@ -952,8 +964,7 @@ final class QueryBootstrap {
     }
 
     private void joinCallbacks() {
-        ResourceCloser.closeAll(null, durableRecovery::close,
-                () -> { if (recoveredTaskDrains != null) recoveredTaskDrains.close(); });
+        if (recoveredTaskDrains != null) recoveredTaskDrains.close();
         if (queryManager != null) queryManager.stopPeriodicCleanup();
         ResourceCloser.closeAll(null,
                 () -> { if (materializationMaintenance != null) materializationMaintenance.close(); },
@@ -1028,19 +1039,16 @@ final class QueryBootstrap {
         }
         java.util.function.LongSupplier activeControlTerm = service::getCurrentEpoch;
         startMaterializationMaintenance(service);
-        if (artifactBuildStore == null || artifactBuildDispatcher != null) {
+        if (generation == null || artifactBuildDispatcher != null) {
             return;
         }
         artifactBuildDispatcher = new org.pangrova.coordinator.generation.DurableGenerationDispatcher(
                 new org.pangrova.coordinator.generation.DurableGenerationDispatcher.Dependencies(
-                        artifactBuildStore, taskScheduler, workerManager, remoteTaskDispatcher,
+                        generation.jobs(), taskScheduler, workerManager, remoteTaskDispatcher,
                         taskTracker, config.coordinatorId(), activeControlTerm,
                         new org.pangrova.coordinator.generation.GenerationExecutionOwnership(
                                 service, config.coordinatorId()),
-                        jdbcStores.generations().stages(
-                                metadataDataSource),
-                        jdbcStores.generations().exchanges(metadataDataSource),
-                        jdbcStores.generations().multipart(metadataDataSource),
+                        generation.stages(), generation.exchanges(), generation.multipart(),
                         queryDispatcher.dagEngine(), this::validateArtifactSnapshot,
                         this::prepareArtifactReadReceipts, this::terminalExportInventory, this::computeExportInventory,
                         this::typedOssWorkers),
@@ -1329,12 +1337,10 @@ final class QueryBootstrap {
             ManagedWriteJournal.CommitAuthority managedWrite) {
         boolean speculative = config.speculationEnabled() && speculativeTaskLauncher != null;
         org.pangrova.coordinator.query.task.report.GenerationWorkReportSink artifactSink =
-                artifactBuildStore == null
+                generation == null
                         ? org.pangrova.coordinator.query.task.report.GenerationWorkReportSink.rejecting()
                         : new org.pangrova.coordinator.query.task.report.DurableGenerationWorkReportSink(
-                                artifactBuildStore,
-                                jdbcStores.generations().stages(
-                                        metadataDataSource));
+                                generation.jobs(), generation.stages());
         TaskStatusReceiver receiver = new TaskStatusReceiver(new TaskStatusReceiverContext(
                 queryManager, taskTracker, workerManager,
                 speculative ? speculativeTaskLauncher : null,
@@ -1371,8 +1377,8 @@ final class QueryBootstrap {
     }
     AuditEventEmitter auditEmitter() { return auditEmitter; }
     org.pangrova.persistence.query.api.commit.WriteCommitJournal writeCommitJournal() {
-        return publications.orElseThrow(() -> new IllegalStateException(
-                "A specialized publication requires its own Meta execution and commit authority")).commits();
+        return publications.flatMap(PublicationServices::commits).orElseThrow(() -> new IllegalStateException(
+                "A specialized publication requires its own Meta execution and commit authority"));
     }
     MetricsProvider metricsProvider() {
         return metricsProvider;

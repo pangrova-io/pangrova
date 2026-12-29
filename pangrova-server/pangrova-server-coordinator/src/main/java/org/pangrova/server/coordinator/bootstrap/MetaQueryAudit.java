@@ -10,7 +10,10 @@ import org.pangrova.persistence.query.api.lineage.LineageQueryRepository.OwnedFa
 import org.pangrova.persistence.query.api.lineage.LineageQueryRepository.Scope;
 import org.pangrova.query.api.audit.QueryAuditRecord;
 import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.event.QueryCompletedEvent;
+import org.pangrova.query.api.event.QueryStatistics;
 import org.pangrova.query.api.journal.QueryStateEvent;
+import org.pangrova.query.api.journal.QueryTerminalOutcome;
 import org.pangrova.query.api.lineage.QueryLineageFact;
 import org.pangrova.query.api.lineage.QueryLineageMetadata;
 
@@ -72,9 +75,26 @@ record MetaQueryAudit(String sql, int stageCount, Long nativeAttempts, Long nati
                 row.nativeSpilledBytes(), row.outputRows(), row.wallTimeMs(), row.completedAt(), captured);
     }
 
-    QueryAuditRecord record(String queryId, Owner subject, boolean success) {
-        return new QueryAuditRecord(queryId, subject.principal(), sql, subject.tenant(), stageCount,
-                nativeAttempts, nativeCpuMs, nativeSpilledBytes, outputRows, wallTimeMs, completedAt, success);
+    /** Event identity and times come from the authenticated pair, never from a second history writer. */
+    QueryCompletedEvent completed(String queryId, Owner subject, QueryState state, long created, long ended,
+            QueryTerminalOutcome outcome) {
+        if (state != QueryState.FINISHED && state != QueryState.FAILED && state != QueryState.CANCELLED) {
+            throw new IllegalArgumentException("Query history requires a terminal event");
+        }
+        if (state != QueryState.FAILED && outcome.error() != null) {
+            throw new IllegalArgumentException("Unexpected failure on a non-failed terminal event");
+        }
+        return new QueryCompletedEvent(queryId, sql, subject.principal(), state, created, ended,
+                QueryStatistics.coordinatorFacts(wallTimeMs, nativeCpuMs, outputRows),
+                Optional.ofNullable(outcome.error()).map(org.pangrova.query.api.error.QueryFailure::message),
+                lineage == null ? QueryLineageMetadata.empty() : lineage.datasets());
+    }
+
+    QueryAuditRecord record(String tenant, QueryCompletedEvent event) {
+        var totals = event.statistics();
+        return new QueryAuditRecord(event.queryId(), event.principal(), event.sql(), tenant, stageCount,
+                nativeAttempts, totals.cpuTimeMillis(), nativeSpilledBytes, totals.totalRows(),
+                totals.wallTimeMillis(), completedAt, event.succeeded());
     }
 
     Optional<OwnedFact> terminalLineage(String queryId, Owner owner, QueryState state) {

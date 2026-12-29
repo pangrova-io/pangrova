@@ -2,8 +2,6 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.coordinator.file.importing.enums.StageImportChildObservation;
 import org.pangrova.protocol.stage.ExactStagePreparationQualification;
-import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
-import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.common.client.stage.StageImportRequest;
@@ -40,24 +38,19 @@ import org.pangrova.file.access.FileSpaceAccessService;
 import org.pangrova.file.worker.WorkerFileClient;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
-import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
-import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportStore;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.query.api.session.StageImportWritePermit;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.audit.AuditEventEmitter;
-import org.pangrova.security.api.tenant.ActiveTenantResolver;
 import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
 import org.pangrova.coordinator.file.importing.enums.StageSubjectGuard;
 import org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource;
 import org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource;
 
-import javax.sql.DataSource;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Objects;
@@ -73,8 +66,8 @@ final class StageImportRuntime implements AutoCloseable {
     private static final Duration DISPLACED_RETIREMENT_LEASE = Duration.ofSeconds(30);
     private final boolean exactClientEnabled;
     private final Dependencies deps;
-    private final JdbcStageImportJobStore jobs;
-    private final JdbcStageImportStore imports;
+    private final StageImportJobStore jobs;
+    private final StageImportStore imports;
     private final StageImportCurrentAuthority authority;
     private final FileSpaceAccessService fileAccess;
     private final WorkerFileClient fileClient;
@@ -90,9 +83,25 @@ final class StageImportRuntime implements AutoCloseable {
 
     private record FrozenReadHost(TrustedExactStageRelease.FrozenRead deployment, FrozenStageReadRuns runs) {}
 
-    record Dependencies(DataSource source, CatalogRegistry catalogs, AccessControl accessControl,
+    /** Binds the current destination and exact storage authority to the same Stage job owner. */
+    @FunctionalInterface
+    interface ImportFactory {
+        StageImportStore open(StageImportCurrentAuthority authority, Optional<ObjectLocation> destination,
+                Optional<ManagedFileCapabilityKeyring> keys);
+    }
+
+    record Stores(org.pangrova.persistence.workflow.api.file.StageImportDestinationBaseReader bases,
+            StageImportJobStore jobs, ImportFactory imports) {
+        Stores {
+            Objects.requireNonNull(bases, "destination bases");
+            Objects.requireNonNull(jobs, "Stage jobs");
+            Objects.requireNonNull(imports, "Stage imports");
+        }
+    }
+
+    record Dependencies(Optional<Stores> stores, CatalogRegistry catalogs, AccessControl accessControl,
                         CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
-                        ActiveTenantResolver tenants, HighAvailabilityCoordinationService coordination,
+                        HighAvailabilityCoordinationService coordination,
                         QueryFileServices files) {
         CoordinatorMetaFileAuthority metaAuthority() {
             return files.metaAuthority();
@@ -179,31 +188,25 @@ final class StageImportRuntime implements AutoCloseable {
                 : exactDestination == null || exactKeys == null) {
             throw new IllegalArgumentException("Storage host does not match its installed Stage publication mode");
         }
-        var source = Objects.requireNonNull(deps.source(), "Stage import requires PostgreSQL authority");
+        var stores = deps.stores().orElseThrow(
+                () -> new IllegalStateException("Stage import requires an installed Meta publication authority"));
         var access = Objects.requireNonNull(deps.accessControl(), "Stage import requires authorization");
         var catalogs = Objects.requireNonNull(deps.catalogs(), "Stage import requires a catalog registry");
         var files = Objects.requireNonNull(deps.files(), "Stage import requires FILE services");
-        if (deps.metaAuthority() == null) {
-            Objects.requireNonNull(deps.tenants(), "Stage import requires active tenant resolution");
-        }
         Objects.requireNonNull(deps.coordination(), "Stage import requires durable execution ownership");
         String secret = deps.config().internalAuthSecret();
         if (secret == null || secret.isBlank()) throw new IllegalArgumentException("Stage import requires file grants");
         var tables = catalogs.tableControl();
         var current = new StageImportCurrentAuthority.Dependencies(
                 files.spaces(), files.profiles(), files.subjects(), access, access, tables::findById, access,
-                deps.metaAuthority() == null ? StageSubjectGuard.PUBLICATION_TRANSACTION
-                        : StageSubjectGuard.FILE_AUTHORITY);
-        var bases = new JdbcStageImportBaseReader(source);
+                StageSubjectGuard.FILE_AUTHORITY);
         authority = exactDestination == null
-                ? new StageImportCurrentAuthority(current, bases, catalogs, backend, publicationMode)
-                : StageImportCurrentAuthority.privateExact(current, bases, catalogs, exactDestination, exactKeys);
-        var evidence = exactDestination == null ? new JdbcStageImportAuthority(authority)
-                : JdbcStageImportAuthority.privateExact(authority, exactKeys);
-        var fence = new JdbcExecutionTransactionFence();
-        jobs = new JdbcStageImportJobStore(source, fence);
-        imports = exactDestination == null ? new JdbcStageImportStore(source, fence, evidence)
-                : new JdbcStageImportStore(source, fence, evidence, exactDestination);
+                ? new StageImportCurrentAuthority(current, stores.bases(), catalogs, backend, publicationMode)
+                : StageImportCurrentAuthority.privateExact(current, stores.bases(), catalogs,
+                        exactDestination, exactKeys);
+        jobs = stores.jobs();
+        imports = Objects.requireNonNull(stores.imports().open(authority, exactRetirementDestination,
+                Optional.ofNullable(exactKeys)), "Stage imports");
         var context = FileSpaceAccessService.FileSpaceAccessContext.of(
                 System.getProperty("pangrova.files.managed-storage-profile", ""),
                 () -> deps.workers().getActiveWorkers().stream()
@@ -524,10 +527,8 @@ final class StageImportRuntime implements AutoCloseable {
         Optional<StageImportsResource.Retirement> retirement = exactClientEnabled
                 && frozenNativeChild.orElseThrow().preparation().displacedRetirement().isPresent()
                 ? Optional.of(this::retireClientSource) : Optional.empty();
-        return deps.metaAuthority() == null
-                ? new StageImportsResource(requireLiveService(), deps.tenants(), retirement)
-                : new StageImportsResource(requireLiveService(), deps.metaAuthority()::activeTenant,
-                        Optional.of(deps.metaAuthority()), retirement);
+        var access = Objects.requireNonNull(deps.metaAuthority(), "Stage requires Meta FILE authority");
+        return new StageImportsResource(requireLiveService(), access::activeTenant, Optional.of(access), retirement);
     }
 
     StageImportSourceResource privateResource() {

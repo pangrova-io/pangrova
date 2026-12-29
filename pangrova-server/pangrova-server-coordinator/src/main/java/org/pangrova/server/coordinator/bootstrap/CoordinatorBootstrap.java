@@ -657,13 +657,9 @@ public final class CoordinatorBootstrap {
     }
 
     org.pangrova.server.coordinator.http.endpoint.copy.CopySourceReadResource copySourceReadResource() {
-        var accessControl = query.accessControl();
-        if (metadataDataSource == null || accessControl == null || ha == null) {
-            return null;
-        }
-        return new org.pangrova.server.coordinator.http.endpoint.copy.CopySourceReadResource(
-                CoordinatorJdbcStores.copySourceReads(metadataDataSource, accessControl),
-                ha.haService());
+        return query.copySourceReads().map(admissions ->
+                new org.pangrova.server.coordinator.http.endpoint.copy.CopySourceReadResource(
+                        admissions, ha.haService())).orElse(null);
     }
 
     /**

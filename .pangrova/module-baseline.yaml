@@ -1064,7 +1064,6 @@ artifacts:
         - pangrova-metastore-file-api
         - pangrova-metastore-generation-api
         - pangrova-metastore-indexing-api
-        - pangrova-metastore-jdbc-api
         - pangrova-metastore-query-api
         - pangrova-metastore-security-api
         - pangrova-metastore-table-api
@@ -2971,7 +2970,6 @@ artifacts:
     mainPackages:
       - org.pangrova.persistence.query.postgresql.audit
       - org.pangrova.persistence.query.postgresql.coordination
-      - org.pangrova.persistence.query.postgresql.event
       - org.pangrova.persistence.query.postgresql.exception
       - org.pangrova.persistence.query.postgresql.journal
       - org.pangrova.persistence.query.postgresql.lineage
@@ -3021,7 +3019,6 @@ artifacts:
     exportedPackages:
       - org.pangrova.persistence.query.postgresql.audit
       - org.pangrova.persistence.query.postgresql.coordination
-      - org.pangrova.persistence.query.postgresql.event
       - org.pangrova.persistence.query.postgresql.lineage
       - org.pangrova.persistence.query.postgresql.session
       - org.pangrova.persistence.query.postgresql.shuffle
@@ -4280,7 +4277,6 @@ artifacts:
       - org.pangrova.server.coordinator.bootstrap.enums
       - org.pangrova.server.coordinator.bootstrap.lifecycle
       - org.pangrova.server.coordinator.bootstrap.query.audit
-      - org.pangrova.server.coordinator.bootstrap.query.state
       - org.pangrova.server.coordinator.embedding
       - org.pangrova.server.coordinator.enums
       - org.pangrova.server.coordinator.governance
@@ -4438,7 +4434,6 @@ artifacts:
         - pangrova-metastore-jdbc-support
         - pangrova-metastore-materialization-postgresql
         - pangrova-metastore-query-api
-        - pangrova-metastore-query-memory
         - pangrova-metastore-query-postgresql
         - pangrova-metastore-security-api
         - pangrova-metastore-security-postgresql

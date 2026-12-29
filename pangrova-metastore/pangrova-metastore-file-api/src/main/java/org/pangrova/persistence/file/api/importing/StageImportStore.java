@@ -24,6 +24,10 @@ import java.util.UUID;
 /** Durable Stage manifest, exact Worker copy admissions and accepted table-snapshot association. */
 @Experimental
 public interface StageImportStore {
+    /** Select the unique displaced source under the original terminal job and a fresh execution grant. */
+    UUID requireDisplacedCandidate(StageImportManifest manifest, String sourceSha256, UserIdentity actor,
+            ExecutionAnchor owner);
+
     /** Seals an immutable exact source manifest or reconciles the identical prior one. */
     State seal(StageImportManifest manifest, UserIdentity identity, ExecutionAnchor anchor);
     /** Reads only the exact manifest with renewed current authority. */

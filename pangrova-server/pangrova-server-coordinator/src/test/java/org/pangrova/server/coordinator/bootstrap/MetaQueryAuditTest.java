@@ -7,7 +7,11 @@ import org.pangrova.governance.api.lineage.SourceSnapshot;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
 import org.pangrova.query.api.audit.QueryAuditRecord;
 import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.query.api.journal.QueryStateEvent;
+import org.pangrova.query.api.journal.QueryTerminalOutcome;
+import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.query.api.lineage.QueryLineageFact;
 import org.pangrova.query.api.lineage.QueryLineageMetadata;
 import org.pangrova.query.api.lineage.QueryLineageMetadata.Column;
@@ -47,7 +51,13 @@ class MetaQueryAuditTest {
         assertThat(new String(bytes, StandardCharsets.UTF_8)).doesNotContain(
                 SUBJECT.tenant(), SUBJECT.principal(), ID, "process");
         var decoded = MetaQueryAudit.decode(bytes);
-        assertThat(decoded.record(ID, SUBJECT, true)).isEqualTo(row);
+        var completion = decoded.completed(ID, SUBJECT, QueryState.FINISHED, 10, 35,
+                new QueryTerminalOutcome(ResultDisposition.NONE, null, null));
+        assertThat(completion.createTimeEpochMillis()).isEqualTo(10);
+        assertThat(completion.endTimeEpochMillis()).isEqualTo(35);
+        assertThat(completion.lineage()).isEqualTo(datasets);
+        assertThat(completion.failureMessage()).isEmpty();
+        assertThat(decoded.record(SUBJECT.tenant(), completion)).isEqualTo(row);
         assertThat(decoded.lineage().datasets()).isEqualTo(datasets);
         var terminal = decoded.terminalLineage(ID, SUBJECT, org.pangrova.query.api.enums.QueryState.FINISHED)
                 .orElseThrow();
@@ -67,6 +77,31 @@ class MetaQueryAuditTest {
         assertThat(privateOnly.lineage().datasets()).isEqualTo(datasets);
         assertThatThrownBy(() -> MetaQueryAudit.capture(row, SUBJECT, end, event))
                 .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void terminalHistoryKeepsFailuresCancellationsAndUnmeasuredCountersDistinct() throws IOException {
+        var retained = new MetaQueryAudit("SELECT 1", 0, null, null, null, null, 250, Instant.EPOCH, null);
+        var decoded = MetaQueryAudit.decode(retained.encode(MetaQueryReceiptFrame.MAX_BYTES).orElseThrow());
+        var failed = new QueryTerminalOutcome(ResultDisposition.NONE,
+                new QueryFailure("QUERY-0001", "QueryException", "table not found"), null);
+        var event = decoded.completed(ID, SUBJECT, QueryState.FAILED, 100, 350, failed);
+        assertThat(event.sql()).isEqualTo("SELECT 1");
+        assertThat(event.principal()).isEqualTo(SUBJECT.principal());
+        assertThat(event.failureMessage()).contains("table not found");
+        assertThat(event.statistics().wallTimeMillis()).isEqualTo(250);
+        assertThat(event.statistics().cpuTimeMillis()).isNull();
+        assertThat(event.statistics().totalRows()).isNull();
+        assertThat(event.statistics().totalBytes()).isNull();
+        var cancelled = decoded.completed(ID, SUBJECT, QueryState.CANCELLED, 100, 350,
+                new QueryTerminalOutcome(ResultDisposition.NONE, null, null));
+        assertThat(cancelled.finalState()).isEqualTo(QueryState.CANCELLED);
+        assertThat(cancelled.failureMessage()).isEmpty();
+        assertThat(decoded.record(SUBJECT.tenant(), cancelled).success()).isFalse();
+        assertThatThrownBy(() -> decoded.completed(ID, SUBJECT, QueryState.RUNNING, 100, 350, failed))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> decoded.completed(ID, SUBJECT, QueryState.FINISHED, 100, 350, failed))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

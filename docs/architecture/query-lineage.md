@@ -30,8 +30,8 @@ lineage facts directly through `LineageEventEmitter`. It does not install a seco
 `LineageQueryEventListener`. The independently tested listener adapter remains available
 for explicit integrations; the borrowed-parent behavior of `withListener` is tested but
 is not the production lineage publication path. A parent never retains a child's listener.
-When a metadata datasource is configured, `QueryRuntimeFactory` installs the JDBC
-event listener as the durable `query_events` history sink. Split-completion
+Query history comes from the authenticated MetaServer journal pair. Registering an
+observer does not create an additional durable event stream. Split-completion
 publication is not wired by production assembly; class presence there must not be
 interpreted as an enabled split audit pipeline.
 
@@ -39,19 +39,15 @@ The Meta Query Journal can retain the observed input and output datasets
 inside a query's private terminal object, even when no lineage emitter is
 configured. Captured observations preserve their original roles, snapshots
 and input receipts. Start time is present only when a START fact exists.
-This evidence shares the receipt's size and retention limits. The JSON
-profile exposes the existing audit fields only. Dataset search and external
-lineage delivery still require the governance repository and outbox.
+This evidence shares the terminal object's size limit. Audit lookup checks
+the current grant independently of the original submission's replay deadline.
+The JSON profile exposes the existing audit fields only.
 
-The governance repository reads each terminal fact and its audit owner
-in one statement. It selects the deployment namespace, active tenant and
-authenticated principal before decoding a query payload or applying a
-dataset page limit. The repository verifies the query ID, namespace,
-category, event ID and original timestamp against the stored payload.
-The Coordinator checks the selected owner and requested query or dataset
-role, then rechecks current tenant membership before returning results.
-Missing ownership hides a fact. A mismatched durable identity fails the
-read and also prevents delivery of that row.
+Dataset search reads terminal candidates under one authorization revision
+and one read horizon. It verifies the event and the submitting principal in
+the active tenant, then applies the requested dataset role and page limit.
+A changed membership or unavailable original prevents a successful read.
+External lineage delivery uses its own acknowledgment and replay contract.
 
 Terminal inputs/outputs supplement admission metadata, as permitted by the OpenLineage
 object model. Dataset and column identifiers remain structured even when they contain

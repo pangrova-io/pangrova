@@ -45,7 +45,11 @@ import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.security.secret.file.FileSecretProvider;
-import org.pangrova.security.tenant.TenantResolver;
+import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
+import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportStore;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
+import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import java.nio.file.Files;
@@ -85,15 +89,22 @@ class PrivateExactStageRuntimeTest {
         var tenants = new JdbcTenantStore(db);
         var files = new QueryFileServices(new JdbcFileSpaceRegistry(db), new JdbcStorageProfileRegistry(db),
                 new JdbcFileSpaceAuthority(db, tenants));
+        var fence = new JdbcExecutionTransactionFence();
+        var stores = new StageImportRuntime.Stores(new JdbcStageImportBaseReader(db),
+                new JdbcStageImportJobStore(db, fence), (authority, destination, keyring) ->
+                        new JdbcStageImportStore(db, fence,
+                                JdbcStageImportAuthority.privateExact(authority, keyring.orElseThrow()),
+                                destination.orElseThrow()));
         try (var owner = new HighAvailabilityCoordinationService(
                     new org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease(db),
                     new JdbcExecutionAnchorStore(db));
                 var remote = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), new NoOpTracingProvider(),
                         "fixture-internal-secret");
                 var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 50, 24, 1000));
-                var runtime = StageImportRuntime.createPrivateExact(new StageImportRuntime.Dependencies(db, catalog,
+                var runtime = StageImportRuntime.createPrivateExact(new StageImportRuntime.Dependencies(
+                        Optional.of(stores), catalog,
                         access, config, new WorkerManager(new InMemoryWorkerRegistry()), new AuditEventEmitter(e -> {}),
-                        new TenantResolver(tenants), owner, files),
+                        owner, files),
                         file, keys, new FileSecretProvider(directory))) {
             runtime.start(null, journal, null, remote);
             assertThat(runtime.publicResource()).isNull();
