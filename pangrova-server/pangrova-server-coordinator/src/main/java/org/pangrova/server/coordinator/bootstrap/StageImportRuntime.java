@@ -38,6 +38,7 @@ import org.pangrova.file.access.FileSpaceAccessService;
 import org.pangrova.file.worker.WorkerFileClient;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
+import org.pangrova.persistence.file.api.importing.StageImportIntents;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
@@ -90,8 +91,14 @@ final class StageImportRuntime implements AutoCloseable {
                 Optional<ManagedFileCapabilityKeyring> keys);
     }
 
+    /** The checkpoint and publication owner must consume the enrolled FILE request journal. */
+    @FunctionalInterface
+    interface JobFactory {
+        StageImportJobStore open(StageImportIntents requests);
+    }
+
     record Stores(org.pangrova.persistence.workflow.api.file.StageImportDestinationBaseReader bases,
-            StageImportJobStore jobs, ImportFactory imports) {
+            JobFactory jobs, ImportFactory imports) {
         Stores {
             Objects.requireNonNull(bases, "destination bases");
             Objects.requireNonNull(jobs, "Stage jobs");
@@ -200,7 +207,7 @@ final class StageImportRuntime implements AutoCloseable {
                 ? new StageImportCurrentAuthority(current, stores.bases(), catalogs, backend, publicationMode)
                 : StageImportCurrentAuthority.privateExact(current, stores.bases(), catalogs,
                         exactDestination, exactKeys);
-        jobs = stores.jobs();
+        jobs = Objects.requireNonNull(stores.jobs().open(files.stageImports()), "Stage jobs");
         imports = Objects.requireNonNull(stores.imports().open(authority, exactRetirementDestination,
                 Optional.ofNullable(exactKeys)), "Stage imports");
         var context = FileSpaceAccessService.FileSpaceAccessContext.of(

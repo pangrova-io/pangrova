@@ -327,6 +327,7 @@ pub(super) fn receipt(
             epoch: o.epoch,
             start_sha256: o.start.map(|s| s.to_vec()).unwrap_or_default(),
         }),
+        SourceOutcome::StageImport(d) => O::StageImportSha256(d.to_vec()),
         SourceOutcome::Cdc(o) => O::Cdc(wire::SourceCdcOutcome {
             stream_id: o.stream_id.to_vec(),
             registered: o.registered,

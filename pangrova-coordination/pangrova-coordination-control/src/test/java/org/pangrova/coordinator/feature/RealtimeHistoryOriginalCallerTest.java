@@ -5,7 +5,6 @@ import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
-import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
@@ -13,7 +12,7 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal.CdcEventProgress;
-import org.pangrova.persistence.query.api.commit.WriteCommitReceipt;
+import org.pangrova.coordinator.feature.TrainingDatasetReadService.HistoryReceipt;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -46,9 +45,9 @@ class RealtimeHistoryOriginalCallerTest {
                         Optional.of(now), Optional.of(now))));
         var original = new CdcSourceCommitIdentity("stream", "checkpoint", List.of(offsets), Optional.of(observed),
                 Optional.empty(), Optional.of(source));
-        var receipt = new WriteCommitReceipt("commit-execution", "tenant", "lake", "raw.events",
-                RealtimeCdcOutputHandle.MODE, 2, Sha256Digests.sha256Hex("commit"), WriteCommitState.COMMITTED,
-                now.toEpochMilli(), false, true, original, null);
+        var receipt = new HistoryReceipt("tenant", new QualifiedTableName("lake", "raw", "events"), 2,
+                new CdcWriteCheckpoint("commit-execution", Sha256Digests.sha256Hex("commit"),
+                        WriteCommitState.COMMITTED, original));
         var session = new QuerySession("history-owner", Map.of(),
                 new UserIdentity("owner", Set.of(), Map.of(), now), "tenant", Optional.empty(),
                 new OtelExecutionTraceContextFactory().capture(),
@@ -100,7 +99,12 @@ class RealtimeHistoryOriginalCallerTest {
         var source = new TrainingDatasetDefinitionValidator.SourceSelector(name, "2");
         var own = batch("first", 0, 1, "source", "tenant");
         assertEquals(own, TrainingDatasetStatementService.enrollmentReceipt(caller, source, "first",
-                ignored -> Optional.of(own)));
+                (session, table, id) -> {
+                    assertEquals(caller, session);
+                    assertEquals(name, table);
+                    assertEquals("first", id);
+                    return Optional.of(own);
+                }));
         var missing = rejectedReceipt(caller, source, Optional.empty());
         assertEquals(missing, rejectedReceipt(caller, source,
                 Optional.of(batch("first", 0, 1, "source", "other"))));
@@ -113,10 +117,10 @@ class RealtimeHistoryOriginalCallerTest {
     }
 
     private static String rejectedReceipt(QuerySession caller,
-            TrainingDatasetDefinitionValidator.SourceSelector source, Optional<WriteCommitReceipt> observation) {
+            TrainingDatasetDefinitionValidator.SourceSelector source, Optional<HistoryReceipt> observation) {
         return org.junit.jupiter.api.Assertions.assertThrows(org.pangrova.common.exception.PangrovaException.class,
                 () -> TrainingDatasetStatementService.enrollmentReceipt(caller, source, "first",
-                        ignored -> observation)).getMessage();
+                        (session, table, id) -> observation)).getMessage();
     }
 
     @Test
@@ -177,24 +181,23 @@ class RealtimeHistoryOriginalCallerTest {
         var name = new QualifiedTableName("lake", "raw", "events");
         var first = batch("first", 0, 0, "source", "tenant");
         var control = batch("control", 0, 1, "source", "tenant", true);
-        var checkpoints = List.of(first, control).stream().map(receipt -> new CdcWriteCheckpoint(receipt.queryId(),
-                receipt.commitFingerprint(), receipt.state(), receipt.cdcSource())).toList();
+        var checkpoints = List.of(first, control).stream().map(HistoryReceipt::checkpoint).toList();
         var merged = new CdcEventProgress(checkpoints, 2, 1, 1, 84, 3, 1);
         var receipts = Map.of("first", first, "control", control);
         var actual = CommittedEventHistory.progress(caller, name, "stream", "checkpoint", merged,
-                id -> Optional.ofNullable(receipts.get(id))).orElseThrow();
+                (session, table, id) -> Optional.ofNullable(receipts.get(id))).orElseThrow();
         assertEquals(new TrainingDatasetReadService.CommittedProgress(
                 new TrainingDatasetReadService.CommittedBatch("first", 2), 1, 1, 84, 3, 1), actual);
         for (var invalid : List.of(batch("control", 0, 1, "source", "other", true),
                 batch("control", 0, 1, "different", "tenant", true))) {
             assertTrue(CommittedEventHistory.progress(caller, name, "stream", "checkpoint", merged,
-                    id -> Optional.of(id.equals("first") ? first : invalid)).isEmpty());
+                    (session, table, id) -> Optional.of(id.equals("first") ? first : invalid)).isEmpty());
         }
         assertTrue(CommittedEventHistory.progress(caller, name, "stream", "checkpoint", merged,
-                id -> Optional.of(first).filter(receipt -> receipt.queryId().equals(id))).isEmpty());
+                (session, table, id) -> Optional.of(first).filter(receipt -> receipt.checkpoint().queryId().equals(id))).isEmpty());
         var replaced = new CdcEventProgress(checkpoints, 3, 1, 1, 84, 3, 1);
         assertTrue(CommittedEventHistory.progress(caller, name, "stream", "checkpoint", replaced,
-                id -> Optional.ofNullable(receipts.get(id))).isEmpty());
+                (session, table, id) -> Optional.ofNullable(receipts.get(id))).isEmpty());
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
                 () -> new CdcEventProgress(checkpoints, 2, 2, 1, 84, 2, 0));
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
@@ -202,18 +205,17 @@ class RealtimeHistoryOriginalCallerTest {
     }
 
     private static List<TrainingDatasetReadService.CommittedBatch> verify(QuerySession caller, QualifiedTableName table,
-            List<WriteCommitReceipt> receipts) {
-        var selected = receipts.stream().map(receipt -> new CdcWriteCheckpoint(receipt.queryId(),
-                receipt.commitFingerprint(), receipt.state(), receipt.cdcSource())).toList();
+            List<HistoryReceipt> receipts) {
+        var selected = receipts.stream().map(HistoryReceipt::checkpoint).toList();
         return CommittedEventHistory.verify(caller, table, "stream", "checkpoint", selected,
-                id -> receipts.stream().filter(receipt -> receipt.queryId().equals(id)).findFirst());
+                (session, target, id) -> receipts.stream().filter(receipt -> receipt.checkpoint().queryId().equals(id)).findFirst());
     }
 
-    private static WriteCommitReceipt batch(String id, int partition, long start, String physical, String tenant) {
+    private static HistoryReceipt batch(String id, int partition, long start, String physical, String tenant) {
         return batch(id, partition, start, physical, tenant, false);
     }
 
-    private static WriteCommitReceipt batch(String id, int partition, long start, String physical,
+    private static HistoryReceipt batch(String id, int partition, long start, String physical,
             String tenant, boolean controlOnly) {
         var range = new CdcSourceCommitIdentity.OffsetRange("events", partition, start, start + 1);
         int count = controlOnly ? 0 : 1;
@@ -222,8 +224,8 @@ class RealtimeHistoryOriginalCallerTest {
                         Optional.empty(), Optional.empty())));
         var source = new CdcSourceCommitIdentity("stream", "checkpoint", List.of(range), Optional.of(evidence),
                 Optional.empty(), Optional.of(new CdcSourceIncarnation("kafka", physical)));
-        return new WriteCommitReceipt(id, tenant, "lake", "raw.events", RealtimeCdcOutputHandle.MODE, 2,
-                Sha256Digests.sha256Hex(id), WriteCommitState.COMMITTED, 1000, false, true, source, null);
+        return new HistoryReceipt(tenant, new QualifiedTableName("lake", "raw", "events"), 2,
+                new CdcWriteCheckpoint(id, Sha256Digests.sha256Hex(id), WriteCommitState.COMMITTED, source));
     }
 
     @Test

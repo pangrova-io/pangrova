@@ -519,8 +519,7 @@ public final class TrainingDatasetStatementService {
 
     /** Only the original read owner can resolve the actual journal receipt into an immutable history definition. */
     Version createRealtimeHistoryCandidate(CreateTrainingDatasetStatement statement, QuerySession session,
-            String executionId, java.util.function.Function<String,
-                    Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>> receipts) {
+            String executionId, TrainingDatasetReadService.HistoryReceipts receipts) {
         var owner = session.queryAuthority().orElseThrow();
         try (var operation = owner.enterOperation()) {
             var key = key(statement.datasetName(), statement.version(), session);
@@ -545,7 +544,8 @@ public final class TrainingDatasetStatementService {
                     new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(),
                             new org.pangrova.connector.api.metadata.table.SchemaTableName(
                                     sourceName.schema(), sourceName.table())),
-                    context.base().publication(), SnapshotPinOwner.fromId(pinOwner), receipt.commitFingerprint(),
+                    context.base().publication(), SnapshotPinOwner.fromId(pinOwner),
+                    receipt.checkpoint().commitFingerprint(),
                     original.streamId(), original.sourceEpoch(), original.physicalSource().orElseThrow());
             var selector = TrainingDatasetSourceRetention.historySelector(selected);
             context.restore(selector);
@@ -565,12 +565,11 @@ public final class TrainingDatasetStatementService {
         }
     }
 
-    static org.pangrova.persistence.query.api.commit.WriteCommitReceipt enrollmentReceipt(QuerySession caller,
+    static TrainingDatasetReadService.HistoryReceipt enrollmentReceipt(QuerySession caller,
             TrainingDatasetDefinitionValidator.SourceSelector source, String executionId,
-            java.util.function.Function<String,
-                    Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>> receipts) {
-        return receipts.apply(executionId)
-                .filter(receipt -> executionId.equals(receipt.queryId())
+            TrainingDatasetReadService.HistoryReceipts receipts) {
+        return receipts.original(caller, source.name(), executionId)
+                .filter(receipt -> executionId.equals(receipt.checkpoint().queryId())
                         && receipt.baseSnapshotId() == source.snapshotId()
                         && matchesHistorySource(caller, source.name(), receipt))
                 .orElseThrow(() -> invalid("Original committed event receipt is unavailable"));
@@ -578,11 +577,11 @@ public final class TrainingDatasetStatementService {
 
     static org.pangrova.connector.api.commit.CdcSourceCommitIdentity requireOriginalHistoryReceipt(
             QuerySession session, TrainingDatasetDefinitionValidator.SourceSelector source,
-            org.pangrova.persistence.query.api.commit.WriteCommitReceipt receipt) {
+            TrainingDatasetReadService.HistoryReceipt receipt) {
         if (receipt.baseSnapshotId() != source.snapshotId() || !matchesHistorySource(session, source.name(), receipt)) {
             throw invalid("Original committed event receipt differs from the retained Dataset source");
         }
-        var sourceIdentity = receipt.cdcSource();
+        var sourceIdentity = receipt.checkpoint().cdcSource();
         if (sourceIdentity.eventTimeEvidence().orElseThrow().ranges().stream()
                 .noneMatch(range -> range.decodedEnvelopes() > 0)) {
             throw invalid("A control-only checkpoint cannot be pinned as an event batch");
@@ -592,14 +591,12 @@ public final class TrainingDatasetStatementService {
 
     static boolean matchesHistorySource(QuerySession session,
             org.pangrova.connector.api.metadata.table.QualifiedTableName name,
-            org.pangrova.persistence.query.api.commit.WriteCommitReceipt receipt) {
-        return receipt.state() == org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED
-                && receipt.tenantId().equals(session.tenantId()) && receipt.catalogName().equals(name.catalog())
-                && receipt.tableName().equals(name.schema() + "." + name.table()) && receipt.baseSnapshotId() > 0
-                && org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle.MODE.equals(receipt.writeMode())
-                && receipt.cdcWrite() && receipt.cdcSource() != null
-                && receipt.cdcSource().physicalSource().isPresent()
-                && receipt.cdcSource().eventTimeEvidence().isPresent();
+            TrainingDatasetReadService.HistoryReceipt receipt) {
+        var checkpoint = receipt.checkpoint();
+        return checkpoint.state() == org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED
+                && receipt.tenantId().equals(session.tenantId()) && receipt.table().equals(name)
+                && receipt.baseSnapshotId() > 0 && checkpoint.cdcSource().physicalSource().isPresent()
+                && checkpoint.cdcSource().eventTimeEvidence().isPresent();
     }
 
     void authorizeHistorySource(QuerySession caller,

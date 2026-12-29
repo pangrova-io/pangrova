@@ -124,6 +124,15 @@ pub(super) async fn exercise(
         register.intent_sha256 = register.digest().unwrap();
         receipt(Box::pin(submit(sm, f, &register)).await);
         Some(Box::new(GeneratedColumns {
+            metadata: meta_protocol::object::ImmutableObjectRef {
+                provider: meta_protocol::object::ObjectProvider::S3,
+                scope_sha256: [18; 32],
+                object_key: "root/metadata/a.metadata.json".into(),
+                version_id: "version-1".into(),
+                size_bytes: 79,
+                content_sha256: [19; 32],
+            },
+            snapshot: None,
             declaration: [22; 32],
             models: vec![ModelBinding {
                 name: model.name.clone(),

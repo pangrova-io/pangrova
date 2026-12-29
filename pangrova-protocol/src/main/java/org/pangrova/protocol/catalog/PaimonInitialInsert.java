@@ -5,7 +5,6 @@ import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 
@@ -16,7 +15,7 @@ import java.util.OptionalLong;
 
 /** Only the authenticated, still unpublished target of one foreground INSERT. */
 @Internal
-public final class PaimonInitialInsert implements ConnectorContext, PaimonServingCatalog {
+public final class PaimonInitialInsert implements PaimonServingCatalog.InitialInsert {
     private final Initial original;
     private final String actor;
     private final ConnectorQueryAuthority authority;
@@ -41,7 +40,7 @@ public final class PaimonInitialInsert implements ConnectorContext, PaimonServin
     public Runnable requireCurrent() { return requireCurrent; }
 
     /** A matching query ID cannot substitute for the creation owner's actual authority. */
-    public void requireSession(ConnectorSession session) {
+    @Override public void requireSession(ConnectorSession session) {
         if (!actor.equals(session.getUser()) || session.getQueryAuthority().orElse(null) != authority
                 || authority.isClosed()) throw denied();
     }

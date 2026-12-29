@@ -291,6 +291,11 @@ public final class FileRegistryAuthorityClient {
         };
     }
 
+    /** Bind the durable Stage request journal to this enrolled Coordinator. */
+    public StageImportAuthorityClient stageImports() {
+        return new StageImportAuthorityClient(this, route);
+    }
+
     /** The same selected Coordinator and source route own external table metadata. */
     public ExternalRegistrationClient externalRegistrations() {
         return new ExternalRegistrationClient(this, route);

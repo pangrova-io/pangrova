@@ -22,6 +22,7 @@ import org.pangrova.connector.api.query.ConnectorQueryOperation;
 import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonInitialInsert;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
@@ -71,6 +72,15 @@ class PaimonInitialWriteAdmissionTest {
         var binding = binding(connector.getOutputHandleCodec(), raw, output);
         var format = new PaimonSdkCatalogFormat();
         format.requireOriginalOutput(raw, selection, binding);
+        var journal = new PaimonCatalogFormat.JournalIntent(TABLE.toString(), "INSERT", -1,
+                binding.toByteArray(), "a".repeat(64), true);
+        format.verifyPlannedAppend(journal, raw, source.root(), source.revision(), 0);
+        format.requireSeedOutput(journal, source.seed());
+        assertThatThrownBy(() -> format.verifyPlannedAppend(journal, raw, source.root(), UUID.randomUUID(), 0))
+                .isInstanceOf(IllegalArgumentException.class);
+        var foreign = initial(Map.of("primary-key", "id", "bucket", "2"));
+        assertThatThrownBy(() -> format.requireSeedOutput(journal, foreign.seed()))
+                .isInstanceOf(IllegalArgumentException.class);
         var request = request(binding);
         assertThat(format.isIssuedWorkerAppend(request)).isTrue();
         var allocation = format.allocateWorker(request, raw, selection);

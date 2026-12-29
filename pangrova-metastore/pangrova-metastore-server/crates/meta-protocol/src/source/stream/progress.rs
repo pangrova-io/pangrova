@@ -14,6 +14,8 @@ pub struct Progress {
     pub table_uuid: Id,
     pub fingerprint: Hash,
     pub applied: u64,
+    pub ordinal: u64,
+    pub last_event: Option<Hash>,
     pub points: Vec<Point>,
     pub blocked: bool,
     pub frontier: Option<InstantValue>,
@@ -72,6 +74,12 @@ impl Progress {
         p.extend(self.fingerprint);
         positive(self.applied)?;
         p.extend(self.applied.to_be_bytes());
+        positive(self.ordinal)?;
+        p.extend(self.ordinal.to_be_bytes());
+        if let Some(d) = self.last_event {
+            require_hash(&d)?;
+        }
+        p.extend(self.last_event.unwrap_or_default());
         p.extend((self.points.len() as u16).to_be_bytes());
         for point in &self.points {
             if point.partition > i32::MAX as u32 || point.next > i64::MAX as u64 {
@@ -90,6 +98,8 @@ impl Progress {
         let table_uuid = id(r)?;
         let fingerprint = hash(r)?;
         let applied = r.u64()?;
+        let ordinal = r.u64()?;
+        let last = hash(r)?;
         let count = r.u16()?;
         if !(1..=128).contains(&count) {
             return Err(CodecError::Bounds);
@@ -114,6 +124,8 @@ impl Progress {
             table_uuid,
             fingerprint,
             applied,
+            ordinal,
+            last_event: (last != [0; 32]).then_some(last),
             points,
             blocked,
             frontier,

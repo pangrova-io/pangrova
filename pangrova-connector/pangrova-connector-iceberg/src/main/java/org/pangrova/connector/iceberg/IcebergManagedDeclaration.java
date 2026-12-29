@@ -36,6 +36,63 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
     private static final int MAX_FIELDS = 1024;
 
     @Override
+    public Publication publication(UUID tableUuid, String tableRoot, MetadataObject metadata,
+            Optional<MetadataObject> previous) {
+        var current = original(tableUuid, tableRoot, metadata);
+        var snapshot = current.currentSnapshot();
+        if (previous.isEmpty()) {
+            requireInitial(current);
+        } else {
+            var previousObject = previous.orElseThrow();
+            var parent = original(tableUuid, tableRoot, previousObject);
+            var base = parent.currentSnapshot();
+            if (base == null) requireInitial(parent);
+            var history = current.previousFiles();
+            if (!metadata.receipt().revision().scopeSha256()
+                    .equals(previousObject.receipt().revision().scopeSha256())
+                    || metadata.receipt().uri().equals(previousObject.receipt().uri())
+                    || history.isEmpty()
+                    || !history.get(history.size() - 1).file().equals(previousObject.receipt().uri())
+                    || !current.schema().sameSchema(parent.schema())
+                    || current.currentSchemaId() != parent.currentSchemaId()
+                    || !current.properties().equals(parent.properties())
+                    || current.defaultSpecId() != parent.defaultSpecId()
+                    || current.defaultSortOrderId() != parent.defaultSortOrderId()
+                    || snapshot == null || !org.apache.iceberg.DataOperations.APPEND.equals(snapshot.operation())
+                    || !java.util.Objects.equals(snapshot.parentId(), base == null ? null : base.snapshotId())
+                    || snapshot.sequenceNumber() != Math.addExact(parent.lastSequenceNumber(), 1)
+                    || current.lastSequenceNumber() != snapshot.sequenceNumber()
+                    || snapshot.schemaId() == null || snapshot.schemaId() != current.currentSchemaId()) {
+                throw new IllegalArgumentException("Expected a direct managed Iceberg append");
+            }
+        }
+        var fields = current.schema().columns().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                org.apache.iceberg.types.Types.NestedField::fieldId, org.apache.iceberg.types.Types.NestedField::name));
+        return new Publication(snapshot == null ? OptionalLong.empty() : OptionalLong.of(snapshot.snapshotId()),
+                current.lastSequenceNumber(), fields, current.properties());
+    }
+
+    private static TableMetadata original(UUID uuid, String root, MetadataObject object) {
+        var receipt = object.receipt();
+        StorageObjectScope.object("s3", root + "/metadata", receipt.uri());
+        var value = IcebergPublicationMetadata.read(new InMemoryInputFile(receipt.uri(), object.bytes()));
+        if (uuid.equals(new UUID(0, 0)) || receipt.revision().provider() != StorageType.S3
+                || value.formatVersion() != 2 || !uuid.toString().equals(value.uuid())
+                || !root.equals(value.location()) || value.schema().columns().size() > MAX_FIELDS) {
+            throw new IllegalArgumentException("Original metadata differs from the managed Iceberg table");
+        }
+        return value;
+    }
+
+    private static void requireInitial(TableMetadata metadata) {
+        if (metadata.currentSnapshot() != null || metadata.lastSequenceNumber() != 0
+                || !metadata.snapshots().isEmpty() || !metadata.refs().isEmpty()
+                || !metadata.snapshotLog().isEmpty() || !metadata.previousFiles().isEmpty()) {
+            throw new IllegalArgumentException("Expected original empty Iceberg metadata");
+        }
+    }
+
+    @Override
     public ConnectorReadSelection bind(SchemaTableName table, UUID tableUuid, String tableRoot, long snapshotId,
             Map<Integer, String> fields, MetadataObject metadata) {
         if (table.schema().isBlank() || table.table().isBlank() || table.table().contains("$")

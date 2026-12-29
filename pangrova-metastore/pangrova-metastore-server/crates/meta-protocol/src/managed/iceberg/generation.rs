@@ -9,6 +9,7 @@ use super::{
 use crate::{
     command::framed,
     index::Hash,
+    object::{ImmutableObjectRef, ObjectProvider},
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
     source::embedding::Model,
     state::generation_prefix,
@@ -43,11 +44,34 @@ impl ModelBinding {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GeneratedColumns {
+    pub metadata: ImmutableObjectRef,
+    pub snapshot: Option<(u64, u64)>,
     pub declaration: Hash,
     pub models: Vec<ModelBinding>,
 }
 
+const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 impl GeneratedColumns {
+    pub(super) fn require_location(
+        &self,
+        root: &str,
+        uri: &str,
+        version: u8,
+    ) -> Result<(), CodecError> {
+        if version != 2
+            || self.metadata.provider != ObjectProvider::S3
+            || !uri.starts_with(&format!("{root}/metadata/"))
+            || uri
+                .strip_prefix("s3://")
+                .and_then(|v| v.split_once('/'))
+                .map(|(_, key)| key)
+                != Some(self.metadata.object_key.as_str())
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(())
+    }
+
     pub(super) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
         if self.declaration == [0; 32]
             || !(1..=MAX_MODELS).contains(&self.models.len())
@@ -72,6 +96,12 @@ impl GeneratedColumns {
             out.extend(model.dimension.to_be_bytes());
             out.extend(model.digest);
         }
+        self.metadata.append(out, MAX_METADATA_BYTES)?;
+        out.push(u8::from(self.snapshot.is_some()));
+        if let Some((snapshot, sequence)) = self.snapshot {
+            out.extend(super::revision(snapshot)?.to_be_bytes());
+            out.extend(super::revision(sequence)?.to_be_bytes());
+        }
         Ok(())
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -90,7 +120,15 @@ impl GeneratedColumns {
                 digest: bytes(r)?,
             });
         }
+        let metadata = ImmutableObjectRef::read(r, MAX_METADATA_BYTES)?;
+        let snapshot = match r.u8()? {
+            0 => None,
+            1 => Some((r.u64()?, r.u64()?)),
+            _ => return Err(CodecError::NonCanonical),
+        };
         let value = Self {
+            metadata,
+            snapshot,
             declaration,
             models,
         };

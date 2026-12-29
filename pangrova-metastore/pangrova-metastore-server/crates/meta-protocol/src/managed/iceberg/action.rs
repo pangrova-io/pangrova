@@ -143,6 +143,12 @@ impl ManagedIcebergCatalogAction {
                 super::identity::root_hash(root)?;
                 append_location(out, root)?;
                 append_location(out, metadata_location)?;
+                if let Some(generated) = permit.as_ref().and_then(|p| p.generated.as_ref()) {
+                    generated.require_location(root, metadata_location, *format_version)?;
+                    if generated.snapshot.is_some() {
+                        return Err(CodecError::Inconsistent);
+                    }
+                }
                 out.push(checked_format(*format_version)?);
                 if let Some(evidence) = permit {
                     evidence.append(out)?;

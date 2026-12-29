@@ -118,8 +118,10 @@ impl SourceBootstrapCell {
                 | SourceCell::IcebergRoot(_)
                 | SourceCell::Embedding(_)
                 | SourceCell::ModelReference(_)
+                | SourceCell::EventHead(_)
                 | SourceCell::StreamCheckpoint(_)
                 | SourceCell::Stream(_)
+                | SourceCell::StageImport(_)
                 | SourceCell::SecurityAudit(_)
                 | SourceCell::PaimonEvolution(_)
                 | SourceCell::Paimon(_)
@@ -1117,7 +1119,7 @@ impl PendingSourceImportProof {
             crate::source::publication::SourceRelativeValue::Subject(_)
                 | crate::source::publication::SourceRelativeValue::Materialization(_)
                 | crate::source::publication::SourceRelativeValue::Source(
-                    SourceCell::StreamCheckpoint(_)
+                    SourceCell::EventHead(_) | SourceCell::StreamCheckpoint(_)
                 )
                 | crate::source::publication::SourceRelativeValue::Source(SourceCell::Stream(_))
                 | crate::source::publication::SourceRelativeValue::Source(
@@ -1125,6 +1127,7 @@ impl PendingSourceImportProof {
                         | SourceCell::Paimon(_)
                         | SourceCell::Embedding(_)
                         | SourceCell::ModelReference(_)
+                        | SourceCell::StageImport(_)
                         | SourceCell::SecurityAudit(_)
                 )
                 | crate::source::publication::SourceRelativeValue::Lineage(_)

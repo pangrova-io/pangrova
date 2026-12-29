@@ -113,10 +113,11 @@ fn lookup(
         }
         "lance" => {
             let key = published::source_head_identity_key(g, name, incarnation).map_err(err)?;
-            let Some(SourceCell::Head(head)) = selected.source(key)? else {
-                return Ok(None);
+            let source = match selected.source(key)? {
+                Some(SourceCell::Head(head)) => head.source,
+                Some(SourceCell::EventHead(head)) => head.source,
+                _ => return Ok(None),
             };
-            let source = head.source;
             if source.table != *name
                 || source.deployment_incarnation != incarnation
                 || catalog

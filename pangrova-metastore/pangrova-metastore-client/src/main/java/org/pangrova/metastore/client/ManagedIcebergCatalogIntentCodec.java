@@ -2,6 +2,10 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
@@ -114,9 +118,40 @@ public final class ManagedIcebergCatalogIntentCodec {
         }
     }
 
+    /** A generated declaration and its exact native metadata. The first SDK snapshot is created by APPEND. */
+    public record GeneratedHead(GeneratedColumns columns, ExactObjectRevision metadata, String sha256,
+                                java.util.OptionalLong snapshot, long sequence) {
+        private static final long MAX_METADATA_BYTES = 64L * 1024 * 1024;
+
+        public GeneratedHead {
+            Objects.requireNonNull(columns);
+            new ObjectRef(metadata, sha256).requireLimit(MAX_METADATA_BYTES);
+            if (metadata.provider() != StorageType.S3 || (snapshot.isPresent()
+                    ? snapshot.getAsLong() <= 0 || sequence <= 0 : sequence != 0)) {
+                throw invalid("generated metadata identity");
+            }
+        }
+
+        private void requireLocation(String uri) {
+            if (!StorageObjectScope.canonical("s3", uri).getRawPath().equals("/" + metadata.objectKey())) {
+                throw invalid("generated metadata location");
+            }
+        }
+
+        private void write(DataOutputStream out) throws IOException {
+            columns.write(out);
+            ImmutableRootRefCodec.writeObject(out, new ObjectRef(metadata, sha256));
+            out.writeBoolean(snapshot.isPresent());
+            if (snapshot.isPresent()) {
+                out.writeLong(snapshot.getAsLong());
+                out.writeLong(sequence);
+            }
+        }
+    }
+
     /** Original foreground owner and the exact accepted SQL event. */
     public record CreatePermit(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256,
-                               long authorizationRevision, Optional<GeneratedColumns> generated) {
+                               long authorizationRevision, Optional<GeneratedHead> generated) {
         public CreatePermit {
             Objects.requireNonNull(generated);
             Objects.requireNonNull(owner);
@@ -135,6 +170,11 @@ public final class ManagedIcebergCatalogIntentCodec {
             nonZero(tableUuid);
             checkLocation(location, "location");
             checkLocation(metadataLocation, "metadata location");
+            permit.flatMap(CreatePermit::generated).ifPresent(head -> {
+                if (head.snapshot().isPresent() || formatVersion != 2) throw invalid("generated initial head");
+                StorageObjectScope.object("s3", location + "/metadata", metadataLocation);
+                head.requireLocation(metadataLocation);
+            });
             checkFormatVersion(formatVersion);
         }
         @Override public int tag() { return 4; }

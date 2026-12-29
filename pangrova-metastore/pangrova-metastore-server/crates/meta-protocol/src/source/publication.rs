@@ -617,8 +617,10 @@ pub enum SourceCell {
     Index(Box<crate::source::indexing::Directory>),
     Embedding(Box<crate::source::embedding::Model>),
     ModelReference(Box<crate::managed::iceberg::ModelReference>),
+    EventHead(Box<crate::source::event::Head>),
     StreamCheckpoint(Box<crate::source::stream::checkpoint::Enrollment>),
     Stream(Box<crate::source::stream::Cell>),
+    StageImport(Box<crate::source::file::import::Job>),
     Cdc(Box<crate::source::cdc::Lease>),
     FileSpace(Box<crate::source::file::FileSpaceState>),
     FileSpaceName(Box<crate::source::file::FileSpaceNameIndex>),
@@ -779,12 +781,20 @@ impl SourceCell {
                 p.push(35);
                 v.append(&mut p)?;
             }
+            Self::EventHead(v) => {
+                p.push(41);
+                v.append(&mut p)?;
+            }
             Self::StreamCheckpoint(v) => {
                 p.push(37);
                 v.append(&mut p)?;
             }
             Self::Stream(v) => {
                 p.push(33);
+                v.append(&mut p)?;
+            }
+            Self::StageImport(v) => {
+                p.push(40);
                 v.append(&mut p)?;
             }
             Self::Cdc(v) => {
@@ -902,10 +912,12 @@ impl SourceCell {
                 &mut r,
             )?)),
             35 => Self::Embedding(Box::new(crate::source::embedding::Model::read(&mut r)?)),
+            41 => Self::EventHead(Box::new(crate::source::event::Head::read(&mut r)?)),
             37 => Self::StreamCheckpoint(Box::new(
                 crate::source::stream::checkpoint::Enrollment::read(&mut r)?,
             )),
             33 => Self::Stream(Box::new(crate::source::stream::Cell::read(&mut r)?)),
+            40 => Self::StageImport(Box::new(crate::source::file::import::Job::read(&mut r)?)),
             28 => Self::Cdc(Box::new(crate::source::cdc::Lease::read(&mut r)?)),
             22 => Self::FileSpace(Box::new(crate::source::file::FileSpaceState::read(&mut r)?)),
             23 => Self::FileSpaceName(Box::new(crate::source::file::FileSpaceNameIndex::read(
@@ -1111,9 +1123,19 @@ fn source_key(generation: u64, tag: u8, id: &[u8]) -> Result<Vec<u8>, CodecError
     Ok(p)
 }
 impl SourceCell {
+    /// Physical identity shared by native Lance tables. Readers still select the concrete head.
+    pub fn lance_identity(&self) -> Option<&SourceIdentity> {
+        match self {
+            Self::Head(head) => Some(&head.source),
+            Self::EventHead(head) => Some(&head.source),
+            _ => None,
+        }
+    }
+
     pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
         match self {
             Self::Head(v) => source_head_key(generation, &v.source),
+            Self::EventHead(v) => source_head_key(generation, &v.source),
             Self::IcebergHead(v) => source_head_identity_key(
                 generation,
                 &v.identity.table,
@@ -1168,6 +1190,9 @@ impl SourceCell {
             Self::ModelReference(v) => v.key(generation),
             Self::StreamCheckpoint(v) => v.key(generation),
             Self::Stream(v) => v.key(generation),
+            Self::StageImport(v) => {
+                crate::source::file::import::key(generation, &v.original.import_id)
+            }
             Self::Cdc(v) => crate::source::cdc::key(generation, &v.owner.stream_id),
             Self::FileSpace(v) => crate::source::file::file_space_key(generation, &v.id),
             Self::FileSpaceName(v) => crate::source::file::file_space_name_key(
@@ -1432,6 +1457,7 @@ pub enum SourceIntent {
     MaterializationRefresh(Box<crate::source::materialization::Refresh>),
     Materialization(Box<crate::source::materialization::Intent>),
     Stream(Box<crate::source::stream::Intent>),
+    StageImport(Box<crate::source::file::import::Intent>),
     Cdc(Box<crate::source::cdc::Intent>),
     PaimonAddColumn(Box<crate::source::paimon::AddColumnIntent>),
     PaimonCreate(Box<crate::source::paimon::CreateIntent>),
@@ -1490,6 +1516,7 @@ impl SourceIntent {
             | Self::MaterializationRefresh(_)
             | Self::Materialization(_)
             | Self::Stream(_)
+            | Self::StageImport(_)
             | Self::Cdc(_)
             | Self::PaimonAddColumn(_)
             | Self::PaimonCreate(_)
@@ -1528,6 +1555,7 @@ impl SourceIntent {
             SourceIntent::MaterializationRefresh(_) => 63,
             SourceIntent::Materialization(_) => 61,
             SourceIntent::Stream(_) => 56,
+            SourceIntent::StageImport(_) => 64,
             SourceIntent::Cdc(_) => 51,
             SourceIntent::PaimonAddColumn(_) => 59,
             SourceIntent::PaimonCreate(_) => 55,
@@ -1601,6 +1629,7 @@ impl SourceIntent {
             SourceIntent::MaterializationRefresh(i) => i.append(p)?,
             SourceIntent::Materialization(i) => i.append(p)?,
             SourceIntent::Stream(i) => i.append(p)?,
+            SourceIntent::StageImport(i) => i.append(p)?,
             SourceIntent::Cdc(i) => i.append(p)?,
             SourceIntent::PaimonAddColumn(i) => i.append(p)?,
             SourceIntent::PaimonCreate(i) => i.append(p)?,
@@ -1657,6 +1686,9 @@ impl SourceIntent {
                 crate::source::materialization::Intent::read(r)?,
             )),
             56 => SourceIntent::Stream(Box::new(crate::source::stream::Intent::read(r)?)),
+            64 => {
+                SourceIntent::StageImport(Box::new(crate::source::file::import::Intent::read(r)?))
+            }
             51 => SourceIntent::Cdc(Box::new(crate::source::cdc::Intent::read(r)?)),
             59 => SourceIntent::PaimonAddColumn(Box::new(
                 crate::source::paimon::AddColumnIntent::read(r)?,
@@ -1868,6 +1900,7 @@ impl SourceIntent {
             }
             (Self::Materialization(i), SourceOutcome::Materialization(o)) => i.matches_outcome(o),
             (Self::Stream(i), SourceOutcome::Stream(o)) => i.matches_outcome(o),
+            (Self::StageImport(i), SourceOutcome::StageImport(d)) => i.digest()? == *d,
             (Self::Cdc(i), SourceOutcome::Cdc(o)) => {
                 i.owner.stream_id == o.stream_id && i.registration.is_some() == o.registered
             }
@@ -2038,6 +2071,7 @@ impl SourceIntent {
             ),
             Self::Materialization(i) => i.transport_subject(),
             Self::Stream(i) => i.transport_subject(),
+            Self::StageImport(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::Cdc(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::PaimonAddColumn(i) => i.transport_subject(),
             Self::PaimonCreate(i) => i.transport_subject(),
@@ -2382,6 +2416,7 @@ pub enum SourceOutcome {
     StreamCheckpoint([u8; 32]),
     Materialization(crate::source::materialization::Outcome),
     Stream(crate::source::stream::Outcome),
+    StageImport(Hash),
     Cdc(crate::source::cdc::Outcome),
     PaimonAddColumn(Hash),
     PaimonCreate(Hash),
@@ -2678,6 +2713,11 @@ impl SourceAuthorityReceipt {
                 p.push(33);
                 o.append(&mut p)?;
             }
+            SourceOutcome::StageImport(d) => {
+                p.push(41);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
             SourceOutcome::Cdc(ref o) => {
                 p.push(28);
                 o.append(&mut p)?;
@@ -2972,6 +3012,7 @@ impl SourceAuthorityReceipt {
                 &mut r,
             )?),
             33 => SourceOutcome::Stream(crate::source::stream::Outcome::read(&mut r)?),
+            41 => SourceOutcome::StageImport(hash(&mut r)?),
             28 => SourceOutcome::Cdc(crate::source::cdc::Outcome::read(&mut r)?),
             36 => SourceOutcome::PaimonAddColumn(hash(&mut r)?),
             32 => SourceOutcome::PaimonCreate(hash(&mut r)?),
@@ -3112,6 +3153,7 @@ pub const SOURCE_TAGS: &[u8] = &[
     65,
     68,
     69,
+    crate::source::file::import::TAG,
     crate::source::file::FILE_REGISTRY_TAG,
     71,
     crate::source::indexing::TAG,
@@ -3148,6 +3190,7 @@ pub fn validate_source_relative_record(
         }
         Some(
             31..=33
+            | crate::source::file::import::TAG
             | crate::source::file::FILE_REGISTRY_TAG
             | crate::source::file::declaration::DECLARATION_TAG
             | crate::source::external::TAG

@@ -13,6 +13,23 @@ import java.util.UUID;
 /** Decodes a managed table declaration from authenticated bytes without opening a live catalog. */
 @Experimental
 public interface ManagedIcebergDeclaration {
+    /** A write parent has no snapshot until the first native append. It conveys no scan permission. */
+    record Publication(java.util.OptionalLong snapshot, long sequence, Map<Integer, String> fields,
+                       Map<String, String> properties) {
+        public Publication {
+            fields = Map.copyOf(fields);
+            properties = Map.copyOf(properties);
+            if (fields.isEmpty() || (snapshot.isPresent()
+                    ? snapshot.getAsLong() <= 0 || sequence <= 0 : sequence != 0)) {
+                throw new IllegalArgumentException("Invalid Iceberg write parent");
+            }
+        }
+    }
+
+    /** Authenticate an empty CREATE or its next direct APPEND from exact, bounded SDK metadata bytes. */
+    Publication publication(UUID tableUuid, String tableRoot, MetadataObject metadata,
+                            java.util.Optional<MetadataObject> previous);
+
     /**
      * The caller verifies the current tenant, deployment, table head, ACL revision and exact object receipt.
      * Fields are the complete signed top-level ID/name roster, including denied or masked columns.

@@ -572,6 +572,15 @@ pub fn qualify_source_transport(
                 expires_at: Some(expires),
             }
         }
+        SourceIntent::StageImport(i) => {
+            let Some(expires) = apply::stage_import::authorize(&mut selected, i, target, now)?
+            else {
+                no!()
+            };
+            SourceAuthorization {
+                expires_at: Some(expires),
+            }
+        }
         SourceIntent::Cdc(i) => {
             let Some(expires) = apply::cdc::authorize(&mut selected, i, target, now)? else {
                 no!()

@@ -39,6 +39,34 @@ record MetaIcebergOriginals(ObjectLocation route, CoordinatorMetaCatalogAuthorit
         return new MetaIcebergOriginals(route, access, receipt);
     }
 
+    /** Observe only a fresh SDK output before publication. Previously committed parents always use exact receipts. */
+    static MetadataObject capture(Map<String, String> properties, SecretResolver secrets,
+            CoordinatorMetaCatalogAuthority.Access access, String root, String uri) {
+        var directory = StorageObjectScope.directory("s3", properties.get("warehouse"), root);
+        StorageObjectScope.object("s3", directory + "metadata", uri);
+        var relative = uri.substring(directory.length());
+        var route = CatalogMetadataLocation.s3(properties, secrets, access.tenant(), root,
+                ExactSourceReadContract.ICEBERG_REVISION_PROFILE);
+        access.requireLive();
+        try (var providers = ObjectStoreProviders.openExplicit(route.profile())) {
+            var accessor = providers.accessor(route.profile());
+            var revision = accessor.headExactVersion(route, relative);
+            if (!relative.equals(route.requireRevisionPath(StorageType.S3, revision))
+                    || revision.sizeBytes() <= 0
+                    || revision.sizeBytes() > ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES) {
+                throw new CatalogBackendException("Invalid new Iceberg metadata identity or size");
+            }
+            var bytes = new java.io.ByteArrayOutputStream(Math.toIntExact(revision.sizeBytes()));
+            var sha = ExactObjectRangeTransfer.streamRevisionTo(accessor, route, revision,
+                    ExactObjectRangeTransfer.MAX_RANGE_BYTES, bytes, ignored -> access.requireLive(),
+                    ignored -> access.requireLive(), access::requireLive);
+            access.requireLive();
+            return new MetadataObject(new MetadataReceipt(uri, revision, sha), bytes.toByteArray());
+        } catch (IOException failure) {
+            throw new CatalogBackendException("Cannot verify new Iceberg metadata", failure);
+        }
+    }
+
     static ManagedIcebergDeclaration decoder() {
         var declarations = ServiceLoader.load(ManagedIcebergDeclaration.class).stream().limit(2).toList();
         if (declarations.size() != 1) {

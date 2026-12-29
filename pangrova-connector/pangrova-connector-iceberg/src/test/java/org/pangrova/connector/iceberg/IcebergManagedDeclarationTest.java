@@ -40,6 +40,29 @@ class IcebergManagedDeclarationTest {
             .findFirst().orElseThrow();
 
     @Test
+    void emptyOriginalAndItsDirectAppendAreSeparateFromReadSnapshots() throws Exception {
+        var data = original();
+        var seed = decoder.publication(data.uuid(), data.root(), data.initial(), java.util.Optional.empty());
+        assertThat(seed.snapshot()).isEmpty();
+        assertThat(seed.sequence()).isZero();
+        assertThat(seed.fields()).isEqualTo(FIELDS);
+        assertThatThrownBy(() -> decoder.bind(TABLE, data.uuid(), data.root(), 1, FIELDS, data.initial()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var selected = decoder.publication(data.uuid(), data.root(), data.metadata(),
+                java.util.Optional.of(data.initial()));
+        assertThat(selected.snapshot()).hasValue(data.snapshot());
+        assertThat(selected.sequence()).isEqualTo(1);
+        assertThatThrownBy(() -> decoder.publication(data.uuid(), data.root(), data.metadata(),
+                java.util.Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> decoder.publication(UUID.randomUUID(), data.root(), data.initial(),
+                java.util.Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> decoder.publication(data.uuid(), data.root(), data.metadata(),
+                java.util.Optional.of(data.metadata()))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> decoder.publication(data.uuid(), data.root(), data.metadata(),
+                java.util.Optional.of(original().initial()))).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void readsOnlyTheExactHeaderAfterCatalogAndManifestFilesAreGone() throws Exception {
         var original = original();
         var selected = decoder.bind(TABLE, original.uuid(), original.root(), original.snapshot(), FIELDS,
@@ -122,7 +145,7 @@ class IcebergManagedDeclarationTest {
                 original.list(), original.manifest(), data)).isInstanceOf(IllegalArgumentException.class);
     }
 
-    private record Original(UUID uuid, String root, long snapshot, MetadataObject metadata,
+    private record Original(UUID uuid, String root, long snapshot, MetadataObject initial, MetadataObject metadata,
             MetadataObject list, MetadataObject manifest, MetadataReceipt data) {}
 
     private static MetadataObject read(BaseTable table, String uri) throws Exception {
@@ -139,13 +162,14 @@ class IcebergManagedDeclarationTest {
             var table = (BaseTable) catalog.createTable(key,
                     new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
                     PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+            var initial = read(table, table.operations().current().metadataFileLocation());
             table.newFastAppend().appendFile(DataFiles.builder(table.spec())
                     .withPath(table.location() + "/data/part.parquet")
                     .withFileSizeInBytes(100).withRecordCount(1).build()).commit();
             var current = table.operations().current();
             var uri = current.metadataFileLocation();
             var snapshot = current.currentSnapshot();
-            return new Original(UUID.fromString(current.uuid()), current.location(), snapshot.snapshotId(),
+            return new Original(UUID.fromString(current.uuid()), current.location(), snapshot.snapshotId(), initial,
                     read(table, uri), read(table, snapshot.manifestListLocation()),
                     read(table, snapshot.allManifests(table.io()).get(0).path()),
                     object(table.location() + "/data/part.parquet", "v3", new byte[100]).receipt());

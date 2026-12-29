@@ -111,8 +111,7 @@ public final class TrainingDatasetReadService {
     private final Optional<BlobFlightRole> blobFlightRole;
     private final Optional<BlobFlightRole> ossBlobFlightRole;
     private final Optional<OssBlobRestRole> ossBlobRestRole;
-    private final Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
-            originalHistoryReceipts;
+    private final HistoryReceipts originalHistoryReceipts;
     private final ConcurrentSkipListMap<String, PendingRead> localReads = new ConcurrentSkipListMap<>();
     private final TrainingDatasetReadReconciler readReconciler = new TrainingDatasetReadReconciler();
 
@@ -218,7 +217,7 @@ public final class TrainingDatasetReadService {
             QueryDispatcher execution, CoordinatorTaskTracker tracker,
             Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock) {
         this(statements, queries, execution, tracker, journal, timeout, clock, Optional.empty(),
-                ignored -> Optional.empty());
+                (session, table, id) -> Optional.empty());
     }
 
     /** The original deployment supplies independently verified history acceptance and its journal owner. */
@@ -226,8 +225,7 @@ public final class TrainingDatasetReadService {
             QueryDispatcher execution, CoordinatorTaskTracker tracker,
             Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock,
             Optional<HistoryReadRole> historyRole,
-            Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
-                    originalHistoryReceipts) {
+            HistoryReceipts originalHistoryReceipts) {
         this(statements, queries, execution, tracker, journal, timeout, clock, historyRole, originalHistoryReceipts,
                 Optional.empty());
     }
@@ -237,8 +235,7 @@ public final class TrainingDatasetReadService {
             QueryDispatcher execution, CoordinatorTaskTracker tracker,
             Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock,
             Optional<HistoryReadRole> historyRole,
-            Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
-                    originalHistoryReceipts, Optional<BlobFlightRole> blobFlightRole) {
+            HistoryReceipts originalHistoryReceipts, Optional<BlobFlightRole> blobFlightRole) {
         this(statements, queries, execution, tracker, journal, timeout, clock, historyRole,
                 originalHistoryReceipts, blobFlightRole, Optional.empty(), Optional.empty());
     }
@@ -248,8 +245,7 @@ public final class TrainingDatasetReadService {
             QueryDispatcher execution, CoordinatorTaskTracker tracker,
             Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock,
             Optional<HistoryReadRole> historyRole,
-            Function<String, Optional<org.pangrova.persistence.query.api.commit.WriteCommitReceipt>>
-                    originalHistoryReceipts, Optional<BlobFlightRole> blobFlightRole,
+            HistoryReceipts originalHistoryReceipts, Optional<BlobFlightRole> blobFlightRole,
             Optional<OssBlobRestRole> ossBlobRestRole, Optional<BlobFlightRole> ossBlobFlightRole) {
         this.blobFlightRole = Objects.requireNonNull(blobFlightRole);
         this.ossBlobRestRole = Objects.requireNonNull(ossBlobRestRole);
@@ -332,6 +328,17 @@ public final class TrainingDatasetReadService {
         return historyRole.map(ignored -> new RetainedHistoryAccess());
     }
 
+    /** Only a committed REALTIME publication can provide this projection. */
+    public record HistoryReceipt(String tenantId, org.pangrova.connector.api.metadata.table.QualifiedTableName table,
+            long baseSnapshotId, org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint checkpoint) {}
+
+    /** The caller has authorized this exact source before asking for the original execution. */
+    @FunctionalInterface
+    public interface HistoryReceipts {
+        Optional<HistoryReceipt> original(QuerySession caller,
+                org.pangrova.connector.api.metadata.table.QualifiedTableName table, String executionId);
+    }
+
     /** Minimal authorized selector for an original event batch, without broker or storage internals. */
     public record CommittedBatch(String executionId, long baseSnapshotId) {}
 
@@ -347,19 +354,19 @@ public final class TrainingDatasetReadService {
         /** Authorize before the journal query and verify every receipt before returning any selector. */
         public List<CommittedBatch> committedBatches(QuerySession caller,
                 org.pangrova.connector.api.metadata.table.QualifiedTableName table, String stream, String epoch,
+                HistoryReceipts selected,
                 Supplier<List<org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint>> lookup) {
             return CommittedEventHistory.authorizedMetadata(() -> statements.authorizeHistorySource(caller, table),
-                    () -> CommittedEventHistory.verify(caller, table, stream, epoch, lookup.get(),
-                            originalHistoryReceipts));
+                    () -> CommittedEventHistory.verify(caller, table, stream, epoch, lookup.get(), selected));
         }
 
         /** Exact journal evidence stays inside the same authorization boundary as ordinary head discovery. */
         public Optional<CommittedProgress> committedProgress(QuerySession caller,
                 org.pangrova.connector.api.metadata.table.QualifiedTableName table, String stream, String epoch,
-                Supplier<Optional<CdcEventProgress>> lookup) {
+                HistoryReceipts selected, Supplier<Optional<CdcEventProgress>> lookup) {
             return CommittedEventHistory.authorizedMetadata(() -> statements.authorizeHistorySource(caller, table),
                     () -> lookup.get().flatMap(progress -> CommittedEventHistory.progress(
-                            caller, table, stream, epoch, progress, originalHistoryReceipts)));
+                            caller, table, stream, epoch, progress, selected)));
         }
 
         public CompletionStage<TrainingDatasetLifecycleStore.Version> enroll(

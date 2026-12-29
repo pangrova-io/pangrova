@@ -12,6 +12,8 @@ import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.plugin.ConnectorContext;
+import org.pangrova.connector.runtime.classloader.PluginClassLoader;
+import org.pangrova.connector.runtime.enums.SharedPackagePolicy;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 
@@ -27,6 +29,38 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ConnectorHostContextTest {
+    @Test
+    void privatePaimonInsertRetainsOnlyTheScopedSessionCheck() throws Exception {
+        var host = Thread.currentThread().getContextClassLoader();
+        var denied = new SecurityException("different statement");
+        var calls = new AtomicInteger();
+        var original = (ConnectorContext) Proxy.newProxyInstance(host,
+                new Class<?>[] {PaimonServingCatalog.InitialInsert.class, PaimonCompactionAuthority.Provider.class},
+                (proxy, method, args) -> {
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
+                    if (method.getName().equals("managedSourceCatalog")) return Optional.empty();
+                    if (!method.getName().equals("requireSession")) throw new AssertionError(method);
+                    calls.incrementAndGet();
+                    throw denied;
+                });
+        var protocol = PaimonServingCatalog.class.getProtectionDomain().getCodeSource().getLocation();
+        try (var plugin = new PluginClassLoader("paimon", new URL[] {protocol}, host,
+                SharedPackagePolicy.NARROW.resolveSharedPackages(null))) {
+            var scoped = ConnectorHostContext.capture(original, plugin);
+            var type = plugin.loadClass(PaimonServingCatalog.InitialInsert.class.getName());
+            assertThat(type.isInstance(scoped)).isTrue();
+            assertThat(scoped).isNotSameAs(original).isNotInstanceOf(PaimonCompactionAuthority.Provider.class);
+            plugin.withContext(() -> {
+                assertThat(scoped.managedSourceCatalog()).isEmpty();
+                var initial = (PaimonServingCatalog.InitialInsert) scoped;
+                assertThatThrownBy(() -> initial.requireSession(null)).isSameAs(denied);
+                assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(plugin);
+                return null;
+            });
+            assertThat(calls).hasValue(1);
+        }
+    }
+
     @Test
     void btreeInvalidationLookupCrossesThePluginBoundaryWithoutPublicationAuthority() throws Exception {
         var host = Thread.currentThread().getContextClassLoader();

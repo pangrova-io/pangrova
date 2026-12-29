@@ -82,6 +82,7 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
                     || !parent.uuid().toString().equals(selected.tableUuid())) {
                 throw new SecurityException("Write gate differs from the elected Paimon schema");
             }
+            selected.requireJournal(intent);
             uuid = parent.uuid();
             revision = parent.schemaRevision();
         } else {

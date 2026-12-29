@@ -84,6 +84,16 @@ impl ManagedIcebergTable {
             require_advance(previous, &self.metadata_location)?;
         }
         checked_format(self.format_version)?;
+        if let Some(generated) = &self.generated {
+            generated.require_location(
+                &self.location,
+                &self.metadata_location,
+                self.format_version,
+            )?;
+            if generated.snapshot.is_some() != self.previous_metadata_location.is_some() {
+                return Err(CodecError::Inconsistent);
+            }
+        }
         revision(self.head_revision)?;
         Ok(())
     }

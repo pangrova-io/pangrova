@@ -145,6 +145,132 @@ pub(super) fn authorize(
     Ok(Some(auth))
 }
 
+/// An execution is globally unique. Never expose its stream name to another principal,
+/// or follow a retired checkpoint through a replacement stream of the same name.
+fn event_owner(
+    selected: &mut Selected<'_, '_>,
+    actor: &meta_protocol::source::session::SqlOwner,
+    execution: &str,
+) -> io::Result<Option<Head>> {
+    let g = selected.generation;
+    let key = stream::position_key(g, execution).map_err(err)?;
+    let position = match selected.source(key)? {
+        None => return Ok(None),
+        Some(SourceCell::Stream(c)) => match *c {
+            Cell::Position(p) if p.query_id == execution => p,
+            _ => return Err(err("invalid stream execution index")),
+        },
+        _ => return Err(err("wrong stream execution index")),
+    };
+    let key = stream::checkpoint::key(g, &position.checkpoint).map_err(err)?;
+    let Some(SourceCell::StreamCheckpoint(enrollment)) = selected.source(key)? else {
+        return Err(err("missing original event enrollment"));
+    };
+    if enrollment.identity.subject != *actor {
+        return Ok(None);
+    }
+    let current = head(selected, &actor.tenant, &enrollment.identity.name)?;
+    Ok(current.filter(|h| h.identity == enrollment.identity))
+}
+
+fn history_page(
+    selected: &mut Selected<'_, '_>,
+    query: &stream::history::Selection,
+    exact_event: bool,
+    h: &Head,
+    enrollment: &stream::checkpoint::Enrollment,
+    progress: &stream::progress::Progress,
+) -> io::Result<Option<stream::history::Page>> {
+    use stream::history::{Page, Publication, PAGE_ROWS};
+    if h.identity.checkpoint != query.checkpoint
+        || h.epoch != query.epoch
+        || query.progress_revision != progress.applied
+    {
+        return Ok(None);
+    }
+    let g = selected.generation;
+    let target = &h.identity.table;
+    let principal = &h.identity.subject.principal;
+    let Some(CatalogCell::Current(catalog)) =
+        selected.catalog(catalog::catalog_current_key(g, &target.catalog).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    // Resolve the current UUID and SELECT against the same view as INSERT.
+    let base = match catalog.provider.as_str() {
+        "lance" => {
+            let Some(live) = event::current(selected, target, principal, progress.table_uuid)?
+            else {
+                return Ok(None);
+            };
+            Some(live)
+        }
+        "iceberg" if !exact_event => {
+            let Some((uuid, root)) =
+                table::identity::resolve(selected, target, &catalog.incarnation, principal)?
+            else {
+                return Ok(None);
+            };
+            if uuid != progress.table_uuid || root.catalog_revision != catalog.revision {
+                return Ok(None);
+            }
+            None
+        }
+        _ => return Ok(None),
+    };
+    let total = progress.ordinal;
+    let mut rows = Vec::new();
+    let checkpoint = &query.checkpoint;
+    let end = if let Some(id) = &query.through_query {
+        let position = stream::position_key(g, id).map_err(err)?;
+        match selected.source(position)? {
+            None => return Ok((!selected.exhausted).then_some(Page { total, rows, base })),
+            Some(SourceCell::Stream(c)) => match *c {
+                Cell::Position(p) if p.checkpoint != *checkpoint => {
+                    return Ok((!selected.exhausted).then_some(Page { total, rows, base }));
+                }
+                Cell::Position(p) if p.ordinal <= total => p.ordinal,
+                _ => return Err(err("invalid checkpoint execution position")),
+            },
+            _ => return Err(err("wrong checkpoint execution locator")),
+        }
+    } else if let Some(before) = query.before {
+        if before > total {
+            return Ok(None);
+        }
+        before - 1
+    } else {
+        total
+    };
+    for ordinal in (1..=end)
+        .rev()
+        .take(if exact_event { 1 } else { PAGE_ROWS })
+    {
+        let key = stream::receipt_key(g, checkpoint, ordinal).map_err(err)?;
+        let Some((revision, SourceCell::Stream(c))) = selected.table_cell(key)? else {
+            return Ok(None);
+        };
+        let Cell::Receipt(row) = *c else {
+            return Err(err("wrong checkpoint ordinal"));
+        };
+        let index = stream::position_key(g, &row.position.query_id).map_err(err)?;
+        if revision != row.applied
+            || !row.belongs(enrollment, progress)
+            || matches!(row.publication, Publication::Event { .. }) != base.is_some()
+            || ordinal == end
+                && query
+                    .through_query
+                    .as_ref()
+                    .is_some_and(|id| id != &row.position.query_id)
+            || !matches!(selected.table_cell(index)?,Some((r,SourceCell::Stream(c))) if r==revision && matches!(*c,Cell::Position(ref p) if p==&row.position))
+        {
+            return Ok(None);
+        }
+        rows.push(*row);
+    }
+    Ok((!selected.exhausted).then_some(Page { total, rows, base }))
+}
+
 pub fn read_stream_definitions(
     view: &ReadView<'_>,
     generation: u64,
@@ -170,11 +296,12 @@ pub fn read_stream_definitions(
     if acl.require_active(&actor.principal, &actor.tenant).is_err() {
         return Ok(None);
     }
-    let rows = match &query.name {
-        Some(key) => head(&mut selected, &actor.tenant, key)?
+    let rows = match (&query.event_execution_id, &query.name) {
+        (Some(id), _) => event_owner(&mut selected, actor, id)?.into_iter().collect(),
+        (None, Some(key)) => head(&mut selected, &actor.tenant, key)?
             .into_iter()
             .collect(),
-        None => {
+        (None, None) => {
             let Some(rows) = all(&mut selected, &actor.tenant)? else {
                 return Ok(None);
             };
@@ -193,7 +320,7 @@ pub fn read_stream_definitions(
                 &h.identity.table.catalog,
             )?
         {
-            let enrollment = if query.name.is_some() {
+            let enrollment = if query.name.is_some() || query.event_execution_id.is_some() {
                 let k = stream::checkpoint::key(generation, &h.identity.checkpoint).map_err(err)?;
                 match selected.source(k)? {
                     None => None,
@@ -220,7 +347,39 @@ pub fn read_stream_definitions(
             } else {
                 None
             };
+            let exact = query.event_execution_id.as_ref().and_then(|id| {
+                progress.as_ref().map(|p| stream::history::Selection {
+                    checkpoint: h.identity.checkpoint,
+                    epoch: h.epoch,
+                    through_query: Some(id.clone()),
+                    before: None,
+                    progress_revision: p.applied,
+                })
+            });
+            if query.event_execution_id.is_some() && exact.is_none() {
+                return Ok(None);
+            }
+            let committed = if let Some(selector) = query.committed.as_ref().or(exact.as_ref()) {
+                let (Some(enrolled), Some(current)) = (&enrollment, &progress) else {
+                    return Ok(None);
+                };
+                let Some(page) = history_page(
+                    &mut selected,
+                    selector,
+                    exact.is_some(),
+                    &h,
+                    enrolled,
+                    current,
+                )?
+                else {
+                    return Ok(None);
+                };
+                Some(page)
+            } else {
+                None
+            };
             visible.push(stream::SelectedDefinition {
+                committed,
                 progress,
                 head: h,
                 enrollment,

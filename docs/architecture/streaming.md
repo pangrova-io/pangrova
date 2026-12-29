@@ -27,7 +27,26 @@ sidebar_label: "Streaming & CDC"
 > (including `store/memory` and `coordinator`). CDC format and writer providers
 > live under `org.pangrova.streaming.{format,writer}`.
 > MetaServer owns stream definitions, consumer registrations, lease renewal,
-> physical source enrollment and committed progress.
+> physical source enrollment, committed progress and per-checkpoint commit history.
+
+A successful CDC publication assigns a strictly increasing ordinal within its
+checkpoint. The same atomic operation writes the original CDC transcript, a
+reverse lookup by execution ID and the updated partition vector. A read pins
+the definition epoch, checkpoint and latest applied progress revision across
+pages. Each page returns at most six receipts in descending order. The reader
+reconstructs the requested closed interval in commit order and rejects gaps,
+a changed source identity or more than 64 batches. A control-only commit
+advances offsets while preserving the preceding event fingerprint. A reader
+must verify trailing controls and the active table identity before returning
+an event head. An Iceberg commit carries no event-table publication proof.
+Enrollment by execution ID first authorizes the selected source projection.
+An exact execution lookup then resolves the original checkpoint, checks its
+active stream owner, tenant and current table identity, and returns only the
+event receipt for that execution. Interval reads reuse the verified projections
+from those pages within one authorized selection. Each selection discards the
+previous receipts, including on failure.
+Snapshot verification checks both directions of the execution index, every
+predecessor and the current tip. A progress row alone cannot restore history.
 
 Both Coordinator and Worker composition roots install the Kafka source and builtin
 Canal, Debezium, and Maxwell JSON decoders as runtime SPI providers. When CDC is
@@ -158,6 +177,13 @@ for Worker execution, external publication and lost acknowledgement recovery
 remains open on the MetaServer path. A positive identity observation brackets
 a bounded operation. It does not provide atomicity between Kafka and object
 storage.
+
+For retained Lance event history, the MetaServer reader requires an event head
+at the current table name, UUID and catalog revision. An initialized event base
+(version 2) contains a prepared manifest and its original transaction with zero
+rows. A merged S3 base (version 3) also requires one exact data object. A blob
+extent pack or an imported table alone cannot establish an event base. These
+read constraints do not enable live event initialization or publication.
 
 ## 0. Product Positioning
 

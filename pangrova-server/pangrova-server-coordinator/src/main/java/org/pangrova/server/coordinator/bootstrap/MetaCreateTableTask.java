@@ -78,7 +78,8 @@ record MetaCreateTableTask(CoordinatorMetaCatalogAuthority authority, MetaCatalo
             var definition = TableDeclarationCompiler.compile(
                     new SchemaTableName(target.schema(), target.table()), statement);
             var generated = MetaGeneratedColumns.select(definition.properties(), access, binding.subject().principal());
-            var creation = new MetaIcebergCreation(context, binding, target, access, generated);
+            var creation = new MetaIcebergCreation(context, binding, target, access, generated,
+                    (root, uri) -> MetaIcebergOriginals.capture(selected.properties(), secrets, access, root, uri));
             publish(definition, creation, selected);
             return StatementResult.fromRows(List.of(), target.toString(), StatementCategory.DDL);
         }

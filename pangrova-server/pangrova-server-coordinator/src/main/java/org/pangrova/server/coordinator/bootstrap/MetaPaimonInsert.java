@@ -22,6 +22,7 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 import org.pangrova.metastore.client.PaimonCatalogClient.Schema;
 import org.pangrova.metastore.client.PaimonCatalogClient.SchemaPurpose;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.PaimonAppendSelection;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
@@ -219,6 +220,26 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             if (!parent().tenant().equals(tenant)) throw new SecurityException("Paimon INSERT tenant changed");
             return new OriginalSdkWritePlan(owner, tenant, com.google.protobuf.ByteString.copyFrom(output),
                     task -> requireCurrent().allocation(task), true);
+        }
+
+        /** Reopen the exact bound output persisted by the tracker before reserving any external effects. */
+        void requireJournal(WriteCommitEntry entry) {
+            if (!entry.queryId().equals(admission().queryId()) || !receipt.equals(entry.authorizationReceipt())
+                    || entry.fragments().size() != 1 || entry.cdcSource() != null || entry.copyFile() != null
+                    || !"INSERT".equals(entry.writeMode()) || entry.baseSnapshotId() != snapshotId()) {
+                throw new SecurityException("Paimon journal differs from its original INSERT");
+            }
+            var initial = lease.context.original();
+            var intent = new PaimonCatalogFormat.JournalIntent(entry.tableName(), entry.writeMode(),
+                    entry.baseSnapshotId(), entry.writeOutputBinding(), entry.commitFingerprint(), true);
+            var provider = initial.declaration().provider();
+            try (var service = lease.factory.acquireService(provider, PaimonCatalogFormat.class).orElseThrow()) {
+                service.call(format -> {
+                    format.verifyPlannedAppend(intent, initial.declaration(), initial.root(), initial.revision(), 0);
+                    format.requireSeedOutput(intent, initial.seed());
+                    return null;
+                });
+            }
         }
 
         OriginalSdkWriteAdmission.PaimonAppend allocation(TaskRequest task) {

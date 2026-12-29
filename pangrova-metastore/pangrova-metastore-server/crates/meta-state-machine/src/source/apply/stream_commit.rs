@@ -10,6 +10,7 @@ use meta_protocol::{
         self,
         checkpoint::{self, Enrollment, WatermarkPolicy},
         commit::{Commit, Selection},
+        history::{self, Publication, Receipt},
         progress::{Point, Progress},
         Cell,
     },
@@ -25,7 +26,7 @@ pub(super) fn plan(
     permit: &IcebergWritePermit,
     commit: &Commit,
     revision: u64,
-) -> Result<Change, PlanError> {
+) -> Result<Vec<Change>, PlanError> {
     let Some(term) = selected.leadership(
         &cmd.route,
         LeadershipPurpose::MaintenanceControl,
@@ -40,21 +41,65 @@ pub(super) fn plan(
     {
         return Err(PlanError::Denied);
     }
-    let proof = commit
-        .selection(permit.commit_fingerprint)
-        .map_err(|_| PlanError::Denied)?;
     let target = permit
         .selection(intent)
         .map_err(|_| PlanError::Denied)?
         .scope
         .target;
+    let table = meta_protocol::source::acl::TableIdentity {
+        tenant: target.tenant,
+        catalog: target.catalog,
+        schema: target.schema,
+        table: target.table,
+    };
+    append(
+        selected,
+        Original {
+            target: &table,
+            principal: &intent.principal,
+            query_id: &permit.owner.execution_id,
+            table_uuid: target.table_uuid,
+            fingerprint: permit.commit_fingerprint,
+            commit,
+        },
+        Publication::Iceberg,
+        revision,
+    )
+}
+
+/// The format owner supplies an already verified publication and held leadership.
+pub(super) struct Original<'a> {
+    pub target: &'a meta_protocol::source::acl::TableIdentity,
+    pub principal: &'a str,
+    pub query_id: &'a str,
+    pub table_uuid: [u8; 16],
+    pub fingerprint: [u8; 32],
+    pub commit: &'a Commit,
+}
+pub(super) fn append(
+    selected: &mut Selected<'_, '_>,
+    original: Original<'_>,
+    publication: Publication,
+    revision: u64,
+) -> Result<Vec<Change>, PlanError> {
+    let Original {
+        target,
+        principal,
+        query_id,
+        table_uuid,
+        fingerprint,
+        commit,
+    } = original;
+    let proof = commit
+        .selection(fingerprint)
+        .map_err(|_| PlanError::Denied)?;
     let Some(head) = crate::source::stream::head(selected, &target.tenant, &proof.stream)? else {
         return Err(conflict());
     };
     let identity = &head.identity;
     if head.suspended
         || head.epoch != commit.stream_epoch
-        || identity.subject.principal != intent.principal
+        || identity.subject.principal != principal
         || identity.checkpoint != proof.checkpoint
         || identity.table.catalog != target.catalog
         || identity.table.schema != target.schema
@@ -83,19 +128,56 @@ pub(super) fn plan(
     if selected.exhausted {
         return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
     }
-    let next = advance(
+    if let Some(p) = &previous {
+        let prior = stream::receipt_key(g, &proof.checkpoint, p.ordinal).map_err(err)?;
+        if !matches!(selected.source(prior)?,Some(SourceCell::Stream(row)) if matches!(row.as_ref(), Cell::Receipt(r) if r.belongs(&enrollment,p) && std::mem::discriminant(&r.publication)==std::mem::discriminant(&publication)))
+        {
+            return Err(conflict());
+        }
+    }
+    let mut next = advance(
         &enrollment,
         previous,
         &proof,
-        target.table_uuid,
-        permit.commit_fingerprint,
+        table_uuid,
+        fingerprint,
         revision,
     )
     .ok_or_else(conflict)?;
+    let position = history::Position {
+        checkpoint: proof.checkpoint,
+        ordinal: next.ordinal,
+        query_id: query_id.to_owned(),
+    };
+    let receipt = Receipt {
+        position: position.clone(),
+        applied: revision,
+        table_uuid,
+        fingerprint,
+        commit: commit.clone(),
+        previous_event: next.last_event,
+        publication,
+    };
+    next.last_event = receipt.latest_event();
+    let mut changes = Vec::with_capacity(3);
+    for cell in [Cell::Position(position), Cell::Receipt(Box::new(receipt))] {
+        let immutable = cell.key(g).map_err(err)?;
+        if selected.source(immutable.clone())?.is_some() {
+            return Err(conflict());
+        }
+        let raw = SourceCell::Stream(Box::new(cell))
+            .encode(revision)
+            .map_err(|_| PlanError::Denied)?;
+        changes.push(Change::Put(immutable, raw));
+    }
+    if selected.exhausted {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+    }
     let raw = SourceCell::Stream(Box::new(Cell::Progress(Box::new(next))))
         .encode(revision)
         .map_err(err)?;
-    Ok(Change::Put(key, raw))
+    changes.push(Change::Put(key, raw));
+    Ok(changes)
 }
 
 fn subtract(time: InstantValue, bound: &WatermarkPolicy) -> Option<InstantValue> {
@@ -150,6 +232,8 @@ fn advance(
         table_uuid,
         fingerprint: [0; 32],
         applied: 0,
+        ordinal: 0,
+        last_event: None,
         points: Vec::new(),
         blocked: false,
         frontier: None,
@@ -214,6 +298,7 @@ fn advance(
     }
     progress.points = points;
     progress.applied = applied;
+    progress.ordinal = progress.ordinal.checked_add(1)?;
     progress.fingerprint = fingerprint;
     Some(progress)
 }
@@ -276,6 +361,7 @@ mod tests {
                 partition: 0,
                 start: 0,
                 end: 5,
+                decoded: 2,
                 missing: false,
                 times: Some((at(20), at(30))),
             }],
@@ -288,6 +374,7 @@ mod tests {
     fn cdc_commit_only_contiguous_originals_advance_the_complete_vector() {
         let (initial, mut proof) = sample();
         let first = advance(&initial, None, &proof, [6; 16], [4; 32], 12).unwrap();
+        assert_eq!(first.ordinal, 1);
         assert!(first.frontier.is_none());
         assert_eq!(first.points[1].next, 0);
         assert!(advance(&initial, Some(first.clone()), &proof, [6; 16], [5; 32], 13).is_none());
@@ -305,6 +392,7 @@ mod tests {
                 nano: 999_999_980
             })
         );
+        assert_eq!(second.ordinal, 2);
         assert!(!second.blocked);
         assert!(second.matches_enrollment(&initial));
         let mut broken = second.clone();

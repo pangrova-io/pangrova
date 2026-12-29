@@ -65,6 +65,16 @@ fn decode_file_query(
                 schema: v.schema,
             }
         }
+        Q::StageImport(v) => {
+            let bad = || invalid("exact Stage import identity");
+            let q = meta_protocol::source::file::import::Query {
+                tenant: v.tenant,
+                principal: v.principal,
+                import_id: v.import_id.try_into().map_err(|_| bad())?,
+            };
+            q.validate().map_err(|_| bad())?;
+            FileRegistryQuery::StageImport(Box::new(q))
+        }
         Q::ExternalRegistration(v) => {
             use meta_protocol::source::{
                 acl::TableIdentity,
@@ -188,6 +198,17 @@ pub(super) async fn read(
                 })
             }
             FileRegistryObservation::StorageProfile(None) => {
+                R::Missing(wire::FileRegistryMissing { cut: Some(cut) })
+            }
+            FileRegistryObservation::StageImport(Some((revision, job))) => {
+                R::StageImport(wire::StageImportObservation {
+                    cut: Some(cut),
+                    canonical_submission: job.original.bytes().to_vec(),
+                    revision,
+                    cancel_requested: Some(job.cancelled),
+                })
+            }
+            FileRegistryObservation::StageImport(None) => {
                 R::Missing(wire::FileRegistryMissing { cut: Some(cut) })
             }
             FileRegistryObservation::ExternalRegistration(Some(item)) => {

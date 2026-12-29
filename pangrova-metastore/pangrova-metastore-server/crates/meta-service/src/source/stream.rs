@@ -20,12 +20,27 @@ pub(super) async fn read(
         "stream definitions deadline",
     )?)?;
     let query = StreamQuery {
+        event_execution_id: request.event_execution_id.clone(),
         subject: SqlOwner {
             tenant: request.tenant.clone(),
             principal: request.principal.clone(),
         },
         revision: request.authorization_revision,
         name: request.name.clone(),
+        committed: match request.committed.as_ref() {
+            Some(v) => Some(meta_protocol::source::stream::history::Selection {
+                checkpoint: v
+                    .checkpoint
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| invalid("stream checkpoint"))?,
+                epoch: v.epoch,
+                through_query: v.through_query.clone(),
+                before: v.before,
+                progress_revision: v.progress_revision,
+            }),
+            None => None,
+        },
     };
     if !query.valid() {
         return Err(invalid("invalid stream selection"));
@@ -63,6 +78,7 @@ pub(super) async fn read(
             let original = h.reference().map_err(|_| ReadFailure::Unavailable)?;
             let id = h.identity;
             rows.push(wire::StreamDefinitionRecord {
+                committed: definition.committed.map(history),
                 progress: definition.progress.map(|row| wire::StreamCommitProgress {
                     table_uuid: row.table_uuid.to_vec(),
                     commit_fingerprint: row.fingerprint.to_vec(),
@@ -171,4 +187,46 @@ pub(super) async fn running(
     Ok(Response::new(wire::ReadRunningStreamsResponse {
         result: Some(result),
     }))
+}
+
+fn history(page: meta_protocol::source::stream::history::Page) -> wire::StreamCommitPage {
+    use meta_protocol::source::stream::history::Publication;
+    wire::StreamCommitPage {
+        total: page.total,
+        base: page
+            .base
+            .map(|(version, rows, digest)| wire::StreamEventBase {
+                version,
+                rows,
+                digest: digest.to_vec(),
+            }),
+        rows: page
+            .rows
+            .into_iter()
+            .map(|receipt| wire::StreamCommitReceipt {
+                ordinal: receipt.position.ordinal,
+                query_id: receipt.position.query_id,
+                applied: receipt.applied,
+                fingerprint: receipt.fingerprint.to_vec(),
+                transcript: receipt.commit.transcript,
+                event: match receipt.publication {
+                    Publication::Iceberg => None,
+                    Publication::Event {
+                        source_version,
+                        committed_rows,
+                        committed_stages,
+                        committed_bytes,
+                        source_digest,
+                    } => Some(wire::StreamEventPublication {
+                        source_version,
+                        committed_rows,
+                        committed_stages,
+                        committed_bytes,
+                        source_digest: source_digest.to_vec(),
+                        previous_event: receipt.previous_event.map(|v| v.to_vec()),
+                    }),
+                },
+            })
+            .collect(),
+    }
 }

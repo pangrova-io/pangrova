@@ -219,9 +219,14 @@ For an authenticated SQL `CREATE TABLE`, the Coordinator compiles the entire
 declaration and resolves each distinct model with the principal’s
 `USAGE_MODEL` grant before opening the SDK writer. Each target must be nullable
 and have the model’s exact vector dimension. Only `ASYNC` declarations qualify.
-The SDK stores the declaration in native metadata. The signed CREATE binds
-the original SQL owner, the exact metadata pointer, the declaration checksum
-and each model’s incarnation, version, dimension and digest.
+The SDK stores the declaration in native metadata. Before signing, the
+Coordinator reads the new S3 object by its exact provider version and verifies
+the table UUID, root and generated declaration using the Iceberg SDK. A fresh
+table has no snapshot, sequence advance, reference or metadata history. The
+signed CREATE binds this empty state, the original SQL owner, metadata URI,
+scope, object key, immutable version, size, content digest, declaration checksum
+and each model’s incarnation, version, dimension and digest. The empty head
+does not authorize a snapshot read.
 
 At apply, MetaServer checks the schema grant and every model against the same
 committed view. A stale model or revoked grant prevents publication. One batch

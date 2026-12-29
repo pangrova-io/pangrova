@@ -13,7 +13,6 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.object.FileStat;
-import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Instant;
 import java.util.List;
@@ -23,18 +22,12 @@ import java.util.UUID;
 
 /** Durable public Stage import intent and immutable per-path discovery checkpoint. */
 @Experimental
-public interface StageImportJobStore {
+public interface StageImportJobStore extends StageImportIntents {
     /** Expires only unsealed, undispatched drafts. No file deletion or publication may be issued. */
     int expireUnsealedIntakes(int limit);
 
-    /** Submit once, or return only an identical previously accepted intent. */
-    Job submit(Submission submission, UserIdentity identity);
-    /** Resolve only the submitting tenant and principal; callers revalidate current access. */
-    Optional<Job> find(UUID importId, String tenantId, String principal);
     /** A bounded page of positive observations from one consistent metadata snapshot; no execution admission. */
     Optional<SourcePage> sources(UUID importId, String tenantId, String principal, int offset, int limit);
-    /** Persist cancellation intent; it is not proof of physical drain. */
-    Job cancel(UUID importId, String tenantId, UserIdentity identity);
     /** Bounded durable runnable jobs; ownership comes from the existing execution authority. */
     List<UUID> runnable(StagePublicationMode mode, int limit);
     /** Uses the existing queue for frozen rows only on a separately installed exact write owner. */

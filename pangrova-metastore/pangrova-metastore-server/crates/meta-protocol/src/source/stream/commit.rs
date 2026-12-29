@@ -19,6 +19,7 @@ pub struct Interval {
     pub partition: u32,
     pub start: u64,
     pub end: u64,
+    pub decoded: u64,
     pub missing: bool,
     pub times: Option<(InstantValue, InstantValue)>,
 }
@@ -107,6 +108,7 @@ impl Interval {
         {
             return Err(CodecError::Inconsistent);
         }
+        self.decoded = decoded;
         self.missing = missing > 0;
         if decoded > missing {
             let lo = InstantValue::read(r)?;
@@ -165,6 +167,7 @@ impl Commit {
                 partition,
                 start,
                 end,
+                decoded: 0,
                 missing: true,
                 times: None,
             });
@@ -213,8 +216,8 @@ impl Commit {
     }
 }
 
-#[test]
-fn cdc_v9_java_redo_requires_original_stream_term_and_physical_ranges() {
+#[cfg(test)]
+fn original_commit() -> (Commit, Hash) {
     let encoded = concat!(
 "50414e47524f56412d4344432d57524954452d563900f35fa2a0204d94ea9b99d071b3ebfbb71fa2adca1a5f3e567e59",
 "6b3e40872c0d00000000000000040000000000000009000000066f72646572730000002b73747265616d3a3031323334",
@@ -232,11 +235,17 @@ fn cdc_v9_java_redo_requires_original_stream_term_and_physical_ranges() {
         crate::source::publication::hex(&fingerprint),
         "fe6dcfbce02bc8f2366ead89aec245c97913151a3fce2495fdcc81b72b2e4663"
     );
-    let mut original = Commit {
+    let original = Commit {
         stream_epoch: 4,
         maintenance_term: 9,
         transcript,
     };
+    (original, fingerprint)
+}
+
+#[test]
+fn cdc_v9_java_redo_requires_original_stream_term_and_physical_ranges() {
+    let (mut original, fingerprint) = original_commit();
     let proof = original.selection(fingerprint).unwrap();
     assert_eq!(proof.stream, "orders");
     assert_eq!(
@@ -272,4 +281,56 @@ fn cdc_v9_java_redo_requires_original_stream_term_and_physical_ranges() {
         .is_err());
     original.transcript.pop();
     assert!(original.selection(fingerprint).is_err());
+}
+
+#[test]
+fn receipt_position_and_original_must_survive_canonical_recovery() {
+    use super::history::{Position, Publication, Receipt};
+    let (commit, fingerprint) = original_commit();
+    let position = Position {
+        checkpoint: commit.selection(fingerprint).unwrap().checkpoint,
+        query_id: "query-1".into(),
+        ordinal: 1,
+    };
+    let mut receipt = Receipt {
+        position: position.clone(),
+        applied: 19,
+        table_uuid: [4; 16],
+        fingerprint,
+        commit,
+        previous_event: None,
+        publication: Publication::Event {
+            source_version: 2,
+            committed_rows: 2,
+            committed_stages: 1,
+            committed_bytes: 52,
+            source_digest: [3; 32],
+        },
+    };
+    assert_eq!(receipt.latest_event(), Some(fingerprint));
+    let primary = Cell::Receipt(Box::new(receipt.clone()));
+    let index = Cell::Position(position);
+    assert_ne!(index.key(1).unwrap(), primary.key(1).unwrap());
+    for cell in [primary, index] {
+        let mut bytes = Vec::new();
+        cell.append(&mut bytes).unwrap();
+        let recovered = Cell::read(&mut Cursor::new(&bytes)).unwrap();
+        assert_eq!(recovered, cell);
+        recovered.validate().unwrap();
+        assert!(Cell::read(&mut Cursor::new(&bytes[..bytes.len() - 1])).is_err());
+    }
+    receipt.position.checkpoint[1] ^= 1;
+    assert!(receipt.append(&mut Vec::new()).is_err());
+    receipt.position.checkpoint[1] ^= 1;
+    receipt.previous_event = Some([1; 32]);
+    assert!(receipt.append(&mut Vec::new()).is_err());
+    receipt.previous_event = None;
+    if let Publication::Event { committed_rows, .. } = &mut receipt.publication {
+        *committed_rows = 1;
+    }
+    assert!(receipt.append(&mut Vec::new()).is_err());
+    receipt.publication = Publication::Iceberg;
+    receipt.append(&mut Vec::new()).unwrap();
+    receipt.fingerprint[0] ^= 1;
+    assert!(receipt.append(&mut Vec::new()).is_err());
 }

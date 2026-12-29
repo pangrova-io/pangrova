@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.file.api.authority.FileSpaceAuthority;
+import org.pangrova.persistence.file.api.importing.StageImportIntents;
 import org.pangrova.persistence.file.api.profile.StorageProfileRegistry;
 import org.pangrova.persistence.file.api.space.FileSpaceRegistry;
 import org.pangrova.security.api.authorization.AccessControl;
@@ -13,11 +14,13 @@ final class QueryFileServices {
     private final MetaFileSpaceRegistry spaces;
     private final MetaStorageProfileRegistry profiles;
     private final CoordinatorMetaFileAuthority subjects;
+    private final StageImportIntents requests;
 
     private QueryFileServices(CoordinatorMetaRuntime meta) {
         spaces = new MetaFileSpaceRegistry(meta);
         profiles = new MetaStorageProfileRegistry(meta);
         subjects = new CoordinatorMetaFileAuthority(meta);
+        requests = new MetaStageImportIntents(meta);
     }
 
     static QueryFileServices fromMeta(CoordinatorMetaRuntime meta) {
@@ -30,6 +33,10 @@ final class QueryFileServices {
 
     StorageProfileRegistry profiles() {
         return profiles;
+    }
+
+    StageImportIntents stageImports() {
+        return requests;
     }
 
     FileSpaceAuthority subjects() {

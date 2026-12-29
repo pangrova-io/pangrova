@@ -4,6 +4,7 @@
 //! bytes, provider versions, directory pages and per-object facts remain in
 //! object storage and the existing derived projections.
 pub mod declaration;
+pub mod import;
 use crate::{
     command::{framed, read_frame, InstantValue},
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
@@ -1119,6 +1120,7 @@ pub enum FileRegistryQuery {
         revision: u64,
     },
     ListStorageProfiles,
+    StageImport(Box<import::Query>),
     ExternalRegistration(Box<crate::source::external::Query>),
     ExternalSnapshots {
         tenant: String,
@@ -1134,6 +1136,7 @@ pub enum FileRegistryObservation {
     FileSpaces(Vec<FileSpaceState>),
     StorageProfile(Option<StorageProfileState>),
     StorageProfiles(Vec<StorageProfileState>),
+    StageImport(import::Observation),
     ExternalRegistration(Option<Box<crate::source::external::Observation>>),
     ExternalSnapshots(Vec<declaration::SnapshotRegistration>),
 }

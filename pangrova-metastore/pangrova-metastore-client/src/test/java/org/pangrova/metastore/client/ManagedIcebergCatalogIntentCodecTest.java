@@ -136,13 +136,16 @@ final class ManagedIcebergCatalogIntentCodecTest {
                 UUID.fromString("06060606-0606-0606-0606-060606060606"), 4, 384, "09".repeat(32));
         var generated = new ManagedIcebergCatalogIntentCodec.GeneratedColumns("08".repeat(32), List.of(model));
         var permit = new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, "04".repeat(32), 5,
-                Optional.of(generated));
+                Optional.of(new ManagedIcebergCatalogIntentCodec.GeneratedHead(generated,
+                        new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
+                                "12".repeat(32), "table/metadata/v1", "version-1", 79),
+                        "13".repeat(32), java.util.OptionalLong.empty(), 0)));
         var action = new ManagedIcebergCatalogIntentCodec.CreateTable("raw", "events",
-                UUID.fromString("07070707-0707-0707-0707-070707070707"), "s3://bucket/table", "s3://bucket/v1",
+                UUID.fromString("07070707-0707-0707-0707-070707070707"), "s3://bucket/table", "s3://bucket/table/metadata/v1",
                 2, Optional.of(permit));
         var intent = new ManagedIcebergCatalogIntentCodec.Intent("03".repeat(32), "tenant-a", "alice",
                 "lake", "inc", 2, action);
-        assertEquals("05c427196f5c365b55c809588f43d4ce6864a37b05eaeb406b15ec0cc9218f0e",
+        assertEquals("b9e5318847105b7549808170773f20066b240b622385d358584361662bc4d160",
                 ManagedIcebergCatalogIntentCodec.createStatementSha256(intent));
         assertThrows(IllegalArgumentException.class, () ->
                 new ManagedIcebergCatalogIntentCodec.GeneratedColumns("08".repeat(32), List.of(model, model)));

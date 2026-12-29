@@ -69,8 +69,10 @@ pub(in crate::source) fn visible_names(
         selected.table_range::<SourceCell>(&prefix, MAX_LIST_RECORDS, |selected, page| {
             for (revision, cell) in page.rows {
                 let (name, uuid) = match (catalog.provider.as_str(), &cell) {
-                    ("lance", SourceCell::Head(head)) => {
-                        let source = &head.source;
+                    ("lance", SourceCell::Head(_) | SourceCell::EventHead(_)) => {
+                        let source = cell
+                            .lance_identity()
+                            .ok_or_else(|| err("unexpected Lance head"))?;
                         catalog
                             .require_lance_source(
                                 &source.table,

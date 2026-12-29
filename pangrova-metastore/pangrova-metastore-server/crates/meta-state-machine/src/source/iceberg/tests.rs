@@ -437,7 +437,19 @@ fn generated_model_index_follows_uuid_and_is_removed_only_with_the_live_binding(
         let SourceCell::ManagedIcebergTable(mut row) = table(1) else {
             unreachable!()
         };
+        let uri = "s3://bucket/warehouse/events/metadata/a.json";
+        row.location = "s3://bucket/warehouse/events".into();
+        row.metadata_location = uri.into();
         row.generated = Some(Box::new(GeneratedColumns {
+            metadata: meta_protocol::object::ImmutableObjectRef {
+                provider: meta_protocol::object::ObjectProvider::S3,
+                scope_sha256: [18; 32],
+                object_key: "warehouse/events/metadata/a.json".into(),
+                version_id: "version-1".into(),
+                size_bytes: 79,
+                content_sha256: [19; 32],
+            },
+            snapshot: None,
             declaration: [8; 32],
             models: vec![ModelBinding {
                 name: "vec".into(),
@@ -459,9 +471,9 @@ fn generated_model_index_follows_uuid_and_is_removed_only_with_the_live_binding(
             table: "events".into(),
             table_uuid: [7; 16],
             expected_head_revision: 1,
-            expected_metadata_location: LOCATION.into(),
+            expected_metadata_location: uri.into(),
             format_version: 2,
-            next_metadata_location: "/warehouse/events/metadata/b.json".into(),
+            next_metadata_location: "s3://bucket/warehouse/events/metadata/b.json".into(),
             permit: None,
         };
         assert!(matches!(
@@ -473,7 +485,7 @@ fn generated_model_index_follows_uuid_and_is_removed_only_with_the_live_binding(
             table: "events".into(),
             table_uuid: [7; 16],
             expected_head_revision: 1,
-            expected_metadata_location: LOCATION.into(),
+            expected_metadata_location: uri.into(),
             new_namespace: "raw".into(),
             new_table: "later".into(),
         };
@@ -486,7 +498,7 @@ fn generated_model_index_follows_uuid_and_is_removed_only_with_the_live_binding(
             table: "events".into(),
             table_uuid: [7; 16],
             expected_head_revision: 1,
-            expected_metadata_location: LOCATION.into(),
+            expected_metadata_location: uri.into(),
         };
         let PlanDecision::Applied { changes, .. } = decide(db, drop.clone()).unwrap() else {
             unreachable!()

@@ -881,12 +881,28 @@ fn original_iceberg_create_binds_the_statement_and_the_exact_sdk_pointer() {
 #[test]
 fn generated_create_binds_the_declaration_model_incarnation_and_revision() {
     use crate::source::publication::DdlExecutionOwner;
-    let (mut intent, outcome) = catalog_case(4);
-    let ManagedIcebergCatalogAction::CreateTable { permit, .. } = &mut intent.action else {
+    let (mut intent, mut outcome) = catalog_case(4);
+    let ManagedIcebergCatalogAction::CreateTable {
+        permit,
+        metadata_location,
+        ..
+    } = &mut intent.action
+    else {
         unreachable!()
     };
+    outcome.metadata_location = "s3://bucket/table/metadata/v1".into();
+    *metadata_location = outcome.metadata_location.clone();
     *permit = Some(Box::new(IcebergCreatePermit {
         generated: Some(Box::new(GeneratedColumns {
+            metadata: crate::object::ImmutableObjectRef {
+                provider: crate::object::ObjectProvider::S3,
+                scope_sha256: [18; 32],
+                object_key: "table/metadata/v1".into(),
+                version_id: "version-1".into(),
+                size_bytes: 79,
+                content_sha256: [19; 32],
+            },
+            snapshot: None,
             declaration: [8; 32],
             models: vec![ModelBinding {
                 name: "vec".into(),
@@ -910,7 +926,7 @@ fn generated_create_binds_the_declaration_model_incarnation_and_revision() {
     let original = intent.create_statement_sha256().unwrap();
     assert_eq!(
         meta_common::hex::encode_lower(&original),
-        "05c427196f5c365b55c809588f43d4ce6864a37b05eaeb406b15ec0cc9218f0e"
+        "b9e5318847105b7549808170773f20066b240b622385d358584361662bc4d160"
     );
     assert!(intent.matches_outcome(&outcome));
     let request = SourceIntent::ManagedIcebergCatalog(intent.clone());
@@ -930,6 +946,11 @@ fn generated_create_binds_the_declaration_model_incarnation_and_revision() {
         };
         f(p.generated.as_mut().unwrap());
     };
+    let mut altered = intent.clone();
+    change(&mut altered, |g| g.metadata.version_id = "version-2".into());
+    assert_ne!(altered.create_statement_sha256().unwrap(), original);
+    change(&mut altered, |g| g.snapshot = Some((1, 1)));
+    assert!(altered.create_statement_sha256().is_err());
     change(&mut intent, |g| g.models[0].incarnation = [5; 16]);
     assert_ne!(intent.create_statement_sha256().unwrap(), original);
     change(&mut intent, |g| g.models.push(g.models[0].clone()));

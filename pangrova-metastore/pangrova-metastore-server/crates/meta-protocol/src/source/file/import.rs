@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The immutable Stage request is never a provider observation or an execution grant.
+use super::*;
+use crate::index::Hash;
+use crate::source::{
+    acl::TableIdentity,
+    session::{hash, id, require_hash},
+};
+
+pub const TAG: u8 = 83;
+pub const MAX_SUBMISSION: usize = 48 * 1024;
+const DOMAIN: &[u8] = b"PANGROVA-STAGE-IMPORT-V17\0";
+
+pub fn key(generation: u64, import_id: &[u8; 16]) -> Result<Vec<u8>, CodecError> {
+    if *import_id == [0; 16] {
+        return Err(CodecError::Bounds);
+    }
+    let mut p = generation_prefix(generation)?;
+    p.extend([TAG, 1]);
+    framed(&mut p, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
+    p.extend(import_id);
+    Ok(p)
+}
+
+fn text(r: &mut Cursor<'_>, limit: usize) -> Result<String, CodecError> {
+    let v = read_string(r, limit, false)?;
+    valid_named_text(&v, limit)?;
+    Ok(v)
+}
+fn positive(r: &mut Cursor<'_>) -> Result<u64, CodecError> {
+    let n = r.u64()?;
+    if n == 0 || n > i64::MAX as u64 {
+        return Err(CodecError::Bounds);
+    }
+    Ok(n)
+}
+fn flag(r: &mut Cursor<'_>) -> Result<bool, CodecError> {
+    match r.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(CodecError::NonCanonical),
+    }
+}
+fn selection(r: &mut Cursor<'_>) -> Result<(), CodecError> {
+    let exact = flag(r)?;
+    let count = r.u16()?;
+    if !(1..=4096).contains(&count) {
+        return Err(CodecError::Bounds);
+    }
+    let mut last = String::new();
+    for _ in 0..count {
+        let path = text(r, 4096)?;
+        // StageSourceSelection uses Java String order, including supplementary characters.
+        if path.starts_with(' ')
+            || path.ends_with(' ')
+            || path.contains(['%', '\\', '?', '#'])
+            || path.split('/').any(|s| matches!(s, "" | "." | ".."))
+            || !last.encode_utf16().cmp(path.encode_utf16()).is_lt()
+        {
+            return Err(CodecError::NonCanonical);
+        }
+        last = path;
+        if exact && (text(r, 4096)? == "null" || r.u64()? > i64::MAX as u64) {
+            return Err(CodecError::Bounds);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Submission {
+    pub import_id: [u8; 16],
+    pub principal: String,
+    pub table: TableIdentity,
+    pub stage: [u8; 16],
+    pub stage_revision: InstantValue,
+    pub profile: String,
+    pub profile_incarnation: [u8; 16],
+    pub profile_revision: u64,
+    pub table_id: [u8; 16],
+    pub physical_table_id: String,
+    pub catalog_incarnation: String,
+    pub catalog_revision: u64,
+    pub base_version: u64,
+    /// Includes exact managed column, physical identity, backend, publication mode and ordered selection.
+    canonical: Vec<u8>,
+}
+impl Submission {
+    pub fn bytes(&self) -> &[u8] {
+        &self.canonical
+    }
+    pub fn decode(canonical: Vec<u8>) -> Result<Self, CodecError> {
+        if canonical.len() > MAX_SUBMISSION {
+            return Err(CodecError::Bounds);
+        }
+        let mut r = Cursor::new(&canonical);
+        if r.u8()? != 1 {
+            return Err(CodecError::Kind);
+        }
+        let import_id = id(&mut r)?;
+        let principal = text(&mut r, 1024)?;
+        let table = TableIdentity::read(&mut r)?;
+        let stage = id(&mut r)?;
+        let stage_revision = InstantValue::read(&mut r)?;
+        let profile = read_name(&mut r)?;
+        let profile_incarnation = id(&mut r)?;
+        let profile_revision = positive(&mut r)?;
+        let table_id = id(&mut r)?;
+        let catalog_incarnation = text(&mut r, 1024)?;
+        let catalog_revision = positive(&mut r)?;
+        let base_version = r.u64()?;
+        if base_version > i64::MAX as u64 {
+            return Err(CodecError::Bounds);
+        }
+        let physical_table_id = text(&mut r, 4096)?;
+        let _managed_column = text(&mut r, 1024)?;
+        require_hash(&hash(&mut r)?)?;
+        let _exact = flag(&mut r)?;
+        selection(&mut r)?;
+        r.finish()?;
+        Ok(Self {
+            import_id,
+            principal,
+            table,
+            stage,
+            stage_revision,
+            profile,
+            profile_incarnation,
+            profile_revision,
+            table_id,
+            physical_table_id,
+            catalog_incarnation,
+            catalog_revision,
+            base_version,
+            canonical,
+        })
+    }
+    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        if Self::decode(self.canonical.clone())? != *self {
+            return Err(CodecError::Inconsistent);
+        }
+        framed(p, &self.canonical)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Intent {
+    pub certificate: Hash,
+    pub enrollment: u64,
+    pub coordinator: String,
+    pub incarnation: String,
+    /// Zero creates a new request. Cancellation compares the observed row revision.
+    pub expected: u64,
+    pub original: Submission,
+}
+impl Intent {
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        require_hash(&self.certificate)?;
+        if self.enrollment == 0
+            || self.enrollment > i64::MAX as u64
+            || self.expected > i64::MAX as u64
+        {
+            return Err(CodecError::Bounds);
+        }
+        p.extend(self.certificate);
+        p.extend(self.enrollment.to_be_bytes());
+        for value in [&self.coordinator, &self.incarnation] {
+            valid_named_text(value, MAX_COORDINATOR_TEXT)?;
+            framed(p, value.as_bytes())?;
+        }
+        p.extend(self.expected.to_be_bytes());
+        self.original.append(p)
+    }
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            certificate: hash(r)?,
+            enrollment: positive(r)?,
+            coordinator: text(r, 4096)?,
+            incarnation: text(r, 4096)?,
+            expected: r.u64()?,
+            original: Submission::decode(read_frame(r, MAX_SUBMISSION)?)?,
+        })
+    }
+    pub fn digest(&self) -> Result<Hash, CodecError> {
+        let mut p = DOMAIN.to_vec();
+        self.append(&mut p)?;
+        Ok(Sha256::digest(p).into())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Job {
+    pub original: Submission,
+    pub stable_scope: Hash,
+    pub cancelled: bool,
+}
+impl Job {
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.original.append(p)?;
+        require_hash(&self.stable_scope)?;
+        p.extend(self.stable_scope);
+        p.push(self.cancelled.into());
+        Ok(())
+    }
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            original: Submission::decode(read_frame(r, MAX_SUBMISSION)?)?,
+            stable_scope: hash(r)?,
+            cancelled: flag(r)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Query {
+    pub tenant: String,
+    pub principal: String,
+    pub import_id: [u8; 16],
+}
+impl Query {
+    pub fn validate(&self) -> Result<(), CodecError> {
+        key(1, &self.import_id)?;
+        for v in [&self.tenant, &self.principal] {
+            if v.len() > 1024 {
+                return Err(CodecError::Bounds);
+            }
+            valid_named_text(v, 1024)?;
+        }
+        Ok(())
+    }
+}
+pub type Observation = Option<(u64, Box<Job>)>;

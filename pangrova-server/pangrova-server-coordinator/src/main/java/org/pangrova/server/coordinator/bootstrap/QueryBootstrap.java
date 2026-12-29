@@ -745,8 +745,7 @@ final class QueryBootstrap {
         }
         if (releasePolicies.retainedRealtimeHistory().isPresent()) {
             if (queryExecutionBootstrap.trainingDatasetService() == null || moduleBootstrap == null
-                    || !config.streamingEnabled() || !config.role().isQuery()
-                    || publications.flatMap(PublicationServices::commits).isEmpty()) {
+                    || !config.streamingEnabled() || !config.role().isQuery() || metaQueryJournal == null) {
                 throw new IllegalStateException("Retained history requires streaming QUERY, Dataset and journal");
             }
             retainedEventSource = new MetaRetainedEventSource(source, sourceObjects.orElseThrow(
@@ -758,7 +757,10 @@ final class QueryBootstrap {
                     stateJournal::appendTaskIssuancesSync,
                     java.time.Duration.ofSeconds(config.effectiveTaskTimeoutSeconds()), java.time.Clock.systemUTC(),
                     releasePolicies.retainedRealtimeHistory(),
-                    executionId -> writeCommitJournal().getReceipt(executionId),
+                    (session, table, id) -> {
+                        if (retainedEventSource == null) throw new IllegalStateException("Missing history authority");
+                        return retainedEventSource.original(session, table, id);
+                    },
                     java.util.Optional.ofNullable(blobFlightRole), java.util.Optional.ofNullable(ossBlobRestRole),
                     java.util.Optional.ofNullable(ossBlobFlightRole));
         }
@@ -1554,12 +1556,11 @@ final class QueryBootstrap {
     private java.util.List<TrainingDatasetsResource.HistorySource> retainedHistorySources(
             QuerySession session, String stream,
             java.util.Optional<TrainingDatasetsResource.HistoryInterval> interval) {
-        return retainedHistorySelection(session, stream, (table, epoch) -> {
+        return retainedHistorySelection(session, stream, (table, epoch, commits) -> {
             var history = trainingDatasetReads.retainedHistoryAccess().orElseThrow();
-            var selected = history.committedBatches(session, table, stream, epoch, () -> interval
-                    .map(bounds -> writeCommitJournal().committedCdcRange(session.tenantId(), stream, epoch,
-                            bounds.first(), bounds.last()))
-                    .orElseGet(() -> writeCommitJournal().committedCdcEventHead(session.tenantId(), stream, epoch)));
+            var selected = history.committedBatches(session, table, stream, epoch, commits::original,
+                    () -> interval.map(bounds -> commits.committedCdcRange(bounds.first(), bounds.last()))
+                            .orElseGet(commits::committedCdcEventHead));
             return java.util.Optional.of(selected.stream()
                     .map(batch -> historySource(stream, table, batch)).toList());
         }).orElseGet(java.util.List::of);
@@ -1567,10 +1568,10 @@ final class QueryBootstrap {
 
     private java.util.Optional<TrainingDatasetsResource.HistoryProgress> retainedHistoryProgress(
             QuerySession session, String stream) {
-        return retainedHistorySelection(session, stream, (table, epoch) -> {
+        return retainedHistorySelection(session, stream, (table, epoch, commits) -> {
             var history = trainingDatasetReads.retainedHistoryAccess().orElseThrow();
-            return history.committedProgress(session, table, stream, epoch,
-                            () -> writeCommitJournal().committedCdcEventProgress(session.tenantId(), stream, epoch))
+            return history.committedProgress(session, table, stream, epoch, commits::original,
+                            commits::committedCdcEventProgress)
                     .map(progress -> new TrainingDatasetsResource.HistoryProgress(
                             historySource(stream, table, progress.batch()), progress));
         });
@@ -1585,8 +1586,7 @@ final class QueryBootstrap {
 
     /** Resolve and recheck the exact tenant, stream incarnation and target around every authorized journal read. */
     private <T> java.util.Optional<T> retainedHistorySelection(QuerySession session, String stream,
-            java.util.function.BiFunction<org.pangrova.connector.api.metadata.table.QualifiedTableName,
-                    String, java.util.Optional<T>> lookup) {
+            MetaRetainedEventSource.Lookup<T> lookup) {
         return retainedEventSource == null ? java.util.Optional.empty()
                 : retainedEventSource.select(session, stream, lookup);
     }

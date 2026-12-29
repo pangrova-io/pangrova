@@ -87,7 +87,7 @@ impl Transition<'_> {
                                 return Err(PlanError::Denied);
                             };
                             if let Some(commit) = &permit.stream {
-                                changes.push(super::stream_commit::plan(
+                                changes.extend(super::stream_commit::plan(
                                     selected, cmd, i, permit, commit, revision,
                                 )?);
                             }

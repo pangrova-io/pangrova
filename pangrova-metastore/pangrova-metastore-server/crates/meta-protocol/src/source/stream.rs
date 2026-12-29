@@ -3,6 +3,7 @@
 //! The statement binds the reserved target. Only an ACK can introduce an actual object version.
 pub mod checkpoint;
 pub mod commit;
+pub mod history;
 pub mod progress;
 mod row;
 use crate::{
@@ -21,6 +22,7 @@ use crate::{
 pub use row::*;
 use sha2::{Digest, Sha256};
 pub struct SelectedDefinition {
+    pub committed: Option<history::Page>,
     pub head: Head,
     pub progress: Option<Box<progress::Progress>>,
     pub enrollment: Option<Box<checkpoint::Enrollment>>,
@@ -147,6 +149,8 @@ impl super::definition::Decode for Request {
 }
 #[derive(Clone, Debug)]
 pub struct StreamQuery {
+    pub event_execution_id: Option<String>,
+    pub committed: Option<history::Selection>,
     pub subject: SqlOwner,
     pub revision: u64,
     pub name: Option<String>,
@@ -155,9 +159,39 @@ impl StreamQuery {
     pub fn valid(&self) -> bool {
         self.subject.append(&mut Vec::new()).is_ok()
             && positive(self.revision).is_ok()
+            && self.event_execution_id.as_ref().is_none_or(|id| {
+                self.name.is_none()
+                    && self.committed.is_none()
+                    && matches!(crate::state::execution_owner_scope(id), Ok(scope)
+                        if scope == crate::root::directory::EXECUTION_OWNER_SCOPE)
+            })
+            && self
+                .committed
+                .as_ref()
+                .is_none_or(|s| self.name.is_some() && s.valid())
             && self
                 .name
                 .as_ref()
                 .is_none_or(|n| name(&mut Vec::new(), n).is_ok())
     }
+}
+
+#[test]
+fn exact_enrollment_cannot_be_combined_with_another_selection() {
+    let mut query = StreamQuery {
+        name: None,
+        committed: None,
+        revision: 5,
+        subject: SqlOwner {
+            tenant: "tenant".into(),
+            principal: "owner".into(),
+        },
+        event_execution_id: Some("exec-1".into()),
+    };
+    assert!(query.valid());
+    query.name = Some("another".into());
+    assert!(!query.valid());
+    query.name = None;
+    query.event_execution_id = Some(crate::root::anchor::ROOT_RECOVERY_EXECUTION_ID.into());
+    assert!(!query.valid());
 }

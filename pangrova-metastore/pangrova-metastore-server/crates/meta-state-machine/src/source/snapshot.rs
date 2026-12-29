@@ -1041,6 +1041,9 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 | SourceCell::IcebergUuid(_)
                 | SourceCell::IcebergRoot(_)),
             ) => self.check_iceberg(record.revision, cell)?,
+            SourceRelativeValue::Source(SourceCell::EventHead(h)) => {
+                self.catalog_revision(&h.source)?;
+            }
             SourceRelativeValue::Source(SourceCell::Head(h)) => {
                 self.catalog_revision(&h.source)?;
                 if let Some(root) = &h.accepted {
@@ -1692,16 +1695,60 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 cell.validate().map_err(err)?;
             }
             SourceRelativeValue::Source(SourceCell::Stream(cell)) => {
-                use meta_protocol::source::stream::{head_key, Cell};
+                use meta_protocol::source::stream::{self, head_key, Cell};
                 cell.validate().map_err(err)?;
                 match cell.as_ref() {
+                    Cell::Position(index) => {
+                        let key =
+                            stream::receipt_key(self.generation, &index.checkpoint, index.ordinal)
+                                .map_err(err)?;
+                        if !matches!(self.source(key)?,SourceCell::Stream(row) if matches!(row.as_ref(),Cell::Receipt(receipt) if receipt.position==*index && receipt.applied==record.revision))
+                        {
+                            return Err(err("orphan stream receipt position"));
+                        }
+                    }
+                    Cell::Receipt(receipt) => {
+                        let pos = &receipt.position;
+                        let g = self.generation;
+                        let SourceCell::StreamCheckpoint(enrollment) =
+                            self.source(stream::checkpoint::key(g, &pos.checkpoint).map_err(err)?)?
+                        else {
+                            return Err(err("missing receipt enrollment"));
+                        };
+                        let progress = stream::progress_key(g, &pos.checkpoint).map_err(err)?;
+                        let locator = stream::position_key(g, &pos.query_id).map_err(err)?;
+                        if receipt.applied != record.revision
+                            || !matches!(self.source(progress)?,SourceCell::Stream(row) if matches!(row.as_ref(),Cell::Progress(p) if receipt.belongs(&enrollment,p)))
+                            || !matches!(self.source(locator)?,SourceCell::Stream(row) if matches!(row.as_ref(),Cell::Position(found) if found==pos))
+                        {
+                            return Err(err(
+                                "stream receipt without matching progress and execution",
+                            ));
+                        }
+                        if pos.ordinal > 1 {
+                            let prior = stream::receipt_key(g, &pos.checkpoint, pos.ordinal - 1)
+                                .map_err(err)?;
+                            if !matches!(self.source(prior)?,SourceCell::Stream(row) if matches!(row.as_ref(),Cell::Receipt(previous)
+                                if previous.applied<receipt.applied && previous.latest_event()==receipt.previous_event && std::mem::discriminant(&previous.publication)==std::mem::discriminant(&receipt.publication)))
+                            {
+                                return Err(err("discontinuous committed stream history"));
+                            }
+                        }
+                    }
                     Cell::Progress(progress) => {
                         let key = meta_protocol::source::stream::checkpoint::key(
                             self.generation,
                             &progress.identity.checkpoint,
                         )
                         .map_err(err)?;
+                        let tip = stream::receipt_key(
+                            self.generation,
+                            &progress.identity.checkpoint,
+                            progress.ordinal,
+                        )
+                        .map_err(err)?;
                         if record.revision != progress.applied
+                            || !matches!(self.source(tip)?,SourceCell::Stream(row) if matches!(row.as_ref(),Cell::Receipt(receipt) if receipt.applied==progress.applied&&receipt.fingerprint==progress.fingerprint))
                             || !matches!(self.source(key)?,SourceCell::StreamCheckpoint(row) if progress.matches_enrollment(&row))
                         {
                             return Err(err("orphan stream progress"));
@@ -1726,6 +1773,9 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     _ => {}
                 }
             }
+            // An immutable request can outlive a source, profile or catalog. Recovery
+            // validates its exact bytes and key. Live use must recheck current authority.
+            SourceRelativeValue::Source(SourceCell::StageImport(_)) => {}
             SourceRelativeValue::Source(SourceCell::Cdc(lease)) => {
                 lease.expires().map_err(err)?;
             }
@@ -1927,13 +1977,18 @@ impl SourceSnapshotProof {
                 .ok_or_else(|| err("source catalog byte overflow"))?;
         }
         match &r.value {
-            SourceRelativeValue::Source(SourceCell::Head(head)) => {
+            SourceRelativeValue::Source(
+                cell @ (SourceCell::Head(_) | SourceCell::EventHead(_)),
+            ) => {
+                let source = cell
+                    .lance_identity()
+                    .ok_or_else(|| err("unexpected Lance head"))?;
                 if !self
                     .lance_identities
-                    .insert(head.source.table_uuid().map_err(err)?)
+                    .insert(source.table_uuid().map_err(err)?)
                     || !self
                         .lance_roots
-                        .insert(head.source.table_root_sha256().map_err(err)?)
+                        .insert(source.table_root_sha256().map_err(err)?)
                 {
                     return Err(err("duplicate Lance source identity or storage root"));
                 }

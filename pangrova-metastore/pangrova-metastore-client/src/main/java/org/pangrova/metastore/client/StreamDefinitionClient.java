@@ -18,6 +18,8 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
+import org.pangrova.protocol.meta.v1.StreamCommitPage;
+import org.pangrova.protocol.meta.v1.StreamCommitSelection;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -43,6 +45,7 @@ public final class StreamDefinitionClient extends SourceObjectTransfer<StreamDef
         SourceObjectTransfer.Action> {
     private static final int MAX_BYTES = 1024 * 1024;
     private static final int MAX_ROWS = 64;
+    private static final int MAX_RECEIPTS = 6;
     private static final int MAX_IDENTIFIER = 255;
     private static final int MAX_TEXT = 1024;
     private static final int MAX_REQUEST = 16 * 1024;
@@ -196,10 +199,59 @@ public final class StreamDefinitionClient extends SourceObjectTransfer<StreamDef
     /** Read one exact name or the complete bounded tenant selection visible to this principal. */
     public List<Definition> read(Scope scope, Optional<String> name, Instant deadline, MetaCallDeadline workflow)
             throws IOException {
+        return select(scope, name, Optional.empty(), Optional.empty(), deadline, workflow).rows();
+    }
+
+    private record Page(List<Definition> rows, Optional<StreamCommitPage> committed) {}
+
+    /** Read one descending page from the exact applied checkpoint, using an exclusive ordinal to continue. */
+    public StreamCommitPage readCommits(Scope scope, Definition definition, Optional<String> ending, long before,
+            Instant deadline, MetaCallDeadline workflow) throws IOException {
+        if (definition.progress().isEmpty() || before < 0 || before == 1 || before > 0 && ending.isPresent()) {
+            throw invalid(INVALID);
+        }
+        var selection = StreamCommitSelection.newBuilder()
+                .setCheckpoint(ByteString.copyFrom(uuid(definition.checkpoint())))
+                .setEpoch(definition.epoch())
+                .setProgressRevision(definition.progress().orElseThrow().getAppliedRevision());
+        ending.ifPresent(selection::setThroughQuery);
+        if (before > 0) selection.setBefore(before);
+        var page = select(scope, Optional.of(definition.name()), Optional.of(selection.build()),
+                Optional.empty(), deadline, workflow);
+        if (!page.rows().equals(List.of(definition)) || page.committed().isEmpty()) {
+            throw new IOException("Stream authority changed during history read");
+        }
+        var commits = page.committed().orElseThrow();
+        if (commits.getTotal() <= 0 || commits.getRowsCount() > MAX_RECEIPTS
+                || commits.getRowsCount() == 0 && ending.isEmpty()) throw invalid(INVALID);
+        return commits;
+    }
+
+    public record EventOriginal(Definition definition, StreamCommitPage page) {}
+
+    /** Resolve an execution owned by the actor in the current stream. Never enumerate stream names. */
+    public Optional<EventOriginal> readEvent(Scope scope, String executionId, Instant deadline,
+            MetaCallDeadline workflow) throws IOException {
+        var page = select(scope, Optional.empty(), Optional.empty(), Optional.of(executionId), deadline, workflow);
+        if (page.rows().isEmpty()) return Optional.empty();
+        var definition = page.rows().get(0);
+        var commits = page.committed().orElseThrow();
+        if (definition.progress().isEmpty() || commits.getTotal() <= 0 || !commits.hasBase()
+                || commits.getRowsCount() != 1 || !commits.getRows(0).hasEvent()
+                || !executionId.equals(commits.getRows(0).getQueryId())) throw invalid(INVALID);
+        return Optional.of(new EventOriginal(definition, commits));
+    }
+
+    private Page select(Scope scope, Optional<String> name, Optional<StreamCommitSelection> history,
+            Optional<String> executionId, Instant deadline, MetaCallDeadline workflow) throws IOException {
         var builder = ReadStreamDefinitionsRequest.newBuilder().setRoute(route)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setTenant(scope.tenant())
                 .setPrincipal(scope.principal()).setAuthorizationRevision(scope.authorizationRevision());
         name.ifPresent(builder::setName);
+        history.ifPresent(builder::setCommitted);
+        executionId.ifPresent(builder::setEventExecutionId);
+        boolean exact = name.isPresent() || executionId.isPresent();
+        boolean commits = history.isPresent() || executionId.isPresent();
         var request = builder.build();
         workflow.limit(deadline);
         var response = MetaClient.unary(channel, READ, request, MAX_REQUEST, workflow);
@@ -209,18 +261,23 @@ public final class StreamDefinitionClient extends SourceObjectTransfer<StreamDef
         }
         var page = response.getPage();
         if (!response.hasPage() || !page.getSelection().equals(request)
-                || page.getRowsCount() > (name.isPresent() ? 1 : MAX_ROWS)) throw invalid(INVALID);
+                || page.getRowsCount() > (exact ? 1 : MAX_ROWS)) throw invalid(INVALID);
         var observed = ReadObservationChecks.requireReadCut(route, page.getSelection().getRoute(),
                 page.getApplied(), page.getObservedAt(), deadline);
         workflow.limit(ReadObservationChecks.requireExpiry(
                 observed, page.getObservationExpiresAt(), deadline, INVALID));
-        var definitions = decode(name, page, observed);
+        var definitions = decode(name, page, observed, exact);
         workflow.requireLive();
-        return definitions;
+        if (page.getRowsList().stream().anyMatch(row -> row.hasCommitted() != commits)) {
+            throw invalid(INVALID);
+        }
+        return new Page(definitions, commits && !definitions.isEmpty()
+                ? Optional.of(page.getRows(0).getCommitted()) : Optional.empty());
     }
 
     private static List<Definition> decode(Optional<String> name,
-            org.pangrova.protocol.meta.v1.StreamDefinitionPage page, Instant observed) throws IOException {
+            org.pangrova.protocol.meta.v1.StreamDefinitionPage page, Instant observed, boolean exact)
+            throws IOException {
         var rows = new ArrayList<Definition>();
         byte[] last = {};
         for (var row : page.getRowsList()) {
@@ -242,7 +299,7 @@ public final class StreamDefinitionClient extends SourceObjectTransfer<StreamDef
             var table = new Table(row.getCatalog(), row.getSchema(), row.getTable());
             rows.add(new Definition(row.getName(), checkpoint, row.getEpoch(), row.getSuspended(), table,
                     original.revision(), original.contentSha256(), created, updated,
-                    StreamCheckpointClient.enrollment(name.isPresent(),
+                    StreamCheckpointClient.enrollment(exact,
                             row.hasEnrollment() ? row.getEnrollment() : null),
                     StreamCheckpointClient.progress(row, page.getApplied().getIndex())));
         }

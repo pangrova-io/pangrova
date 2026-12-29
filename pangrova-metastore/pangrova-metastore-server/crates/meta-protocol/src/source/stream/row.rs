@@ -9,6 +9,19 @@ fn prefix(g: u64, kind: u8) -> Result<Vec<u8>, CodecError> {
     framed(&mut p, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
     Ok(p)
 }
+pub fn receipt_key(g: u64, checkpoint: &Id, ordinal: u64) -> Result<Vec<u8>, CodecError> {
+    positive(ordinal)?;
+    let mut p = prefix(g, 6)?;
+    p.extend(checkpoint);
+    p.extend(ordinal.to_be_bytes());
+    Ok(p)
+}
+pub fn position_key(g: u64, query: &str) -> Result<Vec<u8>, CodecError> {
+    crate::state::execution_owner_scope(query)?;
+    let mut p = prefix(g, 7)?;
+    framed(&mut p, query.as_bytes())?;
+    Ok(p)
+}
 pub fn progress_key(g: u64, checkpoint: &Id) -> Result<Vec<u8>, CodecError> {
     let mut p = prefix(g, 5)?;
     p.extend(checkpoint);
@@ -107,10 +120,14 @@ pub enum Cell {
     Progress(Box<progress::Progress>),
     Running(Identity),
     Retired(Head),
+    Receipt(Box<history::Receipt>),
+    Position(history::Position),
 }
 impl Cell {
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         match self {
+            Self::Receipt(row) => receipt_key(g, &row.position.checkpoint, row.position.ordinal),
+            Self::Position(row) => position_key(g, &row.query_id),
             Self::Head(h) => head_key(g, &h.identity.subject.tenant, &h.identity.name),
             Self::Pending(p) => pending_key(g, &p.request.owner.execution_id),
             Self::Progress(row) => progress_key(g, &row.identity.checkpoint),
@@ -136,6 +153,14 @@ impl Cell {
                 p.push(2);
                 t.append(p)
             }
+            Self::Receipt(row) => {
+                p.push(6);
+                row.append(p)
+            }
+            Self::Position(row) => {
+                p.push(7);
+                row.append(p)
+            }
             Self::Progress(row) => {
                 p.push(5);
                 row.append(p)
@@ -152,6 +177,8 @@ impl Cell {
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         match r.u8()? {
+            6 => Ok(Self::Receipt(Box::new(history::Receipt::read(r)?))),
+            7 => Ok(Self::Position(history::Position::read(r)?)),
             1 => Ok(Self::Head(Head::read(r)?)),
             2 => Ok(Self::Pending(Box::new(Pending::read(r)?))),
             5 => Ok(Self::Progress(Box::new(progress::Progress::read(r)?))),

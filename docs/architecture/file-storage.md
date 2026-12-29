@@ -480,10 +480,26 @@ must pin the authority while redeeming a ticket or reading its current
 source. A client and Worker route with different authorities cannot be
 registered together.
 
-Stage import requires a separately installed job store and publication
-authority. The namespace registry alone cannot provide directory refresh,
-multipart ingress, physical receipts, retention or cleanup. File bytes,
-part receipts, object versions and directory pages stay outside Meta Raft.
+The Stage job owner receives its request journal from this same FILE
+authority. A single submission of up to 48 KiB carries the original
+selection, tenant and principal, Stage ID and timestamp, profile incarnation
+and revision, target UUID, physical table identity, deployment, initial Lance
+version, managed column and destination mode. The journal rejects oversized
+submissions without storing a partial selection.
+
+The Meta state machine checks the current Stage and profile, table
+generation, catalog, INSERT and source privileges in one view. The initial
+head must match the submitted base, including zero for an empty Lance
+table. A later head advance on that same source permits a status lookup or
+cancellation. Cancellation compares the exact original and the observed row
+revision. A lost reply permits an original operation lookup only. Reading
+the request requires current access after a restart or a role change.
+
+The journal records cancellation intent without declaring a terminal
+state. A Stage host still requires a separately installed checkpoint and
+publication authority to perform discovery, Worker dispatch, physical
+retirement and cleanup. File bytes, part receipts, observed object versions
+and directory pages stay outside Meta Raft.
 
 ## Stage import retention foundation
 

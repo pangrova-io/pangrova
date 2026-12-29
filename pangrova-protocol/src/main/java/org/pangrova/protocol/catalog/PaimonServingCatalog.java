@@ -1,5 +1,7 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.connector.api.plugin.ConnectorContext;
+import org.pangrova.connector.api.session.ConnectorSession;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
@@ -16,6 +18,11 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 /** Catalog-scoped port for query reads of exclusively enrolled Paimon main-branch publications. */
 public interface PaimonServingCatalog {
+    /** One authenticated statement with only an unpublished parent and no publication capability. */
+    interface InitialInsert extends PaimonServingCatalog, ConnectorContext {
+        void requireSession(ConnectorSession session);
+    }
+
     interface Provider {
         PaimonServingCatalog paimonServingCatalog();
     }

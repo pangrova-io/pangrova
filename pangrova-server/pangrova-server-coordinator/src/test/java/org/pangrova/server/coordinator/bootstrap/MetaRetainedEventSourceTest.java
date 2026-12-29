@@ -53,7 +53,7 @@ class MetaRetainedEventSourceTest {
             opens.incrementAndGet();
             assertEquals(FIRST, row);
             return original(CdcTargetKind.EVENT_TABLE);
-        }, (name, id) -> {
+        }, (name, id, definition) -> {
             assertEquals(new QualifiedTableName("lake", "sales", "orders"), name);
             assertEquals("stream:" + CHECKPOINT, id);
             return Optional.of("committed");
@@ -70,7 +70,7 @@ class MetaRetainedEventSourceTest {
                 Optional.of(row(CHECKPOINT, 7, new Table("lake", "sales", "other"), "v1")))) {
             var reads = new AtomicInteger();
             assertTrue(MetaRetainedEventSource.observe(() -> reads.getAndIncrement() == 0 ? Optional.of(FIRST) : next,
-                    row -> original(CdcTargetKind.EVENT_TABLE), (name, id) -> Optional.of("private")).isEmpty());
+                    row -> original(CdcTargetKind.EVENT_TABLE), (name, id, definition) -> Optional.of("private")).isEmpty());
             assertEquals(2, reads.get());
         }
     }
@@ -78,13 +78,13 @@ class MetaRetainedEventSourceTest {
     @Test
     void ordinaryTargetsNeverReadHistoryAndAuthorityFailureIsNotAbsence() throws IOException {
         assertTrue(MetaRetainedEventSource.observe(() -> Optional.of(FIRST),
-                row -> original(CdcTargetKind.BUSINESS_ROWS), (name, id) -> {
+                row -> original(CdcTargetKind.BUSINESS_ROWS), (name, id, definition) -> {
                     throw new AssertionError("Unexpected history read");
                 }).isEmpty());
         var reads = new AtomicInteger();
         assertThrows(IOException.class, () -> MetaRetainedEventSource.observe(() -> {
             if (reads.getAndIncrement() != 0) throw new IOException("authorization changed");
             return Optional.of(FIRST);
-        }, row -> original(CdcTargetKind.EVENT_TABLE), (name, id) -> Optional.of("private")));
+        }, row -> original(CdcTargetKind.EVENT_TABLE), (name, id, definition) -> Optional.of("private")));
     }
 }

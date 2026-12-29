@@ -96,9 +96,8 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
     public Receipt createTable(Actor actor, String namespace, String table, String tableUuid,
                                String location, String metadataLocation, int formatVersion) {
         var selected = creation.orElseThrow(() -> new SecurityException("No original Iceberg CREATE statement"));
-        var permit = selected.permit(actor, catalog, namespace, table);
-        return mutate(actor, new ManagedIcebergCatalogIntentCodec.CreateTable(namespace, table,
-                UUID.fromString(tableUuid), location, metadataLocation, formatVersion, java.util.Optional.of(permit)));
+        return mutate(actor, selected.prepare(actor, catalog, namespace, table, UUID.fromString(tableUuid),
+                location, metadataLocation, formatVersion));
     }
 
     @Override

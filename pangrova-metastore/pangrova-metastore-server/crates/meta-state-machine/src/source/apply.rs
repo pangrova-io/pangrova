@@ -23,6 +23,7 @@ pub(super) mod refresh;
 mod security_audit;
 mod semantic;
 mod session;
+pub(super) mod stage_import;
 mod stream;
 mod stream_commit;
 mod task;
@@ -159,6 +160,7 @@ impl Transition<'_> {
             SourceIntent::MaterializationRefresh(i) => self.freeze_refresh(selected, i),
             SourceIntent::Materialization(i) => self.materialization_mutation(selected, i),
             SourceIntent::Stream(i) => self.stream_mutation(selected, i),
+            SourceIntent::StageImport(i) => self.stage_import(selected, i),
             SourceIntent::Cdc(i) => self.cdc(selected, i),
             SourceIntent::Privilege(i) => self.privilege(selected, i),
             SourceIntent::PaimonAddColumn(i) => self.paimon_add_column(selected, i),

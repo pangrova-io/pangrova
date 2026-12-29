@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod cdc;
 pub mod definition;
 pub mod embedding;
+pub mod event;
 pub mod external;
 pub mod file;
 pub mod indexing;

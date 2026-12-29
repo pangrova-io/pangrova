@@ -38,7 +38,9 @@ final class ConnectorHostContext implements ConnectorContext {
     }
 
     static ConnectorContext capture(ConnectorContext context, ClassLoader owner) {
-        return context == null ? null : new ConnectorHostContext(context, owner);
+        if (context == null) return null;
+        var scoped = new ConnectorHostContext(context, owner);
+        return (ConnectorContext) scoped.port(ConnectorContext.class, context, true);
     }
 
     @Override
@@ -74,6 +76,12 @@ final class ConnectorHostContext implements ConnectorContext {
         Set<Class<?>> interfaces = new LinkedHashSet<>();
         interfaces.add(contract);
         collectSharedInterfaces(delegate.getClass(), interfaces);
+        if (contract == ConnectorContext.class) {
+            // Preserve only explicit SPI extensions of this context, never unrelated host ports.
+            interfaces.removeIf(type -> type != contract
+                    && (!contract.isAssignableFrom(type) || !executablePort(type)));
+            if (interfaces.size() == 1) return this;
+        }
         return Proxy.newProxyInstance(contract.getClassLoader(), interfaces.toArray(Class<?>[]::new),
                 (proxy, method, arguments) -> {
                     if (method.getDeclaringClass() == Object.class) {
@@ -81,6 +89,9 @@ final class ConnectorHostContext implements ConnectorContext {
                         if (method.getName().equals("hashCode")) return System.identityHashCode(proxy);
                     }
                     try {
+                        if (contract == ConnectorContext.class && method.getDeclaringClass() == contract) {
+                            return invoke(this, method, arguments);
+                        }
                         if (onHost) {
                             Object[] scoped = callbacks(method, arguments);
                             Object value = host.call(() -> invoke(delegate, method, scoped));

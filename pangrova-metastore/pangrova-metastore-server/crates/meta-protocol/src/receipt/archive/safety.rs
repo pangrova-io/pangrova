@@ -601,6 +601,7 @@ fn terminal_source_receipt(r: &crate::source::publication::SourceAuthorityReceip
   |O::MaterializationRefresh(_)
   |O::Materialization(_)
   |O::Stream(_)
+  |O::StageImport(_)
   |O::Cdc(_)
   |O::PaimonAddColumn(_)
   |O::PaimonCreate(_)

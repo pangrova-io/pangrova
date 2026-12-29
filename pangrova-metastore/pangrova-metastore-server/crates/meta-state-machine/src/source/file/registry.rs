@@ -139,7 +139,7 @@ pub(crate) fn by_name(
     Ok(Some(*state))
 }
 
-fn by_id(
+pub(crate) fn by_id(
     generation: u64,
     id: &[u8; 16],
     mut get: impl FnMut(Vec<u8>) -> io::Result<Option<SourceCell>>,
@@ -320,6 +320,10 @@ pub fn read_authorized_registry(
     membership: meta_protocol::storage::PersistedStoredMembership,
     limits: crate::ApplyLimits,
 ) -> io::Result<Option<FileRegistryObservation>> {
+    if let FileRegistryQuery::StageImport(request) = query {
+        let mut selected = super::Selected::at_prior(view, generation, applied, membership, limits);
+        return crate::source::apply::stage_import::read(&mut selected, request);
+    }
     if let FileRegistryQuery::ExternalRegistration(request) = query {
         let mut selected = super::Selected::at_prior(view, generation, applied, membership, limits);
         return crate::source::external::read(&mut selected, request);
@@ -392,6 +396,7 @@ fn read_file_registry(
             *revision,
             get,
         )?),
+        Query::StageImport(_) => return Err(error("missing Stage import authority")),
         Query::ExternalRegistration(_) => {
             return Err(error("missing external registration authority"))
         }

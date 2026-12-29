@@ -5,6 +5,7 @@ pub(crate) mod activation;
 pub(crate) mod admission;
 mod apply;
 mod embedding;
+mod event;
 mod external;
 mod file;
 mod iceberg;

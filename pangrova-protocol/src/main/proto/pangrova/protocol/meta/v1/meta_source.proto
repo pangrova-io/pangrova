@@ -202,6 +202,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_PRIVILEGE = 50;
   SOURCE_INTENT_KIND_EMBEDDING = 58;
   SOURCE_INTENT_KIND_CDC = 51;
+  SOURCE_INTENT_KIND_STAGE_IMPORT = 64;
   SOURCE_INTENT_KIND_INDEX = 54;
   SOURCE_INTENT_KIND_DECLARE_SNAPSHOT = 53;
   SOURCE_INTENT_KIND_EXTERNAL = 57;
@@ -244,6 +245,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope privilege = 31;
     IntentEnvelope embedding = 39;
     IntentEnvelope cdc = 32;
+    IntentEnvelope stage_import = 45;
     IntentEnvelope index = 35;
     IntentEnvelope declare_snapshot = 34;
     IntentEnvelope external = 38;
@@ -576,6 +578,7 @@ message SourceAuthorityMutationReceipt {
     SourceIndexOutcome index = 38;
     SourceEmbeddingOutcome embedding = 42;
     SourceCdcOutcome cdc = 35;
+    bytes stage_import_sha256 = 48;
   }
 }
 
@@ -1177,10 +1180,26 @@ message ReadFileRegistryRequest {
     FileRegistryListStorageProfiles list_storage_profiles = 15;
     FileRegistryExternalSnapshots external_snapshots = 16;
     ExternalRegistrationQuery external_registration = 17;
+    StageImportQuery stage_import = 18;
   }
 }
 
 // Tenant-scoped producer declarations. These establish no table, head or read grant.
+// One existing owner may recover its original import. The selection is input,
+// never evidence of a provider HEAD, durable child write or physical drain.
+message StageImportQuery {
+  string tenant = 1;
+  string principal = 2;
+  bytes import_id = 3;
+}
+
+message StageImportObservation {
+  FileRegistryCut cut = 1;
+  bytes canonical_submission = 2;
+  uint64 revision = 3;
+  optional bool cancel_requested = 4;
+}
+
 message FileRegistryExternalSnapshots {
   string dataset_uri = 1;
   optional uint64 version = 2;
@@ -1274,6 +1293,7 @@ message ReadFileRegistryResponse {
     FileRegistryStorageProfileListObservation storage_profiles = 4;
     FileRegistrySnapshotListObservation external_snapshots = 8;
     ExternalRegistrationObservation external_registration = 9;
+    StageImportObservation stage_import = 10;
     FileRegistryMissing missing = 5;
     SourceAuthorityUnavailable unavailable = 6;
   }
@@ -1778,6 +1798,42 @@ message SourceStreamOutcome {
   uint64 epoch = 3;
   bytes start_sha256 = 4;
 }
+// Exact history is always scoped to a single current, authorized stream.
+// Initial selection ends at through_query or the committed head. A continuation
+// requests strictly earlier ordinals under the same progress revision.
+message StreamCommitSelection {
+  bytes checkpoint = 1;
+  uint64 epoch = 2;
+  optional string through_query = 3;
+  optional uint64 before = 4;
+  uint64 progress_revision = 5;
+}
+message StreamEventPublication {
+  uint64 source_version = 1;
+  uint64 committed_rows = 2;
+  uint64 committed_stages = 3;
+  uint64 committed_bytes = 4;
+  bytes source_digest = 5;
+  optional bytes previous_event = 6;
+}
+message StreamEventBase {
+  uint64 version = 1;
+  uint64 rows = 2;
+  bytes digest = 3;
+}
+message StreamCommitReceipt {
+  uint64 ordinal = 1;
+  string query_id = 2;
+  uint64 applied = 3;
+  bytes fingerprint = 4;
+  bytes transcript = 5;
+  StreamEventPublication event = 6;
+}
+message StreamCommitPage {
+  uint64 total = 1;
+  repeated StreamCommitReceipt rows = 2;
+  StreamEventBase base = 3;
+}
 message ReadStreamDefinitionsRequest {
   ReadRoute route = 1;
   AnchorInstant absolute_deadline = 2;
@@ -1785,6 +1841,9 @@ message ReadStreamDefinitionsRequest {
   string principal = 4;
   uint64 authorization_revision = 5;
   optional string name = 6;
+  StreamCommitSelection committed = 7;
+  // Exact enrollment, mutually exclusive with name-based listing and pagination.
+  optional string event_execution_id = 8;
 }
 // Only the authenticated maintenance holder may visit the current generation.
 // The exclusive cursor is a checkpoint UUID, never an unauthorized name.
@@ -1864,6 +1923,7 @@ message StreamDefinitionRecord {
   // Exact reads only. Lists never materialize the partition vector.
   StreamEnrollment enrollment = 11;
   StreamCommitProgress progress = 12;
+  StreamCommitPage committed = 13;
 }
 message StreamDefinitionPage {
   ReadStreamDefinitionsRequest selection = 1;
