@@ -159,8 +159,14 @@ public final class FileRegistryAuthorityClient {
         public Refused { Objects.requireNonNull(reason); }
     }
 
+    /** Submit a registered Volume/Stage definition command on this original selected registry driver. */
+    public MutationOutcome<FileSpaceSnapshot> mutateFileSpace(
+            MetadataConfirmedWriteRequest.FileSpaceDefinition request, MetaCallDeadline workflow) {
+        return Objects.requireNonNull(request).mutateOn(this, workflow);
+    }
+
     /** Apply one original Volume/Stage action with exact operation identity and receipt checks. */
-    public MutationOutcome<FileSpaceSnapshot> mutateFileSpace(SourceCoordinatorActor actor,
+    MutationOutcome<FileSpaceSnapshot> mutateFileSpace(SourceCoordinatorActor actor,
             FileSpaceAction action, ByteString operationId, Instant deadline, MetaCallDeadline workflow) {
         var encoded = SourceFileRegistryIntentCodec.fileSpace(actor, action, operationId, deadline);
         var request = SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(),

@@ -3,7 +3,9 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetadataWriteSchema;
+import org.pangrova.metastore.client.FileRegistryAuthorityClient.FileSpaceSnapshot;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.MutationOutcome;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.FileSpaceAction;
 
 import java.time.Instant;
 
@@ -16,6 +18,9 @@ public abstract sealed class MetadataConfirmedWriteRequest<P, E extends Exceptio
         extends MetadataMutationRequest<P, E> {
     private static final MetadataWriteSchema STAGE_SUBMISSION =
             new MetadataWriteSchema("stage-import", "submission", 1);
+
+    private static final MetadataWriteSchema FILE_SPACE_DEFINITION =
+            new MetadataWriteSchema("file-space", "definition", 1);
 
     private MetadataConfirmedWriteRequest(MetadataWriteSchema schema, Instant originalDeadline) {
         super(schema, originalDeadline);
@@ -44,6 +49,35 @@ public abstract sealed class MetadataConfirmedWriteRequest<P, E extends Exceptio
 
         MutationOutcome<Long> submitOn(StageImportAuthorityClient selected, MetaCallDeadline workflow) {
             return selected.submit(actor, original, originalDeadline(), workflow);
+        }
+    }
+
+    /** The original Volume or Stage definition action on its already selected file registry driver. */
+    public static FileSpaceDefinition fileSpaceDefinition(
+            MetadataWriteSchema schema, SourceCoordinatorActor actor, FileSpaceAction action,
+            ByteString operationId, Instant originalDeadline) {
+        if (!FILE_SPACE_DEFINITION.equals(schema)) {
+            throw new IllegalArgumentException("Unsupported file space definition write schema");
+        }
+        return new FileSpaceDefinition(schema, actor, action, operationId, originalDeadline);
+    }
+
+    public static final class FileSpaceDefinition
+            extends MetadataConfirmedWriteRequest<MutationOutcome<FileSpaceSnapshot>, RuntimeException> {
+        private final SourceCoordinatorActor actor;
+        private final FileSpaceAction action;
+        private final ByteString operationId;
+
+        private FileSpaceDefinition(MetadataWriteSchema schema, SourceCoordinatorActor actor, FileSpaceAction action,
+                ByteString operationId, Instant originalDeadline) {
+            super(schema, originalDeadline);
+            this.actor = actor;
+            this.action = action;
+            this.operationId = operationId;
+        }
+
+        MutationOutcome<FileSpaceSnapshot> mutateOn(FileRegistryAuthorityClient selected, MetaCallDeadline workflow) {
+            return selected.mutateFileSpace(actor, action, operationId, originalDeadline(), workflow);
         }
     }
 }

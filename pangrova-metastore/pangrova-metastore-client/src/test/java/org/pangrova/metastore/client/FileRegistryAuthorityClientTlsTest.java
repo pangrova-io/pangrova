@@ -15,6 +15,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.api.MetadataWriteSchema;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.Applied;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.FileSpaceSnapshot;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.Found;
@@ -163,8 +164,10 @@ final class FileRegistryAuthorityClientTlsTest {
             var budget = workflow(deadline);
             var latest = Instant.now().plusSeconds(15);
             f.service.unavailable = true;
-            var applied = assertInstanceOf(Applied.class, client.mutateFileSpace(ACTOR, create,
-                    SourceFileRegistryIntentCodec.newOperationId(), deadline, budget));
+            var command = MetadataConfirmedWriteRequest.fileSpaceDefinition(
+                    new MetadataWriteSchema("file-space", "definition", 1), ACTOR, create,
+                    SourceFileRegistryIntentCodec.newOperationId(), deadline);
+            var applied = assertInstanceOf(Applied.class, client.mutateFileSpace(command, budget));
             assertEquals(SPACE_ID, assertInstanceOf(FileSpaceSnapshot.class, applied.value()).id());
             assertEquals(1, f.service.mutations.get());
             assertEquals(1, f.service.resolutions.get());
@@ -473,9 +476,11 @@ final class FileRegistryAuthorityClientTlsTest {
             var client = f.client.fileRegistryAuthority(ROUTE);
             @SuppressWarnings("unchecked")
             Applied<FileSpaceSnapshot> created = (Applied<FileSpaceSnapshot>) assertInstanceOf(Applied.class,
-                    client.mutateFileSpace(ACTOR, new Create(SpaceType.STAGE, "lake", "raw", "events",
-                            false, "", "", true, "first", "writer", false),
-                            SourceFileRegistryIntentCodec.newOperationId(), deadline, workflow(deadline)));
+                    client.mutateFileSpace(MetadataConfirmedWriteRequest.fileSpaceDefinition(
+                            new MetadataWriteSchema("file-space", "definition", 1), ACTOR,
+                            new Create(SpaceType.STAGE, "lake", "raw", "events",
+                                    false, "", "", true, "first", "writer", false),
+                            SourceFileRegistryIntentCodec.newOperationId(), deadline), workflow(deadline)));
             assertTrue(created.changed());
             FileSpaceSnapshot space = created.value();
             assertEquals(SPACE_ID, space.id());

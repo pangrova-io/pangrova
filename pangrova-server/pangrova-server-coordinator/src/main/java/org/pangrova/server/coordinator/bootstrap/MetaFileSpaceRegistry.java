@@ -10,6 +10,7 @@ import org.pangrova.metastore.client.FileRegistryAuthorityClient;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.FileSpaceSnapshot;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.MutationOutcome;
 import org.pangrova.metastore.client.FileRegistryAuthorityClient.ReadResult;
+import org.pangrova.metastore.client.MetadataConfirmedWriteRequest;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.SpaceType;
 import org.pangrova.persistence.file.api.space.FileSpaceRegistry;
@@ -123,8 +124,9 @@ final class MetaFileSpaceRegistry implements FileSpaceRegistry {
 
     private MutationOutcome<FileSpaceSnapshot> mutate(SourceFileRegistryIntentCodec.FileSpaceAction action) {
         return MetaFileRegistryCall.invoke(runtime, "mutate " + action.tag(),
-                (client, actor, deadline, workflow) -> client.mutateFileSpace(actor, action,
-                        SourceFileRegistryIntentCodec.newOperationId(), deadline, workflow));
+                (client, actor, deadline, workflow) -> client.mutateFileSpace(
+                        MetadataConfirmedWriteRequest.fileSpaceDefinition(FileSpaceRegistry.WRITE_SCHEMA,
+                                actor, action, SourceFileRegistryIntentCodec.newOperationId(), deadline), workflow));
     }
 
     private static FileSpace requireSpace(MutationOutcome<FileSpaceSnapshot> outcome, String operation) {
