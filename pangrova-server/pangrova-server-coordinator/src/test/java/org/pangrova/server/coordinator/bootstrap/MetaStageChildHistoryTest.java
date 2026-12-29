@@ -7,17 +7,23 @@ import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.AcceptedEve
 import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.AcceptedRecord;
 import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.HistoricalOwner;
 import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.TerminalEvent;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient.RetainedCondition;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient.Unavailable;
 import org.pangrova.metastore.client.QueryJournalIntentCodec;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec.Owner;
 import org.pangrova.metastore.client.TransferObject;
+import org.pangrova.protocol.meta.v1.QueryJournalRetainedCondition;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.exception.QueryRejectedException;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 
+import java.io.IOException;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class MetaStageChildHistoryTest {
@@ -37,6 +43,33 @@ class MetaStageChildHistoryTest {
         return new AcceptedRecord(OWNER, SUBJECT, KEY, SCOPED, ADMISSION, Optional.empty(), true, 60_000,
                 new AcceptedEvent(EVENT, 11_000, REF, digest), terminal == 0 ? Optional.empty()
                 : Optional.of(new TerminalEvent(terminal, new UUID(19, 20), 12_000, REF)));
+    }
+
+    @Test
+    void anExpiredChildNeverBecomesAbsentWhenItsTerminalEvidenceIsMissing() {
+        var expired = new RetainedCondition(QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED);
+        for (var condition : QueryJournalRetainedCondition.values()) {
+            assertThrows(QueryRejectedException.class, () -> MetaQueryJournalPublisher.stageObservation(
+                    expired, () -> new RetainedCondition(condition)));
+        }
+        assertThrows(QueryRejectedException.class, () -> MetaQueryJournalPublisher.stageObservation(
+                expired, () -> new Unavailable(SourceAuthorityUnavailable.Reason.UNAVAILABLE)));
+        assertThrows(IOException.class, () -> MetaQueryJournalPublisher.stageObservation(
+                expired, () -> { throw new IOException("Observation interrupted"); }));
+    }
+
+    @Test
+    void onlyExplicitExpirySelectsTerminalHistory() throws IOException {
+        MetaQueryJournalPublisher.TerminalLookup unexpected = () -> {
+            throw new AssertionError("Unexpected terminal lookup");
+        };
+        for (var condition : QueryJournalRetainedCondition.values()) {
+            if (condition == QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED) continue;
+            var original = new RetainedCondition(condition);
+            assertSame(original, MetaQueryJournalPublisher.stageObservation(original, unexpected));
+        }
+        var unavailable = new Unavailable(SourceAuthorityUnavailable.Reason.UNAVAILABLE);
+        assertSame(unavailable, MetaQueryJournalPublisher.stageObservation(unavailable, unexpected));
     }
 
     @Test

@@ -1694,6 +1694,18 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 use meta_protocol::source::stream::{head_key, Cell};
                 cell.validate().map_err(err)?;
                 match cell.as_ref() {
+                    Cell::Progress(progress) => {
+                        let key = meta_protocol::source::stream::checkpoint::key(
+                            self.generation,
+                            &progress.identity.checkpoint,
+                        )
+                        .map_err(err)?;
+                        if record.revision != progress.applied
+                            || !matches!(self.source(key)?,SourceCell::StreamCheckpoint(row) if progress.matches_enrollment(&row))
+                        {
+                            return Err(err("orphan stream progress"));
+                        }
+                    }
                     Cell::Running(identity) => {
                         let key =
                             head_key(self.generation, &identity.subject.tenant, &identity.name)

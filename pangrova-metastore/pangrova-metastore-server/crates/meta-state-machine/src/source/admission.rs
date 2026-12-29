@@ -633,6 +633,20 @@ pub fn qualify_source_transport(
                 expires_at: Some(until),
             }
         }
+        SourceIntent::Materialization(i) => {
+            let Some(auth) = apply::materialization::authorize(
+                &mut selected,
+                i,
+                target,
+                now,
+                &policy,
+                provider,
+            )?
+            else {
+                no!()
+            };
+            auth
+        }
         SourceIntent::Stream(i) => {
             let Some(auth) = stream::authorize(&mut selected, i, target, now, &policy, provider)?
             else {

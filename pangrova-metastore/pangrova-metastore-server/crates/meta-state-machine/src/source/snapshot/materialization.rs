@@ -20,6 +20,40 @@ impl SourceSnapshotContext<'_, '_> {
             Cell::Clock(tenant) => {
                 self.acl(super::AclIdentity::Tenant(tenant.clone()))?;
             }
+            Cell::Pending(pending) => {
+                if pending.reserved.index > revision
+                    || pending
+                        .cuts
+                        .verified_cut()
+                        .is_some_and(|cut| cut.index > revision)
+                {
+                    return Err(err("invalid declaration transfer cut"));
+                }
+            }
+            Cell::Retired(row) | Cell::Declared(row) => {
+                let id = &row.identity;
+                let (at, clock) = self
+                    .publication_row(clock_key(self.generation, &id.name.tenant).map_err(err)?)?;
+                if at < revision
+                    || !matches!(clock, Cell::Clock(_))
+                    || row.updated > self.clock
+                    || row
+                        .cuts
+                        .verified_cut()
+                        .is_none_or(|cut| cut.index >= revision)
+                {
+                    return Err(err("invalid declaration revision or custody cut"));
+                }
+                if matches!(cell, Cell::Declared(_)) {
+                    self.require_free_name(&id.name, &id.catalog_incarnation)?;
+                    if self
+                        .optional_record(row.retired_key(self.generation).map_err(err)?)?
+                        .is_some()
+                    {
+                        return Err(err("active declaration also retired"));
+                    }
+                }
+            }
             Cell::Head(head) => {
                 let (at, clock) = self.publication_row(
                     clock_key(self.generation, &head.id.name.tenant).map_err(err)?,
@@ -30,33 +64,7 @@ impl SourceSnapshotContext<'_, '_> {
                 {
                     return Err(err("materialization ahead of directory or snapshot"));
                 }
-                let name = &head.id.name;
-                let namespace = meta_protocol::managed::iceberg::namespace_key(
-                    self.generation,
-                    &name.tenant,
-                    &name.catalog,
-                    &head.id.catalog_incarnation,
-                    &name.schema,
-                )
-                .map_err(err)?;
-                if !matches!(
-                    self.source(namespace)?,
-                    super::SourceCell::ManagedIcebergNamespace(_)
-                ) {
-                    return Err(err("materialization lacks its original namespace"));
-                }
-                let table = meta_protocol::managed::iceberg::table_key(
-                    self.generation,
-                    &name.tenant,
-                    &name.catalog,
-                    &head.id.catalog_incarnation,
-                    &name.schema,
-                    &name.table,
-                )
-                .map_err(err)?;
-                if self.optional_record(table)?.is_some() {
-                    return Err(err("physical table shadows materialization"));
-                }
+                self.require_free_name(&head.id.name, &head.id.catalog_incarnation)?;
                 let index =
                     self.publication_row(head.id.generation_key(self.generation).map_err(err)?)?;
                 if index != (revision, Cell::Generation(head.id.clone())) {
@@ -71,6 +79,41 @@ impl SourceSnapshotContext<'_, '_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn require_free_name(
+        &mut self,
+        name: &meta_protocol::source::acl::TableIdentity,
+        incarnation: &str,
+    ) -> io::Result<()> {
+        let namespace = meta_protocol::managed::iceberg::namespace_key(
+            self.generation,
+            &name.tenant,
+            &name.catalog,
+            incarnation,
+            &name.schema,
+        )
+        .map_err(err)?;
+        if !matches!(
+            self.source(namespace)?,
+            super::SourceCell::ManagedIcebergNamespace(_)
+        ) {
+            return Err(err("materialization lacks its original namespace"));
+        }
+        let table = meta_protocol::managed::iceberg::table_key(
+            self.generation,
+            &name.tenant,
+            &name.catalog,
+            incarnation,
+            &name.schema,
+            &name.table,
+        )
+        .map_err(err)?;
+        if self.optional_record(table)?.is_some() {
+            return Err(err("physical table shadows materialization"));
+        }
+
         Ok(())
     }
 }

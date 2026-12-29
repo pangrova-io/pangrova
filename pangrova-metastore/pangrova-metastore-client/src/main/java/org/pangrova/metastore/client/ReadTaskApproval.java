@@ -138,6 +138,41 @@ public final class ReadTaskApproval {
                 .concat(ByteString.copyFrom(HexFormat.of().parseHex(authorizationSha256)));
     }
 
+    /** The Worker compares the independently decoded allocation with this exact empty parent. */
+    public static ByteString paimonInsert(PaimonCatalogClient.Schema row, TaskRequest task,
+            String writeOutputSha256, String authorizationSha256) {
+        var prefix = org.pangrova.protocol.catalog.PaimonWriteTaskContract.prefix(task);
+        var write = task.getExecutionOptions().getWrite();
+        var output = write.getOutputBinding();
+        var deployment = output.getConnector().getCatalog();
+        if (!task.getSecurity().getPrincipal().equals(row.actor())
+                || !task.getSecurity().getTenantId().equals(row.tenant())
+                || !deployment.getCatalogName().equals(row.catalog())
+                || !deployment.getCatalogIncarnationId().equals(row.incarnation())
+                || deployment.getCatalogRevision() != row.catalogRevision()
+                || !Sha256Digests.sha256Hex(output.toByteArray()).equals(writeOutputSha256)
+                || !Sha256Digests.isSha256Hex(authorizationSha256) || "0".repeat(64).equals(authorizationSha256)
+                || !String.join(".", row.catalog(), row.schema(), row.table()).equals(write.getTargetTable())) {
+            throw new IllegalArgumentException("Changed Paimon INSERT deployment or subject");
+        }
+        return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
+            prefix.writeTo(out);
+            out.writeLong(row.authorizationRevision());
+            text(out, row.catalog());
+            text(out, row.incarnation());
+            out.writeLong(row.catalogRevision());
+            text(out, row.schema());
+            text(out, row.table());
+            out.writeLong(row.uuid().getMostSignificantBits());
+            out.writeLong(row.uuid().getLeastSignificantBits());
+            out.writeLong(row.schemaId());
+            out.write(HexFormat.of().parseHex(row.declarationSha256()));
+            out.write(HexFormat.of().parseHex(row.schemaSha256()));
+            out.write(HexFormat.of().parseHex(writeOutputSha256));
+            out.write(HexFormat.of().parseHex(authorizationSha256));
+        }));
+    }
+
     private static ByteString binding(IcebergInputReader.Target target, IcebergInputReader.Input input,
             TaskRequest task, org.pangrova.protocol.v2.CatalogExecutionBinding deployment, ByteString prefix) {
         var table = input.table();
@@ -201,6 +236,7 @@ public final class ReadTaskApproval {
                         && !selection.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)
+                        && !selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX))
                         || selection.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) {
                     throw new IllegalArgumentException("Invalid task selection");
@@ -272,6 +308,7 @@ public final class ReadTaskApproval {
         }
         if (selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)) return "pangrova.embedding-task.v1";
         if (selection.isEmpty()) return "pangrova.table-free-task.v1";
+        if (selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) return "pangrova.paimon-write-task.v1";
         if (selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) return "pangrova.iceberg-write-task.v1";
         return selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)
                 ? "pangrova.quality-read-task.v1" : "pangrova.iceberg-read-task.v1";

@@ -10,6 +10,7 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.OriginalSdkWriteQualification;
 import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
+import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
 import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.worker.catalog.WorkerCatalogRegistry.CatalogEntry;
 import org.pangrova.worker.catalog.WorkerCatalogRegistry.CatalogRuntime;
@@ -338,7 +339,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         String tenantId = request.getSecurity().getTenantId();
         if (!cdc && !nativeSink && issuedPaimon.isPresent()
                 && issuedPaimon.orElseThrow().recognizes(request)) {
-            bindIssuedPaimon(taskId, request, catalogBinding, tenantId);
+            bindIssuedPaimon(taskId, request, catalogBinding, tenantId, null);
             return;
         }
         if (!nativeSink && issuedIceberg.isPresent() && issuedIceberg.orElseThrow().recognizes(request)) {
@@ -588,7 +589,20 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         configuredPaimon.ifPresent(configured -> configured.role().qualification().requireInventory(inventory));
     }
 
-    private void bindIssuedPaimon(String taskId, TaskRequest request, CatalogExecutionBinding catalog, String tenant) {
+    @Override
+    public void bindPaimonInsert(String taskId, TaskRequest request, PaimonWriteTaskContract.Target target) {
+        requireTaskIdentity(taskId, request);
+        if (configuredPaimon.isEmpty() || issuedPaimon.isEmpty()
+                || !issuedPaimon.orElseThrow().recognizes(request)) {
+            throw new IllegalStateException("Initial Paimon INSERT requires a registered original SDK role");
+        }
+        var catalog = request.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog();
+        bindIssuedPaimon(taskId, request, catalog, request.getSecurity().getTenantId(),
+                java.util.Objects.requireNonNull(target));
+    }
+
+    private void bindIssuedPaimon(String taskId, TaskRequest request, CatalogExecutionBinding catalog, String tenant,
+            PaimonWriteTaskContract.Target target) {
         if (configuredPaimon.isPresent()
                 && !configuredPaimon.orElseThrow().role().qualification().supports(catalog, tenant)) {
             throw new IllegalArgumentException("Paimon issued task is outside its accepted catalog and tenant");
@@ -598,7 +612,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         try {
             var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(),
                     catalog.getCatalogName(), request.getExecutionOptions().getSessionPropertiesMap());
-            var resources = issuedPaimon.orElseThrow().resources(request, lease.declaration(), session);
+            var resources = issuedPaimon.orElseThrow().resources(request, lease.declaration(), session, target);
             publish(taskId, resources, lease::close);
             bound = true;
         } finally {

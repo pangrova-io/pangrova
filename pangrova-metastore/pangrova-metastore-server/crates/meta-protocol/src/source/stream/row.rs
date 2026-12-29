@@ -9,6 +9,11 @@ fn prefix(g: u64, kind: u8) -> Result<Vec<u8>, CodecError> {
     framed(&mut p, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
     Ok(p)
 }
+pub fn progress_key(g: u64, checkpoint: &Id) -> Result<Vec<u8>, CodecError> {
+    let mut p = prefix(g, 5)?;
+    p.extend(checkpoint);
+    Ok(p)
+}
 pub fn running_prefix(g: u64) -> Result<Vec<u8>, CodecError> {
     prefix(g, 4)
 }
@@ -96,67 +101,10 @@ impl Head {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Pending {
-    pub request: Request,
-    pub draft: Draft,
-    pub reserved: PersistedLogId,
-    pub phase: FrameTransferPhase,
-    pub cuts: OriginalTransferCuts,
-}
-impl Pending {
-    pub fn advance(
-        &mut self,
-        act: &OriginalAction,
-        digest: Hash,
-        cut: PersistedLogId,
-    ) -> Result<(), CodecError> {
-        let (phase, cuts) = self.phase.advance_original(
-            self.cuts,
-            act,
-            digest,
-            cut,
-            &self.draft.target,
-            MAX_BYTES,
-        )?;
-        cuts.require_reservation(self.reserved, cut)?;
-        self.phase = phase;
-        self.cuts = cuts;
-        Ok(())
-    }
-    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        self.request.append(p)?;
-        self.draft.append(p, &self.request)?;
-        self.reserved.append_payload(p);
-        self.phase.append(p, &self.draft.target, MAX_BYTES)?;
-        self.cuts.append(self.phase.chronology(), p)?;
-        self.cuts.require_reservation(
-            self.reserved,
-            self.cuts
-                .verified_cut()
-                .or(self.cuts.ack_cut())
-                .or(self.cuts.start_cut())
-                .unwrap_or(self.reserved),
-        )
-    }
-    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        let request = Request::read(r)?;
-        let draft = Draft::read(r)?;
-        let reserved = PersistedLogId::read_payload(r)?;
-        let phase = FrameTransferPhase::read(r, MAX_BYTES)?;
-        let cuts = OriginalTransferCuts::read(phase.chronology(), r)?;
-        Ok(Self {
-            request,
-            draft,
-            reserved,
-            phase,
-            cuts,
-        })
-    }
-}
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Cell {
     Head(Head),
     Pending(Box<Pending>),
+    Progress(Box<progress::Progress>),
     Running(Identity),
     Retired(Head),
 }
@@ -165,6 +113,7 @@ impl Cell {
         match self {
             Self::Head(h) => head_key(g, &h.identity.subject.tenant, &h.identity.name),
             Self::Pending(p) => pending_key(g, &p.request.owner.execution_id),
+            Self::Progress(row) => progress_key(g, &row.identity.checkpoint),
             Self::Running(id) => running_key(g, &id.checkpoint),
             Self::Retired(h) => {
                 let mut key = prefix(g, 3)?;
@@ -187,6 +136,10 @@ impl Cell {
                 p.push(2);
                 t.append(p)
             }
+            Self::Progress(row) => {
+                p.push(5);
+                row.append(p)
+            }
             Self::Running(id) => {
                 p.push(4);
                 id.append(p)
@@ -201,6 +154,7 @@ impl Cell {
         match r.u8()? {
             1 => Ok(Self::Head(Head::read(r)?)),
             2 => Ok(Self::Pending(Box::new(Pending::read(r)?))),
+            5 => Ok(Self::Progress(Box::new(progress::Progress::read(r)?))),
             4 => Ok(Self::Running(Identity::read(r)?)),
             3 => Ok(Self::Retired(Head::read(r)?)),
             _ => Err(CodecError::Kind),

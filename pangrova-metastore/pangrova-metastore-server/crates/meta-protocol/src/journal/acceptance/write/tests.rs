@@ -45,6 +45,7 @@ fn sample() -> (
             next_metadata_location: "s3://bucket/new".into(),
             format_version: 2,
             permit: Some(Box::new(IcebergWritePermit {
+                stream: None,
                 owner: value.original_owner,
                 acceptance_sha256: value.accepted.acceptance_sha256,
                 authorization_revision: 2,

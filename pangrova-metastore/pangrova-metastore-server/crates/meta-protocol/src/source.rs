@@ -4,6 +4,7 @@ pub mod bootstrap;
 pub mod budget;
 pub mod catalog;
 pub mod cdc;
+pub mod definition;
 pub mod embedding;
 pub mod external;
 pub mod file;

@@ -73,14 +73,14 @@ final class MaterializationStatusReader {
         return new CoordinatorMaterializationAuthorizer(context.session(), accessControl);
     }
 
-    private static String nameColumn(MaterializationKind kind) {
+    static String nameColumn(MaterializationKind kind) {
         return switch (kind) {
             case DYNAMIC_TABLE -> "dt_name";
             case MATERIALIZED_VIEW -> "mv_name";
         };
     }
 
-    private static boolean matchesLike(String value, String pattern) {
+    static boolean matchesLike(String value, String pattern) {
         StringBuilder regex = new StringBuilder();
         int literalStart = 0;
         for (int i = 0; i < pattern.length(); i++) {

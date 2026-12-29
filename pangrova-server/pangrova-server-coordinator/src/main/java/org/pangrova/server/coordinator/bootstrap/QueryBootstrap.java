@@ -104,7 +104,6 @@ final class QueryBootstrap {
     private final MetadataBootstrap metadataBootstrap;
     private final ModuleIntegrationBootstrap moduleBootstrap;
     private final javax.sql.DataSource metadataDataSource;
-    private final StreamingBootstrap streamingBootstrap;
     private final HighAvailabilityCoordinationService coordinationService;
     private final QueryDurableRecovery durableRecovery;
     private final org.pangrova.security.api.secret.SecretResolver secretResolver;
@@ -324,8 +323,6 @@ final class QueryBootstrap {
             return dispatcher == null ? java.util.Optional.empty() : dispatcher.multipartControl(peer, attempt);
         });
     }
-    private org.pangrova.coordinator.materialization.MaterializationMaintenance
-            materializationMaintenance;
     private QueryDispatcher queryDispatcher;
     private java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites =
             java.util.Optional.empty();
@@ -580,6 +577,7 @@ final class QueryBootstrap {
 
     private org.pangrova.coordinator.feature.TrainingDatasetReadService trainingDatasetReads;
     private java.util.concurrent.ScheduledFuture<?> trainingReadPoll;
+    private MetaRetainedEventSource retainedEventSource;
     private StageImportRuntime stageImports;
     private java.util.concurrent.ScheduledFuture<?> stageImportPoll;
 
@@ -602,16 +600,14 @@ final class QueryBootstrap {
             java.util.Optional<org.pangrova.persistence.query.api.lifecycle.ShuffleCleanupIntentStore> shuffle,
             java.util.Optional<StageImportRuntime.Stores> stage,
             java.util.Optional<org.pangrova.persistence.file.api.copy.CopySourceReadAdmissions> copy,
-            java.util.Optional<GenerationServices> generation,
-            java.util.Optional<StreamingBootstrap> streaming) {
+            java.util.Optional<GenerationServices> generation) {
         PublicationServices {
             java.util.Objects.requireNonNull(commits, "publication journal");
             java.util.Objects.requireNonNull(shuffle, "shuffle");
             java.util.Objects.requireNonNull(stage, "stage");
             java.util.Objects.requireNonNull(copy, "copy");
             java.util.Objects.requireNonNull(generation, "generation");
-            java.util.Objects.requireNonNull(streaming, "streaming");
-            if ((streaming.isPresent() || generation.isPresent()) && commits.isEmpty()) {
+            if (generation.isPresent() && commits.isEmpty()) {
                 throw new IllegalStateException("This publication role requires an explicit commit journal");
             }
         }
@@ -662,7 +658,6 @@ final class QueryBootstrap {
                         .profileHistory(id, access), metricsProvider);
         this.publications = java.util.Objects.requireNonNull(publications, "publications");
         this.generation = publications.flatMap(PublicationServices::generation).orElse(null);
-        this.streamingBootstrap = publications.flatMap(PublicationServices::streaming).orElse(null);
         this.coordinationService = coordinationService;
         durableRecovery = new QueryDurableRecovery(config.shuffleMode(),
                 publications.flatMap(PublicationServices::shuffle), coordinationService);
@@ -744,10 +739,14 @@ final class QueryBootstrap {
             stageImports.start(queryManager, stateJournal, () -> new StageImportRuntime.ChildJournals(
                     metaQueryJournal.publisher()::stageChild, writeCommitJournal()), remoteTaskDispatcher);
         }
-        if (releasePolicies.retainedRealtimeHistory().isPresent()
-                && (queryExecutionBootstrap.trainingDatasetService() == null || moduleBootstrap == null
-                    || streamingBootstrap == null)) {
-            throw new IllegalStateException("Retained event history requires its original Dataset and journal owners");
+        if (releasePolicies.retainedRealtimeHistory().isPresent()) {
+            if (queryExecutionBootstrap.trainingDatasetService() == null || moduleBootstrap == null
+                    || !config.streamingEnabled() || !config.role().isQuery()
+                    || publications.flatMap(PublicationServices::commits).isEmpty()) {
+                throw new IllegalStateException("Retained history requires streaming QUERY, Dataset and journal");
+            }
+            retainedEventSource = new MetaRetainedEventSource(source, sourceObjects.orElseThrow(
+                    () -> new IllegalStateException("Retained event history requires protected stream definitions")));
         }
         if (queryExecutionBootstrap.trainingDatasetService() != null && moduleBootstrap != null) {
             trainingDatasetReads = new org.pangrova.coordinator.feature.TrainingDatasetReadService(
@@ -864,7 +863,7 @@ final class QueryBootstrap {
         var featureViewService =
                 materializationFactory.createFeatureView(catalog, this::validateArtifactSnapshot);
         queryExecutionBootstrap = new QueryExecutionBootstrap(config, tracingProvider, accessControl,
-                metadataBootstrap, moduleBootstrap, streamingBootstrap, coordinationService,
+                metadataBootstrap, moduleBootstrap, coordinationService,
                 writeCommitTracker, generatedValueMaterialization,
                 featureViewService, materializationFactory.createTrainingDataset(
                         catalog, auditEmitter(), this::validateArtifactSnapshot),
@@ -978,7 +977,6 @@ final class QueryBootstrap {
         if (recoveredTaskDrains != null) recoveredTaskDrains.close();
         if (queryManager != null) queryManager.stopPeriodicCleanup();
         ResourceCloser.closeAll(null,
-                () -> { if (materializationMaintenance != null) materializationMaintenance.close(); },
                 () -> { if (speculationScheduler != null) speculationScheduler.close(); },
                 () -> CoordinatorShutdownSequence.stopTimeoutScheduler(queryTimeoutScheduler));
         ResourceCloser.closeAll(null,
@@ -1049,7 +1047,6 @@ final class QueryBootstrap {
             }, 0, config.workerHealthCheckIntervalMs(), java.util.concurrent.TimeUnit.MILLISECONDS);
         }
         java.util.function.LongSupplier activeControlTerm = service::getCurrentEpoch;
-        startMaterializationMaintenance(service);
         if (generation == null || artifactBuildDispatcher != null) {
             return;
         }
@@ -1157,38 +1154,6 @@ final class QueryBootstrap {
                 || GenerationOutputTypeIds.GENERATED_COLUMN_VALUES.equals(job.artifactType())) {
             throw new IllegalStateException("Native artifact has no snapshot lifecycle owner");
         }
-    }
-
-    private void startMaterializationMaintenance(
-            HighAvailabilityCoordinationService service) {
-        if (queryExecutionBootstrap == null || queryExecutionBootstrap.materializationKernels() == null
-                || metadataDataSource == null || queryManager == null) {
-            LOG.info("event=materialization_maintenance_unavailable coordinatorId={}",
-                    config.coordinatorId());
-            return;
-        }
-        var kernels = queryExecutionBootstrap.materializationKernels();
-        var store = new org.pangrova.coordinator.materialization.CoordinatorPhysicalGenerationStore(
-                kernels.catalogs(), new OtelExecutionTraceContextFactory(), kernels.commits());
-        var recovery = new org.pangrova.coordinator.materialization.NativeCommitRecovery(
-                kernels.commits(), store, kernels.catalogs());
-        var maintenanceSettings = org.pangrova.coordinator.materialization.MaterializationMaintenance.Settings
-                .defaults(config.coordinatorId());
-        materializationMaintenance =
-                new org.pangrova.coordinator.materialization.MaterializationMaintenance(
-                        kernels, service, config.coordinatorId(), queryManager,
-                        recovery,
-                        new org.pangrova.coordinator.materialization.MaterializationMaintenance
-                                .Dependencies(store, kernels.sourcePinning(), schedulerExecutor(),
-                                        org.pangrova.common.concurrency.ManagedExecutorFactory
-                                                .newSingleThreadExecutor("materialization-control"),
-                                        org.pangrova.common.concurrency.ManagedExecutorFactory
-                                                .newBoundedThreadPool("materialization-refresh",
-                                                        maintenanceSettings.schedulesPerTick(),
-                                                        maintenanceSettings.schedulesPerTick()),
-                                        maintenanceSettings),
-                                                                new OtelExecutionTraceContextFactory());
-        materializationMaintenance.start();
     }
 
     /** Starts the bounded DDL/SHOW/DML acknowledgement transport, never query rows. */
@@ -1644,20 +1609,8 @@ final class QueryBootstrap {
     private <T> java.util.Optional<T> retainedHistorySelection(QuerySession session, String stream,
             java.util.function.BiFunction<org.pangrova.connector.api.metadata.table.QualifiedTableName,
                     String, java.util.Optional<T>> lookup) {
-        if (streamingBootstrap == null) return java.util.Optional.empty();
-        var described = streamingBootstrap.getDdlExecutor().describe(stream, session.tenantId())
-                .filter(state -> state.targetKind() == org.pangrova.common.enums.CdcTargetKind.EVENT_TABLE);
-        if (described.isEmpty()) return java.util.Optional.empty();
-        var state = described.orElseThrow();
-        var table = org.pangrova.connector.api.metadata.table.QualifiedTableName.resolve(
-                java.util.List.of(state.targetTable().split("\\.")));
-        var epoch = state.checkpointId();
-        var selected = lookup.apply(table, epoch);
-        if (streamingBootstrap.getDdlExecutor().describe(stream, session.tenantId())
-                .filter(current -> current.targetKind() == state.targetKind()
-                        && epoch.equals(current.checkpointId()) && state.targetTable().equals(current.targetTable()))
-                .isEmpty()) return java.util.Optional.empty();
-        return selected;
+        return retainedEventSource == null ? java.util.Optional.empty()
+                : retainedEventSource.select(session, stream, lookup);
     }
 
     TrainingDatasetsResource trainingDatasetsResource() {

@@ -34,6 +34,7 @@ import org.pangrova.shuffle.exchange.ExchangeTransport;
 import org.pangrova.transport.http.SizeLimitedInputStream;
 import org.pangrova.worker.task.TaskManager;
 import org.pangrova.worker.task.admission.TaskAdmissionAuthority;
+import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -232,7 +233,8 @@ public final class TaskResource implements Closeable {
         // authority before any admission side effect. Otherwise classify a missing or
         // stale control epoch through the legacy fail-closed fencing path first.
         TaskManager.NetworkAdmission verified = null;
-        if (taskAdmissionAuthority != null || !request.taskApproval().isEmpty()) {
+        if (taskAdmissionAuthority != null || !request.taskApproval().isEmpty()
+                || PaimonWriteTaskContract.isPaimonWrite(request.taskRequest())) {
             try {
                 verified = taskManager.verifyNetworkAdmission(request, taskAdmissionAuthority);
             } catch (IllegalArgumentException invalidRequest) {

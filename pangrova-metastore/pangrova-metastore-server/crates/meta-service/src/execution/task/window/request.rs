@@ -149,6 +149,17 @@ pub(super) fn mutation(
             attempt_id: id16(action.attempt_id, "task window attempt id")?,
         },
         A::Dispatch(action) => TaskWindowAction::Dispatch {
+            worker: action
+                .worker
+                .map(|w| -> Result<_, Status> {
+                    Ok(meta_protocol::worker::WorkerEndpoint {
+                        worker_id: w.worker_id,
+                        host: w.host,
+                        http_port: u16::try_from(w.http_port)
+                            .map_err(|_| invalid("dispatch HTTP port"))?,
+                    })
+                })
+                .transpose()?,
             owner_fence: decode_owner_fence(action.owner_fence)?,
             slot_index: required(action.slot_index, "task window slot index")?,
             attempt_number: required(action.attempt_number, "task window attempt number")?,

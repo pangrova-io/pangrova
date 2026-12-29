@@ -1,0 +1,175 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import io.grpc.Channel;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectTarget;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Name;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Source;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Scope;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.RootEnrollmentRole;
+import org.pangrova.protocol.meta.v1.SourceAuthorityEntered;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
+
+import java.nio.ByteBuffer;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.ascii;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.hash;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
+
+/** One SQL statement controls one materialization incarnation in the selected source generation. */
+@Internal
+public final class MaterializationDefinitionClient extends SourceObjectTransfer<MaterializationDefinitionClient.Intent,
+        SourceObjectTransfer.Action> {
+    private static final int MAX_BYTES = 1024 * 1024;
+    private static final int MAX_SOURCES = 512;
+    private static final int MAX_IDENTIFIER = 256;
+    private static final int MAX_TEXT = 1024;
+    private static final int ID_BYTES = 16;
+    private static final String INVALID = "Invalid materialization definition";
+
+    MaterializationDefinitionClient(Channel channel, MetaRoute route, String leaf) {
+        super(channel, route, leaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_SEMANTIC_DEFINITION_PROVIDER,
+                SourceAuthorityEntered.Kind.MATERIALIZATION);
+    }
+
+    public sealed interface Operation permits Draft, Control {}
+
+    public record Draft(ExactObjectRevision.Target target, String digest, ProviderActor actor) implements Operation {
+        public Draft {
+            Objects.requireNonNull(actor);
+            digestBytes(digest);
+            if (target.sizeBytes() <= 0 || target.sizeBytes() > MAX_BYTES) throw invalid(INVALID);
+        }
+    }
+
+    public enum Control implements Operation, Action {
+        SUSPEND(6), RESUME(7), DROP(8);
+        private final int tag;
+
+        Control(int tag) { this.tag = tag; }
+        @Override public int tag() { return tag; }
+    }
+
+    public record Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Scope scope,
+                         Name name, String catalogIncarnation, long catalogRevision, UUID incarnation,
+                         boolean dynamicTable, List<Source> sources, long epoch, Operation operation)
+            implements Original {
+        public Intent {
+            digestBytes(acceptanceSha256);
+            Objects.requireNonNull(scope);
+            sources = List.copyOf(sources);
+            Objects.requireNonNull(operation);
+            if (sources.isEmpty() || sources.size() > MAX_SOURCES
+                    || catalogRevision <= 0 || incarnation.equals(new UUID(0, 0)) || epoch < 0
+                    || (operation instanceof Control && epoch == 0)
+                    || (operation instanceof Draft d && d.actor().certificate()
+                            .equals(owner.coordinatorCertificate()))) {
+                throw invalid(INVALID);
+            }
+        }
+
+        @Override public ProviderActor provider() {
+            if (operation instanceof Draft d) return d.actor();
+            throw invalid("Materialization control has no object transfer");
+        }
+
+        /** Bind all transfer phases to the original reserved target. */
+        public String statementSha256() {
+            Action action = operation instanceof Control control ? control : new Reserve();
+            return HexFormat.of().formatHex(hash(ascii("PANGROVA-META-MATERIALIZATION-DDL-V17\0"), body(this, action)));
+        }
+    }
+
+    private static byte[] uuid(UUID value) {
+        return ByteBuffer.allocate(ID_BYTES).putLong(value.getMostSignificantBits())
+                .putLong(value.getLeastSignificantBits()).array();
+    }
+
+    private static byte[] body(Intent intent, Action action) {
+        if (intent.operation() instanceof Control c ? action != c : !(action instanceof Phase)) {
+            throw invalid("Mismatched materialization operation");
+        }
+        return SourceCatalogIntentCodec.encode(out -> {
+            out.writeByte(action.tag());
+            SourceCatalogIntentCodec.writeOwner(out, intent.owner());
+            out.write(digestBytes(intent.acceptanceSha256()));
+            var scope = intent.scope();
+            out.writeLong(scope.authorizationRevision());
+            text(out, scope.tenant(), MAX_TEXT);
+            text(out, scope.principal(), MAX_TEXT);
+            text(out, scope.tenant(), MAX_TEXT);
+            text(out, intent.name().catalog(), MAX_IDENTIFIER);
+            text(out, intent.name().schema(), MAX_IDENTIFIER);
+            text(out, intent.name().table(), MAX_IDENTIFIER);
+            text(out, intent.catalogIncarnation(), MAX_IDENTIFIER);
+            out.writeLong(intent.catalogRevision());
+            out.write(uuid(intent.incarnation()));
+            out.writeBoolean(intent.dynamicTable());
+            out.writeShort(intent.sources().size());
+            for (var source : intent.sources()) {
+                text(out, scope.tenant(), MAX_IDENTIFIER);
+                text(out, source.name().catalog(), MAX_IDENTIFIER);
+                text(out, source.catalogIncarnation(), MAX_IDENTIFIER);
+                text(out, source.name().schema(), MAX_IDENTIFIER);
+                text(out, source.name().table(), MAX_IDENTIFIER);
+                out.write(uuid(source.tableUuid()));
+            }
+            out.writeLong(intent.epoch());
+            if (intent.operation() instanceof Draft draft) {
+                var target = new ObjectTarget(draft.target(), draft.digest());
+                out.write(ImmutableRootRefCodec.encodeTarget(target, MAX_BYTES));
+                out.write(digestBytes(draft.actor().certificate()));
+                out.writeLong(draft.actor().enrollmentRevision());
+                if (action instanceof Transferred proof) {
+                    var original = new ObjectRef(proof.original(), draft.digest());
+                    target.requireMatches(original, MAX_BYTES);
+                    out.write(digestBytes(proof.startSha256()));
+                    ImmutableRootRefCodec.writeObject(out, original);
+                }
+            }
+        });
+    }
+
+    @Override
+    SourceAuthorityMutationRequest encode(ReadRoute route, Intent intent, Action action, Instant deadline) {
+        var id = ByteString.copyFrom(hash(ascii("PANGROVA-META-MATERIALIZATION-OP-V17\0"),
+                SourceCatalogIntentCodec.encode(out -> {
+                    text(out, intent.owner().anchor().executionId(), 128);
+                    out.writeByte(action.tag());
+                })));
+        var command = SourcePublicationIntentCodec.command(SourceIntentKind.SOURCE_INTENT_KIND_MATERIALIZATION_VALUE,
+                id, body(intent, action), deadline);
+        return SourceAuthorityChecks.original(route, id, command.intentSha256(), deadline)
+                .setMaterialization(command.envelope()).build();
+    }
+
+    @Override
+    SourceAuthorityMutationReceipt checked(SourceAuthorityMutationRequest request, Intent intent, Action action,
+                                          SourceAuthorityMutationReceipt receipt) {
+        SourceAuthorityChecks.requireReceipt(request, receipt);
+        var row = receipt.getMaterialization();
+        var proof = ByteString.EMPTY;
+        if (action instanceof Start) proof = request.getIntentSha256();
+        if (action instanceof Transferred issued) proof = ByteString.copyFrom(digestBytes(issued.startSha256()));
+        if (!receipt.hasMaterialization() || !row.hasEpoch() || row.getAction() != action.tag()
+                || row.getEpoch() != intent.epoch()
+                || !row.getIncarnation().equals(ByteString.copyFrom(uuid(intent.incarnation())))
+                || !proof.equals(row.getStartSha256())) throw invalid(INVALID);
+        return receipt;
+    }
+
+}

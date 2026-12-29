@@ -7,7 +7,7 @@ use meta_protocol::{
     source::{
         acl::ScopePrivileges,
         materialization::{
-            clock_key, heads_prefix, MaterializationCell as Cell, MaterializationHead,
+            clock_key, heads_prefix, Declaration, MaterializationCell as Cell, MaterializationHead,
             PublicationQuery, PublicationRead, MAX_HEADS,
         },
         transport::SourceTransportActor,
@@ -54,6 +54,14 @@ pub fn read_materialization_publications(
         query,
         now,
         valid_through,
+        |selected, row| {
+            crate::source::apply::materialization::visible(
+                selected,
+                &row.identity,
+                &acl,
+                "SHOW_TABLES",
+            )
+        },
         |selected, head| visible(selected, &acl, head),
     )
 }
@@ -92,6 +100,7 @@ fn directory(
     query: &PublicationQuery,
     now: InstantValue,
     valid_through: InstantValue,
+    mut declaration_visible: impl FnMut(&mut Selected<'_, '_>, &Declaration) -> io::Result<bool>,
     mut accessible: impl FnMut(&mut Selected<'_, '_>, &MaterializationHead) -> io::Result<bool>,
 ) -> io::Result<Option<PublicationRead>> {
     let generation = selected.generation;
@@ -104,11 +113,24 @@ fn directory(
         return Ok(None);
     }
     let prefix = heads_prefix(generation, &query.tenant).map_err(err)?;
+    let mut declarations = Vec::new();
     let mut rows = Vec::new();
     let complete = selected.table_range::<Cell>(&prefix, MAX_HEADS, |selected, page| {
         let mut heads = Vec::with_capacity(page.rows.len());
         let mut keys = Vec::with_capacity(page.rows.len());
         for (at, cell) in page.rows {
+            if let Cell::Declared(row) = cell {
+                if at > revision || row.updated > now {
+                    return Err(err("declaration ahead of directory"));
+                }
+                if row.identity.subject.principal == query.principal
+                    && row.identity.subject.tenant == query.tenant
+                    && declaration_visible(selected, &row)?
+                {
+                    declarations.push(*row);
+                }
+                continue;
+            }
             let Cell::Head(head) = cell else {
                 return Err(err("materialization head changed kind"));
             };
@@ -132,6 +154,7 @@ fn directory(
         (complete && !selected.exhausted).then_some(PublicationRead {
             valid_through,
             revision,
+            declarations,
             rows,
         }),
     )

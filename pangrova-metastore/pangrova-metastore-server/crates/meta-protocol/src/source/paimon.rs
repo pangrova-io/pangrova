@@ -20,6 +20,23 @@ use sha2::{Digest, Sha256};
 pub const SCHEMA_TAG: u8 = 75;
 pub const MAX_INITIAL_SCHEMA: usize = 48 * 1024;
 
+/// Signed, statement-local identity of an unpublished first append. No catalog-head read may substitute for this.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PaimonAppendTarget {
+    pub authorization_revision: u64,
+    pub catalog: String,
+    pub incarnation: String,
+    pub catalog_revision: u64,
+    pub schema: String,
+    pub table: String,
+    pub uuid: [u8; 16],
+    pub schema_id: u64,
+    pub declaration_sha256: Hash,
+    pub schema_sha256: Hash,
+    pub output_sha256: Hash,
+    pub authorization_sha256: Hash,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaimonDeclaration {
     pub table: TableIdentity,

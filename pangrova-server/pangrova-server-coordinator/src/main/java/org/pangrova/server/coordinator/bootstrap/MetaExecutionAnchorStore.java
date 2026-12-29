@@ -11,6 +11,7 @@ import org.pangrova.metastore.client.ExecutionOwnerOperation;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
+import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.persistence.query.api.exception.TenantCapacityExceededException;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.ExecutionAcquireFresh;
@@ -81,6 +82,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     private final Function<MetaCallDeadline, Authority> authority;
     private final int maxAnchors;
     private final MetaCoordinatorWork coordinatorWork;
+    private final Function<String, QueryStateMachine> localQuery;
     private volatile Authority selected;
     // Local suppression only. Never infer a committed operation from a current-owner read.
     private final Set<String> granting = new HashSet<>();
@@ -113,6 +115,12 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
 
     MetaExecutionAnchorStore(Function<MetaCallDeadline, Authority> authority, int maxAnchors,
             ProcessIncarnationStore.Identity process) {
+        this(authority, maxAnchors, process, id -> null);
+    }
+
+    MetaExecutionAnchorStore(Function<MetaCallDeadline, Authority> authority, int maxAnchors,
+            ProcessIncarnationStore.Identity process, Function<String, QueryStateMachine> localQuery) {
+        this.localQuery = Objects.requireNonNull(localQuery, "localQuery");
         this.authority = Objects.requireNonNull(authority, "authority");
         this.coordinatorWork = new MetaCoordinatorWork(process, maxAnchors);
         if (maxAnchors <= 0) throw new IllegalArgumentException("Invalid Meta execution anchor bound");
@@ -191,6 +199,22 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
 
     @Override
     public List<ExecutionAnchor> renewOwned(String ownerId, String ownerIncarnation, Duration leaseDuration) {
+        var retired = new ArrayList<ExecutionAnchor>();
+        try {
+            return renewRoster(ownerId, ownerIncarnation, leaseDuration, retired);
+        } finally {
+            // Notify after releasing the roster gate, including receipts committed before a later
+            // renewal failed. Never wake drain observers on a missing row or on the expiry of a lease.
+            for (var grant : retired) {
+                var query = localQuery.apply(grant.executionId());
+                var original = query == null ? null : query.journalGrant();
+                if (original != null && sameGrant(original, grant)) query.confirmPhysicalRetirement();
+            }
+        }
+    }
+
+    private List<ExecutionAnchor> renewRoster(String ownerId, String ownerIncarnation, Duration leaseDuration,
+            List<ExecutionAnchor> retired) {
         return roster.renewLeases((absolute, budget) -> {
             Objects.requireNonNull(leaseDuration, "leaseDuration");
             if (leaseDuration.isZero() || leaseDuration.isNegative()) {
@@ -204,7 +228,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                     .setRenewOwned(ExecutionRenewOwned.newBuilder().setLeaseMillis(leaseDuration.toMillis()))
                     .build();
             requireRegistered(current, budget);
-            resolveOutstanding(current);
+            resolveOutstanding(current, retired);
             requireRegistered(current, budget);
             budget.requireLive();
             var response = submit(current.client().begin(action, absolute));
@@ -221,7 +245,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             if (!receipt.hasRenewedOwned()) throw new IllegalStateException("Unexpected Meta execution renewal result");
             var renewed = MetaExecutionGrants.liveRoster(current.fence(),
                     receipt.getRenewedOwned().getAnchorsList(), leaseDuration);
-            var published = recoverWithheld(current, renewed, receipt.getAppliedRevision(), budget);
+            var published = recoverWithheld(current, renewed, receipt.getAppliedRevision(), budget, retired);
             requireRegistered(current, budget);
             budget.requireLive();
             Instant now = Instant.now();
@@ -633,7 +657,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
 
     // Unresolved grants and releases fence roster changes. A work marker fences only its own execution.
     // Bound each tick to one status read, rotating markers so one missing receipt cannot starve the rest.
-    private void resolveOutstanding(Authority current) {
+    private void resolveOutstanding(Authority current, List<ExecutionAnchor> retired) {
         ExecutionOwnerOperation operation;
         synchronized (this) {
             if (unresolved.isEmpty()) return;
@@ -661,6 +685,15 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
             throw new IllegalStateException("Original execution ownership remains unresolved");
         }
         synchronized (this) {
+            if (original.hasRetireOwner() && status.hasReceipt()) {
+                var pending = withheld.get(original.getExecutionId());
+                var committed = status.getReceipt().getAnchor().getAnchor();
+                // A released anchor can have a zero-length interval. Match the exact pending
+                // predecessor by its globally unique token instead of minting a live grant.
+                if (pending != null && pending.grant().fencingToken() == committed.getFencingToken()) {
+                    retired.add(pending.grant());
+                }
+            }
             // A proven absence releases only this local fence. Only an exact historical receipt
             // can hide an undelivered grant. Never publish old leases from a recovered renewal.
             if (status.hasReceipt() && (original.hasAcquireFresh() || original.hasAcquireQualityRead()
@@ -690,7 +723,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     }
 
     private List<ExecutionAnchor> recoverWithheld(Authority current, List<ExecutionAnchor> renewed,
-            long revision, MetaCallDeadline budget) {
+            long revision, MetaCallDeadline budget, List<ExecutionAnchor> retired) {
         var checks = new ArrayList<ReleaseCheck>();
         var published = new ArrayList<ExecutionAnchor>();
         synchronized (this) {
@@ -714,11 +747,12 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                 }
             }
         }
-        if (!checks.isEmpty()) checkReleases(current, checks, revision, budget);
+        if (!checks.isEmpty()) checkReleases(current, checks, revision, budget, retired);
         return List.copyOf(published);
     }
 
-    private void checkReleases(Authority current, List<ReleaseCheck> checks, long revision, MetaCallDeadline budget) {
+    private void checkReleases(Authority current, List<ReleaseCheck> checks, long revision, MetaCallDeadline budget,
+            List<ExecutionAnchor> retired) {
         long reserve = budget.remainingNanos() - RELEASE_BUDGET.toNanos();
         if (reserve <= RELEASE_BUDGET.toNanos()) return;
         var absolute = MetaCallDeadline.absoluteAfter(RELEASE_BUDGET);
@@ -732,7 +766,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
                 withheld.put(id, withheld.remove(id));
             }
             try {
-                releaseDeferred(current, check, revision, absolute, releaseBudget);
+                releaseDeferred(current, check, revision, absolute, releaseBudget, retired);
             } catch (StatusRuntimeException | IllegalStateException failure) {
                 LOG.error("event=meta_execution_release_pending queryId={} fencingToken={}",
                         id, check.renewed().fencingToken(), failure);
@@ -743,7 +777,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     }
 
     private void releaseDeferred(Authority current, ReleaseCheck check, long revision,
-            Instant absolute, MetaCallDeadline budget) {
+            Instant absolute, MetaCallDeadline budget, List<ExecutionAnchor> retired) {
         requireRegistered(current, budget);
         var renewed = check.renewed();
         var pending = check.pending();
@@ -768,6 +802,7 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
         var action = releaseAction(observed, release);
         var response = submit(current.client().begin(action, absolute), absolute);
         MetaExecutionGrants.requireReleased(response, observed);
+        if (release == Release.RETIRE) retired.add(renewed);
         synchronized (this) {
             withheld.remove(renewed.executionId(), next);
         }

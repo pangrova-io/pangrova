@@ -83,9 +83,14 @@ fn directory_observes_one_complete_cut_and_requires_every_generation_index() {
                     scan_bytes: 1048576,
                 },
             );
-            directory(&mut selected, query, now, now, |_, head| {
-                Ok(head.id.name.table != "name_02")
-            })
+            directory(
+                &mut selected,
+                query,
+                now,
+                now,
+                |_, _| Ok(false),
+                |_, head| Ok(head.id.name.table != "name_02"),
+            )
         };
         let mut guard = Selected::at_prior(
             &pinned,

@@ -100,6 +100,7 @@ impl TaskWindowReceipt {
                     slot_index: action_slot,
                     attempt_number: action_number,
                     attempt_id: action_id,
+                    worker: _,
                     worker_incarnation_sha256: action_worker,
                     task_id: action_task,
                     plan_roster_sha256: action_plan,

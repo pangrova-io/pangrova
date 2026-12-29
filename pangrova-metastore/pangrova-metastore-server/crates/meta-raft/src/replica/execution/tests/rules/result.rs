@@ -57,6 +57,7 @@ impl Committed {
         };
         let req = &intent.request;
         meta_protocol::managed::iceberg::IcebergWritePermit {
+            stream: None,
             owner: req.owner.clone(),
             acceptance_sha256: req.acceptance_sha256,
             authorization_revision: req.authorization_revision,

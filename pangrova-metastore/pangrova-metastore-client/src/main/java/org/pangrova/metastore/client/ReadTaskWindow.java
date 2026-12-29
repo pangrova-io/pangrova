@@ -12,6 +12,7 @@ import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.TaskWindowCancelAction;
 import org.pangrova.protocol.meta.v1.TaskWindowCompleteAction;
 import org.pangrova.protocol.meta.v1.TaskWindowDispatchAction;
+import org.pangrova.protocol.meta.v1.TaskWindowWorker;
 import org.pangrova.protocol.meta.v1.TaskWindowDrainState;
 import org.pangrova.protocol.meta.v1.TaskWindowInterval;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
@@ -48,6 +49,7 @@ public final class ReadTaskWindow {
     public static final class Source {
         public static final Source EMBEDDING = new Source(null, "embedding-output/v1");
         public static final Source TABLE_FREE = new Source(null, "table-free-output/v1");
+        private static final Source PAIMON_INSERT = new Source(null, "paimon-insert-output/v1");
         private static final Source INSERT = new Source(null, "iceberg-insert-output/v1");
 
         private final DataSplit split;
@@ -57,6 +59,12 @@ public final class ReadTaskWindow {
         public static Source icebergInsert() {
             return INSERT;
         }
+
+        public static Source paimonInsert() {
+            return PAIMON_INSERT;
+        }
+
+        private boolean externalWrite() { return this == INSERT || this == PAIMON_INSERT; }
 
         private Source(DataSplit split, String id) {
             this.split = split;
@@ -175,16 +183,18 @@ public final class ReadTaskWindow {
     /** Reserve exactly one credit for the original attempt and its sink contract. */
     public TaskWindowRecovery.Operation reserve(ByteString operation, Instant deadline) {
         var reserve = TaskWindowReserveAction.newBuilder().setOwnerFence(fence).setSlotIndex(0).setTaskId(task)
-                .setSink(source == Source.INSERT ? TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES
+                .setSink(source.externalWrite() ? TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES
                         : TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_PURE_IDEMPOTENT)
                 .setRosterEntrySha256(attempt).setCreditCost(1).setAttemptId(attempt.substring(0, 16));
         return prepare.apply(request(operation, deadline).setReserve(reserve).build());
     }
 
     /** Bind the first dispatch to the selected Worker incarnation and request checksum. */
-    public TaskWindowRecovery.Operation dispatch(ByteString operation, Instant deadline) {
+    public TaskWindowRecovery.Operation dispatch(ByteString operation, Instant deadline, String workerId,
+            String host, int httpPort) {
         var dispatch = TaskWindowDispatchAction.newBuilder().setOwnerFence(fence).setSlotIndex(0)
                 .setAttemptNumber(1).setAttemptId(attempt.substring(0, 16)).setTaskId(task)
+                .setWorker(TaskWindowWorker.newBuilder().setWorkerId(workerId).setHost(host).setHttpPort(httpPort))
                 .setWorkerIncarnationSha256(open.getParticipantSetSha256())
                 .setPlanRosterSha256(open.getPlanRosterSha256()).setRequestChecksum(checksum);
         return prepare.apply(request(operation, deadline).setDispatch(dispatch).build());
@@ -262,7 +272,7 @@ public final class ReadTaskWindow {
     }
 
     private boolean matchesOutput(TaskReport report) {
-        if (source != Source.INSERT || report.getState() != TaskState.TASK_STATE_FINISHED) {
+        if (!source.externalWrite() || report.getState() != TaskState.TASK_STATE_FINISHED) {
             return !report.hasOutputManifestChecksum();
         }
         // PhysicalWriteTaskReportValidator independently binds the digest to the returned SDK bytes.

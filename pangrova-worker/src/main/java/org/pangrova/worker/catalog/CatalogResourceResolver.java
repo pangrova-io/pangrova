@@ -2,6 +2,7 @@ package org.pangrova.worker.catalog;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.pangrova.protocol.catalog.IcebergWriteTaskContract.Head;
+import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.data.RealtimeCdcEventStage;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -42,6 +43,11 @@ public interface CatalogResourceResolver {
     /** The selected head belongs only to this managed task and cannot enter a shared catalog cache. */
     default void bindManagedInsert(String taskId, TaskRequest request, Head head) {
         throw new UnsupportedOperationException("Managed INSERT is not installed");
+    }
+
+    /** An approved first append may only bind through the registered private Paimon SDK role. */
+    default void bindPaimonInsert(String taskId, TaskRequest request, PaimonWriteTaskContract.Target target) {
+        throw new UnsupportedOperationException("Initial Paimon INSERT is not installed");
     }
 
     /** Releases the task's catalog revision lease and decoded handle. */

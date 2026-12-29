@@ -454,6 +454,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             boolean withHistory = embedding || qualityPolicy.isPresent() || hasHistory && host.isPresent();
             int sourceRowsLimit = withHistory ? 96 + HOST_AUDIT_ROWS : 64;
             // Nine journaled SQL statements, each with submission and terminal audit rows plus both indexes.
+            boolean materialization = host.filter(LiveQueryHostScenario::semantic).isPresent()
+                    && "--materialization".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
             boolean stream = host.filter(LiveQueryHostScenario::semantic).isPresent()
                     && "--stream".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
             if (stream && !withHistory) sourceRowsLimit += 9 * 2 * 2;
@@ -464,7 +466,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             }
             var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(sourceRowsLimit, 1_048_576, 128, 64, 262_144,
                     new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame",
-                            15 | (stream ? 128 : host.filter(LiveQueryHostScenario::semantic).isPresent() ? 16 : 0)
+                            15 | (materialization ? 256 : stream ? 128 : host.filter(LiveQueryHostScenario::semantic).isPresent() ? 16 : 0)
                                     | (workload == Scenario.READ_TASK
                                             || host.filter(LiveQueryHostScenario::taskWindows).isPresent() ? 32 : 0)
                                     | (host.filter(LiveQueryHostScenario::qualityResults).isPresent() ? 64 : 0)),

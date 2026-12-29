@@ -71,7 +71,16 @@ is fenced by the current ExecutionAnchor token domain and the execution route
 scope fence; coordinator replacement or Raft leadership change does not alter
 the scope fence, and stale owner/incarnation or scope fences are rejected rather
 than overwritten. Dispatch binds the exact worker incarnation hash, task
-identity, attempt, plan-roster digest and canonical request checksum. Completion
+identity, attempt, plan-roster digest and canonical request checksum.
+For remote SQL tasks the Coordinator also supplies the original Worker ID,
+host and HTTP port. MetaServer checks this endpoint, the process digest,
+current Root enrollment and the Ready lease in the same atomic batch as
+the dispatch record. The Worker independently checks the saved target
+and its live registration before execution. A window without a target grants
+no remote execution rights. After a Worker drains or changes, resolving the
+original receipt still returns the earlier decision, without issuing new work.
+
+Completion
 accepts the canonical report outcome, bounded roster coverage, actual drain
 state, winning attempt and immutable output manifest reference; cancellation is
 bound to the exact attempt/request and becomes terminal only with proven worker

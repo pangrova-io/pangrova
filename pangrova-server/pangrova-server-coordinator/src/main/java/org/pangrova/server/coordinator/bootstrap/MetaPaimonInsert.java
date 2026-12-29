@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
@@ -37,13 +36,13 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
     private final PluginConnectorHandleFactory factory;
     private final ConnectorCatalogHandle handle;
     private final ConnectorMetadata metadata;
-    private final long authorizationRevision;
+    private final Schema parent;
     private boolean handleReleased;
     private boolean closed;
 
     private MetaPaimonInsert(Target target, PaimonInitialInsert context, PluginConnectorHandleFactory factory,
-            ConnectorCatalogHandle handle, ConnectorMetadata metadata, long authorizationRevision) {
-        this.authorizationRevision = authorizationRevision;
+            ConnectorCatalogHandle handle, ConnectorMetadata metadata, Schema parent) {
+        this.parent = parent;
         this.target = target;
         this.context = context;
         this.factory = factory;
@@ -68,8 +67,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             var initial = new Initial(schema.root(), revision(row), schema.seed(), declaration);
             var context = new PaimonInitialInsert(initial, session, () -> target.verify(row));
             handle = factory.openInitialInsert(descriptor, context);
-            return new MetaPaimonInsert(target, context, factory, handle, handle.getMetadata(session),
-                    row.authorizationRevision());
+            return new MetaPaimonInsert(target, context, factory, handle, handle.getMetadata(session), row);
         } catch (RuntimeException | Error failure) {
             try {
                 if (handle != null) handle.shutdown();
@@ -86,13 +84,8 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
     }
 
     static UUID revision(Schema row) {
-        var digest = Sha256Digests.sha256();
-        Sha256Digests.updateUtf8Frame(digest, "pangrova.paimon.unpublished.v1");
-        Sha256Digests.updateUtf8Frame(digest, row.declarationSha256());
-        Sha256Digests.updateUtf8Frame(digest, Long.toString(row.schemaId()));
-        Sha256Digests.updateUtf8Frame(digest, row.fingerprint());
-        Sha256Digests.updateUtf8Frame(digest, row.schemaSha256());
-        return PaimonCreateDeclaration.uuid(digest);
+        return org.pangrova.protocol.catalog.PaimonWriteTaskContract.revision(row.declarationSha256(),
+                row.schemaId(), row.fingerprint(), row.schemaSha256());
     }
 
     private record Target(MetaManagedInsert authority, SqlSessionAdmission admission, ConnectorSession session,
@@ -148,7 +141,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             Access access) {
         context.requireSession(session);
         if (!target.name().equals(table) || !catalog.matches(target.descriptor())
-                || authorizationRevision != access.revision()
+                || parent.authorizationRevision() != access.revision()
                 || !access.tenant().equals(context.original().root().tenant())) {
             throw new SecurityException("Paimon INSERT planning authority changed");
         }
@@ -175,6 +168,8 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
     record Selected(MetaPaimonInsert lease, WriteAuthorizationReceipt receipt) implements Approval {
         @Override public ConnectorCatalogHandle catalog() { return lease.handle; }
         @Override public ConnectorMetadata metadata() { return lease.metadata; }
+        SqlSessionAdmission admission() { return lease.target.admission(); }
+        Schema parent() { return lease.parent; }
         @Override public long snapshotId() { return -1; }
         @Override public String tableUuid() { return lease.context.original().root().tableUuid().toString(); }
 

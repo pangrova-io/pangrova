@@ -1,6 +1,8 @@
 //! Exact selected original source task admission, for the existing Worker role2
 //! execution authority read. No generic anchor lookup or new dispatch grant.
 use super::*;
+mod dispatch;
+pub(crate) use dispatch::require_dispatch_target;
 use meta_protocol::{
     command::InstantValue,
     source::task::CurrentSourceTask,

@@ -28,6 +28,7 @@ import org.pangrova.protocol.meta.v1.TaskWindowAttemptState;
 import org.pangrova.protocol.meta.v1.TaskWindowCloseEmptyAction;
 import org.pangrova.protocol.meta.v1.TaskWindowClosedEmptyOutcome;
 import org.pangrova.protocol.meta.v1.TaskWindowDispatchAction;
+import org.pangrova.protocol.meta.v1.TaskWindowWorker;
 import org.pangrova.protocol.meta.v1.TaskWindowMissing;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationReceipt;
 import org.pangrova.protocol.meta.v1.TaskWindowMutationRequest;
@@ -162,6 +163,14 @@ final class TaskWindowRecoveryTest {
             assertThrows(IllegalArgumentException.class, () -> window.validateTerminal(seal,
                     report.toBuilder().setOutputManifestChecksum(report.getOutputManifestChecksum().toBuilder()
                             .setDigest(ByteString.copyFrom(new byte[32]))).build()));
+            var paimon = f.recovery.readOutput(ReadTaskWindow.Source.paimonInsert(), seal,
+                    object("roster", seal.getSerializedSize()), Sha256Digests.sha256Hex(seal.toByteArray()),
+                    Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
+            paimon.validateTerminal(seal, report);
+            assertThrows(IllegalArgumentException.class, () -> paimon.validateTerminal(seal, finished(seal)));
+            var append = paimon.reserve(OP, deadline).original();
+            assertEquals("paimon-insert-output/v1", append.getWindowId().toStringUtf8());
+            assertEquals(write.getReserve().getSink(), append.getReserve().getSink());
             assertEquals("iceberg-insert-output/v1", write.getWindowId().toStringUtf8());
             assertEquals(TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES,
                     write.getReserve().getSink());
@@ -244,7 +253,8 @@ final class TaskWindowRecoveryTest {
             assertEquals(0, action.getCoverage(0).getStart());
             assertEquals(0, action.getCoverage(0).getEnd());
             assertEquals(seal.getCanonicalRequestChecksum().getDigest(), action.getRequestChecksum());
-            assertEquals(window.dispatch(NEXT, deadline).original().getDispatch().getAttemptId(), action.getAttemptId());
+            assertEquals(window.dispatch(NEXT, deadline, "worker", "worker.example", 8090)
+                    .original().getDispatch().getAttemptId(), action.getAttemptId());
             assertThrows(IllegalArgumentException.class, () -> window.cancel(OP, deadline, seal, report));
             assertThrows(IllegalArgumentException.class, () -> window.complete(OP, deadline, seal, report, revision,
                     "ab".repeat(32)));
@@ -450,6 +460,34 @@ final class TaskWindowRecoveryTest {
     }
 
     @Test
+    void networkDispatchSealsTheOriginalWorkerEndpointBeforeSubmittingOrResolving() throws Exception {
+        try (var f = new Fixture()) {
+            var draft = f.dispatch();
+            var worker = TaskWindowWorker.newBuilder().setWorkerId("alpha").setHost("alpha.worker.example")
+                    .setHttpPort(8090).build();
+            var action = draft.getDispatch().toBuilder();
+            for (var invalid : new TaskWindowWorker[] {
+                    worker.toBuilder().clearWorkerId().build(), worker.toBuilder().setWorkerId("x".repeat(129)).build(),
+                    worker.toBuilder().setHost("https://worker").build(), worker.toBuilder().setHttpPort(0).build(),
+                    worker.toBuilder().setHttpPort(65536).build()}) {
+                var request = draft.toBuilder().setDispatch(action.setWorker(invalid)).build();
+                assertThrows(IllegalArgumentException.class, () -> f.recovery.dispatch(request));
+            }
+            var request = draft.toBuilder().setDispatch(action.setWorker(worker)).build();
+            var original = f.recovery.dispatch(request).original();
+            for (var changed : new TaskWindowDispatchAction[] {
+                    action.clearWorker().build(),
+                    action.setWorker(worker.toBuilder().setWorkerId("beta")).build(),
+                    action.setWorker(worker.toBuilder().setHost("beta.worker.example")).build(),
+                    action.setWorker(worker.toBuilder().setHttpPort(8091)).build()}) {
+                var altered = original.toBuilder().setDispatch(changed).build();
+                assertThrows(IllegalArgumentException.class, () -> f.recovery.resolve(altered, now().plusSeconds(4)));
+            }
+            f.requireNoCalls();
+        }
+    }
+
+    @Test
     void dispatchResolutionBindsTheTaskWorkerRosterAttemptAndChecksumWithoutSubmitting() throws Exception {
         try (var f = new Fixture()) {
             var draft = f.dispatch();
@@ -585,7 +623,7 @@ final class TaskWindowRecoveryTest {
             for (var pending : java.util.List.of(
                     window.open(ByteString.copyFromUtf8("open"), deadline),
                     window.reserve(ByteString.copyFromUtf8("reserve"), deadline),
-                    window.dispatch(ByteString.copyFromUtf8("dispatch"), deadline),
+                    window.dispatch(ByteString.copyFromUtf8("dispatch"), deadline, "worker", "worker.example", 8090),
                     window.complete(ByteString.copyFromUtf8("complete"), deadline, seal, success, output,
                             Sha256Digests.sha256Hex(success.toByteArray())),
                     window.cancel(ByteString.copyFromUtf8("cancel"), deadline, seal, cancelled))) {

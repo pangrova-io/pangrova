@@ -14,6 +14,11 @@ use crate::{
     storage::{self, CodecError, Cursor, Kind},
 };
 
+mod declaration;
+pub use declaration::*;
+const DECLARED: u8 = 4;
+const PENDING: u8 = 5;
+const RETIRED: u8 = 6;
 const CLOCK: u8 = 1;
 const HEAD: u8 = 2;
 const GENERATION: u8 = 3;
@@ -207,6 +212,9 @@ impl MaterializationHead {
 pub enum MaterializationCell {
     Clock(String),
     Head(Box<MaterializationHead>),
+    Declared(Box<Declaration>),
+    Pending(Box<Pending>),
+    Retired(Box<Declaration>),
     Generation(PublicationId),
 }
 
@@ -215,6 +223,9 @@ impl MaterializationCell {
         match self {
             Self::Clock(tenant) => clock_key(generation, tenant),
             Self::Head(head) => head.id.head_key(generation),
+            Self::Declared(row) => row.identity.key(generation),
+            Self::Pending(row) => pending_key(generation, &row.request.owner.execution_id),
+            Self::Retired(row) => row.retired_key(generation),
             Self::Generation(id) => id.generation_key(generation),
         }
     }
@@ -232,6 +243,18 @@ impl MaterializationCell {
             Self::Head(head) => {
                 p.push(HEAD);
                 head.append(&mut p)?;
+            }
+            Self::Declared(row) => {
+                p.push(DECLARED);
+                row.append(&mut p)?;
+            }
+            Self::Pending(row) => {
+                p.push(PENDING);
+                row.append(&mut p)?;
+            }
+            Self::Retired(row) => {
+                p.push(RETIRED);
+                row.append(&mut p)?;
             }
             Self::Generation(id) => {
                 p.push(GENERATION);
@@ -257,6 +280,9 @@ impl MaterializationCell {
         let value = match r.u8()? {
             CLOCK => Self::Clock(string(&mut r)?),
             HEAD => Self::Head(Box::new(MaterializationHead::read(&mut r)?)),
+            DECLARED => Self::Declared(Box::new(Declaration::read(&mut r)?)),
+            PENDING => Self::Pending(Box::new(Pending::read(&mut r)?)),
+            RETIRED => Self::Retired(Box::new(Declaration::read(&mut r)?)),
             GENERATION => Self::Generation(PublicationId::read(&mut r)?),
             _ => return Err(CodecError::Kind),
         };
@@ -296,5 +322,6 @@ impl PublicationQuery {
 pub struct PublicationRead {
     pub valid_through: InstantValue,
     pub revision: u64,
+    pub declarations: Vec<Declaration>,
     pub rows: Vec<MaterializationHead>,
 }

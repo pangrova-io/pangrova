@@ -13,6 +13,7 @@ use meta_protocol::{
 };
 
 mod iceberg;
+mod paimon;
 mod quality;
 mod window;
 pub(in crate::source) use quality::quality_expiry;
@@ -32,6 +33,7 @@ pub struct ReadTaskApproval {
     pub expires_at: InstantValue,
     pub external_lance: Option<meta_protocol::source::external::TaskSelection>,
     pub iceberg: Option<Box<meta_protocol::managed::iceberg::IcebergTaskSelection>>,
+    pub paimon: Option<Box<meta_protocol::source::paimon::PaimonAppendTarget>>,
     /// Digest of the exact output binding and of the original INSERT authorization.
     pub insert: Option<[[u8; 32]; 2]>,
     pub quality: Option<meta_protocol::managed::iceberg::QualityTaskApproval>,
@@ -54,6 +56,12 @@ impl ReadTaskApproval {
                 || self.quality.is_some()
                 || self.insert.is_some()
                 || self.external_lance.is_some())
+            || self.paimon.is_some()
+                && (self.iceberg.is_some()
+                    || self.quality.is_some()
+                    || self.insert.is_some()
+                    || self.external_lance.is_some()
+                    || self.embedding.is_some())
         {
             return false;
         }
@@ -318,7 +326,10 @@ pub fn read_accepted_task_authority(
         task_anchor,
         &execution,
         intent,
-        worker_sha256,
+        (
+            worker_sha256,
+            &meta_protocol::worker::WorkerEndpoint::from(&worker.registration),
+        ),
         window::Issued::new(revision, approval),
         now,
     )?
@@ -378,7 +389,9 @@ pub fn read_accepted_task_authority(
         expires_at = expires_at.min(until);
     } else if !foreground_origin(
         admission.origin,
-        approval.iceberg.is_some() || approval.external_lance.is_some(),
+        approval.iceberg.is_some()
+            || approval.external_lance.is_some()
+            || approval.paimon.is_some(),
     ) {
         return Ok(None);
     }
@@ -395,6 +408,11 @@ pub fn read_accepted_task_authority(
             &approval.principal,
             input,
         )? {
+            return Ok(None);
+        }
+    }
+    if let Some(target) = &approval.paimon {
+        if !paimon::authorized(&mut selected, approval, target)? {
             return Ok(None);
         }
     }

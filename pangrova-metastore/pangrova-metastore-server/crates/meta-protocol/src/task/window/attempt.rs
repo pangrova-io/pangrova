@@ -47,6 +47,7 @@ impl TaskWindowAttemptState {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskWindowDispatch {
+    pub worker: Option<crate::worker::WorkerEndpoint>,
     pub worker_incarnation_sha256: [u8; 32],
     pub task_id: String,
     pub plan_roster_sha256: [u8; 32],
@@ -54,6 +55,9 @@ pub struct TaskWindowDispatch {
 }
 impl TaskWindowDispatch {
     fn validate(&self) -> Result<(), CodecError> {
+        if let Some(endpoint) = &self.worker {
+            endpoint.validate()?;
+        }
         require_digest(&self.worker_incarnation_sha256)?;
         bound_text(&self.task_id, MAX_TASK_WINDOW_TASK_ID_CHARS)?;
         require_digest(&self.plan_roster_sha256)?;
@@ -66,14 +70,20 @@ impl TaskWindowDispatch {
         framed(p, self.task_id.as_bytes())?;
         p.extend(self.plan_roster_sha256);
         p.extend(self.request_checksum);
+        if let Some(endpoint) = &self.worker {
+            endpoint.append(p)?;
+        }
         Ok(())
     }
-    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+    fn read(r: &mut Cursor<'_>, network: bool) -> Result<Self, CodecError> {
         let value = Self {
             worker_incarnation_sha256: read_digest(r)?,
             task_id: read_bound_text(r, MAX_TASK_WINDOW_TASK_ID_CHARS, 1024)?,
             plan_roster_sha256: read_digest(r)?,
             request_checksum: read_digest(r)?,
+            worker: network
+                .then(|| crate::worker::WorkerEndpoint::read(r))
+                .transpose()?,
         };
         value.validate()?;
         Ok(value)
@@ -117,7 +127,7 @@ impl TaskWindowAttempt {
         match &self.dispatch {
             None => p.push(0),
             Some(value) => {
-                p.push(1);
+                p.push(if value.worker.is_some() { 2 } else { 1 });
                 value.append(p)?;
             }
         }
@@ -145,7 +155,7 @@ impl TaskWindowAttempt {
             },
             dispatch: match r.u8()? {
                 0 => None,
-                1 => Some(TaskWindowDispatch::read(r)?),
+                tag @ (1 | 2) => Some(TaskWindowDispatch::read(r, tag == 2)?),
                 _ => return Err(CodecError::NonCanonical),
             },
             terminal: match r.u8()? {

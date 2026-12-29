@@ -134,11 +134,13 @@ public final class WorkerExecutionAuthorityClient {
         boolean external = approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX);
         boolean iceberg = approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX);
         boolean write = approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX);
-        int limit = write ? SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES : SubmitTaskRequest.MAX_READ_APPROVAL_BYTES;
+        boolean paimon = approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX);
+        int limit = write || paimon
+                ? SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES : SubmitTaskRequest.MAX_READ_APPROVAL_BYTES;
         if (approval.size() > limit) throw denied();
         boolean embedding = approval.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX);
         boolean quality = approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX);
-        boolean literal = !(iceberg || quality || write || external || embedding);
+        boolean literal = !(iceberg || quality || write || paimon || external || embedding);
         var approvalDigest = approval.isEmpty() ? ByteString.EMPTY
                 : ByteString.copyFrom(Sha256Digests.sha256().digest(approval.toByteArray()));
         if (!localLease.hasFence() || !localLease.hasRegistrationRevision()
@@ -194,6 +196,7 @@ public final class WorkerExecutionAuthorityClient {
                         .setExternalLanceReadApproval(external ? approval : ByteString.EMPTY)
                         .setIcebergReadApproval(iceberg ? approval : ByteString.EMPTY)
                         .setIcebergWriteApproval(write ? approval : ByteString.EMPTY)
+                        .setPaimonWriteApproval(paimon ? approval : ByteString.EMPTY)
                         .setEmbeddingApproval(embedding ? approval : ByteString.EMPTY)
                         .setQualityReadApproval(quality ? approval : ByteString.EMPTY)
                         .setOriginalControlEpoch(attempt.getControlEpoch())
@@ -257,6 +260,7 @@ public final class WorkerExecutionAuthorityClient {
                 || !v.getQualityReadApprovalSha256().equals(quality ? approvalDigest : ByteString.EMPTY)
                 || !v.getIcebergReadApprovalSha256().equals(iceberg ? approvalDigest : ByteString.EMPTY)
                 || !v.getIcebergWriteApprovalSha256().equals(write ? approvalDigest : ByteString.EMPTY)
+                || !v.getPaimonWriteApprovalSha256().equals(paimon ? approvalDigest : ByteString.EMPTY)
                 || !v.hasOriginalControlEpoch()
                 || v.getOriginalControlEpoch() != attempt.getControlEpoch()
                 || !v.hasObservedAt()

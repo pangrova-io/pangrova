@@ -179,6 +179,26 @@ pub(crate) fn stage(
         Ok(value) => value,
         Err(reason) => return Ok(reject(reason)),
     };
+    // The committed slot and selected Worker belong to the same state cut.
+    // Exact replay above remains resolvable even after drain or replacement.
+    if let meta_protocol::task::window::TaskWindowAction::Dispatch {
+        worker: Some(target),
+        worker_incarnation_sha256,
+        ..
+    } = &intent.action
+    {
+        if let Err(reason) = crate::source::worker::require_dispatch_target(
+            view,
+            g,
+            before,
+            snapshot,
+            command,
+            (target, *worker_incarnation_sha256),
+            batch,
+        )? {
+            return Ok(reject(reason));
+        }
+    }
     let root_value = prepared.root_new.encode(revision).map_err(err)?;
 
     let mut old_bytes = prepared

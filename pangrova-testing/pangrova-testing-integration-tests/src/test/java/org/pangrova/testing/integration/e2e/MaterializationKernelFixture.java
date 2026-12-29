@@ -1,4 +1,4 @@
-package org.pangrova.server.coordinator.assembly.materialization;
+package org.pangrova.testing.integration.e2e;
 
 import java.util.Objects;
 import org.pangrova.materialization.extension.MaterializationExtensionRegistry;
@@ -12,8 +12,8 @@ import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
 import org.pangrova.coordinator.query.execution.dispatch.task.CtasTask;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
-import org.pangrova.persistence.materialization.api.publication.MaterializationCatalog;
-import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
+import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog;
+import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
 import org.pangrova.parser.api.ast.CreateContinuousQueryStatement;
 import org.pangrova.parser.api.ast.CreateDynamicTableStatement;
 import org.pangrova.parser.api.ast.CreateMaterializedViewStatement;
@@ -32,29 +32,15 @@ import org.pangrova.parser.api.ast.statement.ShowMaterializationsStatement;
 import org.pangrova.parser.api.ast.statement.ShowMaterializedViewsStatement;
 import org.pangrova.security.api.authorization.AccessControl;
 
-/** Registers the unified materialization DDL handlers in one metadata factory. */
-public final class MaterializationDdlRegistrar {
+/** Binds the existing kernel tests to their test-owned repository and generation catalog. */
+final class MaterializationKernelFixture {
 
-    private MaterializationDdlRegistrar() {
+    private MaterializationKernelFixture() {
     }
 
-    /**
-     * Registers the unified materialization DDL handlers.
-     *
-     * @param factory metadata execution factory receiving the handlers
-     * @param repository durable materialization repository
-     * @param catalog published-materialization read model
-     * @param catalogs connector catalog registry
-     * @param coordination leader election
-     * @param ctas shared protected CTAS task
-     * @param compiler current coordinator SQL compiler
-     * @param metadataDataSource metadata data source
-     * @param accessControl authorization policy
-     * @return the wired kernel factory
-     */
-    public static MaterializationKernelFactory register(MetadataExecutionFactory factory,
-            MaterializationRepository repository,
-            MaterializationCatalog catalog,
+    static void register(MetadataExecutionFactory factory,
+            JdbcMaterializationRepository repository,
+            JdbcMaterializationCatalog catalog,
             CatalogRegistry catalogs,
             HighAvailabilityCoordinationService coordination,
             CtasTask ctas,
@@ -71,7 +57,7 @@ public final class MaterializationDdlRegistrar {
                 new JdbcNativeMaterializationCommits(metadataDataSource),
                 accessControl,
                 compiler,
-                MaterializationExtensionRegistry.discover(MaterializationDdlRegistrar.class.getClassLoader()),
+                MaterializationExtensionRegistry.discover(MaterializationKernelFixture.class.getClassLoader()),
                 new MaterializationKernelFactory.RetainedAuthorityStores(
                         new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions(
                                 metadataDataSource),
@@ -104,6 +90,5 @@ public final class MaterializationDdlRegistrar {
                 observability::listGcHistory);
         factory.registerTask(CreateContinuousQueryStatement.class,
                 (statement, context) -> dynamicTables.create(statement.asDynamicTable(), context));
-        return kernels;
     }
 }

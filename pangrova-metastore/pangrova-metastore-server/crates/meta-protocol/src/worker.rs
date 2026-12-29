@@ -36,7 +36,9 @@ pub use receipt::{
     MAX_WORKER_MEMBER_RECEIPT_PAYLOAD, MAX_WORKER_MEMBER_RECEIPT_STORAGE,
     MIN_WORKER_RECEIPT_PAYLOAD,
 };
-pub use registration::{StageMode, StagePreparation, WorkerRegistration, WorkerShuffle};
+pub use registration::{
+    StageMode, StagePreparation, WorkerEndpoint, WorkerRegistration, WorkerShuffle,
+};
 pub use snapshot::{validate_worker_relative_record, WorkerRelativeRecord, WorkerRelativeValue};
 pub use transition::{plan_worker_mutation, WorkerInput, WorkerPlan};
 

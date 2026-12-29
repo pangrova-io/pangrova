@@ -82,6 +82,15 @@ public final class MaterializationAuthorityClient {
         }
     }
 
+    /** A declaration reserves a name while waiting for the first successful refresh. */
+    public record Declaration(Name name, String catalogIncarnation, long catalogRevision, UUID incarnation,
+            long epoch, boolean suspended, boolean dynamicTable, Instant created, Instant updated,
+            ExactObjectRevision original, String digest, List<Source> sources) {
+        public Declaration {
+            sources = List.copyOf(sources);
+        }
+    }
+
     public sealed interface Result permits Observation, Unavailable {}
 
     public record Unavailable(SourceAuthorityUnavailable.Reason reason) implements Result {}
@@ -89,10 +98,13 @@ public final class MaterializationAuthorityClient {
     /** Reading the directory after the original authority deadline is forbidden. */
     public static final class Observation implements Result {
         private final long revision;
+        private final List<Declaration> declarations;
         private final List<Head> heads;
         private final MetaCallDeadline workflow;
 
-        private Observation(long revision, List<Head> heads, MetaCallDeadline workflow) {
+        private Observation(long revision, List<Head> heads, List<Declaration> declarations,
+                MetaCallDeadline workflow) {
+            this.declarations = List.copyOf(declarations);
             this.revision = revision;
             this.heads = List.copyOf(heads);
             this.workflow = workflow;
@@ -101,6 +113,11 @@ public final class MaterializationAuthorityClient {
         public long revision() {
             workflow.requireLive();
             return revision;
+        }
+
+        public List<Declaration> declarations() {
+            workflow.requireLive();
+            return declarations;
         }
 
         public List<Head> heads() {
@@ -136,7 +153,8 @@ public final class MaterializationAuthorityClient {
         try {
             var heads = decode(observed, at);
             workflow.limit(expires);
-            return new Observation(observed.getPublicationRevision(), heads, workflow);
+            return new Observation(observed.getPublicationRevision(), heads,
+                    declarations(observed, at, heads), workflow);
         } catch (IOException | IllegalArgumentException malformed) {
             throw Status.DATA_LOSS.withDescription("Malformed publication directory")
                     .withCause(malformed).asRuntimeException();
@@ -169,10 +187,17 @@ public final class MaterializationAuthorityClient {
         var hex = HexFormat.of();
         SourceAuthorityChecks.requireNonzeroDigest(hex.parseHex(ref.revision().scopeSha256()), "publication scope");
         SourceAuthorityChecks.requireNonzeroDigest(hex.parseHex(ref.contentSha256()), "publication digest");
-        var sources = new ArrayList<Source>(row.getSourcesCount());
+        var sources = sources(row.getSourcesList());
+        return new Head(name, row.getCatalogIncarnation(), generation, row.getDefinitionRevision(), row.getSuspended(),
+                published, ref.revision(), ref.contentSha256(), sources);
+    }
+
+    private static List<Source> sources(List<org.pangrova.protocol.meta.v1.MaterializationSourceTable> values) {
+        if (values.isEmpty() || values.size() > MAX_SOURCES) throw invalid();
+        var sources = new ArrayList<Source>(values.size());
         var ids = new HashSet<UUID>();
         byte[] previous = null;
-        for (var source : row.getSourcesList()) {
+        for (var source : values) {
             var table = new Name(source.getCatalog(), source.getSchema(), source.getTable());
             previous = ordered(previous, table);
             identifier(source.getCatalogIncarnation());
@@ -180,8 +205,35 @@ public final class MaterializationAuthorityClient {
             if (!ids.add(id)) throw invalid();
             sources.add(new Source(table, source.getCatalogIncarnation(), id));
         }
-        return new Head(name, row.getCatalogIncarnation(), generation, row.getDefinitionRevision(), row.getSuspended(),
-                published, ref.revision(), ref.contentSha256(), sources);
+        return List.copyOf(sources);
+    }
+
+    static List<Declaration> declarations(MaterializationDirectory directory, Instant observed, List<Head> active)
+            throws IOException {
+        if (active.size() + directory.getDeclarationsCount() > MAX_HEADS
+                || directory.getDeclarationsCount() > 0 && directory.getPublicationRevision() <= 0) throw invalid();
+        var names = new HashSet<Name>();
+        active.forEach(row -> names.add(row.name()));
+        var ids = new HashSet<UUID>();
+        var result = new ArrayList<Declaration>();
+        byte[] previous = null;
+        for (var row : directory.getDeclarationsList()) {
+            var name = new Name(row.getCatalog(), row.getSchema(), row.getName());
+            previous = ordered(previous, name);
+            var id = uuid(row.getIncarnation());
+            var created = ReadObservationChecks.requireInstant(row.getCreatedAt(), "Invalid creation time");
+            var updated = ReadObservationChecks.requireInstant(row.getUpdatedAt(), "Invalid change time");
+            if (!names.add(name) || !ids.add(id) || !row.hasDynamicTable() || !row.hasSuspended()
+                    || !row.hasEpoch() || row.getEpoch() < 0 || row.getCatalogRevision() <= 0
+                    || created.isAfter(updated) || updated.isAfter(observed)) throw invalid();
+            identifier(row.getCatalogIncarnation());
+            var ref = ImmutableRootRefCodec.decodeObject(row.getCanonicalDefinitionRef().toByteArray(), BODY_BYTES);
+            SourceCatalogIntentCodec.digestBytes(ref.contentSha256());
+            result.add(new Declaration(name, row.getCatalogIncarnation(), row.getCatalogRevision(), id,
+                    row.getEpoch(), row.getSuspended(), row.getDynamicTable(), created, updated, ref.revision(),
+                    ref.contentSha256(), sources(row.getSourcesList())));
+        }
+        return List.copyOf(result);
     }
 
     private static byte[] ordered(byte[] previous, Name name) {

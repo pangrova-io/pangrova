@@ -28,7 +28,7 @@ final class MetaWriteFrame {
     private MetaWriteFrame() {}
 
     static byte[] redo(WriteFields event, WriteCommitEntry entry) {
-        if (event.sourceIntentSha256().isPresent() || entry.copyFile() != null || entry.cdcSource() != null
+        if (event.sourceIntentSha256().isPresent() || entry.copyFile() != null
                 || entry.publication() != null || entry.state() != WriteCommitState.PENDING
                 || !event.commitFingerprint().equals(entry.commitFingerprint())) {
             throw new IllegalArgumentException("Expected one pending managed write");
@@ -61,6 +61,9 @@ final class MetaWriteFrame {
             var fragments = entry.fragments();
             out.writeInt(fragments.size());
             for (byte[] fragment : fragments) bytes(out, fragment);
+            if (entry.cdcSource() != null) {
+                bytes(out, MetaWriteJournal.evidence(entry).orElseThrow().transcript().toByteArray());
+            }
         });
     }
 
@@ -123,9 +126,11 @@ final class MetaWriteFrame {
             }
             var fragments = new ArrayList<byte[]>();
             for (int i = 0; i < count; i++) fragments.add(bytes(in));
+            var source = in.available() == 0 ? null : org.pangrova.connector.api.commit.CdcWriteTranscript
+                    .decode(bytes(in), fingerprint);
             var entry = new WriteCommitEntry(query, catalog, table, WriteCommitState.PENDING, timestamp,
                     fragments, mode, fingerprint, tenant, principal, receipt, base, binding,
-                    fingerprint, owner, process, token, null, null, null);
+                    fingerprint, owner, process, token, null, null, source);
             if (in.read() != -1 || !Arrays.equals(redo(expected, entry), content)) {
                 throw new IOException("Noncanonical write redo");
             }

@@ -37,6 +37,7 @@ pub enum TaskWindowAction {
         slot_index: u32,
         attempt_number: u32,
         attempt_id: [u8; 16],
+        worker: Option<crate::worker::WorkerEndpoint>,
         worker_incarnation_sha256: [u8; 32],
         task_id: String,
         plan_roster_sha256: [u8; 32],
@@ -84,6 +85,9 @@ impl TaskWindowAction {
         match self {
             Self::Open { .. } => 1,
             Self::Reserve { .. } => 2,
+            Self::Dispatch {
+                worker: Some(_), ..
+            } => 8,
             Self::Dispatch { .. } => 3,
             Self::Complete { .. } => 4,
             Self::Cancel { .. } => 5,
@@ -158,6 +162,7 @@ impl TaskWindowAction {
                 slot_index,
                 attempt_number,
                 attempt_id,
+                worker,
                 worker_incarnation_sha256,
                 task_id,
                 plan_roster_sha256,
@@ -168,6 +173,9 @@ impl TaskWindowAction {
                     return Err(CodecError::Bounds);
                 }
                 require_attempt_id(*attempt_id)?;
+                if let Some(target) = worker {
+                    target.validate()?;
+                }
                 require_digest(worker_incarnation_sha256)?;
                 bound_text(task_id, MAX_TASK_WINDOW_TASK_ID_CHARS)?;
                 require_digest(plan_roster_sha256)?;

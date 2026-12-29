@@ -5,11 +5,43 @@ description: "Dynamic Table SQL and scheduling behavior on the shared materializ
 
 # Dynamic Table refresh
 
-This document describes the implemented Dynamic Table refresh behavior. The
-shared kernel, object model, publication protocol, dependency graph, and query
-rewrite are documented in
-[Query optimization §2](query-optimization.md#2-materialized-view); this page
-only restates the Dynamic Table-specific SQL and scheduling surface.
+## SQL declarations on MetaServer
+
+A dedicated QUERY Coordinator can declare a Dynamic Table or Materialized
+View over a single managed Iceberg table. The defining query can project
+unaliased columns or all columns from one fully qualified source. The
+Coordinator checks the selected snapshot, field IDs and current access.
+Filtered or masked inputs and expressions that require additional planning
+are rejected.
+
+```sql
+CREATE DYNAMIC TABLE lake.sales.order_projection
+    AS SELECT id FROM lake.sales.orders;
+SHOW DYNAMIC TABLES;
+ALTER DYNAMIC TABLE lake.sales.order_projection SUSPEND;
+DESCRIBE DYNAMIC TABLE lake.sales.order_projection;
+ALTER DYNAMIC TABLE lake.sales.order_projection RESUME;
+DROP DYNAMIC TABLE lake.sales.order_projection;
+```
+
+The source authority must grant purpose bit 256 for materialization
+definitions. Creating a definition also requires the selected protected
+object route and a separately enrolled definition provider. The object
+holds the SQL, principal and groups, source identities and refresh settings.
+MetaServer records its exact version and digest. The tenant, catalog
+incarnation, schema and object name identify a single directory entry.
+The entry binds an incarnation, the original definer and source table UUIDs.
+Concurrent requests cannot reserve the same name as an existing table or
+materialization. Dropping and recreating a name starts a new incarnation.
+
+The definer can inspect an accepted declaration with current access.
+`CREATING` and `SUSPENDED` are possible before the first refresh. Neither
+has a readable generation, and resuming returns to `CREATING`. The SQL
+acknowledgement confirms admission only. This MetaServer entry point does
+not yet execute native refreshes, replacements, cascading drops, dependency
+reports or refresh and garbage collection history. These operations return
+a capability error. The following sections describe the separate kernel
+execution and publication requirements.
 
 ## Implemented execution path {#production-path}
 
@@ -28,9 +60,9 @@ remain retained; an unavailable release proof is not a physical-cleanup receipt.
 
 ![CREATE / ALTER ... REFRESH](../../website/static/img/diagrams/generated/dynamic-table-manual-full-refresh-01-da09093c6a.svg)
 
-Every statement goes through the kernel; no DDL or refresh path writes a
-physical generation directly, and no coordinator process holds the published
-state in memory. Queries and `SHOW` / `DESCRIBE` read only the published head.
+Kernel operations publish a physical generation through the authority.
+Queries can consume only a published head. Metadata commands can inspect a
+pending definition without granting access to unpublished data.
 Direct SQL access to the internal namespace is rejected during authorization;
 `SHOW SCHEMAS` omits the internal schema, and `SHOW TABLES` / `DESCRIBE` on the
 internal schema or a generation fail closed.
@@ -220,13 +252,10 @@ rewrite in isolation.
 
 ## Refresh strategy provider lifecycle
 
-The Coordinator installs materialization SQL handlers through `MaterializationDdlRegistrar`.
-Query-serving Coordinators bind the shared execution authority before assembling the
-statement dispatcher. They install Dynamic Table, Materialized View, and Continuous
-Query handlers before opening the HTTP listener. Scheduled refresh, recovery, and
-garbage collection start after coordination starts and remain scoped to the control leader.
-
-During registration its class loader discovers `org.pangrova.materialization.api.refresh.RefreshStrategyFactory`
+Query-serving Coordinators install the Dynamic Table, Materialized View and
+Continuous Query handlers before opening the HTTP listener. A declaration
+does not start the refresh scheduler or load a strategy. A kernel executing
+native refreshes must discover `org.pangrova.materialization.api.refresh.RefreshStrategyFactory`
 services. A provider JAR lists one public factory per algorithm in
 `META-INF/services/org.pangrova.materialization.api.refresh.RefreshStrategyFactory`.
 Each factory supplies its API version, persisted `RefreshKind` and a thread-safe, resource-free strategy.

@@ -299,6 +299,7 @@ fn sparse_slot_preserves_lease_expiry_and_requires_drain_before_quota_release() 
             slot_index: 3,
             attempt_number: 1,
             attempt_id: [3; 16],
+            worker: None,
             worker_incarnation_sha256: [8; 32],
             task_id: "task-3".into(),
             plan_roster_sha256: [1; 32],

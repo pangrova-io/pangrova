@@ -14,6 +14,7 @@ mod file_registry;
 pub(super) mod indexing;
 mod lineage;
 mod managed;
+pub(super) mod materialization;
 pub(super) mod paimon;
 pub(super) mod privilege;
 mod quality;
@@ -22,6 +23,7 @@ mod security_audit;
 mod semantic;
 mod session;
 mod stream;
+mod stream_commit;
 mod task;
 pub(super) mod tenant;
 mod write;
@@ -153,6 +155,7 @@ impl Transition<'_> {
             SourceIntent::Index(i) => self.index_mutation(selected, i),
             SourceIntent::Embedding(i) => self.embedding(selected, i),
             SourceIntent::StreamCheckpoint(i) => self.freeze_checkpoint(selected, i),
+            SourceIntent::Materialization(i) => self.materialization_mutation(selected, i),
             SourceIntent::Stream(i) => self.stream_mutation(selected, i),
             SourceIntent::Cdc(i) => self.cdc(selected, i),
             SourceIntent::Privilege(i) => self.privilege(selected, i),

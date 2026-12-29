@@ -46,6 +46,7 @@ import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.journal.QueryStateJournalReader.ReceiptRecovery;
 import org.pangrova.query.api.journal.QueryTerminalOutcome;
 import org.pangrova.metastore.client.SourceAuthorityActorClient.VerifiedCurrentActor;
+import org.pangrova.metastore.client.QueryJournalAuthorityClient.AcceptanceRead;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.VerifiedAcceptance;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.SqlSessionAdmission;
@@ -643,6 +644,24 @@ final class MetaQueryJournalPublisher {
                 MetaTenantMembership.Selection selected) throws IOException;
     }
 
+    @FunctionalInterface
+    interface TerminalLookup {
+        AcceptanceRead read() throws IOException;
+    }
+
+    /** Expiry precludes submission. Only a fresh owner-bound terminal observation can resolve the child. */
+    static AcceptanceRead stageObservation(AcceptanceRead original, TerminalLookup terminal) throws IOException {
+        if (!(original instanceof QueryJournalAuthorityClient.RetainedCondition condition)
+                || condition.condition() != QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_RECEIPT_EXPIRED) {
+            return original;
+        }
+        if (terminal.read() instanceof VerifiedAcceptance observed && observed.record().terminal().isPresent()) {
+            return observed;
+        }
+        // ABSENT here includes a known child without a terminal event. It never permits a new attempt.
+        throw new QueryRejectedException("Original Stage child terminal evidence is unavailable");
+    }
+
     private enum HistoryPurpose { RETAINED, SCHEDULED, STAGE_CHILD, TERMINAL_AUDIT }
 
     private <T> Optional<T> readHistory(String queryId, String principal, String claim, HistoryReader<T> reader) {
@@ -661,11 +680,18 @@ final class MetaQueryJournalPublisher {
             var actor = provider.currentProviderActor(deadline, workflow);
             selected.requireCurrent().run();
             var journal = authorities.issuerJournal();
+            TerminalLookup terminal = () -> {
+                selected.requireCurrent().run();
+                return journal.readTerminalAudit(authorities.issuer(), subject, queryId,
+                        issuer, provider, actor, deadline, workflow);
+            };
             var result = purpose == HistoryPurpose.TERMINAL_AUDIT
-                    ? journal.readTerminalAudit(authorities.issuer(), subject, queryId,
-                            issuer, provider, actor, deadline, workflow)
+                    ? terminal.read()
                     : journal.readQueryHistory(authorities.issuer(), subject, queryId,
                             issuer, provider, actor, deadline, workflow);
+            if (purpose == HistoryPurpose.STAGE_CHILD) {
+                result = stageObservation(result, terminal);
+            }
             selected.requireCurrent().run();
             if (result instanceof QueryJournalAuthorityClient.VerifiedAcceptance accepted) {
                 accepted.requireLive(workflow);

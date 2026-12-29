@@ -4265,7 +4265,6 @@ artifacts:
   pangrova-server-coordinator:
     path: pangrova-server/pangrova-server-coordinator
     mainPackages:
-      - org.pangrova.server.coordinator.assembly.materialization
       - org.pangrova.server.coordinator.assembly.security.audit
       - org.pangrova.server.coordinator.bootstrap
       - org.pangrova.server.coordinator.bootstrap.catalog
@@ -4537,7 +4536,6 @@ artifacts:
         - pangrova-types
         - pangrova-worker
     exportedPackages:
-      - org.pangrova.server.coordinator.assembly.materialization
       - org.pangrova.server.coordinator.assembly.security.audit
       - org.pangrova.server.coordinator.bootstrap
       - org.pangrova.server.coordinator.bootstrap.enums

@@ -205,7 +205,23 @@ pub fn read_stream_definitions(
             } else {
                 None
             };
+            let progress = if let Some(enrolled) = &enrollment {
+                let key = stream::progress_key(generation, &h.identity.checkpoint).map_err(err)?;
+                match selected.source(key)? {
+                    None => None,
+                    Some(SourceCell::Stream(row)) => match *row {
+                        Cell::Progress(progress) if progress.matches_enrollment(enrolled) => {
+                            Some(progress)
+                        }
+                        _ => return Err(err("invalid stream progress binding")),
+                    },
+                    _ => return Err(err("invalid stream progress key")),
+                }
+            } else {
+                None
+            };
             visible.push(stream::SelectedDefinition {
+                progress,
                 head: h,
                 enrollment,
             });

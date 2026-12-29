@@ -235,6 +235,7 @@ fn command_and_intent_bounds_and_dispatch_binding() {
             slot_index: 0,
             attempt_number: 1,
             attempt_id: [1; 16],
+            worker: None,
             worker_incarnation_sha256: [7; 32],
             task_id: "task-0".into(),
             plan_roster_sha256: [1; 32],
@@ -242,6 +243,25 @@ fn command_and_intent_bounds_and_dispatch_binding() {
         },
     };
     dispatch.validate().unwrap();
+    let mut network = dispatch.clone();
+    if let TaskWindowAction::Dispatch { worker, .. } = &mut network.action {
+        *worker = Some(crate::worker::WorkerEndpoint {
+            worker_id: "alpha".into(),
+            host: "alpha.worker.example".into(),
+            http_port: 8090,
+        });
+    }
+    let body = network.encode_body().unwrap();
+    assert_eq!(TaskWindowIntent::decode_body(&body).unwrap(), network);
+    assert_ne!(network.digest().unwrap(), dispatch.digest().unwrap());
+    if let TaskWindowAction::Dispatch {
+        worker: Some(endpoint),
+        ..
+    } = &mut network.action
+    {
+        endpoint.http_port = 0;
+    }
+    assert!(network.digest().is_err());
     let mut wrong_plan = dispatch.clone();
     if let TaskWindowAction::Dispatch {
         plan_roster_sha256, ..

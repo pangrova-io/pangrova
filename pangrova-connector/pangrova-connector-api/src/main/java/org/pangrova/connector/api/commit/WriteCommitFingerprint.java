@@ -37,6 +37,37 @@ public final class WriteCommitFingerprint {
     public static String compute(
             Intent intent,
             List<byte[]> fragments) {
+        if (intent.cdcSource() != null && intent.cdcSource().fence().isPresent()) {
+            return HexFormat.of().formatHex(Sha256Digests.sha256().digest(cdcEvidence(intent, fragments)));
+        }
+        return HexFormat.of().formatHex(writeDigest(intent, fragments));
+    }
+
+    /**
+     * Bind the exact source projection to the complete write and sorted fragment digests.
+     * MetaServer can verify ranges without receiving authorization bytes or staged fragments.
+     */
+    public static byte[] cdcEvidence(Intent intent, List<byte[]> fragments) {
+        if (intent.cdcSource() == null || intent.cdcSource().physicalSource().isEmpty() || intent.copyFile() != null) {
+            throw new IllegalArgumentException("Physical CDC source and exclusive publication required");
+        }
+        try {
+            var bytes = new ByteArrayOutputStream();
+            try (var out = new DataOutputStream(bytes)) {
+                out.write(CdcWriteTranscript.DOMAIN);
+                var fence = intent.cdcSource().fence().orElseThrow();
+                out.write(writeDigest(intent, fragments));
+                out.writeLong(fence.streamEpoch());
+                out.writeLong(fence.maintenanceTerm());
+                writeSource(out, intent.cdcSource());
+            }
+            return bytes.toByteArray();
+        } catch (IOException impossible) {
+            throw new IllegalStateException("Unexpected in-memory CDC evidence encoding failure", impossible);
+        }
+    }
+
+    private static byte[] writeDigest(Intent intent, List<byte[]> fragments) {
         Objects.requireNonNull(intent, "intent must not be null");
         byte[] writeOutputBinding = intent.writeOutputBinding();
         Objects.requireNonNull(writeOutputBinding, "writeOutputBinding must not be null");
@@ -75,40 +106,13 @@ public final class WriteCommitFingerprint {
                     writeString(out, copyFile.claimDigest());
                     writeString(out, copyFile.tableUuid());
                 }
-                if (cdcSource != null) {
-                    writeString(out, cdcSource.streamId());
-                    writeString(out, cdcSource.sourceEpoch());
-                    out.writeInt(cdcSource.ranges().size());
-                    for (CdcSourceCommitIdentity.OffsetRange range : cdcSource.ranges()) {
-                        writeString(out, range.topic());
-                        out.writeInt(range.partition());
-                        out.writeLong(range.startOffset());
-                        out.writeLong(range.endOffset());
-                    }
-                    boolean observed = cdcSource.physicalSource().isPresent();
-                    if (observed) {
-                        var physical = cdcSource.physicalSource().orElseThrow();
-                        writeString(out, physical.provider());
-                        writeString(out, physical.incarnation());
-                        // v8 frames optional sections; v5/v6/v7 keep their original transcript.
-                        out.writeBoolean(cdcSource.eventTimeEvidence().isPresent());
-                    }
-                    if (cdcSource.eventTimeEvidence().isPresent()) {
-                        writeCdcEventTime(out, cdcSource.eventTimeEvidence().orElseThrow());
-                    }
-                    if (observed) {
-                        out.writeBoolean(cdcSource.watermarkPolicy().isPresent());
-                    }
-                    if (cdcSource.watermarkPolicy().isPresent()) {
-                        writeCdcWatermarkPolicy(out, cdcSource.watermarkPolicy().orElseThrow());
-                    }
-                }
+                writeSource(out, cdcSource);
                 out.writeInt(fragmentDigests.size());
                 for (byte[] fragmentDigest : fragmentDigests) {
                     out.write(fragmentDigest);
                 }
             }
-            return HexFormat.of().formatHex(Sha256Digests.sha256().digest(bytes.toByteArray()));
+            return Sha256Digests.sha256().digest(bytes.toByteArray());
         } catch (IOException impossible) {
             throw new IllegalStateException("Unexpected in-memory fingerprint encoding failure", impossible);
         }
@@ -140,6 +144,37 @@ public final class WriteCommitFingerprint {
         @Override
         public byte[] writeOutputBinding() { return writeOutputBinding.clone(); }
 
+    }
+
+    private static void writeSource(DataOutputStream out, CdcSourceCommitIdentity cdcSource) throws IOException {
+        if (cdcSource != null) {
+            writeString(out, cdcSource.streamId());
+            writeString(out, cdcSource.sourceEpoch());
+            out.writeInt(cdcSource.ranges().size());
+            for (CdcSourceCommitIdentity.OffsetRange range : cdcSource.ranges()) {
+                writeString(out, range.topic());
+                out.writeInt(range.partition());
+                out.writeLong(range.startOffset());
+                out.writeLong(range.endOffset());
+            }
+            boolean observed = cdcSource.physicalSource().isPresent();
+            if (observed) {
+                var physical = cdcSource.physicalSource().orElseThrow();
+                writeString(out, physical.provider());
+                writeString(out, physical.incarnation());
+                // v8 frames optional sections; v5/v6/v7 keep their original transcript.
+                out.writeBoolean(cdcSource.eventTimeEvidence().isPresent());
+            }
+            if (cdcSource.eventTimeEvidence().isPresent()) {
+                writeCdcEventTime(out, cdcSource.eventTimeEvidence().orElseThrow());
+            }
+            if (observed) {
+                out.writeBoolean(cdcSource.watermarkPolicy().isPresent());
+            }
+            if (cdcSource.watermarkPolicy().isPresent()) {
+                writeCdcWatermarkPolicy(out, cdcSource.watermarkPolicy().orElseThrow());
+            }
+        }
     }
 
     private static String contractVersion(CdcSourceCommitIdentity source) {

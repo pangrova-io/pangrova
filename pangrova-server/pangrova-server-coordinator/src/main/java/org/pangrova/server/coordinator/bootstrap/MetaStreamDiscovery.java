@@ -36,7 +36,6 @@ final class MetaStreamDiscovery implements AutoCloseable {
     private final CdcSourceRegistry sources;
     private final ScheduledExecutorService scheduler;
     private volatile ScheduledFuture<?> active;
-    private Optional<ByteString> cursor = Optional.empty();
 
     MetaStreamDiscovery(CoordinatorMetaRuntime runtime, Supplier<OptionalLong> held, MetaSourceObjects objects) {
         this.runtime = runtime;
@@ -48,8 +47,10 @@ final class MetaStreamDiscovery implements AutoCloseable {
 
     synchronized void start() {
         if (active != null) throw new IllegalStateException("Stream discovery already active");
+        var scan = new Scan();
         active = scheduler.scheduleWithFixedDelay(
-                () -> ExecutorDrain.runOwned(scheduler, this::discover), 0, INTERVAL.toMillis(), TimeUnit.MILLISECONDS);
+                () -> ExecutorDrain.runOwned(scheduler, () -> discover(scan)),
+                0, INTERVAL.toMillis(), TimeUnit.MILLISECONDS);
     }
 
     synchronized void stop() {
@@ -64,7 +65,24 @@ final class MetaStreamDiscovery implements AutoCloseable {
         ExecutorDrain.shutdownAndAwait(scheduler, CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS);
     }
 
-    private void discover() {
+    /** One cursor per leadership interval. Slow providers cannot starve later entries on a page. */
+    static final class Scan {
+        private Optional<ByteString> cursor = Optional.empty();
+
+        Optional<ByteString> cursor() { return cursor; }
+
+        void visit(StreamCheckpointClient.Page page, Runnable requireLive,
+                java.util.function.Consumer<Current> visit) {
+            for (var row : page.rows()) {
+                requireLive.run();
+                cursor = Optional.of(row.cursor());
+                visit.accept(row);
+            }
+            cursor = page.next();
+        }
+    }
+
+    private void discover(Scan scan) {
         try {
             var term = held.get();
             if (term.isEmpty()) return;
@@ -73,9 +91,8 @@ final class MetaStreamDiscovery implements AutoCloseable {
             runtime.requireConfirmedReady(workflow);
             var holder = runtime.currentProcessFence();
             var page = runtime.streamDefinitions().checkpoints().discover(
-                    holder, term.getAsLong(), cursor, deadline, workflow);
-            cursor = page.next();
-            for (var row : page.rows()) {
+                    holder, term.getAsLong(), scan.cursor(), deadline, workflow);
+            scan.visit(page, workflow::requireLive, row -> {
                 try {
                     enroll(row, holder, term.getAsLong(), page.expiresAt(), workflow);
                 } catch (IOException | RuntimeException failure) {
@@ -83,7 +100,7 @@ final class MetaStreamDiscovery implements AutoCloseable {
                     LOG.warn("event=stream_checkpoint_refused checkpoint={} cause={}",
                             row.checkpoint(), failure.getClass().getSimpleName());
                 }
-            }
+            });
         } catch (IOException | RuntimeException failure) {
             LOG.warn("event=stream_discovery_failed cause={}", failure.getClass().getSimpleName());
         }
@@ -107,7 +124,8 @@ final class MetaStreamDiscovery implements AutoCloseable {
         var state = MetaStreamDefinitions.readOriginal(row.scope(), definition, objects, workflow, requireCurrent);
         requireCurrent.run();
         try (var reader = sources.open(state)) {
-            var observed = observe(reader, state.sourceProvider(), definition.enrollment(), requireCurrent);
+            var observed = observe(reader, state.sourceProvider(), definition.enrollment(),
+                    definition.progress(), requireCurrent);
             if (definition.enrollment().filter(observed::equals).isPresent()) return;
             requireCurrent.run();
             var intent = new StreamCheckpointClient.Selection(row.scope(), definition, observed,
@@ -121,7 +139,7 @@ final class MetaStreamDiscovery implements AutoCloseable {
     }
 
     static StreamEnrollment observe(CdcSourceReader reader, String provider, Optional<StreamEnrollment> prior,
-            Runnable requireCurrent) {
+            Optional<org.pangrova.protocol.meta.v1.StreamCommitProgress> progress, Runnable requireCurrent) {
         var source = SourceOffsets.observe(reader);
         var inventory = source.inventory();
         if (!provider.equals(inventory.provider()) || prior.filter(row -> !provider.equals(row.getProvider())
@@ -134,6 +152,13 @@ final class MetaStreamDiscovery implements AutoCloseable {
             var key = new TopicPartitionOffset(row.getTopic(), row.getPartition());
             starts.put(key, row.getNext());
             offsets.put(key, row);
+        }));
+        progress.ifPresent(value -> value.getPointsList().forEach(point -> {
+            var key = new TopicPartitionOffset(point.getTopic(), point.getPartition());
+            var initial = starts.replace(key, point.getNext());
+            if (initial == null || initial > point.getNext()) {
+                throw new IllegalStateException("Invalid CDC committed checkpoint");
+            }
         }));
         var observation = JournaledCdcRuntime.selectInitialPositions(reader, source, starts, requireCurrent);
         observation.positions().forEach((key, position) -> {

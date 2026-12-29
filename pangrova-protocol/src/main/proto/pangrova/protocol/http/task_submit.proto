@@ -26,6 +26,8 @@ message TaskSubmission {
   bytes quality_read_approval = 5;
   // Only the exact selected managed INSERT. Never accepted for a read, COPY or another write.
   bytes iceberg_write_approval = 6;
+  // First managed Paimon append only. Exclusive with all other proofs.
+  bytes paimon_write_approval = 7;
   // One immutable registered external Lance read. Mutually exclusive with every other approval.
   bytes external_lance_read_approval = 8;
   // A single bound embedding invocation. Exclusive with COPY, literal, split and write tasks.

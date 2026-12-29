@@ -39,6 +39,38 @@ fn project(head: MaterializationHead) -> Result<wire::MaterializationHead, ReadF
     })
 }
 
+fn declaration(
+    row: meta_protocol::source::materialization::Declaration,
+) -> Result<wire::MaterializationDeclaration, ReadFailure> {
+    let reference = row.reference().map_err(|_| ReadFailure::Unavailable)?;
+    let identity = row.identity;
+    Ok(wire::MaterializationDeclaration {
+        catalog: identity.name.catalog,
+        catalog_incarnation: identity.catalog_incarnation,
+        catalog_revision: identity.catalog_revision,
+        schema: identity.name.schema,
+        name: identity.name.table,
+        incarnation: identity.incarnation.to_vec(),
+        epoch: Some(row.epoch),
+        suspended: Some(row.suspended),
+        created_at: Some(wire_time(row.created)),
+        updated_at: Some(wire_time(row.updated)),
+        canonical_definition_ref: reference,
+        dynamic_table: Some(identity.dynamic_table),
+        sources: identity
+            .sources
+            .into_iter()
+            .map(|source| wire::MaterializationSourceTable {
+                catalog: source.catalog,
+                catalog_incarnation: source.catalog_incarnation,
+                schema: source.schema,
+                table: source.table,
+                table_uuid: source.table_uuid.to_vec(),
+            })
+            .collect(),
+    })
+}
+
 pub(super) async fn read(
     service: &SourceAuthorityService,
     certificate: [u8; 32],
@@ -80,6 +112,12 @@ pub(super) async fn read(
                 principal: query.principal,
                 authorization_revision: query.authorization_revision,
                 publication_revision: read.value.revision,
+                declarations: read
+                    .value
+                    .declarations
+                    .into_iter()
+                    .map(declaration)
+                    .collect::<Result<_, _>>()?,
                 rows: read
                     .value
                     .rows

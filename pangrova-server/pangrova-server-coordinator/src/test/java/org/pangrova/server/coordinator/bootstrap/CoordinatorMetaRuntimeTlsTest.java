@@ -3075,15 +3075,12 @@ final class CoordinatorMetaRuntimeTlsTest {
 
     @Test
     @org.junit.jupiter.api.parallel.ResourceLock(org.junit.jupiter.api.parallel.Resources.SYSTEM_PROPERTIES)
-    void postgresPublicationRevisionDoesNotOrderMetaStageRevocations() throws Exception {
-        var database = org.pangrova.coordinator.testinfra.SharedPostgresContainer
-                .migratedDataSource("training_meta_authority");
+    void independentPublicationCannotOrderMetaStageRevocations() throws Exception {
         String property = "pangrova.dataset.external-stage-media-qualification";
         String previous = System.getProperty(property);
-        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults());
-                var connection = database.getConnection()) {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
-            var factory = trainingQuery(fixture, database).materializationFactory();
+            var factory = trainingQuery(fixture).materializationFactory();
             var source = fixture.sourceAuthority;
             source.externalStage = true;
             var stageOnly = source.catalogAclGrants;
@@ -3097,12 +3094,9 @@ final class CoordinatorMetaRuntimeTlsTest {
             var alice = new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
             var stage = new StageHeadScope(SOURCE_FILE_SPACE_ID, Instant.ofEpochSecond(1_700_000_000L),
                     "media", "11111111-2222-3333-4444-555555555555", 1);
-            connection.setAutoCommit(false);
-            org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate
-                    .lockPublication(connection);
-            var publication = org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate
-                    .order(database);
-            long oldRevision = publicationRevision(connection);
+            org.pangrova.security.api.authorization.AuthorizationPublication publication = other -> {
+                throw new AssertionError("An independent publisher must never be offered a Meta FILE order");
+            };
             access.requireCurrentRetentionStage(alice, "tenant-a", stage);
             assertThatThrownBy(() -> access.requirePublicationOrder(publication))
                     .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
@@ -3112,11 +3106,9 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThatThrownBy(() -> access.requireCurrentRetentionStage(alice, "tenant-a", stage))
                     .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
             assertThat(source.aclReads).hasValue(2);
-            assertThat(publicationRevision(connection)).isEqualTo(oldRevision);
             assertThatThrownBy(() -> access.requirePublicationOrder(publication))
                     .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
                     .hasMessageContaining("No shared authorization order");
-            connection.rollback();
         } finally {
             if (previous == null) {
                 System.clearProperty(property);
@@ -3126,22 +3118,10 @@ final class CoordinatorMetaRuntimeTlsTest {
         }
     }
 
-    private static long publicationRevision(java.sql.Connection connection) throws java.sql.SQLException {
-        String sql = "SELECT revision FROM pangrova_authorization_revision WHERE singleton";
-        try (var statement = connection.createStatement(); var row = statement.executeQuery(sql)) {
-            assertThat(row.next()).isTrue();
-            return row.getLong(1);
-        }
-    }
-
     private static QueryBootstrap trainingQuery(Fixture fixture) {
         var database = stagePort(javax.sql.DataSource.class, (method, args) -> {
             throw new AssertionError("Training FILE access reached JDBC " + method);
         });
-        return trainingQuery(fixture, database);
-    }
-
-    private static QueryBootstrap trainingQuery(Fixture fixture, javax.sql.DataSource database) {
         installStageGrants(fixture);
         var access = stagePort(AccessControl.class, null);
         var defaults = CoordinatorBootstrapConfig.withDefaults("training-read", 0);
@@ -3152,6 +3132,30 @@ final class CoordinatorMetaRuntimeTlsTest {
                 database, Optional.empty(), null, null, null,
                 Optional.empty(),
                 CoordinatorQueryReleasePolicies.unavailable(), fixture.runtime);
+    }
+
+    @Test
+    void privateHostOwnsActualInstalledOssScopeAndNeverRegistersPublicOrChildPorts() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var polls = new AtomicInteger();
+            var jobs = stagePort(StageImportJobStore.class, (method, args) -> {
+                if (!"runnable".equals(method)) throw new AssertionError(method);
+                assertThat(args[0]).isEqualTo(org.pangrova.common.enums.StagePublicationMode.EXACT_VERSIONED);
+                assertThat(args[2]).isEqualTo(false);
+                polls.incrementAndGet();
+                return List.of();
+            });
+            var stores = new StageImportRuntime.Stores(
+                    stagePort(org.pangrova.persistence.workflow.api.file.StageImportDestinationBaseReader.class, null),
+                    jobs, (authority, destination, keys) -> {
+                        assertThat(destination.orElseThrow().profile().bucket()).isEqualTo("stage-fixture");
+                        assertThat(keys).isPresent();
+                        return stagePort(StageImportStore.class, null);
+                    });
+            PrivateExactStageRuntimeTest.verifyPrivateHost(temporary, fixture.runtime, stores);
+            assertThat(polls).hasValue(1);
+        }
     }
 
     @Test

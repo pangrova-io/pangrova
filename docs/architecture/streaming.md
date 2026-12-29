@@ -13,8 +13,9 @@ sidebar_label: "Streaming & CDC"
 
 > **Current CDC boundary.** The MetaServer QUERY path supports stream definitions
 > and consumer leases. Maintenance can enroll a physical source and its initial
-> positions. A committed CDC publication and its corresponding offset and
-> watermark updates still need a shared MetaServer commit path.
+> positions. A guarded Iceberg proposal can record CDC progress in the same
+> MetaServer commit as the catalog head and original write receipt. Worker
+> dispatch and automatic CDC recovery still require production wiring.
 > Sections 2.4–2.5 describe the execution and recovery paths. See
 > [distributed writes](./distributed-writes.md#worker-cdc-publication-and-recovery)
 > for the remaining process-level acceptance criteria.
@@ -25,8 +26,8 @@ sidebar_label: "Streaming & CDC"
 > `api.{aggregation,cdc,checkpoint,commit,source,watermark}` and `core.*`
 > (including `store/memory` and `coordinator`). CDC format and writer providers
 > live under `org.pangrova.streaming.{format,writer}`.
-> MetaServer owns stream definitions, consumer registrations and lease renewal. Checkpoints,
-> committed offsets and watermarks have a separate lifecycle.
+> MetaServer owns stream definitions, consumer registrations, lease renewal,
+> physical source enrollment and committed progress.
 
 Both Coordinator and Worker composition roots install the Kafka source and builtin
 Canal, Debezium, and Maxwell JSON decoders as runtime SPI providers. When CDC is
@@ -38,7 +39,9 @@ This packaging boundary does not add a format or qualify a new ingestion path.
 A maintenance Coordinator with streaming enabled and protected source-frame
 storage discovers running definitions through MetaServer. Each page visits
 at most eight checkpoint IDs in its assigned source generation. A stream enters
-or leaves the running index atomically with its DDL change. The server checks
+or leaves the running index atomically with its DDL change. If a provider
+uses up the page deadline, the next visit resumes after the last attempted
+checkpoint. New leadership starts a fresh scan. The server checks
 the elected process, original term, catalog visibility and creator's current
 INSERT privilege. A discovery page grants no authority to execute a task.
 Exact reads return the protected definition reference and the source selection
@@ -52,6 +55,24 @@ replacement. Missing history, invalid positions or a changed term prevent
 enrollment. An explicit watermark policy requires an all-zero initial vector
 and fixed membership. A committed offset and a watermark cannot be inferred
 from discovery, an idle partition or a successful provider read.
+
+A guarded Iceberg commit binds the original write fingerprint to the stream
+epoch, current maintenance term, physical source, contiguous ranges and
+per-range decoding evidence. The version 9 transcript is limited to 128 ranges
+and 48 KiB. The state machine checks the original journal, table identity,
+stream creator, checkpoint and current maintenance holder before it publishes
+the catalog head, receipt and progress in one atomic batch. A gap, overlap,
+changed identity or stale term rejects the publication. Reading an accepted
+receipt again cannot advance offsets.
+
+The exact stream read returns the enrollment and committed positions from one
+read view. Discovery uses the committed position where present and the initial
+position for a newly enrolled partition. It refuses to skip past a retention
+gap. A watermark needs a maximum event time for every enrolled partition.
+The frontier is the minimum of those maxima minus the configured bound.
+Missing timestamps, evidence inconsistent with the enrolled policy or an
+event earlier than the published frontier block further advancement. A
+blocked record can retain a historical frontier. It cannot certify freshness.
 
 Within one bounded read, Worker and coordinator ingestion accept sparse offsets
 and interleaved partitions, not reordered deliveries within a partition.
@@ -259,6 +280,15 @@ stores the identity, state, epoch and reference. Each tenant has at most 64
 current names. A listing reads one bounded tenant prefix and returns only
 definitions still visible to their creators.
 
+Retained event history requires a streaming query role, a dataset service
+and the original commit journal. The caller must own the
+stream and retain INSERT on its target. The Coordinator reads the protected
+definition by name and verifies its exact version and digest. Only an
+`EVENT_TABLE` stream can supply this history. The history reader also checks
+SELECT and unrestricted metadata access on the destination before and after
+reading the original committed interval. A changed authorization revision,
+stream epoch, checkpoint, target or definition prevents disclosure. Offset
+progress alone cannot establish an event batch.
 
 The [CDC consumer endpoints](../getting-started/clients/rest-api.md) resolve
 the current QUERY Coordinator and active tenant for each request. MetaServer
@@ -956,9 +986,9 @@ See [14 §7](./observability.md) for structured logging format.
 
 
 > **CDC execution boundary.** The MetaServer Coordinator currently rejects
-> CDC startup until the durable CDC journal and publication path are available.
-> Kafka supplies partition inventory. Catalog publication precedes
-> source acknowledgement, with a failure window between the two operations.
+> autonomous CDC dispatch pending Worker authorization and recovery wiring.
+> Kafka supplies partition inventory. An external acknowledgement is separate
+> from the atomic catalog and offset commit in MetaServer.
 
 
 > **TableMaintenance authoritative definition:** Table's internal `org.pangrova.table.api.maintenance.TableMaintenance` is a caller-owned synchronous execution contract. [Query execution §13.2](./query-execution.md) describes the same contract. A scheduler deadline requests cooperative stop and interrupts the original local owner, but keeps its slot until that actual call exits; it does not prove independent Worker drain or format publication.

@@ -59,6 +59,7 @@ impl TaskWindowAction {
                 slot_index,
                 attempt_number,
                 attempt_id,
+                worker,
                 worker_incarnation_sha256,
                 task_id,
                 plan_roster_sha256,
@@ -72,6 +73,9 @@ impl TaskWindowAction {
                 framed(p, task_id.as_bytes())?;
                 p.extend(plan_roster_sha256);
                 p.extend(request_checksum);
+                if let Some(target) = worker {
+                    target.append(p)?;
+                }
             }
             Self::Complete {
                 owner_fence,
@@ -187,7 +191,7 @@ impl TaskWindowAction {
                 credit_cost: r.u64()?,
                 attempt_id: read_attempt_id(r)?,
             },
-            3 => Self::Dispatch {
+            3 | 8 => Self::Dispatch {
                 owner_fence,
                 slot_index: r.u32()?,
                 attempt_number: r.u32()?,
@@ -196,6 +200,9 @@ impl TaskWindowAction {
                 task_id: read_bound_text(r, MAX_TASK_WINDOW_TASK_ID_CHARS, 1024)?,
                 plan_roster_sha256: read_digest(r)?,
                 request_checksum: read_digest(r)?,
+                worker: (tag == 8)
+                    .then(|| crate::worker::WorkerEndpoint::read(r))
+                    .transpose()?,
             },
             4 => {
                 let slot_index = r.u32()?;

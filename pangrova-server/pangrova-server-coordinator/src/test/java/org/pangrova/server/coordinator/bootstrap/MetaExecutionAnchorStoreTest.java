@@ -130,6 +130,15 @@ final class MetaExecutionAnchorStoreTest {
         store = storeWithLimit(8);
     }
 
+    private org.pangrova.query.lifecycle.QueryStateMachine observed;
+
+    private org.pangrova.query.lifecycle.QueryStateMachine observe(ExecutionAnchor grant) {
+        observed = new org.pangrova.query.lifecycle.QueryStateMachine();
+        observed.bindJournalGrant(grant);
+        assertTrue(observed.tryTransition(org.pangrova.query.api.enums.QueryState.CANCELLED));
+        return observed;
+    }
+
     private MetaExecutionAnchorStore storeWithLimit(int maximum) {
         return new MetaExecutionAnchorStore(workflow -> {
             if (!service.registered) throw new IllegalStateException("Coordinator retired");
@@ -137,7 +146,7 @@ final class MetaExecutionAnchorStoreTest {
             return new MetaExecutionAnchorStore.Authority(owner, service.currentFence, Optional.empty(), budget -> {
                 if (!service.ready) throw new IllegalStateException("Coordinator draining");
             });
-        }, maximum, PROCESS);
+        }, maximum, PROCESS, id -> observed);
     }
 
     @AfterEach
@@ -860,6 +869,51 @@ final class MetaExecutionAnchorStoreTest {
     }
 
     @Test
+    void confirmedDeferredRetirementReleasesSuspendedDrainWithoutAnotherHttpRequest() {
+        var grant = limitedQuery();
+        var query = observe(grant);
+        var waiting = query.awaitStatus(org.pangrova.common.enums.QueryWaitTarget.DRAINED, 0);
+        assertTrue(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
+        assertEquals(1, store.renewOwned("coord", "one", LEASE).size());
+        assertFalse(store.releaseLocallyDrainedQuery(grant));
+        assertTrue(query.claimPhysicalCleanup(false));
+        assertFalse(waiting.isDone());
+        assertTrue(store.renewOwned("coord", "one", LEASE).isEmpty());
+        assertEquals(1, service.retirements.get());
+        assertTrue(waiting.isDone(), "Exact retirement must wake the original suspended observer");
+        assertTrue(waiting.join().drained());
+    }
+
+    @Test
+    void deferredRetirementCannotDrainAReplacementGrantWithTheSameQueryId() {
+        var grant = limitedQuery();
+        var replacement = new ExecutionAnchor(grant.executionId(), grant.ownerId(), grant.ownerIncarnation(),
+                grant.fencingToken() + 1, grant.acquiredAt(), grant.expiresAt());
+        var query = observe(replacement);
+        assertTrue(query.claimPhysicalCleanup(false));
+        service.retirementReady = false;
+        assertFalse(store.releaseLocallyDrainedQuery(grant));
+        service.retirementReady = true;
+        assertTrue(store.renewOwned("coord", "one", LEASE).isEmpty());
+        assertEquals(1, service.retirements.get());
+        assertFalse(query.status().drained());
+    }
+
+    @Test
+    void deferredRetirementMayArriveBeforeLocalCleanupButCannotPublishEarly() {
+        var grant = limitedQuery();
+        var query = observe(grant);
+        service.retirementReady = false;
+        assertFalse(store.releaseLocallyDrainedQuery(grant));
+        service.retirementReady = true;
+        assertTrue(store.renewOwned("coord", "one", LEASE).isEmpty());
+        assertEquals(1, service.retirements.get());
+        assertFalse(query.status().drained());
+        assertTrue(query.claimPhysicalCleanup(false));
+        assertTrue(query.status().drained());
+    }
+
+    @Test
     void concurrentRenewalRequiresNewExitVersionAndDefersStaleLeaseRetirement() {
         var grant = limitedQuery();
         assertTrue(store.reserveCoordinatorStatement(grant, grant.expiresAt()));
@@ -1081,7 +1135,10 @@ final class MetaExecutionAnchorStoreTest {
         assertFalse(store.release(fresh));
         service.retirementReady = true;
         service.loseRetirement = true;
+        var query = observe(fresh);
+        assertTrue(query.claimPhysicalCleanup(false));
         assertTrue(store.renewOwned("coord", "one", LEASE).isEmpty());
+        assertFalse(query.status().drained());
         var original = service.original;
         assertTrue(original.hasRetireOwner());
         assertEquals(original, service.resolved);
@@ -1092,6 +1149,7 @@ final class MetaExecutionAnchorStoreTest {
         assertEquals(1, service.retirements.get());
         assertEquals(0, service.yields.get());
         assertEquals(3, service.lookups.get());
+        assertTrue(query.status().drained());
         assertTrue(store.isQueryRetired("query"));
     }
 

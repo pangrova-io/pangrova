@@ -7,6 +7,7 @@ import org.pangrova.worker.task.admission.WorkerAdmissionFences;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.catalog.IcebergReadTaskContract;
 import org.pangrova.protocol.catalog.IcebergWriteTaskContract;
+import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
 import org.pangrova.protocol.catalog.TableFreeReadTaskContract;
 import org.pangrova.protocol.enums.ReportedTaskState;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -381,10 +382,21 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                     "External Lance needs its exclusive Meta approval");
         }
         if (approval.isEmpty()) {
+            requireUnsignedAllowed(task);
             var seal = CanonicalTaskAdmissionSeals.create(task);
             CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = authority.verify(seal);
+        } else if (approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.PaimonWrite writes)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Paimon writes require their own Meta task authority");
+            }
+            var seal = PaimonWriteTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = writes.verifyPaimonWrite(seal, approval);
         } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) {
             if (!(authority instanceof TaskAdmissionAuthority.IcebergWrite writes)
                     || request.copySourceRead() != null) {
@@ -450,6 +462,13 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         }
         bindVerifiedTaskAdmission(task.getAttempt().getControlEpoch(), proof);
         return new NetworkAdmission(request, proof);
+    }
+
+    private static void requireUnsignedAllowed(TaskRequest task) {
+        if (PaimonWriteTaskContract.isPaimonWrite(task)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Paimon INSERT requires the original signed Meta write approval");
+        }
     }
 
     /** A verified proof cannot be reused on another manager, task or detached approval. */
@@ -552,6 +571,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.UNAVAILABLE,
                     "Meta task admission authority is not configured");
         }
+        requireUnsignedAllowed(request);
         var seal = CanonicalTaskAdmissionSeals.create(request);
         return verifyMetaSeal(authority, seal);
     }

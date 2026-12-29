@@ -63,6 +63,23 @@ pub(super) async fn read(
             let original = h.reference().map_err(|_| ReadFailure::Unavailable)?;
             let id = h.identity;
             rows.push(wire::StreamDefinitionRecord {
+                progress: definition.progress.map(|row| wire::StreamCommitProgress {
+                    table_uuid: row.table_uuid.to_vec(),
+                    commit_fingerprint: row.fingerprint.to_vec(),
+                    applied_revision: row.applied,
+                    points: row
+                        .points
+                        .into_iter()
+                        .map(|point| wire::StreamPartitionProgress {
+                            topic: point.topic,
+                            partition: point.partition,
+                            next: point.next,
+                            maximum: point.maximum.map(wire_time),
+                        })
+                        .collect(),
+                    blocked: row.blocked,
+                    frontier: row.frontier.map(wire_time),
+                }),
                 enrollment,
                 name: id.name,
                 checkpoint: id.checkpoint.to_vec(),

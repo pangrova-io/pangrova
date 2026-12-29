@@ -18,6 +18,7 @@ pub struct IcebergWritePermit {
     pub authorization_revision: u64,
     pub commit_fingerprint: Hash,
     pub rule_revision: u64,
+    pub stream: Option<crate::source::stream::commit::Commit>,
     pub proof: Option<WriteQualityProof>,
 }
 
@@ -76,10 +77,13 @@ impl IcebergWritePermit {
             digest(out, proof.content_sha256)?;
             digest(out, proof.source_sha256)?;
         }
+        if let Some(stream) = &self.stream {
+            stream.append(out, self.commit_fingerprint)?;
+        }
         Ok(())
     }
 
-    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+    pub(super) fn read(r: &mut Cursor<'_>, stream: bool) -> Result<Self, CodecError> {
         Ok(Self {
             owner: DdlExecutionOwner::read(r)?,
             acceptance_sha256: hash(r)?,
@@ -95,6 +99,11 @@ impl IcebergWritePermit {
                     source_sha256: hash(r)?,
                 }),
                 _ => return Err(CodecError::Kind),
+            },
+            stream: if stream {
+                Some(crate::source::stream::commit::Commit::read(r)?)
+            } else {
+                None
             },
         })
     }

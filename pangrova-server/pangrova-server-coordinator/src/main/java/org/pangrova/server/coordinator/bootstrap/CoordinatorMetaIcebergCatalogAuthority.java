@@ -113,7 +113,9 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
         });
         return mutate(actor, new ManagedIcebergCatalogIntentCodec.CommitTable(
                 namespace, table, UUID.fromString(tableUuid), expectedHeadRevision,
-                expectedMetadataLocation, formatVersion, nextMetadataLocation, evidence));
+                expectedMetadataLocation, formatVersion, nextMetadataLocation, evidence,
+                actor.publication() instanceof MetaWriteJournal.Selected pending
+                        ? pending.stream() : java.util.Optional.empty()));
     }
 
     @Override

@@ -27,7 +27,7 @@ import java.util.concurrent.ScheduledExecutorService;
 final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAuthority.TableFree,
         TaskAdmissionAuthority.Embedding,
         TaskAdmissionAuthority.ExternalLance, TaskAdmissionAuthority.Iceberg, TaskAdmissionAuthority.Quality,
-        TaskAdmissionAuthority.IcebergWrite {
+        TaskAdmissionAuthority.IcebergWrite, TaskAdmissionAuthority.PaimonWrite {
     static final Duration LEASE = Duration.ofSeconds(30);
     static final Duration CALL_CAP = Duration.ofSeconds(5);
     static final Duration RENEWAL = Duration.ofSeconds(10);
@@ -99,6 +99,15 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     }
 
     @Override
+    public TaskAdmissionProof verifyPaimonWrite(TaskAdmissionSealRequest seal, ByteString approval) {
+        if (approval == null || !approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Expected a Paimon INSERT approval");
+        }
+        return readSelection(seal, approval);
+    }
+
+    @Override
     public TaskAdmissionProof verifyIceberg(TaskAdmissionSealRequest seal, ByteString approval) {
         if (approval == null || !approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
@@ -130,6 +139,7 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
         if (approval == null || approval.isEmpty() || approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)
+                || approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,

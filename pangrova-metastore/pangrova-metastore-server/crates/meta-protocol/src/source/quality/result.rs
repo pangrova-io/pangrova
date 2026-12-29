@@ -67,7 +67,7 @@ pub enum QualityResultState {
 }
 
 pub const MAX_RUN_RULES: usize = super::MAX_RULE_PAGE as usize;
-pub const RESULT_PURPOSE: u8 = 64;
+pub const RESULT_PURPOSE: u16 = 64;
 pub const MAX_QUALITY_RESULT_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]

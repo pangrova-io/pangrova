@@ -104,7 +104,23 @@ impl Transition<'_> {
         }
         let changed = match old {
             None => true,
-            Some(SourceCell::StreamCheckpoint(old)) if extends(&old, row) => *old != *row,
+            Some(SourceCell::StreamCheckpoint(old)) if extends(&old, row) => {
+                if old.watermark.is_none() && row.watermark.is_some() {
+                    let key = meta_protocol::source::stream::progress_key(
+                        selected.generation,
+                        &row.identity.checkpoint,
+                    )
+                    .map_err(err)?;
+                    let started = selected.source(key)?.is_some();
+                    if selected.exhausted {
+                        return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+                    }
+                    if started {
+                        return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
+                    }
+                }
+                *old != *row
+            }
             Some(SourceCell::StreamCheckpoint(_)) => {
                 return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict))
             }

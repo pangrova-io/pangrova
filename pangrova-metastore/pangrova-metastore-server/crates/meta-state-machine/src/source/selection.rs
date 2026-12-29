@@ -658,8 +658,18 @@ impl<'a, 'b> Selected<'a, 'b> {
         identity: &registry::WorkerIdentity,
         now: meta_protocol::command::InstantValue,
     ) -> io::Result<Option<WorkerMember>> {
+        Ok(self
+            .registered_worker_by_id(&identity.worker_id, now)?
+            .filter(|member| member.fence.identity == *identity))
+    }
+
+    pub(super) fn registered_worker_by_id(
+        &mut self,
+        worker_id: &str,
+        now: meta_protocol::command::InstantValue,
+    ) -> io::Result<Option<WorkerMember>> {
         let Some(raw) = self.get(
-            registry::registration_key(self.generation, WORKER_REGISTRY_SCOPE, identity)
+            registry::registration_key_by_id(self.generation, WORKER_REGISTRY_SCOPE, worker_id)
                 .map_err(err)?,
         )?
         else {
@@ -668,7 +678,8 @@ impl<'a, 'b> Selected<'a, 'b> {
         let registration = WorkerRegistrationRecord::decode(&raw).map_err(err)?;
         prior(registration.revision, self.previous)?;
         let Some(raw) = self.get(
-            registry::lease_key(self.generation, WORKER_REGISTRY_SCOPE, identity).map_err(err)?,
+            registry::lease_key_by_id(self.generation, WORKER_REGISTRY_SCOPE, worker_id)
+                .map_err(err)?,
         )?
         else {
             return Ok(None);
@@ -676,6 +687,9 @@ impl<'a, 'b> Selected<'a, 'b> {
         let lease = WorkerLeaseRecord::decode(&raw).map_err(err)?;
         prior(lease.revision, self.previous)?;
         let member = WorkerMember::join_records(registration, lease).map_err(err)?;
+        if member.fence.identity.worker_id != worker_id {
+            return Err(err("worker registration key/body mismatch"));
+        }
         let Some(raw) =
             self.get(state::clock_key(self.generation, WORKER_REGISTRY_SCOPE).map_err(err)?)?
         else {

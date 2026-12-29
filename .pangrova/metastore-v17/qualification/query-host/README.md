@@ -12,6 +12,16 @@ Both Coordinators share a fresh peer key for this run. The check compares the ex
 
 After the reader verifies the original receipts, the parent removes only the exact SHOW terminal version from its fresh test bucket. It verifies the other three versions before and after the reader checks the original ticket again. Recovery must report HTTP 503 with `COORDINATOR-0002`, without terminal or drain evidence. Diagnostic history must still return the original query ID and `FINISHED`. The version loss step never accepts an existing bucket.
 
+## Materialization declarations
+
+Pass `--materialization` to exercise authenticated Dynamic Table SQL on a
+managed Iceberg source. The first host creates a definition, encounters a
+duplicate name, drops and recreates it, then suspends the new incarnation.
+The qualification checks both exact protected objects and the source UUID,
+enrollment revocation and the absence of a published generation. A new JVM
+reads the original declaration, resumes it, checks its revision, drops it
+and confirms absence. Original tickets must replay without another transfer.
+
 ## Durable lineage delivery
 
 Pass `--lineage` to the runner below to check the HTTP emitter against the Rust

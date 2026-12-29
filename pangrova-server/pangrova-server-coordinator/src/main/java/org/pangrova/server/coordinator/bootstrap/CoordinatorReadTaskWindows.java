@@ -155,7 +155,8 @@ final class CoordinatorReadTaskWindows {
             permit = null;
             selectedPermit.requireCurrent().run();
             var deadline = selectedPermit.deadline();
-            submit(window.dispatch(operation(), deadline), deadline, selectedPermit.workflow());
+            submit(window.dispatch(operation(), deadline, worker.workerId(), worker.host(), worker.httpPort()),
+                    deadline, selectedPermit.workflow());
             dispatched = true;
             selectedPermit.requireCurrent().run();
             return selectedPermit.approval();

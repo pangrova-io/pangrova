@@ -106,6 +106,7 @@ fn accepted_event_never_authorizes_another_principal_owner_assignment_or_termina
         external_lance: None,
         embedding: None,
         iceberg: None,
+        paimon: None,
         insert: None,
         quality: None,
         tenant: "tenant".into(),
@@ -243,7 +244,7 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
             anchor,
             &route,
             &task,
-            participant,
+            (participant, &endpoint()),
             issued,
             at(10),
         )
@@ -361,11 +362,38 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
     write.sink = TaskWindowSinkContract::ExternalWrites;
     install(&output, &write);
     assert!(insert(&db.read_view().unwrap()));
+    let paimon = |view: &ReadView<'_>| check_issued(view, &anchor, 64, window::Issued::Paimon(3));
+    assert!(!paimon(&pinned));
+    assert!(!paimon(&db.read_view().unwrap()));
+    let mut remove = AtomicBatch::new(limits);
+    for key in [
+        task_window_root_key(1, &output.identity).unwrap(),
+        task_window_slot_key(1, &output.identity, 0).unwrap(),
+    ] {
+        remove.delete(Family::State, &key).unwrap();
+    }
+    assert_eq!(db.commit(remove).unwrap(), CommitOutcome::Applied);
+    output.identity.window_id = b"paimon-insert-output/v1".to_vec();
+    write.identity = output.identity.clone();
+    install(&output, &write);
+    assert!(paimon(&db.read_view().unwrap()));
+    assert!(!insert(&db.read_view().unwrap()));
+    write.sink = TaskWindowSinkContract::PureIdempotent;
+    install(&output, &write);
+    assert!(!paimon(&db.read_view().unwrap()));
     assert!(!check(&db.read_view().unwrap(), &anchor, 64));
     assert!(check(&pinned, &anchor, 64));
     drop(pinned);
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn endpoint() -> meta_protocol::worker::WorkerEndpoint {
+    meta_protocol::worker::WorkerEndpoint {
+        worker_id: worker().worker_id,
+        host: "worker.example".into(),
+        http_port: 8090,
+    }
 }
 
 fn dispatched(
@@ -427,6 +455,7 @@ fn dispatched(
             supersedes: None,
             terminal: None,
             dispatch: Some(TaskWindowDispatch {
+                worker: Some(endpoint()),
                 worker_incarnation_sha256: participant,
                 task_id: task.task_id.clone(),
                 plan_roster_sha256: task.seal_sha256,
@@ -438,6 +467,17 @@ fn dispatched(
 }
 
 fn reject_nonmatching_dispatches(deny: impl Fn(fn(&mut TaskWindowRoot, &mut TaskWindowSlot))) {
+    deny(|_, s| s.attempts[0].dispatch.as_mut().unwrap().worker = None);
+    deny(|_, s| {
+        s.attempts[0]
+            .dispatch
+            .as_mut()
+            .unwrap()
+            .worker
+            .as_mut()
+            .unwrap()
+            .http_port += 1
+    });
     deny(|r, _| r.expiry.epoch_second = 10);
     deny(|r, _| r.opened_revision = 3);
     deny(|r, _| r.owner_fence.fencing_token += 1);
@@ -523,8 +563,8 @@ fn roster_requires_explicit_purpose_and_selected_tenant_scope() {
         size_bytes: 123,
         content_sha256: [3; 32],
     };
-    // Stream uses bit 128. Exactly bit 32 confers the independent window purpose.
-    for mask in 0..=u8::MAX {
+    // Stream uses bit 128, materialization 256. Exactly bit 32 confers the independent window purpose.
+    for mask in 0..=511 {
         policy.purpose_mask = mask;
         assert_eq!(
             policy

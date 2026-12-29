@@ -2864,7 +2864,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
     }
 
     /**
-     * Registers the production materialization DDL handlers on the active dispatcher.
+     * Registers the durable materialization kernel fixture on the test dispatcher.
      * Idempotent per dispatcher instance; the durable authority is the only DT/MV runtime.
      */
     private static synchronized void registerDurableMaterializationTasks() {
@@ -2877,7 +2877,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         var catalog = materializationCatalog();
         var factory = new org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory(
                 new java.util.HashMap<>());
-        org.pangrova.server.coordinator.assembly.materialization.MaterializationDdlRegistrar.register(
+        MaterializationKernelFixture.register(
                 factory, repository, catalog,
                 metadataBootstrap.catalogRegistry(), e2eCoordinationService,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CtasTask(

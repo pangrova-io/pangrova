@@ -11,6 +11,7 @@ import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.protocol.catalog.IcebergWriteTaskContract;
+import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.batch.api.page.Page;
@@ -203,7 +204,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
 
     /** Pre-binds the exact catalog deployment and output handle before Native starts. */
     public void bindTask(String taskId, org.pangrova.protocol.v2.TaskRequest request) {
-        bindTask(taskId, request, null, null);
+        bindTask(taskId, request, null, null, null);
     }
 
     /** Bind the already selected network submission before allowing any connector PageSink creation. */
@@ -214,15 +215,20 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
         }
         var task = submission.taskRequest();
         bindTask(taskId, task, approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)
-                ? IcebergWriteTaskContract.selected(task, approval) : null, head);
+                ? IcebergWriteTaskContract.selected(task, approval) : null, head,
+                approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
+                        ? PaimonWriteTaskContract.selected(task, approval) : null);
     }
 
     private void bindTask(String taskId, org.pangrova.protocol.v2.TaskRequest request,
-            IcebergWriteTaskContract.Target selected, IcebergWriteTaskContract.Head head) {
+            IcebergWriteTaskContract.Target selected, IcebergWriteTaskContract.Head head,
+            PaimonWriteTaskContract.Target initial) {
         admission.enter(taskId);
         boolean bound = false;
         try {
-            if (selected == null) {
+            if (initial != null) {
+                catalogLookup.bindPaimonInsert(taskId, request, initial);
+            } else if (selected == null) {
                 catalogLookup.bindTask(taskId, request);
             } else {
                 catalogLookup.bindManagedInsert(taskId, request, head);

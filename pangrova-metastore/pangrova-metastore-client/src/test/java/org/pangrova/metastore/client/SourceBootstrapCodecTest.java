@@ -52,7 +52,14 @@ final class SourceBootstrapCodecTest {
             assertEquals(mask | 128, stream.purposeMask());
             assertEquals(false, java.util.Arrays.equals(baseline.commitment(), stream.commitment()));
         }
-        for (int mask : new int[] {0, 14, 16, 30, 32, 46, 62, 64, 78, 126, 128, 142, 254, 256, 287}) {
+        for (int mask = 15; mask < 256; mask += 16) {
+            var baseline = new SourceBootstrapCodec.FramePolicy(1, fill(11), "private/frame", mask);
+            var materialization = new SourceBootstrapCodec.FramePolicy(1, fill(11), "private/frame", mask | 256);
+            assertEquals(mask | 256, materialization.purposeMask());
+            assertEquals(false, java.util.Arrays.equals(baseline.commitment(), materialization.commitment()));
+        }
+        for (int mask : new int[] {0, 14, 16, 30, 32, 46, 62, 64, 78, 126, 128, 142, 254, 256, 286,
+                510, 512, 527, 65551, -1}) {
             assertThrows(IllegalArgumentException.class,
                     () -> new SourceBootstrapCodec.FramePolicy(1, fill(11), "private/frame", mask));
         }

@@ -25,6 +25,8 @@ import java.util.UUID;
  */
 @Internal
 public final class ManagedIcebergCatalogIntentCodec {
+    private static final int CDC_PUBLICATION = 11;
+    private static final int MAX_STREAM_BYTES = 48 * 1024;
     private static final int MAX_IDENTIFIER_BYTES = 256;
     private static final int MAX_LOCATION_BYTES = 4096;
     static final int MAX_PROPERTIES = 128;
@@ -99,12 +101,36 @@ public final class ManagedIcebergCatalogIntentCodec {
         @Override public int tag() { return 4; }
     }
 
+    public record StreamCommit(long streamEpoch, long maintenanceTerm, ByteString transcript) {
+        public StreamCommit {
+            if (streamEpoch < 0 || maintenanceTerm <= 0 || transcript.isEmpty()
+                    || transcript.size() > MAX_STREAM_BYTES) {
+                throw invalid("invalid CDC publication evidence");
+            }
+        }
+    }
+
     public record CommitTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
                               String expectedMetadataLocation, int formatVersion,
                               String nextMetadataLocation,
-                              Optional<WriteQualityRules.Permit> permit) implements Action {
+                              Optional<WriteQualityRules.Permit> permit,
+                              Optional<StreamCommit> stream) implements Action {
+        public CommitTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
+                           String expectedMetadataLocation, int formatVersion, String nextMetadataLocation,
+                           Optional<WriteQualityRules.Permit> permit) {
+            this(namespace, table, tableUuid, expectedHeadRevision, expectedMetadataLocation,
+                    formatVersion, nextMetadataLocation, permit, Optional.empty());
+        }
+
         public CommitTable {
             Objects.requireNonNull(permit);
+            if (stream.isPresent()) {
+                var digest = org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                        stream.orElseThrow().transcript().toByteArray());
+                if (permit.isEmpty() || !permit.get().original().commitFingerprint().equals(digest)) {
+                    throw invalid("CDC evidence does not match exact authorization");
+                }
+            }
             identifier(namespace, "namespace");
             identifier(table, "table");
             nonZero(tableUuid);
@@ -241,9 +267,29 @@ public final class ManagedIcebergCatalogIntentCodec {
         }
     }
 
+    private static void writeCommit(DataOutputStream out, CommitTable a) throws IOException {
+        bounded(out, a.namespace(), MAX_IDENTIFIER_BYTES);
+        bounded(out, a.table(), MAX_IDENTIFIER_BYTES);
+        uuid(out, a.tableUuid());
+        out.writeLong(a.expectedHeadRevision());
+        writeLocation(out, a.expectedMetadataLocation());
+        out.writeByte(a.formatVersion());
+        writeLocation(out, a.nextMetadataLocation());
+        if (a.permit().isPresent()) writePermit(out, a.permit().orElseThrow());
+        if (a.stream().isPresent()) {
+            var stream = a.stream().orElseThrow();
+            out.writeLong(stream.streamEpoch());
+            out.writeLong(stream.maintenanceTerm());
+            out.writeShort(stream.transcript().size());
+            out.write(stream.transcript().toByteArray());
+        }
+    }
+
     private static void writeAction(DataOutputStream out, Action action) throws IOException {
         if (action instanceof CreateTable create && create.permit().isPresent()) {
             out.writeByte(10);
+        } else if (action instanceof CommitTable commit && commit.stream().isPresent()) {
+            out.writeByte(CDC_PUBLICATION);
         } else {
             out.writeByte(action instanceof CommitTable c && c.permit().isPresent() ? 8 : action.tag());
         }
@@ -277,14 +323,7 @@ public final class ManagedIcebergCatalogIntentCodec {
                 out.writeLong(evidence.authorizationRevision());
             }
         } else if (action instanceof CommitTable a) {
-            bounded(out, a.namespace(), MAX_IDENTIFIER_BYTES);
-            bounded(out, a.table(), MAX_IDENTIFIER_BYTES);
-            uuid(out, a.tableUuid());
-            out.writeLong(a.expectedHeadRevision());
-            writeLocation(out, a.expectedMetadataLocation());
-            out.writeByte(a.formatVersion());
-            writeLocation(out, a.nextMetadataLocation());
-            if (a.permit().isPresent()) writePermit(out, a.permit().orElseThrow());
+            writeCommit(out, a);
         } else if (action instanceof RenameTable a) {
             bounded(out, a.namespace(), MAX_IDENTIFIER_BYTES);
             bounded(out, a.table(), MAX_IDENTIFIER_BYTES);

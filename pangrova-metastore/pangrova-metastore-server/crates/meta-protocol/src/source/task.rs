@@ -1772,7 +1772,7 @@ impl crate::source::input::FrameProviderPolicy {
             task,
             crate::source::publication::hex(&target.content_sha256)
         );
-        if self.purpose_mask & (1u8 << role.tag()) == 0
+        if self.purpose_mask & (1u16 << role.tag()) == 0
             || target.provider != self.provider
             || target.scope_sha256 != self.scope_sha256
             || target.object_key != key

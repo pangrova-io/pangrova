@@ -31,6 +31,7 @@ pub(super) fn assign(
             slot_index,
             attempt_number,
             attempt_id,
+            worker,
             worker_incarnation_sha256,
             task_id,
             plan_roster_sha256,
@@ -47,6 +48,7 @@ pub(super) fn assign(
             }
             attempt.state = State::Dispatched;
             attempt.dispatch = Some(TaskWindowDispatch {
+                worker: worker.clone(),
                 worker_incarnation_sha256: *worker_incarnation_sha256,
                 task_id: task_id.clone(),
                 plan_roster_sha256: *plan_roster_sha256,

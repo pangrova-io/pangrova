@@ -622,7 +622,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
     /**
      * Called when this node becomes the maintenance leader.
      * Starts commit-log polling, GC scheduling, and resumes build acceptance.
-     * Mirrors {@link StreamingBootstrap#onLeaderElected()}.
      */
     @Override
     public synchronized void onLeaderElected() {
@@ -648,7 +647,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
      * Called when this node loses maintenance leadership.
      * Stops commit-log polling, GC scheduling, and pauses build acceptance.
      * In-progress builds complete but no new builds are accepted.
-     * Mirrors {@link StreamingBootstrap#onLeadershipLost()}.
      */
     @Override
     public synchronized void onLeadershipLost() {

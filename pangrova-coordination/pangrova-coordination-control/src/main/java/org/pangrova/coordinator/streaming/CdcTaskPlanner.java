@@ -40,11 +40,16 @@ public final class CdcTaskPlanner {
      * Each task keeps its existing resource grant and per-task range limit. Eight tasks is a
      * conservative maximum for one commit; it is not an asserted throughput optimum.
      */
-    public record BatchWindow(int maxTasks, Optional<TopicPartitionOffset> startAfter) {
+    public record BatchWindow(int maxTasks, Optional<TopicPartitionOffset> startAfter, long maintenanceTerm) {
+        public BatchWindow(int maxTasks, Optional<TopicPartitionOffset> startAfter) {
+            this(maxTasks, startAfter, 0);
+        }
+
         private static final int MAX_TASKS_PER_PUBLICATION =
                 org.pangrova.persistence.query.api.commit.CdcPreparedExecution.MAX_TASKS;
 
         public BatchWindow {
+            if (maintenanceTerm < 0) throw new IllegalArgumentException("Invalid maintenance term");
             if (maxTasks <= 0 || maxTasks > MAX_TASKS_PER_PUBLICATION) {
                 throw new IllegalArgumentException("CDC publication task budget must be between 1 and 8");
             }
@@ -141,7 +146,8 @@ public final class CdcTaskPlanner {
         if (tasks.size() > window.maxTasks()) {
             throw new IllegalStateException("CDC plan exceeded its admitted task window");
         }
-        return new CdcTaskPlan(stream, tasks, admitted.starts(), admitted.ends(), inventory, admitted.lastSelected());
+        return new CdcTaskPlan(stream, tasks, admitted.starts(), admitted.ends(), inventory,
+                admitted.lastSelected(), window.maintenanceTerm());
     }
 
     private record AdmittedWindow(Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> ends,
@@ -303,13 +309,17 @@ public final class CdcTaskPlanner {
         private final String tenantId;
         private final String sourceFormat;
         private final long streamEpoch;
+        private final Optional<CdcSourceCommitIdentity.PublicationFence> publicationFence;
         private final CdcSourceCommitIdentity source;
         private final CdcSourceInventory exactInventory;
         private final Optional<TopicPartitionOffset> nextStartAfter;
 
         private CdcTaskPlan(StreamState stream, List<TaskRequest> tasks,
                 Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> admittedEnds,
-                CdcSourceInventory exactInventory, Optional<TopicPartitionOffset> nextStartAfter) {
+                CdcSourceInventory exactInventory, Optional<TopicPartitionOffset> nextStartAfter,
+                long maintenanceTerm) {
+            this.publicationFence = maintenanceTerm == 0 ? Optional.empty()
+                    : Optional.of(new CdcSourceCommitIdentity.PublicationFence(stream.epoch(), maintenanceTerm));
             this.nextStartAfter = Objects.requireNonNull(nextStartAfter, "window continuation");
             this.tasks = List.copyOf(tasks);
             this.tenantId = stream.tenantId();
@@ -361,7 +371,7 @@ public final class CdcTaskPlanner {
             var evidence = new CdcCommitEventTimeEvidence(stream.sourceFormat(), observed);
             var policy = qualifiedPolicy(stream, admitted, enrollment, afterStaging);
             return new CdcSourceCommitIdentity(admitted.streamId(), admitted.sourceEpoch(), admitted.ranges(),
-                    Optional.of(evidence), policy, admitted.physicalSource());
+                    Optional.of(evidence), policy, admitted.physicalSource(), publicationFence);
         }
 
         private Optional<CdcWatermarkPolicy> qualifiedPolicy(StreamState stream, CdcSourceCommitIdentity admitted,
@@ -401,6 +411,7 @@ public final class CdcTaskPlanner {
             if (source == null || committed == null || !source.streamId().equals(committed.streamId())
                     || !source.sourceEpoch().equals(committed.sourceEpoch())
                     || !source.ranges().equals(committed.ranges())
+                    || !publicationFence.equals(committed.fence())
                     || !source.physicalSource().equals(committed.physicalSource())
                     || committed.eventTimeEvidence().filter(evidence ->
                             !sourceFormat.equals(evidence.sourceFormat())).isPresent()

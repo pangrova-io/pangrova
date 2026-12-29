@@ -409,13 +409,13 @@ pub struct FrameProviderPolicy {
     pub provider: crate::object::ObjectProvider,
     pub scope_sha256: Hash,
     pub key_prefix: String,
-    pub purpose_mask: u8,
+    pub purpose_mask: u16,
 }
 impl FrameProviderPolicy {
     /// Only explicit source policy can opt into task-window originals.
-    pub const TASK_WINDOW_PURPOSE: u8 = 32;
-    pub(crate) fn allowed_purposes(mask: u8) -> bool {
-        mask != 0
+    pub const TASK_WINDOW_PURPOSE: u16 = 32;
+    pub(crate) fn allowed_purposes(mask: u16) -> bool {
+        (1..=511).contains(&mask)
     }
     pub fn require_task_roster(
         &self,
@@ -462,13 +462,28 @@ impl FrameProviderPolicy {
         nz(&self.scope_sha256)?;
         p.push(self.provider as u8);
         p.extend(self.scope_sha256);
-        p.push(self.purpose_mask);
+        // Zero is not an authorized policy. It marks the canonical wide form.
+        if let Ok(byte) = u8::try_from(self.purpose_mask) {
+            p.push(byte);
+        } else {
+            p.push(0);
+            p.extend(self.purpose_mask.to_be_bytes());
+        }
         crate::command::framed(p, self.key_prefix.as_bytes())
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let provider = crate::object::ObjectProvider::read(r)?;
         let scope_sha256 = hash(r)?;
-        let purpose_mask = r.u8()?;
+        let purpose_mask = match r.u8()? {
+            0 => {
+                let wide = r.u16()?;
+                if wide <= 255 {
+                    return Err(CodecError::NonCanonical);
+                }
+                wide
+            }
+            low => u16::from(low),
+        };
         let key_prefix =
             String::from_utf8(crate::command::read_frame(r, 800)?).map_err(|_| CodecError::Utf8)?;
         let v = Self {
@@ -780,6 +795,35 @@ impl OriginalFrameTransfer {
 mod tests {
     use super::*;
     use crate::object::{ImmutableObjectTarget, ObjectProvider};
+    #[test]
+    fn materialization_purpose_has_one_canonical_encoding_and_no_implicit_upper_bits() {
+        let mut policy = FrameProviderPolicy {
+            provider: ObjectProvider::S3,
+            scope_sha256: [1; 32],
+            key_prefix: "private".into(),
+            purpose_mask: 15,
+        };
+        for mask in [15, 31, 127, 255, 271, 511] {
+            policy.purpose_mask = mask;
+            let mut encoded = Vec::new();
+            policy.append(&mut encoded).unwrap();
+            let mut r = Cursor::new(&encoded);
+            assert_eq!(FrameProviderPolicy::read(&mut r).unwrap(), policy);
+            assert_eq!(encoded[33], if mask <= 255 { mask as u8 } else { 0 });
+            if mask <= 255 {
+                encoded.splice(33..34, [0, 0, mask as u8]);
+                assert!(FrameProviderPolicy::read(&mut Cursor::new(&encoded)).is_err());
+            } else {
+                encoded[34] |= 2;
+                assert!(FrameProviderPolicy::read(&mut Cursor::new(&encoded)).is_err());
+            }
+        }
+        for mask in [0, 512, 527, u16::MAX] {
+            policy.purpose_mask = mask;
+            assert!(policy.append(&mut Vec::new()).is_err());
+        }
+    }
+
     #[test]
     fn durable_start_unknown_never_reenters_or_verifies_without_exact_ack() {
         let target = ImmutableObjectTarget {

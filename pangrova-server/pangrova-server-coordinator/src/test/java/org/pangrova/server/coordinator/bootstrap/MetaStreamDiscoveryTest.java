@@ -1,8 +1,11 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.cdc.CdcSourceInventory.PartitionExtent;
+import org.pangrova.metastore.client.StreamCheckpointClient;
+import org.pangrova.metastore.client.StreamDefinitionClient;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
@@ -23,18 +26,23 @@ class MetaStreamDiscoveryTest {
     @Test
     void idleLatestFreezesExactlyOnceAndNeverAdvancesFromALaterObservation() {
         var reader = new Source();
-        var row = MetaStreamDiscovery.observe(reader, "kafka", Optional.empty(), () -> {});
+        var row = MetaStreamDiscovery.observe(reader, "kafka", Optional.empty(), Optional.empty(), () -> {});
         assertThat(row.getPartitions(0).getNext()).isEqualTo(10);
         assertThat(reader.decisions).isEqualTo(1);
         reader.end = 20;
-        assertThat(MetaStreamDiscovery.observe(reader, "kafka", Optional.of(row), () -> {})).isEqualTo(row);
+        assertThat(MetaStreamDiscovery.observe(reader, "kafka", Optional.of(row), Optional.empty(), () -> {})).isEqualTo(row);
         assertThat(reader.decisions).isEqualTo(1);
         reader.begin = 11;
-        assertThatThrownBy(() -> MetaStreamDiscovery.observe(reader, "kafka", Optional.of(row), () -> {}))
+        assertThatThrownBy(() -> MetaStreamDiscovery.observe(reader, "kafka", Optional.of(row), Optional.empty(), () -> {}))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("expired");
+        var advanced = org.pangrova.protocol.meta.v1.StreamCommitProgress.newBuilder()
+                .addPoints(org.pangrova.protocol.meta.v1.StreamPartitionProgress.newBuilder()
+                        .setTopic("orders").setPartition(0).setNext(12)).build();
+        assertThat(MetaStreamDiscovery.observe(reader, "kafka", Optional.of(row), Optional.of(advanced),
+                () -> {})).isEqualTo(row);
         reader.begin = 0;
         reader.incarnation = "new-topic";
-        assertThatThrownBy(() -> MetaStreamDiscovery.observe(reader, "kafka", Optional.of(row), () -> {}))
+        assertThatThrownBy(() -> MetaStreamDiscovery.observe(reader, "kafka", Optional.of(row), Optional.empty(), () -> {}))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("physical source changed");
         assertThat(reader.decisions).isEqualTo(1);
     }
@@ -43,12 +51,34 @@ class MetaStreamDiscoveryTest {
     void sourceReplacementAndLeadershipLossAbortBeforePublication() {
         var reader = new Source();
         reader.replace = true;
-        assertThatThrownBy(() -> MetaStreamDiscovery.observe(reader, "kafka", Optional.empty(), () -> {}))
+        assertThatThrownBy(() -> MetaStreamDiscovery.observe(reader, "kafka", Optional.empty(), Optional.empty(), () -> {}))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("source changed");
-        assertThatThrownBy(() -> MetaStreamDiscovery.observe(reader, "kafka", Optional.empty(),
+        assertThatThrownBy(() -> MetaStreamDiscovery.observe(reader, "kafka", Optional.empty(), Optional.empty(),
                 () -> { throw new IllegalStateException("term retired"); }))
                 .isInstanceOf(IllegalStateException.class).hasMessage("term retired");
         assertThat(reader.decisions).isEqualTo(1);
+    }
+
+    @Test
+    void expiredPageResumesAfterTheVisitedCheckpointAndLeadershipStartsANewScan() {
+        var scope = new StreamDefinitionClient.Scope("tenant", "creator", 1);
+        var id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff");
+        var first = new StreamCheckpointClient.Current(scope, "a", id, 0);
+        var later = java.util.UUID.fromString("ff112233-4455-6677-8899-aabbccddeeff");
+        var second = new StreamCheckpointClient.Current(scope, "b", later, 0);
+        var scan = new MetaStreamDiscovery.Scan();
+        var page = new StreamCheckpointClient.Page(List.of(first, second), Optional.empty(), java.time.Instant.EPOCH);
+        var visits = new java.util.ArrayList<String>();
+        assertThatThrownBy(() -> scan.visit(page, () -> {
+            if (!visits.isEmpty()) throw new IllegalStateException("expired");
+        }, row -> visits.add(row.name()))).hasMessage("expired");
+        assertThat(scan.cursor()).contains(ByteString.copyFrom(
+                java.util.HexFormat.of().parseHex("00112233445566778899aabbccddeeff")));
+        assertThat(new MetaStreamDiscovery.Scan().cursor()).isEmpty();
+        var remaining = new StreamCheckpointClient.Page(List.of(second), Optional.empty(), page.expiresAt());
+        scan.visit(remaining, () -> {}, row -> visits.add(row.name()));
+        assertThat(visits).containsExactly("a", "b");
+        assertThat(scan.cursor()).isEmpty();
     }
 
     private static final class Source implements CdcSourceReader {

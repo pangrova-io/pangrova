@@ -1388,7 +1388,11 @@ Before a Stage import can resubmit its original child, the Coordinator checks
 the deterministic child execution ID and the principal-scoped acceptance
 key in Meta. The accepted request must match the tenant, principal, manifest,
 SQL and row digests. An expired, conflicting or unresolved observation
-blocks submission. A failed or cancelled child still requires the Stage
+blocks submission. After receipt expiry the Coordinator may read the same
+owner's terminal event under the original call deadline. Missing terminal
+evidence leaves the child unresolved. This read does not extend receipt
+replay or prove that work has drained.
+A failed or cancelled child still requires the Stage
 owner to prove that the write was not published and that work has drained.
 Query history alone cannot confirm a native publication.
 

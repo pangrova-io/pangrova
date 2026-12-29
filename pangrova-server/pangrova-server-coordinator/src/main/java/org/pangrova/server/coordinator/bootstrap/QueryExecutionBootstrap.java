@@ -96,7 +96,6 @@ final class QueryExecutionBootstrap {
     private final AccessControl accessControl;
     private final MetadataBootstrap metadataBootstrap;
     private final ModuleIntegrationBootstrap moduleBootstrap;
-    private final StreamingBootstrap streamingBootstrap;
     private final HighAvailabilityCoordinationService coordinationService;
     private final org.pangrova.shuffle.api.ShuffleExecutionOwnerResolver shuffleOwnerResolver;
     private final javax.sql.DataSource metadataDataSource;
@@ -161,8 +160,6 @@ final class QueryExecutionBootstrap {
     private MetadataExecutionFactory metadataFactory;
     private SqlCompiler compiler;
     private CoordinatorResultService resultService;
-    private org.pangrova.coordinator.materialization.MaterializationKernelFactory
-            materializationKernels;
 
     private final QueryFileServices fileServices;
     private final Optional<org.pangrova.persistence.file.api.copy.CopySourceReadAdmissions> copySourceReads;
@@ -171,7 +168,7 @@ final class QueryExecutionBootstrap {
     @SuppressWarnings("checkstyle:ParameterNumber")
     QueryExecutionBootstrap(CoordinatorBootstrapConfig config, TracingProvider tracingProvider,
                          AccessControl accessControl, MetadataBootstrap metadataBootstrap,
-                         ModuleIntegrationBootstrap moduleBootstrap, StreamingBootstrap streamingBootstrap,
+                         ModuleIntegrationBootstrap moduleBootstrap,
                          HighAvailabilityCoordinationService coordinationService,
                          org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeCommitTracker,
                          org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
@@ -195,7 +192,6 @@ final class QueryExecutionBootstrap {
         this.accessControl = accessControl;
         this.metadataBootstrap = metadataBootstrap;
         this.moduleBootstrap = moduleBootstrap;
-        this.streamingBootstrap = streamingBootstrap;
         this.coordinationService = coordinationService;
         this.shuffleOwnerResolver = shuffleOwnerResolver;
         this.metadataDataSource = metadataDataSource;
@@ -431,7 +427,7 @@ final class QueryExecutionBootstrap {
         this.metadataFactory = buildMetadataFactory(
                 ddlExecutor, showDescribeExecutor, maintenanceExecutor, controlledMaintenance,
                 catalog, dmlDispatch, ctas, queryDispatcherRef::get);
-        registerOptionalMetadataTasks(ctas, queryDispatcherRef);
+        registerOptionalMetadataTasks(queryDispatcherRef);
         registerBranchTasks(metadataFactory, catalog, accessControl);
         registerSecurityTasks();
         registerMetaGovernanceTasks();
@@ -564,17 +560,12 @@ final class QueryExecutionBootstrap {
         }
     }
 
-    private void registerOptionalMetadataTasks(CtasTask ctas,
-            AtomicReference<QueryDispatcher> queryDispatcherRef) {
+    private void registerOptionalMetadataTasks(AtomicReference<QueryDispatcher> queryDispatcherRef) {
         if (metaCatalogAuthority != null) {
             registerSemanticViewTasks(metadataFactory);
             registerStreamTasks();
         }
         registerDataCatalogTasks(queryDispatcherRef);
-        if (metadataBootstrap.materializationRepository() != null && accessControl != null
-                && coordinationService != null && metadataDataSource != null) {
-            registerDynamicTableTasks(metadataFactory, ctas);
-        }
     }
 
     /**
@@ -672,7 +663,7 @@ final class QueryExecutionBootstrap {
                 || !(metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority)) {
             return;
         }
-        var loader = StreamingBootstrap.class.getClassLoader();
+        var loader = MetaStreamDefinitions.class.getClassLoader();
         var sources = org.pangrova.streaming.coordinator.CdcSourceRegistry.discover(loader);
         var converters = org.pangrova.streaming.cdc.CdcRecordConverterRegistry.discover(loader);
         java.util.function.Function<StatementExecutionContext, org.pangrova.streaming.coordinator.StreamDdlExecutor>
@@ -680,9 +671,8 @@ final class QueryExecutionBootstrap {
                         new org.pangrova.streaming.coordinator.StreamDdlContext(
                                 new MetaStreamDefinitions(context, authority, sourceObjects), converters, sources));
         java.util.function.Function<String, org.pangrova.coordinator.streaming.enums.EventWorkerCapacity> capacity =
-                tenant -> streamingBootstrap == null
-                        ? org.pangrova.coordinator.streaming.enums.EventWorkerCapacity.UNOBSERVED
-                        : streamingBootstrap.eventWorkerCapacity(tenant);
+                // A query process cannot infer a maintenance dispatch pool from local Worker membership.
+                tenant -> org.pangrova.coordinator.streaming.enums.EventWorkerCapacity.UNOBSERVED;
         metadataFactory.registerTask(org.pangrova.parser.api.ast.statement.stream.CreateStreamStatement.class,
                 (stmt, ctx) -> new org.pangrova.coordinator.query.execution.dispatch.task.stream.CreateStreamTask(
                         stream.apply(ctx)).execute(stmt, ctx));
@@ -699,28 +689,6 @@ final class QueryExecutionBootstrap {
                 (stmt, ctx) -> new org.pangrova.coordinator.query.execution.dispatch.task.stream.DescribeStreamTask(
                         stream.apply(ctx), capacity).execute(stmt, ctx));
     }
-
-    private void registerDynamicTableTasks(
-            org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory, CtasTask ctas) {
-        org.pangrova.coordinator.materialization.MaterializationKernelFactory kernels =
-                org.pangrova.server.coordinator.assembly.materialization.MaterializationDdlRegistrar.register(
-                        factory,
-                        metadataBootstrap.materializationRepository(),
-                        metadataBootstrap.materializationCatalog(),
-                        metadataBootstrap.catalogRegistry(),
-                        Objects.requireNonNull(coordinationService,
-                                "Materialization execution authority"),
-                        ctas,
-                        this::compiler,
-                        metadataDataSource,
-                        accessControl);
-        this.materializationKernels = kernels;
-    }
-
-    org.pangrova.coordinator.materialization.MaterializationKernelFactory materializationKernels() {
-        return materializationKernels;
-    }
-
 
     SqlCompiler compiler() {
         return compiler;
@@ -859,6 +827,8 @@ final class QueryExecutionBootstrap {
 
     private void registerMetaGovernanceTasks() {
         if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
+            new MetaMaterializations(authority, metaCatalogProjection, metaSecrets, sourceObjects)
+                    .register(metadataFactory);
             new MetaIndexDeclarations(authority, metaCatalogProjection, metaSecrets).register(metadataFactory);
             new MetaColumnTags(authority, metaCatalogProjection, metaSecrets).register(metadataFactory);
             MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection,

@@ -69,6 +69,7 @@ message ReadWorkerExecutionAuthorityRequest {
   bytes quality_read_approval = 16;
   // Signed single-task managed INSERT. Exclusive with all read proofs.
   bytes iceberg_write_approval = 17;
+  bytes paimon_write_approval = 18;
   // Exact active external Lance registration and original OSS read. Exclusive with every other approval.
   bytes external_lance_read_approval = 19;
   // Includes the immutable model digest and the original SQL admission.
@@ -107,6 +108,7 @@ message WorkerExecutionAuthorityObservation {
   bytes external_lance_read_approval_sha256 = 21;
   IcebergWriteHead iceberg_write_head = 20;
   bytes embedding_approval_sha256 = 22;
+  bytes paimon_write_approval_sha256 = 23;
 }
 
 message ReadWorkerExecutionAuthorityResponse {

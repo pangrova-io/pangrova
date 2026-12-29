@@ -36,6 +36,7 @@ public final class SubmitTaskRequest {
     public static final ByteString EMBEDDING_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'E', 'M', 'B'});
     public static final ByteString QUALITY_READ_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'Q', 'U', 'A'});
     public static final ByteString ICEBERG_WRITE_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'W', 'R'});
+    public static final ByteString PAIMON_WRITE_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'P', 'W', 'R'});
     private static final int SHA256_BYTES = 32;
     public static final int MAX_READ_APPROVAL_BYTES = 3072;
     public static final int MAX_WRITE_APPROVAL_BYTES = 3072;
@@ -77,30 +78,17 @@ public final class SubmitTaskRequest {
             throw new IllegalArgumentException("Unexpected fields in task submission");
         }
         var approval = envelope.getTableFreeApproval();
-        var iceberg = envelope.getIcebergReadApproval();
-        var quality = envelope.getQualityReadApproval();
-        var write = envelope.getIcebergWriteApproval();
-        var embedding = envelope.getEmbeddingApproval();
-        var external = envelope.getExternalLanceReadApproval();
-        if (approval.startsWith(EMBEDDING_PREFIX)
-                || !embedding.isEmpty() && (!approval.isEmpty() || !iceberg.isEmpty() || !quality.isEmpty()
-                        || !write.isEmpty() || !external.isEmpty() || !embedding.startsWith(EMBEDDING_PREFIX))
+        if (approval.startsWith(EMBEDDING_PREFIX) || approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)
                 || approval.startsWith(ICEBERG_READ_PREFIX) || approval.startsWith(QUALITY_READ_PREFIX)
-                || approval.startsWith(ICEBERG_WRITE_PREFIX) || approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)
-                || !external.isEmpty() && (!approval.isEmpty() || !iceberg.isEmpty() || !quality.isEmpty()
-                        || !write.isEmpty() || !external.startsWith(EXTERNAL_LANCE_READ_PREFIX))
-                || !write.isEmpty() && (!approval.isEmpty() || !iceberg.isEmpty() || !quality.isEmpty()
-                        || !write.startsWith(ICEBERG_WRITE_PREFIX))
-                || !quality.isEmpty() && (!approval.isEmpty() || !iceberg.isEmpty()
-                        || !quality.startsWith(QUALITY_READ_PREFIX))
-                || !iceberg.isEmpty() && (!approval.isEmpty() || !iceberg.startsWith(ICEBERG_READ_PREFIX))) {
+                || approval.startsWith(ICEBERG_WRITE_PREFIX) || approval.startsWith(PAIMON_WRITE_PREFIX)) {
             throw new IllegalArgumentException("Conflicting task admission purposes");
         }
-        if (!embedding.isEmpty()) approval = embedding;
-        if (!iceberg.isEmpty()) approval = iceberg;
-        if (!quality.isEmpty()) approval = quality;
-        if (!write.isEmpty()) approval = write;
-        if (!external.isEmpty()) approval = external;
+        approval = exclusive(approval, envelope.getIcebergReadApproval(), ICEBERG_READ_PREFIX);
+        approval = exclusive(approval, envelope.getQualityReadApproval(), QUALITY_READ_PREFIX);
+        approval = exclusive(approval, envelope.getIcebergWriteApproval(), ICEBERG_WRITE_PREFIX);
+        approval = exclusive(approval, envelope.getPaimonWriteApproval(), PAIMON_WRITE_PREFIX);
+        approval = exclusive(approval, envelope.getExternalLanceReadApproval(), EXTERNAL_LANCE_READ_PREFIX);
+        approval = exclusive(approval, envelope.getEmbeddingApproval(), EMBEDDING_PREFIX);
         if (!approval.isEmpty()) {
             if (!envelope.hasTask()) throw new IllegalArgumentException("Approval requires an ordinary task");
             requireApprovalPurpose(envelope.getTask(), approval);
@@ -110,6 +98,14 @@ public final class SubmitTaskRequest {
             case COPY -> decodeCopy(envelope.getCopy());
             case PAYLOAD_NOT_SET -> throw new IllegalArgumentException("Task submission payload is required");
         };
+    }
+
+    private static ByteString exclusive(ByteString current, ByteString evidence, ByteString prefix) {
+        if (evidence.isEmpty()) return current;
+        if (!current.isEmpty() || !evidence.startsWith(prefix)) {
+            throw new IllegalArgumentException("Conflicting task admission purposes");
+        }
+        return evidence;
     }
 
     private static SubmitTaskRequest decodeCopy(CopyTaskSubmission copy) throws InvalidProtocolBufferException {
@@ -172,10 +168,10 @@ public final class SubmitTaskRequest {
     }
 
     private static void requireApprovalPurpose(TaskRequest task, ByteString approval) {
-        if (approval.startsWith(ICEBERG_WRITE_PREFIX)) {
+        if (approval.startsWith(ICEBERG_WRITE_PREFIX) || approval.startsWith(PAIMON_WRITE_PREFIX)) {
             if (approval.size() > MAX_WRITE_APPROVAL_BYTES
                     || task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE) {
-                throw new IllegalArgumentException("Invalid Iceberg write approval");
+                throw new IllegalArgumentException("Invalid task write approval");
             }
             return;
         }
@@ -201,6 +197,8 @@ public final class SubmitTaskRequest {
             requireApprovalPurpose(taskRequest, approval);
             if (approval.startsWith(ICEBERG_WRITE_PREFIX)) {
                 envelope.setIcebergWriteApproval(approval);
+            } else if (approval.startsWith(PAIMON_WRITE_PREFIX)) {
+                envelope.setPaimonWriteApproval(approval);
             } else if (approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)) {
                 envelope.setExternalLanceReadApproval(approval);
             } else if (approval.startsWith(ICEBERG_READ_PREFIX)) {

@@ -74,7 +74,8 @@ public final class StreamDefinitionClient extends SourceObjectTransfer<StreamDef
 
     public record Definition(String name, UUID checkpoint, long epoch, boolean suspended, Table table,
                              ExactObjectRevision original, String digest, Instant created, Instant updated,
-                             Optional<org.pangrova.protocol.meta.v1.StreamEnrollment> enrollment) {}
+                             Optional<org.pangrova.protocol.meta.v1.StreamEnrollment> enrollment,
+                             Optional<org.pangrova.protocol.meta.v1.StreamCommitProgress> progress) {}
 
     public StreamCheckpointClient checkpoints() {
         return new StreamCheckpointClient(channel, route);
@@ -242,7 +243,8 @@ public final class StreamDefinitionClient extends SourceObjectTransfer<StreamDef
             rows.add(new Definition(row.getName(), checkpoint, row.getEpoch(), row.getSuspended(), table,
                     original.revision(), original.contentSha256(), created, updated,
                     StreamCheckpointClient.enrollment(name.isPresent(),
-                            row.hasEnrollment() ? row.getEnrollment() : null)));
+                            row.hasEnrollment() ? row.getEnrollment() : null),
+                    StreamCheckpointClient.progress(row, page.getApplied().getIndex())));
         }
         return List.copyOf(rows);
     }

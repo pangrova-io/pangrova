@@ -367,6 +367,29 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
                 Optional.empty(), java.util.OptionalLong.empty(), end, MetaCallDeadline.start(end, LIMIT));
         assertTrue(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl, acl::toString);
         var verified = (SourceCatalogAuthorityClient.VerifiedCatalogAcl) acl;
+        if (org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.MATERIALIZATION) {
+            var target = new org.pangrova.metastore.client.MaterializationAuthorityClient.Scope(
+                    "tenant-a", "lake-owner", verified.observation().authorizationRevision(), 0);
+            verified.requireLive();
+            var client = coordinator.materializationAuthority(source);
+            var result = client.publications(target, end, MetaCallDeadline.start(end, LIMIT));
+            var seen = org.junit.jupiter.api.Assertions.assertInstanceOf(
+                    org.pangrova.metastore.client.MaterializationAuthorityClient.Observation.class, result);
+            assertTrue(seen.heads().isEmpty());
+            assertEquals(1, seen.declarations().size());
+            var current = seen.declarations().get(0);
+            assertEquals("order_projection", current.name().table());
+            assertEquals(1L, current.epoch());
+            assertTrue(current.suspended());
+            assertEquals(metadata.uuid(), current.sources().get(0).tableUuid().toString());
+            revokeReader.run();
+            end = MetaCallDeadline.absoluteAfter(LIMIT);
+            assertEquals(new org.pangrova.metastore.client.MaterializationAuthorityClient.Unavailable(
+                    org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason.PERMISSION_DENIED),
+                    client.publications(target, end, MetaCallDeadline.start(end, LIMIT)));
+            System.out.println("PASS materialization ownership and enrollment revocation, no published generation");
+            return;
+        }
         if (org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.INDEX) {
             var target = new IndexAuthorityClient.Scope("tenant-a", "lake-owner",
                     verified.observation().authorizationRevision(), "lake", "iceberg-inc", 1, "sales", "orders");

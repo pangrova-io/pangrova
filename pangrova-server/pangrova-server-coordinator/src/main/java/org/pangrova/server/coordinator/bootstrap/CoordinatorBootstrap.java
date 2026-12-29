@@ -904,7 +904,10 @@ public final class CoordinatorBootstrap {
         processStore.claimAuthority("coordinator-statement");
         processStore.claimAuthority("coordinator-meta-membership");
         metaExecutionAnchors = new MetaExecutionAnchorStore(this::metaAuthority,
-                CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS, processStore.identity());
+                CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS, processStore.identity(), id -> {
+                    var manager = getQueryManager();
+                    return manager == null ? null : manager.getStateMachine(id);
+                });
         executionAuthority = new org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority(
                 metaExecutionAnchors, config.coordinatorId(), processStore.identity().incarnationId(),
                 EXECUTION_OWNER_LEASE_TTL);

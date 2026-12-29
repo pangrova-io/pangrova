@@ -152,6 +152,10 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         if (!CanonicalTaskAdmissionSeals.create(task).equals(seal)) {
             throw new SecurityException("Changed managed INSERT task");
         }
+        if ("paimon".equals(task.getExecutionOptions().getWrite().getOutputBinding()
+                .getConnector().getCatalog().getConnectorProvider())) {
+            return paimon(state, task, event);
+        }
         var selected = MetaManagedInsert.requireOriginal(writes, event.queryId());
         var grant = task.getResourceGrant();
         if (grant.getSpillBytes() <= 0 || grant.getObjectStoreWriteBytes() <= 0
@@ -167,13 +171,47 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                 selected.writeOutputSha256(), selected.authorizationSha256()), ReadTaskWindow.Source.icebergInsert());
     }
 
+    private Selection paimon(QueryStateMachine state, TaskRequest task, QueryStateEvent event) {
+        var grant = task.getResourceGrant();
+        if (grant.getSpillBytes() <= 0 || grant.getObjectStoreWriteBytes() <= 0) {
+            throw new SecurityException("Paimon INSERT requires a bounded spool and storage grant");
+        }
+        var query = event.queryId();
+        var pending = writes.peekWriteState(query);
+        if (pending == null || !(writes.managedApproval(query, pending) instanceof MetaPaimonInsert.Selected selected)
+                || selected.admission() != writes.requireAdmission(query, pending)
+                || !pending.authorizationReceipt().equals(selected.receipt())
+                || !"INSERT".equals(pending.allocationIntent().sqlWriteMode())
+                || pending.copyFile() != null || pending.cdcSource() != null) {
+            throw new SecurityException("Missing original Paimon INSERT");
+        }
+        var admission = selected.admission();
+        var row = selected.parent();
+        var binding = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission);
+        var commitment = state.journalAcceptanceSha256(event);
+        requireInsertAcceptance(event, state.journalGrant(), binding, row.tenant(), row.actor(),
+                admission.scopedRequestFingerprint(), commitment);
+        selected.requireCurrent().allocation(task);
+        var scope = org.pangrova.coordinator.query.task.write.ManagedInsertAuthority
+                .authorizationSha256(selected.receipt());
+        return new Selection(commitment, ReadTaskApproval.paimonInsert(row, task,
+                Sha256Digests.sha256Hex(pending.writeOutputBinding()), scope), ReadTaskWindow.Source.paimonInsert());
+    }
+
     static void requireInsertAcceptance(QueryStateEvent event, ExecutionAnchor grant,
             MetaQueryJournalPublisher.InitialQueryEvent binding, IcebergInputReader.Target target,
             String scopedFingerprint, String commitment) {
+        requireInsertAcceptance(event, grant, binding, target.tenant(), target.principal(), scopedFingerprint,
+                commitment);
+    }
+
+    private static void requireInsertAcceptance(QueryStateEvent event, ExecutionAnchor grant,
+            MetaQueryJournalPublisher.InitialQueryEvent binding, String tenant, String principal,
+            String scopedFingerprint, String commitment) {
         if (event.acceptance() == null || !event.acceptance().requestFingerprint().equals(scopedFingerprint)
-                || !event.acceptance().principal().equals(target.principal())
-                || !binding.subject().tenant().equals(target.tenant())
-                || !binding.subject().principal().equals(target.principal())
+                || !event.acceptance().principal().equals(principal)
+                || !binding.subject().tenant().equals(tenant)
+                || !binding.subject().principal().equals(principal)
                 || !binding.owner().anchor().equals(grant) || !grant.executionId().equals(event.queryId())
                 || !binding.eventId().equals(event.context().eventId())
                 || binding.timestampMillis() != event.context().timestampMs()

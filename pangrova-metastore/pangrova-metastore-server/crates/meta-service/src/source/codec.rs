@@ -312,6 +312,14 @@ pub(super) fn receipt(
             dropped: Some(o.dropped),
         }),
         SourceOutcome::StreamCheckpoint(d) => O::StreamCheckpointSha256(d.to_vec()),
+        SourceOutcome::Materialization(o) => {
+            O::Materialization(wire::SourceMaterializationOutcome {
+                action: u32::from(o.action),
+                incarnation: o.checkpoint.to_vec(),
+                epoch: Some(o.epoch),
+                start_sha256: o.start.map(|s| s.to_vec()).unwrap_or_default(),
+            })
+        }
         SourceOutcome::Stream(o) => O::Stream(wire::SourceStreamOutcome {
             action: u32::from(o.action),
             checkpoint: o.checkpoint.to_vec(),

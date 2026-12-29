@@ -16,7 +16,21 @@ public record CdcSourceCommitIdentity(
         List<OffsetRange> ranges,
         Optional<CdcCommitEventTimeEvidence> eventTimeEvidence,
         Optional<CdcWatermarkPolicy> watermarkPolicy,
-        Optional<CdcSourceIncarnation> physicalSource) {
+        Optional<CdcSourceIncarnation> physicalSource,
+        Optional<PublicationFence> fence) {
+
+    /** An observation can precede publication. Only a fenced original is admissible to the Meta catalog. */
+    public CdcSourceCommitIdentity(String streamId, String sourceEpoch, List<OffsetRange> ranges,
+            Optional<CdcCommitEventTimeEvidence> eventTimeEvidence, Optional<CdcWatermarkPolicy> watermarkPolicy,
+            Optional<CdcSourceIncarnation> physicalSource) {
+        this(streamId, sourceEpoch, ranges, eventTimeEvidence, watermarkPolicy, physicalSource, Optional.empty());
+    }
+
+    public record PublicationFence(long streamEpoch, long maintenanceTerm) {
+        public PublicationFence {
+            if (streamEpoch < 0 || maintenanceTerm <= 0) throw new IllegalArgumentException("Invalid CDC fence");
+        }
+    }
 
     public CdcSourceCommitIdentity {
         if (streamId == null || streamId.isBlank()) {
@@ -47,6 +61,15 @@ public record CdcSourceCommitIdentity(
             throw new IllegalArgumentException("CDC event-time evidence differs from admitted range membership");
         }
         requirePolicyRanges(ranges, eventTimeEvidence, watermarkPolicy);
+        requirePhysicalSource(fence, physicalSource, eventTimeEvidence, watermarkPolicy);
+    }
+
+    private static void requirePhysicalSource(Optional<PublicationFence> fence,
+            Optional<CdcSourceIncarnation> physicalSource, Optional<CdcCommitEventTimeEvidence> eventTimeEvidence,
+            Optional<CdcWatermarkPolicy> watermarkPolicy) {
+        if (Objects.requireNonNull(fence).isPresent() && (physicalSource.isEmpty() || eventTimeEvidence.isEmpty())) {
+            throw new IllegalArgumentException("CDC publication requires an exact staged source");
+        }
         Objects.requireNonNull(physicalSource, "physicalSource");
         if (physicalSource.isPresent() && watermarkPolicy.filter(policy ->
                 !policy.inventory().physicalSource().equals(physicalSource.orElseThrow())).isPresent()) {

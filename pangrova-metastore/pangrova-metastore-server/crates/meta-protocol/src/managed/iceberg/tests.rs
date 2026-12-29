@@ -720,6 +720,7 @@ fn guarded_commit_carries_a_single_unambiguous_target_and_proof() {
     use crate::source::{publication::DdlExecutionOwner, quality::WriteQualityProof};
     let (mut intent, outcome) = catalog_case(5);
     let evidence = IcebergWritePermit {
+        stream: None,
         owner: DdlExecutionOwner {
             execution_id: "run".into(),
             owner_id: "coordinator".into(),

@@ -1,6 +1,9 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
@@ -71,15 +74,44 @@ class MetaWriteFrameTest {
                 entry.commitFingerprint(), Optional.empty());
     }
 
+    @Test
+    void cdcRedoRetainsPhysicalIntervalsAndTheExactOriginalTerm() throws IOException {
+        var interval = new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 5);
+        var row = new CdcCommitEventTimeEvidence.RangeEvidence(interval, 3, 1, 2, 0,
+                Optional.of(Instant.ofEpochSecond(10)), Optional.of(Instant.ofEpochSecond(15, 123)));
+        var source = new CdcSourceCommitIdentity("orders", "stream:01234567-89ab-cdef-0123-456789abcdef",
+                List.of(interval), Optional.of(new CdcCommitEventTimeEvidence("debezium", List.of(row))),
+                Optional.empty(), Optional.of(new CdcSourceIncarnation("kafka", "cluster/topic")),
+                Optional.of(new CdcSourceCommitIdentity.PublicationFence(4, 9)));
+        var entry = original(source);
+        var event = event(entry, 3);
+        var recovered = MetaWriteFrame.readRedo(event, MetaWriteFrame.redo(event, entry));
+        assertThat(recovered.cdcSource()).isEqualTo(source);
+        var proof = MetaWriteJournal.evidence(recovered).orElseThrow();
+        assertThat(recovered.commitFingerprint()).isEqualTo(
+                "fe6dcfbce02bc8f2366ead89aec245c97913151a3fce2495fdcc81b72b2e4663");
+        assertThat(proof.streamEpoch()).isEqualTo(4);
+        assertThat(proof.maintenanceTerm()).isEqualTo(9);
+        assertThat(recovered.commitFingerprint()).isEqualTo(entry.commitFingerprint());
+        var moved = new CdcSourceCommitIdentity(source.streamId(), source.sourceEpoch(), source.ranges(),
+                source.eventTimeEvidence(), source.watermarkPolicy(), source.physicalSource(),
+                Optional.of(new CdcSourceCommitIdentity.PublicationFence(4, 10)));
+        assertThat(original(moved).commitFingerprint()).isNotEqualTo(entry.commitFingerprint());
+    }
+
     private static WriteCommitEntry original() {
+        return original(null);
+    }
+
+    private static WriteCommitEntry original(CdcSourceCommitIdentity source) {
         byte[] binding = {2};
         var receipt = new WriteAuthorizationReceipt(new byte[]{1}, new WriteDeclarationSnapshot(
                 new QualifiedTableName("lake", "sales", "orders"), "01".repeat(32), "02".repeat(32), false));
         var fragments = List.of(new byte[]{3}, new byte[]{4, 5});
         var key = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent("run", "tenant-a", "lake",
-                "sales.orders", "APPEND", 10L, binding, "alice", receipt, null), fragments);
+                "sales.orders", "APPEND", 10L, binding, "alice", receipt, null, source), fragments);
         return new WriteCommitEntry("run", "lake", "sales.orders", WriteCommitState.PENDING, 1L,
                 fragments, "APPEND", key, "tenant-a", "alice", receipt, 10L, binding, key,
-                "coordinator", "process", 3L, null, null, null);
+                "coordinator", "process", 3L, null, null, source);
     }
 }

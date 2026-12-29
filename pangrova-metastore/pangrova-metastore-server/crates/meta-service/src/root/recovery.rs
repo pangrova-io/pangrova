@@ -454,7 +454,7 @@ fn decode(w: wire::RootRecoveryMutationRequest) -> Result<RootRecoveryControlReq
                             provider,
                             scope_sha256: hash(frame.provider_scope_sha256, "source frame scope")?,
                             key_prefix: frame.exact_key_prefix,
-                            purpose_mask: u8::try_from(required(
+                            purpose_mask: u16::try_from(required(
                                 frame.purpose_mask,
                                 "source frame purposes",
                             )?)

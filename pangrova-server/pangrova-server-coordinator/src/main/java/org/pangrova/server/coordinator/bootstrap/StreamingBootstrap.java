@@ -2,7 +2,6 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.coordinator.streaming.enums.EventWorkerCapacity;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.StreamOffsetStore;
 import org.pangrova.streaming.api.checkpoint.StreamStateStore;
@@ -15,7 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-/** Binds stream DDL and transfers maintenance leadership to the supervised CDC runtime. */
+/** Source, conversion and checkpoint dependencies for journaled CDC execution. */
 final class StreamingBootstrap {
     private final StreamDdlExecutor ddlExecutor;
     private final StreamStateStore stateStore;
@@ -23,8 +22,6 @@ final class StreamingBootstrap {
     private final CdcSourceRegistry sources;
     private final CdcRecordConverterRegistry converters;
     private final CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget;
-    private volatile JournaledCdcRuntime journaledRuntime;
-    private boolean leaderActive;
 
     StreamingBootstrap(StreamStateStore states, StreamOffsetStore offsets,
             CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget) {
@@ -36,22 +33,6 @@ final class StreamingBootstrap {
         converters = CdcRecordConverterRegistry.discover(loader);
         ddlExecutor = new StreamDdlExecutor(new StreamDdlContext(
                 stateStore, converters, sources));
-    }
-
-    synchronized void onLeaderElected() {
-        leaderActive = true;
-        if (journaledRuntime != null) journaledRuntime.setActive(true);
-    }
-
-    synchronized void onLeadershipLost() {
-        leaderActive = false;
-        if (journaledRuntime != null) journaledRuntime.setActive(false);
-    }
-
-    synchronized void attachJournaledRuntime(JournaledCdcRuntime runtime) {
-        journaledRuntime = runtime;
-        runtime.start();
-        runtime.setActive(leaderActive);
     }
 
     CoordinatorBootstrapConfig.RealtimeEventIoBudget eventIoBudget() { return eventIoBudget; }
@@ -70,11 +51,6 @@ final class StreamingBootstrap {
         }
         QualifiedTableName ref = QualifiedTableName.resolve(List.of(state.targetTable().split("\\.")));
         return new StreamConnectorSession(ref.catalog(), ref.schema(), state.tenantId(), state.creatorIdentity());
-    }
-
-    EventWorkerCapacity eventWorkerCapacity(String tenantId) {
-        var runtime = journaledRuntime;
-        return runtime == null ? EventWorkerCapacity.UNOBSERVED : runtime.eventWorkerCapacity(tenantId);
     }
 
     StreamDdlExecutor getDdlExecutor() {

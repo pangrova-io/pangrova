@@ -13,12 +13,16 @@ pub(super) enum Issued {
     Iceberg(u64),
     ExternalLance(u64),
     Insert(u64),
+    Paimon(u64),
     Quality(u64, meta_protocol::task::window::QualityReadStage),
 }
 impl Issued {
     pub(super) fn new(revision: u64, approval: &ReadTaskApproval) -> Self {
         if approval.embedding.is_some() {
             return Self::Embedding(revision);
+        }
+        if approval.paimon.is_some() {
+            return Self::Paimon(revision);
         }
         if approval.insert.is_some() {
             return Self::Insert(revision);
@@ -38,6 +42,7 @@ impl Issued {
         match self {
             Self::Embedding(r) => (r, b"embedding-output/v1"),
             Self::TableFree(r) => (r, b"table-free-output/v1"),
+            Self::Paimon(r) => (r, b"paimon-insert-output/v1"),
             Self::Insert(r) => (r, b"iceberg-insert-output/v1"),
             Self::ExternalLance(r) => (r, b"external-lance-read-output/v1"),
             Self::Iceberg(r) => (r, b"iceberg-read-output/v1"),
@@ -82,11 +87,12 @@ pub(super) fn select(
     anchor: &AnchorState,
     route: &MetaScopeRoute,
     intent: &WorkerExecutionProofIntent,
-    worker_sha256: [u8; 32],
+    participant: ([u8; 32], &meta_protocol::worker::WorkerEndpoint),
     issued: Issued,
     now: InstantValue,
 ) -> io::Result<Option<Dispatch>> {
-    let sink = if matches!(issued, Issued::Insert(_)) {
+    let (worker_sha256, endpoint) = participant;
+    let sink = if matches!(issued, Issued::Insert(_) | Issued::Paimon(_)) {
         TaskWindowSinkContract::ExternalWrites
     } else {
         TaskWindowSinkContract::PureIdempotent
@@ -155,6 +161,7 @@ pub(super) fn select(
         || slot.roster_entry_sha256 != intent.attempt_sha256
         || attempt.state != TaskWindowAttemptState::Dispatched
         || attempt.attempt_id != intent.attempt_sha256[..16]
+        || dispatch.worker.as_ref() != Some(endpoint)
         || dispatch.worker_incarnation_sha256 != worker_sha256
         || dispatch.request_checksum != intent.request_sha256
     {

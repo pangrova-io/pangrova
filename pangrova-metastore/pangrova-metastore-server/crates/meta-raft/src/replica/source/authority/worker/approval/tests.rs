@@ -228,3 +228,123 @@ fn java_external_registration_approval_pins_attempt_inventory_and_policy() {
     signed.raw[..4].copy_from_slice(SignedReadTaskApproval::ICEBERG);
     assert!(signed.verify(&intent, &provider).is_none());
 }
+
+#[test]
+fn first_append_cannot_borrow_another_approval_or_an_incomplete_parent() {
+    let mut signed = signed().remove(0);
+    let intent = task();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut prefix = vec![1; 64];
+    prefix.extend(3u64.to_be_bytes());
+    let push = |buf: &mut Vec<u8>, value: &[u8]| {
+        buf.extend((value.len() as u32).to_be_bytes());
+        buf.extend(value);
+    };
+    push(&mut prefix, b"catalog");
+    push(&mut prefix, b"incarnation");
+    prefix.extend(4u64.to_be_bytes());
+    push(&mut prefix, b"schema");
+    push(&mut prefix, b"table");
+    prefix.extend([1; 16]);
+    let at = prefix.len();
+    prefix.extend(0u64.to_be_bytes());
+    prefix.extend([2; 128]);
+    let mut raw = prefix.as_slice();
+    let target = super::paimon_selection(&mut raw).unwrap();
+    assert!(raw.is_empty());
+    assert_eq!(target.catalog, "catalog");
+    assert_eq!(target.schema_id, 0);
+    for n in 0..prefix.len() {
+        assert!(super::paimon_selection(&mut &prefix[..n]).is_none());
+    }
+    let mut changed = prefix.clone();
+    changed[at + 7] = 2;
+    assert!(super::paimon_selection(&mut changed.as_slice()).is_none());
+    prefix[at + 7] = 1;
+    assert_eq!(
+        super::paimon_selection(&mut prefix.as_slice())
+            .unwrap()
+            .schema_id,
+        1
+    );
+    signed.raw = [
+        b"\xffPWR".as_slice(),
+        prefix.as_slice(),
+        signed.raw.as_slice(),
+    ]
+    .concat();
+    assert!(signed.is_paimon());
+    assert!(signed.verify(&intent, &provider).is_none());
+}
+
+// Java 17 signed an SDK-planned schema-zero INSERT. Only public evidence is retained.
+#[test]
+fn java_paimon_first_insert_binds_the_original_task_and_sdk_output() {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut lines = include_str!("paimon.hex").lines().map(decode);
+    let route = lines.next().unwrap();
+    let attempt = lines.next().unwrap();
+    let intent = WorkerExecutionProofIntent {
+        execution: "query".into(),
+        task_id: "paimon-issued".into(),
+        owner_id: "coordinator".into(),
+        owner_incarnation: "test".into(),
+        fencing_token: 1,
+        original_control_epoch: 1,
+        attempt_sha256: Sha256::digest(&attempt).into(),
+        canonical_attempt_body: attempt,
+        request_sha256: lines.next().unwrap().try_into().unwrap(),
+        seal_sha256: lines.next().unwrap().try_into().unwrap(),
+    };
+    let uuid: [u8; 16] = lines.next().unwrap().try_into().unwrap();
+    let mut next_hash = || -> [u8; 32] { lines.next().unwrap().try_into().unwrap() };
+    let declaration = next_hash();
+    let schema = next_hash();
+    let output = next_hash();
+    let authorization = next_hash();
+    let acceptance = next_hash();
+    let approval = next_hash();
+    let mut signed = SignedReadTaskApproval {
+        canonical_root_route: route,
+        raw: lines.next().unwrap(),
+    };
+    assert!(lines.next().is_none());
+    assert_eq!(approval, <[u8; 32]>::from(Sha256::digest(&signed.raw)));
+    let selected = signed.verify(&intent, &provider).unwrap();
+    assert_eq!(selected.tenant, "tenant");
+    assert_eq!(selected.principal, "writer");
+    assert_eq!(selected.worker_id, "worker");
+    assert_eq!(selected.acceptance_sha256, acceptance);
+    assert_eq!(selected.coordinator_enrollment_revision, 1);
+    assert!(selected.iceberg.is_none() && selected.insert.is_none());
+    let target = selected.paimon.unwrap();
+    assert_eq!(target.catalog, "lake");
+    assert_eq!(target.catalog_revision, 1);
+    assert_eq!(target.schema, "db");
+    assert_eq!(target.table, "events");
+    assert_eq!(target.uuid, uuid);
+    assert_eq!(target.schema_id, 0);
+    assert_eq!(target.authorization_revision, 1);
+    assert_eq!(target.declaration_sha256, declaration);
+    assert_eq!(target.schema_sha256, schema);
+    assert_eq!(target.output_sha256, output);
+    assert_eq!(target.authorization_sha256, authorization);
+
+    let mut changed = intent.clone();
+    changed.task_id.push('2');
+    assert!(signed.verify(&changed, &provider).is_none());
+    let mut changed = intent.clone();
+    changed.request_sha256[0] ^= 1;
+    assert!(signed.verify(&changed, &provider).is_none());
+    let mut changed = intent.clone();
+    changed.seal_sha256[0] ^= 1;
+    assert!(signed.verify(&changed, &provider).is_none());
+    for value in [declaration, schema, output, authorization, acceptance] {
+        let pos = signed.raw.windows(32).position(|b| b == value).unwrap();
+        signed.raw[pos] ^= 1;
+        assert!(signed.verify(&intent, &provider).is_none());
+        signed.raw[pos] ^= 1;
+    }
+    signed.raw[..4].copy_from_slice(b"\xffIWR");
+    assert!(signed.verify(&intent, &provider).is_none());
+}

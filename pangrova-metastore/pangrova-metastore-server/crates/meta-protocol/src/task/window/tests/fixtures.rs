@@ -128,6 +128,7 @@ pub(super) fn dispatched(mut value: TaskWindowAttempt) -> TaskWindowAttempt {
     let task_id = "task-0";
     value.state = TaskWindowAttemptState::Dispatched;
     value.dispatch = Some(TaskWindowDispatch {
+        worker: None,
         worker_incarnation_sha256: [7; 32],
         task_id: task_id.into(),
         plan_roster_sha256: [1; 32],

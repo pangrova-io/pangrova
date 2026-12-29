@@ -6,6 +6,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.MaterializationDeclaration;
 import org.pangrova.protocol.meta.v1.MaterializationDirectory;
 import org.pangrova.protocol.meta.v1.MaterializationHead;
 import org.pangrova.protocol.meta.v1.MaterializationSourceTable;
@@ -13,6 +14,7 @@ import org.pangrova.protocol.meta.v1.MaterializationSourceTable;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -47,6 +49,42 @@ final class MaterializationAuthorityClientTest {
         malformed(directory(original).toBuilder().addRows(original.toBuilder().setGenerationId(id(3, 4))).build());
         malformed(directory(original).toBuilder().addRows(original.toBuilder().setName("a")
                 .setGenerationId(id(3, 4))).build());
+    }
+
+    @Test
+    void declarationCannotShadowAPublishedNameOrInventStatusAcrossCuts() throws Exception {
+        var published = head();
+        var message = MaterializationDeclaration.newBuilder()
+                .setCatalog(published.getCatalog()).setCatalogIncarnation(published.getCatalogIncarnation())
+                .setCatalogRevision(2).setSchema(published.getSchema()).setName(published.getName())
+                .setIncarnation(id(7, 9)).setEpoch(1).setDynamicTable(true).setSuspended(true)
+                .setCreatedAt(published.getPublishedAt()).setUpdatedAt(published.getPublishedAt())
+                .setCanonicalDefinitionRef(published.getCanonicalPublicationRef())
+                .addAllSources(published.getSourcesList()).build();
+        var directory = MaterializationDirectory.newBuilder().setPublicationRevision(5)
+                .addDeclarations(message).build();
+        var rows = MaterializationAuthorityClient.declarations(directory, NOW, List.of());
+        assertEquals(1, rows.size());
+        assertEquals(new UUID(7, 9), rows.get(0).incarnation());
+        assertEquals(new UUID(2, 3), rows.get(0).sources().get(0).tableUuid());
+        assertEquals("exact-version", rows.get(0).original().versionId());
+        assertThrows(UnsupportedOperationException.class, rows::clear);
+        var heads = MaterializationAuthorityClient.decode(directory(published), NOW);
+        assertThrows(IllegalArgumentException.class,
+                () -> MaterializationAuthorityClient.declarations(directory, NOW, heads));
+        for (var rejected : List.of(
+                directory.toBuilder().setPublicationRevision(0),
+                directory.toBuilder().addDeclarations(message.toBuilder().setName("z")),
+                directory.toBuilder().setDeclarations(0, message.toBuilder().clearEpoch()),
+                directory.toBuilder().setDeclarations(0, message.toBuilder().clearSuspended()),
+                directory.toBuilder().setDeclarations(0, message.toBuilder().clearDynamicTable()),
+                directory.toBuilder().setDeclarations(0, message.toBuilder().setCatalogRevision(0)),
+                directory.toBuilder().setDeclarations(0, message.toBuilder().clearSources()),
+                directory.toBuilder().setDeclarations(0, message.toBuilder()
+                        .setUpdatedAt(MetaWireCodec.encodeInstant(NOW.plusSeconds(1)))))) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> MaterializationAuthorityClient.declarations(rejected.build(), NOW, List.of()));
+        }
     }
 
     private static void malformed(MaterializationDirectory reply) {

@@ -36,6 +36,12 @@ impl SignedReadTaskApproval {
         self.raw.starts_with(Self::EMBEDDING)
     }
 
+    const PAIMON: &[u8] = b"\xffPWR";
+
+    pub fn is_paimon(&self) -> bool {
+        self.raw.starts_with(Self::PAIMON)
+    }
+
     pub fn is_insert(&self) -> bool {
         self.raw.starts_with(Self::INSERT)
     }
@@ -69,7 +75,12 @@ impl SignedReadTaskApproval {
         };
         let mut insert = None;
         let mut external_lance = None;
-        let (iceberg, quality) = if self.is_insert() {
+        let mut paimon = None;
+        let (iceberg, quality) = if self.is_paimon() {
+            input = input.strip_prefix(Self::PAIMON)?;
+            paimon = Some(Box::new(paimon_selection(&mut input)?));
+            (None, None)
+        } else if self.is_insert() {
             input = input.strip_prefix(Self::INSERT)?;
             let target = iceberg_selection(&mut input)?;
             insert = Some([digest(&mut input)?, digest(&mut input)?]);
@@ -123,6 +134,8 @@ impl SignedReadTaskApproval {
         let prefix = self.raw.get(..self.raw.len().checked_sub(input.len())?)?;
         let mut message = if embedding.is_some() {
             b"pangrova.embedding-task.v1\0".to_vec()
+        } else if paimon.is_some() {
+            b"pangrova.paimon-write-task.v1\0".to_vec()
         } else if insert.is_some() {
             b"pangrova.iceberg-write-task.v1\0".to_vec()
         } else if quality.is_some() {
@@ -161,6 +174,7 @@ impl SignedReadTaskApproval {
             external_lance,
             embedding,
             iceberg,
+            paimon,
             insert,
             quality,
             tenant,
@@ -219,6 +233,29 @@ fn quality_selection(
             None
         },
     })
+}
+
+fn paimon_selection(
+    input: &mut &[u8],
+) -> Option<meta_protocol::source::paimon::PaimonAppendTarget> {
+    // Worker independently checks the plan and the exact output handle against the same canonical seal.
+    digest(input)?;
+    digest(input)?;
+    let target = meta_protocol::source::paimon::PaimonAppendTarget {
+        authorization_revision: number(input)?,
+        catalog: text(input)?,
+        incarnation: text(input)?,
+        catalog_revision: number(input)?,
+        schema: text(input)?,
+        table: text(input)?,
+        uuid: input.split_off(..16)?.try_into().ok()?,
+        schema_id: u64::from_be_bytes(input.split_off(..8)?.try_into().ok()?),
+        declaration_sha256: digest(input)?,
+        schema_sha256: digest(input)?,
+        output_sha256: digest(input)?,
+        authorization_sha256: digest(input)?,
+    };
+    (target.uuid != [0; 16] && target.schema_id <= 1).then_some(target)
 }
 
 fn iceberg_selection(

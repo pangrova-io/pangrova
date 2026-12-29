@@ -100,6 +100,14 @@ message TaskWindowReserveAction {
   bytes attempt_id = 7;
 }
 
+// Network dispatches carry the selected endpoint. A slot without this
+// selection never grants authority to submit to a Worker.
+message TaskWindowWorker {
+  string worker_id = 1;
+  string host = 2;
+  uint32 http_port = 3;
+}
+
 message TaskWindowDispatchAction {
   TaskWindowOwnerFence owner_fence = 1;
   optional uint32 slot_index = 2;
@@ -109,6 +117,7 @@ message TaskWindowDispatchAction {
   string task_id = 6;
   bytes plan_roster_sha256 = 7;
   bytes request_checksum = 8;
+  TaskWindowWorker worker = 9;
 }
 
 message TaskWindowCompleteAction {

@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 /// A separate opt-in to the protected definition namespace. None of the four frame
 /// purposes alone confers permission to create a definition.
-pub const DEFINITION_PURPOSE: u8 = 16;
+pub const DEFINITION_PURPOSE: u16 = 16;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SemanticDraft {

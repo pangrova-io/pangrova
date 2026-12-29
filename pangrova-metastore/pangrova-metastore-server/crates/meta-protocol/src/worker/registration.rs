@@ -42,6 +42,54 @@ pub struct WorkerRegistration {
     pub cdc_ingest_supported: bool,
     pub stage: Option<StagePreparation>,
 }
+/// Endpoint selected for an outbound task, checked against the current registration
+/// in addition to the task's independent admission domain and incarnation digest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerEndpoint {
+    pub worker_id: String,
+    pub host: String,
+    pub http_port: u16,
+}
+impl From<&WorkerRegistration> for WorkerEndpoint {
+    fn from(value: &WorkerRegistration) -> Self {
+        Self {
+            worker_id: value.identity.worker_id.clone(),
+            host: value.host.clone(),
+            http_port: value.http_port,
+        }
+    }
+}
+impl WorkerEndpoint {
+    pub fn matches(&self, registration: &WorkerRegistration) -> bool {
+        self.worker_id == registration.identity.worker_id
+            && self.host == registration.host
+            && self.http_port == registration.http_port
+    }
+    pub(crate) fn validate(&self) -> Result<(), CodecError> {
+        super::identity::validate_worker_id(&self.worker_id)?;
+        if !valid_host(&self.host) || self.http_port == 0 {
+            return Err(CodecError::Bounds);
+        }
+        Ok(())
+    }
+    pub(crate) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.validate()?;
+        framed(out, self.worker_id.as_bytes())?;
+        framed(out, self.host.as_bytes())?;
+        out.extend(self.http_port.to_be_bytes());
+        Ok(())
+    }
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let endpoint = Self {
+            worker_id: read_text(r)?,
+            host: read_text(r)?,
+            http_port: r.u16()?,
+        };
+        endpoint.validate()?;
+        Ok(endpoint)
+    }
+}
+
 fn valid_host(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253

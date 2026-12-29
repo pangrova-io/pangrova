@@ -2,19 +2,17 @@
 //! An authenticated statement names one stream incarnation and one predecessor epoch.
 //! The statement binds the reserved target. Only an ACK can introduce an actual object version.
 pub mod checkpoint;
+pub mod commit;
+pub mod progress;
 mod row;
 use crate::{
     command::{framed, read_frame, text, InstantValue},
     index::Hash,
-    object::{
-        transfer::{OriginalAction, OriginalProof, OriginalTransferCuts},
-        ImmutableObjectRef, ImmutableObjectTarget,
-    },
-    root::directory::{RootActorRole, SECURITY_SOURCE_PUBLICATION_SCOPE},
+    object::{transfer::OriginalTransferCuts, ImmutableObjectRef},
+    root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
     source::{
         acl::TableIdentity,
-        input::{FrameProviderPolicy, FrameTransferPhase},
-        publication::{hex, DdlExecutionOwner},
+        publication::DdlExecutionOwner,
         session::{hash, require_hash, SqlOwner},
     },
     state::generation_prefix,
@@ -24,10 +22,11 @@ pub use row::*;
 use sha2::{Digest, Sha256};
 pub struct SelectedDefinition {
     pub head: Head,
+    pub progress: Option<Box<progress::Progress>>,
     pub enrollment: Option<Box<checkpoint::Enrollment>>,
 }
 pub const TAG: u8 = 76;
-pub const PURPOSE: u8 = 128;
+pub const PURPOSE: u16 = 128;
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_NAME: usize = 255;
 pub const MAX_ROWS: usize = 64;
@@ -117,200 +116,33 @@ impl Request {
         })
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Draft {
-    pub target: ImmutableObjectTarget,
-    pub provider: Hash,
-    pub enrollment: u64,
-}
-impl Draft {
-    fn append(&self, p: &mut Vec<u8>, request: &Request) -> Result<(), CodecError> {
-        require_hash(&self.target.scope_sha256)?;
-        require_hash(&self.target.content_sha256)?;
-        self.target.append(p, MAX_BYTES)?;
-        require_hash(&self.provider)?;
-        if self.provider == request.owner.coordinator_certificate_sha256 {
-            return Err(CodecError::Inconsistent);
-        }
-        p.extend(self.provider);
-        positive(self.enrollment)?;
-        p.extend(self.enrollment.to_be_bytes());
-        Ok(())
+pub use super::definition::{Action, Draft, Outcome};
+pub type Intent = super::definition::Intent<Request>;
+pub type Pending = super::definition::Pending<Request>;
+impl super::definition::Parameters for Request {
+    const PURPOSE: u16 = PURPOSE;
+    const PATH: &'static str = "streams";
+    const OP: &'static [u8] = b"PANGROVA-META-STREAM-OP-V17\0";
+    const DDL: &'static [u8] = b"PANGROVA-META-STREAM-DDL-V17\0";
+    fn owner(&self) -> &DdlExecutionOwner {
+        &self.owner
     }
+    fn actor(&self) -> &SqlOwner {
+        &self.identity.subject
+    }
+    fn incarnation(&self) -> Id {
+        self.identity.checkpoint
+    }
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        Request::append(self, p)
+    }
+}
+impl super::definition::Decode for Request {
     fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        Ok(Self {
-            target: ImmutableObjectTarget::read(r, MAX_BYTES)?,
-            provider: hash(r)?,
-            enrollment: r.u64()?,
-        })
-    }
-    pub fn allowed(&self, request: &Request, policy: &FrameProviderPolicy) -> bool {
-        let path = format!(
-            "{}/streams/definitions/{}/{}/{}.json",
-            policy.key_prefix,
-            hex(&Sha256::digest(request.identity.subject.tenant.as_bytes()).into()),
-            hex(&Sha256::digest(request.owner.execution_id.as_bytes()).into()),
-            hex(&self.target.content_sha256)
-        );
-        policy.purpose_mask & PURPOSE != 0
-            && policy.provider == self.target.provider
-            && policy.scope_sha256 == self.target.scope_sha256
-            && self.target.object_key == path
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Action {
-    Define(Box<Draft>, OriginalAction),
-    Suspend,
-    Resume,
-    Drop,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Intent {
-    pub request: Request,
-    pub action: Action,
-}
-impl Intent {
-    pub fn number(&self) -> u8 {
-        match &self.action {
-            Action::Define(_, a) => a.number(),
-            Action::Suspend => 6,
-            Action::Resume => 7,
-            Action::Drop => 8,
-        }
-    }
-    pub fn custody_only(&self) -> bool {
-        matches!(&self.action, Action::Define(_, OriginalAction::Ack(_)))
-    }
-    pub fn transport_subject(&self) -> (RootActorRole, Hash, Option<u64>) {
-        if let Action::Define(
-            draft,
-            OriginalAction::Start | OriginalAction::Ack(_) | OriginalAction::Verify(_),
-        ) = &self.action
-        {
-            return (
-                RootActorRole::SemanticDefinitionProvider,
-                draft.provider,
-                Some(draft.enrollment),
-            );
-        }
-        let owner = &self.request.owner;
-        (
-            RootActorRole::Coordinator,
-            owner.coordinator_certificate_sha256,
-            Some(owner.coordinator_enrollment_revision),
-        )
-    }
-    pub fn operation_id(&self) -> Result<Vec<u8>, CodecError> {
-        let mut p = b"PANGROVA-META-STREAM-OP-V17\0".to_vec();
-        framed(&mut p, self.request.owner.execution_id.as_bytes())?;
-        p.push(self.number());
-        Ok(Sha256::digest(p).to_vec())
-    }
-    pub fn statement_sha256(&self) -> Result<Hash, CodecError> {
-        let mut p = b"PANGROVA-META-STREAM-DDL-V17\0".to_vec();
-        if let Action::Define(draft, _) = &self.action {
-            p.push(1);
-            self.request.append(&mut p)?;
-            draft.append(&mut p, &self.request)?;
-        } else {
-            self.append(&mut p)?;
-        }
-        Ok(Sha256::digest(p).into())
-    }
-    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        p.push(self.number());
-        self.request.append(p)?;
-        if let Action::Define(draft, action) = &self.action {
-            draft.append(p, &self.request)?;
-            if let Some(proof) = action.proof() {
-                require_hash(&proof.start_sha256)?;
-                p.extend(proof.start_sha256);
-                draft.target.require_matches(&proof.revision, MAX_BYTES)?;
-                proof.revision.append(p, MAX_BYTES)?;
-            }
-        } else {
-            positive(self.request.epoch)?;
-        }
-        Ok(())
-    }
-    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        let n = r.u8()?;
-        let request = Request::read(r)?;
-        let action = match n {
-            1..=5 => {
-                let draft = Box::new(Draft::read(r)?);
-                let proof = |r: &mut Cursor<'_>| -> Result<OriginalProof, CodecError> {
-                    Ok(OriginalProof {
-                        start_sha256: hash(r)?,
-                        revision: ImmutableObjectRef::read(r, MAX_BYTES)?,
-                    })
-                };
-                Action::Define(
-                    draft,
-                    match n {
-                        1 => OriginalAction::Reserve,
-                        2 => OriginalAction::Start,
-                        3 => OriginalAction::Ack(proof(r)?),
-                        4 => OriginalAction::Verify(proof(r)?),
-                        5 => OriginalAction::Commit(proof(r)?),
-                        _ => return Err(CodecError::Kind),
-                    },
-                )
-            }
-            6 => Action::Suspend,
-            7 => Action::Resume,
-            8 => Action::Drop,
-            _ => return Err(CodecError::Kind),
-        };
-        Ok(Self { request, action })
-    }
-    pub fn matches_outcome(&self, o: &Outcome) -> bool {
-        if o.action != self.number()
-            || o.epoch != self.request.epoch
-            || o.checkpoint != self.request.identity.checkpoint
-        {
-            return false;
-        }
-        match &self.action {
-            Action::Define(_, a) => a.proof().is_none_or(|p| Some(p.start_sha256) == o.start),
-            _ => o.start.is_none(),
-        }
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Outcome {
-    pub action: u8,
-    pub checkpoint: Id,
-    pub epoch: u64,
-    pub start: Option<Hash>,
-}
-impl Outcome {
-    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        if !(1..=8).contains(&self.action)
-            || self.checkpoint == [0; 16]
-            || self.epoch > i64::MAX as u64
-            || (2..=5).contains(&self.action) != self.start.is_some()
-        {
-            return Err(CodecError::Inconsistent);
-        }
-        p.push(self.action);
-        p.extend(self.checkpoint);
-        p.extend(self.epoch.to_be_bytes());
-        if let Some(h) = self.start {
-            require_hash(&h)?;
-            p.extend(h);
-        }
-        Ok(())
-    }
-    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        let action = r.u8()?;
-        Ok(Self {
-            action,
-            checkpoint: id(r)?,
-            epoch: r.u64()?,
-            start: (2..=5).contains(&action).then(|| hash(r)).transpose()?,
-        })
+        Request::read(r)
     }
 }
 #[derive(Clone, Debug)]

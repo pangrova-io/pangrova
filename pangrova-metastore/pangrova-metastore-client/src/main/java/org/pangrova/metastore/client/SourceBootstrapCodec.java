@@ -68,6 +68,7 @@ public final class SourceBootstrapCodec {
     private static final int REQUIRED_FRAME_PURPOSES = 15;
     private static final int SEMANTIC_DEFINITIONS = 16;
     private static final int TASK_WINDOW_ORIGINALS = 32;
+    private static final int MATERIALIZATION_DEFINITIONS = 256;
     private static final int STREAM_DEFINITIONS = 128;
     private static final int QUALITY_RESULTS = 64;
     private static final int MAX_OBJECT_KEY_BYTES = 2048;
@@ -166,7 +167,8 @@ public final class SourceBootstrapCodec {
             requireProvider(provider);
             scopeSha256 = copyDigest(scopeSha256, "frame scope");
             requirePrefix(keyPrefix);
-            int optional = SEMANTIC_DEFINITIONS | TASK_WINDOW_ORIGINALS | QUALITY_RESULTS | STREAM_DEFINITIONS;
+            int optional = SEMANTIC_DEFINITIONS | TASK_WINDOW_ORIGINALS | QUALITY_RESULTS
+                    | STREAM_DEFINITIONS | MATERIALIZATION_DEFINITIONS;
             if ((purposeMask & ~optional) != REQUIRED_FRAME_PURPOSES) {
                 throw new IllegalArgumentException("Invalid source frame purposes");
             }
@@ -185,6 +187,10 @@ public final class SourceBootstrapCodec {
         void append(ByteArrayOutputStream out) {
             out.write(provider);
             out.writeBytes(scopeSha256);
+            if (purposeMask >= MATERIALIZATION_DEFINITIONS) {
+                out.write(0);
+                out.write(purposeMask >>> Byte.SIZE);
+            }
             out.write(purposeMask);
             frame(out, keyPrefix.getBytes(StandardCharsets.UTF_8));
         }

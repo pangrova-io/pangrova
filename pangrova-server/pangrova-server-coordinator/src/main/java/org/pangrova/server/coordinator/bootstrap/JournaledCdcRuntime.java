@@ -506,7 +506,8 @@ final class JournaledCdcRuntime implements AutoCloseable {
         CdcTaskPlanner.CdcTaskPlan plan = CdcTaskPlanner.plan(
                 state, observed, writePlan, starts, StreamState.MAX_BATCH_OFFSETS_PER_PARTITION,
                 StreamState.MAX_BATCH_OFFSETS_PER_PARTITION, originalCdc.isPresent() ? 1 : RANGES_PER_TASK,
-                new CdcTaskPlanner.BatchWindow(originalCdc.isPresent() ? 1 : owner.taskLimit(), startAfter),
+                new CdcTaskPlanner.BatchWindow(originalCdc.isPresent() ? 1 : owner.taskLimit(), startAfter,
+                        owner.maintenanceEpoch()),
                 baseAttempt, security, grant,
                 System.currentTimeMillis() + TASK_TIMEOUT.toMillis(),
                 targetTableUuid, baseSnapshotId);

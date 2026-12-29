@@ -58,7 +58,10 @@ impl Transition<'_> {
                     iceberg::PlanDecision::Conflict => {
                         return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
                     }
-                    iceberg::PlanDecision::Applied { changes, outcome } => {
+                    iceberg::PlanDecision::Applied {
+                        mut changes,
+                        outcome,
+                    } => {
                         let receipt = SourceAuthorityReceipt {
                             operation_id: cmd.operation_id.clone(),
                             intent_sha256: cmd.intent_sha256,
@@ -81,6 +84,11 @@ impl Transition<'_> {
                             else {
                                 return Err(PlanError::Denied);
                             };
+                            if let Some(commit) = &permit.stream {
+                                changes.push(super::stream_commit::plan(
+                                    selected, cmd, i, permit, commit, revision,
+                                )?);
+                            }
                             self.write_commit = Some(plan);
                         }
                         Mutation {

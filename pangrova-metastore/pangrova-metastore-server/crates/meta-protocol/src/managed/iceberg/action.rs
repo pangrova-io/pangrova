@@ -88,6 +88,10 @@ impl ManagedIcebergCatalogAction {
         // Keep the original receipt kind and use a distinct request tag for guarded writes.
         out.push(match self {
             Self::CommitTable {
+                permit: Some(permit),
+                ..
+            } if permit.stream.is_some() => 11,
+            Self::CommitTable {
                 permit: Some(_), ..
             } => 8,
             Self::CreateTable {
@@ -259,7 +263,7 @@ impl ManagedIcebergCatalogAction {
                     },
                 }
             }
-            tag @ (5 | 8) => {
+            tag @ (5 | 8 | 11) => {
                 let namespace = read_name(r)?;
                 let table = read_name(r)?;
                 let table_uuid: [u8; 16] =
@@ -276,8 +280,8 @@ impl ManagedIcebergCatalogAction {
                     expected_metadata_location,
                     format_version,
                     next_metadata_location,
-                    permit: if tag == 8 {
-                        Some(Box::new(IcebergWritePermit::read(r)?))
+                    permit: if tag == 8 || tag == 11 {
+                        Some(Box::new(IcebergWritePermit::read(r, tag == 11)?))
                     } else {
                         None
                     },

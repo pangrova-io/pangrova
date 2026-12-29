@@ -35,6 +35,11 @@ public interface TaskAdmissionAuthority {
         TaskAdmissionProof verifyEmbedding(TaskAdmissionSealRequest seal, ByteString approval);
     }
 
+    /** Only this authority may select an original unpublished Paimon INSERT. */
+    interface PaimonWrite extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyPaimonWrite(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
     /** A manual quality child must be joined to its original parent before execution. */
     interface Quality extends TaskAdmissionAuthority {
         TaskAdmissionProof verifyQuality(TaskAdmissionSealRequest seal, ByteString approval);

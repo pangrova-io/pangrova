@@ -125,7 +125,7 @@ macro_rules! typed_tag_pattern {
         $lit
     };
     (dynamic) => {
-        22..=31 | 37 | 40..=46 | 48..=60
+        22..=31 | 37 | 40..=46 | 48..=61
     };
 }
 
@@ -649,6 +649,9 @@ pub enum TypedResponse {
     QualityResultEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },
+    MaterializationEntered {
+        receipt: crate::source::publication::SourceAuthorityReceipt,
+    },
     StreamEntered {
         receipt: crate::source::publication::SourceAuthorityReceipt,
     },
@@ -924,7 +927,7 @@ mod tests {
             ),
             Err(CodecError::Feature)
         );
-        for tag in 49u16..=60 {
+        for tag in 49u16..=61 {
             assert_eq!(
                 TypedCommand::decode_payload(
                     &tag.to_be_bytes(),

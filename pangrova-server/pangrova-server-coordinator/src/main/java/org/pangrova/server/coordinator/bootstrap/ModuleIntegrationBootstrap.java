@@ -79,8 +79,6 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     private IndexingBootstrap indexingBootstrap;
     private IndexQueryBootstrap indexQueryBootstrap;
 
-    // Streaming bootstrap (set externally after build)
-    private StreamingBootstrap streamingBootstrap;
     private MetaStreamDiscovery streamDiscovery;
 
     // AI infrastructure maintenance
@@ -113,9 +111,6 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             if (indexingBootstrap != null) {
                 indexingBootstrap.onLeaderElected();
             }
-            if (streamingBootstrap != null) {
-                streamingBootstrap.onLeaderElected();
-            }
             if (branchTtlCleanupTask != null) {
                 branchTtlCleanupTask.start();
             }
@@ -140,7 +135,6 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         ResourceCloser.closeAll(failure, catalogMaintenance::stop,
                 ResourceCloser.present(streamDiscovery, MetaStreamDiscovery::stop),
                 ResourceCloser.present(branchTtlCleanupTask, task -> task.stop()),
-                ResourceCloser.present(streamingBootstrap, StreamingBootstrap::onLeadershipLost),
                 ResourceCloser.present(indexingBootstrap, IndexingBootstrap::onLeadershipLost),
                 this::stopMaintenanceSchedule);
     }
@@ -163,10 +157,6 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
 
     private synchronized CatalogRegistry getCatalogRegistry() {
         return catalogRegistry;
-    }
-
-    synchronized void setStreamingBootstrap(StreamingBootstrap streamingBootstrap) {
-        this.streamingBootstrap = streamingBootstrap;
     }
 
     synchronized void setBranchTtlCleanupTask(

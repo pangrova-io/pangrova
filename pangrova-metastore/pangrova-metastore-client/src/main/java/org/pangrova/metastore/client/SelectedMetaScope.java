@@ -95,6 +95,10 @@ public final class SelectedMetaScope {
         return client.lineageDelivery(route);
     }
 
+    public MaterializationDefinitionClient materializationDefinitions() {
+        return client.materializationDefinitions(route);
+    }
+
     public StreamDefinitionClient streamDefinitions() {
         return client.streamDefinitions(route);
     }

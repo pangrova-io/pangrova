@@ -1763,6 +1763,7 @@ file {
     field { name: "iceberg_read_approval" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergReadApproval" }
     field { name: "quality_read_approval" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "qualityReadApproval" }
     field { name: "iceberg_write_approval" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "icebergWriteApproval" }
+    field { name: "paimon_write_approval" number: 18 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "paimonWriteApproval" }
     field { name: "external_lance_read_approval" number: 19 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "externalLanceReadApproval" }
     field { name: "embedding_approval" number: 20 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "embeddingApproval" }
     oneof_decl { name: "_fencing_token" }
@@ -1799,6 +1800,7 @@ file {
     field { name: "external_lance_read_approval_sha256" number: 21 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "externalLanceReadApprovalSha256" }
     field { name: "iceberg_write_head" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergWriteHead" json_name: "icebergWriteHead" }
     field { name: "embedding_approval_sha256" number: 22 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "embeddingApprovalSha256" }
+    field { name: "paimon_write_approval_sha256" number: 23 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "paimonWriteApprovalSha256" }
     oneof_decl { name: "_task_revision" }
     oneof_decl { name: "_worker_enrollment_revision" }
     oneof_decl { name: "_worker_registration_revision" }
@@ -2939,6 +2941,7 @@ file {
     field { name: "lineage_delivery" number: 29 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "lineageDelivery" }
     field { name: "tenant_membership" number: 30 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "tenantMembership" }
     field { name: "stream_checkpoint" number: 41 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "streamCheckpoint" }
+    field { name: "materialization" number: 42 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "materialization" }
     field { name: "stream" number: 37 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "stream" }
     field { name: "security_audit" number: 33 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "securityAudit" }
     field { name: "paimon_create" number: 36 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonCreate" }
@@ -3290,6 +3293,7 @@ file {
     field { name: "lineage_delivery" number: 32 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceLineageDeliveryOutcome" oneof_index: 0 json_name: "lineageDelivery" }
     field { name: "tenant_membership" number: 33 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceTenantMembershipOutcome" oneof_index: 0 json_name: "tenantMembership" }
     field { name: "stream_checkpoint_sha256" number: 44 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "streamCheckpointSha256" }
+    field { name: "materialization" number: 45 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceMaterializationOutcome" oneof_index: 0 json_name: "materialization" }
     field { name: "stream" number: 40 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceStreamOutcome" oneof_index: 0 json_name: "stream" }
     field { name: "security_audit" number: 36 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSecurityAuditOutcome" oneof_index: 0 json_name: "securityAudit" }
     field { name: "paimon_create" number: 39 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePaimonCreateOutcome" oneof_index: 0 json_name: "paimonCreate" }
@@ -3313,6 +3317,7 @@ file {
       value { name: "TASK" number: 2 }
       value { name: "CATALOG_CONFIG" number: 3 }
       value { name: "NATIVE_PROVIDER" number: 4 }
+      value { name: "MATERIALIZATION" number: 8 }
       value { name: "STREAM" number: 7 }
       value { name: "SEMANTIC" number: 5 }
       value { name: "QUALITY_RESULT" number: 6 }
@@ -4033,6 +4038,33 @@ file {
     oneof_decl { name: "_suspended" }
   }
   message_type {
+    name: "MaterializationDeclaration"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalog" }
+    field { name: "catalog_incarnation" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogIncarnation" }
+    field { name: "schema" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "schema" }
+    field { name: "name" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
+    field { name: "incarnation" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "incarnation" }
+    field { name: "epoch" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "epoch" proto3_optional: true }
+    field { name: "suspended" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 1 json_name: "suspended" proto3_optional: true }
+    field { name: "created_at" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "createdAt" }
+    field { name: "updated_at" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "updatedAt" }
+    field { name: "canonical_definition_ref" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalDefinitionRef" }
+    field { name: "sources" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationSourceTable" json_name: "sources" }
+    field { name: "dynamic_table" number: 12 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "dynamicTable" proto3_optional: true }
+    field { name: "catalog_revision" number: 13 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "catalogRevision" }
+    oneof_decl { name: "_epoch" }
+    oneof_decl { name: "_suspended" }
+    oneof_decl { name: "_dynamic_table" }
+  }
+  message_type {
+    name: "SourceMaterializationOutcome"
+    field { name: "action" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "action" }
+    field { name: "incarnation" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "incarnation" }
+    field { name: "epoch" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "epoch" proto3_optional: true }
+    field { name: "start_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "startSha256" }
+    oneof_decl { name: "_epoch" }
+  }
+  message_type {
     name: "MaterializationDirectory"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
@@ -4042,6 +4074,7 @@ file {
     field { name: "principal" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
     field { name: "authorization_revision" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
     field { name: "publication_revision" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "publicationRevision" }
+    field { name: "declarations" number: 10 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationDeclaration" json_name: "declarations" }
     field { name: "rows" number: 9 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationHead" json_name: "rows" }
   }
   message_type {
@@ -4527,6 +4560,22 @@ file {
     field { name: "watermark" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.StreamWatermarkPolicy" json_name: "watermark" }
   }
   message_type {
+    name: "StreamPartitionProgress"
+    field { name: "topic" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "topic" }
+    field { name: "partition" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "partition" }
+    field { name: "next" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "next" }
+    field { name: "maximum" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "maximum" }
+  }
+  message_type {
+    name: "StreamCommitProgress"
+    field { name: "table_uuid" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableUuid" }
+    field { name: "commit_fingerprint" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "commitFingerprint" }
+    field { name: "applied_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "appliedRevision" }
+    field { name: "points" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.StreamPartitionProgress" json_name: "points" }
+    field { name: "blocked" number: 5 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "blocked" }
+    field { name: "frontier" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "frontier" }
+  }
+  message_type {
     name: "StreamDefinitionRecord"
     field { name: "name" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
     field { name: "checkpoint" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "checkpoint" }
@@ -4539,6 +4588,7 @@ file {
     field { name: "created_at" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "createdAt" }
     field { name: "updated_at" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "updatedAt" }
     field { name: "enrollment" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.StreamEnrollment" json_name: "enrollment" }
+    field { name: "progress" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.StreamCommitProgress" json_name: "progress" }
   }
   message_type {
     name: "StreamDefinitionPage"
@@ -4578,6 +4628,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_LINEAGE_DELIVERY" number: 48 }
     value { name: "SOURCE_INTENT_KIND_TENANT_MEMBERSHIP" number: 49 }
     value { name: "SOURCE_INTENT_KIND_STREAM_CHECKPOINT" number: 60 }
+    value { name: "SOURCE_INTENT_KIND_MATERIALIZATION" number: 61 }
     value { name: "SOURCE_INTENT_KIND_STREAM" number: 56 }
     value { name: "SOURCE_INTENT_KIND_SECURITY_AUDIT" number: 52 }
     value { name: "SOURCE_INTENT_KIND_PAIMON_CREATE" number: 55 }
@@ -5250,6 +5301,12 @@ file {
     oneof_decl { name: "_credit_cost" }
   }
   message_type {
+    name: "TaskWindowWorker"
+    field { name: "worker_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "workerId" }
+    field { name: "host" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "host" }
+    field { name: "http_port" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "httpPort" }
+  }
+  message_type {
     name: "TaskWindowDispatchAction"
     field { name: "owner_fence" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowOwnerFence" json_name: "ownerFence" }
     field { name: "slot_index" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "slotIndex" proto3_optional: true }
@@ -5259,6 +5316,7 @@ file {
     field { name: "task_id" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "taskId" }
     field { name: "plan_roster_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "planRosterSha256" }
     field { name: "request_checksum" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestChecksum" }
+    field { name: "worker" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.TaskWindowWorker" json_name: "worker" }
     oneof_decl { name: "_slot_index" }
     oneof_decl { name: "_attempt_number" }
   }

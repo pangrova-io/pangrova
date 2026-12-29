@@ -136,6 +136,7 @@ pub fn source_dispatch_time_mut(command: &mut SourceAuthorityCommand) -> Option<
             | SourceIntent::Index(_)
             | SourceIntent::Embedding(_)
             | SourceIntent::StreamCheckpoint(_)
+            | SourceIntent::Materialization(_)
             | SourceIntent::Stream(_)
             | SourceIntent::Cdc(_)
             | SourceIntent::PaimonAddColumn(_)

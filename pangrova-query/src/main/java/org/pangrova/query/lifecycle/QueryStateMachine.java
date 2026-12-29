@@ -129,6 +129,7 @@ public class QueryStateMachine {
     private long runningObservedAtNanos;
     private final AtomicBoolean retirementCheckInProgress = new AtomicBoolean();
     private volatile boolean physicalCleanupApplied;
+    private boolean retirementConfirmed;
     private final AtomicBoolean journalOwnership = new AtomicBoolean();
     private volatile Runnable admissionRelease;
     @GuardedBy("this")
@@ -241,7 +242,7 @@ public class QueryStateMachine {
         StatusChange change = StatusChange.UNOBSERVED;
         synchronized (this) {
             if (physicalCleanupApplied) return false;
-            if (retired) change = publishPhysicalRetirement();
+            if (retired || retirementConfirmed) change = publishPhysicalRetirement();
             if (tenantUsageRegistry != null && tenantId != null) {
                 tenantUsageRegistry.updateTenantUsage(tenantId, -1, status.state() == QueryState.QUEUED ? -1 : 0);
             }
@@ -256,7 +257,13 @@ public class QueryStateMachine {
     public void confirmPhysicalRetirement() {
         StatusChange change;
         synchronized (this) {
-            if (!physicalCleanupApplied || status.drained()) return;
+            if (status.drained()) return;
+            if (!physicalCleanupApplied) {
+                // A confirmed handoff can complete between the local release and registry cleanup.
+                // Retain that proof, but publish drain only when both conditions hold.
+                if (isTerminal()) retirementConfirmed = true;
+                return;
+            }
             change = publishPhysicalRetirement();
         }
         change.notifyWaiters();

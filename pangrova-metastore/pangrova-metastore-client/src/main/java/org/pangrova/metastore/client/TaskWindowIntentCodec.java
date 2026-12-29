@@ -22,6 +22,8 @@ import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.requireOpa
 
 /** Canonical TaskWindowIntent::append bytes. Routing is verified independently of the stable digest. */
 final class TaskWindowIntentCodec {
+    private static final int MAX_HTTP_PORT = 65_535;
+
     private TaskWindowIntentCodec() {}
 
     static ByteString digest(TaskWindowMutationRequest input, ReadRoute route, CoordinatorProcessFence owner) {
@@ -53,7 +55,7 @@ final class TaskWindowIntentCodec {
                     reserve(out, input.getReserve());
                 }
                 case DISPATCH -> {
-                    owner(out, input, 3, input.getDispatch().getOwnerFence());
+                    owner(out, input, input.getDispatch().hasWorker() ? 8 : 3, input.getDispatch().getOwnerFence());
                     dispatch(out, input.getDispatch());
                 }
                 case COMPLETE -> {
@@ -160,6 +162,16 @@ final class TaskWindowIntentCodec {
         frame(out, action.getTaskIdBytes());
         action.getPlanRosterSha256().writeTo(out);
         action.getRequestChecksum().writeTo(out);
+        if (action.hasWorker()) {
+            var target = action.getWorker();
+            var id = target.getWorkerId();
+            require(validTask(id) && id.codePointCount(0, id.length()) <= 128
+                    && target.getHost().matches("[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
+                    && target.getHttpPort() > 0 && target.getHttpPort() <= MAX_HTTP_PORT, "Invalid dispatch endpoint");
+            frame(out, target.getWorkerIdBytes());
+            frame(out, target.getHostBytes());
+            out.writeShort(target.getHttpPort());
+        }
     }
 
     private static void replace(DataOutputStream out, TaskWindowReplaceAction action) throws IOException {

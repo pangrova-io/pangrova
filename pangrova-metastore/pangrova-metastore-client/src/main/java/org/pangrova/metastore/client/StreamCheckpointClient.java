@@ -56,7 +56,13 @@ public final class StreamCheckpointClient {
             MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadRunningStreamsMethod(),
                     ReadRunningStreamsResponse.parser(), MAX_FRAME);
 
-    public record Current(Scope scope, String name, java.util.UUID checkpoint, long epoch) {}
+    public record Current(Scope scope, String name, java.util.UUID checkpoint, long epoch) {
+        public ByteString cursor() {
+            var bytes = java.nio.ByteBuffer.allocate(UUID_BYTES)
+                    .putLong(checkpoint.getMostSignificantBits()).putLong(checkpoint.getLeastSignificantBits());
+            return ByteString.copyFrom(bytes.array());
+        }
+    }
 
     public record Page(java.util.List<Current> rows, Optional<ByteString> next, Instant expiresAt) {}
 
@@ -116,6 +122,45 @@ public final class StreamCheckpointClient {
     public record Refused(Reason reason) implements Result {}
 
     public record Unknown() implements Result {}
+
+    static Optional<org.pangrova.protocol.meta.v1.StreamCommitProgress> progress(
+            org.pangrova.protocol.meta.v1.StreamDefinitionRecord row, long applied) {
+        if (!row.hasProgress()) return Optional.empty();
+        var value = row.getProgress();
+        var initial = row.getEnrollment();
+        if (!row.hasEnrollment() || value.getAppliedRevision() <= 0 || value.getAppliedRevision() > applied
+                || value.getTableUuid().size() != UUID_BYTES || value.getPointsCount() == 0
+                || value.getTableUuid().equals(ByteString.copyFrom(new byte[UUID_BYTES]))
+                || (initial.hasWatermark() && value.getPointsCount() != initial.getPartitionsCount())
+                || value.getPointsCount() > initial.getPartitionsCount()
+                || (!initial.hasWatermark() && (!value.getBlocked() || value.hasFrontier()))) {
+            throw invalid(INVALID);
+        }
+        SourceAuthorityChecks.requireNonzeroDigest(value.getCommitFingerprint().toByteArray(), INVALID);
+        requirePositions(initial, value);
+        return Optional.of(value);
+    }
+
+    private static void requirePositions(StreamEnrollment initial,
+            org.pangrova.protocol.meta.v1.StreamCommitProgress value) {
+        int index = 0;
+        var frontier = value.hasFrontier() ? MetaWireCodec.decodeInstant(value.getFrontier()) : null;
+        for (var point : value.getPointsList()) {
+            var maximum = point.hasMaximum() ? MetaWireCodec.decodeInstant(point.getMaximum()) : null;
+            if (frontier != null && (maximum == null || maximum.isBefore(frontier))) throw invalid(INVALID);
+            while (index < initial.getPartitionsCount()) {
+                var original = initial.getPartitions(index);
+                if (point.getTopic().equals(original.getTopic()) && point.getPartition() == original.getPartition()) {
+                    break;
+                }
+                index++;
+            }
+            if (index == initial.getPartitionsCount() || point.getNext() < initial.getPartitions(index).getNext()) {
+                throw invalid(INVALID);
+            }
+            index++;
+        }
+    }
 
     static Optional<StreamEnrollment> enrollment(boolean exact, StreamEnrollment value) {
         if (value == null) return Optional.empty();

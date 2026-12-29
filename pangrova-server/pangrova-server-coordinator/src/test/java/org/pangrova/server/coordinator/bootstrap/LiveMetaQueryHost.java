@@ -70,6 +70,8 @@ public final class LiveMetaQueryHost {
     public static final boolean ICEBERG_CREATE = "--iceberg-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean PAIMON_CREATE = PAIMON_EVOLVE
             || "--paimon-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+    public static final boolean MATERIALIZATION =
+            "--materialization".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean INDEX = "--index".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     private static final boolean TABLE_CREATE = ICEBERG_CREATE || PAIMON_CREATE;
     public static final boolean STREAM = "--stream".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
@@ -209,7 +211,9 @@ public final class LiveMetaQueryHost {
             if (STREAM) verifyStream(issuer, port, false);
             else if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
             boolean scheduled = remote && setup.routes().quality() && setup.identity().catalogConfigProvider().isEmpty();
-            if (INDEX) {
+            if (MATERIALIZATION) {
+                LiveMaterializationSql.verify(issuer, port, setup.directory(), false);
+            } else if (INDEX) {
                 LiveIndexSql.verify(issuer, port, setup.directory(), false);
             } else if (setup.routes().quality()) {
                 LiveQualityRuleSql.verify(issuer, port, setup.directory(), false, remote, scheduled ? host : null,
@@ -217,7 +221,7 @@ public final class LiveMetaQueryHost {
             }
             var witnessed = storage.versions();
             int addedVersions = setup.routes().write().enabled() ? 2 * setup.routes().write().journalPairs()
-                    : EMBEDDING ? 16 : INDEX ? 10 : TABLE_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
+                    : EMBEDDING ? 16 : INDEX || MATERIALIZATION ? 10 : TABLE_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
             assertThat(witnessed).hasSize(versions.size() + addedVersions).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
@@ -371,7 +375,9 @@ public final class LiveMetaQueryHost {
             removeVersion.run();
             if (EMBEDDING) LiveEmbeddingSql.verify(issuer, host.getHttpPort(), true);
             if (TABLE_CREATE) LiveManagedCreateSql.verify(issuer, host.getHttpPort(), true);
-            if (INDEX) {
+            if (MATERIALIZATION) {
+                LiveMaterializationSql.verify(issuer, host.getHttpPort(), setup.directory(), true);
+            } else if (INDEX) {
                 LiveIndexSql.verify(issuer, host.getHttpPort(), setup.directory(), true);
             } else if (setup.routes().quality()) {
                 LiveQualityRuleSql.verify(issuer, host.getHttpPort(), setup.directory(), true, false, null,
@@ -650,7 +656,12 @@ public final class LiveMetaQueryHost {
         var json = JsonMapperFactory.shared();
         var receipt = json.readValue(execute(client, submit, 200), SubmitQueryResponse.class);
         String path = base + receipt.queryId() + "/state";
-        var ready = readState(client, path + "?afterVersion=0&waitMs=5000&until=RESULT_OR_TERMINAL", token);
+        // A long poll can return a running query without an endpoint. Keep the host alive until
+        // the original SELECT has produced an endpoint or a definitive failure.
+        var wait = path + "?afterVersion=0&waitMs=5000&until=RESULT_OR_TERMINAL";
+        var ready = await().pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(250)).atMost(CALL)
+                .until(() -> readState(client, wait, token), state -> state.resultEndpoint() != null
+                        || state.error() != null || Boolean.TRUE.equals(state.drained()));
         if (unresolved) {
             assertThat(ready.error()).as("unresolved dispatch %s", ready).isNotNull();
             assertThat(ready.resultEndpoint()).isNull();

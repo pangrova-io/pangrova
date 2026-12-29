@@ -193,6 +193,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_LINEAGE_DELIVERY = 48;
   SOURCE_INTENT_KIND_TENANT_MEMBERSHIP = 49;
   SOURCE_INTENT_KIND_STREAM_CHECKPOINT = 60;
+  SOURCE_INTENT_KIND_MATERIALIZATION = 61;
   SOURCE_INTENT_KIND_STREAM = 56;
   SOURCE_INTENT_KIND_SECURITY_AUDIT = 52;
   SOURCE_INTENT_KIND_PAIMON_CREATE = 55;
@@ -233,6 +234,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope lineage_delivery = 29;
     IntentEnvelope tenant_membership = 30;
     IntentEnvelope stream_checkpoint = 41;
+    IntentEnvelope materialization = 42;
     IntentEnvelope stream = 37;
     IntentEnvelope security_audit = 33;
     IntentEnvelope paimon_create = 36;
@@ -562,6 +564,7 @@ message SourceAuthorityMutationReceipt {
     SourceLineageDeliveryOutcome lineage_delivery = 32;
     SourceTenantMembershipOutcome tenant_membership = 33;
     bytes stream_checkpoint_sha256 = 44;
+    SourceMaterializationOutcome materialization = 45;
     SourceStreamOutcome stream = 40;
     SourceSecurityAuditOutcome security_audit = 36;
     SourcePaimonCreateOutcome paimon_create = 39;
@@ -580,6 +583,7 @@ message SourceAuthorityEntered {
     TASK = 2;
     CATALOG_CONFIG = 3;
     NATIVE_PROVIDER = 4;
+    MATERIALIZATION = 8;
     STREAM = 7;
     SEMANTIC = 5;
     QUALITY_RESULT = 6;
@@ -1323,6 +1327,29 @@ message MaterializationHead {
   repeated MaterializationSourceTable sources = 10;
 }
 
+// A pending first refresh has no published generation and cannot satisfy a table read.
+message MaterializationDeclaration {
+  string catalog = 1;
+  string catalog_incarnation = 2;
+  string schema = 3;
+  string name = 4;
+  bytes incarnation = 5;
+  optional uint64 epoch = 6;
+  optional bool suspended = 7;
+  AnchorInstant created_at = 8;
+  AnchorInstant updated_at = 9;
+  bytes canonical_definition_ref = 10;
+  repeated MaterializationSourceTable sources = 11;
+  optional bool dynamic_table = 12;
+  uint64 catalog_revision = 13;
+}
+message SourceMaterializationOutcome {
+  uint32 action = 1;
+  bytes incarnation = 2;
+  optional uint64 epoch = 3;
+  bytes start_sha256 = 4;
+}
+
 message MaterializationDirectory {
   ReadRoute route = 1;
   RaftLogId applied = 2;
@@ -1332,6 +1359,7 @@ message MaterializationDirectory {
   string principal = 6;
   uint64 authorization_revision = 7;
   uint64 publication_revision = 8;
+  repeated MaterializationDeclaration declarations = 10;
   repeated MaterializationHead rows = 9;
 }
 
@@ -1792,6 +1820,20 @@ message StreamEnrollment {
   repeated StreamInitialOffset partitions = 3;
   StreamWatermarkPolicy watermark = 4;
 }
+message StreamPartitionProgress {
+  string topic = 1;
+  uint32 partition = 2;
+  uint64 next = 3;
+  AnchorInstant maximum = 4;
+}
+message StreamCommitProgress {
+  bytes table_uuid = 1;
+  bytes commit_fingerprint = 2;
+  uint64 applied_revision = 3;
+  repeated StreamPartitionProgress points = 4;
+  bool blocked = 5;
+  AnchorInstant frontier = 6;
+}
 message StreamDefinitionRecord {
   string name = 1;
   bytes checkpoint = 2;
@@ -1805,6 +1847,7 @@ message StreamDefinitionRecord {
   AnchorInstant updated_at = 10;
   // Exact reads only. Lists never materialize the partition vector.
   StreamEnrollment enrollment = 11;
+  StreamCommitProgress progress = 12;
 }
 message StreamDefinitionPage {
   ReadStreamDefinitionsRequest selection = 1;

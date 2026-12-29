@@ -1,0 +1,292 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.coordinator.materialization.MaterializationDeclarations;
+import org.pangrova.coordinator.materialization.MaterializationDeclarations.Pending;
+import org.pangrova.materialization.api.domain.MaterializationId;
+import org.pangrova.materialization.api.domain.QualifiedName;
+import org.pangrova.materialization.api.domain.TenantId;
+import org.pangrova.materialization.api.port.MaterializationStatus;
+import org.pangrova.metastore.client.IcebergInputReader;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Declaration;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Name;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Observation;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Scope;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Source;
+import org.pangrova.metastore.client.MaterializationDefinitionClient.Control;
+import org.pangrova.metastore.client.MaterializationDefinitionClient.Draft;
+import org.pangrova.metastore.client.MaterializationDefinitionClient.Intent;
+import org.pangrova.metastore.client.MaterializationDefinitionClient.Operation;
+import org.pangrova.metastore.client.SourceObjectTransfer;
+import org.pangrova.parser.api.ast.AllColumns;
+import org.pangrova.parser.api.ast.ExpressionItem;
+import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.ast.Query;
+import org.pangrova.parser.api.ast.TableRef;
+import org.pangrova.parser.api.enums.IncrementalStrategy;
+import org.pangrova.parser.api.enums.RefreshMode;
+import org.pangrova.parser.format.AstPrinter;
+import org.pangrova.query.api.enums.StatementCategory;
+import org.pangrova.query.dispatch.StatementExecutionContext;
+import org.pangrova.query.dispatch.StatementResult;
+import org.pangrova.query.session.SessionTableNames;
+import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.types.value.TypedRow;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.pangrova.server.coordinator.bootstrap.MetaMaterializations.unavailable;
+
+/** One statement, its original SQL owner and one bounded source-authority workflow. */
+final class MetaMaterializationSession {
+    private static final int MAX_BYTES = 1024 * 1024;
+    private final StatementExecutionContext context;
+    private final MetaMaterializations config;
+    private final MetaQueryJournalPublisher.InitialQueryEvent binding;
+    private final CoordinatorMetaCatalogAuthority.Access access;
+    private final Scope scope;
+    private final Instant deadline;
+
+    MetaMaterializationSession(StatementExecutionContext context, MetaMaterializations config) {
+        this.context = context;
+        this.config = config;
+        this.binding = CoordinatorMetaSqlSessionAdmission.requireDdl(context);
+        var session = context.session();
+        var identity = session.userIdentity();
+        var tenant = session.tenantId();
+        var claim = identity.attributes().get("tenant_id");
+        if (claim != null && !claim.equals(tenant)) throw denied();
+        this.access = config.catalogs().read(tenant, identity.principal());
+        this.scope = new Scope(tenant, identity.principal(), access.revision(), 0);
+        this.deadline = List.of(access.deadline(), binding.admissionExpiry(), binding.owner().anchor().expiresAt())
+                .stream().min(Instant::compareTo).orElseThrow();
+        access.workflow().limit(deadline);
+    }
+
+    private static AccessDeniedException denied() {
+        return new AccessDeniedException("Materialization authority requires the original SQL owner and sources");
+    }
+
+    private static PangrovaException missing() {
+        return new PangrovaException(PangrovaErrorCode.MATERIALIZATION_OBJECT_NOT_FOUND,
+                "Materialization declaration not found");
+    }
+
+    private static PangrovaException failure(IOException cause) {
+        return new PangrovaException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
+                "Materialization operation could not be confirmed", cause);
+    }
+
+    private void requireCurrent() {
+        access.requireLive();
+        if (!binding.equals(CoordinatorMetaSqlSessionAdmission.requireDdl(context))) throw denied();
+    }
+
+    private String root() {
+        return "materializations/definitions/" + Sha256Digests.sha256Hex(scope.tenant()) + "/";
+    }
+
+    private static Name name(MaterializationId id) {
+        var parts = id.name().parts();
+        return new Name(parts.get(0), parts.get(1), parts.get(2));
+    }
+
+    private record Identity(String tenant, String principal, Name name, String catalog, long revision,
+            UUID incarnation, boolean dynamic, List<Source> sources) {}
+
+    private Identity identity(Declaration row) {
+        return new Identity(scope.tenant(), scope.principal(), row.name(), row.catalogIncarnation(),
+                row.catalogRevision(), row.incarnation(), row.dynamicTable(), row.sources());
+    }
+
+    private record Original(int version, Identity identity, String sql, List<String> groups,
+            long lagMillis, RefreshMode mode, IncrementalStrategy strategy) {
+        Pending pending() {
+            var name = identity.name();
+            var id = new MaterializationId(new TenantId(identity.tenant()),
+                    new QualifiedName(List.of(name.catalog(), name.schema(), name.table())));
+            return new Pending(id, identity.dynamic(), identity.incarnation(), identity.principal(),
+                    Duration.ofMillis(lagMillis), Optional.ofNullable(mode), Optional.ofNullable(strategy));
+        }
+    }
+
+    private Observation directory() {
+        requireCurrent();
+        var result = access.runtime().materializationAuthority().publications(scope, deadline, access.workflow());
+        if (!(result instanceof Observation observed)) throw denied();
+        requireCurrent();
+        return observed;
+    }
+
+    StatementResult show(Optional<Boolean> dynamic, String pattern, Identifier identifier) {
+        var selected = Optional.ofNullable(identifier).map(value -> name(MaterializationDeclarations.object(value,
+                context)));
+        var directory = directory();
+        if (directory.heads().stream().anyMatch(row -> selected.isEmpty() || row.name().equals(selected.get()))) {
+            throw unavailable();
+        }
+        var rows = new ArrayList<MaterializationStatus>();
+        for (var row : directory.declarations()) {
+            if (selected.isPresent() && !row.name().equals(selected.get())) continue;
+            if (dynamic.isPresent() && row.dynamicTable() != dynamic.get()) continue;
+            rows.add(read(row));
+        }
+        if (selected.isPresent() && rows.isEmpty()) throw missing();
+        requireCurrent();
+        return MaterializationDeclarations.result(dynamic, pattern, rows);
+    }
+
+    private MaterializationStatus read(Declaration row) {
+        var storage = config.storage().orElseThrow(MetaMaterializations::unavailable);
+        try {
+            String path = storage.location().requireRevisionPath(storage.provider().storageType(), row.original());
+            String prefix = root();
+            if (!path.startsWith(prefix) || !path.substring(prefix.length())
+                    .matches("[0-9a-f]{64}/" + row.digest() + "[.]json")) {
+                throw denied();
+            }
+            byte[] bytes = storage.read(row.original(), row.digest(), MAX_BYTES,
+                    access.workflow(), this::requireCurrent);
+            var original = JsonMapperFactory.shared().readValue(bytes, Original.class);
+            if (original.version() != 1 || !identity(row).equals(original.identity())) throw denied();
+            return original.pending().status(row.epoch(), row.suspended(), row.created(), row.updated());
+        } catch (IOException failed) {
+            throw failure(failed);
+        }
+    }
+
+    private Source source(Query query) {
+        if (query.from().size() != 1 || query.selectItems().isEmpty() || query.distinct() || !query.joins().isEmpty()
+                || query.where().isPresent() || !query.groupBy().isEmpty() || query.having().isPresent()
+                || query.qualify().isPresent() || !query.windowDefinitions().isEmpty() || !query.orderBy().isEmpty()
+                || query.rerankBy().isPresent() || query.limit().isPresent() || query.offset().isPresent()) {
+            throw unavailable();
+        }
+        var ref = query.from().get(0);
+        if (ref.name() == null || ref.name().parts().size() != 3 || !ref.equals(new TableRef(ref.name()))) {
+            throw unavailable();
+        }
+        var table = SessionTableNames.resolveTableRef(ref.name().parts(), context.session());
+        var catalog = access.catalog(table.catalog()).orElseThrow(MetaMaterializationSession::denied);
+        config.projection().requireCurrent(scope.tenant(), List.of(catalog));
+        var target = new IcebergInputReader.Target(scope.tenant(), scope.principal(), access.revision(),
+                catalog.name(), catalog.incarnationId(), catalog.revision(), table.schema(), table.table());
+        var response = access.runtime().managedIcebergCatalogAuthority().inputs().read(target,
+                Optional.empty(), Optional.empty(), Optional.empty(), deadline, access.workflow());
+        if (!(response instanceof IcebergInputReader.Input input) || input.rowFilter().isPresent()) throw denied();
+        access.workflow().limit(input.expiresAt());
+        var declaration = new MetaIcebergPlanningRead(config.projection(), config.secrets())
+                .declaration(table, catalog, access, input);
+        var columns = declaration.selection().declaration().requireExactDeclaration().typedColumns();
+        var names = new java.util.HashSet<String>();
+        for (var item : query.selectItems()) {
+            if (item instanceof AllColumns && query.selectItems().size() == 1) {
+                columns.forEach(column -> names.add(column.name()));
+            } else if (!(item instanceof ExpressionItem expression) || expression.alias().isPresent()
+                    || !(expression.expression() instanceof Identifier id) || id.parts().size() != 1
+                    || !names.add(id.parts().get(0))) {
+                throw unavailable();
+            }
+        }
+        if (names.isEmpty()) throw denied();
+        for (var name : names) {
+            var field = input.columns().stream().filter(c -> c.name().equals(name)).findFirst()
+                    .orElseThrow(MetaMaterializationSession::denied);
+            var column = columns.stream().filter(c -> c.name().equals(name)).findFirst()
+                    .orElseThrow(MetaMaterializationSession::denied);
+            if (!field.readable() || field.requiresMask()
+                    || column.fieldId().orElseThrow(MetaMaterializationSession::denied) != field.id()) throw denied();
+        }
+        return new Source(new Name(table.catalog(), table.schema(), table.table()), catalog.incarnationId(),
+                input.uuid());
+    }
+
+    StatementResult create(MaterializationId id, boolean dynamic, Query query, Duration lag,
+            Optional<RefreshMode> mode, Optional<IncrementalStrategy> strategy, boolean ifNotExists) {
+        var name = name(id);
+        if (ifNotExists && directory().declarations().stream()
+                .anyMatch(row -> row.name().equals(name) && row.dynamicTable() == dynamic)) {
+            return result(id, "already declared");
+        }
+        var target = access.catalog(name.catalog()).orElseThrow(MetaMaterializationSession::denied);
+        config.projection().requireCurrent(scope.tenant(), List.of(target));
+        var uuid = ByteBuffer.wrap(HexFormat.of().parseHex(Sha256Digests.sha256Hex(context.queryId())));
+        var identity = new Identity(scope.tenant(), scope.principal(), name, target.incarnationId(), target.revision(),
+                new UUID(uuid.getLong(), uuid.getLong()), dynamic, List.of(source(query)));
+        var original = new Original(1, identity, new AstPrinter().print(query),
+                context.session().userIdentity().groups().stream().sorted().toList(), lag.toMillis(),
+                mode.orElse(null), strategy.orElse(null));
+        if (!Duration.ofMillis(original.lagMillis()).equals(lag)) throw unavailable();
+        original.pending().status(0, false, Instant.EPOCH, Instant.EPOCH);
+        define(original);
+        return result(id, "declared, pending initial refresh");
+    }
+
+    private void define(Original original) {
+        var storage = config.storage().orElseThrow(MetaMaterializations::unavailable);
+        var runtime = access.runtime();
+        var provider = runtime.materializationDefinitionProvider().orElseThrow(MetaMaterializations::unavailable);
+        var workflow = access.workflow();
+        try {
+            var actor = provider.requireProviderActor(provider.currentProviderActor(deadline, workflow), workflow);
+            byte[] bytes = JsonMapperFactory.writer().writeValueAsBytes(original);
+            String digest = Sha256Digests.sha256Hex(bytes);
+            String path = root() + Sha256Digests.sha256Hex(context.queryId()) + "/" + digest + ".json";
+            var prepared = storage.prepare(path, bytes, digest, MAX_BYTES);
+            var intent = attest(original.identity(), 0, new Draft(prepared.target(), digest, actor));
+            var authority = runtime.materializationDefinitions();
+            MetaSourceObjects.committed(authority.mutateOrResolve(
+                    intent, new SourceObjectTransfer.Reserve(), deadline, workflow));
+            storage.transfer(prepared, intent, provider, authority, deadline, workflow, this::requireCurrent);
+        } catch (IOException failed) {
+            throw failure(failed);
+        }
+    }
+
+    private Intent attest(Identity id, long epoch, Operation operation) {
+        requireCurrent();
+        var intent = new Intent(binding.owner(), binding.acceptanceSha256(), scope, id.name(), id.catalog(),
+                id.revision(), id.incarnation(), id.dynamic(), id.sources(), epoch, operation);
+        CoordinatorMetaSqlSessionAdmission.attestMaterialization(context.session().sqlSessionAdmission().orElseThrow(),
+                access.runtime().sourceIssuerAuthority(), intent, deadline, access.workflow());
+        requireCurrent();
+        return intent;
+    }
+
+    StatementResult control(Identifier identifier, boolean dynamic, Control action, boolean ifExists) {
+        var id = MaterializationDeclarations.object(identifier, context);
+        var name = name(id);
+        var directory = directory();
+        if (directory.heads().stream().anyMatch(row -> row.name().equals(name))) throw unavailable();
+        var current = directory.declarations().stream().filter(row -> row.name().equals(name)).findFirst();
+        if (current.isEmpty() && ifExists) return result(id, "not found");
+        var row = current.filter(value -> value.dynamicTable() == dynamic)
+                .orElseThrow(MetaMaterializationSession::missing);
+        var intent = attest(identity(row), Math.incrementExact(row.epoch()), action);
+        try {
+            MetaSourceObjects.committed(access.runtime().materializationDefinitions().mutateOrResolve(
+                    intent, action, deadline, access.workflow()));
+        } catch (IOException failed) {
+            throw failure(failed);
+        }
+        return result(id, action.name());
+    }
+
+    private StatementResult result(MaterializationId id, String outcome) {
+        requireCurrent();
+        String name = id.name().toString();
+        var row = TypedRow.builder().putString("result", name + " " + outcome).build();
+        return new StatementResult(List.of(row), List.of("result"), name, StatementCategory.DYNAMIC_TABLE);
+    }
+}
