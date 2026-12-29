@@ -2143,7 +2143,11 @@ projection fails closed instead of serving stale visibility. An unavailable,
 denied, expired or malformed Meta authority fails the metadata query without a
 PostgreSQL/JDBC grant lookup or local catalog fallback. The root catalog name
 reader supplies the ordered, selected roster independently of SQL row
-serialization; `SHOW CATALOGS` consumes that same ordinary data source. This
+serialization. The managed schema and table name reader likewise supplies
+selected names in their original order. `SHOW CATALOGS`, `SHOW SCHEMAS` and
+`SHOW TABLES` consume these same ordinary readers. The schema and table
+readers materialize SQL rows before the original final deployment and
+live-observation checks, preserving their existing order. This
 does not activate the public REST catalog endpoint in Meta mode. `DESCRIBE TABLE` and
 table-control listings also recheck the Meta visibility decision while their
 existing configured authority continues to evaluate row/column policies and

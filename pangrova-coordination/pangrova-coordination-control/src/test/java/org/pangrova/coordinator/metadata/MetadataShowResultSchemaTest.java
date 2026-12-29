@@ -146,6 +146,55 @@ class MetadataShowResultSchemaTest {
                 .hasMessage("Meta catalog roster changed during metadata read: warehouse");
     }
 
+    @Test
+    void selectedNameDataRetainsOrderSpellingAndEmptyArrowShapes() throws Exception {
+        var schemas = List.of("Sales", "a.name", "older", "zeta");
+        var tables = List.of("orders_2", "Orders", "order-items");
+        var selectedSchemas = ShowDescribeExecutor.schemaNames(schemas, name -> !name.equals("older"));
+        var selectedTables = ShowDescribeExecutor.tableNames(tables, name -> true);
+        assertThat(selectedSchemas).containsExactly("Sales", "a.name", "zeta");
+        assertThat(selectedTables).containsExactlyElementsOf(tables);
+        assertThat(ShowDescribeExecutor.schemaNames(List.of(), name -> true)).isEmpty();
+        assertThat(ShowDescribeExecutor.tableNames(List.of(), name -> true)).isEmpty();
+        try (var results = new ResultHarness()) {
+            var schemaStatement = new ShowSchemasStatement("test_cat");
+            var tableStatement = new ShowTablesStatement(List.of("test_cat", "default"));
+            var showSchemas = new ShowSchemasTask((statement, session) ->
+                    ShowDescribeExecutor.schemaRows(schemas, name -> !name.equals("older")));
+            var showTables = new ShowTablesTask((statement, session) ->
+                    ShowDescribeExecutor.tableRows(tables, name -> true));
+            assertThat(results.execute(schemaStatement, showSchemas, List.of("schema_name")))
+                    .isEqualTo(selectedSchemas.stream().map(List::of).toList());
+            assertThat(results.execute(tableStatement, showTables, List.of("table_name")))
+                    .isEqualTo(selectedTables.stream().map(List::of).toList());
+            var emptySchemas = new ShowSchemasTask((statement, session) ->
+                    ShowDescribeExecutor.schemaRows(List.of(), ignored -> true));
+            var emptyTables = new ShowTablesTask((statement, session) ->
+                    ShowDescribeExecutor.tableRows(List.of(), ignored -> true));
+            assertThat(results.execute(schemaStatement, emptySchemas, List.of("schema_name"))).isEmpty();
+            assertThat(results.execute(tableStatement, emptyTables, List.of("table_name"))).isEmpty();
+        }
+    }
+
+    @Test
+    void unavailableNamesCannotProduceAPartialOrEmptySuccessfulListing() {
+        var names = List.of("first", "second");
+        java.util.function.Predicate<String> unavailable = name -> {
+            if (name.equals("second")) {
+                throw new IllegalStateException("Listing observation unavailable");
+            }
+            return true;
+        };
+        assertThatThrownBy(() -> ShowDescribeExecutor.schemaNames(names, unavailable))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Listing observation unavailable");
+        assertThatThrownBy(() -> ShowDescribeExecutor.tableNames(names, unavailable))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Listing observation unavailable");
+        assertThatThrownBy(() -> ShowDescribeExecutor.schemaRows(names, unavailable))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Listing observation unavailable");
+        assertThatThrownBy(() -> ShowDescribeExecutor.tableRows(names, unavailable))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Listing observation unavailable");
+    }
+
     private static CatalogSnapshot selectedCatalog(String name) {
         return new CatalogSnapshot(name, "inc-" + name, 1, "a".repeat(64),
                 "iceberg", "CONNECTOR", "ACTIVE", "SERVING", Set.of("tenant-a"));

@@ -110,9 +110,19 @@ public final class ShowDescribeExecutor {
         return checkedRows(authority, catalog, context.tenantId(), rows);
     }
 
+    /** Ordinary schema names in connector order, independently of the result transport. */
+    public static List<String> schemaNames(List<String> schemas, java.util.function.Predicate<String> visible) {
+        return visibleSchemas(schemas, visible).toList();
+    }
+
+    private static java.util.stream.Stream<String> visibleSchemas(
+            List<String> schemas, java.util.function.Predicate<String> visible) {
+        return schemas.stream().filter(name -> !InternalNamespace.isReservedSchema(name)).filter(visible);
+    }
+
     /** Keep connector order and omit internal names before applying per-schema visibility. */
     public static List<TypedRow> schemaRows(List<String> schemas, java.util.function.Predicate<String> visible) {
-        return schemas.stream().filter(name -> !InternalNamespace.isReservedSchema(name)).filter(visible)
+        return visibleSchemas(schemas, visible)
                 .map(name -> TypedRow.builder().putString("schema_name", name).build()).toList();
     }
 
@@ -167,9 +177,19 @@ public final class ShowDescribeExecutor {
         return new TableNamespace(parts.size() == 2 ? parts.get(0) : SessionTableNames.defaultCatalog(context), schema);
     }
 
+    /** Ordinary table names in connector order, independently of the result transport. */
+    public static List<String> tableNames(List<String> tables, java.util.function.Predicate<String> visible) {
+        return visibleTables(tables, visible).toList();
+    }
+
+    private static java.util.stream.Stream<String> visibleTables(
+            List<String> tables, java.util.function.Predicate<String> visible) {
+        return tables.stream().filter(name -> !InternalNamespace.isReservedTable(name)).filter(visible);
+    }
+
     /** Preserve authorized listing order and exclude internal generations on both SQL paths. */
     public static List<TypedRow> tableRows(List<String> names, java.util.function.Predicate<String> visible) {
-        return names.stream().filter(name -> !InternalNamespace.isReservedTable(name)).filter(visible)
+        return visibleTables(names, visible)
                 .map(name -> TypedRow.builder().putString("table_name", name).build()).toList();
     }
 

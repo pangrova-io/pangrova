@@ -2179,6 +2179,33 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void ordinaryMetaNameProjectionMatchesSqlRows() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var source = fixture.sourceAuthority;
+            var projection = schemaProjection(source, "meta");
+            var authority = new CoordinatorMetaCatalogAuthority(fixture.runtime);
+            var names = new MetaCatalogNameListing(authority, projection);
+            var session = metadataSession("tenant-a");
+            var context = new StatementExecutionContext(new QueryStateMachine(), session.queryId(), session);
+            var schemaSql = new org.pangrova.parser.api.ast.ShowSchemasStatement("lake");
+            var schemas = names.schemas(session.userIdentity(), session.tenantId(), "lake");
+            assertThat(schemas).containsExactly("raw");
+            assertThat(QueryExecutionBootstrap.managedSchemas(authority, projection).execute(schemaSql, context).rows())
+                    .extracting(row -> row.getString("schema_name")).containsExactlyElementsOf(schemas);
+
+            var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            source.catalogAclGrants = List.of(catalogGrant(1, "SHOW_TABLES", "SCHEMA", "lake", "raw", null, now),
+                    catalogGrant(2, "SELECT", "SCHEMA", "lake", "raw", null, now));
+            var tables = names.tables(session.userIdentity(), session.tenantId(), "lake", "raw");
+            assertThat(tables).containsExactly("events", "orders");
+            var tableSql = new org.pangrova.parser.api.ast.statement.ShowTablesStatement(List.of("lake", "raw"));
+            assertThat(QueryExecutionBootstrap.managedTables(authority, projection).execute(tableSql, context).rows())
+                    .extracting(row -> row.getString("table_name")).containsExactlyElementsOf(tables);
+        }
+    }
+
+    @Test
     void managedTablesRequireShowAndSelectAtTheSameRevision() throws Exception {
         try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);

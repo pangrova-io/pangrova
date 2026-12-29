@@ -29,11 +29,8 @@ import org.pangrova.coordinator.query.execution.dispatch.task.catalog.ShowCatalo
 import org.pangrova.coordinator.query.execution.dispatch.task.ShowTablesTask;
 import org.pangrova.coordinator.query.execution.dispatch.task.catalog.ShowSchemasTask;
 import org.pangrova.coordinator.query.statement.ShowDescribeExecutor;
-import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.parser.api.ast.ShowSchemasStatement;
 import org.pangrova.parser.api.ast.statement.ShowTablesStatement;
-import org.pangrova.query.api.session.QuerySession;
-import org.pangrova.types.value.TypedRow;
 import org.pangrova.coordinator.scheduler.placement.CacheAffinityAssigner;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.result.CoordinatorResultService;
@@ -451,34 +448,18 @@ final class QueryExecutionBootstrap {
 
     static ShowSchemasTask managedSchemas(CoordinatorMetaCatalogAuthority catalogs,
             MetaCatalogDeploymentProjection projection) {
-        return new ShowSchemasTask((statement, session) -> managedNames(catalogs, projection,
-                session, statement.catalogName(), Optional.empty()));
+        var names = new MetaCatalogNameListing(catalogs, projection);
+        return new ShowSchemasTask((statement, session) -> names.schemaRows(
+                session.userIdentity(), session.tenantId(), statement.catalogName()));
     }
 
     static ShowTablesTask managedTables(CoordinatorMetaCatalogAuthority catalogs,
             MetaCatalogDeploymentProjection projection) {
+        var names = new MetaCatalogNameListing(catalogs, projection);
         return new ShowTablesTask((statement, session) -> {
             var target = ShowDescribeExecutor.tableNamespace(statement, session);
-            return managedNames(catalogs, projection, session, target.catalog(), Optional.of(target.schema()));
+            return names.tableRows(session.userIdentity(), session.tenantId(), target.catalog(), target.schema());
         });
-    }
-
-    private static List<TypedRow> managedNames(CoordinatorMetaCatalogAuthority catalogs,
-            MetaCatalogDeploymentProjection projection, QuerySession session, String name, Optional<String> schema) {
-        var tenant = session.tenantId();
-        var access = catalogs.listingAccess(session.userIdentity(), tenant, name, schema);
-        var catalog = access.catalog(name).orElseThrow(() -> new CatalogBackendException("Catalog unavailable"));
-        projection.requireCurrent(tenant, List.of(catalog));
-        projection.getCatalogDescriptor(name).filter(catalog::matches)
-                .filter(MetaCatalogDeploymentProjection::supportsNameListing)
-                .orElseThrow(() -> new CatalogBackendException("Expected a managed Meta catalog"));
-        var names = access.visibleNames(catalog, schema);
-        var rows = schema.isPresent()
-                ? ShowDescribeExecutor.tableRows(names, table -> access.canSelectTable(name, schema.get(), table))
-                : ShowDescribeExecutor.schemaRows(names, value -> access.canAccessSchema(name, value));
-        projection.requireCurrent(tenant, List.of(catalog));
-        access.requireLive();
-        return rows;
     }
 
     /** Statements whose full authorities do not require the connector or table metadata graph. */
