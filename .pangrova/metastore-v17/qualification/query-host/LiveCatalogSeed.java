@@ -78,7 +78,8 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             assertEquals(fence, term.getHolder());
             var guard = MetaCallDeadline.start(end, LIMIT);
             var client = definitions.checkpoints();
-            var page = client.discover(fence, term.getEpoch(), Optional.empty(), end, guard);
+            var page = metadata.readPage(MetadataPageRequest.runningStreams(
+                    StreamState.RUNNING_PAGE_SCHEMA, fence, term.getEpoch(), Optional.empty()), end, guard);
             assertEquals(1, page.rows().size());
             var row = page.rows().get(0);
             assertEquals("order_changes", row.name());
@@ -102,7 +103,8 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             assertTrue(leaders.begin(LiveMaintenanceTerm.release("streams-end", term), end)
                     .submit().getReceipt().getLeadership().getReleased());
             org.junit.jupiter.api.Assertions.assertThrows(IOException.class,
-                    () -> client.discover(fence, term.getEpoch(), Optional.empty(), end, guard));
+                    () -> metadata.readPage(MetadataPageRequest.runningStreams(
+                            StreamState.RUNNING_PAGE_SCHEMA, fence, term.getEpoch(), Optional.empty()), end, guard));
             member.beginDrain(end);
             assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, member.retire(end).getLifecycle());
             System.out.println("PASS Kafka enrollment, duplicate, source replacement refusal and retired term");

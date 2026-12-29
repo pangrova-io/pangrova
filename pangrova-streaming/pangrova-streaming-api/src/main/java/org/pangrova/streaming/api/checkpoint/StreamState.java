@@ -64,6 +64,10 @@ public record StreamState(
     public static final MetadataReadSchema READ_SCHEMA =
             new MetadataReadSchema("streaming", "stream-definitions", 1);
 
+    /** Running stream enumeration uses an actual cursor and expiration, never a complete-list projection. */
+    public static final MetadataReadSchema RUNNING_PAGE_SCHEMA =
+            new MetadataReadSchema("streaming", "running-streams", 1);
+
     /** Hard upper bound and default for the admitted offset width of one partition per publication. */
     public static final int MAX_BATCH_OFFSETS_PER_PARTITION = 1_000;
     private static final String BATCH_SIZE_PROPERTY = "batch_size";

@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.cdc.CdcSourceInventory.PartitionExtent;
+import org.pangrova.metastore.api.MetadataPage;
 import org.pangrova.metastore.client.StreamCheckpointClient;
 import org.pangrova.metastore.client.StreamDefinitionClient;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
@@ -80,6 +81,49 @@ class MetaStreamDiscoveryTest {
     }
 
     @Test
+    void boundedRunningPagesVisitEveryCheckpointInOrderAndFinishOnlyAtEmptyNext() {
+        var scope = new StreamDefinitionClient.Scope("tenant", "creator", 1);
+        var rows = java.util.stream.IntStream.rangeClosed(1, 10)
+                .mapToObj(i -> new StreamCheckpointClient.Current(scope, "stream-" + i,
+                        new java.util.UUID(0, i), 0)).toList();
+        var scan = new MetaStreamDiscovery.Scan();
+        var next = rows.get(7).cursor();
+        var page = new MetadataPage<>(rows.subList(0, 8), Optional.of(next),
+                java.time.Instant.ofEpochSecond(100));
+        var visits = new java.util.ArrayList<String>();
+        scan.visit(page, () -> {}, row -> {
+            assertThat(scan.cursor()).contains(row.cursor());
+            visits.add(row.name());
+        });
+        assertThat(scan.cursor()).contains(next);
+        assertThat(visits).containsExactlyElementsOf(rows.subList(0, 8).stream()
+                .map(StreamCheckpointClient.Current::name).toList());
+
+        var tail = new MetadataPage<StreamCheckpointClient.Current, ByteString>(
+                rows.subList(8, 10), Optional.empty(), java.time.Instant.ofEpochSecond(101));
+        scan.visit(tail, () -> {}, row -> {
+            assertThat(scan.cursor()).contains(row.cursor());
+            visits.add(row.name());
+        });
+        assertThat(visits).containsExactlyElementsOf(rows.stream().map(StreamCheckpointClient.Current::name).toList());
+        assertThat(scan.cursor()).isEmpty();
+    }
+
+    @Test
+    void emptyVisiblePageKeepsItsAuthoritativeContinuation() {
+        var scope = new StreamDefinitionClient.Scope("tenant", "creator", 1);
+        var continuation = new StreamCheckpointClient.Current(scope, "invisible", new java.util.UUID(0, 9), 0)
+                .cursor();
+        var scan = new MetaStreamDiscovery.Scan();
+        var page = new MetadataPage<StreamCheckpointClient.Current, ByteString>(List.of(),
+                Optional.of(continuation), java.time.Instant.ofEpochSecond(100));
+        var visits = new java.util.ArrayList<String>();
+        scan.visit(page, () -> {}, row -> visits.add(row.name()));
+        assertThat(visits).isEmpty();
+        assertThat(scan.cursor()).contains(continuation);
+    }
+
+    @Test
     void expiredPageResumesAfterTheVisitedCheckpointAndLeadershipStartsANewScan() {
         var scope = new StreamDefinitionClient.Scope("tenant", "creator", 1);
         var id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff");
@@ -87,7 +131,8 @@ class MetaStreamDiscoveryTest {
         var later = java.util.UUID.fromString("ff112233-4455-6677-8899-aabbccddeeff");
         var second = new StreamCheckpointClient.Current(scope, "b", later, 0);
         var scan = new MetaStreamDiscovery.Scan();
-        var page = new StreamCheckpointClient.Page(List.of(first, second), Optional.empty(), java.time.Instant.EPOCH);
+        var page = new MetadataPage<StreamCheckpointClient.Current, ByteString>(List.of(first, second),
+                Optional.empty(), java.time.Instant.EPOCH);
         var visits = new java.util.ArrayList<String>();
         assertThatThrownBy(() -> scan.visit(page, () -> {
             if (!visits.isEmpty()) throw new IllegalStateException("expired");
@@ -95,7 +140,8 @@ class MetaStreamDiscoveryTest {
         assertThat(scan.cursor()).contains(ByteString.copyFrom(
                 java.util.HexFormat.of().parseHex("00112233445566778899aabbccddeeff")));
         assertThat(new MetaStreamDiscovery.Scan().cursor()).isEmpty();
-        var remaining = new StreamCheckpointClient.Page(List.of(second), Optional.empty(), page.expiresAt());
+        var remaining = new MetadataPage<StreamCheckpointClient.Current, ByteString>(List.of(second),
+                Optional.empty(), page.expiresAt());
         scan.visit(remaining, () -> {}, row -> visits.add(row.name()));
         assertThat(visits).containsExactly("a", "b");
         assertThat(scan.cursor()).isEmpty();

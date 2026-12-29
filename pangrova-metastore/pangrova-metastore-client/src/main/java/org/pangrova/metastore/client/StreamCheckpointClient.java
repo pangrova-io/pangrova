@@ -3,6 +3,7 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import io.grpc.Channel;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.metastore.api.MetadataPage;
 import org.pangrova.metastore.client.StreamDefinitionClient.Definition;
 import org.pangrova.metastore.client.StreamDefinitionClient.Scope;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
@@ -64,10 +65,8 @@ public final class StreamCheckpointClient {
         }
     }
 
-    public record Page(java.util.List<Current> rows, Optional<ByteString> next, Instant expiresAt) {}
-
     /** One bounded page under the current source route and original maintenance holder. */
-    public Page discover(CoordinatorProcessFence holder, long term, Optional<ByteString> after,
+    MetadataPage<Current, ByteString> discover(CoordinatorProcessFence holder, long term, Optional<ByteString> after,
             Instant deadline, MetaCallDeadline workflow) throws java.io.IOException {
         CoordinatorMembershipIntentCodec.requireFence(holder);
         if (term <= 0) throw invalid(INVALID);
@@ -92,7 +91,7 @@ public final class StreamCheckpointClient {
         return decode(page, after, expires);
     }
 
-    private static Page decode(org.pangrova.protocol.meta.v1.RunningStreamPage page,
+    static MetadataPage<Current, ByteString> decode(org.pangrova.protocol.meta.v1.RunningStreamPage page,
             Optional<ByteString> after, Instant expires) {
         var order = ByteString.unsignedLexicographicalComparator();
         var previous = after.orElse(ByteString.EMPTY);
@@ -111,8 +110,7 @@ public final class StreamCheckpointClient {
                 || order.compare(previous, page.getNext()) > 0)) {
             throw invalid(INVALID);
         }
-        return new Page(java.util.List.copyOf(rows), page.hasNext() ? Optional.of(page.getNext()) : Optional.empty(),
-                expires);
+        return new MetadataPage<>(rows, page.hasNext() ? Optional.of(page.getNext()) : Optional.empty(), expires);
     }
 
     public sealed interface Result permits Confirmed, Refused, Unknown {}

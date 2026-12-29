@@ -5,8 +5,10 @@ import org.pangrova.common.concurrency.ExecutorDrain;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner.SourceOffsets;
 import org.pangrova.coordinator.streaming.MetaCdcPartitionVector;
+import org.pangrova.metastore.api.MetadataPage;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.MetadataListRequest;
+import org.pangrova.metastore.client.MetadataPageRequest;
 import org.pangrova.metastore.client.StreamCheckpointClient;
 import org.pangrova.metastore.client.StreamCheckpointClient.Current;
 import org.pangrova.protocol.meta.v1.StreamEnrollment;
@@ -74,7 +76,7 @@ final class MetaStreamDiscovery implements AutoCloseable {
 
         Optional<ByteString> cursor() { return cursor; }
 
-        void visit(StreamCheckpointClient.Page page, Runnable requireLive,
+        void visit(MetadataPage<Current, ByteString> page, Runnable requireLive,
                 java.util.function.Consumer<Current> visit) {
             for (var row : page.rows()) {
                 requireLive.run();
@@ -93,8 +95,10 @@ final class MetaStreamDiscovery implements AutoCloseable {
             var workflow = MetaCallDeadline.start(deadline, BUDGET);
             runtime.requireConfirmedReady(workflow);
             var holder = runtime.currentProcessFence();
-            var page = runtime.streamDefinitions().checkpoints().discover(
-                    holder, term.getAsLong(), scan.cursor(), deadline, workflow);
+            var page = runtime.metadataReadScope().readPage(
+                    MetadataPageRequest.runningStreams(StreamState.RUNNING_PAGE_SCHEMA,
+                            holder, term.getAsLong(), scan.cursor()),
+                    deadline, workflow);
             scan.visit(page, workflow::requireLive, row -> {
                 try {
                     enroll(row, holder, term.getAsLong(), page.expiresAt(), workflow);

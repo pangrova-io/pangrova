@@ -92,6 +92,12 @@ public final class SelectedMetaScope {
         return client.readList(route, request, deadline, workflow);
     }
 
+    /** Read one registered cursor page, retaining its original observation expiry and continuation. */
+    public <P, E extends Exception> P readPage(
+            MetadataPageRequest<P, E> request, Instant deadline, MetaCallDeadline workflow) throws E {
+        return client.readPage(route, request, deadline, workflow);
+    }
+
     public SemanticViewAuthorityClient semanticViewAuthority() {
         return client.semanticViewAuthority(route);
     }

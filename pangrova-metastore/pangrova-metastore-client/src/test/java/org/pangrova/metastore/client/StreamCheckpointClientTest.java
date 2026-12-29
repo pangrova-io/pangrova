@@ -2,13 +2,21 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
+import org.pangrova.metastore.api.MetadataPage;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
+import org.pangrova.protocol.meta.v1.RunningStream;
+import org.pangrova.protocol.meta.v1.RunningStreamPage;
 import org.pangrova.protocol.meta.v1.StreamCommitProgress;
 import org.pangrova.protocol.meta.v1.StreamDefinitionRecord;
 import org.pangrova.protocol.meta.v1.StreamEnrollment;
 import org.pangrova.protocol.meta.v1.StreamInitialOffset;
 import org.pangrova.protocol.meta.v1.StreamPartitionProgress;
 import org.pangrova.protocol.meta.v1.StreamWatermarkPolicy;
+
+import java.nio.ByteBuffer;
+import java.time.Instant;
+import java.util.Optional;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -61,6 +69,54 @@ class StreamCheckpointClientTest {
         invalidProgress(record.toBuilder().setProgress(progress.clone().setPoints(0, point.clone().setPartition(2))));
         invalidProgress(record.toBuilder().setEnrollment(enrolled.addPartitions(FIRST.toBuilder().setPartition(1))));
         invalidProgress(record.toBuilder().setEnrollment(VALUE));
+    }
+
+    @Test
+    void runningPagesKeepExactRowsContinuationAndExpiryAcrossFixedPages() {
+        var expires = Instant.ofEpochSecond(1000);
+        var first = RunningStreamPage.newBuilder().setAuthorizationRevision(7).setNext(checkpoint(8));
+        IntStream.rangeClosed(1, 8).mapToObj(StreamCheckpointClientTest::running).forEach(first::addStreams);
+        MetadataPage<StreamCheckpointClient.Current, ByteString> decoded =
+                StreamCheckpointClient.decode(first.build(), Optional.empty(), expires);
+        assertThat(decoded.rows()).extracting(StreamCheckpointClient.Current::cursor)
+                .containsExactlyElementsOf(IntStream.rangeClosed(1, 8).mapToObj(StreamCheckpointClientTest::checkpoint).toList());
+        assertThat(decoded.next()).contains(checkpoint(8));
+        assertThat(decoded.expiresAt()).isEqualTo(expires);
+        assertThatThrownBy(() -> decoded.rows().clear()).isInstanceOf(UnsupportedOperationException.class);
+
+        var last = RunningStreamPage.newBuilder().setAuthorizationRevision(7)
+                .addStreams(running(9)).addStreams(running(10)).build();
+        var finalPage = StreamCheckpointClient.decode(last, decoded.next(), expires.plusSeconds(1));
+        assertThat(finalPage.rows()).extracting(StreamCheckpointClient.Current::cursor)
+                .containsExactly(checkpoint(9), checkpoint(10));
+        assertThat(finalPage.next()).isEmpty();
+        assertThat(finalPage.expiresAt()).isEqualTo(expires.plusSeconds(1));
+    }
+
+    @Test
+    void filteredRunningPagesNeverInferContinuationFromVisibleRows() {
+        var expires = Instant.ofEpochSecond(1000);
+        var filtered = RunningStreamPage.newBuilder().setAuthorizationRevision(7).setNext(checkpoint(8));
+        var empty = StreamCheckpointClient.decode(filtered.build(), Optional.empty(), expires);
+        assertThat(empty.rows()).isEmpty();
+        assertThat(empty.next()).contains(checkpoint(8));
+        assertThat(empty.expiresAt()).isEqualTo(expires);
+
+        var visible = filtered.addStreams(running(1)).addStreams(running(3)).build();
+        var decoded = StreamCheckpointClient.decode(visible, Optional.empty(), expires);
+        assertThat(decoded.rows()).extracting(StreamCheckpointClient.Current::cursor)
+                .containsExactly(checkpoint(1), checkpoint(3));
+        assertThat(decoded.next()).contains(checkpoint(8));
+        assertThat(decoded.expiresAt()).isEqualTo(expires);
+    }
+
+    private static RunningStream running(int id) {
+        return RunningStream.newBuilder().setTenant("tenant").setPrincipal("reader")
+                .setName("stream-" + id).setCheckpoint(checkpoint(id)).setEpoch(1).build();
+    }
+
+    private static ByteString checkpoint(int id) {
+        return ByteString.copyFrom(ByteBuffer.allocate(16).putLong(1).putLong(id).array());
     }
 
     private static void invalidProgress(StreamDefinitionRecord.Builder value) {
