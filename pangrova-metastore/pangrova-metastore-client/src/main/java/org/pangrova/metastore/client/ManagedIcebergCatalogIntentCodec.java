@@ -83,8 +83,8 @@ public final class ManagedIcebergCatalogIntentCodec {
     }
 
     /** One exact model cut per distinct dependency, sorted by unsigned UTF-8 name. */
-    public record ModelBinding(String name, UUID incarnation, int version, int dimension, String digest) {
-        public ModelBinding {
+    public record PinnedModelRevision(String name, UUID incarnation, int version, int dimension, String digest) {
+        public PinnedModelRevision {
             identifier(name, "model");
             nonZero(incarnation);
             if (version < 0 || dimension < 1 || dimension > MAX_DIMENSION) throw invalid("model version or dimension");
@@ -92,7 +92,7 @@ public final class ManagedIcebergCatalogIntentCodec {
         }
     }
 
-    public record GeneratedColumns(String declaration, List<ModelBinding> models) {
+    public record GeneratedColumns(String declaration, List<PinnedModelRevision> models) {
         public GeneratedColumns {
             SourceCatalogIntentCodec.digestBytes(declaration);
             models = List.copyOf(models);

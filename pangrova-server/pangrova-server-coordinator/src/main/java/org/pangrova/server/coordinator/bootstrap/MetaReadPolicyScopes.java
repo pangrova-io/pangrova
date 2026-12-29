@@ -19,13 +19,13 @@ final class MetaReadPolicyScopes {
     private MetaReadPolicyScopes() {}
 
     @FunctionalInterface
-    interface Binding {
+    interface ScopedPolicyReader {
         MetaTableReadAuthorization.Policy select(String principal, QualifiedTableName name,
                 CoordinatorMetaCatalogAuthority.Access access);
     }
 
-    static Map<QualifiedTableName, Binding> bind(Set<Target> targets, MetaIcebergPlanningRead declarations) {
-        Map<QualifiedTableName, Binding> scopes = new HashMap<>();
+    static Map<QualifiedTableName, ScopedPolicyReader> bind(Set<Target> targets, MetaIcebergPlanningRead declarations) {
+        Map<QualifiedTableName, ScopedPolicyReader> scopes = new HashMap<>();
         for (var target : targets) {
             var key = new QualifiedTableName(target.catalog(), target.schema(), target.table());
             var scope = target.metadataScope().orElseThrow(MetaReadPolicyScopes::denied);

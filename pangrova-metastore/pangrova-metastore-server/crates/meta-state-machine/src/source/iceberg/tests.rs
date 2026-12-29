@@ -431,7 +431,7 @@ fn materialization_occupies_original_namespace_and_prevents_table_shadowing() {
 
 #[test]
 fn generated_model_index_follows_uuid_and_is_removed_only_with_the_live_binding() {
-    use meta_protocol::managed::iceberg::{GeneratedColumns, ModelBinding, ModelReference};
+    use meta_protocol::managed::iceberg::{GeneratedColumns, ModelReference, PinnedModelRevision};
     with_db("generated-index", |db, limits| {
         put(db, limits, namespace(1, vec![]));
         let SourceCell::ManagedIcebergTable(mut row) = table(1) else {
@@ -451,7 +451,7 @@ fn generated_model_index_follows_uuid_and_is_removed_only_with_the_live_binding(
             },
             snapshot: None,
             declaration: [8; 32],
-            models: vec![ModelBinding {
+            models: vec![PinnedModelRevision {
                 name: "vec".into(),
                 incarnation: [6; 16],
                 version: 4,

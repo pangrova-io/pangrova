@@ -4,7 +4,7 @@ import org.pangrova.ai.control.exception.ModelNotFoundException;
 import org.pangrova.planner.metadata.TableDeclarationCompiler;
 import org.pangrova.metastore.client.EmbeddingAuthorityClient;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.GeneratedColumns;
-import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.ModelBinding;
+import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.PinnedModelRevision;
 import org.pangrova.protocol.meta.v1.EmbeddingModelRevision;
 import org.pangrova.protocol.type.VectorLogicalType;
 import org.pangrova.protocol.v2.ExecutionMode;
@@ -36,7 +36,7 @@ final class MetaGeneratedColumns {
             Function<String, EmbeddingModelRevision> resolve) {
         var declaration = TableDeclarationCompiler.generatedDeclaration(properties);
         if (declaration.isEmpty()) return Optional.empty();
-        var bindings = new TreeMap<String, ModelBinding>((left, right) ->
+        var bindings = new TreeMap<String, PinnedModelRevision>((left, right) ->
                 Arrays.compareUnsigned(left.getBytes(StandardCharsets.UTF_8), right.getBytes(StandardCharsets.UTF_8)));
         for (var column : declaration.orElseThrow().columns().getDefinitionsList()) {
             if (column.getExecutionMode() != ExecutionMode.EXECUTION_MODE_ASYNC) {
@@ -51,11 +51,11 @@ final class MetaGeneratedColumns {
         return Optional.of(new GeneratedColumns(declaration.orElseThrow().sha256(), List.copyOf(bindings.values())));
     }
 
-    private static ModelBinding binding(String name, EmbeddingModelRevision model) {
+    private static PinnedModelRevision binding(String name, EmbeddingModelRevision model) {
         if (!name.equals(model.getName())) throw new SecurityException("Model selection changed");
         var digest = EmbeddingAuthorityClient.digest(model);
         var id = model.getIncarnation().asReadOnlyByteBuffer();
-        return new ModelBinding(name, new UUID(id.getLong(), id.getLong()), model.getVersion(),
+        return new PinnedModelRevision(name, new UUID(id.getLong(), id.getLong()), model.getVersion(),
                 model.getDimension(), HexFormat.of().formatHex(digest.toByteArray()));
     }
 }

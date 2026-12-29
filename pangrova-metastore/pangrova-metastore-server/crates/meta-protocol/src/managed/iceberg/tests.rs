@@ -904,7 +904,7 @@ fn generated_create_binds_the_declaration_model_incarnation_and_revision() {
             },
             snapshot: None,
             declaration: [8; 32],
-            models: vec![ModelBinding {
+            models: vec![PinnedModelRevision {
                 name: "vec".into(),
                 incarnation: [6; 16],
                 version: 4,

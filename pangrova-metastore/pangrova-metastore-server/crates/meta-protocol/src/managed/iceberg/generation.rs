@@ -24,7 +24,7 @@ fn bytes<const N: usize>(r: &mut Cursor<'_>) -> Result<[u8; N], CodecError> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ModelBinding {
+pub struct PinnedModelRevision {
     pub name: String,
     pub incarnation: [u8; 16],
     pub version: u32,
@@ -32,7 +32,7 @@ pub struct ModelBinding {
     pub digest: Hash,
 }
 
-impl ModelBinding {
+impl PinnedModelRevision {
     pub fn matches(&self, model: &Model) -> Result<bool, CodecError> {
         Ok(self.name == model.name
             && self.incarnation == model.incarnation
@@ -47,7 +47,7 @@ pub struct GeneratedColumns {
     pub metadata: ImmutableObjectRef,
     pub snapshot: Option<(u64, u64)>,
     pub declaration: Hash,
-    pub models: Vec<ModelBinding>,
+    pub models: Vec<PinnedModelRevision>,
 }
 
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
@@ -112,7 +112,7 @@ impl GeneratedColumns {
         }
         let mut models = Vec::with_capacity(count);
         for _ in 0..count {
-            models.push(ModelBinding {
+            models.push(PinnedModelRevision {
                 name: read_name(r)?,
                 incarnation: bytes(r)?,
                 version: u32::from_be_bytes(bytes(r)?),

@@ -6,7 +6,7 @@
 mod action;
 mod catalog;
 mod generation;
-pub use generation::{GeneratedColumns, ModelBinding, ModelReference, MODEL_REFERENCE_TAG};
+pub use generation::{GeneratedColumns, ModelReference, PinnedModelRevision, MODEL_REFERENCE_TAG};
 mod identity;
 mod input;
 pub use input::*;
