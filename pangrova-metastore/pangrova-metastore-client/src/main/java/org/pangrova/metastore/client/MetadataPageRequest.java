@@ -35,8 +35,9 @@ public abstract sealed class MetadataPageRequest<P, E extends Exception> {
     abstract P execute(MetaClient client, MetaRoute route, Instant deadline, MetaCallDeadline workflow) throws E;
 
     /** The original running stream enumeration, with its original maintenance selection. */
-    public static MetadataPageRequest<MetadataPage<StreamCheckpointClient.Current, ByteString>, IOException> runningStreams(
-            MetadataReadSchema schema, CoordinatorProcessFence holder, long term, Optional<ByteString> after) {
+    public static MetadataPageRequest<MetadataPage<StreamCheckpointClient.Current, ByteString>, IOException>
+            runningStreams(MetadataReadSchema schema, CoordinatorProcessFence holder, long term,
+                    Optional<ByteString> after) {
         if (!RUNNING_STREAMS.equals(schema)) {
             throw new IllegalArgumentException("Unsupported running stream page schema");
         }
@@ -49,7 +50,8 @@ public abstract sealed class MetadataPageRequest<P, E extends Exception> {
         private final long term;
         private final Optional<ByteString> after;
 
-        private RunningStreams(MetadataReadSchema schema, CoordinatorProcessFence holder, long term, Optional<ByteString> after) {
+        private RunningStreams(MetadataReadSchema schema, CoordinatorProcessFence holder, long term,
+                Optional<ByteString> after) {
             super(schema);
             this.holder = holder;
             this.term = term;

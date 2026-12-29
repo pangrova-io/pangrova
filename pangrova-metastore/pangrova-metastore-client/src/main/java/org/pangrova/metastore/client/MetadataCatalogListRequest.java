@@ -34,6 +34,7 @@ public abstract sealed class MetadataCatalogListRequest<R>
         this.authorizationRevision = authorizationRevision;
     }
 
+    /** Complete bounded list of visible namespace names in the selected catalog. */
     public static NamespaceNames visibleNamespaces(MetadataReadSchema schema, String tenant, String principal,
             String catalog, String incarnation, long catalogRevision, long authorizationRevision) {
         if (!VISIBLE_NAMESPACES.equals(schema)) {
@@ -43,6 +44,7 @@ public abstract sealed class MetadataCatalogListRequest<R>
                 authorizationRevision);
     }
 
+    /** Complete bounded list of visible table names in the selected namespace. */
     public static TableNames visibleTables(MetadataReadSchema schema, String tenant, String principal,
             String catalog, String namespace, String incarnation, long catalogRevision, long authorizationRevision) {
         if (!VISIBLE_TABLES.equals(schema)) {
@@ -69,7 +71,8 @@ public abstract sealed class MetadataCatalogListRequest<R>
         private final String namespace;
 
         private TableNames(MetadataReadSchema schema, String tenant, String principal,
-                String catalog, String namespace, String incarnation, long catalogRevision, long authorizationRevision) {
+                String catalog, String namespace, String incarnation, long catalogRevision,
+                long authorizationRevision) {
             super(schema, tenant, principal, catalog, incarnation, catalogRevision, authorizationRevision);
             this.namespace = namespace;
         }

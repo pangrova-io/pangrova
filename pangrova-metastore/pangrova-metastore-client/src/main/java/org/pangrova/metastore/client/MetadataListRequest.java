@@ -16,9 +16,11 @@ import java.util.Optional;
 @Internal
 public abstract sealed class MetadataListRequest<R, E extends Exception>
         extends MetadataBoundedListRequest<R, E> {
-    private static final MetadataReadSchema SEMANTIC_STATUS = new MetadataReadSchema("semantic", "view-version-status", 1);
+    private static final MetadataReadSchema SEMANTIC_STATUS =
+            new MetadataReadSchema("semantic", "view-version-status", 1);
 
-    private static final MetadataReadSchema STREAM_DEFINITIONS = new MetadataReadSchema("streaming", "stream-definitions", 1);
+    private static final MetadataReadSchema STREAM_DEFINITIONS =
+            new MetadataReadSchema("streaming", "stream-definitions", 1);
 
     private static final MetadataReadSchema MATERIALIZATION_PUBLICATIONS =
             new MetadataReadSchema("materialization", "publications", 1);
@@ -55,6 +57,7 @@ public abstract sealed class MetadataListRequest<R, E extends Exception>
             return client.semanticViewAuthority(route).statuses(scope, limit, deadline, workflow);
         }
     }
+
     /** Exact stream name or the original complete bounded list of stream definitions. */
     public static MetadataListRequest<List<StreamDefinitionClient.Definition>, IOException> streamDefinitions(
             MetadataReadSchema schema, StreamDefinitionClient.Scope scope, Optional<String> name) {
@@ -69,7 +72,8 @@ public abstract sealed class MetadataListRequest<R, E extends Exception>
         private final StreamDefinitionClient.Scope scope;
         private final Optional<String> name;
 
-        private StreamDefinitions(MetadataReadSchema schema, StreamDefinitionClient.Scope scope, Optional<String> name) {
+        private StreamDefinitions(MetadataReadSchema schema, StreamDefinitionClient.Scope scope,
+                Optional<String> name) {
             super(schema);
             this.scope = scope;
             this.name = name;
@@ -83,8 +87,8 @@ public abstract sealed class MetadataListRequest<R, E extends Exception>
     }
 
     /** Complete bounded directory of current materialization publications and declarations. */
-    public static MetadataListRequest<MaterializationAuthorityClient.Result, RuntimeException> materializationPublications(
-            MetadataReadSchema schema, MaterializationAuthorityClient.Scope scope) {
+    public static MetadataListRequest<MaterializationAuthorityClient.Result, RuntimeException>
+            materializationPublications(MetadataReadSchema schema, MaterializationAuthorityClient.Scope scope) {
         if (!MATERIALIZATION_PUBLICATIONS.equals(schema)) {
             throw new IllegalArgumentException("Unsupported materialization publications read schema");
         }
