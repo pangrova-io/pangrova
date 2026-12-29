@@ -166,7 +166,7 @@ public final class LiveQualityTable {
         return original(5);
     }
 
-    public TableMetadata reopenCreate() throws IOException {
+    public TableMetadata reopenCreate(boolean generated) throws IOException {
         var inventory = bucket.versions();
         assertEquals(1, inventory.size());
         var original = inventory.get(0);
@@ -179,7 +179,21 @@ public final class LiveQualityTable {
             assertTrue(metadata.startsWith(table.location() + "/metadata/"));
             assertTrue(table.previousFiles().isEmpty());
             assertTrue(table.snapshots().isEmpty());
-            assertEquals(List.of("id"), table.schema().columns().stream().map(Types.NestedField::name).toList());
+            var names = generated ? List.of("id", "content", "embedding") : List.of("id");
+            assertEquals(names, table.schema().columns().stream().map(Types.NestedField::name).toList());
+            if (generated) {
+                var columns = org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.decode(table.properties());
+                assertEquals(1, columns.getDefinitionsCount());
+                var vector = columns.getDefinitions(0);
+                assertEquals("embedding", vector.getTargetColumn());
+                assertEquals("local_all_minilm", vector.getLogicalModelName());
+                assertEquals(List.of("content"), vector.getSourceColumnsList());
+                assertEquals(org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_ASYNC, vector.getExecutionMode());
+                assertEquals(384, org.pangrova.protocol.type.VectorLogicalType.requireDimension(vector.getOutputType()));
+                assertEquals(Types.StringType.get(), table.schema().findType("content"));
+                assertTrue(table.schema().findType("embedding").isListType());
+                System.out.println("PASS exact Iceberg metadata retains the ASYNC model, source and vector dimension");
+            }
             assertEquals(Types.LongType.get(), table.schema().findType("id"));
             return table;
         }

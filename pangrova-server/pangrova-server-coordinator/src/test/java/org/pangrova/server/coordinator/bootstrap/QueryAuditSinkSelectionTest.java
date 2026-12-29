@@ -35,7 +35,7 @@ class QueryAuditSinkSelectionTest {
         };
         var wiring = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
                 CoordinatorBootstrapConfig.withDefaults("audit-test", 0), new NoOpTracingProvider(),
-                null, new ModuleIntegrationBootstrap(), null,
+                null, new ModuleIntegrationBootstrap(),
                 new org.pangrova.coordinator.query.task.QueryOperatorStatsRegistry()));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> wiring.createAuditEmitter(null))
                 .isInstanceOf(NullPointerException.class);

@@ -3774,6 +3774,7 @@ file {
     field { name: "schema_json" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "schemaJson" }
     field { name: "declaration_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "declarationSha256" }
     field { name: "authorization_revision" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
+    field { name: "reference_revision" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "referenceRevision" }
   }
   message_type {
     name: "ManagedIcebergTableByIdQuery"
@@ -4425,6 +4426,8 @@ file {
     field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
     field { name: "observation_expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
     field { name: "models" number: 5 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.EmbeddingModelRevision" json_name: "models" }
+    field { name: "managed_iceberg_reference" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "managedIcebergReference" proto3_optional: true }
+    oneof_decl { name: "_managed_iceberg_reference" }
   }
   message_type {
     name: "ReadEmbeddingModelsResponse"

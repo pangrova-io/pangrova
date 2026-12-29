@@ -1,7 +1,6 @@
 package org.pangrova.metadata.testinfra;
 
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
-import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import java.sql.Connection;
 import java.util.Set;
@@ -44,8 +43,8 @@ public final class GenerationAuthorityFixtures {
     }
 
     /** Uses real Metadata tenant/table authority with an explicit model-free fixture boundary. */
-    public static PostgresGenerationStores artifacts() {
-        return new PostgresGenerationStores(modelAuthority(), TableWriteAuthorityFixture.create());
+    public static GenerationStoreFixture artifacts() {
+        return new GenerationStoreFixture(modelAuthority(), TableWriteAuthorityFixture.create());
     }
 
     /** Provisions the real subject, active tenant and exact permissions used by a fixture. */

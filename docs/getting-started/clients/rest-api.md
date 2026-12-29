@@ -330,7 +330,7 @@ or `FINISHING` stream before waiting for `FINISHED`; bounded output can require 
 active reader to finish. The `session_properties` field is optional and defaults
 to an empty map.
 
-In Meta mode, both ordinary and session submissions use a tenant-scoped
+Ordinary and session submissions use a tenant-scoped
 request fingerprint. An ordinary submission requires authentication by
 the configured issuer. The Coordinator commits the initial event to
 MetaServer after verifying its immutable object version. It publishes a
@@ -344,13 +344,12 @@ request, the Coordinator returns HTTP 503 with `COORDINATOR-0002`. The
 reservation may already exist. Keep the original `Idempotency-Key` and
 request unchanged. Using a different key could start another execution.
 
-With a PostgreSQL query journal the Coordinator atomically records the principal, journal key digest, canonical request
-fingerprint, lineage, and a deterministic `QUEUED`/`PENDING` acceptance receipt in
-the initial journal row. A normal new acceptance performs one journal INSERT and no
-readback. A request without `Idempotency-Key` creates a fresh query identity.
-During the acceptance window, a matching retry with an explicit key returns the same query ID
-and acceptance receipt without executing the SQL again; changing SQL or session
-properties returns HTTP 409. Each principal has an independent key space.
+MetaServer binds the authenticated principal, the key digest and the
+canonical request fingerprint to the initial query receipt. A stateless
+request without `Idempotency-Key` creates a fresh query identity. A matching
+retry with an explicit key can return the original query ID
+and acceptance receipt without executing the SQL again. Changing SQL or
+session properties returns HTTP 409. Each principal has an independent key space.
 When tenant capacity is full, an explicit key can still retrieve a matching
 retained acceptance. The Coordinator looks up that receipt without reserving
 another execution slot.
@@ -368,21 +367,19 @@ recovery. Use its table and branch to set the corresponding
 `branch.routing.<catalog>.<schema>.<table>` session property on later requests.
 A null branch clears the property.
 
-With the PostgreSQL journal, acceptance facts remain until ten minutes
-after the later of acceptance or terminal
-completion. Once that window elapses, a new candidate may reuse the key with either
-an identical or a different request, even before the periodic sweep removes its old
-terminal acceptance. Active queries never expire. Conflict and uncertain-commit paths read the authoritative row and
-compare its fingerprint; restart and failover do not discard idempotency state.
-Poll the state endpoint for later transitions. A rejection before durable acceptance
-releases the key, while a failure after acceptance remains attached to the accepted
-query ID.
+The default query submission replay window ends ten minutes after the
+terminal event. Before a terminal event exists this timer has not started.
+An expired receipt does not free its key for another execution. Keep the
+original signed receipt for recovery. Replaying a submission requires the
+original Coordinator to be Ready. If it has exited, use the receipt recovery
+endpoint to check the drained terminal outcome. Recovery does not restore
+the result stream.
 
 ### Durable SQL sessions
 
-The lifecycle endpoints require authenticated tenancy, signed query peers
-and persistent admission ownership. The Coordinator still requires
-PostgreSQL metadata at startup.
+The lifecycle endpoints use MetaServer for session state and assignment
+receipts. Query-serving Coordinators require authenticated tenancy, signed
+query peers, persistent admission ownership and a dedicated issuer.
 
 | Method and path | Receipt |
 |---|---|
@@ -395,7 +392,7 @@ Each operation requires active tenant membership. A missing or inactive
 membership returns HTTP 403. If the authenticator supplies a `tenant_id`
 identity attribute, a mismatch also returns HTTP 403.
 
-In Meta mode the Coordinator resolves the authenticated principal against
+The Coordinator resolves the authenticated principal against
 the current signed tenant roster on each operation. If the Coordinator
 cannot establish a single current membership or loses its Ready lease,
 the request fails with HTTP 503. If the response is lost after dispatch,
@@ -426,6 +423,10 @@ accepted query ID if necessary. Subsequent submissions explicitly select
 the new revision. An expired original open replay horizon returns HTTP 410,
 and a new open above eight active sessions per principal or 128 per tenant
 returns HTTP 429 (`SESSION_ACTIVE_QUOTA`). Closing releases an active slot.
+Replaying the same OPEN after closure returns revision zero and its original
+expiry within the receipt window. The active head
+remains unavailable (HTTP 404). Changing the defaults or lifetime under a
+retained OPEN key returns HTTP 409 (`SESSION_OPEN_CONFLICT`).
 When Meta runs out of storage, receipt capacity or concurrent RPC slots,
 the Coordinator returns HTTP 503 (`COORDINATOR-0002`). Keep the original key
 and payload for receipt recovery. Closing a session does not reclaim its

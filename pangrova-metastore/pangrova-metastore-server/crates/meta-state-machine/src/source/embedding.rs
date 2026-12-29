@@ -39,6 +39,7 @@ pub fn read_embedding_models(
         return Ok(None);
     }
     let mut rows = Vec::new();
+    let mut managed_iceberg_reference = None;
     if let Some(name) = &query.name {
         if !acl.covers_model(name, query.manage) {
             return Ok(None);
@@ -48,6 +49,9 @@ pub fn read_embedding_models(
             let SourceCell::Embedding(model) = cell else {
                 return Err(err("unexpected embedding record"));
             };
+            if query.manage {
+                managed_iceberg_reference = Some(has_managed_reference(&mut selected, &model)?);
+            }
             rows.push(*model);
         }
     } else {
@@ -75,8 +79,36 @@ pub fn read_embedding_models(
     Ok(Some(if selected.exhausted {
         EmbeddingDirectory::Capacity
     } else {
-        EmbeddingDirectory::Complete(rows)
+        EmbeddingDirectory::Complete {
+            models: rows,
+            managed_iceberg_reference,
+        }
     }))
+}
+
+/// Only an exact MANAGE_MODEL read can learn this bit. Scan at most one
+/// reverse row even when many tables reference the same logical model.
+fn has_managed_reference(selected: &mut Selected<'_, '_>, model: &Model) -> io::Result<bool> {
+    use meta_protocol::managed::iceberg::ModelReference;
+    let prefix =
+        ModelReference::prefix(selected.generation, &model.tenant, &model.name).map_err(err)?;
+    let mut found = false;
+    let complete = selected.table_range::<SourceCell>(&prefix, 1, |_, page| {
+        for (_, cell) in page.rows {
+            let SourceCell::ModelReference(binding) = cell else {
+                return Err(err("invalid generated model reference"));
+            };
+            if binding.tenant != model.tenant || binding.name != model.name {
+                return Err(err("invalid generated model reference scope"));
+            }
+            found = true;
+        }
+        Ok(())
+    })?;
+    if !complete && !found && !selected.exhausted {
+        return Err(err("incomplete generated model lookup"));
+    }
+    Ok(found)
 }
 
 /// Read the current grant and exact revision in the admission's own pinned view.

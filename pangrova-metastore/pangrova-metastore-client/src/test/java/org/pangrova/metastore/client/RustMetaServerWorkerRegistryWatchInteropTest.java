@@ -426,7 +426,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             // 3. Provision and activate the source scope with real signed bootstrap/catalog qualification flows.
             // Keep all ACL rows. Only the registry scenario signs the synthetic Iceberg descriptor.
             var catalogSeed = host.flatMap(LiveQueryHostScenario::seed);
-            boolean embedding = host.isPresent() && "--embedding".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+            var queryScenario = System.getenv("PANGROVA_QUERY_HOST_SCENARIO");
+            boolean embedding = host.isPresent()
+                    && ("--embedding".equals(queryScenario) || "--generated-create".equals(queryScenario));
             var sourceRows = workload == Scenario.LANCE_APPEND ? LiveLanceTaskRegistration.history()
                     : catalogSeed.isPresent() ? catalogSeed.orElseThrow().initialRows()
                     : embedding ? LiveEmbeddingGrants.signedRows()
@@ -459,6 +461,12 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             boolean stream = host.filter(LiveQueryHostScenario::semantic).isPresent()
                     && "--stream".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
             if (stream && !withHistory) sourceRowsLimit += 9 * 2 * 2;
+            if (peersSelected && "--sql-sessions".equals(queryScenario)) {
+                // Nine opens each retain a head, revision zero and key. One successful SET adds
+                // a revision and assignment. Six queries produce two indexed audit records apiece.
+                sourceRowsLimit += 9 * 3 + 2;
+                if (!withHistory) sourceRowsLimit += 6 * 2 * 2;
+            }
             boolean backlog = host.isPresent() && "--lineage".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
             if (backlog) {
                 // Acknowledged streams retain identities. Only one page needs live ready-index rows.

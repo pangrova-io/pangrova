@@ -163,6 +163,22 @@ class CoordinatorCompactionDeploymentsTest {
         assertThatThrownBy(() -> wildcard.requireQualified(source, "foreign")).isInstanceOf(SecurityException.class);
     }
 
+    @Test
+    void privatePaimonRoleChecksTheExactCatalogTenantAndRevision(@TempDir Path drafts) {
+        var source = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                Map.of("type", "meta"), "", java.util.Set.of("tenant", "other"), "inc", 3);
+        var accepted = new PaimonOriginalSdkWriteDeployment((binding, tenant) ->
+                binding.getCatalogName().equals("lake") && binding.getCatalogRevision() == 3
+                        && binding.getCatalogIncarnationId().equals("inc") && tenant.equals("tenant"), drafts);
+        accepted.requireQualified(source, "tenant");
+        assertThatThrownBy(() -> accepted.requireQualified(source, "other")).isInstanceOf(SecurityException.class);
+        var changed = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                source.properties(), "", source.allowedTenants(), "inc", 4);
+        assertThatThrownBy(() -> accepted.requireQualified(changed, "tenant")).isInstanceOf(SecurityException.class);
+        var wildcard = new PaimonOriginalSdkWriteDeployment((binding, tenant) -> true, drafts);
+        assertThatThrownBy(() -> wildcard.requireQualified(source, "foreign")).isInstanceOf(SecurityException.class);
+    }
+
     private static CoordinatorCompactionDeployment deployment() {
         return new CoordinatorCompactionDeployment(target -> Optional.empty(),
                 (worker, security, work) -> Optional.empty(), 1, Duration.ofSeconds(30),

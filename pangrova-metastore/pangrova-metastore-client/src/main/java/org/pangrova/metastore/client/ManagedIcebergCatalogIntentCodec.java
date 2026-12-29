@@ -26,6 +26,8 @@ import java.util.UUID;
 @Internal
 public final class ManagedIcebergCatalogIntentCodec {
     private static final int CDC_PUBLICATION = 11;
+    private static final int GENERATED_CREATE = 12;
+    private static final int MAX_DIMENSION = 65_535;
     private static final int MAX_STREAM_BYTES = 48 * 1024;
     private static final int MAX_IDENTIFIER_BYTES = 256;
     private static final int MAX_LOCATION_BYTES = 4096;
@@ -76,10 +78,47 @@ public final class ManagedIcebergCatalogIntentCodec {
         @Override public int tag() { return 3; }
     }
 
+    /** One exact model cut per distinct dependency, sorted by unsigned UTF-8 name. */
+    public record ModelBinding(String name, UUID incarnation, int version, int dimension, String digest) {
+        public ModelBinding {
+            identifier(name, "model");
+            nonZero(incarnation);
+            if (version < 0 || dimension < 1 || dimension > MAX_DIMENSION) throw invalid("model version or dimension");
+            SourceCatalogIntentCodec.digestBytes(digest);
+        }
+    }
+
+    public record GeneratedColumns(String declaration, List<ModelBinding> models) {
+        public GeneratedColumns {
+            SourceCatalogIntentCodec.digestBytes(declaration);
+            models = List.copyOf(models);
+            if (models.isEmpty() || models.size() > 64) throw invalid("model count");
+            byte[] previous = new byte[0];
+            for (var model : models) {
+                byte[] name = model.name().getBytes(StandardCharsets.UTF_8);
+                if (Arrays.compareUnsigned(previous, name) >= 0) throw invalid("model order");
+                previous = name;
+            }
+        }
+
+        private void write(DataOutputStream out) throws IOException {
+            out.write(SourceCatalogIntentCodec.digestBytes(declaration));
+            out.writeByte(models.size());
+            for (var model : models) {
+                bounded(out, model.name(), MAX_IDENTIFIER_BYTES);
+                uuid(out, model.incarnation());
+                out.writeInt(model.version());
+                out.writeInt(model.dimension());
+                out.write(SourceCatalogIntentCodec.digestBytes(model.digest()));
+            }
+        }
+    }
+
     /** Original foreground owner and the exact accepted SQL event. */
     public record CreatePermit(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256,
-                               long authorizationRevision) {
+                               long authorizationRevision, Optional<GeneratedColumns> generated) {
         public CreatePermit {
+            Objects.requireNonNull(generated);
             Objects.requireNonNull(owner);
             SourceCatalogIntentCodec.digestBytes(acceptanceSha256);
             if (authorizationRevision <= 0) throw invalid("CREATE authorization revision");
@@ -287,7 +326,7 @@ public final class ManagedIcebergCatalogIntentCodec {
 
     private static void writeAction(DataOutputStream out, Action action) throws IOException {
         if (action instanceof CreateTable create && create.permit().isPresent()) {
-            out.writeByte(10);
+            out.writeByte(create.permit().orElseThrow().generated().isPresent() ? GENERATED_CREATE : 10);
         } else if (action instanceof CommitTable commit && commit.stream().isPresent()) {
             out.writeByte(CDC_PUBLICATION);
         } else {
@@ -321,6 +360,7 @@ public final class ManagedIcebergCatalogIntentCodec {
                 SourceCatalogIntentCodec.writeOwner(out, evidence.owner());
                 out.write(SourceCatalogIntentCodec.digestBytes(evidence.acceptanceSha256()));
                 out.writeLong(evidence.authorizationRevision());
+                if (evidence.generated().isPresent()) evidence.generated().orElseThrow().write(out);
             }
         } else if (action instanceof CommitTable a) {
             writeCommit(out, a);

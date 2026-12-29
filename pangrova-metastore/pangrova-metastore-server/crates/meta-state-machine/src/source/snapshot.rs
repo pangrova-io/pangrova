@@ -1037,6 +1037,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             SourceRelativeValue::Source(
                 cell @ (SourceCell::ManagedIcebergNamespace(_)
                 | SourceCell::ManagedIcebergTable(_)
+                | SourceCell::ModelReference(_)
                 | SourceCell::IcebergUuid(_)
                 | SourceCell::IcebergRoot(_)),
             ) => self.check_iceberg(record.revision, cell)?,
@@ -1979,6 +1980,13 @@ impl SourceSnapshotProof {
             SourceRelativeValue::Source(SourceCell::IcebergHead(h)) => {
                 if h.accepted.is_some() {
                     self.native_heads.insert(h.commitment().map_err(err)?);
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::Paimon(cell)) => {
+                if let meta_protocol::source::paimon::PaimonCell::Schema(d, _, reference) =
+                    cell.as_ref()
+                {
+                    self.observe_reference(*reference, d.commitment().map_err(err)?)?;
                 }
             }
             SourceRelativeValue::Source(SourceCell::PaimonHead(h)) => {

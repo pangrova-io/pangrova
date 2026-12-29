@@ -3,7 +3,7 @@ package org.pangrova.metadata.generation;
 import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
-import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
+import org.pangrova.metadata.testinfra.GenerationStoreFixture;
 import org.pangrova.persistence.generation.postgresql.publication.JdbcTabularExportPublicationStore;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 import org.pangrova.generation.api.graph.template.GenerationStageTemplate;
@@ -13,7 +13,7 @@ import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionInputs;
 import org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries;
 
 import org.junit.jupiter.api.BeforeEach;
-import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationTransactionAuthority;
+import org.pangrova.metadata.testinfra.GenerationTransactionFixture;
 import org.junit.jupiter.api.Test;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
@@ -117,7 +117,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
                         calls.incrementAndGet();
                         return realInputs.findStoredDispatch(caller, (String) arguments[1], (String) arguments[2]);
                     });
-            var authority = new PostgresGenerationTransactionAuthority(
+            var authority = new GenerationTransactionFixture(
                     inputs, GenerationAuthorityFixtures.modelAuthority(),
                     new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
                     org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create());
@@ -147,7 +147,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
                 new DeferredAuthorizationScope.TablePermission(SOURCE, Set.of(), Privilege.INSERT,
                         AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
                 Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of(declaredModel))));
-        var authority = new PostgresGenerationTransactionAuthority(new PostgresGenerationQueries(),
+        var authority = new GenerationTransactionFixture(new PostgresGenerationQueries(),
                 GenerationAuthorityFixtures.modelAuthority(),
                 new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
                 org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
@@ -323,7 +323,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
                 }
                 calls.add(snapshots);
             });
-            new PostgresGenerationStores(models, TableWriteAuthorityFixture.create()).authority().requireCurrent(connection, spec);
+            new GenerationStoreFixture(models, TableWriteAuthorityFixture.create()).authority().requireCurrent(connection, spec);
             assertThat(calls).containsExactly(spec.stageGraph().modelSnapshots(),
                     spec.authorizationScope().definitionSnapshot().orElseThrow().models());
             assertThat(connection.isClosed()).isFalse();
@@ -340,7 +340,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
         });
         try (var caller = dataSource.getConnection()) {
             caller.setAutoCommit(false);
-            var stores = new PostgresGenerationStores(models, (connection, principal, scope) -> {
+            var stores = new GenerationStoreFixture(models, (connection, principal, scope) -> {
                 assertThat(connection).isSameAs(caller);
                 assertThat(connection.getAutoCommit()).isFalse();
                 assertThat(principal).isEqualTo(spec.principal());
@@ -368,7 +368,7 @@ class MetadataGenerationTransactionAuthorityIntegrationTest extends ContainerTes
                     calls.add(snapshots);
                     if (calls.size() == rejectedCall) throw denial;
                 });
-                assertThatThrownBy(() -> new PostgresGenerationStores(models, TableWriteAuthorityFixture.create()).authority().requireCurrent(connection, spec))
+                assertThatThrownBy(() -> new GenerationStoreFixture(models, TableWriteAuthorityFixture.create()).authority().requireCurrent(connection, spec))
                         .isSameAs(denial);
                 assertThat(calls).hasSize(rejectedCall);
                 assertThat(calls.get(0)).isEqualTo(spec.stageGraph().modelSnapshots());

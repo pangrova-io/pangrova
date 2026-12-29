@@ -252,7 +252,6 @@ final class QueryBootstrap {
     private org.pangrova.coordinator.result.CoordinatorResultBuffer controlPlaneResultBuffer;
     private ScheduledExecutorService schedulerExecutor;
     private ExecutorService terminalCleanupExecutor;
-    private ExecutorService readerPinRenewalExecutor;
     private ExecutorService shuffleCleanupExecutor;
     private RecoveredTaskDrainPoll recoveredTaskDrains;
     private CacheAffinityAssigner cacheAffinityAssigner;
@@ -587,6 +586,15 @@ final class QueryBootstrap {
     private NativeWriteCommitTracker writeCommitTracker;
     private Optional<IcebergOriginalSdkWriteDeployment> icebergWriteDeployment = Optional.empty();
 
+    private Optional<PaimonOriginalSdkWriteDeployment> paimonWriteDeployment = Optional.empty();
+
+    void setPaimonWriteDeployment(PaimonOriginalSdkWriteDeployment deployment) {
+        if (writeCommitTracker != null || paimonWriteDeployment.isPresent()) {
+            throw new IllegalStateException("Cannot replace a selected Paimon deployment");
+        }
+        paimonWriteDeployment = Optional.of(deployment);
+    }
+
     void setIcebergWriteDeployment(IcebergOriginalSdkWriteDeployment deployment) {
         if (writeCommitTracker != null || icebergWriteDeployment.isPresent()) {
             throw new IllegalStateException("Cannot replace a selected Iceberg deployment");
@@ -673,13 +681,12 @@ final class QueryBootstrap {
 
     void start(org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity processIdentity) {
         var dependencies = new QueryRuntimeFactory.Dependencies(
-                config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
+                config, tracingProvider, metricsProvider, moduleBootstrap,
                 queryAuditServices.operatorStatsRegistry(),
                 java.util.Optional.ofNullable(metaSqlSessionMembership),
                 java.util.Optional.ofNullable(metaWorkerRegistry),
                 java.util.Optional.ofNullable(metaQueryJournal));
         dependencies.selectedMetaMembership();
-        CoordinatorPreflightChecks.validateJdbcConnection(metadataDataSource);
         var runtimeFactory = new QueryRuntimeFactory(dependencies);
         workerRegistry = runtimeFactory.createWorkerRegistry();
         workerManager = new WorkerManager(
@@ -702,7 +709,7 @@ final class QueryBootstrap {
         }
         writeCommitTracker = new NativeWriteCommitTracker(new MetaManagedInsert(
                 source, metaCatalogProjection, secretResolver, config.core().pluginDirectory(),
-                icebergWriteDeployment));
+                icebergWriteDeployment, paimonWriteDeployment));
         initializeQueryAuthorities(runtimeFactory, processIdentity);
         moduleBootstrap.startGovernance(config, () -> LineageBackendConfiguration.createEmitter(metaRuntime));
         speculativeTaskRegistry = new CoordinatorSpeculativeTaskRegistry(
@@ -710,11 +717,9 @@ final class QueryBootstrap {
         initSpeculation();
         CatalogRegistry catalog = generation != null ? generation.catalogs()
                 : metadataBootstrap != null ? metadataBootstrap.catalogRegistry() : null;
-        org.pangrova.materialization.usecase.ReaderPinLeases readerPinLeases =
-                createReaderPinLeases();
         var skipRatios = new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator();
-        var compilerFactory = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases,
-                accessControl, skipRatios, indexMetadataStore(moduleBootstrap), createNativeMaterializationCommits());
+        var compilerFactory = new SqlCompilerFactory(metadataBootstrap, skipRatios,
+                indexMetadataStore(moduleBootstrap));
         SqlCompiler compiler = compilerFactory.buildSqlCompiler(source, metaCatalogProjection,
                 new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver));
         taskScheduler = QueryPlacementFactory.createShared(config.query().placementProvider());
@@ -727,8 +732,7 @@ final class QueryBootstrap {
         wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog, skipRatios), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
                 queryDispatcher, stateJournal, auditEmitter,
-                java.util.Optional.ofNullable(readerPinLeases)
-                        .map(org.pangrova.coordinator.materialization.QueryReaderPinLifecycle::new), sqlSessions);
+                java.util.Optional.empty(), sqlSessions);
         queryManager = queryManagerResult.queryManager();
         asyncSubmitExecutor = queryManagerResult.asyncExecutor();
         queryDispatcher.setRealtimeCreateCompletionExecutor(asyncSubmitExecutor);
@@ -767,11 +771,6 @@ final class QueryBootstrap {
             recoveredTaskDrains = new RecoveredTaskDrainPoll(drainJournal, remoteTaskDispatcher::recoverTaskDrain,
                     this::releaseDrainedRecovery, shuffleCleanupExecutor, config.workerHealthCheckIntervalMs(),
                     trainingDatasetReads == null ? ignored -> { } : trainingDatasetReads::recoveredDrained);
-        }
-        if (readerPinLeases != null) {
-            readerPinRenewalExecutor = ManagedExecutorFactory.newBoundedThreadPool(
-                    "query-reader-pin-renewal", 1, 1);
-            queryManager.startReaderPinRenewal(schedulerExecutor(), readerPinRenewalExecutor);
         }
         queryManager.startPeriodicCleanup(schedulerExecutor(), terminalCleanupExecutor,
                 java.time.Duration.ofSeconds(config.queryRetentionSeconds()),
@@ -868,7 +867,7 @@ final class QueryBootstrap {
                 featureViewService, materializationFactory.createTrainingDataset(
                         catalog, auditEmitter(), this::validateArtifactSnapshot),
                 embeddingModelRegistry,
-                durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter,
+                durableRecovery::resolveShuffleOwner, auditEmitter,
                 sqlSessions, fileServices, copySourceReads());
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (metaCatalogAuthority != null) {
@@ -980,12 +979,6 @@ final class QueryBootstrap {
                 () -> { if (speculationScheduler != null) speculationScheduler.close(); },
                 () -> CoordinatorShutdownSequence.stopTimeoutScheduler(queryTimeoutScheduler));
         ResourceCloser.closeAll(null,
-                () -> {
-                    if (readerPinRenewalExecutor != null) {
-                        org.pangrova.common.concurrency.ExecutorDrain.shutdownAndAwait(
-                                readerPinRenewalExecutor, EXECUTOR_DRAIN_TIMEOUT_MILLIS);
-                    }
-                },
                 () -> {
                     if (terminalCleanupExecutor != null) {
                         org.pangrova.common.concurrency.ExecutorDrain.shutdownAndAwait(
@@ -1172,24 +1165,6 @@ final class QueryBootstrap {
                     "coordinator-health-scheduler");
         }
         return schedulerExecutor;
-    }
-
-    /** Reader pins need the durable metadata authority; in-memory mode has no generations to pin. */
-    private org.pangrova.materialization.usecase.ReaderPinLeases createReaderPinLeases() {
-        if (metadataBootstrap == null) {
-            return null;
-        }
-        var repository = metadataBootstrap.materializationRepository();
-        return repository == null ? null
-                : org.pangrova.materialization.usecase.ReaderPinLeases.forActiveQueries(
-                        repository, java.time.Instant::now);
-    }
-
-    private org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits
-            createNativeMaterializationCommits() {
-        return metadataDataSource == null ? null
-                : new org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits(
-                        metadataDataSource);
     }
 
     private void startTimeoutScheduler() {

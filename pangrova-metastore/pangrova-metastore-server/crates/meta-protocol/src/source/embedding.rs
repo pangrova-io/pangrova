@@ -236,6 +236,9 @@ impl Query {
 
 #[derive(Debug)]
 pub enum EmbeddingDirectory {
-    Complete(Vec<Model>),
+    Complete {
+        models: Vec<Model>,
+        managed_iceberg_reference: Option<bool>,
+    },
     Capacity,
 }

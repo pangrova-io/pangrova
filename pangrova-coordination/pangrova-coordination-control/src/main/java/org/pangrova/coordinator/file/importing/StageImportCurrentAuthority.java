@@ -97,6 +97,11 @@ public final class StageImportCurrentAuthority implements StageImportJobService.
         this.exactConfigured = exactConfigured;
     }
 
+    /** The HTTP request must pin the same subject scope used for source and profile checks. */
+    public FileSpaceAuthority subjects() {
+        return Objects.requireNonNull(deps.subjects(), "Stage requires FILE authority");
+    }
+
     @Override
     public StageImportJobStore.Submission resolve(String tenantId, UserIdentity authenticated,
             StageImportRequest request) {

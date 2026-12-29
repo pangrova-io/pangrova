@@ -49,6 +49,40 @@ class RegisteredWorkerCertificatesTest {
         }
     }
 
+    @Test
+    void paimonEnrollmentGrantsNoFileOrMultipartExchange(@TempDir Path directory) throws Exception {
+        try (var authority = new TestTlsAuthority(directory);
+             var input = Files.newInputStream(authority.issue("worker", "localhost", false).certificateChain())) {
+            var leaf = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(input);
+            var pin = Sha256Digests.sha256Hex(leaf.getEncoded());
+            var registry = new Registry(pin);
+            var initial = org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange.initial(
+                    id -> null, id -> { throw new AssertionError(); }, task -> { throw new AssertionError(); });
+            var custody = CoordinatorTaskResource.FileCustody.services(Map.of(pin, registry.identity), registry,
+                    Duration.ofMillis(MAX_AGE_MS), Optional.empty(), Optional.of(initial),
+                    Optional.empty(), Optional.empty());
+            assertThat(custody.files()).isEmpty();
+            assertThat(custody.multipart()).isEmpty();
+            assertThat(custody.icebergReads()).isEmpty();
+            var active = org.pangrova.protocol.http.PaimonOriginalReadRequest.newBuilder()
+                    .setTaskId("unissued")
+                    .setOriginalSealSha256(com.google.protobuf.ByteString.copyFrom(new byte[32]))
+                    .setActive(org.pangrova.protocol.http.PaimonOriginalReadMarker.getDefaultInstance()).build();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    custody.readPaimon(leaf, new java.io.ByteArrayInputStream(active.toByteArray())))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("task is unavailable");
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    custody.receive(leaf, java.io.InputStream.nullInputStream()))
+                    .isInstanceOf(jakarta.ws.rs.ServiceUnavailableException.class);
+            registry.offsetMs = -MAX_AGE_MS;
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    custody.readPaimon(leaf, new java.io.ByteArrayInputStream(active.toByteArray())))
+                    .isInstanceOf(jakarta.ws.rs.ForbiddenException.class);
+            // Neither an SDK proof nor an unavailable FILE route can consume the FILE-specific grant.
+            assertThat(registry.verifications).isZero();
+        }
+    }
+
     private static final class Registry implements FileCustodyPeerAuthority {
         private final WorkerRegistrationIdentity identity = new WorkerRegistrationIdentity(
                 "worker", UUID.randomUUID().toString(), UUID.randomUUID().toString());

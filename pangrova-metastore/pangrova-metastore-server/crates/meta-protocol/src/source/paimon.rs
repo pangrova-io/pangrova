@@ -10,7 +10,9 @@ use super::{
 use crate::{
     command::{framed, opaque, read_frame},
     index::Hash,
-    managed::format::{ManagedFormat, ManagedFormatIdentity, NativeNameIndex},
+    managed::format::{
+        ManagedFormat, ManagedFormatIdentity, NativeNameIndex, PaimonReferenceRevision,
+    },
     root::directory::{RootActorRole, SECURITY_SOURCE_PUBLICATION_SCOPE},
     state::generation_prefix,
     storage::{CodecError, Cursor},
@@ -31,6 +33,7 @@ pub struct PaimonAppendTarget {
     pub table: String,
     pub uuid: [u8; 16],
     pub schema_id: u64,
+    pub reference_revision: PaimonReferenceRevision,
     pub declaration_sha256: Hash,
     pub schema_sha256: Hash,
     pub output_sha256: Hash,
@@ -128,14 +131,14 @@ fn schema(p: &mut Vec<u8>, body: &[u8], digest: Hash) -> Result<(), CodecError> 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PaimonCell {
     Declaration(Box<PaimonDeclaration>),
-    Schema(Box<PaimonDeclaration>, Vec<u8>),
+    Schema(Box<PaimonDeclaration>, Vec<u8>, PaimonReferenceRevision),
     Reservation(NativeNameIndex),
 }
 impl PaimonCell {
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         match self {
             Self::Declaration(d) => d.name_key(g),
-            Self::Schema(d, _) => d.schema_key(g),
+            Self::Schema(d, _, _) => d.schema_key(g),
             Self::Reservation(i) => native_name_index_key(g, i),
         }
     }
@@ -145,9 +148,14 @@ impl PaimonCell {
                 p.push(1);
                 d.append(p)
             }
-            Self::Schema(d, body) => {
-                p.push(2);
+            Self::Schema(d, body, reference) => {
+                // Tag 2 carried no issued identity and cannot authorize an SDK append.
+                p.push(4);
                 d.append(p)?;
+                if reference.sequence()?.is_none() {
+                    return Err(CodecError::Inconsistent);
+                }
+                p.extend(reference.0);
                 schema(p, body, d.schema_sha256)
             }
             Self::Reservation(i) => {
@@ -162,10 +170,20 @@ impl PaimonCell {
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         match r.u8()? {
             1 => Ok(Self::Declaration(Box::new(PaimonDeclaration::read(r)?))),
-            2 => Ok(Self::Schema(
-                Box::new(PaimonDeclaration::read(r)?),
-                read_frame(r, MAX_INITIAL_SCHEMA)?,
-            )),
+            4 => {
+                let declaration = Box::new(PaimonDeclaration::read(r)?);
+                let reference = PaimonReferenceRevision(
+                    r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,
+                );
+                if reference.sequence()?.is_none() {
+                    return Err(CodecError::Inconsistent);
+                }
+                Ok(Self::Schema(
+                    declaration,
+                    read_frame(r, MAX_INITIAL_SCHEMA)?,
+                    reference,
+                ))
+            }
             3 => Ok(Self::Reservation(NativeNameIndex::read(r)?)),
             _ => Err(CodecError::Kind),
         }

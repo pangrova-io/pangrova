@@ -213,27 +213,33 @@ presenting the seal to MetaServer. MetaServer verifies the original admission,
 live dispatch, tenant grant and model digest together in one read view.
 A revoked grant or changed revision invalidates the pending approval.
 
-Generated embedding columns use a durable artifact workflow. `ASYNC` is the only
-accepted mode until Native can compute a generated value inside the same atomic
-table-write transaction; unsupported `SYNC` DDL is rejected instead of creating
-an unwritable table.
+### Managed Iceberg generated columns
 
-**`DROP EMBEDDING MODEL` currently fails closed with `AI-0007` for both RESTRICT and
-CASCADE.** Model revisions and generated-column definitions have separate
-commit authorities. Before DROP can be enabled, the same MetaServer
-authority must hold a dependency reservation keyed by
-model incarnation plus table/target-column identity, with an immutable DDL operation
-ID, expected table metadata revision, definition checksum, state, fencing token,
-lease, and timestamps. `CREATE TABLE` with generated columns must lock the exact model
-rows, check versions and `ACTIVE` state, and insert reservations in one transaction
-before the connector table commit; ambiguous connector outcomes stay `RESERVED` and
-block DROP until a fenced reconciler verifies the table. CASCADE cannot be advertised
-as one atomic cross-connector transaction with the current SPI: a safe implementation
-is a durable resumable DDL job that marks the model `DROPPING`, fences new
-reservations and inference, applies idempotent per-table compare-and-set updates,
-persists each verified outcome, and completes only after all dependencies and
-ambiguous operations reconcile. A crash leaves `DROPPING`, retains the model record,
-blocks new use, and resumes from durable progress; it never publishes a false success.
+For an authenticated SQL `CREATE TABLE`, the Coordinator compiles the entire
+declaration and resolves each distinct model with the principal’s
+`USAGE_MODEL` grant before opening the SDK writer. Each target must be nullable
+and have the model’s exact vector dimension. Only `ASYNC` declarations qualify.
+The SDK stores the declaration in native metadata. The signed CREATE binds
+the original SQL owner, the exact metadata pointer, the declaration checksum
+and each model’s incarnation, version, dimension and digest.
+
+At apply, MetaServer checks the schema grant and every model against the same
+committed view. A stale model or revoked grant prevents publication. One batch
+installs the live name, UUID, storage root and tenant-scoped reverse model
+references. Renaming a table preserves its references by UUID. Dropping the
+live table removes its references while retaining the native UUID and root.
+Recovery checks both directions and rejects a missing or replaced model.
+Ordinary pointer commits, quality proofs and CDC permits cannot replace
+a generated table’s metadata. A replacement must bind its own declaration
+and model dependencies. The SDK file upload remains an external effect. An uploaded file alone cannot
+publish a table or authorize a generated write.
+
+An exact `MANAGE_MODEL` read can check for a managed Iceberg reference without
+exposing table names or counts. Directory and inference reads omit this field.
+Both forms of `DROP EMBEDDING MODEL` fail with `AI-0007` for an existing model.
+An empty Iceberg index cannot certify that every other connector is clear.
+CASCADE also requires a recoverable operation to coordinate edits to all
+affected native definitions before the model can be removed.
 
 ```text
 DDL metadata

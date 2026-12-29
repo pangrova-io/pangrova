@@ -21,7 +21,7 @@ impl SourceSnapshotContext<'_, '_> {
             .ok_or_else(|| err("missing Paimon predecessor"))?;
         if row.revision < at {
             if let SourceRelativeValue::Source(SourceCell::Paimon(peer)) = row.value {
-                if let PaimonCell::Schema(d, _) = *peer {
+                if let PaimonCell::Schema(d, _, _) = *peer {
                     return next.require_parent(&d).map_err(err);
                 }
             }
@@ -45,7 +45,7 @@ impl SourceSnapshotContext<'_, '_> {
                 let identity = d.identity();
                 self.managed_identity(&identity, ManagedFormat::Paimon)?;
                 let schema = self.paimon_peer(at, d.schema_key(self.generation).map_err(err)?)?;
-                if !matches!(schema.as_ref(),PaimonCell::Schema(peer,_) if peer==d) {
+                if !matches!(schema.as_ref(),PaimonCell::Schema(peer,_,_) if peer==d) {
                     return Err(err("Paimon schema differs from declaration"));
                 }
                 for i in NativeNameIndex::for_head(&identity, ManagedFormat::Paimon).map_err(err)? {
@@ -55,7 +55,7 @@ impl SourceSnapshotContext<'_, '_> {
                     }
                 }
             }
-            PaimonCell::Schema(d, _) => {
+            PaimonCell::Schema(d, _, _) => {
                 if *self.paimon_peer(at, d.name_key(self.generation).map_err(err)?)?
                     != PaimonCell::Declaration(d.clone())
                 {

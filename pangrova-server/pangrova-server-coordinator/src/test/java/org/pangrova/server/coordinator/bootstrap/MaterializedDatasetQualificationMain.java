@@ -17,7 +17,7 @@ import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
 import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
+import org.pangrova.metadata.testinfra.GenerationStoreFixture;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.lifecycle.QueryDispatchOutcome;
@@ -357,11 +357,10 @@ public final class MaterializedDatasetQualificationMain {
     private static TrainingDatasetLifecycleStore persistedReceipts(CoordinatorBootstrap bootstrap) {
         var database = java.util.Objects.requireNonNull(bootstrap.metadataDataSource(),
                 "Materialized qualification requires its original PostgreSQL metadata store");
-        // Use the same production database and store composition as the Coordinator.
         // This process fixture only observes source holds and terminal read receipts.
-        var artifacts = new PostgresGenerationStores(new JdbcCurrentModelAuthority(),
+        var artifacts = new GenerationStoreFixture(new JdbcCurrentModelAuthority(),
                 CoordinatorTableWriteAuthority.create());
-        return DataCatalogStores.trainingDatasets(database, artifacts.builds(database), artifacts.authority(),
+        return DataCatalogStores.trainingDatasets(database, artifacts.submissions(database), artifacts.authority(),
                 new JdbcExecutionTransactionFence());
     }
 

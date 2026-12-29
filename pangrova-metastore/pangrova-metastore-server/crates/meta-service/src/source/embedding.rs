@@ -58,7 +58,11 @@ pub(super) async fn read(
             EmbeddingDirectory::Capacity => R::Unavailable(wire::SourceAuthorityUnavailable {
                 reason: wire::source_authority_unavailable::Reason::Capacity as i32,
             }),
-            EmbeddingDirectory::Complete(models) => R::Page(wire::EmbeddingModelsPage {
+            EmbeddingDirectory::Complete {
+                models,
+                managed_iceberg_reference,
+            } => R::Page(wire::EmbeddingModelsPage {
+                managed_iceberg_reference,
                 selection: Some(request),
                 applied: Some(wire_log(selected.applied)),
                 observed_at: Some(wire_time(selected.observed)),

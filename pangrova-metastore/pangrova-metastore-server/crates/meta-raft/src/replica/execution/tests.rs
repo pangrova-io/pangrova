@@ -515,6 +515,7 @@ pub(in crate::replica) enum SourceFixture {
     Semantic,
     Rules(bool),
     ManagedCatalog(&'static str),
+    GeneratedIceberg,
     Privilege,
     Embedding,
     TenantAdmin,
@@ -552,7 +553,13 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
         if let SourceFixture::ManagedCatalog(provider) = source {
             ddl::configure_catalog(&mut policy, &mut page, provider);
         }
-        if matches!(source, SourceFixture::Embedding) {
+        if matches!(source, SourceFixture::GeneratedIceberg) {
+            ddl::configure_catalog(&mut policy, &mut page, "iceberg");
+        }
+        if matches!(
+            source,
+            SourceFixture::Embedding | SourceFixture::GeneratedIceberg
+        ) {
             embedding::configure(&mut policy, &mut page);
         }
         if matches!(source, SourceFixture::Privilege) {
@@ -633,6 +640,7 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             SourceFixture::FullQuota
             | SourceFixture::Semantic
             | SourceFixture::ManagedCatalog(_)
+            | SourceFixture::GeneratedIceberg
             | SourceFixture::Embedding
             | SourceFixture::Privilege
             | SourceFixture::TenantAdmin
@@ -2356,6 +2364,7 @@ enum JournalScenario {
     Rules(rules::Case),
     Paimon,
     Iceberg,
+    GeneratedIceberg(bool),
     Privilege(bool),
     External,
     Embedding,
@@ -2658,6 +2667,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             | JournalScenario::Rules(_)
             | JournalScenario::Paimon
             | JournalScenario::Iceberg
+            | JournalScenario::GeneratedIceberg(_)
             | JournalScenario::Privilege(_)
             | JournalScenario::External
             | JournalScenario::TenantAdmin
@@ -2669,6 +2679,8 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             SourceFixture::Rules(matches!(named, rules::Case::Named))
         } else if matches!(scenario, JournalScenario::Paimon) {
             SourceFixture::ManagedCatalog("paimon")
+        } else if matches!(scenario, JournalScenario::GeneratedIceberg(_)) {
+            SourceFixture::GeneratedIceberg
         } else if matches!(scenario, JournalScenario::Iceberg) {
             SourceFixture::ManagedCatalog("iceberg")
         } else if matches!(scenario, JournalScenario::Embedding) {
@@ -2881,7 +2893,10 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         "actual-quality-parent"
     } else if matches!(scenario, JournalScenario::Paimon) {
         "actual-paimon"
-    } else if matches!(scenario, JournalScenario::Iceberg) {
+    } else if matches!(
+        scenario,
+        JournalScenario::Iceberg | JournalScenario::GeneratedIceberg(_)
+    ) {
         "actual-iceberg"
     } else if matches!(
         scenario,
@@ -3008,6 +3023,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
                 JournalScenario::Rules(_)
                     | JournalScenario::Paimon
                     | JournalScenario::Iceberg
+                    | JournalScenario::GeneratedIceberg(_)
                     | JournalScenario::Privilege(_)
                     | JournalScenario::External
                     | JournalScenario::TenantAdmin
@@ -3376,16 +3392,26 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         parent::recover(&db, &mut sm, &mut f, standby.unwrap(), proof).await;
         return;
     }
-    if matches!(scenario, JournalScenario::Paimon | JournalScenario::Iceberg) {
+    if matches!(
+        scenario,
+        JournalScenario::Paimon | JournalScenario::Iceberg | JournalScenario::GeneratedIceberg(_)
+    ) {
         let foreground = ddl::Foreground {
             db: &db,
             route: &source,
             issuer: &issuer,
             journal_actor: actor,
         };
-        if matches!(scenario, JournalScenario::Iceberg) {
+        if matches!(
+            scenario,
+            JournalScenario::Iceberg | JournalScenario::GeneratedIceberg(_)
+        ) {
+            let generated = match scenario {
+                JournalScenario::GeneratedIceberg(stale) => Some(stale),
+                _ => None,
+            };
             Box::pin(iceberg::exercise(
-                &mut sm, &mut f, foreground, owner, admission,
+                &mut sm, &mut f, foreground, owner, admission, generated,
             ))
             .await;
         } else {

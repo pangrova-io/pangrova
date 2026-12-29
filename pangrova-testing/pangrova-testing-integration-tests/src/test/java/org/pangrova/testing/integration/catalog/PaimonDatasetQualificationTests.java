@@ -23,7 +23,7 @@ import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploy
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
+import org.pangrova.metadata.testinfra.GenerationStoreFixture;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.query.api.enums.QueryState;
@@ -522,7 +522,7 @@ final class PaimonDatasetQualificationTests {
     }
 
     private static JdbcTrainingDatasetLifecycleStore qualifiedStore(DataSource db) {
-        var generation = new PostgresGenerationStores(new JdbcCurrentModelAuthority(),
+        var generation = new GenerationStoreFixture(new JdbcCurrentModelAuthority(),
                 CoordinatorTableWriteAuthority.create());
         return new JdbcTrainingDatasetLifecycleStore(db, (c, job, dispatch, pages) -> {
             throw new AssertionError("No export from private qualification");

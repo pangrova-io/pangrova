@@ -6,6 +6,8 @@ import org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 
@@ -26,6 +28,15 @@ public record PaimonOriginalSdkWriteDeployment(BiPredicate<CatalogExecutionBindi
         Objects.requireNonNull(drafts);
         if (!drafts.isAbsolute()) throw new IllegalArgumentException("Expected an owned original SDK draft directory");
     }
+
+    void requireQualified(CatalogDescriptor descriptor, String tenant) {
+        if (tenant == null || tenant.isBlank() || !ConnectorFormat.PAIMON.connectorId().equals(descriptor.provider())
+                || !descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant)
+                || !qualification.test(CatalogExecutionBindingFactory.from(descriptor), tenant)) {
+            throw new SecurityException("Managed INSERT is outside the qualified Paimon deployment");
+        }
+    }
+
     /** Borrow the exact installed artifact for this pre-existing trusted role. */
     public ConnectorServiceLease<PaimonCatalogFormat> acquireFormat(ConnectorServiceAccess services) {
         return Objects.requireNonNull(services).acquireService(ConnectorFormat.PAIMON.connectorId(),

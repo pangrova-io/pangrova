@@ -1114,6 +1114,7 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     };
     *permit = Some(Box::new(
         meta_protocol::managed::iceberg::IcebergCreatePermit {
+            generated: None,
             owner: meta_protocol::source::publication::DdlExecutionOwner {
                 execution_id: "unadmitted-query".into(),
                 owner_id: "coordinator".into(),

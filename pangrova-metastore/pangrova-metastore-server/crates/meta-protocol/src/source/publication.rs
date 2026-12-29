@@ -616,6 +616,7 @@ pub enum SourceCell {
     NativeNameCustody(Box<crate::managed::names::NativeNameCustody>),
     Index(Box<crate::source::indexing::Directory>),
     Embedding(Box<crate::source::embedding::Model>),
+    ModelReference(Box<crate::managed::iceberg::ModelReference>),
     StreamCheckpoint(Box<crate::source::stream::checkpoint::Enrollment>),
     Stream(Box<crate::source::stream::Cell>),
     Cdc(Box<crate::source::cdc::Lease>),
@@ -770,6 +771,10 @@ impl SourceCell {
                 p.push(31);
                 v.append(&mut p, revision)?;
             }
+            Self::ModelReference(v) => {
+                p.push(38);
+                v.append(&mut p)?;
+            }
             Self::Embedding(v) => {
                 p.push(35);
                 v.append(&mut p)?;
@@ -893,6 +898,9 @@ impl SourceCell {
                 crate::managed::names::NativeNameCustody::read(r)
             })?),
             31 => Self::Index(Box::new(crate::source::indexing::Directory::read(&mut r)?)),
+            38 => Self::ModelReference(Box::new(crate::managed::iceberg::ModelReference::read(
+                &mut r,
+            )?)),
             35 => Self::Embedding(Box::new(crate::source::embedding::Model::read(&mut r)?)),
             37 => Self::StreamCheckpoint(Box::new(
                 crate::source::stream::checkpoint::Enrollment::read(&mut r)?,
@@ -1157,6 +1165,7 @@ impl SourceCell {
             Self::TaskFrame(v) => original_task_frame_key(generation, &v.owner.execution, &v.role),
             Self::Index(v) => crate::source::indexing::key(generation, &v.target),
             Self::Embedding(v) => v.key(generation),
+            Self::ModelReference(v) => v.key(generation),
             Self::StreamCheckpoint(v) => v.key(generation),
             Self::Stream(v) => v.key(generation),
             Self::Cdc(v) => crate::source::cdc::key(generation, &v.owner.stream_id),
@@ -3089,6 +3098,7 @@ pub const SOURCE_TAGS: &[u8] = &[
     crate::source::file::declaration::DECLARATION_TAG,
     crate::source::external::TAG,
     crate::source::embedding::TAG,
+    crate::managed::iceberg::MODEL_REFERENCE_TAG,
     crate::source::stream::checkpoint::KEY_TAG,
     crate::source::stream::TAG,
 ];
@@ -3125,6 +3135,7 @@ pub fn validate_source_relative_record(
             | crate::source::paimon::EVOLUTION_TAG
             | crate::source::paimon::SCHEMA_TAG
             | crate::source::embedding::TAG
+            | crate::managed::iceberg::MODEL_REFERENCE_TAG
             | crate::source::security_audit::AUDIT_TAG,
         ) => {
             let (r, v) = SourceCell::decode(raw)?;

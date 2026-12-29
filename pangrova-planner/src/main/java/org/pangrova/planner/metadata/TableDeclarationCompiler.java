@@ -2,6 +2,7 @@ package org.pangrova.planner.metadata;
 
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
 import org.pangrova.parser.api.value.LiteralColumnValues;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.types.value.ColumnValue;
@@ -14,6 +15,17 @@ import java.util.OptionalInt;
 /** Compiles a parsed table declaration, including structural types and generated column metadata. */
 public final class TableDeclarationCompiler {
     private TableDeclarationCompiler() {}
+
+    /** The digest covers the original property bytes, including their exact wire encoding. */
+    public record GeneratedDeclaration(org.pangrova.protocol.v2.GeneratedColumnSet columns, String sha256) {}
+
+    /** Decode and validate the original generated-column properties as a single declaration. */
+    public static java.util.Optional<GeneratedDeclaration> generatedDeclaration(Map<String, String> properties) {
+        var columns = GeneratedColumnMetadataCodec.decode(properties);
+        if (columns.getDefinitionsCount() == 0) return java.util.Optional.empty();
+        var digest = java.util.Base64.getDecoder().decode(properties.get(GeneratedColumnMetadataCodec.SHA256_PROPERTY));
+        return java.util.Optional.of(new GeneratedDeclaration(columns, java.util.HexFormat.of().formatHex(digest)));
+    }
 
     /** Compiles the exact CREATE declaration before any catalog mutation or downstream planning. */
     public static ConnectorTableMetadata compile(

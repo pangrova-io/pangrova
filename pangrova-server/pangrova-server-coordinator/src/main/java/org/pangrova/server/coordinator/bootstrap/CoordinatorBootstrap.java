@@ -64,7 +64,6 @@ public final class CoordinatorBootstrap {
     private final CoordinatorCompactionDeployment compactionDeployment;
     private final LanceRecordedCompactionDeployment.Startup lanceCompactionStartup;
     private final PaimonOriginalSdkWriteDeployment originalSdkWriteDeployment;
-    private PaimonOriginalSdkWriteRuntime originalPaimonRuntime;
     private final IcebergOriginalSdkWriteDeployment originalIcebergWriteDeployment;
     private final CoordinatorQueryReleasePolicies releasePolicies;
     private CoordinatorOriginalResultRelease originalResultRelease;
@@ -639,18 +638,12 @@ public final class CoordinatorBootstrap {
             }
             result.configureOssTensor(tensorRole);
         }
-        var originalRoles = new java.util.ArrayList<
-                org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime>();
         if (originalSdkWriteDeployment != null) {
             config.requireAuthenticatedTenancy();
-            if (metadataDataSource == null || ha.haService() == null || paimonCatalogFactory.isEmpty()
-                    || config.transport().fileCustodyPeerRoster().isEmpty()) {
-                throw new IllegalStateException("Original SDK writes require their durable original host");
+            if (config.core().pluginDirectory().isEmpty() || config.transport().fileCustodyPeerRoster().isEmpty()) {
+                throw new IllegalStateException("Original Paimon requires the private plugin and Worker enrollment");
             }
-            originalPaimonRuntime = originalSdkWriteDeployment.openRuntime(
-                    paimonCatalogFactory.orElseThrow(), metadataDataSource,
-                    ha.haService()::currentDurableExecutionAnchor);
-            originalRoles.add(originalPaimonRuntime);
+            result.setPaimonWriteDeployment(originalSdkWriteDeployment);
         }
         if (originalIcebergWriteDeployment != null) {
             config.requireAuthenticatedTenancy();
@@ -658,10 +651,6 @@ public final class CoordinatorBootstrap {
                 throw new IllegalStateException("Original Iceberg requires the private plugin and Worker enrollment");
             }
             result.setIcebergWriteDeployment(originalIcebergWriteDeployment);
-        }
-        if (!originalRoles.isEmpty()) {
-            result.setOriginalSdkWrites(java.util.Optional.of(
-                    new org.pangrova.coordinator.query.task.write.CompositeOriginalSdkWriteRuntime(originalRoles)));
         }
         return result;
     }
@@ -1102,6 +1091,11 @@ public final class CoordinatorBootstrap {
     public QueryManager getQueryManager() { return query != null ? query.queryManager() : null; }
     public WorkerManager getWorkerManager() { return query != null ? query.workerManager() : null; }
     CoordinatorMetaRuntime metaRuntime() { return metaRuntime; }
+
+    int activeCatalogCount() {
+        var runtime = metaRuntime;
+        return runtime != null && runtime.readyLeaseLive() ? metaCatalogProjection.servingCount() : 0;
+    }
 
     public TracingProvider getTracingProvider() {
         return observability != null ? observability.tracingProvider() : null;
@@ -1719,8 +1713,12 @@ public final class CoordinatorBootstrap {
                         verified.observedArtifacts().inventorySha256()));
     }
 
-    org.pangrova.coordinator.generation.GenerationMultipartEndpoint generationMultipart() {
-        return query.generationMultipart();
+    java.util.Optional<org.pangrova.coordinator.generation.GenerationMultipartEndpoint> generationMultipart() {
+        return generation().map(ignored -> query.generationMultipart());
+    }
+
+    java.util.Optional<org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange> datasetFileExchange() {
+        return java.util.Optional.ofNullable(nativeDatasetControl).map(ignored -> ordinaryFileExchange());
     }
 
     org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange ordinaryFileExchange() {
@@ -1757,10 +1755,8 @@ public final class CoordinatorBootstrap {
 
     java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange>
             originalPaimonReadExchange() {
-        if (originalPaimonRuntime == null) return java.util.Optional.empty();
-        var tracker = query.taskTracker();
-        return java.util.Optional.of(originalSdkWriteDeployment.readExchange(originalPaimonRuntime,
-                tracker::getTaskRequest, tracker::getWorkerForTask));
+        if (originalSdkWriteDeployment == null) return java.util.Optional.empty();
+        return java.util.Optional.of(MetaPaimonInsert.readExchange(query.taskTracker(), query.writeCommitTracker()));
     }
 
     java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange>

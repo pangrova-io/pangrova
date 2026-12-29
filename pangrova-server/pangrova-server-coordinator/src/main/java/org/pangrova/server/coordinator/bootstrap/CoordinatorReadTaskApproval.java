@@ -178,20 +178,14 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         }
         var query = event.queryId();
         var pending = writes.peekWriteState(query);
-        if (pending == null || !(writes.managedApproval(query, pending) instanceof MetaPaimonInsert.Selected selected)
-                || selected.admission() != writes.requireAdmission(query, pending)
-                || !pending.authorizationReceipt().equals(selected.receipt())
-                || !"INSERT".equals(pending.allocationIntent().sqlWriteMode())
-                || pending.copyFile() != null || pending.cdcSource() != null) {
-            throw new SecurityException("Missing original Paimon INSERT");
-        }
+        var selected = MetaPaimonInsert.accepted(writes, query, pending);
         var admission = selected.admission();
         var row = selected.parent();
         var binding = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission);
         var commitment = state.journalAcceptanceSha256(event);
         requireInsertAcceptance(event, state.journalGrant(), binding, row.tenant(), row.actor(),
                 admission.scopedRequestFingerprint(), commitment);
-        selected.requireCurrent().allocation(task);
+        selected.allocation(task);
         var scope = org.pangrova.coordinator.query.task.write.ManagedInsertAuthority
                 .authorizationSha256(selected.receipt());
         return new Selection(commitment, ReadTaskApproval.paimonInsert(row, task,

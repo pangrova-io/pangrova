@@ -153,8 +153,8 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         var scope = sourceScope(true);
         GenerationAuthorityFixtures.provision(ds, tenant, "alice", scope);
         var artifacts = ModelAuthorityFixtures.artifacts();
-        var jobs = artifacts.builds(ds);
-        var lifecycle = DataCatalogStores.trainingDatasets(ds, jobs, artifacts.authority(),
+        var jobs = artifacts.jobs(ds);
+        var lifecycle = DataCatalogStores.trainingDatasets(ds, artifacts.submissions(ds), artifacts.authority(),
                 new JdbcExecutionTransactionFence());
         var intent = new Intent("alice", scope);
         byte[] schema = trainingSchema().toByteArray();
@@ -236,7 +236,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             var claim = jobs.claimReadyForPublication(tenant, job.jobId(), publisher, 2,
                     Duration.ofSeconds(30), Instant.now()).orElseThrow();
             if (published) {
-                artifacts.tabularPublications(ds).publishClaimed(claim, "oss-publisher", 2, Instant.now());
+                artifacts.exportPublisher(ds).publishClaimed(claim, "oss-publisher", 2, Instant.now());
                 var manifest = jobs.findPublishedGeneration(tenant, job.artifactId(), job.stagingGeneration(),
                         job.sourceSnapshot()).orElseThrow();
                 lifecycle.markPublished(key, manifest, intent, ignored -> {}, now);
@@ -299,7 +299,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         var id = new TrainingDatasetId("oss-cohort-tenant", "lake", "ml", "dataset");
         var scope = sourceScope(false);
         GenerationAuthorityFixtures.provision(ds, id.tenantId(), "alice", scope);
-        var jobs = ModelAuthorityFixtures.artifacts().builds(ds);
+        var jobs = ModelAuthorityFixtures.artifacts().jobs(ds);
         var job = job(id, now, 1, Map.of("lake.raw.source", "42"), "oss://warehouse/training-generation");
         var frozen = binding(job, true).toBuilder();
         frozen.getStorageAuthorityBuilder().setRequireS3Version(false)
@@ -330,7 +330,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     jobs, ModelAuthorityFixtures.artifacts().stages(ds));
             assertThat(sink.commit(job.tenantId(), org.pangrova.protocol.rest.task.TaskReportEvidence.decode(
                     com.google.protobuf.ByteString.copyFrom(report)))).isTrue();
-            var reopened = ModelAuthorityFixtures.artifacts().builds(ds);
+            var reopened = ModelAuthorityFixtures.artifacts().jobs(ds);
             assertThat(reopened.loadCompleteOutputs(job.tenantId(), job.jobId())).containsExactly(output);
             assertThat(reopened.findJob(job.tenantId(), job.jobId()).orElseThrow().state())
                     .isEqualTo(GenerationJobState.READY_TO_PUBLISH);
@@ -349,7 +349,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 Set.of("label"), new QualifiedTableName("lake", "ml", "features"));
         GenerationAuthorityFixtures.provision(ds, tenant, "alice", scope);
         var artifacts = ModelAuthorityFixtures.artifacts();
-        var jobs = artifacts.builds(ds);
+        var jobs = artifacts.jobs(ds);
         var job = new GenerationJob(tenant, "legacy-feature-job", "feature-view/legacy",
                 GenerationOutputTypeIds.TABULAR_EXPORT, "legacy-generation", "lake.raw.source", "42",
                 GenerationExecutionKind.EXPORT, GenerationDependencySet.sourceSnapshot("lake.raw.source", "42"),
@@ -390,7 +390,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                             exact_revision_key='legacy-generation/one',exact_revision_version='foreign-version'
                         WHERE tenant_id='legacy-export-tenant'
                         """);
-                assertThatThrownBy(() -> artifacts.tabularPublications(ds).publishClaimed(
+                assertThatThrownBy(() -> artifacts.exportPublisher(ds).publishClaimed(
                         claim, "legacy-publisher", 2, Instant.now())).hasMessageContaining("authorized durable");
                 update.executeUpdate("""
                         UPDATE artifact_build_outputs SET s3_version_id=NULL,exact_revision_provider=NULL,
@@ -398,7 +398,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                         WHERE tenant_id='legacy-export-tenant'
                         """);
             }
-            artifacts.tabularPublications(ds).publishClaimed(claim, "legacy-publisher", 2, Instant.now());
+            artifacts.exportPublisher(ds).publishClaimed(claim, "legacy-publisher", 2, Instant.now());
             var manifest = jobs.findPublishedGeneration(tenant, job.artifactId(), job.stagingGeneration(),
                     job.sourceSnapshot()).orElseThrow();
             assertThat(manifest.rowCount()).isEqualTo(3);
@@ -418,7 +418,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         var scope = sourceScope(true);
         GenerationAuthorityFixtures.provision(ds, id.tenantId(), "alice", scope);
         var artifacts = ModelAuthorityFixtures.artifacts();
-        var jobs = artifacts.builds(ds);
+        var jobs = artifacts.jobs(ds);
         String left = "lake.raw.source";
         String right = "lake.raw.tags";
         var job = job(id, Instant.now(), 2, Map.of(left, "42", right, "17"));
@@ -460,7 +460,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 .hasMessageContaining("source vector");
         assertThat(jobs.findJob(id.tenantId(), job.jobId())).isEmpty();
         jobs.createJob(job, dispatch, List.of(producer, terminal));
-        var reopened = artifacts.builds(ds).loadAuthorizedDispatchSpec(id.tenantId(), job.jobId());
+        var reopened = artifacts.jobs(ds).loadAuthorizedDispatchSpec(id.tenantId(), job.jobId());
         assertThat(reopened.stageGraph()).isEqualTo(graph);
         try (var connection = ds.getConnection(); var query = connection.prepareStatement(
                 "SELECT source_object_id,split_bytes,split_sha256 FROM artifact_build_page_sources "
@@ -643,8 +643,8 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         var scope = sourceScope(vector);
         GenerationAuthorityFixtures.provision(ds, id.tenantId(), "alice", scope);
         var artifacts = ModelAuthorityFixtures.artifacts();
-        var jobs = artifacts.builds(ds);
-        var lifecycle = DataCatalogStores.trainingDatasets(ds, jobs, artifacts.authority(),
+        var jobs = artifacts.jobs(ds);
+        var lifecycle = DataCatalogStores.trainingDatasets(ds, artifacts.submissions(ds), artifacts.authority(),
                 new JdbcExecutionTransactionFence());
         var intent = new Intent("alice", scope);
         byte[] schema = (privateTyped ? typedTrainingSchema() : trainingSchema()).toByteArray();
@@ -828,7 +828,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 return;
             }
             if (cohort != Cohort.CURRENT && cohort != Cohort.PROTECTED_VECTOR && cohort != Cohort.FOREIGN_MEDIA) {
-                artifacts.tabularPublications(ds).publishClaimed(claim, "publisher", 2, Instant.now());
+                artifacts.exportPublisher(ds).publishClaimed(claim, "publisher", 2, Instant.now());
                 var manifest = jobs.findPublishedGeneration(id.tenantId(), job.artifactId(), job.stagingGeneration(),
                         job.sourceSnapshot()).orElseThrow();
                 if (privateTyped) {
@@ -863,7 +863,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 if (cohort == Cohort.ZERO_ROWS) {
                     assertThat(manifest.rowCount()).isZero();
                     lifecycle.markPublished(key, manifest, intent, ignored -> {}, now);
-                    var reopened = DataCatalogStores.trainingDatasets(ds, jobs, artifacts.authority(),
+                    var reopened = DataCatalogStores.trainingDatasets(ds, artifacts.submissions(ds), artifacts.authority(),
                             new JdbcExecutionTransactionFence());
                     var schemaReceipt = reopened.emptyResultSchema(key, manifest, intent, now);
                     var ipc = java.util.Base64.getDecoder().decode(schemaReceipt.ipcBase64());
@@ -892,17 +892,17 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             }
             // Publication independently validates the original accepted report, not only cached output rows.
             changeSecondRows(ds, 5);
-            assertThatThrownBy(() -> artifacts.tabularPublications(ds).publishClaimed(claim, "publisher", 2, Instant.now()))
+            assertThatThrownBy(() -> artifacts.exportPublisher(ds).publishClaimed(claim, "publisher", 2, Instant.now()))
                     .hasMessageContaining("cohort differs");
             changeSecondRows(ds, 4);
             if (typed) {
                 requireTypedConstraints(ds);
                 changeRevisionScope(ds, "b".repeat(64));
-                assertThatThrownBy(() -> artifacts.tabularPublications(ds).publishClaimed(
+                assertThatThrownBy(() -> artifacts.exportPublisher(ds).publishClaimed(
                         claim, "publisher", 2, Instant.now())).hasMessageContaining("cohort differs");
                 changeRevisionScope(ds, SHA);
             }
-            artifacts.tabularPublications(ds).publishClaimed(claim, "publisher", 2, Instant.now());
+            artifacts.exportPublisher(ds).publishClaimed(claim, "publisher", 2, Instant.now());
             var manifest = jobs.findPublishedGeneration(job.tenantId(), job.artifactId(), job.stagingGeneration(),
                     job.sourceSnapshot()).orElseThrow();
             assertThat(TabularExportManifestCodec.verifyAndOrder(manifest,
@@ -923,7 +923,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             assertThat(indexed.ranges()).containsExactly(new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
                     .IndexedRange(expected.get(0), 2, 3), new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
                     .IndexedRange(expected.get(1), 0, 4));
-            var reopened = DataCatalogStores.trainingDatasets(ds, jobs, artifacts.authority(),
+            var reopened = DataCatalogStores.trainingDatasets(ds, artifacts.submissions(ds), artifacts.authority(),
                     new JdbcExecutionTransactionFence());
             var pageOne = reopened.indexedPage(key, manifest, intent, 2, 7, 8, 2, Instant.now());
             assertThat(pageOne.stop()).isEqualTo(3);
@@ -1140,7 +1140,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         var expired = now.plusSeconds(61);
         GenerationAuthorityFixtures.provision(ds, key.id().tenantId(), intent.principal(), intent.authorizationScope());
         var stores = ModelAuthorityFixtures.artifacts();
-        var lifecycle = DataCatalogStores.trainingDatasets(ds, stores.builds(ds), stores.authority(),
+        var lifecycle = DataCatalogStores.trainingDatasets(ds, stores.submissions(ds), stores.authority(),
                 new JdbcExecutionTransactionFence());
         lifecycle.createWithSources(catalogVersion, definition, List.of(hold), false, now);
         lifecycle.reservePublication(key, intent, now);
@@ -1171,7 +1171,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         assertThat(page).singleElement().satisfies(receipt -> assertThat(receipt.s3VersionId()).isEqualTo("version-one"));
         // Lost delete reply: reopening the database returns the same bounded page without rebuilding the seal.
         var artifacts = ModelAuthorityFixtures.artifacts();
-        var restarted = DataCatalogStores.trainingDatasets(ds, artifacts.builds(ds), artifacts.authority(),
+        var restarted = DataCatalogStores.trainingDatasets(ds, artifacts.submissions(ds), artifacts.authority(),
                 new JdbcExecutionTransactionFence());
         assertThat(restarted.artifactReclaimCandidates(key, 1, expired, Optional.empty())).isEqualTo(page);
         assertThat(restarted.reserveArtifactReclaim(key, page.get(0), observed(page.get(0)).evidence().revision(),

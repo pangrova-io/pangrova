@@ -72,7 +72,7 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTrans
 import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
 import org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory;
-import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
+import org.pangrova.metadata.testinfra.GenerationStoreFixture;
 import org.pangrova.persistence.jdbc.api.generation.GenerationJobSubmissionTransactions;
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableReadPolicyAuthority;
@@ -244,7 +244,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
             registry.initialize();
             assertThat(registry.reconcileFromStore().loadFailed()).isEmpty();
             var grant = access(db, registry, Optional.ofNullable(lance));
-            var generation = new PostgresGenerationStores(cohort.models(), cohort.tableAuthority());
+            var generation = new GenerationStoreFixture(cohort.models(), cohort.tableAuthority());
             var snapshots = new java.util.HashMap<>(Map.of("ice.db.labels", icebergSnapshot,
                     "lake.db.docs", cohort.paimonSnapshot()));
             String sql = "SELECT a.id FROM ice.db.labels a JOIN lake.db.docs b ON a.id=b.id";
@@ -292,7 +292,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
     }
 
     private static void verifyService(DataSource db, CatalogRegistry registry, DynamicRbacAccessControl access,
-            PostgresGenerationStores generation, PaimonAuthoritativeCatalogFactory factory,
+            GenerationStoreFixture generation, PaimonAuthoritativeCatalogFactory factory,
             Table iceberg, PaimonRetainedPublication selectedPaimon, Map<String, String> snapshots, String sql,
             Optional<S3SdkWireFixture.Session> retainedStage) throws Exception {
         var paimon = factory.datasetSourceAuthority();
@@ -488,7 +488,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
     }
 
     private static JdbcTrainingDatasetLifecycleStore exportLifecycle(DataSource db,
-            PostgresGenerationStores generation, GenerationJobSubmissionTransactions jobs) {
+            GenerationStoreFixture generation, GenerationJobSubmissionTransactions jobs) {
         return new JdbcTrainingDatasetLifecycleStore(db, jobs, generation.authority(),
                 new JdbcExecutionTransactionFence());
     }
@@ -662,7 +662,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
     private record StageHttpAdmission(S3SdkWireFixture.Session storage, CoordinatorTaskTracker tracker) {}
 
     private static void verifyStageDerivedPublication(DataSource db, JdbcTrainingDatasetLifecycleStore store,
-            PostgresGenerationStores generation, CatalogRegistry registry, DynamicRbacAccessControl access,
+            GenerationStoreFixture generation, CatalogRegistry registry, DynamicRbacAccessControl access,
             QueryDispatcher dispatch, QuerySession caller, Instant horizon, String snapshot,
             StageHttpAdmission http) throws Exception {
         var storage = http.storage();
@@ -909,14 +909,14 @@ class PaimonMixedDatasetServiceIntegrationTest {
         return json;
     }
 
-    private static JdbcTrainingDatasetLifecycleStore lifecycle(DataSource db, PostgresGenerationStores generation) {
+    private static JdbcTrainingDatasetLifecycleStore lifecycle(DataSource db, GenerationStoreFixture generation) {
         return new JdbcTrainingDatasetLifecycleStore(db, (connection, job, dispatch, pages) -> {
             throw new AssertionError("Referenced Dataset must not create an export job");
         }, generation.authority(), new JdbcExecutionTransactionFence());
     }
 
     private static TrainingDatasetStatementService service(DataSource db, JdbcTrainingDatasetLifecycleStore store,
-            PostgresGenerationStores generation, CatalogRegistry registry, DynamicRbacAccessControl access,
+            GenerationStoreFixture generation, CatalogRegistry registry, DynamicRbacAccessControl access,
             TrainingDatasetStatementService.PaimonSourceAuthority paimon, QueryDispatcher dispatch, Clock clock) {
         return new TrainingDatasetStatementService(new JdbcFeatureCatalogStore(db), store, generation.builds(db), access,
                 dispatch::compileAuthorizedRelation, new SnapshotGenerationSplitPlanner(registry), "file:/unused-export",

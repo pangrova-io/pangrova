@@ -55,6 +55,7 @@ pub(super) fn authorized(
         && target.authorization_revision == row.authorization_revision
         && target.uuid == row.declaration.uuid
         && target.declaration_sha256 == row.declaration_sha256
+        && target.reference_revision == row.reference_revision
         && target.schema_id == row.schema_id
         && target.schema_sha256 == row.schema_sha256)
 }

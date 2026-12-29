@@ -51,6 +51,7 @@ fn namespace(revision: u64, properties: Vec<(String, String)>) -> SourceCell {
 
 fn table(head_revision: u64) -> SourceCell {
     SourceCell::ManagedIcebergTable(Box::new(ManagedIcebergTable {
+        generated: None,
         column_tags: Default::default(),
         tenant: "tenant".into(),
         catalog: "lake".into(),
@@ -424,6 +425,81 @@ fn materialization_occupies_original_namespace_and_prevents_table_shadowing() {
         assert!(matches!(
             decide(db, rename).unwrap(),
             PlanDecision::Conflict
+        ));
+    });
+}
+
+#[test]
+fn generated_model_index_follows_uuid_and_is_removed_only_with_the_live_binding() {
+    use meta_protocol::managed::iceberg::{GeneratedColumns, ModelBinding, ModelReference};
+    with_db("generated-index", |db, limits| {
+        put(db, limits, namespace(1, vec![]));
+        let SourceCell::ManagedIcebergTable(mut row) = table(1) else {
+            unreachable!()
+        };
+        row.generated = Some(Box::new(GeneratedColumns {
+            declaration: [8; 32],
+            models: vec![ModelBinding {
+                name: "vec".into(),
+                incarnation: [6; 16],
+                version: 4,
+                dimension: 384,
+                digest: [9; 32],
+            }],
+        }));
+        let reverse = row.model_references().next().unwrap();
+        let index = reverse.key(1).unwrap();
+        assert!(index.starts_with(&ModelReference::prefix(1, "tenant", "vec").unwrap()));
+        for (tenant, name) in [("foreign", "vec"), ("tenant", "vector"), ("tenant", "ve")] {
+            assert!(!index.starts_with(&ModelReference::prefix(1, tenant, name).unwrap()));
+        }
+        put(db, limits, SourceCell::ManagedIcebergTable(row));
+        let replacement = CommitTable {
+            namespace: "raw".into(),
+            table: "events".into(),
+            table_uuid: [7; 16],
+            expected_head_revision: 1,
+            expected_metadata_location: LOCATION.into(),
+            format_version: 2,
+            next_metadata_location: "/warehouse/events/metadata/b.json".into(),
+            permit: None,
+        };
+        assert!(matches!(
+            decide(db, replacement).unwrap(),
+            PlanDecision::Conflict
+        ));
+        let rename = RenameTable {
+            namespace: "raw".into(),
+            table: "events".into(),
+            table_uuid: [7; 16],
+            expected_head_revision: 1,
+            expected_metadata_location: LOCATION.into(),
+            new_namespace: "raw".into(),
+            new_table: "later".into(),
+        };
+        let PlanDecision::Applied { changes, .. } = decide(db, rename).unwrap() else {
+            unreachable!()
+        };
+        assert!(changes.iter().any(|change|matches!(change,Change::Put(k,raw) if k==&index && SourceCell::decode(raw).unwrap()==(11,SourceCell::ModelReference(Box::new(reverse.clone()))))));
+        let drop = DropTable {
+            namespace: "raw".into(),
+            table: "events".into(),
+            table_uuid: [7; 16],
+            expected_head_revision: 1,
+            expected_metadata_location: LOCATION.into(),
+        };
+        let PlanDecision::Applied { changes, .. } = decide(db, drop.clone()).unwrap() else {
+            unreachable!()
+        };
+        assert!(changes
+            .iter()
+            .any(|change| matches!(change,Change::Delete(key) if key==&index)));
+        let mut damaged = AtomicBatch::new(limits);
+        damaged.delete(Family::State, &index).unwrap();
+        assert_eq!(db.commit(damaged).unwrap(), CommitOutcome::Applied);
+        assert!(!matches!(
+            decide(db, drop),
+            Ok(PlanDecision::Applied { .. })
         ));
     });
 }

@@ -334,6 +334,115 @@ final class MetaSqlSessionEndToEndTlsTest {
     }
 
     @Test
+    void openAndAssignmentReceiptsKeepTheirExactOwnerAcrossClients() throws Exception {
+        try (var fixture = new Fixture()) {
+            var another = new MetaSqlSessionStore(
+                    SelectedMetaScope.bind(fixture.issuerClient, fixture.sourceRoute).sourceIssuerAuthority(),
+                    ignored -> Optional.empty());
+            var request = new SqlSessionState.Open("f".repeat(64), Map.of("catalog", "warehouse"), 300_000);
+            var opened = fixture.store.openOrReplay(owner(), request);
+            var session = opened.selection().sessionId();
+            var query = applySessionChange(fixture, session, "schema", "analytics");
+            var receipt = new SqlSessionState.ReceiptKey(session, query);
+            var accepted = another.activeHead(owner(), session);
+            assertThat(another.mutationReceipt(owner(), receipt)).contains(accepted);
+            for (var foreign : List.of(new SqlSessionState.Owner(TENANT, "other-principal"),
+                    new SqlSessionState.Owner("other-tenant", PRINCIPAL),
+                    new SqlSessionState.Owner("甲".repeat(512), "乙".repeat(512)))) {
+                var different = fixture.store.openOrReplay(foreign, request);
+                assertThat(different.selection().sessionId()).isNotEqualTo(session);
+                assertThat(another.openOrReplay(foreign, request)).isEqualTo(different);
+                assertSqlSessionFailure(() -> another.activeHead(foreign, session), SqlSessionFailureReason.UNAVAILABLE);
+                assertThat(another.mutationReceipt(foreign, receipt)).isEmpty();
+                assertThat(another.mutationReceipt(owner(),
+                        new SqlSessionState.ReceiptKey(different.selection().sessionId(), query))).isEmpty();
+            }
+            assertThat(another.openOrReplay(owner(), request)).isEqualTo(opened);
+            another.close(owner(), session);
+            assertThat(fixture.store.openOrReplay(owner(), request)).isEqualTo(opened);
+            assertThat(fixture.store.mutationReceipt(owner(), receipt)).contains(accepted);
+            var first = fixture.store.open(owner(), Map.of(), Duration.ofMinutes(1));
+            var second = another.open(owner(), Map.of(), Duration.ofMinutes(1));
+            assertThat(first.selection().sessionId()).isNotEqualTo(second.selection().sessionId());
+            assertThat(another.activeHead(owner(), first.selection().sessionId())).isEqualTo(first);
+            assertThatThrownBy(() -> new SqlSessionState.Open("D".repeat(64), Map.of(), 1000))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> new SqlSessionState.Open("e".repeat(64), Map.of(), 999))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> new SqlSessionState.Open("e".repeat(64), Map.of("tenant_id", "unknown"), 1000))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void exactLifecycleSurvivesHttpReplacementWithoutJdbc() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture()) {
+            SqlSessionRevisionResponse opened;
+            try (var first = fixture.http(issuer)) {
+                opened = MetaSessionHttpChecks.open(first, TENANT, PRINCIPAL);
+                fixture.state.tenantClaim = TENANT + "-other";
+                MetaSessionHttpChecks.rejectedClaims(first, opened.sessionId());
+                fixture.state.tenantClaim = null;
+            }
+            var queryId = applySessionChange(fixture, opened.sessionId(), "schema", "analytics");
+            var path = "/v1/sql-sessions/" + opened.sessionId();
+            try (var second = fixture.http(issuer)) {
+                var saved = MetaSessionHttpChecks.success(second.get(path));
+                assertThat(saved.properties()).containsEntry("schema", "analytics");
+                assertThat(saved.revision()).isEqualTo(1);
+                assertThat(saved.expiresAt()).isEqualTo(opened.expiresAt());
+                MetaSessionHttpChecks.unauthenticated(fixture.sessionMembership(), PRINCIPAL, opened.sessionId(), queryId);
+                assertThat(MetaSessionHttpChecks.success(second.get(path))).isEqualTo(saved);
+                assertThat(fixture.state.sessions).hasSize(1);
+                applySessionChange(fixture, opened.sessionId(), "timezone", "UTC");
+                assertThat(MetaSessionHttpChecks.success(second.get(path)).revision()).isEqualTo(2);
+                MetaSessionHttpChecks.close(second, opened, queryId, saved);
+            }
+        }
+    }
+
+    private String applySessionChange(Fixture fixture, UUID id, String key, String value) throws Exception {
+        var current = fixture.store.activeHead(owner(), id);
+        var query = UUID.randomUUID().toString();
+        var sql = "SET '" + key + "' = '" + value + "'";
+        var session = fixture.session(query, current, current.properties(), sql);
+        fixture.provider.accept(query, sql, session, fixture.acceptanceRequest(session, "set-" + key),
+                600_000L, fixture.registerAnchor(query), fixture::requireReady);
+        var updated = fixture.store.set(session, new SqlSessionState.Mutation(query, current.selection(), key, value));
+        assertThat(updated.selection().revision()).isEqualTo(current.selection().revision() + 1);
+        return query;
+    }
+
+    @Test
+    void simultaneousOpensAndOwnerQuotaAcrossIndependentHttpHosts() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture()) {
+            var body = MetaSessionHttpChecks.OPEN;
+            SqlSessionRevisionResponse original;
+            try (var first = fixture.http(issuer); var second = fixture.http(issuer)) {
+                MetaSessionHttpChecks.race(first, second, "shared", body);
+                MetaSessionHttpChecks.race(first, second, "conflict", body.replace("sales", "analytics"));
+                assertThat(fixture.state.sessions).hasSize(2);
+                original = MetaSessionHttpChecks.success(first.post(body, "shared"));
+                for (int i = 0; i < 6; i++) {
+                    MetaSessionHttpChecks.success(first.post(body, "quota-extra-" + i));
+                }
+                MetaSessionHttpChecks.assertError(second.post(body, "pending"), 429, "SESSION_ACTIVE_QUOTA");
+                assertThat(MetaSessionHttpChecks.success(second.post(body, "shared"))).isEqualTo(original);
+            }
+            try (var recovered = fixture.http(issuer)) {
+                MetaSessionHttpChecks.assertError(recovered.post(body, "pending"), 429, "SESSION_ACTIVE_QUOTA");
+                assertThat(fixture.state.sessions).hasSize(8);
+                assertThat(recovered.delete("/v1/sql-sessions/" + original.sessionId()).statusCode()).isEqualTo(204);
+                var next = MetaSessionHttpChecks.success(recovered.post(body, "pending"));
+                assertThat(next.sessionId()).isNotEqualTo(original.sessionId());
+                assertThat(MetaSessionHttpChecks.success(recovered.post(body, "shared"))).isEqualTo(original);
+                MetaSessionHttpChecks.assertError(recovered.post(body, "final"), 429, "SESSION_ACTIVE_QUOTA");
+                assertThat(fixture.state.sessions).hasSize(9);
+            }
+        }
+    }
+
+    @Test
     void authenticatedHttpSessionUsesMembershipWithoutCatalogRolesOrJdbc() throws Exception {
         try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture();
                 var http = fixture.http(issuer)) {
@@ -379,7 +488,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             assertThat(factory.createSqlSessionStore(true)).isSameAs(fixture.store);
             var config = fixture.queryConfig(issuer, UUID.randomUUID().toString());
             var missingMembership = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(config, null,
-                    null, null, null, null, Optional.empty(),
+                    null, null, null, Optional.empty(),
                     Optional.empty(), Optional.empty()));
             assertThatThrownBy(() -> missingMembership.createSqlSessionStore(true))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
@@ -2176,7 +2285,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         QueryRuntimeFactory queryRuntime(SignedOidcIssuer issuer, String peerKey) {
             var config = queryConfig(issuer, peerKey);
             return new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
-                    config, null, null, null, null, null, Optional.of(sessionMembership()),
+                    config, null, null, null, null, Optional.of(sessionMembership()),
                     Optional.of(new InMemoryWorkerRegistry()), Optional.of(journalAuthority())));
         }
 
@@ -2360,7 +2469,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         final AtomicLong terminalResolutions = new AtomicLong();
         final Map<String, ExecutionAnchor> anchors = new ConcurrentHashMap<>();
         final Map<UUID, SessionRecord> sessions = new ConcurrentHashMap<>();
-        final Map<String, SessionRecord> openReceipts = new ConcurrentHashMap<>();
+        final Map<OpenIdentity, SessionRecord> openReceipts = new ConcurrentHashMap<>();
         final Map<String, Assignment> assignmentReceipts = new ConcurrentHashMap<>();
         final Map<String, FreezeRecord> admissions = new ConcurrentHashMap<>();
         final Map<String, JournalState> journals = new ConcurrentHashMap<>();
@@ -2443,6 +2552,8 @@ final class MetaSqlSessionEndToEndTlsTest {
     }
 
     private record Assignment(SessionRecord revision, SourceSqlProperty property) {}
+
+    private record OpenIdentity(String tenant, String principal, String key) {}
 
     private record SessionRecord(UUID id, long revision, Instant expiresAt, long lifetimeMillis,
             List<SourceSqlProperty> properties, boolean closed, String openKeyHex, String tenant,
@@ -2688,7 +2799,7 @@ final class MetaSqlSessionEndToEndTlsTest {
             out.onCompleted();
         }
 
-        private SourceAuthorityMutationResponse sessionMutation(SourceAuthorityMutationRequest request) {
+        private synchronized SourceAuthorityMutationResponse sessionMutation(SourceAuthorityMutationRequest request) {
             state.sessionWriteDeadline = request.getAbsoluteDeadline();
             byte[] body = request.getSession().getCanonicalOriginalBody().toByteArray();
             if (body.length == 0) return unavailableReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE);
@@ -2710,17 +2821,22 @@ final class MetaSqlSessionEndToEndTlsTest {
                 String keyHex = hex(key);
                 List<SourceSqlProperty> properties = readProperties(reader);
                 long lifetime = reader.i64();
-                var existing = state.openReceipts.get(keyHex);
+                var keyOwner = new OpenIdentity(tenant, principal, keyHex);
+                var existing = state.openReceipts.get(keyOwner);
                 if (existing != null) {
-                    if (!existing.properties().equals(properties)) {
+                    if (!existing.properties().equals(properties) || existing.lifetimeMillis() != lifetime) {
                         return unavailableReason(SourceAuthorityUnavailable.Reason.CONFLICT);
                     }
                     return sessionReceipt(request, revision, existing);
                 }
+                if (state.sessions.values().stream().filter(s -> tenant.equals(s.tenant())
+                        && principal.equals(s.principal()) && !s.closed() && now.isBefore(s.expiresAt())).count() >= 8) {
+                    return unavailableReason(SourceAuthorityUnavailable.Reason.SQL_SESSION_ACTIVE_QUOTA);
+                }
                 var record = new SessionRecord(sessionId, 0L, now.plusMillis(lifetime), lifetime,
                         properties, false, keyHex, tenant, principal);
                 state.sessions.put(sessionId, record);
-                state.openReceipts.put(keyHex, record);
+                state.openReceipts.put(keyOwner, record);
                 return sessionReceipt(request, revision, record);
             }
             if (action == 2) {
@@ -3001,7 +3117,11 @@ final class MetaSqlSessionEndToEndTlsTest {
                 case ASSIGNMENT_RECEIPT -> {
                     var assignment = state.assignmentReceipts.get(uuid(request.getSessionId().toByteArray())
                             + ":" + hex(request.getAssignmentReceipt().getOriginalOperationId().toByteArray()));
-                    if (assignment == null) { sessionUnavailable(out); return; }
+                    if (assignment == null || !assignment.revision().tenant().equals(request.getTenant())
+                            || !assignment.revision().principal().equals(request.getPrincipal())) {
+                        sessionUnavailable(out);
+                        return;
+                    }
                     out.onNext(ReadSourceSqlSessionResponse.newBuilder().setObservation(
                             observation(request, applied, rowRevision, observed, cutExpires, assignment.revision())
                                     .setAssignedProperty(assignment.property())
@@ -3009,7 +3129,8 @@ final class MetaSqlSessionEndToEndTlsTest {
                 }
                 case OPEN_RECEIPT -> {
                     String keyHex = hex(request.getOpenReceipt().getOriginalKeySha256().toByteArray());
-                    var record = state.openReceipts.get(keyHex);
+                    var record = state.openReceipts.get(new OpenIdentity(
+                            request.getTenant(), request.getPrincipal(), keyHex));
                     if (record == null) { sessionUnavailable(out); return; }
                     if (record.lifetimeMillis() != request.getOpenReceipt().getOriginalLifetimeMs()
                             || !record.properties().equals(request.getOpenReceipt().getOriginalPropertiesList())) {

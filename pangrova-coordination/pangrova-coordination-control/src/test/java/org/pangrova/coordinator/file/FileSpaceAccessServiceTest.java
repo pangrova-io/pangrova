@@ -53,8 +53,8 @@ class FileSpaceAccessServiceTest {
 
     @Test
     void explicitSpaceProfileOverridesDefaultBeforeDescriptorIssuance() throws Exception {
-        profiles.register(profile("media", "default"));
-        profiles.register(profile("team", "team-root"));
+        assertThat(profiles.createIfAbsent(profile("media", "default"))).isTrue();
+        assertThat(profiles.createIfAbsent(profile("team", "team-root"))).isTrue();
         spaces.put(space(FileSpaceType.STAGE, false, "team", ""));
         var grant = service(List.of("http://w1:8080"))
                 .grant(USER, "stages", "media", "raw", "landing", "file.txt", "read");
@@ -64,7 +64,7 @@ class FileSpaceAccessServiceTest {
 
     @Test
     void managedDefaultIsUsedOnlyWhenConfiguredAndSpaceHasNoExplicitProfile() throws Exception {
-        profiles.register(profile("media", "warehouse"));
+        assertThat(profiles.createIfAbsent(profile("media", "warehouse"))).isTrue();
         spaces.put(space(FileSpaceType.VOLUME, false, "", ""));
         var grant = service(List.of("http://w1:8080"))
                 .grant(USER, "volumes", "media", "raw", "landing", "file.txt", "read");
@@ -78,7 +78,7 @@ class FileSpaceAccessServiceTest {
 
     @Test
     void externalLocationOutsideProfileIsRejectedBeforeDescriptorIssuance() {
-        profiles.register(profile("media", "landing"));
+        assertThat(profiles.createIfAbsent(profile("media", "landing"))).isTrue();
         for (String location : List.of("s3://other/landing", "s3://acme/landing-sibling")) {
             spaces.put(space(FileSpaceType.STAGE, true, "media", location));
             assertThatThrownBy(() -> service(List.of("http://w1:8080"))
@@ -91,7 +91,7 @@ class FileSpaceAccessServiceTest {
     @Test
     void managedVolumeReadIssuesSignedDescriptorAtTheManagedRoot() throws Exception {
         spaces.put(space(FileSpaceType.VOLUME, false, "media", "volumes/media/raw/landing"));
-        profiles.register(profile("media", "warehouse"));
+        assertThat(profiles.createIfAbsent(profile("media", "warehouse"))).isTrue();
 
         FileAccessGrant grant = service(List.of("http://w1:8080"))
                 .grant(USER, "volumes", "media", "raw", "landing", "images/a.jpg", "read");
@@ -115,7 +115,7 @@ class FileSpaceAccessServiceTest {
     void grantPinsTheNamespaceSubjectTenantAndCurrentProfileIncarnation() throws Exception {
         var namespace = space(FileSpaceType.STAGE, true, "media", "s3://acme/stage/landing");
         spaces.put(namespace);
-        profiles.register(profile("media", ""));
+        assertThat(profiles.createIfAbsent(profile("media", ""))).isTrue();
         var issuer = service(List.of("http://w1:8080"));
         var original = descriptor(issuer.grant(USER, "stages", "media", "raw", "landing", "x", "write"));
         assertThat(original).containsEntry("spaceId", namespace.id().toString())
@@ -130,9 +130,19 @@ class FileSpaceAccessServiceTest {
     }
 
     @Test
+    void authenticatedSubjectCannotChooseAnotherTenant() {
+        spaces.put(space(FileSpaceType.STAGE, false, "media", ""));
+        assertThat(profiles.createIfAbsent(profile("media", ""))).isTrue();
+        var conflicting = new UserIdentity("alice", Set.of(), Map.of("tenant_id", "tenant-b"), Instant.EPOCH);
+        assertThatThrownBy(() -> service(List.of("http://w1:8080"))
+                .grant(conflicting, "stages", "media", "raw", "landing", "x", "write"))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("tenant");
+    }
+
+    @Test
     void unmappedSubjectsCannotReceiveAFileGrant() {
         spaces.put(space(FileSpaceType.STAGE, false, "media", ""));
-        profiles.register(profile("media", ""));
+        assertThat(profiles.createIfAbsent(profile("media", ""))).isTrue();
         var tenantless = new UserIdentity("unmapped", Set.of(), Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
         assertThatThrownBy(() -> service(List.of("http://w1:8080"))
                 .grant(tenantless, "stages", "media", "raw", "landing", "x", "write"))
@@ -141,12 +151,12 @@ class FileSpaceAccessServiceTest {
 
     @Test
     void externalStageProofIsBoundToTheOriginalProfilePathAndCannotBeMintedThroughPublicAccess() throws Exception {
-        verifyOriginalExternalStageProof(FileAuthorityTestFixture.authority());
+        verifyOriginalExternalStageProof(new FileIssuerSubject());
     }
 
     void verifyOriginalExternalStageProof(FileSpaceAuthority authority) throws Exception {
         var profile = profile("media", "");
-        profiles.register(profile);
+        assertThat(profiles.createIfAbsent(profile)).isTrue();
         var original = space(FileSpaceType.STAGE, true, "media", "s3://acme/stage/landing");
         spaces.put(original);
         var context = new FileSpaceAccessService.FileSpaceAccessContext("media", Duration.ofMinutes(5),
@@ -211,7 +221,7 @@ class FileSpaceAccessServiceTest {
     @Test
     void externalStageUsesItsDeclaredLocationAsRoot() throws Exception {
         spaces.put(space(FileSpaceType.STAGE, true, "media", "s3://acme/stage/landing"));
-        profiles.register(profile("media", ""));
+        assertThat(profiles.createIfAbsent(profile("media", ""))).isTrue();
 
         FileAccessGrant grant = service(List.of("http://w1:8080"))
                 .grant(USER, "stages", "media", "raw", "landing", "", "list");
@@ -225,7 +235,7 @@ class FileSpaceAccessServiceTest {
     @Test
     void stageWriteRequiresWritePrivilege() {
         spaces.put(space(FileSpaceType.STAGE, false, "media", ""));
-        profiles.register(profile("media", ""));
+        assertThat(profiles.createIfAbsent(profile("media", ""))).isTrue();
         access.denyWrites = true;
 
         assertThatThrownBy(() -> service(List.of("http://w1:8080"))
@@ -237,7 +247,7 @@ class FileSpaceAccessServiceTest {
     @Test
     void volumeWriteAlsoRequiresWritePrivilege() {
         spaces.put(space(FileSpaceType.VOLUME, false, "media", "volumes/media/raw/landing"));
-        profiles.register(profile("media", ""));
+        assertThat(profiles.createIfAbsent(profile("media", ""))).isTrue();
         access.denyWrites = true;
 
         assertThatThrownBy(() -> service(List.of("http://w1:8080"))
@@ -249,7 +259,7 @@ class FileSpaceAccessServiceTest {
     @Test
     void traversalIsRejectedBeforeAnyDescriptorExists() {
         spaces.put(space(FileSpaceType.VOLUME, false, "media", "volumes/media/raw/landing"));
-        profiles.register(profile("media", ""));
+        assertThat(profiles.createIfAbsent(profile("media", ""))).isTrue();
 
         assertThatThrownBy(() -> service(List.of("http://w1:8080"))
                 .grant(USER, "volumes", "media", "raw", "landing", "images/../secret", "read"))
@@ -261,7 +271,7 @@ class FileSpaceAccessServiceTest {
     @Test
     void missingWorkerFailsClosed() {
         spaces.put(space(FileSpaceType.VOLUME, false, "media", "volumes/media/raw/landing"));
-        profiles.register(profile("media", ""));
+        assertThat(profiles.createIfAbsent(profile("media", ""))).isTrue();
 
         assertThatThrownBy(() -> service(List.of())
                 .grant(USER, "volumes", "media", "raw", "landing", "a.jpg", "read"))
@@ -283,7 +293,7 @@ class FileSpaceAccessServiceTest {
 
     @Test
     void unknownSpaceAndOperationAreDistinguished() {
-        profiles.register(profile("media", ""));
+        assertThat(profiles.createIfAbsent(profile("media", ""))).isTrue();
 
         assertThatThrownBy(() -> service(List.of("http://w1:8080"))
                 .grant(USER, "volumes", "media", "raw", "missing", "a.jpg", "read"))
@@ -308,7 +318,7 @@ class FileSpaceAccessServiceTest {
     @Test
     void workersAreChosenRoundRobin() {
         spaces.put(space(FileSpaceType.VOLUME, false, "media", "volumes/media/raw/landing"));
-        profiles.register(profile("media", ""));
+        assertThat(profiles.createIfAbsent(profile("media", ""))).isTrue();
         FileSpaceAccessService service = service(List.of("http://w1:8080", "http://w2:8080"));
 
         assertThat(service.grant(USER, "volumes", "media", "raw", "landing", "a", "read")
@@ -334,7 +344,7 @@ class FileSpaceAccessServiceTest {
         var context = new FileSpaceAccessService.FileSpaceAccessContext(managedProfile,
                 Duration.ofMinutes(5), () -> NOW, () -> workers,
                 new FileGrantAudit(event -> {}), SECRET,
-                org.pangrova.coordinator.file.FileAuthorityTestFixture.authority());
+                new FileIssuerSubject());
         return new FileSpaceAccessService(spaces, profiles, access, context);
     }
 

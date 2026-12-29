@@ -445,12 +445,18 @@ does not by itself supply this durable Native publication authority.
 
 ## Meta-backed FILE/Stage namespace and authority slice
 
-In Meta deployment mode, the shared `FileSpaceRegistry` and
-`StorageProfileRegistry` namespace/profile lookups are backed by the Rust
-MetaServer's SourceAuthority scope through the typed mTLS
-`FileRegistryAuthorityClient`: volume/stage definitions, renames, drops and
-immutable storage-profile revisions are recorded as bounded Meta cells, while
-provider credentials stay Worker-local.
+The Coordinator constructs both the `FileSpaceRegistry` and
+`StorageProfileRegistry` from its enrolled Meta runtime. The Rust
+MetaServer serves namespace and profile lookups through the typed mTLS
+`FileRegistryAuthorityClient`. Its SourceAuthority scope records volume and
+stage definitions, renames, drops and immutable storage-profile revisions as
+bounded Meta cells. Provider credentials stay Worker-local.
+
+Profile creation uses `createIfAbsent`. A duplicate name leaves the existing
+definition and incarnation intact. Recreating a dropped name starts a new
+incarnation. Exact reads keep the original incarnation and revision.
+URL lookup selects the unique longest matching prefix and rejects ties at
+that length. Lookup alone does not authorize an object read.
 
 `SourceAuthorityService.ReadSourceCatalogAcl` also serves FILE/Stage/storage
 profile authorization from the same pinned source snapshot. Its
@@ -468,12 +474,16 @@ provider) into SQL DDL permission checks, `FileSpaceAccessService`,
 revocation is visible on the next authority read; no PostgreSQL
 tenant/role/grant lookup is used for those wired FILE decisions in Meta mode.
 
-The Coordinator still composes directory index/refresh, the Stage-import job
-lifecycle/multipart FILE ingress, original physical grants/receipts, exact
-retention/cleanup and the public Stage-import tenant resolver from the existing
-File Server components in Meta mode; a file-authority or ACL read does not
-claim those lifecycle owners are migrated. File bytes, part receipts, versions
-and directory pages are never stored in Meta Raft.
+A Stage host uses this same FILE authority for tenant resolution and
+Worker redemption. Even a private exact host with no public client route
+must pin the authority while redeeming a ticket or reading its current
+source. A client and Worker route with different authorities cannot be
+registered together.
+
+Stage import requires a separately installed job store and publication
+authority. The namespace registry alone cannot provide directory refresh,
+multipart ingress, physical receipts, retention or cleanup. File bytes,
+part receipts, object versions and directory pages stay outside Meta Raft.
 
 ## Stage import retention foundation
 

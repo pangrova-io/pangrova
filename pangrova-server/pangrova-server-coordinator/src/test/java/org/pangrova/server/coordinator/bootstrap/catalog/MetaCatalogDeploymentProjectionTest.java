@@ -21,6 +21,24 @@ import static org.pangrova.server.coordinator.bootstrap.catalog.CatalogInstallat
 
 final class MetaCatalogDeploymentProjectionTest {
     @Test
+    void readinessFollowsPublishedServingCatalogsAndExcludesSupersededRevisions() {
+        var projection = new MetaCatalogDeploymentProjection();
+        var active = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                Map.of("type", "meta"), "", Set.of(), "inc", 1, CatalogDeploymentUse.SERVING);
+        var suspended = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.SUSPENDED,
+                Map.of("type", "meta"), "", Set.of(), "inc", 2, CatalogDeploymentUse.SERVING);
+        var first = projection.prepare(List.of(new MetaCatalogDeploymentProjection.Entry(active, "ab".repeat(32))), 1);
+        assertThat(projection.servingCount()).isZero();
+        assertThat(first.publish()).isTrue();
+        var replacement = projection.prepare(List.of(
+                new MetaCatalogDeploymentProjection.Entry(suspended, "cd".repeat(32))), 1);
+        assertThat(projection.servingCount()).isOne();
+        assertThat(replacement.publish()).isTrue();
+        assertThat(projection.servingCount()).isZero();
+        assertThat(projection.findCatalogDescriptorRevision("lake", "inc", 1)).contains(active);
+    }
+
+    @Test
     void managedPaimonNamespaceBelongsToTheCurrentAcknowledgedDeployment() {
         var projection = new MetaCatalogDeploymentProjection();
         var managed = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,

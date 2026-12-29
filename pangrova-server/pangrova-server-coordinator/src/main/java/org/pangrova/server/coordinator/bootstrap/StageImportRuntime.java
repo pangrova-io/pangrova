@@ -103,10 +103,6 @@ final class StageImportRuntime implements AutoCloseable {
                         CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
                         HighAvailabilityCoordinationService coordination,
                         QueryFileServices files) {
-        CoordinatorMetaFileAuthority metaAuthority() {
-            return files.metaAuthority();
-        }
-
         /** Only an independently verified deployment can replace governed preparation with an exact-only host. */
         StageImportRuntime open(Optional<TrustedExactStageRelease> release,
                 SecretResolver secrets) {
@@ -532,13 +528,12 @@ final class StageImportRuntime implements AutoCloseable {
         Optional<StageImportsResource.Retirement> retirement = exactClientEnabled
                 && frozenNativeChild.orElseThrow().preparation().displacedRetirement().isPresent()
                 ? Optional.of(this::retireClientSource) : Optional.empty();
-        var access = Objects.requireNonNull(deps.metaAuthority(), "Stage requires Meta FILE authority");
-        return new StageImportsResource(requireLiveService(), access::activeTenant, Optional.of(access), retirement);
+        var files = deps.files();
+        return new StageImportsResource(requireLiveService(), files::activeTenant, files.subjects(), retirement);
     }
 
     StageImportSourceResource privateResource() {
-        return new StageImportSourceResource(imports, authority, deps.coordination()::requireExecutionAnchor,
-                Optional.ofNullable(deps.metaAuthority()));
+        return new StageImportSourceResource(imports, authority, deps.coordination()::requireExecutionAnchor);
     }
 
     StageExactPublicationResource privateExactResource() {

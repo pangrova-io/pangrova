@@ -116,17 +116,17 @@ final class HttpBootstrap {
                     config.transport().fileCustodyPeerRoster().map(path -> {
                         if (authenticationManager == null || config.internalAuthSecret() == null
                                 || config.internalAuthSecret().isBlank()
-                                || coordinatorBootstrap.metadataDataSource() == null) {
-                            throw new IllegalStateException("Ordinary custody requires authenticated durable owners");
+                                || !(workerRegistry instanceof MetaWorkerRegistry)) {
+                            throw new IllegalStateException("Private tasks require authenticated Meta membership");
                         }
                         var roster = OrdinaryFileDeployment.readRoster(path);
                         coordinatorBootstrap.enrollDatasetWorkers(roster);
-                        return OrdinaryFileDeployment.control(roster, config.transport().shuffleTls(),
+                        return OrdinaryFileDeployment.services(roster, config.transport().shuffleTls(),
                                 workerRegistry, config.workerHealth(),
-                                coordinatorBootstrap.ordinaryFileExchange(),
+                                coordinatorBootstrap.datasetFileExchange(),
                                 coordinatorBootstrap.originalPaimonReadExchange(),
                                 coordinatorBootstrap.originalIcebergReadExchange(),
-                                java.util.Optional.of(coordinatorBootstrap.generationMultipart()),
+                                coordinatorBootstrap.generationMultipart(),
                                 coordinatorBootstrap.externalIcebergProof());
                     }));
             httpServer.bind();

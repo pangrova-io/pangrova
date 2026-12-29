@@ -4151,8 +4151,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                 stagePort(StageImportJobService.Preparation.class, null),
                 stagePort(StageImportJobService.ChildWriter.class, null));
         try (var service = new StageImportJobService(dependencies, 1, StagePublicationMode.GOVERNED_CONTENT, null)) {
-            var client = new StageImportsResource(service, subjects::activeTenant,
-                    Optional.of(subjects), Optional.empty());
+            var client = new StageImportsResource(service, subjects::activeTenant, subjects, Optional.empty());
             var claimless = new UserIdentity("alice", java.util.Set.of(), Map.of(), Instant.EPOCH);
             var user = stagePort(ContainerRequestContext.class, (method, args) -> {
                 assertThat(method).isEqualTo("getProperty");
@@ -4172,11 +4171,18 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThatThrownBy(() -> client.describe(request.importId().toString(), explicit))
                     .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
             source.catalogAclTenant = "tenant-a";
-            verifyWorkerRedemption(source, subjects, stage, manifest, imports, client, user);
+            var other = stagePort(org.pangrova.file.api.authority.FileSpaceAuthority.class, null);
+            var mismatched = new StageImportsResource(service, subjects::activeTenant, other, Optional.empty());
+            var worker = new StageImportSourceResource(imports, stage, id -> {
+                throw new AssertionError("Route validation cannot read an execution anchor");
+            });
+            assertThatThrownBy(() -> worker.requireClientBinding(mismatched))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("same publication authority");
+            verifyWorkerRedemption(source, stage, manifest, imports, client, user);
         }
     }
 
-    private static void verifyWorkerRedemption(SourceAuthorityTaskService source, CoordinatorMetaFileAuthority subjects,
+    private static void verifyWorkerRedemption(SourceAuthorityTaskService source,
             StageImportCurrentAuthority stage, StageImportManifest manifest, StageImportStore imports,
             StageImportsResource client, ContainerRequestContext user) {
         var now = Instant.now();
@@ -4184,7 +4190,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         var worker = new StageImportSourceResource(imports, stage, id -> {
             assertThat(id).isEqualTo(anchor.executionId());
             return anchor;
-        }, Optional.of(subjects));
+        });
         worker.requireClientBinding(client);
         var scope = new StageImportSourceHttp.Scope(manifest.tenantId(), manifest.principal(), manifest.importId(),
                 manifest.sha256(), manifest.sources().get(0).sha256(), manifest.executionId(), "task", "worker",

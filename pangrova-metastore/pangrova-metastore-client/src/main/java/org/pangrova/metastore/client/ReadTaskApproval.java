@@ -166,6 +166,8 @@ public final class ReadTaskApproval {
             out.writeLong(row.uuid().getMostSignificantBits());
             out.writeLong(row.uuid().getLeastSignificantBits());
             out.writeLong(row.schemaId());
+            out.writeLong(row.reference().getMostSignificantBits());
+            out.writeLong(row.reference().getLeastSignificantBits());
             out.write(HexFormat.of().parseHex(row.declarationSha256()));
             out.write(HexFormat.of().parseHex(row.schemaSha256()));
             out.write(HexFormat.of().parseHex(writeOutputSha256));
@@ -308,7 +310,7 @@ public final class ReadTaskApproval {
         }
         if (selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)) return "pangrova.embedding-task.v1";
         if (selection.isEmpty()) return "pangrova.table-free-task.v1";
-        if (selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) return "pangrova.paimon-write-task.v1";
+        if (selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) return "pangrova.paimon-write-task.v2";
         if (selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) return "pangrova.iceberg-write-task.v1";
         return selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)
                 ? "pangrova.quality-read-task.v1" : "pangrova.iceberg-read-task.v1";

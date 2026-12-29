@@ -373,7 +373,11 @@ final class QuerySchedulingEngine {
                         return input;
                     }));
             boolean sdkWrite = stableUpdate.isEmpty() && materialization.isEmpty() && admittedInput.isEmpty()
-                    && qualifiedOriginalWrite(session, dmlCtx, catalogHandle, metadata, connectorSession, tableHandle);
+                    && (approval == null
+                        ? qualifiedOriginalWrite(session, dmlCtx, catalogHandle, metadata,
+                                connectorSession, tableHandle)
+                        : approval instanceof ManagedInsertAuthority.OriginalSdk
+                            && metadata.supportsOriginalSdkInsert(connectorSession, tableHandle));
             if (dmlCtx.realtimeCreate().isPresent()
                     && (sdkWrite || materialization.isPresent() || admittedInput.isPresent())) {
                 throw new IllegalStateException("Original realtime CREATE requires its ordinary Native sink");
@@ -537,9 +541,12 @@ final class QuerySchedulingEngine {
             if (admission.approval() != null) {
                 var approval = admission.approval();
                 approval.requireCurrent();
-                if (allocated.requiresOriginalSdkPublication() || allocated.nativeWriteAllocation().isPresent()
+                boolean original = approval instanceof ManagedInsertAuthority.OriginalSdk;
+                if (allocated.requiresOriginalSdkPublication() != original
+                        || allocated.nativeWriteAllocation().isPresent()
                         || allocated.nativePhysicalWriteAllocation().isPresent()
-                        || allocated.writeBaseSnapshotId().orElseThrow() != approval.snapshotId()
+                        || (!original && allocated.writeBaseSnapshotId().isEmpty())
+                        || allocated.writeBaseSnapshotId().orElse(-1) != approval.snapshotId()
                         || !allocated.tableIdentity().orElseThrow().formatTableUuid().equals(approval.tableUuid())) {
                     throw new SecurityException("Managed INSERT output moved off its original table snapshot");
                 }
@@ -882,6 +889,18 @@ final class QuerySchedulingEngine {
         var owner = state.journalGrant();
         if (owner == null || !state.hasJournalOwnership() || !owner.executionId().equals(session.queryId())) {
             throw new IllegalStateException("Original SDK write requires its live durable query owner");
+        }
+        if (writeCommitTracker.managedInserts().isPresent()) {
+            var selected = writeCommitTracker.managedApproval(session.queryId(), admitted);
+            if (!(selected instanceof ManagedInsertAuthority.OriginalSdk original)
+                    || !selected.receipt().equals(admitted.authorizationReceipt())
+                    || writeCommitTracker.requireAdmission(session.queryId(), admitted)
+                            != session.sqlSessionAdmission().orElseThrow()) {
+                throw new SecurityException("Managed SDK write lost its original statement");
+            }
+            var plan = original.prepare(owner, session.tenantId(), admitted.writeOutputBinding());
+            plan.requireWrite(write);
+            return Optional.of(plan);
         }
         var catalog = deps.catalogRegistry().getCatalog(admitted.catalogName()).getDescriptor();
         var runtime = originalSdkWrites.filter(value -> value.qualifies(catalog, session.tenantId())).orElseThrow(

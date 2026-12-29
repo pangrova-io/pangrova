@@ -71,10 +71,54 @@ impl SourceSnapshotContext<'_, '_> {
                         "managed Iceberg table lacks selected namespace binding",
                     ));
                 }
-                for index in crate::source::iceberg::identity::indexes(t.identity()) {
+                for index in crate::source::iceberg::identity::live_indexes(t) {
                     if self.iceberg_record(index.key(g).map_err(err)?, version)? != index {
                         return Err(err("managed Iceberg index differs from primary"));
                     }
+                }
+                if let Some(generated) = &t.generated {
+                    for binding in &generated.models {
+                        let key =
+                            meta_protocol::source::embedding::key(g, &t.tenant, &binding.name)
+                                .map_err(err)?;
+                        let SourceCell::Embedding(model) = self.source(key)? else {
+                            return Err(err("missing referenced model"));
+                        };
+                        if model.incarnation != binding.incarnation
+                            || model.dimension != binding.dimension
+                            || model.version < binding.version
+                            || (model.version == binding.version
+                                && !binding.matches(&model).map_err(err)?)
+                        {
+                            return Err(err("invalid generated column model identity"));
+                        }
+                    }
+                }
+            }
+            SourceCell::ModelReference(reference) => {
+                let uuid = meta_protocol::managed::iceberg::table_uuid_key(g, reference.table_uuid)
+                    .map_err(err)?;
+                let SourceCell::IcebergUuid(id) = self.iceberg_record(uuid, version)? else {
+                    return Err(err("generated model missing UUID"));
+                };
+                let IcebergIdentity::Current { binding: b, .. } = id.as_ref() else {
+                    return Err(err("retained Iceberg table still references a model"));
+                };
+                let key = table_key(
+                    g,
+                    &b.tenant,
+                    &b.catalog,
+                    &b.catalog_incarnation,
+                    &b.namespace,
+                    &b.table,
+                )
+                .map_err(err)?;
+                let SourceCell::ManagedIcebergTable(table) = self.iceberg_record(key, version)?
+                else {
+                    return Err(err("missing generated Iceberg table"));
+                };
+                if !table.model_references().any(|r| r == **reference) {
+                    return Err(err("orphan generated model index"));
                 }
             }
             SourceCell::IcebergUuid(id) | SourceCell::IcebergRoot(id) => {

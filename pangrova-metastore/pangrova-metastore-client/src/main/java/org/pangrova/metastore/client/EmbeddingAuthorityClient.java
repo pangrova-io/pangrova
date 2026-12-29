@@ -65,6 +65,23 @@ public final class EmbeddingAuthorityClient {
     /** Current MODEL authorization is evaluated before a missing point lookup is disclosed. */
     public Optional<List<EmbeddingModelRevision>> read(String tenant, String principal, Optional<String> name,
             boolean manage, Instant deadline, MetaCallDeadline workflow) {
+        return select(tenant, principal, name, manage, deadline, workflow).map(Selection::models);
+    }
+
+    /** A managed reference is positive evidence only. Other connectors may also own definitions. */
+    public enum Dependency { ABSENT_MODEL, MANAGED_ICEBERG, UNPROVEN }
+
+    public Optional<Dependency> managedReference(String tenant, String principal, String name,
+            Instant deadline, MetaCallDeadline workflow) {
+        return select(tenant, principal, Optional.of(name), true, deadline, workflow)
+                .map(page -> page.managedIcebergReference().map(present ->
+                        present ? Dependency.MANAGED_ICEBERG : Dependency.UNPROVEN).orElse(Dependency.ABSENT_MODEL));
+    }
+
+    private record Selection(List<EmbeddingModelRevision> models, Optional<Boolean> managedIcebergReference) {}
+
+    private Optional<Selection> select(String tenant, String principal, Optional<String> name,
+            boolean manage, Instant deadline, MetaCallDeadline workflow) {
         if (manage && name.isEmpty()) throw new IllegalArgumentException("Management requires an exact model");
         var builder = ReadEmbeddingModelsRequest.newBuilder().setRoute(route).setTenant(tenant)
                 .setPrincipal(principal).setManage(manage).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline));
@@ -81,7 +98,7 @@ public final class EmbeddingAuthorityClient {
         return Optional.of(checked(request, response.getPage(), workflow));
     }
 
-    static List<EmbeddingModelRevision> checked(ReadEmbeddingModelsRequest request, EmbeddingModelsPage page,
+    private static Selection checked(ReadEmbeddingModelsRequest request, EmbeddingModelsPage page,
                                                MetaCallDeadline workflow) {
         if (!request.equals(page.getSelection()) || !page.hasApplied() || !page.hasObservedAt()
                 || !page.hasObservationExpiresAt() || page.getModelsCount() > (request.hasName() ? 1 : MAX_DIRECTORY)) {
@@ -102,7 +119,10 @@ public final class EmbeddingAuthorityClient {
             canonical(model);
             previous = model.getNameBytes();
         }
-        return page.getModelsList();
+        boolean hasReference = request.getManage() && request.hasName() && page.getModelsCount() == 1;
+        if (page.hasManagedIcebergReference() != hasReference) throw invalid(INVALID);
+        return new Selection(page.getModelsList(),
+                hasReference ? Optional.of(page.getManagedIcebergReference()) : Optional.empty());
     }
 
     /** Exactly one command and, on ambiguous completion, resolution of that original command. */

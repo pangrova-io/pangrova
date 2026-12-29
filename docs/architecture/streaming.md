@@ -130,9 +130,8 @@ topic UUID with the actual data consumer and Admin. The consumer's official
 cluster metadata callback must agree with Admin around the observation, and
 complete partition membership and beginning/end offsets must be observed.
 The current checkpoint freezes this identity and the original complete
-initial positions in the same PostgreSQL transaction. Historical unknown
-progress cannot be reassociated, even when numeric offsets coincide; it may
-settle an already-admitted original receipt without inferring physical identity.
+initial positions in one MetaServer enrollment command. Historical unknown
+progress cannot be reassociated, even when numeric offsets coincide.
 A changed or unavailable physical identity fails new admission. The Worker
 receives the original typed source identity and verifies it with its own actual
 data reader before and after staging; the Coordinator reobserves the original
@@ -154,20 +153,11 @@ only ranges retain their positive typed empty connector fragments; the original
 compact execution-drain receipt retains exit evidence only. The existing
 private watermark policy can consume these observations in the same accepted
 offset transaction. This does not register a public policy or schedule
-materialization using its frontier. The local qualification covers two
-independently instantiated Worker-JVM backends, the canonical HTTP status
-codec and validation, official Kafka, Iceberg Parquet and PostgreSQL, including
-lost acknowledgement recovery, late/missing source time, and unenrolled
-ingestion. Native artifact and independent-process release qualification
-remain separate.
-
-The local qualification uses official Kafka 3.7.0, Iceberg 1.12.0 and PostgreSQL
-16.16 for actual source records, publication and lost-acknowledgement recovery.
-The observed identity brackets a bounded operation; it is not a per-record
-Kafka topic UUID, an atomic cross-system transaction, or an unconditional
-exactly-once guarantee. Public watermark enrollment, Native/cross-host
-acceptance and real cloud qualification remain separate.
-
+materialization using its frontier. The independent process qualification
+for Worker execution, external publication and lost acknowledgement recovery
+remains open on the MetaServer path. A positive identity observation brackets
+a bounded operation. It does not provide atomicity between Kafka and object
+storage.
 
 ## 0. Product Positioning
 
@@ -299,8 +289,9 @@ Coordinator can renew the same stream after a restart before the lease
 expires. A heartbeat cannot revive an expired lease. Registration and renewal
 neither advance a source offset nor acknowledge an ingested range.
 
-Both roles use `CdcRangeIngestor` to stage the admitted source ranges. Execution
-runs in Worker JVMs for COMBINED and in the Coordinator JVM for MAINTENANCE.
+The range ingestion components use `CdcRangeIngestor` to stage admitted
+source ranges. The diagram illustrates Worker and local staging. These
+execution components still need production dispatch and recovery integration.
 Each publication cycle admits up to 1,000 offsets per partition. The journal
 records only those ranges, and acknowledgement leaves later offsets for
 subsequent cycles.
@@ -324,107 +315,44 @@ The production relational DML path uses Native Workers to produce fragments for
 one Coordinator-owned, fenced catalog publication. It does not use a Coordinator
 row writer for `INSERT VALUES` or other relational DML.
 
-The leader-gated runtime owns execution and publication in both roles.
+SQL publishes a protected definition with a stable checkpoint ID. The
+maintenance role uses the current process fence and elected term to discover
+running streams and enroll the observed Kafka source. The query role does not
+derive maintenance dispatch capacity from its own Worker list.
 
 ```text
-StreamingBootstrap
-  -> JournaledCdcRuntime (leader-gated)
-  -> CdcTaskPlanner (bounded topic/partition ranges)
-  -> COMBINED: Worker CDC_INGEST tasks
-  -> MAINTENANCE: local range ingestion
-  -> BoundCdcPageSinkWriter (connector fragment staging)
-  -> WriteCommitJournal intent -> connector publication -> source-offset ack
+SQL DDL → MetaStreamDefinitions → StreamDefinitionClient → MetaServer
+Maintenance → MetaStreamDiscovery → ReadRunningStreams
+            → exact definition → Kafka inventory → StreamCheckpoint
 ```
 
-The Coordinator routes bounded ingest only to Workers whose current
-registration advertises CDC, subject to tenant placement and resource limits.
-The shared membership store persists the capability for the registered Worker
-incarnation so Coordinator failover preserves eligibility.
-Both roles bind the persisted stream creator and durable execution owner before staging.
-MAINTENANCE claims a new execution identity directly through the durable lease acquisition
-transaction. Recovery can reuse the exact live lease held by the same process.
-During MAINTENANCE staging, each poll and private-file batch checks interruption, the task
-deadline, and the locally observed maintenance term. After staging, the runtime checks the
-durable execution owner and stream revision on both sides of the broker inventory read.
-It checks them again before catalog publication. Offset acknowledgement checks the execution
-owner and locks the running stream revision in PostgreSQL.
-COMBINED also binds the selected Worker incarnation before dispatch. A local
-terminal-report waiter is registered before dispatch and detached when the
-batch stops waiting, including on timeout or interruption. A later validated
-terminal report still records the exact execution drain through the task lifecycle,
-but does not retain a new local waiter or authorize batch publication. Detaching
-the waiter is not proof that the issued task has drained or may be retired.
-Dispatch, publication, and acknowledgement check the active control and maintenance
-terms against the same stream revision. Pending publication records block another batch for
-that checkpoint generation. Once publication is durably confirmed, restart
-can restore missing offsets from the exact ranges in the write receipt, including after
-redo retirement. A pending receipt blocks a new batch until its publication resolves.
-The checkpoint is scoped to the tenant and stream creation. Receipts whose redo had
-already been retired before migration V157 retain their original CDC marker and do
-not supply a checkpoint. The stream checkpoint does not establish a Kafka topic
-incarnation or a replay horizon for receipt deletion.
-One PostgreSQL statement locks the exact running stream revision and advances
-the acknowledged offsets as a group. The same path restores offsets during
-recovery. Replayed acknowledgements preserve the greatest committed offset for
-each partition. The Coordinator verifies maintenance leadership and checks the
-normal batch execution owner before acknowledging offsets. The journaled runtime discovers running streams
-and resolves their checkpoints through the write journal and offset store. Discovery reads the
-exact checkpoint generation, source ranges, and journal identity. Fenced replay loads the write
-binding and sink fragments when it claims a pending intent. A new checkpoint generation starts
-from its own offsets.
+The provider observation is bounded by the page deadline. The elected
+Coordinator schedules the next scan ten seconds after completion. A scan
+never consumes a Kafka record and never acknowledges a source offset.
+The registry checks the creator's current access before returning a stream.
+A committed enrollment retains the first selected position for every known
+partition. Suspension invalidates the prior epoch and removes its running
+index entry. Resuming the same stream preserves its checkpoint. Dropping and
+recreating the name selects a fresh checkpoint.
 
-A batch has one canonical checkpoint derived from its actual planned task intervals.
-The planner proves every interval covers the admitted start/end boundary without
-omitting or repeating an offset range; compacted source logs may still have sparse
-visible records inside those intervals. Both local and distributed execution derive
-the durable source identity and post-publication acknowledgement from that same
-plan. The stable stream creation checkpoint ID is distinct from the current owner
-revision. Recovery consumes the exact committed receipt and advances only missing
-offsets, preserving already newer positions. Local qualification uses the real
-Iceberg JDBC catalog, Parquet position deletes and PostgreSQL journal and offset
-store, including lost acknowledgement, redo retirement and recovery under a new
-stream revision. The source records in that test are deterministic fixtures; it does
-not qualify Kafka broker failover or cross-source ordering.
-
-Each source pass observes the partition inventory and its exclusive end offsets once.
-Admission and task planning use the same observation. After the runtime reconciles a stream
-and observes that its source is caught up, later passes with identical source offsets in
-the same maintenance term and stream revision skip checkpoint and committed-offset reads.
-Changed source offsets, a new stream revision or term, and failures invalidate the idle
-observation. New work reloads the durable checkpoint and offsets before admission.
-The next bounded batch starts with the oldest pending partition, selected from
-the current checkpoint's persisted offset advancement order; an idle partition
-does not consume a scheduling window. Actual committed acknowledgements update
-the advancement timestamp together with the offsets, while a replay that
-advances no offset leaves that timestamp unchanged. A new Coordinator reopens
-this scheduling hint without any process-local continuation. The hint does not
-establish offsets, source identity, watermark evidence, or publication authority.
-
-Both paths use the same write journal and connector publication context.
-Independent process tests exercise Kafka offsets with Paimon and Iceberg,
-including Worker loss after staging, a MAINTENANCE Coordinator restart after
-catalog publication, and acknowledgement after snapshot visibility. See
+The execution components have a separate admission boundary. A batch binds
+its exact ranges, original execution and publication authority. Worker
+selection must check the registered incarnation, tenant placement, CDC
+capability and resources. Its range proof includes every admitted interval
+once, even if the physical log contains sparse records. Missing execution
+authorization prevents dispatch. A verified publication requires an original
+journal entry, a matching protected proposal and the current owner. An
+unresolved publication requires an exact receipt lookup before any new
+attempt can be considered. See
 [distributed writes](distributed-writes.md#worker-cdc-publication-and-recovery).
-
-The elected Coordinator reconciles running stream definitions every five seconds.
-Each pass can submit one batch per free slot in its four-thread stream pool.
-The next pass starts after the last admitted stream in name order. Slots freed
-during a pass become available on the next pass.
-CREATE writes a complete running definition in one insert. ALTER and DROP advance
-the durable stream epoch. A batch from a superseded epoch fails its next authoritative
-boundary check. DDL opens no source reader or connector sink.
-
-The journal runtime executes source work separately from lease renewal. A renewal error
-clears the local maintenance epoch, which cancels local staging at its next poll or batch
-boundary. A new backend term is activated after local demotion. The Coordinator drains
-the journal runtime before closing metadata resources.
 
 ### 2.5 CDC Write Semantics
 
 **Current status: correctness and recovery qualification remain open.**
-Catalog publication and source-offset persistence are separate operations. Existing
-primary-key semantics do not prove that replay, partial publication, delete/insert
-phases, or ambiguous outcomes are safe across both Iceberg and Paimon.
+The guarded Iceberg catalog head and source progress share one MetaServer
+commit. Staging object bytes and external acknowledgements remain separate.
+Replay, partial publication, delete/insert phases and ambiguous outcomes
+still require independent end-to-end tests for each format.
 
 The journal records tenant, source ranges, table identity, base snapshot, attempt
 and ownership fence before publishing a snapshot. Paimon stages UPDATE before
@@ -456,9 +384,9 @@ See [Worker CDC publication and recovery](distributed-writes.md#worker-cdc-publi
 
 The legacy caller-driven stream-recovery loop prototype was never installed in a
 production scheduler and has been retired.
-Production CDC recovery is owned by Coordinator-managed `CdcStreamExecution`
-and `CdcWriteCommitCoordinator` over durable source cursors, fenced publication
-and the original ACK order; see
+The execution components `CdcStreamExecution` and `CdcWriteCommitCoordinator`
+require durable source cursors, fenced publication and the original ACK order.
+Their autonomous production recovery path remains unqualified. See
 [Worker CDC publication and recovery](distributed-writes.md#worker-cdc-publication-and-recovery).
 
 The materialization kernel provides a complementary `MaterializationRecoveryScheduler`
@@ -744,14 +672,12 @@ GROUP BY TUMBLE(event_time, INTERVAL '1' HOUR);
 
 ### 5.3 Watermark Store
 
-Embedded Java applications can use the in-memory or PostgreSQL watermark stores
-through the streaming persistence API. PostgreSQL also provides an independent
-CDC commit-state store for applications managing their own two-phase commits.
-Coordinator-managed CDC records fenced publication and source checkpoints in the
-write commit journal.
+The embedded Java watermark API is independent of the committed CDC frontier.
+Only the guarded MetaServer publication can advance committed stream progress.
+The embedded in-memory store illustrates a local watermark:
 
 ```java
-WatermarkStore store = new InMemoryWatermarkStore(); // or the PostgreSQL-backed store
+WatermarkStore store = new InMemoryWatermarkStore();
 Instant recorded = store.advance("orders", proposed); // atomically keeps the later position
 Optional<Instant> watermark = store.load("orders");    // empty until a position exists
 ```

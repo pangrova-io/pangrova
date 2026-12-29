@@ -29,7 +29,7 @@ class MetaPlanningCatalogTest {
 
     @Test
     void requiresSessionButDoesNotTouchCatalogForTableFreeQueries() {
-        var compiler = new SqlCompilerFactory(null, null, null, null, null, null)
+        var compiler = new SqlCompilerFactory(null, null, null)
                 .buildSqlCompiler(unavailable, new MetaCatalogDeploymentProjection(), unexpected);
         assertThatThrownBy(() -> compiler.compileToResult("SELECT 1")).hasMessageContaining("forSession");
         var bound = compiler.forSession(session(properties(), Optional.of(owner)));

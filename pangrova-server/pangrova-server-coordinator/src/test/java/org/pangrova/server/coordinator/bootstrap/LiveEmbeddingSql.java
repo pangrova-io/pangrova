@@ -34,6 +34,14 @@ record LiveEmbeddingSql(HttpClient client, String root, String member, String ou
     private static final String ALTER = "ALTER EMBEDDING MODEL " + MODEL
             + " SET (expected_version = 0, max_batch_size = 8)";
 
+    static String createModel() {
+        var endpoint = System.getProperty("pangrova.test.embedding.endpoint");
+        return "CREATE EMBEDDING MODEL " + MODEL + " (provider = 'openai-compatible', "
+                + "endpoint = '" + endpoint + "', dimension = 384, authentication = 'none', "
+                + "max_batch_size = 8, max_requests_per_second = 32, "
+                + "query_prefix = 'Pangrova retrieval query: ', document_prefix = 'Pangrova stored document: ')";
+    }
+
     static void verify(SignedOidcIssuer issuer, int port, boolean restart) throws Exception {
         var sql = new LiveEmbeddingSql(HttpClient.newHttpClient(), "http://127.0.0.1:" + port + "/v1/",
                 issuer.token("pangrova", true, "lake-owner"), issuer.token("pangrova", true, "lake-owne"));
@@ -41,11 +49,7 @@ record LiveEmbeddingSql(HttpClient client, String root, String member, String ou
             var sessions = URI.create(sql.root + "sql-sessions");
             var session = JsonMapperFactory.shared().readValue(execute(sql.client,
                     bearer(post(sessions, "embedding-session"), sql.member), 200), SqlSessionRevisionResponse.class);
-            var endpoint = System.getProperty("pangrova.test.embedding.endpoint");
-            var create = "CREATE EMBEDDING MODEL " + MODEL + " (provider = 'openai-compatible', "
-                    + "endpoint = '" + endpoint + "', dimension = 384, authentication = 'none', "
-                    + "max_batch_size = 8, max_requests_per_second = 32, "
-                    + "query_prefix = 'Pangrova retrieval query: ', document_prefix = 'Pangrova stored document: ')";
+            var create = createModel();
             sql.run("create", create, session, null);
             sql.run("duplicate", create, session, "AI-0002");
             sql.run("alter", ALTER, session, null);

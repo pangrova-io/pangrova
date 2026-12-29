@@ -142,7 +142,7 @@ class DatasetExternalMediaOwnerDeadlineTest {
                         true, profile.name(), "s3://fixture-bucket/stage", "", false, "", "alice",
                         Instant.EPOCH, Instant.EPOCH);
                 var profiles = new InMemoryStorageProfileRegistry();
-                profiles.register(profile);
+                assertThat(profiles.createIfAbsent(profile)).isTrue();
                 var revision = profiles.getCurrentRevision(profile.name()).orElseThrow();
                 var object = new ObjectLocation(profile, "stage").exactRevision(KEY, VERSION, PAYLOAD.length);
                 var declared = new DatasetExternalMediaManifest.DeclaredMember("frame", stage.id(), stage.updatedAt(),

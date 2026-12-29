@@ -1,4 +1,4 @@
-package org.pangrova.persistence.workflow.postgresql.generation;
+package org.pangrova.metadata.testinfra;
 
 import org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority;
 
@@ -19,7 +19,7 @@ import java.util.Set;
 
 /** Bridges current security and canonical tenant authority on one metadata transaction. */
 @org.pangrova.common.api.annotation.Internal
-public final class PostgresGenerationTransactionAuthority implements GenerationTransactionAuthority {
+public final class GenerationTransactionFixture implements GenerationTransactionAuthority {
     private final CurrentModelAuthority modelAuthority;
     private final GenerationTransactionInputs inputs;
     private final DeferredTenantAuthority tenantAuthority;
@@ -27,7 +27,7 @@ public final class PostgresGenerationTransactionAuthority implements GenerationT
     private final TableControlWriteAuthority tableAuthority;
 
     /** Requires the real model owner to validate snapshots on the current transaction. */
-    public PostgresGenerationTransactionAuthority(
+    public GenerationTransactionFixture(
             GenerationTransactionInputs inputs, CurrentModelAuthority modelAuthority,
             DeferredTenantAuthority tenantAuthority, AuthorizationPublicationLock publicationLock,
             TableControlWriteAuthority tableAuthority) {

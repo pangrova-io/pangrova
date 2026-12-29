@@ -46,7 +46,17 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
     }
 
     /** A verified empty baseline is distinct from a node that has not yet published a baseline. */
-    private record Roster(boolean installed, Map<String, Entry> entries) {}
+    private record Roster(boolean installed, Map<String, Entry> entries, int servingCount) {
+        Roster(boolean installed, Map<String, Entry> entries) {
+            this(installed, entries, Math.toIntExact(entries.values().stream()
+                    .map(Entry::descriptor).filter(MetaCatalogDeploymentProjection::supportsNameListing).count()));
+        }
+    }
+
+    /** The readiness check uses only the published roster. */
+    public int servingCount() {
+        return current.get().servingCount();
+    }
 
     Entry currentEntry(String name, String expectedCommitment) {
         var selected = current.get();

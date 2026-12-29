@@ -5,6 +5,8 @@
 
 mod action;
 mod catalog;
+mod generation;
+pub use generation::{GeneratedColumns, ModelBinding, ModelReference, MODEL_REFERENCE_TAG};
 mod identity;
 mod input;
 pub use input::*;
@@ -340,6 +342,7 @@ impl VisibleNames {
 /// authority cut. No snapshot, file reference, or data read permit is issued.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedPaimonSchemaRead {
+    pub reference_revision: crate::managed::format::PaimonReferenceRevision,
     pub declaration: Box<crate::source::paimon::PaimonDeclaration>,
     pub declaration_sha256: [u8; 32],
     pub schema_id: u64,
@@ -356,7 +359,8 @@ impl ManagedPaimonSchemaRead {
         let original = &self.declaration;
         require_name(&original.table.schema)?;
         require_name(&original.table.table)?;
-        if original.table.catalog != read.catalog
+        if self.reference_revision.sequence()?.is_none()
+            || original.table.catalog != read.catalog
             || original.incarnation != read.catalog_incarnation
             || original.catalog_revision != read.catalog_revision
             || original.table.schema == VisibleNames::RESERVED

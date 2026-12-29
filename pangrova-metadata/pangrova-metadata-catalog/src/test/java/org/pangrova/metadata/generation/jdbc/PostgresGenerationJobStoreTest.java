@@ -20,7 +20,7 @@ import org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentG
 
 import org.pangrova.generation.api.exception.GenerationExecutionOwnerLostException;
 
-import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
+import org.pangrova.metadata.testinfra.GenerationStoreFixture;
 
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStore;
@@ -514,7 +514,7 @@ class PostgresGenerationJobStoreTest {
         try (var connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             GenerationAuthorityFixtures.artifacts().authority().requireCurrent(connection, TENANT, "job-1");
-            org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores.executionFence().requireAnchor(connection, TENANT, "job-1", anchor);
+            org.pangrova.metadata.testinfra.GenerationStoreFixture.executionFence().requireAnchor(connection, TENANT, "job-1", anchor);
             var entered = new java.util.concurrent.CountDownLatch(1);
             var takeover = executor.submit(() -> {
                 entered.countDown();
@@ -943,8 +943,8 @@ class PostgresGenerationJobStoreTest {
             }
         };
         var guarded = new PostgresGenerationJobStore(dataSource, authority,
-                org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores.executionFence(),
-                PostgresGenerationStores.publicationCandidates());
+                org.pangrova.metadata.testinfra.GenerationStoreFixture.executionFence(),
+                GenerationStoreFixture.publicationCandidates());
         assertThatThrownBy(() -> guarded.createJob(job(1), dispatchSpec(TENANT, pages(1)), pages(1)))
                 .isSameAs(denied);
         assertThat(store.findJob(TENANT, "job-1")).isEmpty();
@@ -980,8 +980,8 @@ class PostgresGenerationJobStoreTest {
                 }
             };
             GenerationJobSubmissionTransactions guardedSubmissions = new PostgresGenerationJobStore(dataSource, authority,
-                    PostgresGenerationStores.executionFence(),
-                    PostgresGenerationStores.publicationCandidates());
+                    GenerationStoreFixture.executionFence(),
+                    GenerationStoreFixture.publicationCandidates());
             assertThatThrownBy(() -> guardedSubmissions.createJob(
                     caller, job(1), dispatchSpec(TENANT, pages(1)), pages(1)))
                     .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
@@ -1022,7 +1022,7 @@ class PostgresGenerationJobStoreTest {
             assertThat(calls).hasValue(1);
             assertThat(caller.getAutoCommit()).isFalse();
             caller.rollback();
-            PostgresGenerationStores.executionFence().requireAnchor(caller, TENANT, "job-1", anchor);
+            GenerationStoreFixture.executionFence().requireAnchor(caller, TENANT, "job-1", anchor);
             caller.rollback();
         }
     }
@@ -1077,7 +1077,7 @@ class PostgresGenerationJobStoreTest {
         try (var connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             assertThatThrownBy(() -> PostgresCurrentGenerationAuthority.resolve(miswired,
-                    org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores.executionFence(),
+                    org.pangrova.metadata.testinfra.GenerationStoreFixture.executionFence(),
                     connection,
                     TENANT, "job-1", org.pangrova.generation.api.execution.GenerationExecutionOwner.from(anchor)))
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("another tenant or job");
@@ -1093,7 +1093,7 @@ class PostgresGenerationJobStoreTest {
         try (var caller = dataSource.getConnection()) {
             caller.setAutoCommit(false);
             var tableAuthority = org.pangrova.metadata.testinfra.TableWriteAuthorityFixture.create();
-            var stores = new PostgresGenerationStores(GenerationAuthorityFixtures.modelAuthority(),
+            var stores = new GenerationStoreFixture(GenerationAuthorityFixtures.modelAuthority(),
                     (connection, principal, scope) -> {
                         assertThat(connection).isSameAs(caller);
                         assertThat(connection.getAutoCommit()).isFalse();
@@ -1102,7 +1102,7 @@ class PostgresGenerationJobStoreTest {
                         return tableAuthority.requireCurrent(connection, principal, scope);
                     });
             var context = PostgresCurrentGenerationAuthority.resolve(stores.authority(),
-                    PostgresGenerationStores.executionFence(), caller, TENANT, "job-1",
+                    GenerationStoreFixture.executionFence(), caller, TENANT, "job-1",
                     org.pangrova.generation.api.execution.GenerationExecutionOwner.from(anchor));
             var roles = new org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader();
             assertThat(context.currentDirectRoles()).isEqualTo(roles.requireCurrentRoles(caller, "principal-" + TENANT));
@@ -1111,7 +1111,7 @@ class PostgresGenerationJobStoreTest {
             caller.rollback();
         }
         var failure = new java.sql.SQLException("current roles unavailable");
-        var guarded = new PostgresGenerationStores(GenerationAuthorityFixtures.modelAuthority(),
+        var guarded = new GenerationStoreFixture(GenerationAuthorityFixtures.modelAuthority(),
                 (connection, principal, scope) -> {
                     try (var statement = connection.createStatement()) {
                         statement.executeUpdate("UPDATE artifact_build_jobs SET failure_reason='must roll back'");
@@ -1141,19 +1141,19 @@ class PostgresGenerationJobStoreTest {
                 .containsExactly(new org.pangrova.generation.api.identity.GenerationJobKey("tenant-2", "job-1"));
         try (var caller = dataSource.getConnection(); var observer = dataSource.getConnection()) {
             caller.setAutoCommit(false);
-            assertThat(PostgresGenerationStores.publicationCandidates().hasLiveOwner(caller, TENANT, "job-1")).isTrue();
+            assertThat(GenerationStoreFixture.publicationCandidates().hasLiveOwner(caller, TENANT, "job-1")).isTrue();
             try (var statement = caller.prepareStatement(
                     "UPDATE execution_anchor SET fencing_token=fencing_token+1 WHERE execution_id=?")) {
                 statement.setString(1, actual.executionId());
                 assertThat(statement.executeUpdate()).isOne();
             }
-            assertThat(PostgresGenerationStores.publicationCandidates().hasLiveOwner(caller, TENANT, "job-1")).isFalse();
-            assertThat(PostgresGenerationStores.publicationCandidates().hasLiveOwner(observer, TENANT, "job-1")).isTrue();
-            assertThat(PostgresGenerationStores.publicationCandidates().listReady(caller, 1, start.plusSeconds(4)))
+            assertThat(GenerationStoreFixture.publicationCandidates().hasLiveOwner(caller, TENANT, "job-1")).isFalse();
+            assertThat(GenerationStoreFixture.publicationCandidates().hasLiveOwner(observer, TENANT, "job-1")).isTrue();
+            assertThat(GenerationStoreFixture.publicationCandidates().listReady(caller, 1, start.plusSeconds(4)))
                     .containsExactly(new org.pangrova.generation.api.identity.GenerationJobKey(TENANT, "job-1"));
             assertThat(caller.getAutoCommit()).isFalse();
             caller.rollback();
-            assertThat(PostgresGenerationStores.publicationCandidates().hasLiveOwner(caller, TENANT, "job-1")).isTrue();
+            assertThat(GenerationStoreFixture.publicationCandidates().hasLiveOwner(caller, TENANT, "job-1")).isTrue();
             caller.rollback();
         }
     }

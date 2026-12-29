@@ -1081,6 +1081,8 @@ message ManagedPaimonSchemaObservation {
   bytes schema_json = 10;
   bytes declaration_sha256 = 11;
   uint64 authorization_revision = 12;
+  // Originating Meta allocation for this unpublished table. No SDK snapshot is implied.
+  bytes reference_revision = 13;
 }
 
 message ManagedIcebergTableByIdQuery { bytes table_uuid = 1; }
@@ -1694,6 +1696,9 @@ message EmbeddingModelsPage {
   AnchorInstant observed_at = 3;
   AnchorInstant observation_expires_at = 4;
   repeated EmbeddingModelRevision models = 5;
+  // Only for an existing exact model selected with MANAGE_MODEL. False is
+  // not a statement about connector definitions outside this managed index.
+  optional bool managed_iceberg_reference = 6;
 }
 
 message ReadEmbeddingModelsResponse {

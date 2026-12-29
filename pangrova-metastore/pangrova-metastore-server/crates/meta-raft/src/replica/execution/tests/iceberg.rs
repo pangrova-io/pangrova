@@ -19,6 +19,16 @@ async fn iceberg_creation_replays_one_ddl_receipt_and_restores_the_original_bind
     Box::pin(run_original_query_journal(JournalScenario::Iceberg)).await;
 }
 
+#[tokio::test]
+async fn generated_iceberg_create_restores_the_dependency_and_rejects_a_stale_signed_model() {
+    for stale in [false, true] {
+        Box::pin(run_original_query_journal(
+            JournalScenario::GeneratedIceberg(stale),
+        ))
+        .await;
+    }
+}
+
 fn command(
     foreground: &Foreground<'_>,
     f: &QualifiedExecutionFixture,
@@ -59,6 +69,7 @@ pub(super) async fn exercise(
     foreground: Foreground<'_>,
     owner: DdlExecutionOwner,
     admission: OriginalQueryAdmission,
+    generated: Option<bool>,
 ) {
     let db = foreground.db;
     let tenant = &admission.owner.tenant;
@@ -95,6 +106,40 @@ pub(super) async fn exercise(
     let ns = command(&foreground, f, &intent);
     let n = Box::pin(submit(sm, f, &ns)).await;
     receipt(n);
+    let declaration = if let Some(stale) = generated {
+        use meta_protocol::managed::iceberg::{GeneratedColumns, ModelBinding};
+        let model = super::embedding::base_model(tenant);
+        let mut register = ns.clone();
+        register.operation_id = vec![47; 32];
+        register.intent =
+            SourceIntent::Embedding(Box::new(meta_protocol::source::embedding::Intent {
+                certificate: f.certificate,
+                enrollment: f.enrollment_revision,
+                coordinator: f.coordinator.identity.coordinator_id.clone(),
+                incarnation: f.coordinator.identity.incarnation.clone(),
+                principal: admission.owner.principal.clone(),
+                predecessor: None,
+                model: model.clone(),
+            }));
+        register.intent_sha256 = register.digest().unwrap();
+        receipt(Box::pin(submit(sm, f, &register)).await);
+        Some(Box::new(GeneratedColumns {
+            declaration: [22; 32],
+            models: vec![ModelBinding {
+                name: model.name.clone(),
+                incarnation: model.incarnation,
+                version: model.version,
+                dimension: model.dimension,
+                digest: if stale {
+                    [32; 32]
+                } else {
+                    model.digest().unwrap()
+                },
+            }],
+        }))
+    } else {
+        None
+    };
     intent.action = ManagedIcebergCatalogAction::CreateTable {
         namespace: "raw".into(),
         table: "events".into(),
@@ -103,6 +148,7 @@ pub(super) async fn exercise(
         metadata_location: "s3://bucket/root/metadata/a.metadata.json".into(),
         format_version: 2,
         permit: Some(Box::new(IcebergCreatePermit {
+            generated: declaration.clone(),
             owner: owner.clone(),
             acceptance_sha256: [29; 32],
             authorization_revision: revision(),
@@ -137,6 +183,21 @@ pub(super) async fn exercise(
         .read(Family::State, &key(generation(db)))
         .unwrap()
         .is_none());
+    if generated == Some(true) {
+        denied(Box::pin(submit(sm, f, &create)).await);
+        assert!(db
+            .read(Family::State, &key(generation(db)))
+            .unwrap()
+            .is_none());
+        assert!(db
+            .read(
+                Family::State,
+                &table_uuid_key(generation(db), [1; 16]).unwrap()
+            )
+            .unwrap()
+            .is_none());
+        return;
+    }
     let first = receipt(Box::pin(submit(sm, f, &create)).await);
     let SourceOutcome::ManagedIcebergCatalog(outcome) = &first.outcome else {
         panic!("expected CREATE")
@@ -151,6 +212,14 @@ pub(super) async fn exercise(
         panic!("missing table")
     };
     assert_eq!(revision, first.applied_revision);
+    assert_eq!(table.generated, declaration);
+    for reference in table.model_references() {
+        let key = reference.key(g).unwrap();
+        assert_eq!(
+            SourceCell::decode(&value(db, Family::State, &key)).unwrap(),
+            (revision, SourceCell::ModelReference(Box::new(reference)))
+        );
+    }
     assert_eq!(table.head_revision, 1);
     assert_eq!(table.table_uuid, [1; 16]);
     assert_eq!(table.metadata_location, outcome.metadata_location);

@@ -137,7 +137,7 @@ class MetaPaimonCreateTest {
         return new PaimonCatalogClient.Schema("tenant", "user", "lake", "first", 1, "db", "events",
                 created.uuid(), created.root(), Sha256Digests.sha256Hex(created.storageNamespace()),
                 ByteString.copyFromUtf8("managed"), id, schema.fingerprint(), schema.sha256(), schema.wire(),
-                "a".repeat(64), 1);
+                "a".repeat(64), 1, java.util.UUID.fromString("50414e47-524f-8000-8000-000000000009"));
     }
 
     private static AddColumn add(String column) {

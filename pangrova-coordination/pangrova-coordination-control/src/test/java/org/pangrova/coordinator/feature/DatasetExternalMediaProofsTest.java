@@ -8,7 +8,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.coordinator.file.FileAuthorityTestFixture;
+import org.pangrova.coordinator.file.FileIssuerSubject;
 import org.pangrova.file.access.FileGrantAudit;
 import org.pangrova.file.access.FileSpaceAccessService;
 import org.pangrova.file.api.access.StageObjectRetention;
@@ -72,7 +72,7 @@ class DatasetExternalMediaProofsTest {
 
     @Test
     void currentAuthorityAndAdmittedIntervalAreEnforcedAtTheActualWorkerTransport() throws Exception {
-        verifyExactWindow(FileAuthorityTestFixture.authority());
+        verifyExactWindow(new FileIssuerSubject());
     }
 
     void verifyExactWindow(FileSpaceAuthority authority) throws Exception {
@@ -108,7 +108,7 @@ class DatasetExternalMediaProofsTest {
     @Test
     void preseededReadOnlyReplicaUsesOriginalWorkerAndCurrentAuthority(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path parent) throws Exception {
-        verifyPreseededReplica(parent, FileAuthorityTestFixture.authority());
+        verifyPreseededReplica(parent, new FileIssuerSubject());
     }
 
     @Test
@@ -118,7 +118,7 @@ class DatasetExternalMediaProofsTest {
     }
 
     private static FileSpaceAuthority referenceAuthority() {
-        // Explicit isolated authority fixture only, not a substitute for the unchanged PostgreSQL test.
+        // Use a fixed principal to isolate the cache and filesystem behavior from membership resolution.
         return new FileSpaceAuthority() {
             @Override public <T> T read(java.util.function.Supplier<T> operation) { return operation.get(); }
             @Override public UserIdentity resolve(UserIdentity authenticated, FileSpace space) {
@@ -160,7 +160,7 @@ class DatasetExternalMediaProofsTest {
         var profile = new StorageProfile("media", StorageType.S3, "acme", "",
                 "http://localhost:9000", "us-east-1", Map.of(), Map.of("path-style-access", "true"));
         var profiles = new InMemoryStorageProfileRegistry();
-        profiles.register(profile);
+        assertThat(profiles.createIfAbsent(profile)).isTrue();
         var revision = profiles.getCurrentRevision("media").orElseThrow();
         var object = new ObjectLocation(profile, "stage/landing").exactRevision("media.bin", "fixed-v1", 30);
         var declared = new DatasetExternalMediaManifest.DeclaredMember("frame", stage.id(), stage.updatedAt(),

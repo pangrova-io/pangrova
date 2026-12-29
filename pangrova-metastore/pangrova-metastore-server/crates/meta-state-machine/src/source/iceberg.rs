@@ -245,6 +245,25 @@ pub(super) fn authorize(
         ..
     } = &intent.action
     {
+        if let Some(generated) = &permit.generated {
+            for binding in &generated.models {
+                if !view.covers_model(&binding.name, false) {
+                    return Ok(None);
+                }
+                let key = meta_protocol::source::embedding::key(
+                    selected.generation,
+                    &intent.tenant,
+                    &binding.name,
+                )
+                .map_err(err)?;
+                let Some(SourceCell::Embedding(model)) = selected.source(key)? else {
+                    return Ok(None);
+                };
+                if !binding.matches(&model).map_err(err)? {
+                    return Ok(None);
+                }
+            }
+        }
         let query = permit.owner.execution_id.as_bytes();
         let Some(subject) = selected.subject(query)? else {
             return Ok(None);
@@ -433,7 +452,7 @@ pub(super) fn plan(
             location,
             metadata_location,
             format_version,
-            ..
+            permit,
         } => {
             let ns_key = namespace_key(
                 g,
@@ -449,6 +468,7 @@ pub(super) fn plan(
                 return Ok(PlanDecision::Conflict);
             };
             let record = ManagedIcebergTable {
+                generated: permit.as_ref().and_then(|p| p.generated.clone()),
                 column_tags: Default::default(),
                 catalog_incarnation: intent.catalog_incarnation.clone(),
                 catalog_revision: intent.catalog_revision,
@@ -525,6 +545,12 @@ pub(super) fn plan(
                 || existing.head_revision != *expected_head_revision
                 || existing.metadata_location != *expected_metadata_location
             {
+                return Ok(PlanDecision::Conflict);
+            }
+            // Ordinary, quality and CDC permits bind neither a new
+            // generated declaration nor its model dependencies. Never
+            // carry the prior declaration across an opaque SDK head change.
+            if existing.generated.is_some() {
                 return Ok(PlanDecision::Conflict);
             }
             // Recheck after receipt replay, in the same snapshot as the head CAS.

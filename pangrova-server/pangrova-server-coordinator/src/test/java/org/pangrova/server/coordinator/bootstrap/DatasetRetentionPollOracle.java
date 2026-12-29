@@ -55,7 +55,7 @@ final class DatasetRetentionPollOracle {
         assertThat(acknowledged).hasSize(4);
         requireDigests(db, 4, 4);
         var stores = ModelAuthorityFixtures.artifacts();
-        var restarted = DataCatalogStores.trainingDatasets(db, stores.builds(db), stores.authority(),
+        var restarted = DataCatalogStores.trainingDatasets(db, stores.submissions(db), stores.authority(),
                 new JdbcExecutionTransactionFence());
         assertThat(poll(restarted, jobs, manifest, expired, storage)).isFalse();
         requireDigests(db, 4, 4);

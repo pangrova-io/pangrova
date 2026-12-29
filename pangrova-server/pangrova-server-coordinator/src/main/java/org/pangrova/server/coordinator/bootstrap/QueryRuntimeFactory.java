@@ -3,7 +3,6 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.observability.logging.MdcTaskWrapper;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 
-import javax.sql.DataSource;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 
@@ -141,7 +140,6 @@ final class QueryRuntimeFactory {
             TracingProvider tracingProvider,
             MetricsProvider metricsProvider,
             ModuleIntegrationBootstrap moduleBootstrap,
-            DataSource metadataDataSource,
             OperatorStatsSource operatorStats,
             java.util.Optional<MetaSqlSessionMembership> metaSqlSessionMembership,
             java.util.Optional<WorkerRegistry> metaWorkerRegistry,
@@ -165,9 +163,8 @@ final class QueryRuntimeFactory {
                 TracingProvider tracingProvider,
                 MetricsProvider metricsProvider,
                 ModuleIntegrationBootstrap moduleBootstrap,
-                DataSource metadataDataSource,
                 OperatorStatsSource operatorStats) {
-            this(config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
+            this(config, tracingProvider, metricsProvider, moduleBootstrap,
                     operatorStats, java.util.Optional.empty(), java.util.Optional.empty(),
                     java.util.Optional.empty());
         }

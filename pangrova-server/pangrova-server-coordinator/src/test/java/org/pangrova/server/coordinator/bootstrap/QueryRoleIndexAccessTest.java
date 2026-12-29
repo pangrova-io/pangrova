@@ -40,7 +40,7 @@ class QueryRoleIndexAccessTest {
                 memoryTableStores(), new PostgresCatalogDeploymentRepository(dataSource));
         try (var modules = new ModuleIntegrationBootstrap()) {
             modules.setCatalogRegistry(catalogs);
-            modules.startIndexQuery(store, null, ModelAuthorityFixtures.artifacts().builds(dataSource));
+            modules.startIndexQuery(store, null, ModelAuthorityFixtures.artifacts().jobs(dataSource));
             assertThat(modules.getIndexingBootstrap()).isNull();
             var reads = QueryBootstrap.createIndexedReads(modules, catalogs, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
             assertThat(reads).isNotNull();

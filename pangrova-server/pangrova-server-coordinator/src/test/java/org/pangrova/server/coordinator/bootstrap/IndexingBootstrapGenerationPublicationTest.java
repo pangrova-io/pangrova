@@ -73,7 +73,7 @@ class IndexingBootstrapGenerationPublicationTest extends ContainerTestBase {
         var scope = DeferredAuthorizationScope.raw(new QualifiedTableName("lake", "raw", "events"),
                 Set.of("value"), new QualifiedTableName("lake", "features", "event_features"));
         GenerationAuthorityFixtures.provision(dataSource, "export-tenant", "alice", scope);
-        var builds = ModelAuthorityFixtures.artifacts().builds(dataSource);
+        var builds = ModelAuthorityFixtures.artifacts().jobs(dataSource);
         executions = new org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures(dataSource);
         var job = emptyExportJob();
         var spec = GenerationDispatchSpecFactory.create(job.jobId(),
@@ -98,9 +98,9 @@ class IndexingBootstrapGenerationPublicationTest extends ContainerTestBase {
                         org.pangrova.generation.api.enums.GenerationOutputScope.WORK_UNIT, 7, 0,
                         "a".repeat(64), "")), Instant.now(), executions.reportedOwner(job.tenantId(), job.jobId(), lease.ownerEpoch())))).isTrue();
         var router = IndexingBootstrap.publicationRouter(
-                ModelAuthorityFixtures.artifacts().indexPublications(dataSource),
-                ModelAuthorityFixtures.artifacts().generatedPublications(dataSource),
-                ModelAuthorityFixtures.artifacts().tabularPublications(dataSource));
+                ModelAuthorityFixtures.artifacts().indexPublisher(dataSource),
+                ModelAuthorityFixtures.artifacts().columnPublisher(dataSource),
+                ModelAuthorityFixtures.artifacts().exportPublisher(dataSource));
         executions.takeOwnership(job.tenantId(), job.jobId(), "coordinator-publication", 1);
         try (var publisher = new DurableGenerationPublisher(builds,
                 router, executions.ownership("coordinator-publication"), ignored -> {})) {

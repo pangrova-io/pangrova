@@ -15,7 +15,7 @@ impl LogicalRow for ManagedIcebergTable {
     type Cell = SourceCell;
     fn records(&self) -> Vec<SourceCell> {
         let mut cells = vec![SourceCell::ManagedIcebergTable(Box::new(self.clone()))];
-        cells.extend(indexes(self.identity()));
+        cells.extend(live_indexes(self));
         cells
     }
 }
@@ -25,6 +25,16 @@ pub(in crate::source) fn indexes(identity: IcebergIdentity) -> [SourceCell; 2] {
         SourceCell::IcebergUuid(Box::new(identity.clone())),
         SourceCell::IcebergRoot(Box::new(identity)),
     ]
+}
+
+pub(in crate::source) fn live_indexes(
+    table: &ManagedIcebergTable,
+) -> impl Iterator<Item = SourceCell> + '_ {
+    indexes(table.identity()).into_iter().chain(
+        table
+            .model_references()
+            .map(|r| SourceCell::ModelReference(Box::new(r))),
+    )
 }
 
 enum DropImage<'a> {
@@ -84,7 +94,7 @@ pub(in crate::source) fn resolve(
             }
             return Err(err("managed Iceberg table lacks parent namespace"));
         }
-        for index in identity::indexes(value.identity()) {
+        for index in live_indexes(&value) {
             let key = index.key(generation).map_err(err)?;
             if selected.table_cell::<SourceCell>(key)? != Some((version, index)) {
                 if selected.exhausted {

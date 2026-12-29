@@ -25,7 +25,7 @@ import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthori
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStore;
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
-import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
+import org.pangrova.metadata.testinfra.GenerationStoreFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
@@ -160,8 +160,8 @@ class CatalogExportTransactionIntegrationTest extends org.pangrova.testing.testk
                 throw new AssertionError("Catalog export creation validates the supplied specification");
             }
         };
-        var guardedBuilds = new PostgresGenerationJobStore(dataSource, authority, PostgresGenerationStores.executionFence(),
-                PostgresGenerationStores.publicationCandidates());
+        var guardedBuilds = new PostgresGenerationJobStore(dataSource, authority, GenerationStoreFixture.executionFence(),
+                GenerationStoreFixture.publicationCandidates());
         var guarded = DataCatalogStores.jdbc(dataSource, guardedBuilds).catalogExports();
         var job = job("authority-transaction");
         var request = request(job, CatalogExportKind.FEATURE_VIEW, PRINCIPAL);

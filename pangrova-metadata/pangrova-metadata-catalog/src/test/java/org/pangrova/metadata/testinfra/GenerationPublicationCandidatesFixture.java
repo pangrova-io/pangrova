@@ -1,4 +1,4 @@
-package org.pangrova.persistence.workflow.postgresql.generation;
+package org.pangrova.metadata.testinfra;
 
 import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.persistence.jdbc.api.generation.GenerationPublicationCandidates;
@@ -17,7 +17,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 
 /** Read-only Artifact/Query projection on their shared database; never an execution-ownership authority. */
 @Internal
-public final class PostgresGenerationPublicationCandidates implements GenerationPublicationCandidates {
+public final class GenerationPublicationCandidatesFixture implements GenerationPublicationCandidates {
     private static final String LIVE_PUBLICATION_ANCHOR =
             "EXISTS (SELECT 1 FROM artifact_execution_routes route "
                     + "JOIN execution_anchor anchor ON anchor.execution_id=route.execution_id "

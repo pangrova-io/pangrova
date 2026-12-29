@@ -1,9 +1,12 @@
-package org.pangrova.persistence.workflow.postgresql.generation;
+package org.pangrova.metadata.testinfra;
 
 import org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority;
 
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
+import org.pangrova.persistence.jdbc.api.generation.GenerationJobSubmissionTransactions;
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionInputs;
+import org.pangrova.persistence.generation.api.job.GenerationJobStore;
+import org.pangrova.persistence.generation.api.publication.GenerationPublicationStore;
 import org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries;
 import org.pangrova.persistence.generation.postgresql.execution.PostgresGenerationExecutionFence;
 import org.pangrova.persistence.jdbc.api.generation.GenerationExecutionTransactionFence;
@@ -29,7 +32,7 @@ import org.pangrova.persistence.generation.postgresql.publication.submission.Jdb
 import javax.sql.DataSource;
 
 /** Composes artifact stores with the current tenant/table/model authority of the metadata database. */
-public final class PostgresGenerationStores {
+public final class GenerationStoreFixture {
     private final GenerationTransactionAuthority authority;
     private final GenerationTransactionInputs inputs;
 
@@ -39,12 +42,12 @@ public final class PostgresGenerationStores {
 
     private static final DeferredTenantAuthority TENANT_AUTHORITY = new PostgresDeferredTenantAuthority();
     private static final GenerationPublicationCandidates PUBLICATION_CANDIDATES =
-            new PostgresGenerationPublicationCandidates();
+            new GenerationPublicationCandidatesFixture();
 
     /** Composes Metadata tenant/table checks with the supplied live model authority. */
-    public PostgresGenerationStores(CurrentModelAuthority modelAuthority, TableControlWriteAuthority tableAuthority) {
+    public GenerationStoreFixture(CurrentModelAuthority modelAuthority, TableControlWriteAuthority tableAuthority) {
         inputs = new PostgresGenerationQueries();
-        authority = new PostgresGenerationTransactionAuthority(inputs, modelAuthority,
+        authority = new GenerationTransactionFixture(inputs, modelAuthority,
                 TENANT_AUTHORITY, AuthorizationTransactionGate::lockPublication, tableAuthority);
     }
 
@@ -56,6 +59,27 @@ public final class PostgresGenerationStores {
 
     /** Same-connection authority for caller-owned cross-domain transactions. */
     public GenerationTransactionAuthority authority() { return authority; }
+
+    /** Expose job and publication contracts without leaking implementation types to Coordinator. */
+    public GenerationJobStore jobs(DataSource dataSource) {
+        return builds(dataSource);
+    }
+
+    public GenerationPublicationStore indexPublisher(DataSource dataSource) {
+        return indexPublications(dataSource);
+    }
+
+    public GenerationPublicationStore columnPublisher(DataSource dataSource) {
+        return generatedPublications(dataSource);
+    }
+
+    public GenerationPublicationStore exportPublisher(DataSource dataSource) {
+        return tabularPublications(dataSource);
+    }
+
+    public GenerationJobSubmissionTransactions submissions(DataSource dataSource) {
+        return builds(dataSource);
+    }
 
     public PostgresGenerationJobStore builds(DataSource dataSource) {
         return new PostgresGenerationJobStore(

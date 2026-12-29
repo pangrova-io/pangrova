@@ -132,9 +132,9 @@ class ListStageTaskTest {
         var context = new FileSpaceAccessService.FileSpaceAccessContext("media",
                 Duration.ofMinutes(5), () -> NOW, () -> List.of("http://w1:8080"),
                 new FileGrantAudit(event -> {}), SECRET,
-                org.pangrova.coordinator.file.FileAuthorityTestFixture.authority());
+                new org.pangrova.coordinator.file.FileIssuerSubject());
         var profiles = new org.pangrova.testing.testkit.file.InMemoryStorageProfileRegistry();
-        profiles.register(profile);
+        assertThat(profiles.createIfAbsent(profile)).isTrue();
         return new FileSpaceAccessService(new Spaces(spaces), profiles,
                 new AllowAll(), context);
     }

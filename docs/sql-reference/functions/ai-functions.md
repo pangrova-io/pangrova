@@ -756,6 +756,16 @@ ALTER EMBEDDING MODEL bge_m3 SET (
 
 ---
 
+### Managed Iceberg declarations
+
+A managed Iceberg `CREATE TABLE` with an `ASYNC` embedding column requires
+`CREATE_TABLE` on the schema and `USAGE_MODEL` for each model. The target must
+be nullable and match the registered vector dimension. A concurrent model
+replacement or grant revocation can reject publication. Creating the table
+records its dependencies without invoking inference. Ordinary writes and CDC
+commits cannot advance the head of this generated table. Generated writes
+require separate execution authority.
+
 ### DROP EMBEDDING MODEL
 
 **Synopsis:**
@@ -764,9 +774,10 @@ ALTER EMBEDDING MODEL bge_m3 SET (
 DROP EMBEDDING MODEL model_name [CASCADE];
 ```
 
-**Description:** Currently rejected without changing the registry. Generated-column
-definitions live in connector table metadata, which cannot yet be updated atomically
-with the embedding-model registry.
+**Description:** Both forms preserve the registry and return `AI-0007` for an
+existing model. An authorized manager can distinguish a managed Iceberg reference
+from incomplete dependency coverage. Other connectors can own declarations
+outside this index. The response omits table names and counts.
 
 **Example:**
 
@@ -778,8 +789,8 @@ DROP EMBEDDING MODEL bge_m3 CASCADE;
 ```
 
 **Notes:**
-- Both forms fail with `AI-0007` and retain the model record until a durable
-  dependency authority and safe connector metadata mutation are implemented
+- Both forms fail with `AI-0007` and retain the model record until dependency coverage
+  and safe connector metadata updates are available for all affected tables
 - Requires `MANAGE_MODEL` on the named model
 
 ---

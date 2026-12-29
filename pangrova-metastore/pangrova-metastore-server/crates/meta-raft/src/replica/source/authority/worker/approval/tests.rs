@@ -248,12 +248,21 @@ fn first_append_cannot_borrow_another_approval_or_an_incomplete_parent() {
     prefix.extend([1; 16]);
     let at = prefix.len();
     prefix.extend(0u64.to_be_bytes());
+    prefix.extend(
+        meta_protocol::managed::format::PaimonReferenceRevision::from_sequence(4)
+            .unwrap()
+            .0,
+    );
     prefix.extend([2; 128]);
     let mut raw = prefix.as_slice();
     let target = super::paimon_selection(&mut raw).unwrap();
     assert!(raw.is_empty());
     assert_eq!(target.catalog, "catalog");
     assert_eq!(target.schema_id, 0);
+    assert_eq!(target.reference_revision.sequence().unwrap(), Some(4));
+    let mut foreign = prefix.clone();
+    foreign[at + 8] ^= 1;
+    assert!(super::paimon_selection(&mut foreign.as_slice()).is_none());
     for n in 0..prefix.len() {
         assert!(super::paimon_selection(&mut &prefix[..n]).is_none());
     }
@@ -318,6 +327,7 @@ fn java_paimon_first_insert_binds_the_original_task_and_sdk_output() {
     assert_eq!(selected.coordinator_enrollment_revision, 1);
     assert!(selected.iceberg.is_none() && selected.insert.is_none());
     let target = selected.paimon.unwrap();
+    assert_eq!(target.reference_revision.sequence().unwrap(), Some(9));
     assert_eq!(target.catalog, "lake");
     assert_eq!(target.catalog_revision, 1);
     assert_eq!(target.schema, "db");

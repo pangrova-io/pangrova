@@ -1,6 +1,5 @@
 package org.pangrova.coordinator.file;
 
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.security.api.tenant.ResourceQuota;
@@ -17,10 +16,6 @@ import java.util.Map;
 public final class FileAuthorityTestFixture {
     private FileAuthorityTestFixture() {}
 
-    public static JdbcFileSpaceAuthority authority() {
-        return Holder.AUTHORITY;
-    }
-
     public static JdbcFileSpaceAuthority provision(DataSource source) {
         var tenants = new JdbcTenantStore(source);
 
@@ -29,17 +24,5 @@ public final class FileAuthorityTestFixture {
                 Instant.EPOCH, "fixture"));
         tenants.addUserToTenant("tenant-a", "alice", TenantRole.MEMBER);
         return new JdbcFileSpaceAuthority(source, tenants);
-    }
-
-    private static final class Holder {
-        private static final JdbcFileSpaceAuthority AUTHORITY = create();
-
-        private static JdbcFileSpaceAuthority create() {
-            try {
-                return provision(SharedPostgresContainer.migratedDataSource("file_issuer_subject"));
-            } catch (java.sql.SQLException failure) {
-                throw new IllegalStateException("File issuer PostgreSQL fixture unavailable", failure);
-            }
-        }
     }
 }

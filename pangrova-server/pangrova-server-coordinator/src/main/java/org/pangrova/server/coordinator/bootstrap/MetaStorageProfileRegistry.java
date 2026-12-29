@@ -28,11 +28,6 @@ final class MetaStorageProfileRegistry implements StorageProfileRegistry {
     }
 
     @Override
-    public void register(StorageProfile profile) {
-        throw new UnsupportedOperationException("Storage profiles require atomic createIfAbsent");
-    }
-
-    @Override
     public boolean createIfAbsent(StorageProfile profile) {
         Objects.requireNonNull(profile, "profile");
         if (!profile.credentials().isEmpty()) {
@@ -100,30 +95,6 @@ final class MetaStorageProfileRegistry implements StorageProfileRegistry {
             throw new FileStorageException("Meta storage profile list returned no observation");
         }
         return found.value().stream().map(MetaStorageProfileRegistry::profile).toList();
-    }
-
-    @Override
-    public Optional<StorageProfile> resolveByUrl(String url) {
-        StorageProfile match = null;
-        int longest = -1;
-        boolean ambiguous = false;
-        for (StorageProfile candidate : list()) {
-            if (!candidate.matchesUrl(url)) {
-                continue;
-            }
-            int length = candidate.prefix().length();
-            if (length > longest) {
-                match = candidate;
-                longest = length;
-                ambiguous = false;
-            } else if (length == longest) {
-                ambiguous = true;
-            }
-        }
-        if (ambiguous) {
-            throw new FileStorageException("Ambiguous storage profiles match source URL");
-        }
-        return Optional.ofNullable(match);
     }
 
     private static Optional<StorageProfileSnapshot> optional(ReadResult<StorageProfileSnapshot> result) {

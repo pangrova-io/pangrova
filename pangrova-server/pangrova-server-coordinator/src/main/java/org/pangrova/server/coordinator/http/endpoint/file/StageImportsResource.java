@@ -53,19 +53,17 @@ public final class StageImportsResource {
                 UserIdentity actor) throws java.io.IOException;
     }
 
-    /** Only governed imports or an explicitly enabled, fully qualified exact writer may serve clients. */
-    public StageImportsResource(StageImportJobService service, ActiveTenantResolver tenants) {
-        this(service, tenants, Optional.empty());
-    }
-
-    /** The transactional deployment retains its original membership and publication locks. */
-    public StageImportsResource(StageImportJobService service, ActiveTenantResolver tenants,
-            Optional<Retirement> retirement) {
-        this(service, tenants::requireActiveTenant, Optional.empty(), retirement);
+    StageImportsResource(StageImportJobService service, ActiveTenantResolver tenants) {
+        this(service, tenants::requireActiveTenant, Optional.empty(), Optional.empty());
     }
 
     /** Pin membership and FILE checks to the same authority through the control response. */
     public StageImportsResource(StageImportJobService service, Function<UserIdentity, String> activeTenant,
+            FileSpaceAuthority subjects, Optional<Retirement> retirement) {
+        this(service, activeTenant, Optional.of(subjects), retirement);
+    }
+
+    private StageImportsResource(StageImportJobService service, Function<UserIdentity, String> activeTenant,
             Optional<FileSpaceAuthority> metaAuthority, Optional<Retirement> retirement) {
         this.retirement = retirement.orElse((id, manifest, source, tenant, actor) -> {
             throw new AuthorizationDeniedException("Stage retirement is unavailable");

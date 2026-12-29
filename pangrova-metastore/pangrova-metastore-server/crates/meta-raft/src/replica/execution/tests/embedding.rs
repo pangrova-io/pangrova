@@ -44,6 +44,24 @@ pub(super) fn configure(policy: &mut SourceScopePolicy, page: &mut SourceBootstr
     }
     rebuild_source_roster(policy, page);
 }
+pub(super) fn base_model(tenant: &str) -> Model {
+    Model {
+        tenant: tenant.into(),
+        name: "vec".into(),
+        incarnation: [5; 16],
+        version: 0,
+        provider: "test".into(),
+        endpoint: "https://models.invalid".into(),
+        credential_reference: "env://EMBEDDING_KEY".into(),
+        dimension: 4,
+        query_prefix: "".into(),
+        document_prefix: "".into(),
+        max_batch: 8,
+        max_rps: 20,
+        deployment_version: "v1".into(),
+        deployment_signature: [7; 32],
+    }
+}
 pub(super) async fn exercise(
     db: &GroupDb,
     sm: &mut RaftReplica,
@@ -70,7 +88,16 @@ pub(super) async fn exercise(
         )
         .unwrap()
         .map(|page| match page {
-            EmbeddingDirectory::Complete(rows) => rows,
+            EmbeddingDirectory::Complete {
+                models,
+                managed_iceberg_reference,
+            } => {
+                assert_eq!(
+                    managed_iceberg_reference,
+                    (query.manage && !models.is_empty()).then_some(false)
+                );
+                models
+            }
             EmbeddingDirectory::Capacity => panic!("unexpected capacity"),
         })
     };
@@ -86,22 +113,7 @@ pub(super) async fn exercise(
         ..query.clone()
     })
     .is_none());
-    let model = Model {
-        tenant: query.tenant.clone(),
-        name: "vec".into(),
-        incarnation: [5; 16],
-        version: 0,
-        provider: "test".into(),
-        endpoint: "https://models.invalid".into(),
-        credential_reference: "env://EMBEDDING_KEY".into(),
-        dimension: 4,
-        query_prefix: "".into(),
-        document_prefix: "".into(),
-        max_batch: 8,
-        max_rps: 20,
-        deployment_version: "v1".into(),
-        deployment_signature: [7; 32],
-    };
+    let model = base_model(&query.tenant);
     let intent = Intent {
         certificate: f.certificate,
         enrollment: f.enrollment_revision,
@@ -185,6 +197,13 @@ pub(super) async fn exercise(
             Some(vec![if id >= 6 { next.clone() } else { model.clone() }])
         );
     }
+    assert_eq!(
+        read(&Query {
+            manage: true,
+            ..query.clone()
+        }),
+        Some(vec![next.clone()])
+    );
     Box::pin(ddl::snapshot(sm, f)).await;
     assert_eq!(
         read(&Query {

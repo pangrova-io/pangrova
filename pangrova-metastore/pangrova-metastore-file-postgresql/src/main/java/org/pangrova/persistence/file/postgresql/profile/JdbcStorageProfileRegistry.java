@@ -48,11 +48,6 @@ public final class JdbcStorageProfileRegistry implements StorageProfileRegistry 
     }
 
     @Override
-    public void register(StorageProfile profile) {
-        throw new UnsupportedOperationException("Storage profiles require atomic createIfAbsent");
-    }
-
-    @Override
     public boolean createIfAbsent(StorageProfile profile) {
         Objects.requireNonNull(profile, "profile must not be null");
         if (!profile.credentials().isEmpty()) {
@@ -145,29 +140,6 @@ public final class JdbcStorageProfileRegistry implements StorageProfileRegistry 
         } catch (SQLException failure) {
             throw new FileStorageException("Failed to list storage profiles", failure);
         }
-    }
-
-    @Override
-    public Optional<StorageProfile> resolveByUrl(String url) {
-        StorageProfile match = null;
-        int longest = -1;
-        boolean ambiguous = false;
-        for (StorageProfile candidate : list()) {
-            if (candidate.matchesUrl(url)) {
-                int length = candidate.prefix().length();
-                if (length > longest) {
-                    match = candidate;
-                    longest = length;
-                    ambiguous = false;
-                } else if (length == longest) {
-                    ambiguous = true;
-                }
-            }
-        }
-        if (ambiguous) {
-            throw new FileStorageException("Ambiguous storage profiles match source URL");
-        }
-        return Optional.ofNullable(match);
     }
 
     private Optional<StorageProfileRevision> queryOne(String sql, Binder binder) {

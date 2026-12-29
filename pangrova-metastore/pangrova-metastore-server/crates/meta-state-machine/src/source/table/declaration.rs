@@ -91,7 +91,7 @@ pub(in crate::source) fn resolve(
     else {
         return Ok(None);
     };
-    let PaimonCell::Schema(original, body) = *initial else {
+    let PaimonCell::Schema(original, body, reference_revision) = *initial else {
         return Err(err("invalid Paimon schema binding"));
     };
     if original != declaration || version != created {
@@ -124,6 +124,7 @@ pub(in crate::source) fn resolve(
     Ok(Some(ManagedPaimonSchemaRead {
         declaration,
         declaration_sha256,
+        reference_revision,
         schema_id,
         fingerprint,
         schema_sha256,

@@ -12,6 +12,12 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.Approval;
+import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.OriginalSdk;
+import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
+import org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange;
+import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.execution.authority.OriginalSdkWritePlan;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 import org.pangrova.metastore.client.PaimonCatalogClient.Schema;
@@ -27,7 +33,6 @@ import org.pangrova.server.coordinator.bootstrap.CoordinatorMetaCatalogAuthority
 
 import java.util.List;
 import java.util.Optional;
-import java.util.UUID;
 
 /** One statement's verified empty parent. Publication still requires an independently issued SDK write. */
 final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
@@ -64,7 +69,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             var schema = target.restore(factory, row, properties);
             var declaration = new SourceCatalogDeclaration(schema.root().deployment(), descriptor.provider(),
                     descriptor.properties(), descriptor.allowedTenants(), descriptor.storageContract());
-            var initial = new Initial(schema.root(), revision(row), schema.seed(), declaration);
+            var initial = new Initial(schema.root(), row.reference(), schema.seed(), declaration);
             var context = new PaimonInitialInsert(initial, session, () -> target.verify(row));
             handle = factory.openInitialInsert(descriptor, context);
             return new MetaPaimonInsert(target, context, factory, handle, handle.getMetadata(session), row);
@@ -83,9 +88,29 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         }
     }
 
-    static UUID revision(Schema row) {
-        return org.pangrova.protocol.catalog.PaimonWriteTaskContract.revision(row.declarationSha256(),
-                row.schemaId(), row.fingerprint(), row.schemaSha256());
+    static Selected accepted(NativeWriteCommitTracker writes, String query,
+            NativeWriteCommitTracker.WriteCommitState pending) {
+        if (pending == null || !(writes.managedApproval(query, pending) instanceof Selected selected)
+                || selected.admission() != writes.requireAdmission(query, pending)
+                || !pending.authorizationReceipt().equals(selected.receipt())
+                || !"INSERT".equals(pending.allocationIntent().sqlWriteMode())
+                || pending.copyFile() != null || pending.cdcSource() != null) {
+            throw new SecurityException("Missing original Paimon INSERT");
+        }
+        return selected;
+    }
+
+    static PaimonOriginalReadExchange readExchange(CoordinatorTaskTracker tasks, NativeWriteCommitTracker writes) {
+        return PaimonOriginalReadExchange.initial(tasks::getTaskRequest, tasks::getWorkerForTask, request -> {
+            var id = request.getAttempt().getQueryOrJobId();
+            var pending = writes.peekWriteState(id);
+            var selected = accepted(writes, id, pending);
+            if (!java.util.Arrays.equals(pending.writeOutputBinding(),
+                    request.getExecutionOptions().getWrite().getOutputBinding().toByteArray())) {
+                throw new SecurityException("Paimon Worker output changed after allocation");
+            }
+            return selected.allocation(request);
+        });
     }
 
     private record Target(MetaManagedInsert authority, SqlSessionAdmission admission, ConnectorSession session,
@@ -104,6 +129,12 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
                     projection.requirePaimonNamespace(descriptor));
         }
 
+        void requireRole(String tenant) {
+            authority.paimonRole()
+                    .orElseThrow(() -> new SecurityException("Paimon INSERT requires a qualified deployment"))
+                    .requireQualified(descriptor, tenant);
+        }
+
         Schema read(MetaPaimonTables.Selection selection) {
             var grant = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission);
             return selection.read(SchemaPurpose.APPEND, selection.limit(grant));
@@ -112,6 +143,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         void verify(Schema original) {
             var row = read(select(authority.authorize(admission, name)));
             if (row.authorizationRevision() != original.authorizationRevision()
+                    || !row.reference().equals(original.reference())
                     || !row.uuid().equals(original.uuid()) || !row.root().equals(original.root())
                     || !row.storageNamespaceSha256().equals(original.storageNamespaceSha256())
                     || !row.nativeNamespace().equals(original.nativeNamespace())
@@ -152,6 +184,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
     @Override public ConnectorMetadata metadata() { return metadata; }
 
     @Override public Approval select(WriteAuthorizationReceipt receipt) {
+        target.requireRole(parent.tenant());
         return new Selected(this, receipt);
     }
 
@@ -165,7 +198,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         closed = true;
     }
 
-    record Selected(MetaPaimonInsert lease, WriteAuthorizationReceipt receipt) implements Approval {
+    record Selected(MetaPaimonInsert lease, WriteAuthorizationReceipt receipt) implements OriginalSdk {
         @Override public ConnectorCatalogHandle catalog() { return lease.handle; }
         @Override public ConnectorMetadata metadata() { return lease.metadata; }
         SqlSessionAdmission admission() { return lease.target.admission(); }
@@ -174,8 +207,17 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         @Override public String tableUuid() { return lease.context.original().root().tableUuid().toString(); }
 
         @Override public Selected requireCurrent() {
+            lease.target.requireRole(parent().tenant());
             lease.verify(lease.target.admission(), lease.target.name());
             return this;
+        }
+
+        @Override public OriginalSdkWritePlan prepare(ExecutionAnchor owner, String tenant, byte[] output) {
+            var initial = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission()).owner().anchor();
+            CoordinatorReadTaskApproval.approvalExpiry(initial, owner, owner.expiresAt());
+            if (!parent().tenant().equals(tenant)) throw new SecurityException("Paimon INSERT tenant changed");
+            return new OriginalSdkWritePlan(owner, tenant, com.google.protobuf.ByteString.copyFrom(output),
+                    task -> requireCurrent().allocation(task), true);
         }
 
         OriginalSdkWriteAdmission.PaimonAppend allocation(TaskRequest task) {
@@ -193,7 +235,13 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
                     original.seed(), Optional.empty());
             try (var service = lease.factory.acquireService(descriptor.provider(), PaimonCatalogFormat.class)
                     .orElseThrow()) {
-                return service.call(format -> format.allocateWorker(task, original.declaration(), selection));
+                var allocation = service.call(format -> format.allocateWorker(task, original.declaration(), selection));
+                var owner = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission()).owner().anchor();
+                if (!allocation.original().matchesOriginalOwner(owner.ownerId(), owner.ownerIncarnation(),
+                        owner.fencingToken())) {
+                    throw new SecurityException("Paimon INSERT owner changed");
+                }
+                return allocation;
             }
         }
 

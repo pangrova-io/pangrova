@@ -24,7 +24,10 @@ import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.readSt
 /** Authenticated DDL and Flight reads against two separately enrolled Coordinators. */
 record LiveManagedCreateSql(HttpClient client, String root, String member, String outsider) {
     private static final String FORMAT = LiveMetaQueryHost.ICEBERG_CREATE ? "Iceberg" : "Paimon";
-    private static final String CREATE = "CREATE TABLE lake.sales.orders (id BIGINT)";
+    private static final String CREATE = LiveMetaQueryHost.GENERATED_CREATE
+            ? "CREATE TABLE lake.sales.orders (id BIGINT, content VARCHAR, embedding VECTOR(384) "
+                    + "GENERATED ALWAYS AS (AI_EMBED('local_all_minilm', content)) EMBEDDING MODE ASYNC)"
+            : "CREATE TABLE lake.sales.orders (id BIGINT)";
     private static final String PRIMARY = "CREATE TABLE lake.sales.orders (id BIGINT, payload BIGINT, "
             + "PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet','bucket'='1')";
     private static final String DESCRIBE = "DESCRIBE TABLE lake.sales.orders";
@@ -36,6 +39,9 @@ record LiveManagedCreateSql(HttpClient client, String root, String member, Strin
             var sessions = URI.create(sql.root + "sql-sessions");
             var session = JsonMapperFactory.shared().readValue(execute(sql.client,
                     bearer(post(sessions, FORMAT + "-session"), sql.member), 200), SqlSessionRevisionResponse.class);
+            if (LiveMetaQueryHost.GENERATED_CREATE) {
+                sql.run("model", LiveEmbeddingSql.createModel(), session, null);
+            }
             if (LiveMetaQueryHost.PAIMON_EVOLVE) {
                 sql.run("create", PRIMARY, session, null);
                 sql.run("describe-initial", DESCRIBE, session, "id,payload");
@@ -43,6 +49,9 @@ record LiveManagedCreateSql(HttpClient client, String root, String member, Strin
             } else {
                 sql.run("create", CREATE, session, null);
                 sql.run("duplicate", CREATE, session, null);
+                if (LiveMetaQueryHost.GENERATED_CREATE) {
+                    sql.run("referenced", "DROP EMBEDDING MODEL local_all_minilm", session, null);
+                }
             }
             execute(sql.client, bearer(HttpRequest.newBuilder(URI.create(sessions + "/" + session.sessionId()))
                     .DELETE(), sql.member), 204);
@@ -78,7 +87,13 @@ record LiveManagedCreateSql(HttpClient client, String root, String member, Strin
         boolean duplicate = key.equals("duplicate");
         System.out.println(FORMAT + " key=" + key + " anonymous=401 outsider=403 query=" + accepted.queryId()
                 + " state=" + result.state() + " error=" + result.error());
-        if (duplicate) {
+        boolean referenced = key.equals("referenced");
+        if (referenced) {
+            assertThat(result.error()).isNotNull();
+            assertEquals("AI-0007", result.error().errorCode());
+            assertThat(result.error().message()).contains("a managed Iceberg generated column references this model");
+            assertThat(result.resultEndpoint()).isNull();
+        } else if (duplicate) {
             assertThat(result.error()).isNotNull();
             assertEquals(org.pangrova.common.enums.PangrovaErrorCode.METADATA_METASTORE_ERROR.getCode(),
                     result.error().errorCode());
@@ -86,11 +101,15 @@ record LiveManagedCreateSql(HttpClient client, String root, String member, Strin
             assertThat(result.resultEndpoint()).isNull();
         } else {
             assertThat(result.error()).isNull();
-            if (expected != null) assertThat(result.resultEndpoint()).isNotNull();
+            if (expected != null || key.equals("model")) assertThat(result.resultEndpoint()).isNotNull();
             if (result.resultEndpoint() != null) {
                 try (var fetcher = new FlightResultFetcher();
                         var cursor = fetcher.open(result.resultEndpoint(), System.currentTimeMillis() + 10_000)) {
-                    if (key.startsWith("describe")) {
+                    if (key.equals("model")) {
+                        assertTrue(cursor.next());
+                        assertThat(cursor.columns()).hasSize(1);
+                        assertEquals("Embedding model 'local_all_minilm' created", cursor.value(0).toString());
+                    } else if (key.startsWith("describe")) {
                         assertThat(cursor.columns()).hasSize(2);
                         assertEquals("column_name", cursor.columns().get(0).name());
                         assertEquals("data_type", cursor.columns().get(1).name());
@@ -114,7 +133,7 @@ record LiveManagedCreateSql(HttpClient client, String root, String member, Strin
         var drain = path + "?afterVersion=0&waitMs=5000&until=DRAINED";
         await().atMost(Duration.ofSeconds(20))
                 .until(() -> Boolean.TRUE.equals(readState(client, drain, member).drained()));
-        assertEquals(duplicate ? "FAILED" : "FINISHED", readState(client, path, member).state());
+        assertEquals(duplicate || referenced ? "FAILED" : "FINISHED", readState(client, path, member).state());
         assertEquals(accepted, json.readValue(execute(client, original, 200), SubmitQueryResponse.class));
     }
 }

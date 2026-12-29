@@ -39,7 +39,8 @@ import java.util.Optional;
 /** A literal INSERT borrows one exact catalog through the original query owner. */
 record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
         SecretResolver secrets, Optional<Path> pluginDirectory,
-        Optional<IcebergOriginalSdkWriteDeployment> privateRole) implements ManagedInsertAuthority {
+        Optional<IcebergOriginalSdkWriteDeployment> privateRole,
+        Optional<PaimonOriginalSdkWriteDeployment> paimonRole) implements ManagedInsertAuthority {
 
     record Original(Target target, Input input, SqlSessionAdmission admission, WriteAuthorizationReceipt authorization,
             String writeOutputSha256, String authorizationSha256) {}

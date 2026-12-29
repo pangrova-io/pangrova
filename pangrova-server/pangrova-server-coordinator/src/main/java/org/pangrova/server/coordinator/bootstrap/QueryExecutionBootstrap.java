@@ -98,7 +98,6 @@ final class QueryExecutionBootstrap {
     private final ModuleIntegrationBootstrap moduleBootstrap;
     private final HighAvailabilityCoordinationService coordinationService;
     private final org.pangrova.shuffle.api.ShuffleExecutionOwnerResolver shuffleOwnerResolver;
-    private final javax.sql.DataSource metadataDataSource;
     private final org.pangrova.query.api.session.SqlSessionStore sqlSessions;
     private final org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeCommitTracker;
     private final org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
@@ -182,7 +181,6 @@ final class QueryExecutionBootstrap {
                          org.pangrova.ai.control.embedding.EmbeddingModelRegistry
                                  embeddingModelRegistry,
                          org.pangrova.shuffle.api.ShuffleExecutionOwnerResolver shuffleOwnerResolver,
-                         javax.sql.DataSource metadataDataSource,
                          org.pangrova.security.audit.AuditEventEmitter auditEmitter,
                          org.pangrova.query.api.session.SqlSessionStore sqlSessions,
                          QueryFileServices fileServices,
@@ -194,7 +192,6 @@ final class QueryExecutionBootstrap {
         this.moduleBootstrap = moduleBootstrap;
         this.coordinationService = coordinationService;
         this.shuffleOwnerResolver = shuffleOwnerResolver;
-        this.metadataDataSource = metadataDataSource;
         this.sqlSessions = sqlSessions;
         this.fileServices = fileServices;
         this.copySourceReads = java.util.Objects.requireNonNull(copySourceReads);

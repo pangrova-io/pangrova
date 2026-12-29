@@ -47,6 +47,12 @@ public interface ManagedInsertAuthority {
         return DeferredAuthorizationScopeCodec.sha256(policy);
     }
 
+    /** A managed SDK writer binds allocations to the elected owner and the exact registered output. */
+    interface OriginalSdk extends Approval {
+        org.pangrova.execution.authority.OriginalSdkWritePlan prepare(
+                org.pangrova.execution.api.ownership.ExecutionAnchor owner, String tenant, byte[] output);
+    }
+
     /** A live binding to the exact table, catalog, writer, declaration and source revision. */
     interface Approval {
         ConnectorCatalogHandle catalog();

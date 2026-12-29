@@ -155,8 +155,9 @@ public final class PaimonCatalogClient {
     public record Schema(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
             String schema, String table, UUID uuid, String root, String storageNamespaceSha256,
             ByteString nativeNamespace, long schemaId, String fingerprint, String schemaSha256, byte[] schemaJson,
-            String declarationSha256, long authorizationRevision) {
+            String declarationSha256, long authorizationRevision, UUID reference) {
         public Schema {
+            org.pangrova.protocol.catalog.PaimonWriteTaskContract.requireReference(reference);
             digestBytes(fingerprint);
             digestBytes(declarationSha256);
             digestBytes(storageNamespaceSha256);
@@ -197,10 +198,12 @@ public final class PaimonCatalogClient {
         if (!value.getPresent() || value.getNamespacesCount() != 0 || value.getTablesCount() != 0
                 || value.hasVisibleNamespaces() || value.hasVisibleTables() || !value.hasPaimonSchema()
                 || !schema.equals(row.getNamespace()) || !table.equals(row.getTable())
-                || row.getTableUuid().size() != 2 * Long.BYTES) {
+                || row.getTableUuid().size() != 2 * Long.BYTES
+                || row.getReferenceRevision().size() != 2 * Long.BYTES) {
             throw invalid("Inconsistent Paimon schema observation");
         }
         var id = row.getTableUuid().asReadOnlyByteBuffer();
+        var reference = row.getReferenceRevision().asReadOnlyByteBuffer();
         var hex = HexFormat.of();
         workflow.limit(expires);
         return new Schema(tenant, actor, catalog, incarnation, catalogRevision, schema, table,
@@ -208,7 +211,8 @@ public final class PaimonCatalogClient {
                 hex.formatHex(row.getStorageNamespaceSha256().toByteArray()), row.getNativeNamespace(),
                 row.getSchemaId(), hex.formatHex(row.getFingerprint().toByteArray()),
                 hex.formatHex(row.getSchemaSha256().toByteArray()), row.getSchemaJson().toByteArray(),
-                hex.formatHex(row.getDeclarationSha256().toByteArray()), row.getAuthorizationRevision());
+                hex.formatHex(row.getDeclarationSha256().toByteArray()), row.getAuthorizationRevision(),
+                new UUID(reference.getLong(), reference.getLong()));
     }
 
     public record AddColumn(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256,

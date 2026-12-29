@@ -57,24 +57,24 @@ public final class CoordinatorTaskResource {
      * to its registered execution identity. Shared tokens or request-supplied identities are insufficient.
      */
     public record FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
-            OrdinaryFileCustodyExchange exchange,
+            Optional<OrdinaryFileCustodyExchange> files,
             Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
             Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
             Optional<GenerationMultipartEndpoint> multipart) {
         public FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
                 OrdinaryFileCustodyExchange exchange) {
-            this(verifiedPeers, exchange, Optional.empty(), Optional.empty(), Optional.empty());
+            this(verifiedPeers, Optional.of(exchange), Optional.empty(), Optional.empty(), Optional.empty());
         }
 
         public FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
                 OrdinaryFileCustodyExchange exchange,
                 Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads) {
-            this(verifiedPeers, exchange, paimonReads, Optional.empty(), Optional.empty());
+            this(verifiedPeers, Optional.of(exchange), paimonReads, Optional.empty(), Optional.empty());
         }
 
         public FileCustody {
             Objects.requireNonNull(verifiedPeers);
-            Objects.requireNonNull(exchange);
+            Objects.requireNonNull(files);
             Objects.requireNonNull(paimonReads);
             Objects.requireNonNull(icebergReads);
             Objects.requireNonNull(multipart);
@@ -104,8 +104,23 @@ public final class CoordinatorTaskResource {
                 Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
                 Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
                 Optional<GenerationMultipartEndpoint> multipart) {
+            return services(enrollment, registry, maxHeartbeatAge, Optional.of(exchange), paimonReads,
+                    icebergReads, multipart);
+        }
+
+        public static FileCustody services(java.util.Map<String,
+                org.pangrova.coordination.api.membership.WorkerRegistrationIdentity> enrollment,
+                org.pangrova.persistence.coordination.api.membership.WorkerRegistry registry,
+                java.time.Duration maxHeartbeatAge, Optional<OrdinaryFileCustodyExchange> exchange,
+                Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
+                Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
+                Optional<GenerationMultipartEndpoint> multipart) {
             return new FileCustody(new RegisteredWorkerCertificates(enrollment, registry, maxHeartbeatAge),
                     exchange, paimonReads, icebergReads, multipart);
+        }
+
+        private OrdinaryFileCustodyExchange requireFiles() {
+            return files.orElseThrow(jakarta.ws.rs.ServiceUnavailableException::new);
         }
 
         /** Recheck live registration for each journal operation, including completion and readback. */
@@ -167,6 +182,7 @@ public final class CoordinatorTaskResource {
 
         /** The caller supplies the actual leaf from its authenticated TLS connection. */
         public TaskFileCustodyReply receive(X509Certificate peer, InputStream body) throws IOException {
+            var exchange = requireFiles();
             var worker = verifiedPeers.apply(Objects.requireNonNull(peer))
                     .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
             var payload = body.readNBytes(TaskFileCustodyWire.MAX_BODY_BYTES + 1);
@@ -179,6 +195,7 @@ public final class CoordinatorTaskResource {
         /** The same trusted private listener supplies the actual registered process identity. */
         public OriginalOrdinaryPublicationProof reopenPublication(X509Certificate peer, InputStream body)
                 throws IOException {
+            var exchange = requireFiles();
             var worker = verifiedPeers.apply(Objects.requireNonNull(peer))
                     .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
             int maximum = OrdinaryPublicationWire.MAX_REQUEST_BYTES + 1024;
@@ -191,6 +208,7 @@ public final class CoordinatorTaskResource {
 
         /** Only the actual enrolled certificate may reopen an already issued scalar SDK command. */
         public byte[] proveScalarIndex(X509Certificate peer, InputStream body) throws IOException {
+            var exchange = requireFiles();
             if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
                 throw new jakarta.ws.rs.ForbiddenException();
             }
@@ -211,6 +229,7 @@ public final class CoordinatorTaskResource {
 
         /** Only the actual enrolled certificate may reopen an already issued official index SDK command. */
         public byte[] proveOfficialIndex(X509Certificate peer, InputStream body) throws IOException {
+            var exchange = requireFiles();
             if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
                 throw new jakarta.ws.rs.ForbiddenException();
             }
@@ -231,6 +250,7 @@ public final class CoordinatorTaskResource {
 
         /** The same trusted registered private mTLS port confirms only original event control. */
         public byte[] proveRealtimeEvent(X509Certificate peer, InputStream body) throws IOException {
+            var exchange = requireFiles();
             if (!(verifiedPeers instanceof RegisteredWorkerCertificates registered)) {
                 throw new jakarta.ws.rs.ForbiddenException();
             }
@@ -252,6 +272,7 @@ public final class CoordinatorTaskResource {
         /** Only original authenticated Worker joined candidate bytes reach the real final owner. */
         public org.pangrova.protocol.v2.PrepareDistributedWriteResult completePublication(
                 X509Certificate peer, InputStream body) throws IOException {
+            var exchange = requireFiles();
             var worker = verifiedPeers.apply(Objects.requireNonNull(peer))
                     .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
             var payload = body.readNBytes(OrdinaryPublicationWire.MAX_SUBMISSION_BYTES + 1);
@@ -310,7 +331,9 @@ public final class CoordinatorTaskResource {
     public Response fileCustody(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (custody.flatMap(FileCustody::files).isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
         var deployment = custody.orElseThrow();
         if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
                 instanceof X509Certificate[] chain) || chain.length == 0) {
@@ -378,7 +401,9 @@ public final class CoordinatorTaskResource {
     public Response ordinaryPublicationProof(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (custody.flatMap(FileCustody::files).isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
         if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
                 instanceof X509Certificate[] chain) || chain.length == 0) {
             return Response.status(Response.Status.FORBIDDEN).build();
@@ -401,7 +426,9 @@ public final class CoordinatorTaskResource {
     public Response scalarIndexProof(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (custody.flatMap(FileCustody::files).isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
         if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
                 instanceof X509Certificate[] chain) || chain.length == 0) {
             return Response.status(Response.Status.FORBIDDEN).build();
@@ -424,7 +451,9 @@ public final class CoordinatorTaskResource {
     public Response officialIndexProof(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (custody.flatMap(FileCustody::files).isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
         if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
                 instanceof X509Certificate[] chain) || chain.length == 0) {
             return Response.status(Response.Status.FORBIDDEN).build();
@@ -447,7 +476,9 @@ public final class CoordinatorTaskResource {
     public Response realtimeEventProof(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (custody.flatMap(FileCustody::files).isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
         if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
                 instanceof X509Certificate[] chain) || chain.length == 0) {
             return Response.status(Response.Status.FORBIDDEN).build();
@@ -470,7 +501,9 @@ public final class CoordinatorTaskResource {
     public Response ordinaryPublicationComplete(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.isEmpty()) return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        if (custody.flatMap(FileCustody::files).isEmpty()) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        }
         if (!transport.isSecure() || !(transport.getAttribute("jakarta.servlet.request.X509Certificate")
                 instanceof X509Certificate[] chain) || chain.length == 0) {
             return Response.status(Response.Status.FORBIDDEN).build();

@@ -12,10 +12,12 @@ import org.pangrova.server.coordinator.bootstrap.MetaQueryJournalPublisher.Initi
 
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.Optional;
 
 /** A query-scoped capability. The SDK can bind only the exact target of this admitted CREATE. */
 record MetaIcebergCreation(StatementExecutionContext context, InitialQueryEvent binding,
-        QualifiedTableName target, CoordinatorMetaCatalogAuthority.Access access) {
+        QualifiedTableName target, CoordinatorMetaCatalogAuthority.Access access,
+        Optional<ManagedIcebergCatalogIntentCodec.GeneratedColumns> generated) {
     CreatePermit permit(Actor actor, String catalog, String schema, String table) {
         if (actor.publication() != null || !binding.subject().tenant().equals(actor.tenant())
                 || !binding.subject().principal().equals(actor.principal()) || !target.catalog().equals(catalog)
@@ -23,7 +25,7 @@ record MetaIcebergCreation(StatementExecutionContext context, InitialQueryEvent 
             throw new SecurityException("Iceberg CREATE target or actor changed");
         }
         requireOriginal();
-        return new CreatePermit(binding.owner(), binding.acceptanceSha256(), access.revision());
+        return new CreatePermit(binding.owner(), binding.acceptanceSha256(), access.revision(), generated);
     }
 
     ByteString attest(ManagedIcebergCatalogIntentCodec.Intent intent, Instant deadline, MetaCallDeadline workflow) {

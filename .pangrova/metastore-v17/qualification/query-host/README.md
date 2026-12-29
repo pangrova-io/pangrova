@@ -12,6 +12,15 @@ Both Coordinators share a fresh peer key for this run. The check compares the ex
 
 After the reader verifies the original receipts, the parent removes only the exact SHOW terminal version from its fresh test bucket. It verifies the other three versions before and after the reader checks the original ticket again. Recovery must report HTTP 503 with `COORDINATOR-0002`, without terminal or drain evidence. Diagnostic history must still return the original query ID and `FINISHED`. The version loss step never accepts an existing bucket.
 
+## Managed generated declarations
+
+Run `--generated-create` with the same Worker and provider settings as
+`--embedding`. This mode registers the Worker’s model, creates a managed
+Iceberg table with a deferred vector column and checks duplicate rejection.
+A model manager must see the reference-specific DROP refusal. The independent
+reader checks the table after restart. The warehouse must retain a single
+metadata object and the provider must receive no inference call.
+
 ## Materialization declarations
 
 Pass `--materialization` to exercise authenticated Dynamic Table SQL on a
@@ -42,6 +51,8 @@ creates only an empty namespace. An authenticated SQL session must publish a
 new table through the Iceberg SDK, reject duplicate creation and replay the
 first receipt. A second Coordinator lists the recovered binding after restart.
 The warehouse must still contain exactly one initial metadata version.
+
+Run with `--sql-sessions` to exercise two independently enrolled QUERY hosts sharing one Rust authority. The clients fill the eight active sessions for one owner, replay an accepted OPEN, close one session and admit a replacement. They reject stateless SET, non-text literals and stale revisions, then verify a quoted assignment through Flight. After the original host drains and exits, the other host must recover the signed terminal and the exact assignment receipt. A new submission cannot borrow the retired process. No additional journal commit or statement reservation is allowed during recovery.
 
 Run with `--peer-routing` to enroll two authenticated QUERY Coordinators with distinct keys and process identities on the same MetaServer. Each host must read the other's exact Ready endpoint. A second signed member in the same tenant has no access to the owner's queries. Both hosts share the original eight source request slots with four concurrent HTTP/2 streams per connection. The test submits 32 concurrent HTTP reads and requires every response with no extra journal lookup. The ingress relays signed waits, profiles and cancellation. The scenario counts journal commits, coordinator work reservations and receipt lookups on both channels. It checks duplicate waits, cross-user and forged-ticket rejection, replay of the same submission key, pending recovery while planning is paused, Flight drain and exact terminal recovery after the owner exits.
 
@@ -147,9 +158,15 @@ admission lock alone cannot establish a successful drain. Run the membership
 scenario separately to exercise denial of an unselected task.
 
 Use `--stream` to verify authenticated SQL creation, suspension, description,
-resumption and listing on QUERY. After a MetaServer restart a second JVM lists
-and drops the original stream. The test checks the single protected MinIO version,
-denied callers and repeated SQL submission keys. It does not start a Kafka source.
+resumption and listing on QUERY. A separate maintenance holder discovers the
+stream, reads its protected MinIO definition and observes both partitions from
+the Kafka test broker. The scenario checks initial positions and explicit
+watermark policy enrollment, duplicate submission, physical identity conflict
+and refusal after leadership release. A new reader checks the same enrollment
+and absence of publication progress after MetaServer restarts. A second JVM
+lists and drops the original stream. The test also checks the single protected
+MinIO version, denied callers and repeated SQL submission keys. This mode
+does not dispatch a CDC write or claim event-time progress.
 
 Run the same command with `--semantic` to start a dedicated definition provider and a versioned
 FRAMES bucket. This mode checks authenticated CREATE, PUBLISH and SHOW, same-key replay,

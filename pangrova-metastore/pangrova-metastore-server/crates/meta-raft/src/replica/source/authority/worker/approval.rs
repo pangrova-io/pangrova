@@ -135,7 +135,7 @@ impl SignedReadTaskApproval {
         let mut message = if embedding.is_some() {
             b"pangrova.embedding-task.v1\0".to_vec()
         } else if paimon.is_some() {
-            b"pangrova.paimon-write-task.v1\0".to_vec()
+            b"pangrova.paimon-write-task.v2\0".to_vec()
         } else if insert.is_some() {
             b"pangrova.iceberg-write-task.v1\0".to_vec()
         } else if quality.is_some() {
@@ -250,11 +250,16 @@ fn paimon_selection(
         table: text(input)?,
         uuid: input.split_off(..16)?.try_into().ok()?,
         schema_id: u64::from_be_bytes(input.split_off(..8)?.try_into().ok()?),
+        reference_revision: meta_protocol::managed::format::PaimonReferenceRevision(
+            input.split_off(..16)?.try_into().ok()?,
+        ),
+
         declaration_sha256: digest(input)?,
         schema_sha256: digest(input)?,
         output_sha256: digest(input)?,
         authorization_sha256: digest(input)?,
     };
+    target.reference_revision.sequence().ok()??;
     (target.uuid != [0; 16] && target.schema_id <= 1).then_some(target)
 }
 

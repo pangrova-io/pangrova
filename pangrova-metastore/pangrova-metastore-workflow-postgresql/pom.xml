@@ -34,10 +34,6 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-metastore-generation-postgresql</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-metastore-query-postgresql</artifactId>
         </dependency>
         <dependency>

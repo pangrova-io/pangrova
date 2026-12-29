@@ -2200,6 +2200,7 @@ artifacts:
         - pangrova-metastore-jdbc-support
         - pangrova-metastore-query-api
         - pangrova-metastore-query-postgresql
+        - pangrova-metastore-security-api
         - pangrova-metastore-security-postgresql
         - pangrova-metastore-table-api
         - pangrova-metastore-table-memory
@@ -2791,7 +2792,6 @@ artifacts:
         - pangrova-metastore-indexing-api
         - pangrova-metastore-jdbc-support
         - pangrova-metastore-query-postgresql
-        - pangrova-metastore-workflow-postgresql
         - pangrova-security-api
         - pangrova-testing-kit
     exportedPackages:
@@ -2971,7 +2971,6 @@ artifacts:
       - org.pangrova.persistence.query.postgresql.exception
       - org.pangrova.persistence.query.postgresql.journal
       - org.pangrova.persistence.query.postgresql.lineage
-      - org.pangrova.persistence.query.postgresql.session
       - org.pangrova.persistence.query.postgresql.shuffle
       - org.pangrova.persistence.query.postgresql.state
       - org.pangrova.persistence.query.postgresql.transaction
@@ -3016,7 +3015,6 @@ artifacts:
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.persistence.query.postgresql.coordination
-      - org.pangrova.persistence.query.postgresql.session
       - org.pangrova.persistence.query.postgresql.shuffle
       - org.pangrova.persistence.query.postgresql.state
       - org.pangrova.persistence.query.postgresql.transaction
@@ -3299,7 +3297,6 @@ artifacts:
     path: pangrova-metastore/pangrova-metastore-workflow-postgresql
     mainPackages:
       - org.pangrova.persistence.workflow.postgresql.file
-      - org.pangrova.persistence.workflow.postgresql.generation
       - org.pangrova.persistence.workflow.postgresql.maintenance
       - org.pangrova.persistence.workflow.postgresql.projection
       - org.pangrova.persistence.workflow.postgresql.security
@@ -3315,7 +3312,6 @@ artifacts:
       pangrova-metastore-catalog-postgresql: compile
       pangrova-metastore-file-api: compile
       pangrova-metastore-generation-api: compile
-      pangrova-metastore-generation-postgresql: compile
       pangrova-metastore-jdbc-api: compile
       pangrova-metastore-jdbc-support: compile
       pangrova-metastore-query-api: compile
@@ -3337,18 +3333,14 @@ artifacts:
         - pangrova-execution-api
         - pangrova-file
         - pangrova-filesystem-api
-        - pangrova-generation-api
         - pangrova-metadata-api
         - pangrova-metadata-codec
         - pangrova-metastore-catalog-postgresql
         - pangrova-metastore-file-api
-        - pangrova-metastore-generation-api
-        - pangrova-metastore-generation-postgresql
         - pangrova-metastore-jdbc-api
         - pangrova-metastore-jdbc-support
         - pangrova-metastore-query-api
         - pangrova-metastore-query-postgresql
-        - pangrova-metastore-security-api
         - pangrova-metastore-security-postgresql
         - pangrova-metastore-table-postgresql
         - pangrova-metastore-workflow-api
@@ -3374,7 +3366,6 @@ artifacts:
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.persistence.workflow.postgresql.file
-      - org.pangrova.persistence.workflow.postgresql.generation
       - org.pangrova.persistence.workflow.postgresql.maintenance
       - org.pangrova.persistence.workflow.postgresql.projection
       - org.pangrova.persistence.workflow.postgresql.security
@@ -4340,7 +4331,6 @@ artifacts:
       pangrova-metastore-indexing-postgresql: test
       pangrova-metastore-jdbc-api: compile
       pangrova-metastore-jdbc-support: compile
-      pangrova-metastore-materialization-postgresql: compile
       pangrova-metastore-query-api: compile
       pangrova-metastore-query-memory: compile
       pangrova-metastore-query-postgresql: compile
@@ -4411,7 +4401,6 @@ artifacts:
         - pangrova-indexing-codec
         - pangrova-indexing-lifecycle
         - pangrova-materialization-api
-        - pangrova-materialization-lifecycle
         - pangrova-metadata-api
         - pangrova-metadata-catalog
         - pangrova-metastore-catalog-postgresql
@@ -4422,7 +4411,6 @@ artifacts:
         - pangrova-metastore-indexing-api
         - pangrova-metastore-jdbc-api
         - pangrova-metastore-jdbc-support
-        - pangrova-metastore-materialization-postgresql
         - pangrova-metastore-query-api
         - pangrova-metastore-query-postgresql
         - pangrova-metastore-security-api

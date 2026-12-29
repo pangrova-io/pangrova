@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
@@ -62,9 +63,8 @@ record MetaCreateTableTask(CoordinatorMetaCatalogAuthority authority, MetaCatalo
                 throw new SecurityException("Iceberg CREATE differs from the admitted SQL");
             }
             if (statement.ifNotExists() || statement.useZOrder() || statement.tableName().parts().size() != 3
-                    || statement.columns().stream().anyMatch(column ->
-                            column.defaultValue().isPresent() || column.embeddingSpec().isPresent())) {
-                throw new IllegalArgumentException("Expected an explicit ordinary Iceberg CREATE TABLE");
+                    || statement.columns().stream().anyMatch(column -> column.defaultValue().isPresent())) {
+                throw new IllegalArgumentException("Expected an explicit Iceberg CREATE TABLE");
             }
             var binding = CoordinatorMetaSqlSessionAdmission.requireDdl(context);
             var access = authority.read(session.userIdentity());
@@ -75,17 +75,20 @@ record MetaCreateTableTask(CoordinatorMetaCatalogAuthority authority, MetaCatalo
             var catalog = access.catalog(target.catalog()).orElseThrow();
             projection.requireCurrent(access.tenant(), List.of(catalog));
             if (!catalog.matches(selected)) throw new SecurityException("Iceberg deployment changed");
-            var creation = new MetaIcebergCreation(context, binding, target, access);
-            publish(statement, creation, selected);
+            var definition = TableDeclarationCompiler.compile(
+                    new SchemaTableName(target.schema(), target.table()), statement);
+            var generated = MetaGeneratedColumns.select(definition.properties(), access, binding.subject().principal());
+            var creation = new MetaIcebergCreation(context, binding, target, access, generated);
+            publish(definition, creation, selected);
             return StatementResult.fromRows(List.of(), target.toString(), StatementCategory.DDL);
         }
     }
 
-    private void publish(CreateTableStatement statement, MetaIcebergCreation creation, CatalogDescriptor descriptor) {
+    private void publish(ConnectorTableMetadata definition, MetaIcebergCreation creation,
+                         CatalogDescriptor descriptor) {
         var name = creation.target();
         var connector = SessionContextConverter.toConnectorSession(creation.context().session(),
                 name.catalog(), name.schema());
-        var definition = TableDeclarationCompiler.compile(new SchemaTableName(name.schema(), name.table()), statement);
         var catalog = new CoordinatorMetaIcebergCatalogAuthority(creation.access().runtime(),
                 descriptor, Optional.of(creation));
         var actor = new org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Actor(

@@ -113,11 +113,17 @@ final class MetaEmbeddingRegistry implements EmbeddingModelRegistry {
 
     @Override
     public void drop(String name, boolean cascade, UserIdentity user) {
-        if (read(select(user), Optional.of(name), true, "DROP").isEmpty()) {
-            throw new ModelNotFoundException(name);
-        }
-        // Neither mode may discard an unverified generated-column dependency.
-        throw new ModelDropUnavailableException(name);
+        var selected = select(user);
+        var dependency = runtime.embeddingAuthority().managedReference(selected.tenant(), selected.principal(),
+                name, selected.deadline(), selected.workflow()).orElseThrow(() ->
+                        new EmbeddingRegistryAccessDeniedException(selected.principal(), "DROP", name));
+        selected.requireCurrent().run();
+        selected.workflow().requireLive();
+        throw switch (dependency) {
+            case ABSENT_MODEL -> new ModelNotFoundException(name);
+            case MANAGED_ICEBERG -> ModelDropUnavailableException.referenced(name);
+            case UNPROVEN -> new ModelDropUnavailableException(name);
+        };
     }
 
     @Override

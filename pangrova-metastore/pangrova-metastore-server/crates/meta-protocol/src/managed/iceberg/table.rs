@@ -10,6 +10,8 @@ pub const MAX_LOCATION_BYTES: usize = 4096;
 // Heads are positive signed 64-bit values. The high bit indicates that a
 // classification revision follows, including after the final tag is removed.
 const TAGS: u64 = 1 << 63;
+// Format versions occupy the low seven bits. Ordinary rows keep their exact encoding.
+const GENERATED: u8 = 1 << 7;
 
 pub(super) fn require_location(value: &str) -> Result<(), CodecError> {
     printable(value, MAX_LOCATION_BYTES)
@@ -50,6 +52,7 @@ pub(super) fn uuid_bytes(uuid: [u8; 16]) -> Result<[u8; 16], CodecError> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedIcebergTable {
+    pub generated: Option<Box<super::GeneratedColumns>>,
     pub tenant: String,
     pub catalog: String,
     pub catalog_incarnation: String,
@@ -107,7 +110,12 @@ impl ManagedIcebergTable {
                 framed(out, previous.as_bytes())?;
             }
         }
-        out.push(self.format_version);
+        if let Some(generated) = &self.generated {
+            out.push(self.format_version | GENERATED);
+            generated.append(out)?;
+        } else {
+            out.push(self.format_version);
+        }
         if self.column_tags.revision == 0 && self.column_tags.bindings.is_empty() {
             out.extend(self.head_revision.to_be_bytes());
             return Ok(());
@@ -131,7 +139,13 @@ impl ManagedIcebergTable {
             1 => Some(read_location(r)?),
             _ => return Err(CodecError::NonCanonical),
         };
-        let format_version = r.u8()?;
+        let format = r.u8()?;
+        let format_version = format & !GENERATED;
+        let generated = if format & GENERATED != 0 {
+            Some(Box::new(super::GeneratedColumns::read(r)?))
+        } else {
+            None
+        };
         let encoded = r.u64()?;
         let head_revision = encoded & !TAGS;
         let column_tags = if encoded & TAGS == 0 {
@@ -152,6 +166,7 @@ impl ManagedIcebergTable {
             location,
             metadata_location,
             previous_metadata_location,
+            generated,
             format_version,
             head_revision,
             column_tags,

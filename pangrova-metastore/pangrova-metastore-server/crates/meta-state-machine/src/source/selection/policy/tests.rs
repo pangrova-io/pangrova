@@ -29,6 +29,7 @@ const NOW: InstantValue = InstantValue {
 
 fn table() -> ManagedIcebergTable {
     ManagedIcebergTable {
+        generated: None,
         column_tags: Default::default(),
         tenant: "tenant".into(),
         catalog: "lake".into(),

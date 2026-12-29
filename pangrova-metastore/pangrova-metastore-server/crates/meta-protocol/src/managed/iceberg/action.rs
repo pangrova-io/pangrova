@@ -95,6 +95,9 @@ impl ManagedIcebergCatalogAction {
                 permit: Some(_), ..
             } => 8,
             Self::CreateTable {
+                permit: Some(p), ..
+            } if p.generated.is_some() => 12,
+            Self::CreateTable {
                 permit: Some(_), ..
             } => 10,
             _ => self.tag(),
@@ -241,7 +244,7 @@ impl ManagedIcebergCatalogAction {
                 namespace: read_name(r)?,
                 expected_revision: r.u64()?,
             },
-            tag @ (4 | 10) => {
+            tag @ (4 | 10 | 12) => {
                 let namespace = read_name(r)?;
                 let table = read_name(r)?;
                 let table_uuid: [u8; 16] =
@@ -256,8 +259,8 @@ impl ManagedIcebergCatalogAction {
                     location: root,
                     metadata_location,
                     format_version,
-                    permit: if tag == 10 {
-                        Some(Box::new(IcebergCreatePermit::read(r)?))
+                    permit: if tag != 4 {
+                        Some(Box::new(IcebergCreatePermit::read(r, tag == 12)?))
                     } else {
                         None
                     },

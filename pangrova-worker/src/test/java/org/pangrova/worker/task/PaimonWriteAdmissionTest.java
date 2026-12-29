@@ -149,6 +149,17 @@ class PaimonWriteAdmissionTest {
         return task.build();
     }
 
+    @Test
+    void requiresIssuedReferenceEncoding() {
+        for (String value : new String[] {"50414e47-524f-8000-8000-000000000000",
+                "50414e47-524f-8004-8000-000000000001", "50414e47-524f-8000-4000-000000000001",
+                "50414e47-524f-4000-8000-000000000001"}) {
+            assertThatThrownBy(() -> PaimonWriteTaskContract.requireReference(UUID.fromString(value)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        PaimonWriteTaskContract.requireReference(UUID.fromString("50414e47-524f-8003-bfff-ffffffffffff"));
+    }
+
     private static ByteString approval(TaskRequest task) throws IOException {
         var buffer = new ByteArrayOutputStream();
         var out = new DataOutputStream(buffer);
@@ -162,6 +173,9 @@ class PaimonWriteAdmissionTest {
         out.writeLong(TABLE.getMostSignificantBits());
         out.writeLong(TABLE.getLeastSignificantBits());
         out.writeLong(0);
+        var reference = UUID.fromString("50414e47-524f-8000-8000-000000000009");
+        out.writeLong(reference.getMostSignificantBits());
+        out.writeLong(reference.getLeastSignificantBits());
         var digest = ProtocolChecksums.sha256(new byte[32]).getDigest();
         digest.writeTo(out);
         digest.writeTo(out);

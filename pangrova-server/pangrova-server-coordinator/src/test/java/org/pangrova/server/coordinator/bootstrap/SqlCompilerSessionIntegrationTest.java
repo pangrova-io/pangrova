@@ -61,8 +61,8 @@ class SqlCompilerSessionIntegrationTest {
                                 CoordinatorTableWriteAuthority.create()::requireCurrent)));
         MetadataBootstrap metadata = MetadataBootstrap.initialize(memoryTableStores(), store, new PostgresTableProjectionRepository(dataSource), new PostgresMetadataProjectionTransactions(dataSource), new PostgresMetadataSyncRepository(dataSource), factory);
         try {
-            SqlCompiler template = new SqlCompilerFactory(CoordinatorBootstrapConfig.withDefaults("scope-test", 0),
-                    metadata, null, null, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator(),
+            SqlCompiler template = new SqlCompilerFactory(metadata,
+                    new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator(),
                     null).buildSqlCompiler();
             assertThatThrownBy(() -> template.compileToResult("SELECT 1"))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("forSession");

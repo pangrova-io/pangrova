@@ -1830,6 +1830,12 @@ still bound delivery. These checks preserve the original expiry and revision.
 An OPEN conflict cannot be returned after the replay horizon. An explicit
 receipt-expired response remains subject to the recovery floor.
 
+The Coordinator uses MetaServer for SQL session state on every query host.
+Reusing the same owner and OPEN key with a different lifetime or different
+properties returns HTTP 409. Replaying the original OPEN after CLOSE returns
+the original revision zero and expiry, including after a Coordinator restart.
+The session remains closed, so reading its active head still returns HTTP 404.
+
 A new SQL session OPEN validates the tenant roster against the selected
 session heads and counts live sessions. Only the active-session limits of
 eight per principal and 128 per tenant yield `SQL_SESSION_ACTIVE_QUOTA`.

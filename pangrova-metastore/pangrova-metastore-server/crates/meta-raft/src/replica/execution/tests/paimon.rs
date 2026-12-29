@@ -161,7 +161,11 @@ pub(super) async fn exercise(
     let d = intent.declaration;
     let mut rows = vec![
         PaimonCell::Declaration(Box::new(d.clone())),
-        PaimonCell::Schema(Box::new(d.clone()), intent.schema_json),
+        PaimonCell::Schema(
+            Box::new(d.clone()),
+            intent.schema_json,
+            meta_protocol::managed::format::PaimonReferenceRevision::from_sequence(1).unwrap(),
+        ),
     ];
     rows.extend(
         NativeNameIndex::for_head(&d.identity(), ManagedFormat::Paimon)

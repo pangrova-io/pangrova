@@ -66,7 +66,6 @@ do not populate this attribute. The lookup uses the Ready Coordinator's
 mTLS connection. The dedicated AuthenticationIssuer channel
 performs the session operation under the remaining request budget.
 Missing Meta credentials or durable admission prerequisites prevent startup.
-Outside Meta mode the lifecycle endpoint is absent without its prerequisites.
 
 
 ### Meta mode
@@ -76,6 +75,9 @@ identity and the exact initial root route. MetaServer owns registration,
 discovery, execution grants and catalog deployment revisions. The server
 does not create an internal JDBC pool from the launch configuration.
 A missing endpoint or invalid identity stops startup before enrollment.
+Before a Coordinator can accept queries, it must have a MetaServer session
+authority, Worker discovery and a durable query journal. Query startup uses
+these services directly. It does not open a JDBC connection for a health check.
 
 ### Dedicated query service without JDBC
 
@@ -153,6 +155,12 @@ a write gate. Use `QUERY` for manual checks without timers. A standalone
 [schedule discovery and outcomes](../architecture/data-governance.md#maintenance-discovery-on-meta).
 
 ### Meta enrollment and readiness
+
+Coordinator readiness requires a live Ready lease, an active Worker and at
+least one serving catalog in the published Meta roster. The health endpoint
+reports `hasCatalogs` as a boolean. Pending updates, suspended catalogs and
+archived revisions do not count. The check uses the local projection without
+opening a database connection or requesting a remote catalog listing.
 
 On startup the Coordinator validates the configured initial root route, resolves
 its own `system/coordinator-registry/v1` scope and uses the dedicated

@@ -124,6 +124,7 @@ fn hash(r: &mut Cursor<'_>) -> Result<Hash, CodecError> {
 /// Proof for an SQL CREATE, signed over the final SDK pointer as well as the original execution.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IcebergCreatePermit {
+    pub generated: Option<Box<super::GeneratedColumns>>,
     pub owner: DdlExecutionOwner,
     pub acceptance_sha256: Hash,
     pub authorization_revision: u64,
@@ -134,14 +135,22 @@ impl IcebergCreatePermit {
         self.owner.append(out)?;
         digest(out, self.acceptance_sha256)?;
         out.extend(revision(self.authorization_revision)?.to_be_bytes());
+        if let Some(value) = &self.generated {
+            value.append(out)?;
+        }
         Ok(())
     }
 
-    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+    pub(super) fn read(r: &mut Cursor<'_>, generated: bool) -> Result<Self, CodecError> {
         Ok(Self {
             owner: DdlExecutionOwner::read(r)?,
             acceptance_sha256: hash(r)?,
             authorization_revision: r.u64()?,
+            generated: if generated {
+                Some(Box::new(super::GeneratedColumns::read(r)?))
+            } else {
+                None
+            },
         })
     }
 }

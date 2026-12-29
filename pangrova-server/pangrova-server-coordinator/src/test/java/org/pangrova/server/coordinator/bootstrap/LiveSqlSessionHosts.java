@@ -1,9 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import ch.qos.logback.classic.Level;
-import ch.qos.logback.classic.Logger;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.client.http.QueryExecution;
 import org.pangrova.client.http.authentication.ClientAuthentication;
@@ -14,110 +10,60 @@ import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
-import org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
-import org.pangrova.security.api.enums.TenantRole;
-import org.pangrova.security.api.enums.TenantStatus;
-import org.pangrova.security.api.tenant.ResourceQuota;
-import org.pangrova.security.api.tenant.Tenant;
-import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
-import org.pangrova.testing.testkit.ContainerTestBase;
-import org.pangrova.testing.testkit.postgres.MigratedPostgres;
-import org.postgresql.ds.PGSimpleDataSource;
-import org.slf4j.LoggerFactory;
+import org.pangrova.common.client.query.QueryOwnerEndpoint;
+import org.pangrova.common.client.query.SqlSessionRevisionResponse;
+import org.pangrova.server.coordinator.http.endpoint.LiveReceiptRecovery;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.file.Path;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
-/** Actual production Coordinator startup, OIDC tenant authority, HTTP and control-plane Arrow results. */
-class SqlSessionBootstrapIntegrationTest extends ContainerTestBase {
-    private static final String AUDIENCE = "sql-session-bootstrap-tests";
-    private static final String PRINCIPAL = "alice";
+/** Two independently enrolled Meta QUERY hosts sharing the original SQL session and journal authorities. */
+public final class LiveSqlSessionHosts {
+    private static final String AUDIENCE = "pangrova";
+    private static final String PRINCIPAL = "lake-owner";
     private static final String OPEN_KEY = "bootstrap-session-open";
     private static final String SET_KEY = "bootstrap-session-set";
     private static final String SET_SQL = "SET 'schema' = 'team''s_sales'";
     private static final String SET_VALUE = "team's_sales";
 
-    @TempDir Path temporary;
+    private LiveSqlSessionHosts() {}
 
-    @Test
-    void qualifiedBootstrapsExposeActualSqlSessionAndSetRecovery() throws Exception {
-        var jetty = (Logger) LoggerFactory.getLogger("org.eclipse.jetty");
-        Level prior = jetty.getLevel();
-        jetty.setLevel(Level.INFO);
-        try {
-            verify((PGSimpleDataSource) MigratedPostgres.create(), temporary);
-        } finally {
-            jetty.setLevel(prior);
-        }
-    }
+    private record Assignment(SqlSessionOpenRequest request, SqlSessionRevisionResponse opened,
+            SubmitQueryResponse accepted, SqlSessionRevisionResponse mutation, long commits, long starts) {}
 
-    static void verify(PGSimpleDataSource source, Path temporary) throws Exception {
-        SchemaMigrationRunner.migrate(source);
-        var tenant = new JdbcTenantStore(source);
-        String tenantId = "session-bootstrap-" + UUID.randomUUID();
-        var quota = new ResourceQuota(1L << 30, 16, 100, 60_000, 1L << 30, 100, 1L << 40, 1L << 40);
-        tenant.createTenant(new Tenant(tenantId, "Session bootstrap fixture", TenantStatus.ACTIVE, quota,
-                List.of(), List.of(), null, Map.of(), Instant.EPOCH, "test"));
-        tenant.addUserToTenant(tenantId, PRINCIPAL, TenantRole.MEMBER);
-        var jdbc = new CoordinatorBootstrapConfig.MetadataJdbcConfig(
-                source.getURL(), source.getUser(), source.getPassword());
-        String peerKey = UUID.randomUUID().toString() + UUID.randomUUID();
+    public static void verify(LiveMetaQueryHost.Configuration writer, LiveMetaQueryHost.Configuration router,
+            LiveQueryPeers.Calls calls, BiConsumer<QueryOwnerEndpoint, QueryOwnerEndpoint> check) throws Exception {
+        var workerKey = UUID.randomUUID().toString();
+        var receipts = new LiveReceiptRecovery(UUID.randomUUID().toString());
         try (var issuer = new SignedOidcIssuer()) {
-            var disabled = new CoordinatorBootstrap(configuration("without-state", issuer.uri(), jdbc, peerKey));
-            disabled.start();
-            try {
-                // Authorized normal client with no local durable statement ownership: route is absent.
-                var response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
-                                URI.create("http://127.0.0.1:" + disabled.getHttpPort() + "/v1/sql-sessions"))
-                        .timeout(Duration.ofSeconds(10)).header("Authorization", "Bearer " + issuer.token(AUDIENCE, true))
-                        .header("Content-Type", "application/json").header("Idempotency-Key", "disabled-open")
-                        .POST(HttpRequest.BodyPublishers.ofString("""
-                                {"properties":{"schema":"initial"},"lifetime_ms":300000}
-                                """)).build(), HttpResponse.BodyHandlers.ofString());
-                assertThat(response.statusCode()).isEqualTo(404);
-            } finally {
-                disabled.shutdown();
-            }
-
-            var first = new CoordinatorBootstrap(configuration("first-session", issuer.uri(), jdbc, peerKey),
-                    temporary.resolve("first"));
-            var second = new CoordinatorBootstrap(configuration("second-session", issuer.uri(), jdbc, peerKey),
-                    temporary.resolve("second"));
-            first.start();
-            try {
-                second.start();
-                try {
-                    exercise(first, second, issuer, source);
-                } finally {
-                    second.shutdown();
-                }
-            } finally {
-                first.shutdown();
-            }
+            LiveMetaQueryHost.withHost("query-ingress", router, receipts, 0, workerKey, List.of(),
+                    issuer, (second, ingressId, ingressIssuer) -> {
+                        var saved = LiveMetaQueryHost.withHost("query-owner", writer, receipts, 0, workerKey,
+                                List.of(), issuer, (first, ownerId, ownerIssuer) -> {
+                                    check.accept(first.queryOwnerEndpoint(first.getHttpPort()),
+                                            second.queryOwnerEndpoint(second.getHttpPort()));
+                                    return exercise(first, second, issuer, calls);
+                                });
+                        recover(second, issuer, calls, saved);
+                        return saved;
+                    });
         }
     }
 
-    private static void exercise(CoordinatorBootstrap first, CoordinatorBootstrap second,
-            SignedOidcIssuer issuer, PGSimpleDataSource source) throws Exception {
+    private static Assignment exercise(CoordinatorBootstrap first, CoordinatorBootstrap second,
+            SignedOidcIssuer issuer, LiveQueryPeers.Calls calls) throws Exception {
         var request = new SqlSessionOpenRequest(Map.of("catalog", "warehouse", "schema", "initial"), 300_000);
         SubmitQueryResponse accepted;
-        org.pangrova.common.client.query.SqlSessionRevisionResponse original;
-        org.pangrova.common.client.query.SqlSessionRevisionResponse mutation;
+        SqlSessionRevisionResponse original;
+        SqlSessionRevisionResponse mutation;
         try (var user = client(first, issuer); var other = client(second, issuer)) {
             var stateless = user.beginQuery(SET_SQL, Map.of()).awaitStatus(
                     QueryWaitTarget.TERMINAL, System.currentTimeMillis() + 15_000);
@@ -164,17 +110,29 @@ class SqlSessionBootstrapIntegrationTest extends ContainerTestBase {
                 assertThat(((Number) rows.value(1)).longValue()).isEqualTo(1);
                 assertThat(rows.next()).isFalse();
             }
-            var anchors = new JdbcExecutionAnchorStore(source);
-            await().atMost(Duration.ofSeconds(15)).until(() -> anchors.isQueryRetired(accepted.queryId()));
+            await().atMost(Duration.ofSeconds(15)).until(() ->
+                    first.getQueryManager().getStateMachine(accepted.queryId()).status().drained());
+            var commits = calls.admissions();
+            var starts = calls.statementStarts();
             mutation = other.getSqlSessionReceipt(original.sessionId(), UUID.fromString(accepted.queryId()));
             assertThat(mutation.revision()).isEqualTo(1);
             assertThat(mutation.properties()).containsEntry("schema", SET_VALUE);
             assertThat(other.getSqlSession(original.sessionId())).isEqualTo(mutation);
             assertThat(other.submitSessionQuery(SET_SQL, Map.of(), original.selection(), SET_KEY)).isEqualTo(accepted);
+            assertThatThrownBy(() -> other.submitSessionQuery(SET_SQL, Map.of(), original.selection(), "stale-set"))
+                    .isInstanceOfSatisfying(PangrovaClientException.class,
+                            failure -> assertThat(failure.errorCode()).isEqualTo("SESSION_REVISION_CONFLICT"));
+            assertThat(calls.admissions()).isEqualTo(commits);
+            assertThat(calls.statementStarts()).isEqualTo(starts);
+            return new Assignment(request, original, accepted, mutation, commits, starts);
         }
-        // Shut down the original real owner only after physical result drain; the second
-        // Coordinator serves a signed recovered terminal receipt without reissuing the SET.
-        first.shutdown();
+    }
+
+    private static void recover(CoordinatorBootstrap second, SignedOidcIssuer issuer,
+            LiveQueryPeers.Calls calls, Assignment saved) throws Exception {
+        var original = saved.opened();
+        var accepted = saved.accepted();
+        var mutation = saved.mutation();
         try (var other = client(second, issuer)) {
             var recovered = other.resumeQuery(accepted).awaitStatus(
                     QueryWaitTarget.TERMINAL, System.currentTimeMillis() + 15_000);
@@ -182,10 +140,22 @@ class SqlSessionBootstrapIntegrationTest extends ContainerTestBase {
             assertThat(recovered.state()).isEqualTo("FINISHED");
             assertThat(recovered.resultDisposition()).isEqualTo(ResultDisposition.UNAVAILABLE);
             assertThat(recovered.resultEndpoint()).isNull();
-            assertThat(other.submitSessionQuery(SET_SQL, Map.of(), original.selection(), SET_KEY)).isEqualTo(accepted);
+            // The original ticket recovers the terminal even though a new submission cannot bind a retired owner.
+            assertThatThrownBy(() -> other.submitSessionQuery(SET_SQL, Map.of(), original.selection(), SET_KEY))
+                    .isInstanceOfSatisfying(PangrovaClientException.class,
+                            failure -> assertThat(failure.errorCode()).isEqualTo("SESSION_UNAVAILABLE"));
+            assertThat(other.getSqlSession(original.sessionId())).isEqualTo(mutation);
             other.closeSqlSession(original.sessionId());
             assertThat(other.getSqlSessionReceipt(original.sessionId(), UUID.fromString(accepted.queryId())))
                     .isEqualTo(mutation);
+            assertThat(other.openSqlSession(saved.request(), OPEN_KEY)).isEqualTo(original);
+            assertThatThrownBy(() -> other.getSqlSession(original.sessionId()))
+                    .isInstanceOfSatisfying(PangrovaClientException.class,
+                            failure -> assertThat(failure.errorCode()).isEqualTo("SESSION_UNAVAILABLE"));
+            assertThat(calls.admissions()).isEqualTo(saved.commits());
+            assertThat(calls.statementStarts()).isEqualTo(saved.starts());
+            assertThat(second.getQueryManager().getStateMachine(accepted.queryId())).isNull();
+            System.out.println("PASS Meta SQL sessions quota, SET validation, Flight drain and original owner recovery");
         }
     }
 
@@ -200,22 +170,6 @@ class SqlSessionBootstrapIntegrationTest extends ContainerTestBase {
     private static PangrovaRestClient client(CoordinatorBootstrap coordinator, SignedOidcIssuer issuer)
             throws Exception {
         return PangrovaRestClient.builder().coordinatorHost("127.0.0.1").coordinatorPort(coordinator.getHttpPort())
-                .authentication(ClientAuthentication.bearer(issuer.token(AUDIENCE, true))).build();
-    }
-
-    private static CoordinatorBootstrapConfig configuration(String label, String issuer,
-            CoordinatorBootstrapConfig.MetadataJdbcConfig jdbc, String peerKey) {
-        var core = new CoordinatorBootstrapConfig.CoreConfig(label + "-" + UUID.randomUUID(), 0,
-                CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS, CoordinatorDeploymentRole.QUERY, "127.0.0.1");
-        var base = CoordinatorBootstrapConfig.FeatureFlags.allDisabled();
-        var flags = new CoordinatorBootstrapConfig.FeatureFlags(false, true, true, false, false,
-                false, true, false, false, false, false, false, false,
-                base.shuffleMode(), List.of(), base.shuffleProvider(), Map.of());
-        var security = new CoordinatorBootstrapConfig.SecurityConfig(
-                java.util.Optional.of(CoordinatorAuthenticatorFactories.select("OAUTH2")),
-                "sql-session-bootstrap-internal-secret", Map.of("issuerUri", issuer, "audience", AUDIENCE), peerKey);
-        return new CoordinatorBootstrapConfig(core, flags, CoordinatorBootstrapConfig.QueryConfig.defaults(),
-                CoordinatorBootstrapConfig.TransportConfig.defaults(),
-                CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), jdbc, security, null);
+                .authentication(ClientAuthentication.bearer(issuer.token(AUDIENCE, true, PRINCIPAL))).build();
     }
 }

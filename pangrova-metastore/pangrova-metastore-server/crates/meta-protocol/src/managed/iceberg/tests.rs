@@ -11,6 +11,7 @@ fn properties() -> Vec<(String, String)> {
 
 fn binding() -> ManagedIcebergTable {
     ManagedIcebergTable {
+        generated: None,
         column_tags: Default::default(),
         tenant: "tenant-a".into(),
         catalog: "lake".into(),
@@ -44,6 +45,7 @@ fn managed_iceberg_table_roundtrip_keeps_only_small_pointer_fields() {
 #[test]
 fn managed_iceberg_cancel_requires_new_location_and_nonzero_uuid() {
     let mut table = ManagedIcebergTable {
+        generated: None,
         column_tags: Default::default(),
         tenant: "tenant-a".into(),
         catalog: "lake".into(),
@@ -838,6 +840,7 @@ fn original_iceberg_create_binds_the_statement_and_the_exact_sdk_pointer() {
         unreachable!()
     };
     *permit = Some(Box::new(IcebergCreatePermit {
+        generated: None,
         owner: DdlExecutionOwner {
             execution_id: "run".into(),
             owner_id: "coordinator".into(),
@@ -873,4 +876,62 @@ fn original_iceberg_create_binds_the_statement_and_the_exact_sdk_pointer() {
         meta_common::hex::encode_lower(&expected),
         "cfe48ef47d587a1d828e63ca8ff932e1dc8dbfe30805901d363f5b055c98f395"
     );
+}
+
+#[test]
+fn generated_create_binds_the_declaration_model_incarnation_and_revision() {
+    use crate::source::publication::DdlExecutionOwner;
+    let (mut intent, outcome) = catalog_case(4);
+    let ManagedIcebergCatalogAction::CreateTable { permit, .. } = &mut intent.action else {
+        unreachable!()
+    };
+    *permit = Some(Box::new(IcebergCreatePermit {
+        generated: Some(Box::new(GeneratedColumns {
+            declaration: [8; 32],
+            models: vec![ModelBinding {
+                name: "vec".into(),
+                incarnation: [6; 16],
+                version: 4,
+                dimension: 384,
+                digest: [9; 32],
+            }],
+        })),
+        owner: DdlExecutionOwner {
+            execution_id: "run".into(),
+            owner_id: "coordinator".into(),
+            owner_incarnation: "process".into(),
+            fence: 3,
+            coordinator_certificate_sha256: [3; 32],
+            coordinator_enrollment_revision: 1,
+        },
+        acceptance_sha256: [4; 32],
+        authorization_revision: 5,
+    }));
+    let original = intent.create_statement_sha256().unwrap();
+    assert_eq!(
+        meta_common::hex::encode_lower(&original),
+        "05c427196f5c365b55c809588f43d4ce6864a37b05eaeb406b15ec0cc9218f0e"
+    );
+    assert!(intent.matches_outcome(&outcome));
+    let request = SourceIntent::ManagedIcebergCatalog(intent.clone());
+    let mut bytes = request.encode_body().unwrap();
+    assert_eq!(
+        SourceIntent::decode_body(request.discriminator(), &bytes).unwrap(),
+        request
+    );
+    bytes.pop();
+    assert!(SourceIntent::decode_body(request.discriminator(), &bytes).is_err());
+    let change = |intent: &mut ManagedIcebergCatalogIntent, f: fn(&mut GeneratedColumns)| {
+        let ManagedIcebergCatalogAction::CreateTable {
+            permit: Some(p), ..
+        } = &mut intent.action
+        else {
+            unreachable!()
+        };
+        f(p.generated.as_mut().unwrap());
+    };
+    change(&mut intent, |g| g.models[0].incarnation = [5; 16]);
+    assert_ne!(intent.create_statement_sha256().unwrap(), original);
+    change(&mut intent, |g| g.models.push(g.models[0].clone()));
+    assert!(intent.create_statement_sha256().is_err());
 }

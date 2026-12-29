@@ -206,9 +206,15 @@ impl Transition<'_> {
             return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
         }
         let d = &intent.declaration;
+        // Issue exactly once, after replay selection. The sequence and schema are in the same apply batch.
+        let (domain, reference) = self
+            .format_domain
+            .issue_paimon_reference()
+            .map_err(|_| PlanError::Rejected(SourceAuthorityRejection::Capacity))?;
+        self.format_domain = domain;
         let mut cells = vec![
             PaimonCell::Declaration(Box::new(d.clone())),
-            PaimonCell::Schema(Box::new(d.clone()), intent.schema_json.clone()),
+            PaimonCell::Schema(Box::new(d.clone()), intent.schema_json.clone(), reference),
         ];
         let indexes =
             NativeNameIndex::for_head(&d.identity(), ManagedFormat::Paimon).map_err(err)?;

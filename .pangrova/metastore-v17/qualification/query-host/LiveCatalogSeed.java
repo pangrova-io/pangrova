@@ -43,7 +43,73 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Publish a first revision with the real SDK before a separately enrolled SQL process alters it. */
 record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQualityTable> warehouse,
         Optional<Schedule> schedule, boolean columnTags, QualityWrite write,
-        Optional<VersionedTestBucket> paimon) implements LiveQueryHostScenario.CatalogSeed {
+        Optional<VersionedTestBucket> paimon, Optional<StreamCase> stream) implements LiveQueryHostScenario.CatalogSeed {
+    static final class StreamCase {
+        final org.pangrova.server.coordinator.bootstrap.LiveStreamCheckpoint source;
+        private CoordinatorMembershipSession member;
+        private ExecutionOwnerClient leaders;
+        private SourceCoordinatorActor actor;
+        private StreamDefinitionClient definitions;
+
+        StreamCase(org.pangrova.server.coordinator.bootstrap.LiveStreamCheckpoint source) {
+            this.source = source;
+        }
+
+        void attach(CoordinatorMembershipSession session, ExecutionOwnerClient owners,
+                SourceCatalogIntentCodec.DdlOwner owner, StreamDefinitionClient client) {
+            var identity = session.expectedPrivatePeerFence().getIdentity();
+            actor = new SourceCoordinatorActor(HEX.parseHex(owner.coordinatorCertificate()), owner.enrollmentRevision(),
+                    identity.getCoordinatorId(), identity.getIncarnation());
+            member = session;
+            leaders = owners;
+            definitions = client;
+        }
+
+        void freeze() throws Exception {
+            var fence = member.expectedPrivatePeerFence();
+            var end = MetaCallDeadline.absoluteAfter(LIMIT);
+            var leadership = leaders.begin(LiveMaintenanceTerm.acquisition("streams"), end).submit();
+            assertTrue(leadership.hasReceipt(), leadership::toString);
+            var term = leadership.getReceipt().getLeadership();
+            assertEquals(fence, term.getHolder());
+            var guard = MetaCallDeadline.start(end, LIMIT);
+            var client = definitions.checkpoints();
+            var page = client.discover(fence, term.getEpoch(), Optional.empty(), end, guard);
+            assertEquals(1, page.rows().size());
+            var row = page.rows().get(0);
+            assertEquals("order_changes", row.name());
+            var selected = definitions.read(row.scope(), Optional.of(row.name()), page.expiresAt(), guard);
+            assertEquals(1, selected.size());
+            var definition = selected.get(0);
+            assertEquals(row.checkpoint(), definition.checkpoint());
+            assertEquals(row.epoch(), definition.epoch());
+            assertTrue(definition.enrollment().isEmpty() && definition.progress().isEmpty());
+            var observation = source.observe(row, definition, guard);
+            var exact = new StreamCheckpointClient.Selection(row.scope(), definition, observation, actor, fence,
+                    term.getEpoch());
+            var saved = client.freeze(exact, page.expiresAt(), guard);
+            assertTrue(saved instanceof StreamCheckpointClient.Confirmed, saved::toString);
+            assertEquals(saved, client.freeze(exact, page.expiresAt(), guard));
+            var changed = observation.toBuilder().setIncarnation("replacement").build();
+            var conflict = client.freeze(new StreamCheckpointClient.Selection(row.scope(), definition, changed,
+                    actor, fence, term.getEpoch()), page.expiresAt(), guard);
+            assertTrue(conflict instanceof StreamCheckpointClient.Refused, conflict::toString);
+            assertTrue(leaders.begin(LiveMaintenanceTerm.release("streams-end", term), end)
+                    .submit().getReceipt().getLeadership().getReleased());
+            org.junit.jupiter.api.Assertions.assertThrows(IOException.class,
+                    () -> client.discover(fence, term.getEpoch(), Optional.empty(), end, guard));
+            member.beginDrain(end);
+            assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, member.retire(end).getLifecycle());
+            System.out.println("PASS Kafka enrollment, duplicate, source replacement refusal and retired term");
+        }
+    }
+
+    @Override
+    public List<SourceBootstrapCodec.Row> initialRows() throws IOException {
+        return LiveMetaQueryHost.GENERATED_CREATE ? LiveEmbeddingGrants.signedRows()
+                : LiveQueryHostScenario.CatalogSeed.super.initialRows();
+    }
+
     private static final long ORDERS_HEAD = 2;
     private static final String QUERY = "catalog-create";
     private static final Duration LIMIT = Duration.ofSeconds(10);
@@ -197,8 +263,24 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         } else if (warehouse.isPresent() && !LiveMetaQueryHost.ICEBERG_CREATE) {
             createQualityTable(coordinator.managedIcebergCatalogAuthority(source));
         }
-        session.beginDrain(end);
-        assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, session.retire(end).getLifecycle());
+        if (stream.isPresent()) {
+            // The seed installed an empty baseline. The maintenance term requires the published catalog.
+            var interval = session.readCatalogInvalidation(262_144, end);
+            assertEquals(1, interval.records().size());
+            assertEquals(1, interval.affectedCatalogs().size());
+            var installed = CatalogCellVerifier.verify(interval.affectedCatalogs().get(0));
+            assertEquals(original.name(), installed.name());
+            assertEquals(original.incarnationId(), installed.incarnation());
+            assertEquals(1, installed.descriptorRevision());
+            assertEquals(location.baseKey() + "/" + path, installed.config().revision().objectKey());
+            assertArrayEquals(bytes, bucket.readExact(installed.config().revision(), LIMIT));
+            session.confirmCatalogConfigPolicy(interval, session.readCatalogConfigPolicy(interval));
+            assertEquals(ready.getFence(), session.commitInvalidation(interval, end).getFence());
+            stream.get().attach(session, owners, owner, coordinator.streamDefinitions(source));
+        } else {
+            session.beginDrain(end);
+            assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, session.retire(end).getLifecycle());
+        }
         System.out.println("PASS initial catalog revision published through authenticated SDK and MinIO");
     }
 
@@ -302,6 +384,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             }
         }
         reader.markReady(baseline, end);
+        if (stream.isPresent()) stream.get().source.verifyRestored(coordinator.streamDefinitions(source));
         if (write.enabled()) {
             verifyPublication(coordinator.managedIcebergCatalogAuthority(source));
             reader.beginDrain(end);
@@ -319,7 +402,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
     }
 
     private void verifyInitialHead(ManagedIcebergCatalogAuthorityClient client) throws IOException {
-        var table = warehouse.orElseThrow().reopenCreate();
+        var table = warehouse.orElseThrow().reopenCreate(LiveMetaQueryHost.GENERATED_CREATE);
         var expected = new ManagedIcebergCatalogAuthorityClient.Table("sales", "orders", table.uuid(),
                 table.location(), table.metadataFileLocation(), null, table.formatVersion(), 1);
         var end = MetaCallDeadline.absoluteAfter(LIMIT);

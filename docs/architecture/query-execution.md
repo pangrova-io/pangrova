@@ -470,8 +470,10 @@ resolves current authenticated tenant membership, reads that exact active
 revision, and freezes the effective properties (stored defaults overridden by
 the qualified per-request values) before dispatch. The durable query acceptance
 fingerprint includes the resolved tenant, session ID and revision. The existing
-query journal retains only the qualified effective defaults and identity;
-matching retained acceptance replays without rereading a stale session. Subsequent
+query journal retains only the qualified effective defaults and identity.
+A matching retained acceptance can replay without rereading a stale
+session while the original Coordinator remains Ready. After it retires,
+the signed receipt can recover the drained terminal state. Subsequent
 `SET` or close does not affect an already admitted read. The current allowed
 properties are `catalog`, `schema`, `timezone`, and `locale`. Generic or
 authority-bearing request properties are not persisted. `SET` is a distinct
@@ -484,8 +486,9 @@ MetaServer checks issuer enrollment and tenant membership when applying a
 command. The tenant roster limits active sessions. An exact replay does not
 open another session. Source record and receipt storage have separate limits.
 
-Local integration executes real HTTP and Coordinator Arrow Flight SET results
-with two signed, authenticated Coordinators and durable execution retirement.
+The two-host integration scenario exercises HTTP and Arrow Flight SET
+results with independently enrolled Coordinators. The second host checks
+that recovering the signed terminal does not reserve or commit another SET.
 Stateless SET retains its original explicit unsupported response. Physical
 receipt compaction, independent-host/crash behavior and Native data execution
 with selected sessions remain release qualification work.
