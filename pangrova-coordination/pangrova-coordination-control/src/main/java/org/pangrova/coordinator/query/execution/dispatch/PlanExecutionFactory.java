@@ -180,7 +180,9 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         var logical = SessionTableNames.resolveTableRef(statement.name().parts(), session);
         var insert = prepareRefresh.apply(statement, ctx);
         if (admission.acceptedQuery().orElseThrow(PlanExecutionFactory::deniedRefresh) != original
-                || !owner.equals(state.journalGrant()) || state.terminalStateReady().isDone()) throw deniedRefresh();
+                || !owner.equals(state.journalGrant()) || state.terminalStateReady().isDone()) {
+            throw deniedRefresh();
+        }
         requireRefreshTarget(ctx.queryId(), logical.catalog(), insert);
         // executeDml borrows the exact confirmed seed from the original admitted statement via managed.metadata.
         return DAGCompletionEvaluator.awaitResult(executeDml(insert, ctx), ctx.queryId(), () -> { });
@@ -189,7 +191,9 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
     static void requireRefreshTarget(String execution, String catalog, InsertSelectStatement insert) {
         if (insert == null || insert.overwrite() || insert.columns().isPresent()
                 || !insert.tableName().parts().equals(List.of(catalog, InternalNamespace.SCHEMA_NAME,
-                        MaterializationTaskContract.candidate(execution)))) throw deniedRefresh();
+                        MaterializationTaskContract.candidate(execution)))) {
+            throw deniedRefresh();
+        }
     }
 
     private static SecurityException deniedRefresh() {

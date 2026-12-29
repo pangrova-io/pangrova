@@ -216,7 +216,7 @@ message SourceAuthorityMutationRequest {
   bytes operation_id = 2;
   AnchorInstant absolute_deadline = 3;
   bytes intent_sha256 = 4;
-  reserved 5 to 9;
+  reserved 5 to 9, 28, 43;
   oneof action {
     IntentEnvelope accept = 10;
     IntentEnvelope revoke = 11;
@@ -547,7 +547,7 @@ message SourceAuthorityMutationReceipt {
   bytes intent_sha256 = 2;
   AnchorInstant original_deadline = 3;
   optional uint64 applied_revision = 4;
-  reserved 5 to 9;
+  reserved 5 to 9, 31, 46;
   oneof outcome {
     SourceAcceptedOutcome accepted = 10;
     SourceRevokedInsertOutcome revoked_insert = 11;

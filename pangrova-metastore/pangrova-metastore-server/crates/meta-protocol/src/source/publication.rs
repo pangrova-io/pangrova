@@ -1940,7 +1940,9 @@ impl SourceIntent {
             (Self::StreamCheckpoint(i), SourceOutcome::StreamCheckpoint(o)) => {
                 i.operation_id()? == *o
             }
-            (Self::MaterializationSeed(i), SourceOutcome::Materialization(o)) => i.matches_outcome(o),
+            (Self::MaterializationSeed(i), SourceOutcome::Materialization(o)) => {
+                i.matches_outcome(o)
+            }
             (Self::MaterializationRefresh(i), SourceOutcome::MaterializationRefresh(o)) => {
                 i.operation_id()? == *o
             }

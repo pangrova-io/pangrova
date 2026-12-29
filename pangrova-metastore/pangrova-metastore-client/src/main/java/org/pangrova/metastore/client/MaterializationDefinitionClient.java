@@ -204,9 +204,13 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
 
         byte[] seedBody() {
             Seed seed;
-            if (operation instanceof Seed planned) seed = planned;
-            else if (operation instanceof Refresh refresh) seed = refresh.seed();
-            else throw invalid(INVALID);
+            if (operation instanceof Seed planned) {
+                seed = planned;
+            } else if (operation instanceof Refresh refresh) {
+                seed = refresh.seed();
+            } else {
+                throw invalid(INVALID);
+            }
             return SourceCatalogIntentCodec.encode(out -> {
                 writeBase(out, seed);
                 out.write(ImmutableRootRefCodec.encodeTarget(seed.destination(), MAX_BYTES));

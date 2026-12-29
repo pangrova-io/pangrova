@@ -8,7 +8,11 @@ fn claim_key(g: u64, kind: u8, physical: Vec<u8>) -> Result<Vec<u8>, CodecError>
     // generation inside the physical identity used for the reverse lookup.
     let generation = generation_prefix(g)?;
     let mut key = prefix(g, kind)?;
-    key.extend(physical.strip_prefix(generation.as_slice()).ok_or(CodecError::Inconsistent)?);
+    key.extend(
+        physical
+            .strip_prefix(generation.as_slice())
+            .ok_or(CodecError::Inconsistent)?,
+    );
     Ok(key)
 }
 
@@ -22,16 +26,28 @@ pub fn seed_uuid_key(g: u64, table_uuid: &[u8; 16]) -> Result<Vec<u8>, CodecErro
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SeedClaim {
-    Root { location: String, execution_id: String },
-    Uuid { table_uuid: [u8; 16], execution_id: String },
+    Root {
+        location: String,
+        execution_id: String,
+    },
+    Uuid {
+        table_uuid: [u8; 16],
+        execution_id: String,
+    },
 }
 
 impl Seed {
     pub fn claims(&self) -> [SeedClaim; 2] {
         let execution = &self.request.owner.execution_id;
         [
-            SeedClaim::Root { location: self.prepared.location.clone(), execution_id: execution.clone() },
-            SeedClaim::Uuid { table_uuid: self.prepared.table_uuid, execution_id: execution.clone() },
+            SeedClaim::Root {
+                location: self.prepared.location.clone(),
+                execution_id: execution.clone(),
+            },
+            SeedClaim::Uuid {
+                table_uuid: self.prepared.table_uuid,
+                execution_id: execution.clone(),
+            },
         ]
     }
 }
@@ -65,14 +81,19 @@ impl SeedClaim {
     }
     pub(super) fn read(tag: u8, r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let execution = |r: &mut Cursor<'_>| {
-            String::from_utf8(read_frame(r, crate::command::MAX_TEXT_BYTES)?).map_err(|_| CodecError::Utf8)
+            String::from_utf8(read_frame(r, crate::command::MAX_TEXT_BYTES)?)
+                .map_err(|_| CodecError::Utf8)
         };
         match tag {
             SEED_ROOT => Ok(Self::Root {
-                location: String::from_utf8(read_frame(r, MAX_LOCATION_BYTES)?).map_err(|_| CodecError::Utf8)?,
+                location: String::from_utf8(read_frame(r, MAX_LOCATION_BYTES)?)
+                    .map_err(|_| CodecError::Utf8)?,
                 execution_id: execution(r)?,
             }),
-            SEED_UUID => Ok(Self::Uuid { table_uuid: id(r)?, execution_id: execution(r)? }),
+            SEED_UUID => Ok(Self::Uuid {
+                table_uuid: id(r)?,
+                execution_id: execution(r)?,
+            }),
             _ => Err(CodecError::Kind),
         }
     }

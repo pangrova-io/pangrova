@@ -228,11 +228,13 @@ final class MetaMaterializationSession {
         var source = source(query);
         var catalog = access.catalog(logical.catalog()).orElseThrow(MetaMaterializationSession::denied);
         if (!source.source().equals(row.sources().get(0)) || !logical.catalog().equals(source.source().name().catalog())
-                || !catalog.incarnationId().equals(row.catalogIncarnation()) || catalog.revision() != row.catalogRevision()
+                || !catalog.incarnationId().equals(row.catalogIncarnation())
+                || catalog.revision() != row.catalogRevision()
                 || !catalog.incarnationId().equals(source.source().catalogIncarnation())) throw denied();
         config.projection().requireCurrent(scope.tenant(), List.of(catalog));
         var descriptor = config.projection().getCatalogDescriptor(catalog.name()).filter(catalog::matches)
-                .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow(MetaMaterializationSession::denied);
+                .filter(MetaCatalogDeploymentProjection::managedIceberg)
+                .orElseThrow(MetaMaterializationSession::denied);
         var table = MaterializationTaskContract.candidate(context.queryId());
         var root = MetaRefreshStorage.root(descriptor.properties(), scope.tenant(), context.queryId());
         var input = source.declaration();
@@ -248,13 +250,15 @@ final class MetaMaterializationSession {
             var intent = storage.write(descriptor.properties(), draft, object -> attest(id,
                     Math.incrementExact(row.epoch()), new Seed(row.digest(), List.of(source.head()), prepared,
                             object.target(), object.digest())));
-            CoordinatorMetaSqlSessionAdmission.attestMaterialization(context.session().sqlSessionAdmission().orElseThrow(),
-                    access.runtime(), intent, deadline, access.workflow());
+            CoordinatorMetaSqlSessionAdmission.attestMaterialization(
+                    context.session().sqlSessionAdmission().orElseThrow(), access.runtime(), intent, deadline,
+                    access.workflow());
         } catch (IOException failed) {
             throw failure(failed);
         }
         requireCurrent();
-        return new InsertSelectStatement(new Identifier(List.of(logical.catalog(), InternalNamespace.SCHEMA_NAME, table)),
+        return new InsertSelectStatement(
+                new Identifier(List.of(logical.catalog(), InternalNamespace.SCHEMA_NAME, table)),
                 Optional.empty(), false, new SetQuery(List.of(query)));
     }
 

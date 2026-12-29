@@ -72,7 +72,12 @@ impl Request {
 
 fn prepared_key(g: u64, row: &ManagedIcebergTable) -> Result<Vec<u8>, CodecError> {
     crate::managed::iceberg::table_key(
-        g, &row.tenant, &row.catalog, &row.catalog_incarnation, &row.namespace, &row.table,
+        g,
+        &row.tenant,
+        &row.catalog,
+        &row.catalog_incarnation,
+        &row.namespace,
+        &row.table,
     )
 }
 
@@ -164,8 +169,15 @@ impl Refresh {
     }
 
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        append_prepared(p, &self.request, &self.definition_sha256, &self.source_heads,
-            &self.prepared, self.metadata.provider, &self.metadata.object_key)?;
+        append_prepared(
+            p,
+            &self.request,
+            &self.definition_sha256,
+            &self.source_heads,
+            &self.prepared,
+            self.metadata.provider,
+            &self.metadata.object_key,
+        )?;
         self.metadata.append(p, MAX_BODY)
     }
 
@@ -200,15 +212,17 @@ impl Refresh {
 /// The private generation and the final refresh must commit exactly the same
 /// request, source vector and physical target, up to the assigned object version.
 pub(super) fn append_prepared(
-    p: &mut Vec<u8>, request: &Request, definition: &Hash, heads: &[u64],
-    row: &ManagedIcebergTable, provider: crate::object::ObjectProvider, key: &str,
+    p: &mut Vec<u8>,
+    request: &Request,
+    definition: &Hash,
+    heads: &[u64],
+    row: &ManagedIcebergTable,
+    provider: crate::object::ObjectProvider,
+    key: &str,
 ) -> Result<(), CodecError> {
     request.append(p)?;
     let id = &request.identity;
-    if request.epoch == 0
-        || id.sources.len() != heads.len()
-        || request.generation() == [0; 16]
-    {
+    if request.epoch == 0 || id.sources.len() != heads.len() || request.generation() == [0; 16] {
         return Err(CodecError::Inconsistent);
     }
     require_hash(definition)?;
@@ -232,8 +246,11 @@ pub(super) fn append_prepared(
         || id.sources.iter().any(|s| s.table_uuid == row.table_uuid)
         || !owns_metadata(row, &row.metadata_location)
         || provider != crate::object::ObjectProvider::S3
-        || !row.metadata_location.split_once("://")
-            .and_then(|(_, path)| path.split_once('/')).is_some_and(|(_, path)| path == key)
+        || !row
+            .metadata_location
+            .split_once("://")
+            .and_then(|(_, path)| path.split_once('/'))
+            .is_some_and(|(_, path)| path == key)
     {
         return Err(CodecError::Inconsistent);
     }

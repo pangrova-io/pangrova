@@ -25,8 +25,13 @@ pub struct Seed {
 impl Seed {
     fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         refresh::append_prepared(
-            p, &self.request, &self.definition_sha256, &self.source_heads,
-            &self.prepared, self.target.provider, &self.target.object_key,
+            p,
+            &self.request,
+            &self.definition_sha256,
+            &self.source_heads,
+            &self.prepared,
+            self.target.provider,
+            &self.target.object_key,
         )?;
         require_hash(&self.target.scope_sha256)?;
         require_hash(&self.target.content_sha256)?;
@@ -37,9 +42,12 @@ impl Seed {
         let request = Request::read(r)?;
         let definition_sha256 = hash(r)?;
         let source_heads = (0..request.identity.sources.len())
-            .map(|_| r.u64()).collect::<Result<_, _>>()?;
+            .map(|_| r.u64())
+            .collect::<Result<_, _>>()?;
         Ok(Self {
-            request, definition_sha256, source_heads,
+            request,
+            definition_sha256,
+            source_heads,
             prepared: Box::new(ManagedIcebergTable::read(r)?),
             target: ImmutableObjectTarget::read(r, MAX_BODY)?,
         })
@@ -59,8 +67,12 @@ impl Seed {
         if !(1..=4).contains(&tag) {
             return Err(CodecError::Kind);
         }
-        Ok(Sha256::new().chain_update(b"PANGROVA-META-MATERIALIZATION-SEED-OP-V17\0")
-            .chain_update(self.statement_sha256()?).chain_update([tag]).finalize().to_vec())
+        Ok(Sha256::new()
+            .chain_update(b"PANGROVA-META-MATERIALIZATION-SEED-OP-V17\0")
+            .chain_update(self.statement_sha256()?)
+            .chain_update([tag])
+            .finalize()
+            .to_vec())
     }
 }
 
@@ -94,7 +106,9 @@ impl SeedIntent {
         p.push(self.number());
         if let Some(proof) = self.action.proof() {
             require_hash(&proof.start_sha256)?;
-            self.seed.target.require_matches(&proof.revision, MAX_BODY)?;
+            self.seed
+                .target
+                .require_matches(&proof.revision, MAX_BODY)?;
             p.extend(proof.start_sha256);
             proof.revision.append(p, MAX_BODY)?;
         }
@@ -110,7 +124,11 @@ impl SeedIntent {
                     start_sha256: hash(r)?,
                     revision: ImmutableObjectRef::read(r, MAX_BODY)?,
                 };
-                if tag == 3 { OriginalAction::Ack(proof) } else { OriginalAction::Verify(proof) }
+                if tag == 3 {
+                    OriginalAction::Ack(proof)
+                } else {
+                    OriginalAction::Verify(proof)
+                }
             }
             _ => return Err(CodecError::Kind),
         };
@@ -125,14 +143,18 @@ impl SeedIntent {
             && match &self.action {
                 OriginalAction::Reserve => outcome.start.is_none(),
                 OriginalAction::Start => outcome.start.is_some_and(|h| h != [0; 32]),
-                OriginalAction::Ack(p) | OriginalAction::Verify(p) => outcome.start == Some(p.start_sha256),
+                OriginalAction::Ack(p) | OriginalAction::Verify(p) => {
+                    outcome.start == Some(p.start_sha256)
+                }
                 OriginalAction::Commit(_) => false,
             }
     }
 }
 
 pub fn seed_key(g: u64, execution_id: &str) -> Result<Vec<u8>, CodecError> {
-    if crate::state::execution_owner_scope(execution_id)? != crate::root::directory::EXECUTION_OWNER_SCOPE {
+    if crate::state::execution_owner_scope(execution_id)?
+        != crate::root::directory::EXECUTION_OWNER_SCOPE
+    {
         return Err(CodecError::Inconsistent);
     }
     let mut key = prefix(g, SEED)?;
@@ -149,9 +171,19 @@ pub struct SeedSlot {
 }
 
 impl SeedSlot {
-    pub fn advance(&mut self, act: &OriginalAction, digest: Hash, cut: PersistedLogId) -> Result<(), CodecError> {
+    pub fn advance(
+        &mut self,
+        act: &OriginalAction,
+        digest: Hash,
+        cut: PersistedLogId,
+    ) -> Result<(), CodecError> {
         let (phase, cuts) = self.phase.advance_original(
-            self.cuts, act, digest, cut, &self.seed.target, MAX_BODY,
+            self.cuts,
+            act,
+            digest,
+            cut,
+            &self.seed.target,
+            MAX_BODY,
         )?;
         cuts.require_reservation(self.reserved, cut)?;
         self.phase = phase;
@@ -168,8 +200,12 @@ impl SeedSlot {
         self.reserved.append_payload(p);
         self.phase.append(p, &self.seed.target, MAX_BODY)?;
         self.cuts.append(self.phase.chronology(), p)?;
-        let latest = self.cuts.verified_cut().or(self.cuts.ack_cut())
-            .or(self.cuts.start_cut()).unwrap_or(self.reserved);
+        let latest = self
+            .cuts
+            .verified_cut()
+            .or(self.cuts.ack_cut())
+            .or(self.cuts.start_cut())
+            .unwrap_or(self.reserved);
         if latest.index > revision {
             return Err(CodecError::Inconsistent);
         }
@@ -180,6 +216,11 @@ impl SeedSlot {
         let reserved = PersistedLogId::read_payload(r)?;
         let phase = FrameTransferPhase::read(r, MAX_BODY)?;
         let cuts = OriginalTransferCuts::read(phase.chronology(), r)?;
-        Ok(Self { seed, reserved, phase, cuts })
+        Ok(Self {
+            seed,
+            reserved,
+            phase,
+            cuts,
+        })
     }
 }
