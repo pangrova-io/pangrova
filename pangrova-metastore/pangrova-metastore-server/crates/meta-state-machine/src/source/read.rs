@@ -12,6 +12,7 @@ pub use result::read_quality_result;
 mod schedule;
 pub use quality::{read_quality_rules, read_write_quality_rules};
 pub use schedule::read_scheduled_quality_rules;
+pub(super) use schedule::stream_term;
 pub(super) mod semantic;
 pub use semantic::read_semantic_view;
 

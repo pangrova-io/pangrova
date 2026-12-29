@@ -109,10 +109,10 @@ record MetaPaimonTables(CoordinatorMetaCatalogAuthority authority, MetaCatalogDe
             return a.isBefore(b) ? a : b;
         }
 
-        PaimonCatalogClient.Schema read(boolean forAlter, Instant deadline) {
+        PaimonCatalogClient.Schema read(PaimonCatalogClient.SchemaPurpose purpose, Instant deadline) {
             var row = access.runtime().paimonCatalog().read(access.tenant(), actor, target.catalog(),
                     descriptor.incarnationId(), descriptor.revision(), target.schema(), target.table(),
-                    forAlter, deadline, access.workflow());
+                    purpose, deadline, access.workflow());
             if (!row.tenant().equals(access.tenant()) || !row.actor().equals(actor)
                     || !row.catalog().equals(target.catalog()) || !row.schema().equals(target.schema())
                     || !row.table().equals(target.table()) || !row.incarnation().equals(descriptor.incarnationId())

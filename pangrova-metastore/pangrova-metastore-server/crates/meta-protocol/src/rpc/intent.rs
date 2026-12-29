@@ -61,6 +61,7 @@ impl TryFrom<source_authority_mutation_request::Action> for SourceIntent {
             Action::SecurityAudit(v) => (Kind::SecurityAudit, v),
             Action::Index(v) => (Kind::Index, v),
             Action::Embedding(v) => (Kind::Embedding, v),
+            Action::StreamCheckpoint(v) => (Kind::StreamCheckpoint, v),
             Action::Stream(v) => (Kind::Stream, v),
             Action::Cdc(v) => (Kind::Cdc, v),
             Action::PaimonAddColumn(v) => (Kind::PaimonAddColumn, v),

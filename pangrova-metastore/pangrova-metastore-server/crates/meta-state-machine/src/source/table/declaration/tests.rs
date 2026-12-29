@@ -8,6 +8,7 @@ use meta_protocol::{
     storage::{PersistedLogId, PersistedMembership, PersistedStoredMembership},
 };
 use meta_storage::{AtomicBatch, CommitOutcome, Family, ReadView};
+use PaimonSchemaPurpose::{Alter, Append, Describe};
 
 fn put(batch: &mut AtomicBatch, cell: SourceCell, revision: u64) {
     batch
@@ -22,7 +23,7 @@ fn put(batch: &mut AtomicBatch, cell: SourceCell, revision: u64) {
 fn read(
     view: &ReadView<'_>,
     catalog: &CatalogDescriptor,
-    for_alter: bool,
+    purpose: PaimonSchemaPurpose,
     records: usize,
 ) -> io::Result<Option<ManagedPaimonSchemaRead>> {
     let mut selected = Selected::at_prior(
@@ -60,7 +61,7 @@ fn read(
         &acl,
         "raw",
         "events",
-        for_alter,
+        purpose,
     )
 }
 
@@ -122,24 +123,33 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
         put(&mut batch, SourceCell::Paimon(Box::new(cell)), 2);
     }
     assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
-    assert!(read(&db.read_view().unwrap(), &catalog, false, 11)
+    assert!(read(&db.read_view().unwrap(), &catalog, Describe, 11)
         .unwrap()
         .is_none());
     let mut batch = AtomicBatch::new(limits);
     put(&mut batch, root.clone(), 2);
     assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
     let original = db.read_view().unwrap();
-    assert!(read(&original, &catalog, true, 11).unwrap().is_none());
-    let zero = read(&original, &catalog, false, 11).unwrap().unwrap();
+    assert!(read(&original, &catalog, Alter, 11).unwrap().is_none());
+    assert!(read(&original, &catalog, Append, 11).unwrap().is_none());
+    let zero = read(&original, &catalog, Describe, 11).unwrap().unwrap();
     assert_eq!(zero.schema_id, 0);
     assert_eq!(zero.schema_json, initial);
     assert_eq!(zero.authorization_revision, 1);
     let mut wrong = catalog.clone();
     wrong.revision += 1;
-    assert!(read(&original, &wrong, false, 11).unwrap().is_none());
+    assert!(read(&original, &wrong, Describe, 11).unwrap().is_none());
     wrong = catalog.clone();
     wrong.native_format_owner = Some(ManagedNativeAuthority::ExternalProvider);
-    assert!(read(&original, &wrong, false, 11).unwrap().is_none());
+    assert!(read(&original, &wrong, Describe, 11).unwrap().is_none());
+    let mut batch = AtomicBatch::new(limits);
+    set_acl(&mut batch, "ALL", 2);
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    let both = db.read_view().unwrap();
+    let append = read(&both, &catalog, Append, 11).unwrap().unwrap();
+    assert_eq!(append.authorization_revision, 2);
+    assert_eq!(append.declaration_sha256, zero.declaration_sha256);
+    assert!(read(&both, &catalog, Append, 10).unwrap().is_none());
     let mut batch = AtomicBatch::new(limits);
     set_acl(&mut batch, "ALTER", 3);
     let next = br#"{"id":1}"#.to_vec();
@@ -157,12 +167,18 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
         3,
     );
     assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
-    assert_eq!(read(&original, &catalog, false, 11).unwrap().unwrap(), zero);
+    assert_eq!(
+        read(&original, &catalog, Describe, 11).unwrap().unwrap(),
+        zero
+    );
     drop(original);
     let current = db.read_view().unwrap();
-    assert!(read(&current, &catalog, false, 11).unwrap().is_none());
-    assert!(read(&current, &catalog, true, 10).unwrap().is_none());
-    let one = read(&current, &catalog, true, 11).unwrap().unwrap();
+    assert!(read(&current, &catalog, Describe, 11).unwrap().is_none());
+    assert!(read(&current, &catalog, Alter, 10).unwrap().is_none());
+    assert!(read(&current, &catalog, Append, 11).unwrap().is_none());
+    assert_eq!(read(&both, &catalog, Append, 11).unwrap().unwrap(), append);
+    drop(both);
+    let one = read(&current, &catalog, Alter, 11).unwrap().unwrap();
     assert_eq!(one.schema_id, 1);
     assert_eq!(one.schema_json, next);
     assert_eq!(one.authorization_revision, 3);
@@ -196,14 +212,14 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
         4,
     );
     assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
-    assert!(read(&db.read_view().unwrap(), &catalog, true, 11).is_err());
+    assert!(read(&db.read_view().unwrap(), &catalog, Alter, 11).is_err());
     let mut batch = AtomicBatch::new(limits);
     put(&mut batch, root, 5);
     batch
         .delete(Family::State, &evolution_key(2, declaration.uuid).unwrap())
         .unwrap();
     assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
-    assert!(read(&db.read_view().unwrap(), &catalog, true, 11).is_err());
+    assert!(read(&db.read_view().unwrap(), &catalog, Alter, 11).is_err());
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }

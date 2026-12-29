@@ -100,7 +100,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
     public Approval select(QuerySession session, ConnectorSession connector,
             QualifiedTableName target, WritePolicyObservation observation) {
         var lease = borrow(session, connector, target);
-        return new Selected(lease, ManagedInsertAuthority.authorize(target, observation), lease.input);
+        return lease.select(ManagedInsertAuthority.authorize(target, observation));
     }
 
     static MetaIcebergOriginals requireStaging(Approval approval, String execution, String tableUuid) {
@@ -111,7 +111,12 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         return selected.lease().originals();
     }
 
-    private Lease borrow(QuerySession session, ConnectorSession connector, QualifiedTableName name) {
+    sealed interface StatementLease extends ConnectorMetadataLease permits Lease, MetaPaimonInsert {
+        void verify(SqlSessionAdmission session, QualifiedTableName table);
+        Approval select(WriteAuthorizationReceipt receipt);
+    }
+
+    private StatementLease borrow(QuerySession session, ConnectorSession connector, QualifiedTableName name) {
         var admission = session.sqlSessionAdmission().orElseThrow();
         var owner = ConnectorMetadataScope.require(connector.getQueryAuthority().orElseThrow());
         if (owner.isClosed() || !session.queryId().equals(owner.queryId())
@@ -122,19 +127,24 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             throw new SecurityException("Managed INSERT lost its authenticated parent");
         }
         var selected = owner.acquireMetadata(name.catalog(), () -> open(admission, connector, name));
-        if (!(selected instanceof Lease lease) || lease.admission != admission || !lease.name.equals(name)) {
+        if (!(selected instanceof StatementLease lease)) {
             throw new SecurityException("Managed INSERT lease changed");
         }
-        lease.requireCurrent();
+        lease.verify(admission, name);
         return lease;
     }
 
-    private Lease open(SqlSessionAdmission admission, ConnectorSession connector, QualifiedTableName name) {
+    private StatementLease open(SqlSessionAdmission admission, ConnectorSession connector, QualifiedTableName name) {
         var access = authorize(admission, name);
         var catalog = access.catalog(name.catalog()).orElseThrow();
         projection.requireCurrent(access.tenant(), List.of(catalog));
-        var descriptor = projection.getCatalogDescriptor(name.catalog()).filter(catalog::matches)
-                .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow();
+        var descriptor = projection.getCatalogDescriptor(name.catalog()).filter(catalog::matches).orElseThrow();
+        if (MetaCatalogDeploymentProjection.managedPaimon(descriptor)) {
+            return MetaPaimonInsert.open(this, admission, connector, name, descriptor, access);
+        }
+        if (!MetaCatalogDeploymentProjection.managedIceberg(descriptor)) {
+            throw new SecurityException("Unsupported managed INSERT deployment");
+        }
         privateRole.ifPresent(role -> role.requireQualified(descriptor, access.tenant()));
         var target = new Target(access.tenant(), connector.getUser(), access.revision(),
                 catalog.name(), catalog.incarnationId(), catalog.revision(), name.schema(), name.table());
@@ -173,7 +183,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         }
     }
 
-    private CoordinatorMetaCatalogAuthority.Access authorize(SqlSessionAdmission admission, QualifiedTableName name) {
+    CoordinatorMetaCatalogAuthority.Access authorize(SqlSessionAdmission admission, QualifiedTableName name) {
         var user = admission.foregroundProof().orElseThrow().identity();
         var binding = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission);
         if (!binding.subject().principal().equals(user.principal())
@@ -184,7 +194,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         return catalogs.insertAccess(user, binding.subject().tenant(), name.catalog(), name.schema());
     }
 
-    private final class Lease implements ConnectorMetadataLease {
+    private final class Lease implements StatementLease {
         private final SqlSessionAdmission admission;
         private final QualifiedTableName name;
         private final Target target;
@@ -206,6 +216,17 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             this.handle = handle;
             this.metadata = metadata;
             this.factory = factory;
+        }
+
+        @Override public void verify(SqlSessionAdmission session, QualifiedTableName table) {
+            if (session != admission || !table.equals(name)) {
+                throw new SecurityException("Managed INSERT lease changed");
+            }
+            requireCurrent();
+        }
+
+        @Override public Approval select(WriteAuthorizationReceipt receipt) {
+            return new Selected(this, receipt, input);
         }
 
         Input requireCurrent() {

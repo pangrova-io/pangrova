@@ -37,10 +37,33 @@ pub(super) async fn read(
             .read_stream_definitions(target, query, certificate, d, service.clock.clone())
             .await?;
         let mut rows = Vec::with_capacity(v.value.len());
-        for h in v.value {
+        for definition in v.value {
+            let h = definition.head;
+            let enrollment = definition.enrollment.map(|row| wire::StreamEnrollment {
+                provider: row.provider,
+                incarnation: row.incarnation,
+                partitions: row
+                    .partitions
+                    .into_iter()
+                    .map(|p| wire::StreamInitialOffset {
+                        topic: p.topic,
+                        partition: p.partition,
+                        begin: p.begin,
+                        end: p.end,
+                        origin: u32::from(p.origin),
+                        next: p.next,
+                    })
+                    .collect(),
+                watermark: row.watermark.map(|w| wire::StreamWatermarkPolicy {
+                    policy_id: w.policy_id.to_vec(),
+                    seconds: w.seconds,
+                    nanos: w.nanos,
+                }),
+            });
             let original = h.reference().map_err(|_| ReadFailure::Unavailable)?;
             let id = h.identity;
             rows.push(wire::StreamDefinitionRecord {
+                enrollment,
                 name: id.name,
                 checkpoint: id.checkpoint.to_vec(),
                 epoch: h.epoch,
@@ -66,6 +89,69 @@ pub(super) async fn read(
     .await
     .unwrap_or_else(|e| R::Unavailable(failure(e)));
     Ok(Response::new(wire::ReadStreamDefinitionsResponse {
+        result: Some(result),
+    }))
+}
+
+pub(super) async fn running(
+    service: &SourceAuthorityService,
+    certificate: [u8; 32],
+    request: wire::ReadRunningStreamsRequest,
+) -> Result<Response<wire::ReadRunningStreamsResponse>, Status> {
+    use wire::read_running_streams_response::Result as R;
+    let target = route(required(request.route.clone(), "running streams route")?)?;
+    let absolute = time(required(
+        request.absolute_deadline,
+        "running streams deadline",
+    )?)?;
+    let query = meta_protocol::source::stream::RunningQuery {
+        holder: crate::registry::fence(required(request.holder.clone(), "maintenance process")?)?,
+        term: required(request.epoch, "maintenance term")?,
+        after: request
+            .after
+            .as_deref()
+            .map(|id| id.try_into().map_err(|_| invalid("stream cursor")))
+            .transpose()?,
+    };
+    if query.term <= 0
+        || query.after == Some([0; 16])
+        || target.scope_id != meta_protocol::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE
+    {
+        return Err(invalid("invalid running stream selection"));
+    }
+    let result = async {
+        let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
+        let v = service
+            .root
+            .read_running_streams(target, query, certificate, d, service.clock.clone())
+            .await?;
+        let streams = v
+            .value
+            .streams
+            .into_iter()
+            .map(|(id, epoch)| wire::RunningStream {
+                tenant: id.subject.tenant,
+                principal: id.subject.principal,
+                name: id.name,
+                checkpoint: id.checkpoint.to_vec(),
+                epoch,
+            })
+            .collect();
+        let page = wire::RunningStreamPage {
+            selection: Some(request),
+            applied: Some(wire_log(v.applied)),
+            observed_at: Some(wire_time(v.observed)),
+            observation_expires_at: Some(wire_time(v.expires_at)),
+            authorization_revision: v.value.revision,
+            streams,
+            next: v.value.next.map(|id| id.to_vec()),
+        };
+        v.publication.check(service.clock.as_ref())?;
+        Ok(R::Page(page))
+    }
+    .await
+    .unwrap_or_else(|e| R::Unavailable(failure(e)));
+    Ok(Response::new(wire::ReadRunningStreamsResponse {
         result: Some(result),
     }))
 }

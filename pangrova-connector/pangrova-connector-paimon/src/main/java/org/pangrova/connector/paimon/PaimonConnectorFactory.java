@@ -113,12 +113,15 @@ public class PaimonConnectorFactory implements ConnectorFactory {
                 : context.externalSourceRegistration();
         if ("pangrova".equals(config.get(METASTORE_KEY))) {
             var managed = context.managedSourceCatalog();
-            var host = managed.map(source -> {
-                if (!(source instanceof org.pangrova.protocol.catalog.PaimonServingCatalog.Provider provider)) {
-                    throw new IllegalStateException("Paimon serving requires its catalog publication authority");
-                }
-                return provider.paimonServingCatalog();
-            });
+            var host = context instanceof org.pangrova.protocol.catalog.PaimonInitialInsert initial
+                    ? java.util.Optional.<org.pangrova.protocol.catalog.PaimonServingCatalog>of(initial)
+                    : managed.map(source -> {
+                        if (!(source instanceof org.pangrova.protocol.catalog.PaimonServingCatalog.Provider provider)) {
+                            throw new IllegalStateException(
+                                    "Paimon serving requires its catalog publication authority");
+                        }
+                        return provider.paimonServingCatalog();
+                    });
             var compaction = managed.filter(PaimonCompactionAuthority.Provider.class::isInstance)
                     .map(PaimonCompactionAuthority.Provider.class::cast)
                     .map(PaimonCompactionAuthority.Provider::paimonCompactionAuthority);

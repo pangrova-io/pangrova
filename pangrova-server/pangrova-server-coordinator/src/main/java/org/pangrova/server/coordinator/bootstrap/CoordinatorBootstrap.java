@@ -572,6 +572,10 @@ public final class CoordinatorBootstrap {
         boolean scheduledQuality = config.role().isMaintenance();
         if (scheduledQuality) {
             query.installMetaQualitySchedules(metaRuntime, verifiedQualityTerm(maintenanceLeaderElection));
+            if (config.streamingEnabled() && meta.sourceFrames() != null) {
+                moduleBootstrap.installStreamDiscovery(metaRuntime, maintenanceLeaderElection::verifiedHeldEpoch,
+                        new MetaSourceObjects(meta.sourceFrames(), metaSourceFrameAccessor));
+            }
         }
         http.start();
         if (scheduledQuality) startMaintenanceLeadership();

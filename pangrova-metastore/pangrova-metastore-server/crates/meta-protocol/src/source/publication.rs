@@ -616,6 +616,7 @@ pub enum SourceCell {
     NativeNameCustody(Box<crate::managed::names::NativeNameCustody>),
     Index(Box<crate::source::indexing::Directory>),
     Embedding(Box<crate::source::embedding::Model>),
+    StreamCheckpoint(Box<crate::source::stream::checkpoint::Enrollment>),
     Stream(Box<crate::source::stream::Cell>),
     Cdc(Box<crate::source::cdc::Lease>),
     FileSpace(Box<crate::source::file::FileSpaceState>),
@@ -773,6 +774,10 @@ impl SourceCell {
                 p.push(35);
                 v.append(&mut p)?;
             }
+            Self::StreamCheckpoint(v) => {
+                p.push(37);
+                v.append(&mut p)?;
+            }
             Self::Stream(v) => {
                 p.push(33);
                 v.append(&mut p)?;
@@ -889,6 +894,9 @@ impl SourceCell {
             })?),
             31 => Self::Index(Box::new(crate::source::indexing::Directory::read(&mut r)?)),
             35 => Self::Embedding(Box::new(crate::source::embedding::Model::read(&mut r)?)),
+            37 => Self::StreamCheckpoint(Box::new(
+                crate::source::stream::checkpoint::Enrollment::read(&mut r)?,
+            )),
             33 => Self::Stream(Box::new(crate::source::stream::Cell::read(&mut r)?)),
             28 => Self::Cdc(Box::new(crate::source::cdc::Lease::read(&mut r)?)),
             22 => Self::FileSpace(Box::new(crate::source::file::FileSpaceState::read(&mut r)?)),
@@ -1149,6 +1157,7 @@ impl SourceCell {
             Self::TaskFrame(v) => original_task_frame_key(generation, &v.owner.execution, &v.role),
             Self::Index(v) => crate::source::indexing::key(generation, &v.target),
             Self::Embedding(v) => v.key(generation),
+            Self::StreamCheckpoint(v) => v.key(generation),
             Self::Stream(v) => v.key(generation),
             Self::Cdc(v) => crate::source::cdc::key(generation, &v.owner.stream_id),
             Self::FileSpace(v) => crate::source::file::file_space_key(generation, &v.id),
@@ -1410,6 +1419,7 @@ pub enum SourceIntent {
     SecurityAudit(Box<crate::source::security_audit::AuditIntent>),
     Index(Box<crate::source::indexing::Intent>),
     Embedding(Box<crate::source::embedding::Intent>),
+    StreamCheckpoint(Box<crate::source::stream::checkpoint::Freeze>),
     Stream(Box<crate::source::stream::Intent>),
     Cdc(Box<crate::source::cdc::Intent>),
     PaimonAddColumn(Box<crate::source::paimon::AddColumnIntent>),
@@ -1465,6 +1475,7 @@ impl SourceIntent {
             | Self::SecurityAudit(_)
             | Self::Index(_)
             | Self::Embedding(_)
+            | Self::StreamCheckpoint(_)
             | Self::Stream(_)
             | Self::Cdc(_)
             | Self::PaimonAddColumn(_)
@@ -1500,6 +1511,7 @@ impl SourceIntent {
             SourceIntent::SecurityAudit(_) => 52,
             SourceIntent::Index(_) => 54,
             SourceIntent::Embedding(_) => 58,
+            SourceIntent::StreamCheckpoint(_) => 60,
             SourceIntent::Stream(_) => 56,
             SourceIntent::Cdc(_) => 51,
             SourceIntent::PaimonAddColumn(_) => 59,
@@ -1570,6 +1582,7 @@ impl SourceIntent {
             SourceIntent::SecurityAudit(i) => i.append(p)?,
             SourceIntent::Index(i) => i.append(p)?,
             SourceIntent::Embedding(i) => i.append(p)?,
+            SourceIntent::StreamCheckpoint(i) => i.append(p)?,
             SourceIntent::Stream(i) => i.append(p)?,
             SourceIntent::Cdc(i) => i.append(p)?,
             SourceIntent::PaimonAddColumn(i) => i.append(p)?,
@@ -1617,6 +1630,9 @@ impl SourceIntent {
             )),
             54 => SourceIntent::Index(Box::new(crate::source::indexing::Intent::read(r)?)),
             58 => SourceIntent::Embedding(Box::new(crate::source::embedding::Intent::read(r)?)),
+            60 => SourceIntent::StreamCheckpoint(Box::new(
+                crate::source::stream::checkpoint::Freeze::read(r)?,
+            )),
             56 => SourceIntent::Stream(Box::new(crate::source::stream::Intent::read(r)?)),
             51 => SourceIntent::Cdc(Box::new(crate::source::cdc::Intent::read(r)?)),
             59 => SourceIntent::PaimonAddColumn(Box::new(
@@ -1821,6 +1837,9 @@ impl SourceIntent {
             (Self::SecurityAudit(i), SourceOutcome::SecurityAudit(d)) => i.event.digest()? == *d,
             (Self::Index(i), SourceOutcome::Index(o)) => &i.outcome() == o,
             (Self::Embedding(i), SourceOutcome::Embedding(d)) => i.model.digest()? == *d,
+            (Self::StreamCheckpoint(i), SourceOutcome::StreamCheckpoint(o)) => {
+                i.operation_id()? == *o
+            }
             (Self::Stream(i), SourceOutcome::Stream(o)) => i.matches_outcome(o),
             (Self::Cdc(i), SourceOutcome::Cdc(o)) => {
                 i.owner.stream_id == o.stream_id && i.registration.is_some() == o.registered
@@ -1984,6 +2003,7 @@ impl SourceIntent {
                 Some(i.owner.coordinator_enrollment_revision),
             ),
             Self::Embedding(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
+            Self::StreamCheckpoint(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::Stream(i) => i.transport_subject(),
             Self::Cdc(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::PaimonAddColumn(i) => i.transport_subject(),
@@ -2094,6 +2114,7 @@ impl SourceAuthorityCommand {
     ) -> Result<Hash, CodecError> {
         opaque(operation_id)?;
         let required_operation = match intent {
+            SourceIntent::StreamCheckpoint(i) => Some(i.operation_id()?),
             SourceIntent::Stream(i) => Some(i.operation_id()?),
             SourceIntent::Semantic(i) => Some(i.operation_id()?),
             SourceIntent::PaimonAddColumn(i) => Some(i.operation_id()?),
@@ -2322,6 +2343,7 @@ pub enum SourceOutcome {
     SecurityAudit(Hash),
     Index(crate::source::indexing::Outcome),
     Embedding(Hash),
+    StreamCheckpoint([u8; 32]),
     Stream(crate::source::stream::Outcome),
     Cdc(crate::source::cdc::Outcome),
     PaimonAddColumn(Hash),
@@ -2598,6 +2620,11 @@ impl SourceAuthorityReceipt {
             }
             SourceOutcome::Embedding(d) => {
                 p.push(35);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::StreamCheckpoint(d) => {
+                p.push(37);
                 crate::source::session::require_hash(&d)?;
                 p.extend(d);
             }
@@ -2893,6 +2920,7 @@ impl SourceAuthorityReceipt {
             29 => SourceOutcome::SecurityAudit(hash(&mut r)?),
             31 => SourceOutcome::Index(crate::source::indexing::Outcome::read(&mut r)?),
             35 => SourceOutcome::Embedding(hash(&mut r)?),
+            37 => SourceOutcome::StreamCheckpoint(hash(&mut r)?),
             33 => SourceOutcome::Stream(crate::source::stream::Outcome::read(&mut r)?),
             28 => SourceOutcome::Cdc(crate::source::cdc::Outcome::read(&mut r)?),
             36 => SourceOutcome::PaimonAddColumn(hash(&mut r)?),
@@ -3043,6 +3071,7 @@ pub const SOURCE_TAGS: &[u8] = &[
     crate::source::file::declaration::DECLARATION_TAG,
     crate::source::external::TAG,
     crate::source::embedding::TAG,
+    crate::source::stream::checkpoint::KEY_TAG,
     crate::source::stream::TAG,
 ];
 
@@ -3071,6 +3100,7 @@ pub fn validate_source_relative_record(
             | crate::source::file::FILE_REGISTRY_TAG
             | crate::source::file::declaration::DECLARATION_TAG
             | crate::source::external::TAG
+            | crate::source::stream::checkpoint::KEY_TAG
             | crate::source::stream::TAG
             | 71
             | crate::source::indexing::TAG

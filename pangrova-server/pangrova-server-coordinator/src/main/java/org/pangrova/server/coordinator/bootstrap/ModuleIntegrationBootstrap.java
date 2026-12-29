@@ -81,6 +81,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
 
     // Streaming bootstrap (set externally after build)
     private StreamingBootstrap streamingBootstrap;
+    private MetaStreamDiscovery streamDiscovery;
 
     // AI infrastructure maintenance
     private org.pangrova.coordinator.ai.branch.BranchTtlCleanupTask branchTtlCleanupTask;
@@ -118,6 +119,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             if (branchTtlCleanupTask != null) {
                 branchTtlCleanupTask.start();
             }
+            if (streamDiscovery != null) streamDiscovery.start();
             catalogMaintenance.start();
         } catch (RuntimeException | Error failure) {
             maintenanceLeader = false;
@@ -136,6 +138,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
 
     private void stopLeaderServices(Throwable failure) {
         ResourceCloser.closeAll(failure, catalogMaintenance::stop,
+                ResourceCloser.present(streamDiscovery, MetaStreamDiscovery::stop),
                 ResourceCloser.present(branchTtlCleanupTask, task -> task.stop()),
                 ResourceCloser.present(streamingBootstrap, StreamingBootstrap::onLeadershipLost),
                 ResourceCloser.present(indexingBootstrap, IndexingBootstrap::onLeadershipLost),
@@ -177,6 +180,14 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         if (config.role().isMaintenance()) {
             maintenanceScheduler = buildMaintenanceScheduler(getCatalogRegistry(), config);
         }
+    }
+
+    synchronized void installStreamDiscovery(CoordinatorMetaRuntime runtime,
+            Supplier<java.util.OptionalLong> term, MetaSourceObjects objects) {
+        if (closing || closed || maintenanceLeader || streamDiscovery != null) {
+            throw new IllegalStateException("Stream discovery ownership is already established");
+        }
+        streamDiscovery = new MetaStreamDiscovery(runtime, term, objects);
     }
 
     private void startMaintenanceSchedule() {
@@ -368,6 +379,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     private void closeStreaming() {
+        closeModule(streamDiscovery, "stream discovery");
+        streamDiscovery = null;
         closeModule(maintenanceScheduler, "streaming");
         maintenanceScheduler = null;
         maintenanceTableSource = null;

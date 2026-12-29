@@ -173,15 +173,19 @@ public final class PaimonCatalogClient {
         public byte[] schemaJson() { return schemaJson.clone(); }
     }
 
+    public enum SchemaPurpose { DESCRIBE, ALTER, APPEND }
+
     /** Resolve one authorized table and its exact SDK schema in a single applied view. */
     public Schema read(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
-            String schema, String table, boolean forAlter, Instant deadline, MetaCallDeadline workflow) {
+            String schema, String table, SchemaPurpose purpose, Instant deadline, MetaCallDeadline workflow) {
+        Objects.requireNonNull(purpose);
         workflow.limit(deadline);
         var request = ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)
                 .setTenant(tenant).setPrincipal(actor).setCatalog(catalog)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .setPaimonSchema(ManagedPaimonSchemaQuery.newBuilder().setNamespace(schema).setTable(table)
-                        .setForAlter(forAlter)).build();
+                        .setForAlter(purpose == SchemaPurpose.ALTER)
+                        .setForAppend(purpose == SchemaPurpose.APPEND)).build();
         var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadManagedIcebergCatalogMethod(),
                 ReadManagedIcebergCatalogResponse.parser(), MAX_FRAME);
         var response = MetaClient.unary(channel, method, request, MAX_FRAME, workflow);

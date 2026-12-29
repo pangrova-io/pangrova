@@ -250,6 +250,14 @@ impl ManagedIcebergCatalogIntent {
     }
 }
 
+/// A schema observation cannot stand in for a publication admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PaimonSchemaPurpose {
+    Describe,
+    Alter,
+    Append,
+}
+
 /// One bounded read purpose over the selected managed catalog. The server
 /// validates the active Coordinator actor and current tenant/principal grant.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -278,7 +286,7 @@ pub enum ManagedIcebergCatalogQuery {
     PaimonSchema {
         namespace: String,
         table: String,
-        for_alter: bool,
+        purpose: PaimonSchemaPurpose,
     },
 }
 

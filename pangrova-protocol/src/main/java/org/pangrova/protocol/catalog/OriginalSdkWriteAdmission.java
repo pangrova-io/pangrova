@@ -13,6 +13,26 @@ public sealed interface OriginalSdkWriteAdmission {
     sealed interface PaimonAppend extends OriginalSdkWriteAdmission {
         PaimonAppendSelection selection();
         PaimonIssuedWrite original();
+
+        /** Validate the Worker against the immutable original SDK allocation, including the empty-write envelope. */
+        default void requireReceipt(byte[] metadata) {
+            if (metadata == null || metadata.length == 0) {
+                throw new IllegalArgumentException("Missing selected Paimon write receipt");
+            }
+            if (PaimonEmptyAppendReceipt.isEnvelope(metadata)) {
+                var expected = this instanceof OriginalSdkWriteAdmission.PaimonFixed fixed
+                        ? PaimonEmptyAppendReceipt.issued(fixed.allocation())
+                        : PaimonEmptyAppendReceipt.issued(original());
+                if (!java.util.Arrays.equals(metadata, expected.encode())) {
+                    throw new IllegalArgumentException("Empty Paimon receipt differs from its original allocation");
+                }
+            } else if (this instanceof OriginalSdkWriteAdmission.PaimonFixed fixed) {
+                PaimonFixedWorkerWriteReceipt.decode(metadata).requireAllocation(fixed.allocation());
+            } else {
+                PaimonWorkerWriteReceipt.decode(metadata).requireAllocation(original());
+            }
+        }
+
         void requireOriginal(PaimonTaskReadAccess authority);
         PaimonAcceptedRequest parent(PaimonTaskReadAccess authority);
         java.util.List<CatalogObjectMembership.Receipt> members(PaimonTaskReadAccess authority, long start, int limit);

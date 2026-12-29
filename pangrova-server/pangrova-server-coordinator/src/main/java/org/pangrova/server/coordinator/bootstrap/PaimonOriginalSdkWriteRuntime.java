@@ -16,7 +16,6 @@ import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt;
 import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
-import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
 import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.query.dispatch.StatementExecutionContext;
@@ -107,21 +106,7 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         }
         // Reconstruct the slots from the dispatched request, never from the returned receipt.
         byte[] metadata = result.commitMetadata();
-        if (metadata == null || metadata.length == 0) {
-            throw new IllegalArgumentException("Missing selected Paimon write receipt");
-        }
-        if (PaimonEmptyAppendReceipt.isEnvelope(metadata)) {
-            var expected = admission instanceof OriginalSdkWriteAdmission.PaimonFixed fixed
-                    ? PaimonEmptyAppendReceipt.issued(fixed.allocation())
-                    : PaimonEmptyAppendReceipt.issued(admission.original());
-            if (!java.util.Arrays.equals(metadata, expected.encode())) {
-                throw new IllegalArgumentException("Empty Paimon receipt differs from its original allocation");
-            }
-        } else if (admission instanceof OriginalSdkWriteAdmission.PaimonFixed fixed) {
-            PaimonFixedWorkerWriteReceipt.decode(metadata).requireAllocation(fixed.allocation());
-        } else {
-            PaimonWorkerWriteReceipt.decode(metadata).requireAllocation(admission.original());
-        }
+        admission.requireReceipt(metadata);
     }
 
     @Override public CommittedWrite commit(ExecutionAnchor owner, CatalogDescriptor descriptor,

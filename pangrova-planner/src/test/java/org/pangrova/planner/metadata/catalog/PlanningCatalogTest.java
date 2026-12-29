@@ -150,6 +150,27 @@ class PlanningCatalogTest {
         assertThat(catalog.calls).containsExactly(KEY, KEY);
     }
 
+    @Test
+    void unpublishedInsertHasNoPhysicalReadBindingAndCannotReplaceAnExactSelection() {
+        catalog.insert = catalog.result.declaration().requireExactDeclaration();
+        var compiler = new org.pangrova.planner.analysis.SqlCompiler(planner(session),
+                new org.pangrova.planner.substrait.SubstraitConverter(),
+                new org.pangrova.planner.substrait.SubstraitPlanSerializer());
+        var plan = compiler.compileToPlannedQuery("INSERT INTO lake.sales.orders VALUES (1)");
+        assertThat(plan.dmlWriteTarget().orElseThrow().declaration().orElseThrow().table()).isEqualTo(KEY);
+        var resolver = new PlanningTableResolver(session, catalog);
+        assertThat(resolver.resolve(KEY).selectedReadBinding()).isEmpty();
+        assertThat(catalog.calls).isEmpty();
+        assertThatThrownBy(() -> resolver.resolve(new QualifiedTableName("lake", "sales", "other")))
+                .hasMessageContaining("changed target");
+        var exact = PlanningSnapshotSelectors.bind(session, Map.of("lake.sales.orders", 77L));
+        assertThat(new PlanningTableResolver(exact, catalog).resolve(KEY).selectedReadBinding())
+                .contains(catalog.result);
+        assertThat(catalog.calls).containsExactly(KEY);
+        catalog.closed = true;
+        assertThatThrownBy(() -> resolver.resolve(KEY)).hasMessageContaining("owner closed");
+    }
+
     private PangrovaPlanner planner(ConnectorSession bound) {
         return new PangrovaPlanner(MetadataSchemaBuilder.buildPlanningRoot(bound, catalog), List.of("lake", "sales"));
     }
@@ -171,6 +192,11 @@ class PlanningCatalogTest {
         private final List<QualifiedTableName> calls = new ArrayList<>();
         private OptionalLong requested;
         private boolean closed;
+        private ConnectorTableMetadata insert;
+
+        @Override public Optional<ConnectorTableMetadata> unpublishedInsert(QualifiedTableName table) {
+            return Optional.ofNullable(insert);
+        }
 
         @Override public String queryId() { return "q"; }
         @Override public boolean isClosed() { return closed; }

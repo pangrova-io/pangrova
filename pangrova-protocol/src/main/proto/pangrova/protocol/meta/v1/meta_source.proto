@@ -133,6 +133,7 @@ service SourceAuthorityService {
   // and its externally uploaded immutable write/request frames. No new authority.
   rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
   rpc ReadEmbeddingModels(ReadEmbeddingModelsRequest) returns (ReadEmbeddingModelsResponse);
+  rpc ReadRunningStreams(ReadRunningStreamsRequest) returns (ReadRunningStreamsResponse);
   rpc ReadStreamDefinitions(ReadStreamDefinitionsRequest) returns (ReadStreamDefinitionsResponse);
   rpc ReadSecurityAudit(ReadSecurityAuditRequest) returns (ReadSecurityAuditResponse);
   rpc ReadFileRegistry(ReadFileRegistryRequest) returns (ReadFileRegistryResponse);
@@ -191,6 +192,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_QUALITY_AUDIT = 46;
   SOURCE_INTENT_KIND_LINEAGE_DELIVERY = 48;
   SOURCE_INTENT_KIND_TENANT_MEMBERSHIP = 49;
+  SOURCE_INTENT_KIND_STREAM_CHECKPOINT = 60;
   SOURCE_INTENT_KIND_STREAM = 56;
   SOURCE_INTENT_KIND_SECURITY_AUDIT = 52;
   SOURCE_INTENT_KIND_PAIMON_CREATE = 55;
@@ -230,6 +232,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope quality_audit = 27;
     IntentEnvelope lineage_delivery = 29;
     IntentEnvelope tenant_membership = 30;
+    IntentEnvelope stream_checkpoint = 41;
     IntentEnvelope stream = 37;
     IntentEnvelope security_audit = 33;
     IntentEnvelope paimon_create = 36;
@@ -558,6 +561,7 @@ message SourceAuthorityMutationReceipt {
     SourceQualityAuditOutcome quality_audit = 30;
     SourceLineageDeliveryOutcome lineage_delivery = 32;
     SourceTenantMembershipOutcome tenant_membership = 33;
+    bytes stream_checkpoint_sha256 = 44;
     SourceStreamOutcome stream = 40;
     SourceSecurityAuditOutcome security_audit = 36;
     SourcePaimonCreateOutcome paimon_create = 39;
@@ -1056,6 +1060,8 @@ message ManagedPaimonSchemaQuery {
   string namespace = 1;
   string table = 2;
   bool for_alter = 3;
+  // Schema observation for the first INSERT, never a write authority.
+  bool for_append = 4;
 }
 
 message ManagedPaimonSchemaObservation {
@@ -1736,6 +1742,56 @@ message ReadStreamDefinitionsRequest {
   uint64 authorization_revision = 5;
   optional string name = 6;
 }
+// Only the authenticated maintenance holder may visit the current generation.
+// The exclusive cursor is a checkpoint UUID, never an unauthorized name.
+message ReadRunningStreamsRequest {
+  ReadRoute route = 1;
+  CoordinatorProcessFence holder = 2;
+  optional int64 epoch = 3;
+  optional bytes after = 4;
+  AnchorInstant absolute_deadline = 5;
+}
+message RunningStream {
+  string tenant = 1;
+  string principal = 2;
+  string name = 3;
+  bytes checkpoint = 4;
+  uint64 epoch = 5;
+}
+message RunningStreamPage {
+  ReadRunningStreamsRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  uint64 authorization_revision = 5;
+  repeated RunningStream streams = 6;
+  optional bytes next = 7;
+}
+message ReadRunningStreamsResponse {
+  oneof result {
+    RunningStreamPage page = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+message StreamInitialOffset {
+  string topic = 1;
+  uint32 partition = 2;
+  uint64 begin = 3;
+  uint64 end = 4;
+  uint32 origin = 5;
+  uint64 next = 6;
+}
+message StreamWatermarkPolicy {
+  bytes policy_id = 1;
+  uint64 seconds = 2;
+  uint32 nanos = 3;
+}
+message StreamEnrollment {
+  string provider = 1;
+  string incarnation = 2;
+  repeated StreamInitialOffset partitions = 3;
+  StreamWatermarkPolicy watermark = 4;
+}
 message StreamDefinitionRecord {
   string name = 1;
   bytes checkpoint = 2;
@@ -1747,6 +1803,8 @@ message StreamDefinitionRecord {
   bytes original = 8;
   AnchorInstant created_at = 9;
   AnchorInstant updated_at = 10;
+  // Exact reads only. Lists never materialize the partition vector.
+  StreamEnrollment enrollment = 11;
 }
 message StreamDefinitionPage {
   ReadStreamDefinitionsRequest selection = 1;

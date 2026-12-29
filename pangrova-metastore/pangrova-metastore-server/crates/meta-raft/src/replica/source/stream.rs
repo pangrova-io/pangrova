@@ -8,10 +8,10 @@ use crate::{
     ActualRaft,
 };
 use meta_protocol::command::MetaScopeRoute;
-use meta_protocol::source::stream::{Head, StreamQuery};
+use meta_protocol::source::stream::{SelectedDefinition, StreamQuery};
 use std::sync::Arc;
 
-pub type SelectedStreams = CoordinatorMetadataRead<Vec<Head>>;
+pub type SelectedStreams = CoordinatorMetadataRead<Vec<SelectedDefinition>>;
 
 pub(crate) async fn read_stream_definitions(
     root: &ActualRaft,

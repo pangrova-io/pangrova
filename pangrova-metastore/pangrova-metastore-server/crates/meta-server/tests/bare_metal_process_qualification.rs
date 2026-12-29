@@ -2200,6 +2200,12 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
             .await,
     );
     expect_mounted(
+        "SourceAuthorityService/ReadRunningStreams",
+        source
+            .read_running_streams(wire::ReadRunningStreamsRequest::default())
+            .await,
+    );
+    expect_mounted(
         "SourceAuthorityService/ReadStreamDefinitions",
         source
             .read_stream_definitions(wire::ReadStreamDefinitionsRequest::default())

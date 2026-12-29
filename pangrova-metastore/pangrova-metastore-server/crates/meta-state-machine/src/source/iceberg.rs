@@ -823,7 +823,7 @@ pub(crate) fn read(
         ManagedIcebergCatalogQuery::PaimonSchema {
             namespace,
             table,
-            for_alter,
+            purpose,
         } => {
             let Some(schema) = super::table::declaration::authorized(
                 &mut selected,
@@ -832,7 +832,7 @@ pub(crate) fn read(
                 &privileges,
                 namespace,
                 table,
-                *for_alter,
+                *purpose,
             )?
             else {
                 return Ok(None);

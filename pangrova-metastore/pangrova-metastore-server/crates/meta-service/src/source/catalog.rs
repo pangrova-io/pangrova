@@ -100,7 +100,9 @@ pub(super) async fn read_managed_iceberg(
     certificate: [u8; 32],
     request: wire::ReadManagedIcebergCatalogRequest,
 ) -> Result<Response<wire::ReadManagedIcebergCatalogResponse>, Status> {
-    use meta_protocol::managed::iceberg::ManagedIcebergCatalogQuery as Q;
+    use meta_protocol::managed::iceberg::{
+        ManagedIcebergCatalogQuery as Q, PaimonSchemaPurpose as Purpose,
+    };
     use wire::read_managed_iceberg_catalog_request::Query;
     use wire::read_managed_iceberg_catalog_response::Result as R;
 
@@ -165,7 +167,12 @@ pub(super) async fn read_managed_iceberg(
         Query::PaimonSchema(v) => Q::PaimonSchema {
             namespace: namespace(v.namespace)?,
             table: namespace(v.table)?,
-            for_alter: v.for_alter,
+            purpose: match (v.for_alter, v.for_append) {
+                (false, false) => Purpose::Describe,
+                (true, false) => Purpose::Alter,
+                (false, true) => Purpose::Append,
+                (true, true) => return Err(invalid("ambiguous Paimon schema purpose")),
+            },
         },
         Query::Table(v) => {
             if v.namespace.is_empty()

@@ -12,8 +12,9 @@ sidebar_label: "Streaming & CDC"
 > take precedence.
 
 > **Current CDC boundary.** The MetaServer QUERY path supports stream definitions
-> and consumer leases. The execution path still needs durable offset, watermark
-> and catalog publication integration before it can consume a running definition.
+> and consumer leases. Maintenance can enroll a physical source and its initial
+> positions. A committed CDC publication and its corresponding offset and
+> watermark updates still need a shared MetaServer commit path.
 > Sections 2.4–2.5 describe the execution and recovery paths. See
 > [distributed writes](./distributed-writes.md#worker-cdc-publication-and-recovery)
 > for the remaining process-level acceptance criteria.
@@ -34,28 +35,28 @@ streaming registries; role compilation
 uses the streaming contracts and pipeline, not concrete source or format classes.
 This packaging boundary does not add a format or qualify a new ingestion path.
 
-The active maintenance Coordinator holds one dedicated PostgreSQL connection for
-stream definition notifications. The metadata JDBC endpoint must preserve
-PostgreSQL session semantics for this connection. The listener subscribes
-before loading the running definitions and then refreshes only the distinct
-stream names changed by committed DDL. The channel is scoped to the metadata
-relation. A connection loss clears the in-memory view and a new subscription
-rebuilds it before scheduling resumes. Source observation uses the in-memory view, so idle rounds
-perform no PostgreSQL stream discovery query. Batch admission, publication and
-offset acknowledgement still validate the current revision under their existing
-durable fences.
+A maintenance Coordinator with streaming enabled and protected source-frame
+storage discovers running definitions through MetaServer. Each page visits
+at most eight checkpoint IDs in its assigned source generation. A stream enters
+or leaves the running index atomically with its DDL change. The server checks
+the elected process, original term, catalog visibility and creator's current
+INSERT privilege. A discovery page grants no authority to execute a task.
+Exact reads return the protected definition reference and the source selection
+in the same read view. Listings omit partition details.
+
+The provider must identify the physical source and all partitions. Each initial
+position records its origin, observed bounds and next offset. The selection
+supports up to 128 partitions and a 48 KiB encoded enrollment. A repeated source
+observation cannot reset a partition or rebind its identity after topic
+replacement. Missing history, invalid positions or a changed term prevent
+enrollment. An explicit watermark policy requires an all-zero initial vector
+and fixed membership. A committed offset and a watermark cannot be inferred
+from discovery, an idle partition or a successful provider read.
 
 Within one bounded read, Worker and coordinator ingestion accept sparse offsets
 and interleaved partitions, not reordered deliveries within a partition.
 A repeated or descending offset aborts staging without a successful range
 receipt or source acknowledgement. A new attempt starts at its own exact seek.
-
-The JDBC offset batch store owns one connection and commits the complete batch
-only after all writes succeed. SQL exceptions, runtime exceptions, and Errors
-trigger rollback; a rollback exception is suppressed on the original failure.
-The store closes its connection without restoring auto-commit in a failure path,
-which could otherwise commit pending offsets. This is local database atomicity;
-it does not make source acknowledgement and lake publication one transaction.
 
 Bounded range ingestion now decodes the complete source record, including every
 row in a multi-row Canal message, before acknowledging that record's offset.
@@ -77,15 +78,12 @@ write intent. The same canonical connector identity carries the exact source
 range membership, source format, cardinalities and event-time extrema through
 publication and recovery. The journal and its compact receipt preserve this
 evidence atomically, including after the redo files are retired.
-Both execution roles acknowledge offsets by the exact committed receipt fingerprint.
-The PostgreSQL offset transaction locks the current stream checkpoint revision,
-reads the immutable terminal receipt, validates all original ranges against the
-current persisted offsets, and acknowledges them atomically. Recovery returns
-the complete current offset inventory; an older receipt replay cannot rewind
-progress or skip a missing earlier interval. The initial source observation and
-the committed receipt are the sole position mutation contracts; stream deletion
-removes its offsets through the state foreign key. There is no standalone offset
-setter or reset operation.
+Offset advancement requires an exact committed receipt, the current checkpoint
+identity and a contiguous set of ranges starting at the stored next offsets.
+Recovery must retain the complete vector. Replaying an old receipt cannot rewind
+progress or skip a missing earlier interval. Dropping a definition removes its
+running index and retires the definition. Recreating the name allocates a new
+checkpoint ID. There is no standalone offset setter or reset operation.
 
 Successful CDC Worker-JVM terminal receipts carry staged source observations
 for the admitted ranges, as described below; absent or unqualified evidence
@@ -96,7 +94,7 @@ provider-attested physical source incarnation and complete partition membership
 must match the original checkpoint. The original typed policy
 observation is retained with the write receipt only after matching source
 re-observation around staging. Exact accepted offsets and per-partition
-event-time progress are applied in the same PostgreSQL transaction. The
+event-time progress must advance atomically. The
 exclusive frontier is the minimum of every partition's observed maximum
 source time minus the configured bound. A partition without any known data
 time cannot be inferred idle for this purpose. Missing time, late data,
@@ -104,9 +102,7 @@ unqualified Worker receipts, changed same-source membership or unproved
 coverage block policy eligibility without discarding valid accepted data or
 rewinding offsets. A changed physical incarnation rejects a new data admission
 and cannot acknowledge that source through the original checkpoint. A blocked policy preserves its historical frontier
-but does not publish it as new eligible progress. This private path has local
-provider-fixture and real SDK/PostgreSQL qualification; public enrollment
-and watermark scheduling remain unavailable.
+but does not publish it as new eligible progress. Public enrollment and watermark scheduling remain unavailable.
 
 The ordinary Kafka reader observes the configured cluster ID and nonzero
 topic UUID with the actual data consumer and Admin. The consumer's official

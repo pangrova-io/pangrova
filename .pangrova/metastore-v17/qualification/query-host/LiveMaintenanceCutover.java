@@ -225,7 +225,20 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
                     identity.getIncarnation(), Duration.ofSeconds(60));
                     var service = HighAvailabilityCoordinationService.withExternalMembership(
                             executionOwner, Optional.of(control), null)) {
+                var prior = control.tryAcquire("coordinator_leader", LiveMaintenanceLeader.process(first),
+                        Duration.ofSeconds(5)).orElseThrow();
+                var activated = new java.util.concurrent.atomic.AtomicBoolean();
+                service.onFailover(id -> {
+                    var renewed = control.currentHolder("coordinator_leader").orElseThrow();
+                    assertEquals(identity.getCoordinatorId(), id);
+                    assertEquals(prior.holderId(), renewed.holderId());
+                    assertEquals(prior.epoch(), renewed.epoch());
+                    assertFalse(renewed.expiresAt().isBefore(prior.expiresAt().plusSeconds(25)));
+                    activated.set(true);
+                });
                 service.start(identity.getCoordinatorId());
+                assertTrue(activated.get());
+                System.out.println("PASS reentrant control activation first renewed the exact remaining term");
                 var active = service.acquireQueryOwnership(ordinary, identity.getCoordinatorId(), TENANT,
                         java.util.OptionalInt.of(1)).orElseThrow().anchor();
                 checkPublicationFence(service, ordinary, peerControl, LiveMaintenanceLeader.process(second));

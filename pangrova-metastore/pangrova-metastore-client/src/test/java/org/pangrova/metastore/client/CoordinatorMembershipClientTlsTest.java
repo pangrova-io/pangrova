@@ -1008,6 +1008,57 @@ final class CoordinatorMembershipClientTlsTest {
         }
     }
 
+    private enum IntervalFault { LOST_CURSOR, REPLACED, DIFFERENT_HASH, COMPACTED }
+
+    @ParameterizedTest
+    @EnumSource(IntervalFault.class)
+    void exactAcknowledgedCursorSurvivesRenewalAndRejectsUnrelatedProgress(IntervalFault fault) throws Exception {
+        try (var fixture = new Fixture()) {
+            var service = fixture.service;
+            service.nonemptyInterval = true;
+            var session = fixture.client.coordinatorMembership(ROUTE, REGISTRATION, LEASE);
+            session.register(deadline());
+            var limits = new CoordinatorCatalogBaselineClient.Limits(128, 65536, 128, 65536);
+            session.markReady(session.readCatalogBaseline(limits, deadline()), deadline());
+            var changed = session.pollCatalogInvalidation(65536, deadline());
+            assertEquals(java.util.List.of(actualRustCatalogEvent()), changed.records());
+            var installed = new AtomicReference<>("initial");
+            session.commitInvalidation(changed, deadline(),
+                    CoordinatorMembershipSession.CatalogPublication.replace(installed, "initial", "current"));
+            assertEquals("current", installed.get());
+            session.renew(deadline());
+
+            service.nonemptyInterval = false;
+            service.resumeInterval = true;
+            int writes = service.mutations;
+            var resumed = session.pollCatalogInvalidation(65536, deadline());
+            assertTrue(resumed.records().isEmpty());
+            assertTrue(resumed.affectedCatalogs().isEmpty());
+            assertTrue(session.readyLeaseLive());
+            assertEquals(writes, service.mutations);
+
+            service.intervalFault = fault;
+            var failed = assertThrows(StatusRuntimeException.class,
+                    () -> session.pollCatalogInvalidation(65536, deadline()));
+            assertEquals(fault == IntervalFault.COMPACTED ? Status.Code.FAILED_PRECONDITION : Status.Code.DATA_LOSS,
+                    failed.getStatus().getCode());
+            assertFalse(session.readyLeaseLive());
+            assertTrue(session.registeredLeaseLive());
+            assertThrows(IllegalStateException.class, () -> session.commitInvalidation(resumed, deadline()));
+            assertEquals("current", installed.get());
+            assertEquals(writes, service.mutations);
+
+            service.intervalFault = null;
+            assertThrows(IllegalStateException.class, () -> session.pollCatalogInvalidation(65536, deadline()));
+            var fresh = session.readCatalogBaseline(limits, deadline());
+            session.markReady(fresh, deadline(),
+                    CoordinatorMembershipSession.CatalogPublication.replace(installed, "current", "resynchronized"));
+            assertTrue(session.readyLeaseLive());
+            assertEquals("resynchronized", installed.get());
+            assertEquals(writes + 1, service.mutations);
+        }
+    }
+
     @Test
     void periodicEmptyObservationPreservesReadyUntilTheJournalCannotBeVerified() throws Exception {
         try (var fixture = new Fixture()) {
@@ -1507,6 +1558,8 @@ final class CoordinatorMembershipClientTlsTest {
         int status;
         int badEnrollment;
         volatile int enrollmentReads;
+        volatile boolean resumeInterval;
+        volatile IntervalFault intervalFault;
         volatile int endpointFault;
         volatile int registrationFault;
         volatile CoordinatorProcessFence predecessor;
@@ -1808,6 +1861,23 @@ final class CoordinatorMembershipClientTlsTest {
                             : "PANGROVA-META-CATALOG-INVALIDATION-INTERVAL-V1\0", 2));
             var page = CoordinatorCatalogInvalidationPage.newBuilder().setCut(cut)
                     .setCompletedSeal(ByteString.copyFrom(new byte[65]));
+            if (intervalFault == IntervalFault.COMPACTED) {
+                out.onNext(ReadCoordinatorCatalogInvalidationResponse.newBuilder()
+                        .setResyncRequired(org.pangrova.protocol.meta.v1.WorkerResyncRequired.getDefaultInstance())
+                        .build());
+                out.onCompleted();
+                return;
+            }
+            if (resumeInterval && intervalFault != IntervalFault.LOST_CURSOR) {
+                var position = actualRustCatalogEvent().getPosition();
+                progress.setFrom(position).setTo(position);
+                if (intervalFault == IntervalFault.REPLACED) {
+                    progress.setRegistrationRevision(current.getRegistrationRevision() + 1);
+                }
+                if (intervalFault == IntervalFault.DIFFERENT_HASH) {
+                    progress.setRegistrationSha256(ByteString.copyFromUtf8("s".repeat(32)));
+                }
+            }
             if (nonemptyInterval) {
                 var event = actualRustCatalogEvent();
                 var raw = event.getCanonicalEvent();

@@ -311,6 +311,7 @@ pub(super) fn receipt(
             generation: Some(o.generation),
             dropped: Some(o.dropped),
         }),
+        SourceOutcome::StreamCheckpoint(d) => O::StreamCheckpointSha256(d.to_vec()),
         SourceOutcome::Stream(o) => O::Stream(wire::SourceStreamOutcome {
             action: u32::from(o.action),
             checkpoint: o.checkpoint.to_vec(),

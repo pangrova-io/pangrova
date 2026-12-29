@@ -22,6 +22,12 @@ public interface PlanningCatalog {
 
     List<String> tables(String catalog, String schema);
 
+    /** An admitted INSERT can resolve its unpublished declaration without granting a physical table read. */
+    default Optional<org.pangrova.connector.api.metadata.table.ConnectorTableMetadata> unpublishedInsert(
+            QualifiedTableName table) {
+        return Optional.empty();
+    }
+
     /** Only a definite absence returns empty. The reader owns admission of the physical source. */
     Optional<Selection> select(QualifiedTableName table, OptionalLong snapshot);
 

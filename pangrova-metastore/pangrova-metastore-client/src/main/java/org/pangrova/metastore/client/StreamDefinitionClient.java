@@ -73,7 +73,12 @@ public final class StreamDefinitionClient extends SourceObjectTransfer<StreamDef
     }
 
     public record Definition(String name, UUID checkpoint, long epoch, boolean suspended, Table table,
-                             ExactObjectRevision original, String digest, Instant created, Instant updated) {}
+                             ExactObjectRevision original, String digest, Instant created, Instant updated,
+                             Optional<org.pangrova.protocol.meta.v1.StreamEnrollment> enrollment) {}
+
+    public StreamCheckpointClient checkpoints() {
+        return new StreamCheckpointClient(channel, route);
+    }
 
     public sealed interface Operation permits Draft, Control {}
 
@@ -235,7 +240,9 @@ public final class StreamDefinitionClient extends SourceObjectTransfer<StreamDef
             }
             var table = new Table(row.getCatalog(), row.getSchema(), row.getTable());
             rows.add(new Definition(row.getName(), checkpoint, row.getEpoch(), row.getSuspended(), table,
-                    original.revision(), original.contentSha256(), created, updated));
+                    original.revision(), original.contentSha256(), created, updated,
+                    StreamCheckpointClient.enrollment(name.isPresent(),
+                            row.hasEnrollment() ? row.getEnrollment() : null)));
         }
         return List.copyOf(rows);
     }

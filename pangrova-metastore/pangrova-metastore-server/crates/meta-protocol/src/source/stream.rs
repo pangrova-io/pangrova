@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! An authenticated statement names one stream incarnation and one predecessor epoch.
 //! The statement binds the reserved target. Only an ACK can introduce an actual object version.
+pub mod checkpoint;
 mod row;
 use crate::{
     command::{framed, read_frame, text, InstantValue},
@@ -21,6 +22,10 @@ use crate::{
 };
 pub use row::*;
 use sha2::{Digest, Sha256};
+pub struct SelectedDefinition {
+    pub head: Head,
+    pub enrollment: Option<Box<checkpoint::Enrollment>>,
+}
 pub const TAG: u8 = 76;
 pub const PURPOSE: u8 = 128;
 const MAX_BYTES: u64 = 1024 * 1024;

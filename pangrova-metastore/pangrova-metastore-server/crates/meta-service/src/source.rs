@@ -124,6 +124,14 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
         let (certificate, _permit) = self.admit(&request)?;
         embedding::read(self, certificate, request.into_inner()).await
     }
+    async fn read_running_streams(
+        &self,
+        request: Request<wire::ReadRunningStreamsRequest>,
+    ) -> Result<Response<wire::ReadRunningStreamsResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        stream::running(self, certificate, request.into_inner()).await
+    }
+
     async fn read_stream_definitions(
         &self,
         request: Request<wire::ReadStreamDefinitionsRequest>,

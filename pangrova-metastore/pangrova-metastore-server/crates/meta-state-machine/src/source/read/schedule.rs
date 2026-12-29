@@ -68,6 +68,26 @@ fn active_holder(
     maintenance_deadline(selected, target, holder, query.epoch, ready, now)
 }
 
+pub(in crate::source) fn stream_term(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    query: &meta_protocol::source::stream::RunningQuery,
+    transport: &SourceTransportActor,
+    now: InstantValue,
+) -> io::Result<Option<InstantValue>> {
+    let Some(ready) = reader_deadline(
+        selected,
+        target,
+        transport,
+        now,
+        Some(&query.holder.identity),
+    )?
+    else {
+        return Ok(None);
+    };
+    maintenance_deadline(selected, target, &query.holder, query.term, ready, now)
+}
+
 fn maintenance_deadline(
     selected: &mut Selected<'_, '_>,
     target: &MetaScopeRoute,

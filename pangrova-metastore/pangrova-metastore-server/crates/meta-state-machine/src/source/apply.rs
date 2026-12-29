@@ -7,6 +7,7 @@ use meta_protocol::storage::PersistedLogId;
 
 mod catalog_mutation;
 pub(super) mod cdc;
+pub(super) mod checkpoint;
 pub(super) mod embedding;
 mod external;
 mod file_registry;
@@ -151,6 +152,7 @@ impl Transition<'_> {
             SourceIntent::QualityResult(i) => self.quality_result(selected, i),
             SourceIntent::Index(i) => self.index_mutation(selected, i),
             SourceIntent::Embedding(i) => self.embedding(selected, i),
+            SourceIntent::StreamCheckpoint(i) => self.freeze_checkpoint(selected, i),
             SourceIntent::Stream(i) => self.stream_mutation(selected, i),
             SourceIntent::Cdc(i) => self.cdc(selected, i),
             SourceIntent::Privilege(i) => self.privilege(selected, i),

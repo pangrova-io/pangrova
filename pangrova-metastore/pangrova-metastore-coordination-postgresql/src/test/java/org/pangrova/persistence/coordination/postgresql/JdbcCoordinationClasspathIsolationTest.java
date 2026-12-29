@@ -1,11 +1,9 @@
 package org.pangrova.persistence.coordination.postgresql;
 
 import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
-import org.pangrova.persistence.coordination.postgresql.membership.JdbcCoordinatorRegistry;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
 import org.postgresql.ds.PGSimpleDataSource;
@@ -29,7 +27,6 @@ class JdbcCoordinationClasspathIsolationTest {
 
         var source = new PGSimpleDataSource();
         assertThat(new JdbcDistributedLease(source)).isInstanceOf(DistributedLease.class);
-        assertThat(new JdbcCoordinatorRegistry(source)).isInstanceOf(CoordinatorRegistry.class);
         assertThat(new JdbcWorkerRegistry(source)).isInstanceOf(WorkerRegistry.class);
     }
 }

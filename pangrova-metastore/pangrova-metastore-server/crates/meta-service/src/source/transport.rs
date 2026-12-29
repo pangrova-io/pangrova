@@ -26,6 +26,8 @@ const SELF_ACTOR_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadCurrentSourceActor";
 const EMBEDDING_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadEmbeddingModels";
+const RUNNING_STREAMS_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadRunningStreams";
 const STREAM_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadStreamDefinitions";
 const SECURITY_AUDIT_READ_PATH: &str =
@@ -155,7 +157,7 @@ where
         let service = match req.uri().path() {
             MUTATE_PATH | RESOLVE_PATH => &mut self.receipt,
             EMBEDDING_READ_PATH | SECURITY_AUDIT_READ_PATH => &mut self.security_audit,
-            STREAM_READ_PATH => &mut self.stream,
+            RUNNING_STREAMS_PATH | STREAM_READ_PATH => &mut self.stream,
             FILE_REGISTRY_READ_PATH => &mut self.file_registry,
             SELF_ACTOR_PATH | SQL_SESSION_READ_PATH | QUALITY_RESULT_PATH => &mut self.ordinary,
             CATALOG_ACL_READ_PATH => &mut self.catalog_acl,

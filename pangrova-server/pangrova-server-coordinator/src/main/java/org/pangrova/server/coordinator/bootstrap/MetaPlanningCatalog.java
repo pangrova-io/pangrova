@@ -1,6 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority;
@@ -72,7 +74,8 @@ final class MetaPlanningCatalog implements PlanningCatalog {
             if (!snapshot.matches(descriptor)) {
                 throw new CatalogBackendException("The selected catalog deployment changed");
             }
-            return MetaCatalogDeploymentProjection.managedIceberg(descriptor);
+            return MetaCatalogDeploymentProjection.managedIceberg(descriptor)
+                    || MetaCatalogDeploymentProjection.managedPaimon(descriptor) && insert(name).isPresent();
         });
     }
 
@@ -111,9 +114,28 @@ final class MetaPlanningCatalog implements PlanningCatalog {
                 : List.of());
     }
 
+    private Optional<MetaPaimonInsert> insert(String catalog) {
+        return session.getQueryAuthority().filter(ConnectorMetadataScope.class::isInstance)
+                .map(ConnectorMetadataScope.class::cast)
+                .flatMap(owner -> owner.begunMetadata(catalog)).filter(MetaPaimonInsert.class::isInstance)
+                .map(MetaPaimonInsert.class::cast);
+    }
+
+    @Override
+    public Optional<ConnectorTableMetadata> unpublishedInsert(QualifiedTableName table) {
+        return insert(table.catalog()).map(lease -> authorized(access -> {
+            var catalog = current(access, table.catalog()).orElseThrow(() ->
+                    new AccessDeniedException("Missing unpublished INSERT catalog"));
+            return lease.declaration(session, table, catalog, access);
+        }));
+    }
+
     @Override
     public Optional<Selection> select(QualifiedTableName key, OptionalLong snapshot) {
         return authorized(access -> {
+            if (insert(key.catalog()).isPresent()) {
+                throw new AccessDeniedException("Unpublished INSERT cannot authorize a physical read");
+            }
             // Name-only grants cannot follow a drop and recreation under a different physical UUID.
             if ("__pangrova_materializations".equalsIgnoreCase(key.schema())
                     || !access.canAccessSchema(key.catalog(), key.schema())

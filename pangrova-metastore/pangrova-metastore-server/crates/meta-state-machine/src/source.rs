@@ -53,7 +53,7 @@ pub use read::{
     IcebergInputContext, SourceActiveTenantRead, SourceSqlSessionRead,
 };
 pub use security_audit::{read_security_audit, AuditPage};
-pub use stream::read_stream_definitions;
+pub use stream::{read_running_streams, read_stream_definitions};
 pub use worker::{
     read_worker_execution_authority, SelectedWorkerExecutionProof, WorkerExecutionProofIntent,
 };

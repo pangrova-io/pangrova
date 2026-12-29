@@ -185,7 +185,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
     @FunctionalInterface
     interface MaintenanceElection {
         void verify(ExecutionOwnerClient first, CoordinatorMembershipSession a,
-                ExecutionOwnerClient second, CoordinatorMembershipSession b);
+                ExecutionOwnerClient second, CoordinatorMembershipSession b, Runnable successor);
     }
 
     @FunctionalInterface
@@ -856,17 +856,71 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             }
             var coordSessionB = readyCoordinator(coordBClient, coordRoute, workload, "coordinator-b", "inc-two");
             if (election.isPresent()) {
-                election.get().lease().verify(
-                        coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8), coordSessionA,
-                        coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8), coordSessionB);
+                var alpha = workerSession(alphaClient, workerRoute, "worker-alpha", DOMAIN, alphaInc, hardLease,
+                        inventory, true);
+                workerSession(betaClient, workerRoute, "worker-beta", DOMAIN, betaInc, hardLease, inventory, true);
+                workerSession(gammaClient, workerRoute, "worker-gamma", DOMAIN, gammaInc, hardLease, inventory, true);
+                Snapshot finalRoster;
+                try (var active = watchReader(coordAClient, workerRoute);
+                        var standby = watchReader(coordBClient, workerRoute)) {
+                    var initial = active.resync(deadline(10));
+                    assertEquals(List.of("worker-alpha", "worker-beta", "worker-gamma"), readyWorkers(initial));
+                    assertTrue(standby.selected().isEmpty());
+                    election.orElseThrow().lease().verify(
+                            coordAClient.executionOwner(execution, coordSessionA.expectedPrivatePeerFence(), 8),
+                            coordSessionA,
+                            coordBClient.executionOwner(execution, coordSessionB.expectedPrivatePeerFence(), 8),
+                            coordSessionB, () -> {
+                                assertEquals(initial.members(), standby.resync(deadline(10)).members());
+                                var first = coordSessionA.expectedPrivatePeerFence();
+                                var second = coordSessionB.expectedPrivatePeerFence().getIdentity();
+                                var limit = deadline(10);
+                                var endpoint = coordAClient.coordinatorMembershipClient(coordRoute, first.getIdentity())
+                                        .readEndpoint(first, new org.pangrova.execution.api.ownership.ExecutionProcess(
+                                                second.getCoordinatorId(), second.getIncarnation()), limit, call(limit));
+                                assertEquals("coordinator-b", endpoint.owner().coordinatorId());
+                                assertEquals("inc-two", endpoint.owner().incarnation());
+                                assertEquals("coordinator-b.coordinator.example", endpoint.owner().host());
+                                assertEquals(8080, endpoint.owner().port());
+                            });
+                    workerSession(deltaClient, workerRoute, "worker-delta", DOMAIN, deltaInc, hardLease,
+                            inventory, true);
+                    assertEquals(List.of("worker-alpha", "worker-beta", "worker-delta", "worker-gamma"),
+                            readyWorkers(standby.resync(deadline(10))));
+                    alpha.beginDrain(deadline(10));
+                    assertFalse(alpha.admissionOpen());
+                    alpha.unregister(deadline(10));
+                    assertFalse(alpha.admissionOpen());
+                    finalRoster = standby.resync(deadline(10));
+                    assertEquals(List.of("worker-beta", "worker-delta", "worker-gamma"), readyWorkers(finalRoster));
+                }
+                System.out.println("PASS successor discovered three exact Workers, scaled to four and drained one");
                 var closed = LiveQueryJournal.verifyQuality(work,
                         executionSpec.getExecutionOwner().getJournalProvider(), sourceRoute, execution,
                         coordAClient, coordSessionA, issuerClient, journalClient);
                 var pending = election.orElseThrow().turnover().verify(coordRoute, sourceRoute, execution,
                         coordAClient, coordSessionA, coordBClient, coordSessionB, issuerClient, journalClient,
                         closed.scheduled().next());
-                for (var active : clients) active.close();
+                try (var beforeStop = watchReader(coordBClient, workerRoute)) {
+                    assertEquals(finalRoster.members(), beforeStop.resync(deadline(10)).members());
+                    for (var active : clients) active.close();
+                    var disconnected = assertThrows(IllegalStateException.class,
+                            () -> beforeStop.resync(deadline(10)));
+                    assertTrue(disconnected.getMessage().contains("Meta endpoint is closed"));
+                    assertTrue(beforeStop.selected().isEmpty());
+                }
                 var restarted = restartRegistryServer(binary, configPath, processes, server);
+                var promoted = client(clients, authority, coordBId, userPort, userLeafHex);
+                try (var recovered = watchReader(promoted, workerRoute)) {
+                    assertTrue(recovered.selected().isEmpty());
+                    assertEquals(finalRoster.members(), recovered.resync(deadline(10)).members());
+                    var joined = client(clients, authority, epsilonId, userPort, userLeafHex);
+                    workerSession(joined, workerRoute, "worker-epsilon", DOMAIN, epsilonInc, hardLease,
+                            inventory, true);
+                    assertEquals(List.of("worker-beta", "worker-delta", "worker-epsilon", "worker-gamma"),
+                            readyWorkers(recovered.resync(deadline(10))));
+                }
+                System.out.println("PASS disconnected discovery fenced, exact roster and new join after Rust restart");
                 var auditClient = client(clients, authority, coordAId, userPort, userLeafHex);
                 var signer = client(clients, authority, issuerId, userPort, userLeafHex);
                 var custody = client(clients, authority, journalId, userPort, userLeafHex);
@@ -1597,6 +1651,12 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
         assertEquals(workerRoles.getCurrent(), retained.getCurrent());
         assertEquals(workerRoles.getOrdinaryScoped(), retained.getOrdinaryScoped());
         assertTrue(Long.compareUnsigned(retained.getApplied().getIndex(), workerRoles.getApplied().getIndex()) > 0);
+    }
+
+    private static List<String> readyWorkers(Snapshot snapshot) {
+        return snapshot.members().entrySet().stream()
+                .filter(entry -> entry.getValue().lease().lifecycle() == WorkerRegistryWatchProjection.Lifecycle.READY)
+                .map(java.util.Map.Entry::getKey).sorted().toList();
     }
 
     private static RegistryDiscovery watchReader(MetaClient client, MetaRoute registry) {

@@ -179,6 +179,14 @@ receipt without resubmitting. The fixture also checks that an expired
 original cannot displace a successor and that unrelated lease keys fail
 before any mutation.
 
+The same run registers three Workers on the authenticated registry. During
+control handoff the successor must list the same registrations and the
+former owner must see its peer's current Ready address. A fourth Worker
+joins before one drains and retires. Losing the channel must invalidate
+discovery. A fresh client verifies the surviving identities and leases
+after MetaServer restart and observes a new Worker joining. Reentrant acquisition must renew the exact
+control term before activating leader work.
+
 An accepted ordinary query can hold one quality read while its Coordinator
 work is active. The check rejects a stale parent token, a different tenant,
 a second child and nested borrowing. Even after a terminal event and work

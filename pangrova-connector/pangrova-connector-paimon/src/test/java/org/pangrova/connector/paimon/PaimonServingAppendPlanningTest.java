@@ -221,7 +221,15 @@ class PaimonServingAppendPlanningTest {
     }
 
     private static PaimonServingCatalog.Selected selected(Map<String, String> options) {
-        String location = "s3://fixture-bucket/warehouse/events";
+        var original = initial(options);
+        return new PaimonServingCatalog.Selected(
+                new PaimonRetainedPublication(original.root(), UUID.randomUUID(), 4, HASH, HASH, HASH, 1),
+                original.seed(), original.declaration());
+    }
+
+    static PaimonServingCatalog.Initial initial(Map<String, String> options) {
+        var uuid = UUID.randomUUID();
+        String location = "s3://fixture-bucket/warehouse/pg-" + uuid;
         var properties = Map.of("warehouse", "s3://fixture-bucket/warehouse", "metastore", "pangrova",
                 "native.storage.s3.endpoint", "https://fixture.invalid", "native.storage.s3.region", "us-west-1",
                 "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "true",
@@ -232,11 +240,10 @@ class PaimonServingAppendPlanningTest {
         var seed = format.initialSchema(new ConnectorTableMetadata(TABLE, List.of("id"),
                 List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)),
                 options), location);
-        var root = new PaimonRetainedPublication.Root(declaration.deployment(), "tenant", UUID.randomUUID(), "main",
+        var root = new PaimonRetainedPublication.Root(declaration.deployment(), "tenant", uuid, "main",
                 TABLE.schema(), TABLE.table(), format.scope(properties, location), 0,
                 seed.fingerprint());
-        return new PaimonServingCatalog.Selected(
-                new PaimonRetainedPublication(root, UUID.randomUUID(), 4, HASH, HASH, HASH, 1), seed, declaration);
+        return new PaimonServingCatalog.Initial(root, UUID.randomUUID(), seed, declaration);
     }
 
     private static PaimonServingConnector connector(AtomicReference<PaimonServingCatalog.Selected> state) {
@@ -267,13 +274,17 @@ class PaimonServingAppendPlanningTest {
         });
     }
 
-    private static ConnectorSession session() {
+    static ConnectorSession session() {
+        return session("tenant", "writer", Optional.empty());
+    }
+
+    static ConnectorSession session(String tenant, String actor, Optional<ConnectorQueryAuthority> authority) {
         return new ConnectorSession() {
-            @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
-            @Override public String getUser() { return "writer"; }
+            @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return authority; }
+            @Override public String getUser() { return actor; }
             @Override public Optional<String> getCatalog() { return Optional.of("lake"); }
             @Override public Optional<String> getSchema() { return Optional.of("db"); }
-            @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant"); }
+            @Override public Map<String, String> getProperties() { return Map.of("tenant_id", tenant); }
         };
     }
 }

@@ -63,6 +63,16 @@ final class PlanningTableResolver {
             throw new IllegalArgumentException("A complete selected read cannot replace an incremental range");
         }
         var requested = PlanningSnapshotSelectors.snapshot(session, key.catalog(), key.schema(), key.table());
+        if (requested.isEmpty() && exact.isEmpty()) {
+            var target = catalog.unpublishedInsert(key);
+            if (target.isPresent()) {
+                var definition = target.orElseThrow();
+                if (!definition.table().equals(new SchemaTableName(key.schema(), key.table()))) {
+                    throw new IllegalStateException("Unpublished INSERT declaration changed target");
+                }
+                return Optional.of(new MetadataResolvedTable(definition));
+            }
+        }
         var result = catalog.select(key, requested);
         var expected = exact.get(key);
         if (result.isEmpty() && expected != null) {

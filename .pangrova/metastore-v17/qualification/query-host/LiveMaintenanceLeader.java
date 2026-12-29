@@ -67,7 +67,7 @@ public final class LiveMaintenanceLeader implements ClientInterceptor {
     }
 
     public void verify(ExecutionOwnerClient first, CoordinatorMembershipSession a,
-            ExecutionOwnerClient second, CoordinatorMembershipSession b) {
+            ExecutionOwnerClient second, CoordinatorMembershipSession b, Runnable checkSuccessor) {
         var lease = lease(first, a);
         var other = lease(second, b);
         var owner = MetaLeadershipLease.maintenanceHolder(a.expectedPrivatePeerFence());
@@ -154,11 +154,12 @@ public final class LiveMaintenanceLeader implements ClientInterceptor {
         assertEquals(mutations + 1, sent.size());
         assertTrue(changing.release(KEY, owner, held.epoch()));
         System.out.println("PASS only the original admitted process could resolve its pending grant");
-        checkControl(first, a, second, b, duration);
+        checkControl(first, a, second, b, duration, checkSuccessor);
     }
 
     private void checkControl(ExecutionOwnerClient first, CoordinatorMembershipSession a,
-                              ExecutionOwnerClient second, CoordinatorMembershipSession b, Duration duration) {
+                              ExecutionOwnerClient second, CoordinatorMembershipSession b, Duration duration,
+                              Runnable checkSuccessor) {
         var owner = process(a);
         var peer = process(b);
         var control = MetaLeadershipLease.control(budget -> new MetaExecutionAnchorStore.Authority(
@@ -188,6 +189,8 @@ public final class LiveMaintenanceLeader implements ClientInterceptor {
         assertTrue(replacement.epoch() > grant.epoch());
         assertFalse(control.release(key, owner, grant.epoch()));
         assertFalse(control.tryRenew(key, owner, grant.epoch(), duration));
+        assertEquals(replacement, control.currentHolder(key).orElseThrow());
+        checkSuccessor.run();
         assertEquals(replacement, control.currentHolder(key).orElseThrow());
         assertEquals(job, maintenance.currentHolder(KEY).orElseThrow());
         assertTrue(other.release(key, peer, replacement.epoch()));

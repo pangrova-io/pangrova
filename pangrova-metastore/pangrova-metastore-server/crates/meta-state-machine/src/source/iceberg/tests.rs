@@ -360,6 +360,7 @@ fn materialization_occupies_original_namespace_and_prevents_table_shadowing() {
     with_db("publication-name", |db, limits| {
         put(db, limits, namespace(1, vec![]));
         let create = CreateTable {
+            permit: None,
             namespace: "raw".into(),
             table: "daily".into(),
             table_uuid: [8; 16],

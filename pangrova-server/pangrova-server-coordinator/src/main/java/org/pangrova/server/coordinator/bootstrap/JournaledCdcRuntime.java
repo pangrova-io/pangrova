@@ -311,6 +311,19 @@ final class JournaledCdcRuntime implements AutoCloseable {
     static FrozenSourceCheckpoint freezeSourceCheckpoint(StreamState state, CdcSourceReader reader,
             CdcTaskPlanner.SourceOffsets observed, Map<TopicPartitionOffset, Long> starts,
             StreamOffsetStore offsetStore, Runnable requireCurrent) {
+        var selection = selectInitialPositions(reader, observed, starts, requireCurrent);
+        observed = selection.source();
+        var positions = selection.positions();
+        starts = offsetStore.freezeObservedPositions(state, observed.inventory(), positions);
+        observed.requireCompleteCheckpoint(starts);
+        return new FrozenSourceCheckpoint(observed, starts);
+    }
+
+    record InitialPositions(CdcTaskPlanner.SourceOffsets source,
+                            Map<TopicPartitionOffset, CdcInitialPosition> positions) {}
+
+    static InitialPositions selectInitialPositions(CdcSourceReader reader, CdcTaskPlanner.SourceOffsets observed,
+            Map<TopicPartitionOffset, Long> starts, Runnable requireCurrent) {
         var uninitialized = observed.uninitialized(starts);
         Map<TopicPartitionOffset, CdcInitialPosition> positions = Map.of();
         if (!uninitialized.isEmpty()) {
@@ -330,9 +343,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
             observed = refreshed;
         }
         requireCurrent.run();
-        starts = offsetStore.freezeObservedPositions(state, observed.inventory(), positions);
-        observed.requireCompleteCheckpoint(starts);
-        return new FrozenSourceCheckpoint(observed, starts);
+        return new InitialPositions(observed, Map.copyOf(positions));
     }
 
     private record IdleCheckpoint(String tenantId, String checkpointId, long streamEpoch, long maintenanceTerm,

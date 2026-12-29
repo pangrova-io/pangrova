@@ -9,6 +9,25 @@ fn prefix(g: u64, kind: u8) -> Result<Vec<u8>, CodecError> {
     framed(&mut p, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
     Ok(p)
 }
+pub fn running_prefix(g: u64) -> Result<Vec<u8>, CodecError> {
+    prefix(g, 4)
+}
+pub fn running_key(g: u64, id: &Id) -> Result<Vec<u8>, CodecError> {
+    let mut p = running_prefix(g)?;
+    p.extend(id);
+    Ok(p)
+}
+pub struct RunningQuery {
+    pub holder: crate::coordinator::CoordinatorFence,
+    pub term: i64,
+    pub after: Option<Id>,
+}
+pub struct RunningPage {
+    pub valid_through: InstantValue,
+    pub revision: u64,
+    pub next: Option<Id>,
+    pub streams: Vec<(Identity, u64)>,
+}
 pub fn tenant_prefix(g: u64, tenant: &str) -> Result<Vec<u8>, CodecError> {
     let mut p = prefix(g, 1)?;
     framed(&mut p, tenant.as_bytes())?;
@@ -138,6 +157,7 @@ impl Pending {
 pub enum Cell {
     Head(Head),
     Pending(Box<Pending>),
+    Running(Identity),
     Retired(Head),
 }
 impl Cell {
@@ -145,6 +165,7 @@ impl Cell {
         match self {
             Self::Head(h) => head_key(g, &h.identity.subject.tenant, &h.identity.name),
             Self::Pending(p) => pending_key(g, &p.request.owner.execution_id),
+            Self::Running(id) => running_key(g, &id.checkpoint),
             Self::Retired(h) => {
                 let mut key = prefix(g, 3)?;
                 key.extend(h.identity.checkpoint);
@@ -166,6 +187,10 @@ impl Cell {
                 p.push(2);
                 t.append(p)
             }
+            Self::Running(id) => {
+                p.push(4);
+                id.append(p)
+            }
             Self::Retired(h) => {
                 p.push(3);
                 h.append(p)
@@ -176,6 +201,7 @@ impl Cell {
         match r.u8()? {
             1 => Ok(Self::Head(Head::read(r)?)),
             2 => Ok(Self::Pending(Box::new(Pending::read(r)?))),
+            4 => Ok(Self::Running(Identity::read(r)?)),
             3 => Ok(Self::Retired(Head::read(r)?)),
             _ => Err(CodecError::Kind),
         }

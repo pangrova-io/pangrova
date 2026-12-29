@@ -100,6 +100,25 @@ impl Transition<'_> {
             }
             prior
         };
+        // The running index shares the exact head CAS and the durable receipt.
+        let running = current.as_ref().is_some_and(|h| !h.suspended);
+        let next_running = match &intent.action {
+            Action::Define(_, OriginalAction::Commit(_)) => current.is_none() || running,
+            Action::Resume => true,
+            Action::Suspend | Action::Drop => false,
+            _ => running,
+        };
+        if running != next_running {
+            let index = Cell::Running(identity.clone());
+            let key = index.key(g).map_err(err)?;
+            match (selected.source(key.clone())?, next_running) {
+                (None, true) => changes.push(write(index)?),
+                (Some(SourceCell::Stream(cell)), false) if *cell == index => {
+                    changes.push(Change::Delete(key))
+                }
+                _ => return Err(conflict()),
+            }
+        }
         match &intent.action {
             Action::Define(draft, action) => {
                 let slot = pending(selected, query)?;

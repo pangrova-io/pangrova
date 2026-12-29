@@ -152,7 +152,7 @@ pub fn read_stream_definitions(
     query: &StreamQuery,
     membership: PersistedStoredMembership,
     limits: crate::ApplyLimits,
-) -> io::Result<Option<Vec<Head>>> {
+) -> io::Result<Option<Vec<stream::SelectedDefinition>>> {
     if !query.valid() {
         return Ok(None);
     }
@@ -193,8 +193,100 @@ pub fn read_stream_definitions(
                 &h.identity.table.catalog,
             )?
         {
-            visible.push(h);
+            let enrollment = if query.name.is_some() {
+                let k = stream::checkpoint::key(generation, &h.identity.checkpoint).map_err(err)?;
+                match selected.source(k)? {
+                    None => None,
+                    Some(SourceCell::StreamCheckpoint(row)) if row.identity == h.identity => {
+                        Some(row)
+                    }
+                    _ => return Err(err("wrong stream checkpoint binding")),
+                }
+            } else {
+                None
+            };
+            visible.push(stream::SelectedDefinition {
+                head: h,
+                enrollment,
+            });
         }
     }
     Ok((!selected.exhausted).then_some(visible))
+}
+
+/// The scope is the current managed source generation held by this process.
+/// Read at most eight index entries. Revoked owners never yield a discovery row.
+pub fn read_running_streams(
+    view: &ReadView<'_>,
+    generation: u64,
+    applied: PersistedLogId,
+    target: &MetaScopeRoute,
+    query: &stream::RunningQuery,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+    now: InstantValue,
+    membership: PersistedStoredMembership,
+    limits: crate::ApplyLimits,
+) -> io::Result<Option<stream::RunningPage>> {
+    if query.term <= 0 || query.after == Some([0; 16]) {
+        return Ok(None);
+    }
+    let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
+    let Some(valid_through) = read::stream_term(&mut selected, target, query, transport, now)?
+    else {
+        return Ok(None);
+    };
+    let Some(AclCell::AuthorizationRevision(revision)) =
+        selected.acl(AclIdentity::AuthorizationRevision)?
+    else {
+        return Ok(None);
+    };
+    let mut result = stream::RunningPage {
+        valid_through,
+        revision,
+        next: None,
+        streams: Vec::new(),
+    };
+    let prefix = stream::running_prefix(generation).map_err(err)?;
+    let after = query
+        .after
+        .map(|id| stream::running_key(generation, &id))
+        .transpose()
+        .map_err(err)?;
+    let done =
+        selected.table_range_after::<SourceCell>(&prefix, after.as_deref(), 8, |sel, page| {
+            for (_, cell) in page.rows {
+                let SourceCell::Stream(row) = cell else {
+                    return Err(err("invalid running stream index"));
+                };
+                let Cell::Running(identity) = *row else {
+                    return Err(err("expected running stream"));
+                };
+                result.next = Some(identity.checkpoint);
+                let actor = &identity.subject;
+                let Some(current) = head(sel, &actor.tenant, &identity.name)? else {
+                    return Err(err("missing running stream"));
+                };
+                if current.suspended || current.identity != identity {
+                    return Err(err("changed running stream identity"));
+                }
+                let Some(owned) = load_acl(sel, &actor.tenant, &actor.principal)? else {
+                    continue;
+                };
+                let refs = owned.refs();
+                let acl = owned.view(&refs);
+                if acl.require_active(&actor.principal, &actor.tenant).is_ok()
+                    && acl
+                        .require_insert(&actor.principal, &identity.table)
+                        .is_ok()
+                    && read::semantic::visible_catalog(sel, &actor.tenant, &identity.table.catalog)?
+                {
+                    result.streams.push((identity, current.epoch));
+                }
+            }
+            Ok(())
+        })?;
+    if done {
+        result.next = None
+    }
+    Ok((!selected.exhausted).then_some(result))
 }

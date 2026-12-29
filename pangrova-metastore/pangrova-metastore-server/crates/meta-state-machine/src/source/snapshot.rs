@@ -1684,8 +1684,31 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             SourceRelativeValue::Source(SourceCell::Embedding(model)) => {
                 model.digest().map_err(err)?;
             }
-            SourceRelativeValue::Source(SourceCell::Stream(cell)) => {
+            SourceRelativeValue::Source(SourceCell::StreamCheckpoint(cell)) => {
                 cell.validate().map_err(err)?;
+            }
+            SourceRelativeValue::Source(SourceCell::Stream(cell)) => {
+                use meta_protocol::source::stream::{head_key, Cell};
+                cell.validate().map_err(err)?;
+                match cell.as_ref() {
+                    Cell::Running(identity) => {
+                        let key =
+                            head_key(self.generation, &identity.subject.tenant, &identity.name)
+                                .map_err(err)?;
+                        if !matches!(self.source(key)?,SourceCell::Stream(head) if matches!(&*head,Cell::Head(h) if !h.suspended&&h.identity==*identity))
+                        {
+                            return Err(err("orphan running stream"));
+                        }
+                    }
+                    Cell::Head(h) if !h.suspended => {
+                        let index = Cell::Running(h.identity.clone());
+                        if !matches!(self.source(index.key(self.generation).map_err(err)?)?,SourceCell::Stream(active) if *active==index)
+                        {
+                            return Err(err("missing running stream index"));
+                        }
+                    }
+                    _ => {}
+                }
             }
             SourceRelativeValue::Source(SourceCell::Cdc(lease)) => {
                 lease.expires().map_err(err)?;

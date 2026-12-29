@@ -119,22 +119,26 @@ final class MetaStreamDefinitions implements StreamStateStore {
         }
     }
 
+    static StreamState readOriginal(Scope scope, Definition row, MetaSourceObjects store,
+            org.pangrova.metastore.client.MetaCallDeadline workflow, Runnable requireLive) throws IOException {
+        String path = store.location().requireRevisionPath(store.provider().storageType(), row.original());
+        String prefix = tenantRoot(scope.tenant());
+        if (!path.startsWith(prefix) || !path.substring(prefix.length())
+                .matches("[0-9a-f]{64}/" + row.digest() + "[.]json")) {
+            throw new IOException("Stream original differs from its tenant or digest namespace");
+        }
+        var bytes = store.read(row.original(), row.digest(), MAX_BYTES,
+                workflow, requireLive);
+        return JsonMapperFactory.shared().readValue(bytes, Original.class).materialize(scope, row);
+    }
+
     private List<StreamState> read(Optional<String> name) {
         try {
             requireCurrent();
             var result = new ArrayList<StreamState>();
             var rows = authority.read(scope, name, deadline, access.workflow());
             for (var row : rows) {
-                var store = storage();
-                String path = store.location().requireRevisionPath(store.provider().storageType(), row.original());
-                String prefix = tenantRoot(scope.tenant());
-                if (!path.startsWith(prefix) || !path.substring(prefix.length())
-                        .matches("[0-9a-f]{64}/" + row.digest() + "[.]json")) {
-                    throw new IOException("Stream original differs from its tenant or digest namespace");
-                }
-                var bytes = store.read(row.original(), row.digest(), MAX_BYTES,
-                        access.workflow(), this::requireCurrent);
-                result.add(JsonMapperFactory.shared().readValue(bytes, Original.class).materialize(scope, row));
+                result.add(readOriginal(scope, row, storage(), access.workflow(), this::requireCurrent));
             }
             requireCurrent();
             return List.copyOf(result);

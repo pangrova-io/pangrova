@@ -625,6 +625,14 @@ pub fn qualify_source_transport(
             };
             auth
         }
+        SourceIntent::StreamCheckpoint(i) => {
+            let Some(until) = apply::checkpoint::authorize(&mut selected, i, target, now)? else {
+                no!()
+            };
+            SourceAuthorization {
+                expires_at: Some(until),
+            }
+        }
         SourceIntent::Stream(i) => {
             let Some(auth) = stream::authorize(&mut selected, i, target, now, &policy, provider)?
             else {

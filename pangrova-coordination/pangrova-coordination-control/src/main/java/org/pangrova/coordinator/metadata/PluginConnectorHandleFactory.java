@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.metadata;
 
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;
+import org.pangrova.protocol.catalog.PaimonInitialInsert;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
@@ -204,6 +205,32 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
         return CatalogStorageRoutingContract.requireInstalledIdentity(storage, descriptor.storageContract());
     }
 
+    /** Open a statement-owned handle with no other catalog or mutation capabilities. */
+    @Internal
+    public ConnectorCatalogHandle openInitialInsert(CatalogDescriptor descriptor, PaimonInitialInsert context) {
+        var initial = context.original();
+        var declaration = initial.declaration();
+        var deployment = declaration.deployment();
+        if (descriptor.deploymentUse() != CatalogDeploymentUse.SERVING || !"paimon".equals(descriptor.provider())
+                || !descriptor.provider().equals(declaration.provider())
+                || !descriptor.name().equals(deployment.catalog())
+                || !descriptor.incarnationId().equals(deployment.incarnation())
+                || descriptor.revision() != deployment.revision()
+                || !descriptor.allowedTenants().equals(declaration.allowedTenants())
+                || !descriptor.properties().equals(declaration.properties())
+                || !java.util.Objects.equals(descriptor.storageContract(), declaration.storageContract())) {
+            throw new SecurityException("Paimon INSERT catalog declaration changed");
+        }
+        var factory = resolveFactory(descriptor.provider());
+        var storage = installedStorageContract(descriptor);
+        CatalogStorageRoutingContract.validateRaw(storage, descriptor.properties());
+        var resolved = resolveProperties(descriptor.providerProperties(), initial.root().tenant());
+        CatalogStorageRoutingContract.validateResolved(storage, descriptor.properties(), resolved);
+        factory.validateConfiguration(resolved);
+        context.requireCurrent().run();
+        return new ConnectorCatalogHandle(descriptor, factory.create(descriptor.name(), resolved, context), storage);
+    }
+
     private ConnectorFactory resolveFactory(String provider) {
         return plugins.registry().find(provider).orElseThrow(() -> new CatalogProviderNotFoundException(
                 "No ConnectorFactory found for provider '" + provider + "'"));
@@ -212,7 +239,7 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
     private Connector createConnector(ConnectorFactory factory, CatalogDescriptor descriptor,
             ConnectorStorageContract storage) {
         CatalogStorageRoutingContract.validateRaw(storage, descriptor.properties());
-        Map<String, String> resolvedProps = resolveProperties(descriptor.providerProperties());
+        Map<String, String> resolvedProps = resolveProperties(descriptor.providerProperties(), null);
         CatalogStorageRoutingContract.validateResolved(storage, descriptor.properties(), resolvedProps);
         Optional<NativeDatasetControlPlane> port = java.util.Objects.requireNonNull(nativeControl.apply(descriptor));
         var source = java.util.Objects.requireNonNull(sourceCatalog.apply(descriptor));
@@ -228,10 +255,10 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
         return factory.create(descriptor.name(), resolvedProps, context);
     }
 
-    private Map<String, String> resolveProperties(Map<String, String> properties) {
+    private Map<String, String> resolveProperties(Map<String, String> properties, String tenant) {
         Map<String, String> resolved = new HashMap<>(properties.size());
         properties.forEach((key, value) -> resolved.put(
-                key, SecretTemplates.resolve(secretResolver, value, null)));
+                key, SecretTemplates.resolve(secretResolver, value, tenant)));
         return resolved;
     }
 }

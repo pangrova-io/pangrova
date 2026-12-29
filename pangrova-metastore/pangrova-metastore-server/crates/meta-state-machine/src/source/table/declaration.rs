@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Resolve one unpublished Paimon declaration. Both ALTER and metadata reads
+//! Resolve one unpublished Paimon declaration. All observation purposes
 //! must observe the same original reservations and the same latest schema.
 use super::{err, Selected};
 use meta_protocol::{
     managed::{
         format::{ManagedFormat, NativeNameIndex},
-        iceberg::{ManagedPaimonSchemaRead, VisibleNames},
+        iceberg::{ManagedPaimonSchemaRead, PaimonSchemaPurpose, VisibleNames},
     },
     source::{
         acl::{AclCell, AclIdentity, ScopePrivileges, TableIdentity},
@@ -23,14 +23,20 @@ pub(in crate::source) fn authorized(
     privileges: &ScopePrivileges<'_>,
     namespace: &str,
     table: &str,
-    for_alter: bool,
+    purpose: PaimonSchemaPurpose,
 ) -> io::Result<Option<ManagedPaimonSchemaRead>> {
     // Name-only grants cannot follow a different table UUID into a reused name.
-    let privilege = if for_alter { "ALTER" } else { "SELECT" };
+    let required: &[&str] = match purpose {
+        PaimonSchemaPurpose::Describe => &["SELECT"],
+        PaimonSchemaPurpose::Alter => &["ALTER"],
+        PaimonSchemaPurpose::Append => &["SELECT", "ALTER", "INSERT"],
+    };
     if catalog.provider != "paimon"
-        || privileges
-            .require(&catalog.name, Some(namespace), None, privilege)
-            .is_err()
+        || required.iter().any(|privilege| {
+            privileges
+                .require(&catalog.name, Some(namespace), None, privilege)
+                .is_err()
+        })
     {
         return Ok(None);
     }

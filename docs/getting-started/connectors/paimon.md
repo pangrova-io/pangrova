@@ -42,6 +42,12 @@ an authorized table is present. Registration alone creates no warehouse
 object and grants no permission to publish a snapshot. The write and
 compaction examples below require their own publication authority.
 
+For a first insert, the Coordinator asks MetaServer for the current empty
+table declaration under the caller's `INSERT` privilege. Planning binds the
+table UUID, schema and authorization revision to this statement. A changed
+schema, tenant or execution owner invalidates that selection. An authorized
+SDK writer must still accept the task before a snapshot can be published.
+
 ## Snapshot publication and recovery
 
 Distributed commit retries remain inside the Paimon SDK, which tracks snapshot

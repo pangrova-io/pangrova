@@ -57,6 +57,10 @@ record PaimonCreateDeclaration(UUID uuid, String root, String storageNamespace, 
         Sha256Digests.updateUtf8Frame(digest, incarnation);
         Sha256Digests.updateUtf8Frame(digest, execution);
         Sha256Digests.updateUtf8Frame(digest, acceptance);
+        return uuid(digest);
+    }
+
+    static UUID uuid(java.security.MessageDigest digest) {
         var id = ByteBuffer.wrap(digest.digest());
         long high = id.getLong() & ~UUID_VERSION_MASK | UUID_VERSION_8;
         long low = id.getLong() & UUID_VARIANT_PAYLOAD | Long.MIN_VALUE;

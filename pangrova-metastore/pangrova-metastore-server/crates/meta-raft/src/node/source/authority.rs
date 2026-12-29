@@ -543,6 +543,21 @@ impl RunningGroup {
         )
         .await
     }
+    pub async fn read_running_streams(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::source::stream::RunningQuery,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::source::stream::RunningPage>,
+        ReadFailure,
+    > {
+        authority::read_running_streams(&self.raft, route, query, certificate, deadline, clock)
+            .await
+    }
+
     pub async fn read_scheduled_quality_rules(
         &self,
         route: MetaScopeRoute,

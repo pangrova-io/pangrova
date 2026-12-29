@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.metastore.client.PaimonCatalogClient;
+import org.pangrova.metastore.client.PaimonCatalogClient.SchemaPurpose;
 import org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.query.api.enums.StatementCategory;
@@ -22,7 +23,7 @@ record MetaPaimonAlterTask(MetaPaimonTables tables) implements MetadataTask<AddC
         return tables.execute(statement, context, target, selected -> {
             var binding = CoordinatorMetaSqlSessionAdmission.requireDdl(context);
             var deadline = selected.limit(binding);
-            var previous = selected.read(true, deadline);
+            var previous = selected.read(SchemaPurpose.ALTER, deadline);
             var next = add(statement, previous, tables.resolved(selected), tables.pluginDirectory());
             var access = selected.access();
             var intent = new PaimonCatalogClient.AddColumn(binding.owner(), binding.acceptanceSha256(),
