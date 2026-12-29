@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import com.google.protobuf.ByteString;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.pangrova.common.api.annotation.Internal;
@@ -9,11 +8,8 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec;
 import org.pangrova.metastore.client.MetaCallDeadline;
-import org.pangrova.metastore.client.QueryJournalAuthorityClient;
-import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
 
-import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -130,7 +126,7 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
         Objects.requireNonNull(actor, "actor");
         try {
             var call = begin();
-            var client = client();
+            var client = client(call.workflow());
             var result = client.read(actor.tenant(), actor.principal(), catalog, incarnation, revision, query,
                     call.deadline(), call.workflow());
             if (result instanceof ManagedIcebergCatalogAuthorityClient.Observation observation) {
@@ -158,7 +154,7 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
         Objects.requireNonNull(actor, "actor");
         try {
             var call = begin();
-            var client = client();
+            var client = client(call.workflow());
             var intent = client.intent(actor.tenant(), actor.principal(), catalog, incarnation, revision, action);
             var operation = ManagedIcebergCatalogAuthorityClient.newOperation();
             var pending = actor.publication() instanceof MetaWriteJournal.Selected selected ? selected : null;
@@ -183,13 +179,8 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
                 return Receipt.denied(denied.detail());
             }
             var unavailable = (ManagedIcebergCatalogAuthorityClient.Unavailable) result;
-            if (unavailable.mayHaveCommitted()
-                    && action instanceof ManagedIcebergCatalogIntentCodec.CommitTable commit
-                    && commit.permit().isPresent()) {
-                var original = commit.permit().orElseThrow().original();
-                var proof = resolveWrite(intent, original.owner().anchor().executionId(), operation, call);
-                if (proof.outcome() == Outcome.APPLIED) Objects.requireNonNull(pending).confirm();
-                return proof;
+            if (unavailable.mayHaveCommitted() && pending != null) {
+                return pending.resolve(intent, operation, call.deadline(), call.workflow());
             }
             return unavailable.mayHaveCommitted()
                     ? Receipt.unknown(unavailable.detail())
@@ -209,40 +200,13 @@ final class CoordinatorMetaIcebergCatalogAuthority implements ManagedTableCatalo
         }
     }
 
-    /** The issuer can confirm a previously dispatched CAS but cannot publish or renew it. */
-    private Receipt resolveWrite(ManagedIcebergCatalogIntentCodec.Intent original, String queryId,
-            ByteString operation, Call call) {
+    private ManagedIcebergCatalogAuthorityClient client(MetaCallDeadline workflow) {
         try {
-            var workflow = call.workflow();
-            runtime.requireExistingExecutionLease(workflow);
-            var subject = new SourceIssuerIntentCodec.Owner(original.tenant(), original.principal());
-            var issuer = runtime.sourceIssuerAuthority();
-            var provider = runtime.queryJournalProviderAuthority();
-            var selected = runtime.issuerQueryJournalAuthority().readQueryHistory(issuer, subject, queryId,
-                    issuer.currentIssuerActor(call.deadline(), workflow), provider,
-                    provider.currentProviderActor(call.deadline(), workflow), call.deadline(), workflow);
-            if (selected instanceof QueryJournalAuthorityClient.VerifiedAcceptance accepted) {
-                var write = accepted.committedWrite(workflow);
-                if (write.isPresent()) {
-                    var confirmed = write.orElseThrow().requireOriginal(original, operation, call.deadline());
-                    runtime.requireExistingExecutionLease(workflow);
-                    accepted.requireLive(workflow);
-                    return new Receipt(Outcome.APPLIED, confirmed.namespaceRevision(), confirmed.headRevision(),
-                            confirmed.metadataLocation(), "confirmed by original execution");
-                }
-            }
-            return Receipt.unknown("Original write remains unresolved");
-        } catch (IOException | StatusRuntimeException | IllegalStateException | IllegalArgumentException failure) {
-            // The source command already left this process. No later read error proves rejection.
-            return Receipt.unknown("Cannot establish the exact original write receipt");
-        }
-    }
-
-    private ManagedIcebergCatalogAuthorityClient client() {
-        try {
-            runtime.requireLive();
+            // A selected renewal temporarily suspends Ready. Join only that transition
+            // within this read or proposal's original budget, before issuing any RPC.
+            runtime.requireConfirmedReady(workflow);
             return runtime.managedIcebergCatalogAuthority();
-        } catch (RuntimeException unavailable) {
+        } catch (IllegalStateException unavailable) {
             throw new IllegalStateException("Managed Meta catalog authority requires live Coordinator readiness",
                     unavailable);
         }

@@ -1596,13 +1596,15 @@ acquisition time or fencing token.
 
 Meta checks the two reservations against the accepted query and publishes
 the new head, source receipt and query-to-publication binding in one Raft
-apply. If the catalog response is lost, the Coordinator reads the original
-query receipt and checks the exact proposal. It never issues a second
-catalog mutation on that basis. Receipt recovery uses a current issuer
-and a dedicated journal provider to verify both objects at the same primary
-revision. Missing evidence leaves the outcome unresolved. A confirmed
-publication alone cannot retire an execution with unfinished journal or
-drain work.
+apply. If the catalog response and its first status lookup are both lost,
+the Coordinator checks the original query receipt before recording a
+terminal event. A current issuer and the dedicated journal provider must
+verify the original fragments and exact proposal at the same primary
+revision within the original deadline. The Coordinator never resends the
+catalog mutation to resolve uncertainty. Missing evidence leaves the
+outcome unresolved. Ticket recovery also checks both objects and requires
+a recorded terminal event and a drained execution. A committed catalog
+head alone cannot satisfy these conditions.
 
 ### Quality rules on managed Iceberg tables
 

@@ -157,6 +157,40 @@ final class QueryJournalAuthorityClientTlsTest {
     }
 
     @Test
+    void guardedCommitPrecedesTheOnlyLegalTerminalAndCannotBeUsedForAnAssignment() throws IOException {
+        var service = new FixtureService();
+        long timestamp = service.draft.timestampMillis() + 1;
+        var queued = QueryJournalAcceptedRecordCodec.decode(service.acceptedBody(), 65536);
+        var finished = QueryJournalAcceptedRecordCodec.decode(service.acceptedBody(timestamp), 65536);
+        var receipt = org.pangrova.protocol.meta.v1.QueryJournalWriteCommit.newBuilder()
+                .setOperationId(bytes("31".repeat(32))).setIntentSha256(bytes("35".repeat(32)))
+                .setAbsoluteDeadline(at(Instant.ofEpochSecond(15))).setCommittedAt(log().toBuilder().setIndex(18))
+                .setAcceptanceSha256(bytes(EVENT_ACCEPTANCE)).setCommitFingerprint(bytes(CONTENT))
+                .setTableUuid(bytes("1a".repeat(16))).setExpectedHeadRevision(4).setCommittedHeadRevision(5)
+                .setMetadataLocationSha256(bytes("c5".repeat(32))).setNamespaceRevision(11);
+        var primary = QueryJournalAcceptanceObservation.newBuilder().setApplied(log())
+                .setExecutionRetired(false).setWriteCommit(receipt).setPrimaryRevision(18).build();
+        assertEquals(CONTENT, new QueryJournalWrite(primary, queued).commitFingerprint());
+        var closed = primary.toBuilder().setExecutionRetired(true).setPrimaryRevision(19).build();
+        assertEquals(CONTENT, new QueryJournalWrite(closed, finished).commitFingerprint());
+        assertThrows(StatusRuntimeException.class, () -> new QueryJournalWrite(primary, finished));
+        var end = finished.terminal().orElseThrow();
+        for (var state : java.util.List.of(QueryJournalIntentCodec.TerminalState.FAILED,
+                QueryJournalIntentCodec.TerminalState.CANCELLED)) {
+            var invalid = new QueryJournalAcceptedRecordCodec.TerminalEvent(
+                    state.tag(), end.eventId(), end.timestampMillis(), end.reference());
+            var record = new QueryJournalAcceptedRecordCodec.AcceptedRecord(finished.owner(), finished.subject(),
+                    finished.originalKeySha256(), finished.originalScopedRequestSha256(), finished.sqlAdmissionSha256(),
+                    finished.assignmentStatementSha256(), finished.explicitKey(), finished.retentionMillis(),
+                    finished.accepted(), Optional.of(invalid));
+            assertThrows(StatusRuntimeException.class, () -> new QueryJournalWrite(closed, record));
+        }
+        var assignment = QueryJournalAcceptedRecordCodec.decode(service.acceptedBody(timestamp,
+                service.draft.owner(), Optional.of("ab".repeat(32))), 65536);
+        assertThrows(StatusRuntimeException.class, () -> new QueryJournalWrite(closed, assignment));
+    }
+
+    @Test
     void exactSelectedStarterAndOriginalDeadlineAllowOnlyOneClaim() throws Exception {
         try (var f = new Fixture()) {
             Instant deadline = Instant.now().plusSeconds(20);

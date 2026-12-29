@@ -18,6 +18,8 @@ import org.pangrova.metastore.client.QueryJournalAcceptedRecordCodec.HistoricalO
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient.ReservationAttempt;
 import org.pangrova.metastore.client.QueryJournalIntentCodec;
+import org.pangrova.metastore.client.QueryJournalWrite;
+import org.pangrova.metastore.client.WriteQualityRules;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.EventFields;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalFields;
 import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalState;
@@ -476,6 +478,44 @@ final class MetaQueryJournalPublisher {
         return frames;
     }
 
+    /** A committed CAS can precede its query terminal. Verify both originals before confirming it. */
+    Optional<QueryJournalWrite> resolveWrite(WriteQualityRules.Original original, Instant deadline,
+            MetaCallDeadline workflow) throws IOException {
+        var issuer = authorities.issuer();
+        var subject = new SourceIssuerIntentCodec.Owner(original.scope().tenant(), original.scope().principal());
+        var provider = authorities.providerJournal();
+        authorities.requireExistingExecution().accept(workflow);
+        var actor = provider.currentProviderActor(deadline, workflow);
+        var selected = authorities.issuerJournal().readQueryHistory(issuer, subject,
+                original.owner().anchor().executionId(), issuer.currentIssuerActor(deadline, workflow),
+                provider, actor, deadline, workflow);
+        if (!(selected instanceof VerifiedAcceptance accepted)
+                || !accepted.record().owner().equals(historicalOwner(original.owner()))
+                || !accepted.record().accepted().acceptanceSha256().equals(original.acceptanceSha256())
+                || accepted.committedWrite(workflow).isEmpty()) {
+            return Optional.empty();
+        }
+        var redeemed = provider.redeemAcceptedFrame(accepted, actor, deadline, workflow);
+        if (!(redeemed instanceof QueryJournalAuthorityClient.VerifiedAcceptedFrame frames)) return Optional.empty();
+        return verifiedWrite(frames, workflow, () -> {
+            authorities.requireExistingExecution().accept(workflow);
+            provider.requireProviderActor(actor, workflow);
+        });
+    }
+
+    private Optional<QueryJournalWrite> verifiedWrite(QueryJournalAuthorityClient.VerifiedAcceptedFrame frames,
+            MetaCallDeadline workflow, Runnable current) throws IOException {
+        var write = frames.committedWriteOriginals(workflow);
+        if (write.isEmpty()) return Optional.empty();
+        var originals = write.orElseThrow();
+        MetaWriteFrame.requireOriginals(frames.record(), originals,
+                transfer.readWrite(frames, originals.redo(), workflow, current),
+                transfer.readWrite(frames, originals.proposal(), workflow, current));
+        current.run();
+        frames.requireLive(workflow);
+        return Optional.of(originals.receipt());
+    }
+
     Optional<ReceiptRecovery> recoverReceipt(String queryId, String principal, String claim, String ticket) {
         if (ticket == null || ticket.isBlank()) return Optional.empty();
         return readHistory(queryId, principal, claim, (accepted, actor, selected) -> {
@@ -496,13 +536,7 @@ final class MetaQueryJournalPublisher {
             if (!retired) {
                 return Optional.of(new ReceiptRecovery(null, null));
             }
-            var write = frames.committedWriteOriginals(workflow);
-            if (write.isPresent()) {
-                var originals = write.orElseThrow();
-                MetaWriteFrame.requireOriginals(record, originals,
-                        transfer.readWrite(frames, originals.redo(), workflow, current),
-                        transfer.readWrite(frames, originals.proposal(), workflow, current));
-            }
+            verifiedWrite(frames, workflow, current);
             var terminal = transfer.readFrame(frames, true, workflow, current);
             var outcome = MetaQueryReceiptFrame.outcome(terminal, QueryJournalIntentCodec.terminalBytes(record));
             frames.requireLive(workflow);

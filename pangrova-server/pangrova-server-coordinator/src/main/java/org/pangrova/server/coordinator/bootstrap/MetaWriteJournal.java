@@ -1,6 +1,9 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
+import io.grpc.StatusRuntimeException;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Outcome;
+import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Receipt;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Publication;
 import org.pangrova.coordinator.query.task.ManagedWriteJournal;
@@ -11,6 +14,7 @@ import org.pangrova.metastore.client.WriteQualityRules;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Objects;
@@ -77,6 +81,25 @@ final class MetaWriteJournal implements ManagedWriteJournal {
             var event = event(permit().original(),
                     Optional.of(HexFormat.of().formatHex(proposal.intentSha256().toByteArray())));
             journal.publishWrite(event, MetaWriteFrame.candidate(event, proposal), deadline, workflow);
+        }
+
+        /** Only the original proposal and the same absolute workflow can consume an ambiguous CAS. */
+        Receipt resolve(ManagedIcebergCatalogIntentCodec.Intent intent, ByteString operation, Instant deadline,
+                MetaCallDeadline workflow) {
+            if (!entered.get() || committed) throw new IllegalStateException("No pending managed proposal");
+            try {
+                var original = permit().original();
+                var proof = journal.resolveWrite(original, deadline, workflow);
+                if (proof.isEmpty()) return Receipt.unknown("Original write remains unresolved");
+                var selected = proof.orElseThrow().requireOriginal(intent, operation, deadline);
+                workflow.requireLive();
+                confirm();
+                return new Receipt(Outcome.APPLIED, selected.namespaceRevision(), selected.headRevision(),
+                        selected.metadataLocation(), "confirmed by original execution and both immutable frames");
+            } catch (IOException | StatusRuntimeException | IllegalStateException | IllegalArgumentException failure) {
+                // Missing evidence cannot authorize a retry or the disposal of an external object.
+                return Receipt.unknown("Cannot establish the exact original write receipt");
+            }
         }
 
         void confirm() {

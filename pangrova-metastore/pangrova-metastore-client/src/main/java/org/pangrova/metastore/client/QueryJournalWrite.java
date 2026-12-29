@@ -46,6 +46,9 @@ public final class QueryJournalWrite {
                 || write.getCommittedAt().getIndex() <= 0
                 || Long.compareUnsigned(write.getCommittedAt().getIndex(), selected.getPrimaryRevision()) > 0
                 || !MetaWireCodec.covers(write.getCommittedAt(), selected.getApplied())
+                || accepted.terminal().filter(event ->
+                        event.state() != QueryJournalIntentCodec.TerminalState.FINISHED.tag()
+                        || write.getCommittedAt().getIndex() == selected.getPrimaryRevision()).isPresent()
                 || accepted.assignmentStatementSha256().isPresent()
                 || !digestMatches(accepted.accepted().acceptanceSha256(), write.getAcceptanceSha256())) {
             throw invalid("Invalid guarded write receipt at the selected query revision");
