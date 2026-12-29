@@ -65,7 +65,7 @@ final class MetaReadPolicyScopes {
         var read = new SelectedTableRead(access.tenant(), principal, access.revision(), deployment, name,
                 declared.selection().schemaIdentity().orElseThrow(MetaReadPolicyScopes::denied).tableIdentity(),
                 input.snapshot().headRevision(), input.snapshot().snapshotId(), input.snapshot().headSha256(),
-                declared.receipt());
+                declared.original().receipt());
         access.requireLive();
         return requireExact(scope, read, input);
     }
