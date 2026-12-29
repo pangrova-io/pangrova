@@ -594,6 +594,7 @@ fn terminal_source_receipt(r: &crate::source::publication::SourceAuthorityReceip
   // pre-I/O reservation commitment). Task Issue/FreezePlan and TaskFrame
   // Start/Ack/Verify progress remain held for in-flight/UNKNOWN externals.
   |O::TenantMembership(_)
+  |O::Privilege(_)
   |O::TaskProgress{action:3|4|5,..}|O::QualityAudit(_)|O::LineageDelivery(_)
     )
 }

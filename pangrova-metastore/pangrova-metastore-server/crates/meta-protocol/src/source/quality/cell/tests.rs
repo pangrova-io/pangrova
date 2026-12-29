@@ -5,6 +5,7 @@ use crate::source::{publication::validate_source_relative_record, quality::Quali
 fn rule() -> QualityRule {
     QualityRule {
         owner: QualityOwner {
+            lance: None,
             rule_id: 27,
             tenant: "tenant".into(),
             catalog: "lake".into(),

@@ -3,12 +3,10 @@ package org.pangrova.metastore.client;
 import com.google.protobuf.ByteString;
 import io.grpc.Channel;
 import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.ReadRoute;
-import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
@@ -32,7 +30,6 @@ public final class TenantMembershipClient {
     private static final int MAX_ACTOR_UNITS = 512;
     private static final int MAX_NAME_BYTES = 3 * MAX_NAME_UNITS;
     private static final int MAX_ACTOR_BYTES = 3 * MAX_ACTOR_UNITS;
-    private static final int MAX_FRAME = 64 * 1024;
     private static final byte[] STATEMENT = ascii("PANGROVA-META-ORIGINAL-TENANT-MEMBERSHIP-DDL-V17\0");
     private static final byte[] OPERATION = ascii("PANGROVA-META-ORIGINAL-TENANT-MEMBERSHIP-OP-V17\0");
     private final Channel channel;
@@ -119,47 +116,17 @@ public final class TenantMembershipClient {
         return intent.request(route, deadline);
     }
 
-    /** Submit once. Resolve a lost acknowledgment only within the original workflow. */
-    public Result mutate(Intent intent, Instant deadline, MetaCallDeadline workflow) {
-        workflow.limit(deadline);
+    private SourceDdlMutation<Result> submission(Intent intent, Instant deadline) {
         var request = original(intent, deadline);
-        try {
-            var response = MetaClient.unary(channel, SourceAuthorityChecks.mutationMethod(MAX_FRAME),
-                    request, MAX_FRAME, workflow);
-            switch (response.getResultCase()) {
-                case RECEIPT -> {
-                    return checked(request, intent, response.getReceipt());
-                }
-                case UNAVAILABLE -> {
-                    var reason = SourceAuthorityChecks.requireReason(response.getUnavailable());
-                    if (reason != Reason.UNAVAILABLE) return new Rejected(reason);
-                }
-                default -> throw invalid("Unexpected tenant membership response");
-            }
-        } catch (StatusRuntimeException failure) {
-            if (!SourceAuthorityChecks.unknownAck(failure.getStatus().getCode())) throw failure;
-        }
-        return resolve(intent, deadline, SourceAuthorityChecks.statusDeadline(deadline, workflow), workflow);
+        return new SourceDdlMutation<>(channel, request, row -> checked(request, intent, row),
+                Rejected::new, new Unconfirmed());
     }
 
-    /** Never submit a second write when a receipt is missing or cannot be read. */
+    public Result mutate(Intent intent, Instant deadline, MetaCallDeadline workflow) {
+        return submission(intent, deadline).mutate(deadline, workflow);
+    }
+
     public Result resolve(Intent intent, Instant deadline, Instant statusDeadline, MetaCallDeadline workflow) {
-        workflow.limit(statusDeadline);
-        var request = original(intent, deadline);
-        var response = MetaClient.unary(channel, SourceAuthorityChecks.resolutionMethod(MAX_FRAME),
-                ResolveSourceAuthorityRequest.newBuilder().setOriginal(request)
-                        .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, workflow);
-        return switch (response.getResultCase()) {
-            case RECEIPT -> checked(request, intent, response.getReceipt());
-            case MISSING -> {
-                SourceAuthorityChecks.requireMissing(request, statusDeadline, response.getMissing());
-                yield new Unconfirmed();
-            }
-            case UNAVAILABLE -> {
-                SourceAuthorityChecks.requireReason(response.getUnavailable());
-                yield new Unconfirmed();
-            }
-            default -> throw invalid("Unexpected tenant membership status");
-        };
+        return submission(intent, deadline).resolve(statusDeadline, workflow);
     }
 }

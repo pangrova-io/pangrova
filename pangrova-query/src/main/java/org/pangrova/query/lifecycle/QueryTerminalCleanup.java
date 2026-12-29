@@ -103,7 +103,10 @@ public final class QueryTerminalCleanup {
             // cancellation or connector cleanup cannot advance the ownership revision.
             if (!owner.drained) owner.drained = tryDrain(context);
             awaitingDrain = !owner.drained;
-            if (!awaitingDrain) physicalRelease.accept(context);
+            if (!awaitingDrain) {
+                context.state().retireRejectedWrite();
+                physicalRelease.accept(context);
+            }
             succeeded = !awaitingDrain;
             if (succeeded && context.state().physicalCleanupApplied()) {
                 observeLocalRelease(owner);

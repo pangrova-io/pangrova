@@ -96,6 +96,7 @@ fn page() -> QualityScheduleRead {
     };
     let rule = QualityRule {
         owner: QualityOwner {
+            lance: None,
             rule_id: 17,
             tenant: target.tenant.clone(),
             catalog: target.catalog.clone(),

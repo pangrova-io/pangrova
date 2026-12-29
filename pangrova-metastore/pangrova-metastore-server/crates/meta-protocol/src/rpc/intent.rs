@@ -56,6 +56,7 @@ impl TryFrom<source_authority_mutation_request::Action> for SourceIntent {
             Action::QualityResult(v) => (Kind::QualityResult, v),
             Action::QualityAudit(v) => (Kind::QualityAudit, v),
             Action::TenantMembership(v) => (Kind::TenantMembership, v),
+            Action::Privilege(v) => (Kind::Privilege, v),
             Action::LineageDelivery(v) => (Kind::LineageDelivery, v),
             Action::QualityRule(v) => (Kind::QualityRule, v),
             Action::Semantic(v) => (Kind::Semantic, v),

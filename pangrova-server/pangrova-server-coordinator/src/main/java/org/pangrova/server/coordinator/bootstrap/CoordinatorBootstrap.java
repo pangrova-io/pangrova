@@ -484,7 +484,8 @@ public final class CoordinatorBootstrap {
     }
 
     private void startRoleSubsystems(MetaStartup meta) {
-        security = SecurityBootstrap.meta(config, () -> metaRuntime);
+        security = SecurityBootstrap.meta(config, () -> metaRuntime,
+                java.util.Optional.of(new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver)));
         security.start();
         validateInternalAuthSecret();
         startModules();

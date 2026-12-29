@@ -6,7 +6,7 @@ use super::*;
 use meta_protocol::{command::InstantValue, source::quality::QualityIntent};
 pub(super) use scheduled::scheduled_origin;
 
-pub(super) use super::iceberg::target::{binding, binding_with_acl, VerifiedTableRoot};
+pub(super) use super::table::identity::{binding, binding_with_acl, VerifiedTableRoot};
 
 pub(super) fn authorize(
     selected: &mut Selected<'_, '_>,
@@ -127,6 +127,11 @@ pub(super) fn authorize_result(
     let Some(table) = binding(selected, &request.target, &request.principal, false)? else {
         return Ok(None);
     };
+    // A native Lance publication is not a signed quality scan. Do not let a
+    // submitted result infer execution authority from an existing rule.
+    if table.lance.is_some() {
+        return Ok(None);
+    }
     Ok(selected
         .matches_quality_batch(request, &table, now)?
         .then_some(auth))

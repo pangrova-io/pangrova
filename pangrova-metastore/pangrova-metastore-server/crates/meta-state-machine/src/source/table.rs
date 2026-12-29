@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Logical rows in one selected source generation. Domain codecs own the durable
 //! identity, scope and ordering. Only the source writer may commit a change set.
+pub(super) mod identity;
+pub(super) mod lance;
+
 use super::{err, prior, Change, Selected};
 use meta_protocol::{
     source::{publication::SourceCell, semantic::SemanticCell},

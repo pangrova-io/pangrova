@@ -141,6 +141,11 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             throw new SecurityException("Changed managed INSERT task");
         }
         var selected = MetaManagedInsert.requireOriginal(writes, event.queryId());
+        var grant = task.getResourceGrant();
+        if (grant.getSpillBytes() <= 0 || grant.getObjectStoreWriteBytes() <= 0
+                || grant.getObjectStoreReadBytes() <= Math.multiplyExact(2L, selected.input().metadata().sizeBytes())) {
+            throw new IllegalStateException("Managed INSERT lacks an exact spool and storage verification budget");
+        }
         var admission = selected.admission();
         var binding = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission);
         var commitment = state.journalAcceptanceSha256(event);

@@ -3,6 +3,52 @@
 use super::{field, positive, rule_name, CodecError, QualityRule, QualityTarget};
 use crate::command::InstantValue;
 
+/// Resolve never accepts a table UUID or a cursor. Definition reads always require both
+/// the attested name and a previously resolved immutable table identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QualitySelector {
+    Resolve {
+        name: crate::source::acl::TableIdentity,
+        incarnation: String,
+        catalog_revision: u64,
+        principal: String,
+        authorization_revision: u64,
+    },
+    Page(QualityScope, QualityPageQuery),
+}
+
+impl QualitySelector {
+    pub fn validate(&self) -> Result<(), CodecError> {
+        match self {
+            Self::Page(scope, page) => {
+                scope.validate()?;
+                page.validate()
+            }
+            Self::Resolve {
+                name,
+                incarnation,
+                catalog_revision,
+                principal,
+                authorization_revision,
+            } => {
+                name.append(&mut Vec::new())?;
+                for item in [
+                    &name.tenant,
+                    &name.catalog,
+                    &name.schema,
+                    &name.table,
+                    incarnation,
+                ] {
+                    super::identifier(item)?;
+                }
+                positive(*catalog_revision)?;
+                field(principal, 512)?;
+                positive(*authorization_revision)
+            }
+        }
+    }
+}
+
 pub const MAX_RULE_PAGE: u32 = 64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -56,6 +102,7 @@ impl QualityPageQuery {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QualityRead {
+    pub scope: QualityScope,
     pub rule_revision: u64,
     pub rows: Vec<QualityRule>,
     pub next_name: Option<String>,

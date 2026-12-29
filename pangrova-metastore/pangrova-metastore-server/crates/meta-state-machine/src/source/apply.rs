@@ -9,6 +9,7 @@ mod catalog_mutation;
 mod file_registry;
 mod lineage;
 mod managed;
+pub(super) mod privilege;
 mod quality;
 mod quality_result;
 mod semantic;
@@ -140,6 +141,7 @@ impl Transition<'_> {
             SourceIntent::QualityAudit(i) => self.quality_audit(selected, i),
             SourceIntent::LineageDelivery(i) => self.lineage_delivery(selected, i),
             SourceIntent::QualityResult(i) => self.quality_result(selected, i),
+            SourceIntent::Privilege(i) => self.privilege(selected, i),
             SourceIntent::TenantMembership(i) => self.tenant_membership(selected, i),
             SourceIntent::Quality(i) => self.quality_mutation(selected, i),
             SourceIntent::Semantic(i) => self.semantic_mutation(selected, i),

@@ -62,7 +62,9 @@ class PrivilegeSqlExecutionTest extends ContainerTestBase {
         roles.grantRoleToUser(UserRoleAssignment.of("bob", "reader"));
         grants.addGrant(PrivilegeGrant.of("owners", Privilege.OWNER, "CATALOG", "lake", null, null, null));
         factory = new MetadataExecutionFactory(Map.of());
-        SecurityAdministrationBootstrap.registerPrivileges(factory, config(false), source);
+        var privileges = new org.pangrova.persistence.security.postgresql.grant.JdbcPrivilegeMutationRepository(
+                source);
+        SecurityAdministrationBootstrap.registerPrivileges(factory, config(false), Optional.of(context -> privileges));
         var tenants = new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(source);
         SecurityAdministrationBootstrap.registerTenants(factory, config(false), Optional.of(
                 (context, change) -> tenants.mutateMembership(context.session().userIdentity(), change)));
@@ -133,7 +135,8 @@ class PrivilegeSqlExecutionTest extends ContainerTestBase {
     void absentAuthenticationAndBypassCannotUsePrivilegeSql() {
         for (var configuration : List.of(config(true), CoordinatorBootstrapConfig.withDefaults("unsecured", 0))) {
             var unavailable = new MetadataExecutionFactory(Map.of());
-            SecurityAdministrationBootstrap.registerPrivileges(unavailable, configuration, source);
+            SecurityAdministrationBootstrap.registerPrivileges(unavailable, configuration,
+                    Optional.of(context -> { throw new AssertionError("Unsecured delegation"); }));
             SecurityAdministrationBootstrap.registerTenants(unavailable, configuration, Optional.of(
                     (context, change) -> { throw new AssertionError("Tenant authority reached without authentication"); }));
             assertThatThrownBy(() -> execute(dispatcher(unavailable),

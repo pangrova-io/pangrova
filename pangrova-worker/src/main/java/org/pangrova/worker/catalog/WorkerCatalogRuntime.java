@@ -481,6 +481,16 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         return task.ordinaryFile().prepare(original);
     }
 
+    private volatile Path managedInsertSpool;
+
+    /** The registered Worker owns the local disk route, independently of any submitted task. */
+    public synchronized void installManagedInsertSpool(Path directory) {
+        if (!directory.isAbsolute() || managedInsertSpool != null) {
+            throw new IllegalStateException("Managed INSERT requires one Worker-local spool");
+        }
+        managedInsertSpool = directory;
+    }
+
     @Override
     public void bindManagedInsert(String taskId, TaskRequest request, Head head) {
         var output = request.getExecutionOptions().getWrite().getOutputBinding().getConnector();
@@ -511,8 +521,17 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             if (!codec.writeColumnNames(handle).equals(columns)) {
                 throw new IllegalArgumentException("Managed INSERT changed its output columns");
             }
+            var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
+            var grant = request.getResourceGrant();
+            var issuance = new ManagedInsertFactory.Issuance(seal.toByteArray(),
+                    new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                            catalog.getCatalogName(), catalog.getCatalogIncarnationId(), catalog.getCatalogRevision()),
+                    tenant, java.util.HexFormat.of().formatHex(
+                            output.getOutputHandle().getPayloadChecksum().getDigest().toByteArray()),
+                    grant.getSpillBytes(), grant.getObjectStoreReadBytes(), grant.getObjectStoreWriteBytes(),
+                    java.util.Objects.requireNonNull(managedInsertSpool, "Worker INSERT spool unavailable"));
             var metadata = new ManagedInsertFactory.Metadata(head.tableLocation(), head.metadataLocation(),
-                    head.formatVersion(), head.metadata(), head.metadataSha256());
+                    head.formatVersion(), head.metadata(), head.metadataSha256(), issuance);
             var sink = factory.bindManagedInsert(deployment.resolved(), metadata, session,
                     handle, request.getDeadlineEpochMs());
             try {

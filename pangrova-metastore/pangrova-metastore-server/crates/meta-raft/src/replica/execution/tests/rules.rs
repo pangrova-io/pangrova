@@ -219,13 +219,15 @@ fn read(
         generation(db),
         applied,
         route,
-        scope,
-        &QualityPageQuery {
-            exact_name: None,
-            after_name: None,
-            expected_rule_revision: None,
-            limit: 64,
-        },
+        &QualitySelector::Page(
+            scope.clone(),
+            QualityPageQuery {
+                exact_name: None,
+                after_name: None,
+                expected_rule_revision: None,
+                limit: 64,
+            },
+        ),
         &transport,
         time(&f.root, 5),
         membership,

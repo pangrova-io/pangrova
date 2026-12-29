@@ -2687,9 +2687,6 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         var ddlExecutor = new org.pangrova.coordinator.query.statement.DdlExecutor(catalog, null,
                 org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder::invalidateTableCaches);
         ddlExecutor.setMetadataService(metadataBootstrap.metadataService());
-        ddlExecutor.setColumnMaskStore(new org.pangrova.metadata.security.TableControlColumnMaskStore(
-                catalog.tableGovernance(),
-                new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(stateStoreDataSource)));
         sharedDdlExecutor = ddlExecutor;
         var showDescribeExecutor = new org.pangrova.coordinator.query.statement.ShowDescribeExecutor(catalog);
         var maintenancePolicyService = new org.pangrova.table.maintenance.TableControlMaintenanceService(
@@ -2902,7 +2899,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
     protected static void installPrivilegeSqlRuntime() {
         var factory = new org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory(Map.of());
         new org.pangrova.server.coordinator.sql.security.PrivilegeStatementTasks(java.util.Optional.of(
-                new org.pangrova.persistence.security.postgresql.grant.JdbcPrivilegeMutationRepository(
+                context -> new org.pangrova.persistence.security.postgresql.grant.JdbcPrivilegeMutationRepository(
                         stateStoreDataSource()))).register(factory);
         java.util.Objects.requireNonNull(sharedStatementDispatcher, "E2E statement dispatcher is not initialized")
                 .registerFactory(factory);

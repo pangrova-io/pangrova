@@ -355,10 +355,48 @@ final class TenantMembershipClientTlsTest {
         assertEquals(service.original, service.lookup.getOriginal());
     }
 
+    @Test
+    void lostPrivilegeReceiptResolvesTheExactStatementAndRejectsAFalseSuccess() throws Exception {
+        var authorityClient = client.privilegeAuthority(ROUTE);
+        String certificate;
+        try (var input = Files.newInputStream(actor.certificateChain())) {
+            certificate = Sha256Digests.sha256Hex(CertificateFactory.getInstance("X.509")
+                    .generateCertificate(input).getEncoded());
+        }
+        var base = intent(certificate, Action.GRANT);
+        var grant = new PrivilegeAuthorityClient.Change(PrivilegeAuthorityClient.Operation.GRANT,
+                true, false, "TABLE", "lake", "sales", "orders", java.util.Set.of("SELECT", "INSERT"),
+                java.util.Set.of("qa", "数据"));
+        var change = new PrivilegeAuthorityClient.Intent(base.owner(), base.acceptanceSha256(),
+                base.tenant(), base.actor(), base.authorizationRevision(), grant);
+        var committed = assertInstanceOf(PrivilegeAuthorityClient.Committed.class,
+                authorityClient.mutate(change, deadline, workflow()));
+        assertEquals(new PrivilegeAuthorityClient.Outcome(8, 4, Instant.ofEpochSecond(7)),
+                committed.original().orElseThrow());
+        assertEquals(1, service.submissions.get());
+        assertEquals(change.request(MetaWireCodec.encodeRoute(ROUTE), deadline), service.original);
+        assertEquals(service.original, service.lookup.getOriginal());
+        var receipt = receipt(service.original);
+        var value = receipt.getPrivilege();
+        for (var invalid : List.of(value.toBuilder().clearConfirmed(), value.toBuilder().setConfirmed(false),
+                value.toBuilder().clearChangedGrants(), value.toBuilder().setAuthorizationRevision(7),
+                value.toBuilder().clearRecordedAt(), value.toBuilder().setRecordedAt(receipt.getOriginalDeadline()))) {
+            var malformed = receipt.toBuilder().setPrivilege(invalid).build();
+            assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
+                    () -> PrivilegeAuthorityClient.checked(service.original, change, malformed)).getStatus().getCode());
+        }
+    }
+
     private static SourceAuthorityMutationReceipt receipt(SourceAuthorityMutationRequest input) {
-        return SourceAuthorityMutationReceipt.newBuilder().setAppliedRevision(9)
+        var receipt = SourceAuthorityMutationReceipt.newBuilder().setAppliedRevision(9)
                 .setOriginalDeadline(input.getAbsoluteDeadline()).setOperationId(input.getOperationId())
-                .setIntentSha256(input.getIntentSha256()).setTenantMembership(SourceTenantMembershipOutcome
+                .setIntentSha256(input.getIntentSha256());
+        if (input.hasPrivilege()) {
+            return receipt.setPrivilege(org.pangrova.protocol.meta.v1.SourcePrivilegeOutcome.newBuilder()
+                    .setConfirmed(true).setAuthorizationRevision(8).setChangedGrants(4)
+                    .setRecordedAt(MetaWireCodec.encodeInstant(Instant.ofEpochSecond(7)))).build();
+        }
+        return receipt.setTenantMembership(SourceTenantMembershipOutcome
                         .newBuilder().setChanged(true).setAuthorizationRevision(8)).build();
     }
 

@@ -80,12 +80,7 @@ final class SourceBootstrapHistory {
             for (var key : heads) {
                 var head = take(key, 1);
                 var source = source(head);
-                require(key.equals(key(HEAD, encode(out -> {
-                    for (var field : List.of(source.tenant(), source.catalog(), source.schema(), source.table(),
-                            source.deploymentIncarnation())) {
-                        name(out, field);
-                    }
-                }))));
+                require(key.equals(headKey(source)));
                 require(catalogs.stream().anyMatch(c -> c.name().equals(source.catalog())
                         && c.incarnation().equals(source.deploymentIncarnation())
                         && c.revision() == source.deploymentRevision()));
@@ -410,6 +405,18 @@ final class SourceBootstrapHistory {
             out.writeByte(type);
             name(out, execution);
             if (task != null) name(out, task);
+        }));
+    }
+
+    private static ByteString headKey(SourceIdentity source) {
+        return ByteString.copyFrom(encode(out -> {
+            out.writeByte(HEAD);
+            out.writeByte(2);
+            frame(out, SourceBootstrapCodec.SOURCE_SCOPE.toByteArray());
+            for (var field : List.of(source.tenant(), source.catalog(), source.deploymentIncarnation(),
+                    source.schema(), source.table())) {
+                name(out, field);
+            }
         }));
     }
 

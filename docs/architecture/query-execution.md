@@ -282,6 +282,17 @@ the statement publishes its control-plane result. Synchronous callers await the
 same completion. Cancellation and the existing deadline settle the owned
 execution and leave physical cleanup with the task and query owners.
 
+For managed literal INSERT into an unpartitioned Iceberg v2 table on versioned
+S3, the Coordinator seals one Worker attempt and budgets its local spool through
+`coordinator.task.spill.max-bytes`. The Worker stages the Parquet file under
+`worker.spill.directory` and returns a receipt binding the attempt, object
+version, byte length and SHA-256. A rejecting quality gate preserves this
+receipt in its protected measurement. The original owner may reclaim only
+that version after MetaServer records the failed terminal and all writers
+exit. It rechecks the selected table head, object route, execution grant and
+digest first. Cancellation, an uncertain publication or loss of the original
+owner leaves the object in place.
+
 The MetaServer SQL host does not start a PostgreSQL staging listener. An
 unconfirmed Paimon publication retains its original staging evidence until
 an authorized recovery owner verifies the publication barrier, the execution

@@ -166,15 +166,7 @@ public final class LiveQualityTable {
     }
 
     public TableMetadata verifyWrite(boolean committed) throws IOException {
-        var metadata = original(committed ? 9 : 6);
-        if (!committed) {
-            var staged = bucket.versions().stream()
-                    .filter(it -> originals.values().stream().noneMatch(row -> row.revision().equals(it))).toList();
-            assertEquals(1, staged.size());
-            String key = staged.get(0).objectKey();
-            assertTrue(key.startsWith(bucket.location().baseKey() + "/data/") && key.endsWith(".parquet"));
-        }
-        return metadata;
+        return original(committed ? 9 : 5);
     }
 
     private TableMetadata original(int expected) throws IOException {

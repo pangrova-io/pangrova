@@ -20,6 +20,12 @@ import org.pangrova.query.api.session.SqlSessionAdmission;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 
+import org.pangrova.protocol.catalog.IcebergIssuedWrite;
+import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
+import org.pangrova.protocol.catalog.IcebergWriteTaskContract;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
+
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
@@ -56,6 +62,14 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             QualifiedTableName target, WritePolicyObservation observation) {
         var lease = borrow(session, connector, target);
         return new Selected(lease, ManagedInsertAuthority.authorize(target, observation), lease.input);
+    }
+
+    static MetaIcebergOriginals requireStaging(Approval approval, String execution, String tableUuid) {
+        if (!(approval instanceof Selected selected) || !selected.lease().admission.queryId().equals(execution)
+                || !selected.tableUuid().equals(tableUuid)) {
+            throw new SecurityException("Rejected output does not belong to its original INSERT");
+        }
+        return selected.lease().originals();
     }
 
     private Lease borrow(QuerySession session, ConnectorSession connector, QualifiedTableName name) {
@@ -165,6 +179,20 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             return current;
         }
 
+        MetaIcebergOriginals originals() {
+            var selected = requireCurrent();
+            var access = authorize(admission, name);
+            var catalog = access.catalog(name.catalog()).orElseThrow();
+            var descriptor = projection.getCatalogDescriptor(name.catalog()).filter(catalog::matches)
+                    .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow();
+            if (access.revision() != target.authorizationRevision()
+                    || !target.incarnation().equals(catalog.incarnationId())
+                    || target.catalogRevision() != catalog.revision()) {
+                throw new SecurityException("Rejected INSERT deployment was replaced");
+            }
+            return MetaIcebergOriginals.open(descriptor.properties(), secrets, access, selected);
+        }
+
         @Override public ConnectorMetadata metadata() { return metadata; }
 
         @Override
@@ -199,6 +227,25 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         @Override public ConnectorMetadata metadata() { return lease.metadata; }
         @Override public long snapshotId() { return lease.input.snapshot().snapshotId(); }
         @Override public String tableUuid() { return lease.input.uuid().toString(); }
+
+        @Override public void requireIssuedReceipt(org.pangrova.protocol.v2.TaskRequest request, byte[] bytes) {
+            // The tracker owns the original request. Its detached approval was signed and sent after registration.
+            IcebergWriteTaskContract.prefix(request);
+            var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
+            var target = lease.target;
+            var output = request.getExecutionOptions().getWrite().getOutputBinding().getConnector();
+            var handle = output.getOutputHandle().getPayloadChecksum().getDigest();
+            var allocation = new IcebergIssuedWrite(seal,
+                    new org.pangrova.connector.api.metadata.SourceCatalogDeployment(target.catalog(),
+                            target.incarnation(), target.catalogRevision()),
+                    target.tenant(), target.schema(), target.table(), current.uuid(), snapshotId(),
+                    current.metadata().provider(), new CatalogObjectMembership.Scope(
+                            current.metadata().scopeSha256(), current.table().location()),
+                    java.util.HexFormat.of().formatHex(handle.toByteArray()));
+            var evidence = IcebergWorkerWriteReceipt.decode(bytes);
+            evidence.requireOperation(IcebergPublicationOperation.APPEND);
+            evidence.requireAllocation(allocation);
+        }
         @Override public Selected requireCurrent() {
             return new Selected(lease, receipt, lease.requireCurrent());
         }

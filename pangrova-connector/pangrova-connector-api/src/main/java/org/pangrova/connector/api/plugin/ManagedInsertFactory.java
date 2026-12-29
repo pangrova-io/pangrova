@@ -5,6 +5,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.session.ConnectorSession;
 
 import java.util.Map;
@@ -13,7 +14,17 @@ import java.util.Map;
 @Internal
 public interface ManagedInsertFactory {
     record Metadata(String tableLocation, String metadataLocation, int formatVersion,
-            ExactObjectRevision revision, String sha256) {}
+            ExactObjectRevision revision, String sha256, Issuance issuance) {}
+
+    /** Canonical Worker attempt with the original allocation and object-store budgets. */
+    record Issuance(byte[] taskSeal, SourceCatalogDeployment deployment, String tenant, String outputSha256,
+            long spillBytes, long readBytes, long writeBytes, java.nio.file.Path spool) {
+        public Issuance {
+            taskSeal = taskSeal.clone();
+        }
+
+        @Override public byte[] taskSeal() { return taskSeal.clone(); }
+    }
 
     interface Sink extends ConnectorPageSinkProvider, AutoCloseable {
         @Override void close();

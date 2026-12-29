@@ -53,6 +53,13 @@ final class CoordinatorMetaFileAuthority implements FileSpaceAuthority {
             return issue(previous, operation);
         }
         Scope current = new Scope();
+        // Only a new issuance may join a selected renewal. Once entered,
+        // the scope stays fenced by every subsequent readiness observation.
+        try {
+            runtime.requireConfirmedReady(current.workflow);
+        } catch (IllegalStateException | StatusRuntimeException unavailable) {
+            throw new FileStorageException("Meta file authority is no longer live", unavailable);
+        }
         activeScope.set(current);
         try {
             return issue(current, operation);
@@ -140,7 +147,7 @@ final class CoordinatorMetaFileAuthority implements FileSpaceAuthority {
         Scope scope = activeScope.get();
         if (scope.selected == null) {
             try {
-                scope.selected = load(claimedTenant, principal);
+                scope.selected = load(scope, claimedTenant, principal);
             } catch (FileStorageException | AccessDeniedException failure) {
                 scope.failed = true;
                 throw failure;
@@ -159,13 +166,11 @@ final class CoordinatorMetaFileAuthority implements FileSpaceAuthority {
         return observation;
     }
 
-    private VerifiedCatalogAcl load(String claimedTenant, String principal) {
+    private VerifiedCatalogAcl load(Scope scope, String claimedTenant, String principal) {
         SourceCatalogAuthorityClient client = client();
         try {
-            Instant deadline = MetaCallDeadline.absoluteAfter(CALL_TIMEOUT);
-            MetaCallDeadline workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
             var result = client.readFileAcl(Optional.ofNullable(claimedTenant), principal,
-                    Optional.empty(), OptionalLong.empty(), deadline, workflow);
+                    Optional.empty(), OptionalLong.empty(), scope.deadline, scope.workflow);
             if (result instanceof VerifiedCatalogAcl verified) {
                 return verified;
             }
@@ -206,6 +211,8 @@ final class CoordinatorMetaFileAuthority implements FileSpaceAuthority {
     }
 
     private static final class Scope {
+        private final Instant deadline = MetaCallDeadline.absoluteAfter(CALL_TIMEOUT);
+        private final MetaCallDeadline workflow = MetaCallDeadline.start(deadline, MAX_CALL_TIMEOUT);
         private VerifiedCatalogAcl selected;
         private boolean resolvedWithoutClaim;
         private boolean failed;

@@ -1,0 +1,62 @@
+package org.pangrova.metastore.client;
+
+import io.grpc.Channel;
+import io.grpc.StatusRuntimeException;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
+
+import java.time.Instant;
+import java.util.function.Function;
+
+import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
+
+/** One immutable original. A lost DDL acknowledgement permits a resolution read only. */
+record SourceDdlMutation<R>(Channel channel, SourceAuthorityMutationRequest request,
+        Function<SourceAuthorityMutationReceipt, R> confirmed, Function<Reason, R> rejected, R unconfirmed) {
+    private static final int MAX_FRAME = 64 * 1024;
+
+    /** Submit once. Resolve a lost acknowledgment only within the original workflow. */
+    R mutate(Instant deadline, MetaCallDeadline workflow) {
+        workflow.limit(deadline);
+        try {
+            var response = MetaClient.unary(channel, SourceAuthorityChecks.mutationMethod(MAX_FRAME),
+                    request, MAX_FRAME, workflow);
+            switch (response.getResultCase()) {
+                case RECEIPT -> {
+                    return confirmed.apply(response.getReceipt());
+                }
+                case UNAVAILABLE -> {
+                    var reason = SourceAuthorityChecks.requireReason(response.getUnavailable());
+                    if (reason != Reason.UNAVAILABLE) return rejected.apply(reason);
+                }
+                default -> throw invalid("Unexpected DDL response");
+            }
+        } catch (StatusRuntimeException failure) {
+            if (!SourceAuthorityChecks.unknownAck(failure.getStatus().getCode())) throw failure;
+        }
+        return resolve(SourceAuthorityChecks.statusDeadline(deadline, workflow), workflow);
+    }
+
+    /** Never submit a second write when a receipt is missing or cannot be read. */
+    R resolve(Instant statusDeadline, MetaCallDeadline workflow) {
+        workflow.limit(statusDeadline);
+        var response = MetaClient.unary(channel, SourceAuthorityChecks.resolutionMethod(MAX_FRAME),
+                ResolveSourceAuthorityRequest.newBuilder().setOriginal(request)
+                        .setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(), MAX_FRAME, workflow);
+        return switch (response.getResultCase()) {
+            case RECEIPT -> confirmed.apply(response.getReceipt());
+            case MISSING -> {
+                SourceAuthorityChecks.requireMissing(request, statusDeadline, response.getMissing());
+                yield unconfirmed;
+            }
+            case UNAVAILABLE -> {
+                SourceAuthorityChecks.requireReason(response.getUnavailable());
+                yield unconfirmed;
+            }
+            default -> throw invalid("Unexpected DDL status");
+        };
+    }
+}

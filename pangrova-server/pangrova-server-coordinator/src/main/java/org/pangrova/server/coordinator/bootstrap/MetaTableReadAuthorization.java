@@ -25,9 +25,16 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     private final UserIdentity user;
     private final CoordinatorMetaCatalogAuthority catalogs;
     private final Map<QualifiedTableName, Policy> selected = new HashMap<>();
+    private final Map<QualifiedTableName, MetaReadPolicyScopes.Binding> metadata;
     private CoordinatorMetaCatalogAuthority.Access access;
 
     MetaTableReadAuthorization(UserIdentity user, CoordinatorMetaCatalogAuthority catalogs) {
+        this(user, catalogs, Map.of());
+    }
+
+    MetaTableReadAuthorization(UserIdentity user, CoordinatorMetaCatalogAuthority catalogs,
+            Map<QualifiedTableName, MetaReadPolicyScopes.Binding> metadata) {
+        this.metadata = Map.copyOf(metadata);
         this.user = user;
         this.catalogs = catalogs;
     }
@@ -35,6 +42,7 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     @Override
     public void requireSelected(SelectedTableRead read) {
         var key = read.name();
+        if (metadata.containsKey(key)) throw denied();
         var previous = selected.get(key);
         if (previous != null) {
             if (!previous.read().equals(read)) throw denied();
@@ -132,7 +140,13 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     }
 
     @Override public void requireSelect(String catalog, String schema, String table) {
-        throw denied();
+        var key = new QualifiedTableName(catalog, schema, table);
+        var binding = metadata.get(key);
+        if (user == null || binding == null) throw denied();
+        if (access == null) access = catalogs.read(user);
+        access.requireLive();
+        selected.computeIfAbsent(key, name -> binding.select(user.principal(), name, access));
+        access.requireLive();
     }
 
     @Override public void requireUnfilteredMetadata(String catalog, String schema, String table) {

@@ -448,6 +448,61 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 AclCell::AuthorizationRevision(_)
                 | AclCell::GrantChildren(_)
                 | AclCell::RoleGrants(_) => {}
+                AclCell::PrivilegeRecord { tenant, record, .. } => {
+                    self.acl(AclIdentity::Tenant(tenant.clone()))?;
+                    let AclCell::AuthorizationRevision(revision) =
+                        self.acl(AclIdentity::AuthorizationRevision)?
+                    else {
+                        return Err(err("missing ACL revision"));
+                    };
+                    if record.authorization_revision > revision {
+                        return Err(err("future privilege receipt"));
+                    }
+                }
+                AclCell::Delegations(row) => {
+                    self.acl(AclIdentity::Tenant(row.tenant.clone()))?;
+                    let AclCell::RoleGrants(base) =
+                        self.acl(AclIdentity::RoleGrants(row.role.clone()))?
+                    else {
+                        return Err(err("missing role"));
+                    };
+                    row.effective(base).map_err(err)?;
+                    for g in &row.issued {
+                        if let Some(profile) = g.bound_profile() {
+                            let id = row
+                                .profiles
+                                .get(&g.id)
+                                .ok_or_else(|| err("missing exact profile grant incarnation"))?;
+                            let key = meta_protocol::source::file::storage_profile_key(
+                                self.generation,
+                                profile,
+                                id,
+                                1,
+                            )
+                            .map_err(err)?;
+                            let SourceCell::StorageProfile(state) = self.source(key)? else {
+                                return Err(err("missing original profile grant target"));
+                            };
+                            if state.incarnation_id != *id || state.definition.name != profile {
+                                return Err(err("profile grant target mismatch"));
+                            }
+                        }
+                        if !matches!(self.acl(AclIdentity::GrantLocation(g.id))?,AclCell::GrantLocation{role,tenant,..} if tenant==row.tenant && role==row.role)
+                        {
+                            return Err(err("missing tenant grant location"));
+                        }
+                    }
+                }
+                AclCell::GrantLocation { id, tenant, role } => {
+                    let AclCell::Delegations(row) =
+                        self.acl(AclIdentity::Delegations(tenant.clone(), role.clone()))?
+                    else {
+                        return Err(err("missing tenant grant row"));
+                    };
+                    if row.issued.binary_search_by_key(id, |g| g.id).is_err() {
+                        return Err(err("orphan tenant grant location"));
+                    }
+                }
                 AclCell::IcebergRead(policy) => {
                     // The signed roster can precede native CREATE. An older restriction
                     // remains inert after revocation and must not prevent recovery.
@@ -1705,6 +1760,8 @@ pub struct SourceSnapshotProof {
     children: BTreeMap<u64, Vec<u64>>,
     authorization_revision: bool,
     budget: Option<meta_protocol::source::budget::SourceDomainBudget>,
+    lance_identities: BTreeSet<[u8; 16]>,
+    lance_roots: BTreeSet<[u8; 32]>,
     native_heads: BTreeSet<[u8; 32]>,
     native_accepted: BTreeSet<[u8; 32]>,
     native_active_sequences: BTreeSet<u64>,
@@ -1733,6 +1790,8 @@ impl SourceSnapshotProof {
             children: BTreeMap::new(),
             authorization_revision: false,
             budget: None,
+            lance_identities: BTreeSet::new(),
+            lance_roots: BTreeSet::new(),
             native_heads: BTreeSet::new(),
             native_accepted: BTreeSet::new(),
             native_active_sequences: BTreeSet::new(),
@@ -1800,6 +1859,17 @@ impl SourceSnapshotProof {
                 .ok_or_else(|| err("source catalog byte overflow"))?;
         }
         match &r.value {
+            SourceRelativeValue::Source(SourceCell::Head(head)) => {
+                if !self
+                    .lance_identities
+                    .insert(head.source.table_uuid().map_err(err)?)
+                    || !self
+                        .lance_roots
+                        .insert(head.source.table_root_sha256().map_err(err)?)
+                {
+                    return Err(err("duplicate Lance source identity or storage root"));
+                }
+            }
             SourceRelativeValue::Acl(AclCell::Tenant(t)) => {
                 let commitment = sql::sql_roster_tenant_commitment(&t.tenant).map_err(err)?;
                 if !self.tenant_commitments.insert(commitment) {
@@ -1811,8 +1881,14 @@ impl SourceSnapshotProof {
                     return Err(err("duplicate original SQL session roster"));
                 }
             }
-            SourceRelativeValue::Acl(AclCell::RoleGrants(v)) => {
-                for grant in &v.grants {
+            SourceRelativeValue::Acl(
+                AclCell::RoleGrants(meta_protocol::source::acl::RoleGrants { grants, .. })
+                | AclCell::Delegations(meta_protocol::source::acl::Delegations {
+                    issued: grants,
+                    ..
+                }),
+            ) => {
+                for grant in grants {
                     if grant
                         .parent_grant_id
                         .is_some_and(|parent| parent >= grant.id)

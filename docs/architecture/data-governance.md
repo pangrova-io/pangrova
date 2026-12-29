@@ -154,7 +154,15 @@ authorize another upload. A provider can acknowledge an outstanding
 version after authority changes, but that acknowledgment alone cannot
 publish a result. Recovery verifies the event and execution index together.
 
-The Coordinator reads the committed batch through `ReadQualityResult`
+For rule management, the Coordinator sends the authenticated tenant and
+principal, catalog incarnation and revision, authorization revision and
+qualified table name. MetaServer resolves the current table UUID on the
+same read view. A caller cannot supply a replacement UUID. Iceberg and
+Lance use their respective heads. Resolving a Lance identity alone does
+not authorize a measurement or publication.
+
+The Coordinator reads the committed batch through
+`SourceAuthorityService.ReadQualityResult`
 before returning the SQL rows. A lookup by any member rule checks the
 current table, owner and every rule in the batch. Dropping one rule
 prevents retrieval of the batch through a remaining rule. Recreating a

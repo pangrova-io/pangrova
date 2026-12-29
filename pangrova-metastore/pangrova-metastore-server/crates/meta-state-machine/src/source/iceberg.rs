@@ -707,7 +707,11 @@ pub(crate) fn read(
     else {
         return Ok(None);
     };
-    if descriptor.name != catalog || !serving(&descriptor, tenant) {
+    if descriptor.name != catalog {
+        return Ok(None);
+    }
+    let lance = descriptor.provider == "lance";
+    if !lance && !serving(&descriptor, tenant) {
         return Ok(None);
     }
     let Some(acl) = load_acl(&mut selected, tenant, principal)? else {
@@ -759,6 +763,24 @@ pub(crate) fn read(
             authorization_revision: revision,
             names: Vec::new(),
         });
+    }
+    if lance {
+        // Only the names-only SQL projection is common across formats.
+        let Some(names) = read.visible_names.as_mut() else {
+            return Ok(None);
+        };
+        if !super::table::lance::visible_names(
+            &mut selected,
+            &descriptor,
+            tenant,
+            &privileges,
+            names,
+        )? {
+            return Ok(None);
+        }
+        read.present = true;
+        read.require_bounds().map_err(err)?;
+        return Ok(Some(read));
     }
     match query {
         ManagedIcebergCatalogQuery::ListNamespaces

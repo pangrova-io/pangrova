@@ -2931,6 +2931,7 @@ file {
     field { name: "quality_audit" number: 27 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "qualityAudit" }
     field { name: "lineage_delivery" number: 29 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "lineageDelivery" }
     field { name: "tenant_membership" number: 30 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "tenantMembership" }
+    field { name: "privilege" number: 31 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "privilege" }
     oneof_decl { name: "action" }
     reserved_range { start: 5 end: 10 }
   }
@@ -3161,6 +3162,16 @@ file {
     oneof_decl { name: "_authorization_revision" }
   }
   message_type {
+    name: "SourcePrivilegeOutcome"
+    field { name: "confirmed" number: 1 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 0 json_name: "confirmed" proto3_optional: true }
+    field { name: "authorization_revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "authorizationRevision" proto3_optional: true }
+    field { name: "changed_grants" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "changedGrants" proto3_optional: true }
+    field { name: "recorded_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "recordedAt" }
+    oneof_decl { name: "_confirmed" }
+    oneof_decl { name: "_authorization_revision" }
+    oneof_decl { name: "_changed_grants" }
+  }
+  message_type {
     name: "SourceAuthorityMutationReceipt"
     field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
     field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
@@ -3189,6 +3200,7 @@ file {
     field { name: "quality_audit" number: 30 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualityAuditOutcome" oneof_index: 0 json_name: "qualityAudit" }
     field { name: "lineage_delivery" number: 32 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceLineageDeliveryOutcome" oneof_index: 0 json_name: "lineageDelivery" }
     field { name: "tenant_membership" number: 33 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceTenantMembershipOutcome" oneof_index: 0 json_name: "tenantMembership" }
+    field { name: "privilege" number: 34 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePrivilegeOutcome" oneof_index: 0 json_name: "privilege" }
     oneof_decl { name: "outcome" }
     oneof_decl { name: "_applied_revision" }
     reserved_range { start: 5 end: 10 }
@@ -3976,6 +3988,7 @@ file {
     field { name: "after_name" number: 13 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "afterName" proto3_optional: true }
     field { name: "expected_rule_revision" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "expectedRuleRevision" proto3_optional: true }
     field { name: "exact_name" number: 15 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 2 json_name: "exactName" proto3_optional: true }
+    field { name: "resolve_table_identity" number: 16 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "resolveTableIdentity" }
     oneof_decl { name: "_after_name" }
     oneof_decl { name: "_expected_rule_revision" }
     oneof_decl { name: "_exact_name" }
@@ -4181,6 +4194,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_QUALITY_AUDIT" number: 46 }
     value { name: "SOURCE_INTENT_KIND_LINEAGE_DELIVERY" number: 48 }
     value { name: "SOURCE_INTENT_KIND_TENANT_MEMBERSHIP" number: 49 }
+    value { name: "SOURCE_INTENT_KIND_PRIVILEGE" number: 50 }
   }
   enum_type {
     name: "CatalogConfigTransferReadPurpose"

@@ -11,7 +11,6 @@ import org.pangrova.governance.api.quality.QualityMeasurementPayload;
 import org.pangrova.governance.runtime.quality.ManualQualityMeasurement;
 import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
 import org.pangrova.governance.api.quality.QualityExecutionIdentity;
-import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient;
 import org.pangrova.metastore.client.QualityRuleAuthorityClient.Committed;
@@ -38,9 +37,8 @@ import java.util.function.Supplier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
-import java.util.UUID;
 
-/** Rule definitions and manual measurements on a Meta-managed Iceberg table. */
+/** Rule definitions and manual measurements on an authoritative Meta table. */
 final class MetaQualityRules {
     private static final int PAGE_SIZE = 64;
     private final CoordinatorMetaCatalogAuthority catalogs;
@@ -79,22 +77,15 @@ final class MetaQualityRules {
         var catalog = access.catalog(target.catalog()).orElseThrow(() -> rejected(Reason.PERMISSION_DENIED));
         projection.requireCurrent(session.tenantId(), List.of(catalog));
         var principal = session.userIdentity().principal();
-        var result = access.runtime().managedIcebergCatalogAuthority().read(session.tenantId(), principal,
-                target.catalog(), catalog.incarnationId(), catalog.revision(),
-                new ManagedIcebergCatalogAuthorityClient.LoadTable(target.schema(), target.table()),
+        var rules = access.runtime().qualityRuleAuthority();
+        var result = rules.resolveTable(session.tenantId(), principal, access.revision(), target.catalog(),
+                catalog.incarnationId(), catalog.revision(), target.schema(), target.table(),
                 access.deadline(), access.workflow());
-        if (result instanceof ManagedIcebergCatalogAuthorityClient.ReadUnavailable error) {
-            throw rejected(error.reason());
-        }
-        var table = (ManagedIcebergCatalogAuthorityClient.Observation) result;
-        if (!table.value().present() || table.value().tables().size() != 1) throw rejected(Reason.PERMISSION_DENIED);
-        var id = UUID.fromString(table.value().tables().get(0).tableUuid());
-        var scope = new Scope(session.tenantId(), principal, access.revision(), target.catalog(),
-                catalog.incarnationId(), target.schema(), target.table(), id);
+        if (result instanceof Unavailable error) throw rejected(error.reason());
+        var table = (QualityRuleAuthorityClient.TableIdentity) result;
         var deadline = earlier(access.deadline(), table.expiresAt());
-        access.workflow().limit(deadline);
         access.requireLive();
-        return new Selection(scope, catalog.revision(), access, access.runtime().qualityRuleAuthority(), deadline);
+        return new Selection(table.scope(), catalog.revision(), access, rules, deadline);
     }
 
     private StatementResult create(DataQualityStatement.Create statement, StatementExecutionContext context) {

@@ -485,6 +485,11 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return sourceRoute.on(client).tenantMembership();
     }
 
+    synchronized org.pangrova.metastore.client.PrivilegeAuthorityClient privilegeAuthority() {
+        requireLive();
+        return sourceRoute.on(client).privilegeAuthority();
+    }
+
     synchronized org.pangrova.metastore.client.QualityRuleAuthorityClient qualityRuleAuthority() {
         requireLive();
         return sourceRoute.on(client).qualityRuleAuthority();

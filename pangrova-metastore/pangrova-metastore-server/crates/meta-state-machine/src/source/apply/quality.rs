@@ -94,7 +94,12 @@ fn plan(
     };
     let (rule_id, mut changes) = match &intent.mutation {
         QualityMutation::Create(definition) => {
+            // Native Lance counts/samples cannot yet be signed as a scheduled Iceberg read.
+            if binding.lance.is_some() && definition.schedule.is_some() {
+                return Err(PlanError::Denied);
+            }
             let owner = QualityOwner {
+                lance: binding.lance.clone(),
                 rule_id: revision,
                 tenant: t.tenant.clone(),
                 catalog: t.catalog.clone(),

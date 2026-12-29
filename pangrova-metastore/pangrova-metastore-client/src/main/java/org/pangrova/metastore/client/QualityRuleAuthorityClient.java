@@ -34,7 +34,7 @@ import java.util.UUID;
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes;
 
-/** Authenticated control operations for caller-owned rules on managed Iceberg tables. */
+/** Authenticated control operations for caller-owned rules on managed tables. */
 @Internal
 public final class QualityRuleAuthorityClient {
     private static final int MAX_FRAME = 64 * 1024;
@@ -120,7 +120,7 @@ public final class QualityRuleAuthorityClient {
     public sealed interface ResolutionResult permits Missing, Committed, Unavailable {}
 
     public record Unavailable(SourceAuthorityUnavailable.Reason reason)
-            implements MutationResult, ResolutionResult, ReadResult {}
+            implements MutationResult, ResolutionResult, ReadResult, IdentityResult {}
 
     public record Missing(SourceAuthorityMissing observation) implements ResolutionResult {
         public Missing {
@@ -134,6 +134,49 @@ public final class QualityRuleAuthorityClient {
             receipt = MetaWireCodec.snapshot(receipt, SourceAuthorityMutationReceipt.parser());
         }
         @Override public SourceAuthorityMutationReceipt receipt() { return receipt.toBuilder().build(); }
+    }
+
+    public sealed interface IdentityResult permits TableIdentity, Unavailable {}
+
+    public record TableIdentity(Scope scope, Instant expiresAt) implements IdentityResult {}
+
+    /** Resolve a table by its attested name. The caller supplies no UUID, page limit or cursor. */
+    public IdentityResult resolveTable(String tenant, String principal, long authorizationRevision,
+            String catalog, String incarnation, long catalogRevision, String schema, String table,
+            Instant deadline, MetaCallDeadline workflow) {
+        for (String field : new String[]{tenant, catalog, incarnation, schema, table}) {
+            QualityRuleIntentCodec.identifier(field, 256);
+        }
+        QualityRuleIntentCodec.field(principal, 512);
+        if (authorizationRevision <= 0 || catalogRevision <= 0) {
+            throw new IllegalArgumentException("Missing expected table authorization or catalog revision");
+        }
+        workflow.limit(deadline);
+        var request = ReadQualityRulesRequest.newBuilder().setRoute(route).setResolveTableIdentity(true)
+                .setTenant(tenant).setPrincipal(principal).setCatalog(catalog).setCatalogIncarnation(incarnation)
+                .setSchema(schema).setTable(table).setCatalogRevision(catalogRevision)
+                .setExpectedAuthorizationRevision(authorizationRevision)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+        var result = MetaClient.unary(channel, READ, request, MAX_FRAME, workflow);
+        if (result.hasUnavailable()) {
+            return new Unavailable(SourceAuthorityChecks.requireReason(result.getUnavailable()));
+        }
+        var observed = result.getObservation();
+        requireScope(request, observed);
+        if (observed.getTableUuid().size() != 16 || observed.getRowsCount() != 0
+                || observed.hasNextName() || observed.getRuleRevision() != 0) {
+            throw invalid("Unexpected quality table identity response");
+        }
+        var bytes = observed.getTableUuid().asReadOnlyByteBuffer();
+        var uuid = new UUID(bytes.getLong(), bytes.getLong());
+        if (uuid.equals(new UUID(0, 0))) throw invalid("Missing stable table identity");
+        var at = ReadObservationChecks.requireReadCut(route, observed.getRoute(), observed.getApplied(),
+                observed.getObservedAt(), deadline);
+        var expiry = ReadObservationChecks.requireExpiry(at, observed.getObservationExpiresAt(), deadline,
+                "Invalid quality identity observation expiry");
+        workflow.limit(expiry);
+        return new TableIdentity(new Scope(tenant, principal, authorizationRevision, catalog, incarnation,
+                schema, table, uuid), expiry);
     }
 
     public sealed interface ReadResult permits Page, Unavailable {}
@@ -226,7 +269,7 @@ public final class QualityRuleAuthorityClient {
                 || !page.getCatalogIncarnation().equals(request.getCatalogIncarnation())
                 || page.getCatalogRevision() != request.getCatalogRevision()
                 || !page.getSchema().equals(request.getSchema()) || !page.getTable().equals(request.getTable())
-                || !page.getTableUuid().equals(request.getTableUuid())
+                || !request.getResolveTableIdentity() && !page.getTableUuid().equals(request.getTableUuid())
                 || page.getAuthorizationRevision() != request.getExpectedAuthorizationRevision()
                 || request.hasExpectedRuleRevision() && request.getExpectedRuleRevision() != page.getRuleRevision()) {
             throw invalid("Changed quality rule scope or revision");

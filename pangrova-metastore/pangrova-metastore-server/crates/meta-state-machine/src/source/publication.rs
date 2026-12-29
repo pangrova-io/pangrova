@@ -869,4 +869,4 @@ pub(super) fn plan_revoke(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

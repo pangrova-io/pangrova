@@ -32,10 +32,11 @@ record MetaWriteQualityResults(WriteQualityRules.Original original, WriteQuality
     private record Row(byte[] committed, boolean includesAppend, WriteQualityRules.Measurement counts) {}
 
     private record Body(String format, String execution, String statementSha256, String commitFingerprint,
-            String sourceSha256, long ruleRevision, List<Row> measurements) {}
+            String sourceSha256, long ruleRevision, List<Row> measurements, byte[] rejectedWorkerReceipt) {}
 
     WriteQualityRules.Proof evaluate(Issuer issuer, SqlSessionAdmission session, Supplier<List<TypedRow>> input,
-            CoordinatorQualityQueryRunner.Manual runner) throws IOException {
+            CoordinatorQualityQueryRunner.Manual runner, byte[] workerReceipt,
+            java.util.function.Consumer<WriteQualityRules.Proof> rejected) throws IOException {
         var execution = original.owner().anchor().executionId();
         var rules = roster.rules().stream().map(this::rule).sorted(Comparator.comparingLong(DataQualityRule::ruleId))
                 .toList();
@@ -64,10 +65,13 @@ record MetaWriteQualityResults(WriteQualityRules.Original original, WriteQuality
             rows.add(new Row(bytes, measured.measurement().includesAppend(),
                     new WriteQualityRules.Measurement(measured.totalRows(), measured.failedRows())));
         }
-        var body = new Body("write-quality-v1", execution, original.statementSha256(), original.commitFingerprint(),
-                source, roster.revision(), List.copyOf(rows));
+        var body = new Body("write-quality-v2", execution, original.statementSha256(), original.commitFingerprint(),
+                source, roster.revision(), List.copyOf(rows), blocked ? workerReceipt : null);
         var proof = publish(issuer, rules.stream().map(DataQualityRule::ruleId).toList(), body);
-        if (blocked) throw new ManagedWriteQualityGate.Rejected();
+        if (blocked) {
+            rejected.accept(proof);
+            throw new ManagedWriteQualityGate.Rejected();
+        }
         return proof;
     }
 

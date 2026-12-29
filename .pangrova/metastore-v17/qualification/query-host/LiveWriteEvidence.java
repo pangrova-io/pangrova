@@ -35,7 +35,7 @@ final class LiveWriteEvidence {
         var version = versions.get(0);
         byte[] bytes = frames.readExact(version, Duration.ofSeconds(5));
         var body = CanonicalJsonMapper.readTree(new String(bytes, StandardCharsets.UTF_8));
-        assertEquals("write-quality-v1", body.required("format").textValue());
+        assertEquals("write-quality-v2", body.required("format").textValue());
         assertEquals(execution, body.required("execution").textValue());
         assertEquals(id, body.required("ruleRevision").longValue());
         String event = QualityResultAuthorityClient.eventSha256("tenant-a", execution, id, List.of(id));
@@ -44,6 +44,14 @@ final class LiveWriteEvidence {
         if (published) {
             assertEquals(Files.readString(directory.resolve("exact-fingerprint")),
                     body.required("commitFingerprint").textValue());
+            assertFalse(body.hasNonNull("rejectedWorkerReceipt"));
+        } else {
+            var receipt = org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt.decode(
+                    body.required("rejectedWorkerReceipt").binaryValue());
+            assertEquals(execution, receipt.seal().getAttempt().getQueryOrJobId());
+            String attempt = java.util.HexFormat.of().formatHex(
+                    receipt.seal().getCanonicalRequestChecksum().getDigest().toByteArray());
+            assertEquals(original.location() + "/data/attempt-" + attempt + ".parquet", receipt.object().uri());
         }
         assertEquals(1, body.required("measurements").size());
         var measured = body.required("measurements").required(0);

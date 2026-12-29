@@ -921,12 +921,19 @@ public final class LiveMetaQueryHost {
                 "security.auth.properties.audience", "pangrova",
                 "coordinator.internal-auth-secret", internalKey,
                 "coordinator.query-peer-key", peerKey)));
+        var defaults = CoordinatorBootstrapConfig.QueryConfig.defaults();
+        var budgets = new CoordinatorBootstrapConfig.QueryConfig(defaults.queryTimeoutSeconds(),
+                defaults.timeoutCheckIntervalSeconds(), defaults.taskTimeoutSeconds(),
+                defaults.queryRetentionSeconds(), defaults.queryCleanupIntervalSeconds(),
+                new org.pangrova.scheduler.api.resource.SpillBudget(
+                        org.pangrova.config.constants.CoordinatorOptions.TASK_SPILL_MAX_BYTES.defaultValue()),
+                defaults.workerMaxRetry(), defaults.placementProvider(), defaults.adaptiveQueryEnabled());
         return new CoordinatorBootstrapConfig(new CoordinatorBootstrapConfig.CoreConfig(id, httpPort,
                 CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
                 combined ? CoordinatorDeploymentRole.COMBINED : CoordinatorDeploymentRole.QUERY, "127.0.0.1"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
                         false, true, false, false, governance, false, true, false),
-                CoordinatorBootstrapConfig.QueryConfig.defaults(),
+                budgets,
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
                 CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, security, null);
     }

@@ -9,6 +9,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 /**
@@ -32,12 +33,17 @@ final class SecurityBootstrap {
 
     /** All production hosts obtain authorization from the selected Meta runtime. */
     static SecurityBootstrap meta(CoordinatorBootstrapConfig config, Supplier<CoordinatorMetaRuntime> runtime) {
+        return meta(config, runtime, Optional.empty());
+    }
+
+    static SecurityBootstrap meta(CoordinatorBootstrapConfig config, Supplier<CoordinatorMetaRuntime> runtime,
+            Optional<MetaIcebergPlanningRead> declarations) {
         if (!config.tenantEnabled()) {
             throw new IllegalStateException("Meta authorization requires tenant isolation");
         }
         config.requireAuthenticatedTenancy();
         var catalogs = new CoordinatorMetaCatalogAuthority(runtime);
-        return new SecurityBootstrap(config, () -> new CoordinatorMetaAccessControl(catalogs));
+        return new SecurityBootstrap(config, () -> new CoordinatorMetaAccessControl(catalogs, declarations));
     }
 
     CoordinatorMetaCatalogAuthority metaCatalogAuthority() {

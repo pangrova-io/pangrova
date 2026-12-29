@@ -44,7 +44,7 @@ public final class WorkerLifecycleQualification {
         try (var bucket = VersionedTestBucket.start("query-journal")) {
             var location = bucket.location();
             var routes = new LiveMetaQueryHost.Routes(location, bucket::newProvider, VersionedTestBucket::unusedProvider,
-                    Optional.empty(), Optional.empty(), false);
+                    Optional.empty(), Optional.empty(), false, LiveMetaQueryHost.QualityWrite.NONE);
             var lifecycle = new LiveQueryHostScenario.Lifecycle<Void>(workerId, (deployment, worker) -> {
                 var key = UUID.randomUUID().toString();
                 var setup = configuration(deployment, routes);

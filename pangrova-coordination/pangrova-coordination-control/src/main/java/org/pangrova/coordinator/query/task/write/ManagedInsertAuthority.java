@@ -54,6 +54,9 @@ public interface ManagedInsertAuthority {
         WriteAuthorizationReceipt receipt();
         long snapshotId();
         String tableUuid();
+
+        /** The selected Worker must return its own attempt's one immutable storage acknowledgement. */
+        void requireIssuedReceipt(org.pangrova.protocol.v2.TaskRequest task, byte[] receipt);
         /** Fresh proof for the same immutable target, SQL admission and output owner. */
         Approval requireCurrent();
     }

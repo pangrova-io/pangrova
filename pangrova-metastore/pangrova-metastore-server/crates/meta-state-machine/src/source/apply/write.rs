@@ -109,6 +109,9 @@ impl Transition<'_> {
                 return Err(PlanError::Denied);
             }
             let replay = self.admit(selected)?;
+            if replay.is_none() && !selected.lance_rules_absent(&i.source)? {
+                return Err(PlanError::Denied);
+            }
             let old = replay.as_ref();
             let Ok(plan) = publication::plan_accept(cmd, &current, old, revision) else {
                 return Err(PlanError::Denied);
@@ -216,6 +219,9 @@ impl Transition<'_> {
                 return Err(PlanError::Denied);
             }
             let replay = self.admit(selected)?;
+            if replay.is_none() && !selected.lance_rules_absent(&i.source)? {
+                return Err(PlanError::Denied);
+            }
             let old = replay.as_ref();
             let Ok((changes, receipt)) =
                 publication::plan_prepare(cmd, &current, old, revision, activation)

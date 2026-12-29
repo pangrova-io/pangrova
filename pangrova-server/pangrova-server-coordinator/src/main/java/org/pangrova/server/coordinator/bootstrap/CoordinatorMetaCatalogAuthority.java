@@ -52,6 +52,10 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         this.selected = Objects.requireNonNull(selected, "selected");
     }
 
+    MetaPrivilegeAdministration privilegeAdministration(org.pangrova.query.dispatch.StatementExecutionContext context) {
+        return new MetaPrivilegeAdministration(selected, context);
+    }
+
     MetaTenantAdministration tenantAdministration() {
         return new MetaTenantAdministration(selected);
     }

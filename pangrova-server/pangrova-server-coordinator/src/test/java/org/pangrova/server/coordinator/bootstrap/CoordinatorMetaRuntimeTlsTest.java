@@ -3818,6 +3818,32 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void newFileAuthorizationJoinsOnePendingRenewalBeforeReadingItsAcl() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var authority = fileReader(fixture);
+            var user = new UserIdentity("alice", java.util.Set.of(), Map.of(), Instant.EPOCH);
+            var read = org.pangrova.metastore.client.SourceCatalogAclView.FileCheck.stage(
+                    "READ_STAGE", "lake", "raw", "events");
+            var executor = ManagedExecutorFactory.newSingleThreadExecutor("file-acl-renewal");
+            var release = new CountDownLatch(1);
+            try {
+                holdNextRenewal(fixture, release);
+                var pending = executor.submit(() -> authority.require(user, read));
+                assertThatThrownBy(() -> pending.get(75, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                assertThat(fixture.sourceAuthority.aclReads).hasValue(0);
+                release.countDown();
+                pending.get(2, TimeUnit.SECONDS);
+                assertThat(fixture.sourceAuthority.aclReads).hasValue(1);
+            } finally {
+                release.countDown();
+                executor.shutdownNow();
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
     void inFlightRenewalFencesFilePublicationUntilTheOriginalReceiptArrives() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.runtime.start(18080);

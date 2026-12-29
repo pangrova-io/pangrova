@@ -84,6 +84,16 @@ pub enum SourceBootstrapCell {
     Admission(OriginalQueryAdmission),
     Catalog(CatalogCell),
 }
+// Only a foreground command can publish a delegation and its original receipt.
+fn require_original_acl(row: &AclCell) -> Result<(), CodecError> {
+    match row {
+        AclCell::Delegations(_)
+        | AclCell::GrantLocation { .. }
+        | AclCell::PrivilegeRecord { .. } => Err(CodecError::Inconsistent),
+        _ => Ok(()),
+    }
+}
+
 impl SourceBootstrapCell {
     pub fn encode_selected(
         &self,
@@ -91,7 +101,10 @@ impl SourceBootstrapCell {
         revision: u64,
     ) -> Result<(Vec<u8>, Vec<u8>), CodecError> {
         let (key, raw) = match self {
-            Self::Acl(v) => (v.identity().key(generation)?, v.encode(revision)?),
+            Self::Acl(v) => {
+                require_original_acl(v)?;
+                (v.identity().key(generation)?, v.encode(revision)?)
+            }
             // No baseline importer may manufacture a live format journal or a
             // destination full LogId. A verified native SDK migration/retained
             // historical proof is a separate qualification not yet installed.
@@ -556,6 +569,39 @@ mod tests {
         },
         source::policy::InitialSourceRoster,
     };
+    #[test]
+    fn bootstrap_cannot_manufacture_runtime_delegations_or_receipts() {
+        use crate::source::acl::{privilege::PrivilegeRecord, Delegations};
+        for row in [
+            AclCell::Delegations(Delegations::new("tenant", "reader")),
+            AclCell::GrantLocation {
+                id: 20,
+                tenant: "tenant".into(),
+                role: "reader".into(),
+            },
+            AclCell::PrivilegeRecord {
+                tenant: "tenant".into(),
+                principal: "admin".into(),
+                request: "original".into(),
+                record: PrivilegeRecord {
+                    authorization_revision: 1,
+                    changed: 2,
+                    recorded_at: InstantValue {
+                        epoch_second: 1,
+                        nano: 0,
+                    },
+                },
+            },
+        ] {
+            let raw = row.encode(1).unwrap();
+            let key = row.identity().key(1).unwrap();
+            assert!(SourceBootstrapCell::Acl(row).encode_selected(1, 1).is_err());
+            assert!(PendingSourceImportProof::new()
+                .observe(&key[9..], &raw)
+                .is_err());
+        }
+    }
+
     fn fixture() -> (
         SourceScopePolicy,
         ScopeRecoveryPending,
@@ -1050,6 +1096,9 @@ impl PendingSourceImportProof {
     }
     pub fn observe(&mut self, relative: &[u8], raw: &[u8]) -> Result<(), CodecError> {
         let record = validate_source_relative_record(false, relative, raw)?;
+        if let crate::source::publication::SourceRelativeValue::Acl(row) = &record.value {
+            require_original_acl(row)?;
+        }
         if let crate::source::publication::SourceRelativeValue::Budget(v) = record.value {
             if self.budget.replace(v).is_some() {
                 return Err(CodecError::Inconsistent);

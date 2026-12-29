@@ -889,9 +889,7 @@ fn read_effective_acl(
     }
     let mut role_grants = Vec::with_capacity(d.roles.len());
     for role in &d.roles {
-        let Some(AclCell::RoleGrants(grants)) =
-            selected.acl(AclIdentity::RoleGrants(role.clone()))?
-        else {
+        let Some(grants) = selected.effective_role(tenant, role)? else {
             return Ok(None);
         };
         role_grants.push(grants);

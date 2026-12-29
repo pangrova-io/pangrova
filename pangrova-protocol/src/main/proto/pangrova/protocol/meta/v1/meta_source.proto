@@ -187,6 +187,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_QUALITY_AUDIT = 46;
   SOURCE_INTENT_KIND_LINEAGE_DELIVERY = 48;
   SOURCE_INTENT_KIND_TENANT_MEMBERSHIP = 49;
+  SOURCE_INTENT_KIND_PRIVILEGE = 50;
 }
 
 message SourceAuthorityMutationRequest {
@@ -216,6 +217,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope quality_audit = 27;
     IntentEnvelope lineage_delivery = 29;
     IntentEnvelope tenant_membership = 30;
+    IntentEnvelope privilege = 31;
   }
 }
 
@@ -426,6 +428,14 @@ message SourceTenantMembershipOutcome {
   optional uint64 authorization_revision = 2;
 }
 
+// SHOW returns a proven absence only when confirmed is explicitly false.
+message SourcePrivilegeOutcome {
+  optional bool confirmed = 1;
+  optional uint64 authorization_revision = 2;
+  optional uint32 changed_grants = 3;
+  AnchorInstant recorded_at = 4;
+}
+
 message SourceAuthorityMutationReceipt {
   bytes operation_id = 1;
   bytes intent_sha256 = 2;
@@ -456,6 +466,7 @@ message SourceAuthorityMutationReceipt {
     SourceQualityAuditOutcome quality_audit = 30;
     SourceLineageDeliveryOutcome lineage_delivery = 32;
     SourceTenantMembershipOutcome tenant_membership = 33;
+    SourcePrivilegeOutcome privilege = 34;
   }
 }
 
@@ -1255,6 +1266,9 @@ message ReadQualityRulesRequest {
   optional uint64 expected_rule_revision = 14;
   // An exact lookup excludes all cursors and requires limit = 1.
   optional string exact_name = 15;
+  // Resolve only the authorized current table identity. Omit table_uuid and every page selector.
+  // The reply carries the exact table_uuid, with no rule rows, cursor or rule revision.
+  bool resolve_table_identity = 16;
 }
 
 // A gate always selects the complete table. Cursors, name filters and partial reads are invalid.

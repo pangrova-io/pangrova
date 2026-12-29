@@ -19,6 +19,7 @@ fn fixture() -> (QualityScope, VerifiedTableRoot, InstantValue) {
         catalog_revision: 2,
     };
     let table = VerifiedTableRoot {
+        lance: None,
         catalog_revision: 2,
         root_sha256: [8; 32],
     };
@@ -39,6 +40,7 @@ fn definition(
 ) -> QualityRule {
     QualityRule {
         owner: QualityOwner {
+            lance: None,
             rule_id: id,
             tenant: t.tenant.clone(),
             catalog: t.catalog.clone(),
@@ -493,7 +495,7 @@ fn quality_write_gate_requires_every_owner_for_exactly_one_tenant_and_rejects_pa
             let mut selected = cut(&pinned, 101, records);
             gate::select_roster(
                 &mut selected,
-                t,
+                &scope,
                 &table,
                 now,
                 InstantValue {

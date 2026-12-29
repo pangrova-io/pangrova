@@ -1065,7 +1065,6 @@ artifacts:
         - pangrova-metastore-generation-api
         - pangrova-metastore-indexing-api
         - pangrova-metastore-query-api
-        - pangrova-metastore-security-api
         - pangrova-metastore-table-api
         - pangrova-metastore-workflow-api
         - pangrova-observability-api
@@ -4340,7 +4339,7 @@ artifacts:
       pangrova-metastore-coordination-memory: test
       pangrova-metastore-coordination-postgresql: test
       pangrova-metastore-file-api: compile
-      pangrova-metastore-file-postgresql: compile
+      pangrova-metastore-file-postgresql: test
       pangrova-metastore-generation-api: compile
       pangrova-metastore-generation-postgresql: compile
       pangrova-metastore-indexing-api: compile
@@ -4426,7 +4425,6 @@ artifacts:
         - pangrova-metastore-client
         - pangrova-metastore-coordination-api
         - pangrova-metastore-file-api
-        - pangrova-metastore-file-postgresql
         - pangrova-metastore-generation-api
         - pangrova-metastore-indexing-api
         - pangrova-metastore-indexing-postgresql

@@ -23,5 +23,7 @@ public interface ManagedWriteQualityGate {
     boolean managed(CatalogDescriptor descriptor);
 
     Publication authorize(ExecutionAnchor anchor, SqlSessionAdmission session, WriteCommitEntry intent,
-            SchemaTableName table, Supplier<List<TypedRow>> input);
+            SchemaTableName table, Supplier<List<TypedRow>> input,
+            org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.Approval approval,
+            Supplier<ExecutionAnchor> currentGrant);
 }

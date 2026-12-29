@@ -1331,12 +1331,31 @@ A matching receipt establishes the outcome. An unavailable or inconclusive
 lookup leaves the outcome unknown.
 
 At startup the Coordinator selects the FILE namespace, storage profiles and
-subject authority together. In Meta mode, SQL DDL, the Files API, Stage
+subject authority together. Dedicated QUERY hosts register Volume, Stage
+and storage profile SQL tasks even without a local catalog service. LIST
+and REMOVE require a configured Worker file plane. ALTER STAGE REFRESH
+reports FILE_STORAGE_NOT_CONFIGURED until a durable Meta directory index
+is available. In Meta mode, SQL DDL, the Files API, Stage
 import and training Dataset export planning share `MetaFileSpaceRegistry`
 and `MetaStorageProfileRegistry`. Export planning resolves the current
 declared storage profile through this selection. External Stage media
 checks use the same subject authority and profile revisions. Failure or
-denial by Meta ends the check without a JDBC lookup.
+denial by Meta ends the check without a JDBC lookup. Before a new FILE
+authorization reads its ACL, it may wait for one already pending Ready
+renewal within the original deadline. After issuance starts, losing
+readiness or the pinned ACL invalidates the operation.
+
+FILE namespace rows, name indexes, immutable profile revisions and
+current-profile pointers use source key tag 70. Tag 34 belongs to the
+Root directory. Both activation and snapshot recovery use the same
+source key registry. A named profile read grant requires a current profile
+and binds its incarnation. Dropping that profile advances the authorization
+revision in the same batch. Reusing its name does not restore the grant.
+
+Lance name lookup uses the ordered tenant, catalog, deployment, schema
+and table key. Restoring an imported head verifies its identity against
+the key. The prior packed head key is rejected. Use a matching signed
+bootstrap and server build for this format.
 
 `SourceAuthorityService.ReadSourceCatalogAcl` additionally accepts an optional exact
 `SourceFileAclCheck` target (Volume/Stage/storage-profile privilege, object
@@ -1648,7 +1667,8 @@ batch. The maintenance and Coordinator control terms occupy separate keys.
 
 `RUN DATA QUALITY CHECK ON lake.sales.orders` resolves the caller's rules
 against the current catalog, table UUID and permission revision. It requires
-a dedicated `QualityResultProvider` and an enrolled source frame location.
+a dedicated provider with the `RootActorRole::QualityResultProvider` role
+and an enrolled source frame location.
 A manual check captures one page of at most 64 rules at a single revision.
 An additional page rejects the request before dispatch. The supported
 predicate compares a BIGINT field with a nonnegative integer using `>`.

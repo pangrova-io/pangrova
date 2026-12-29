@@ -3,6 +3,7 @@ use super::*;
 
 mod materialization;
 mod policy;
+mod profiles;
 mod quality;
 mod semantic;
 
@@ -107,6 +108,34 @@ impl<'a, 'b> Selected<'a, 'b> {
             return Ok(None);
         }
         Ok(row.insert(raw).as_ref())
+    }
+    /// A missing base roster is not proof of an empty role. A separate
+    /// tenant row can only modify that authenticated role within this tenant.
+    pub(super) fn effective_role(
+        &mut self,
+        tenant: &str,
+        role: &str,
+    ) -> io::Result<Option<RoleGrants>> {
+        let Some(AclCell::RoleGrants(base)) = self.acl(AclIdentity::RoleGrants(role.into()))?
+        else {
+            return Ok(None);
+        };
+        let local = self.acl(AclIdentity::Delegations(tenant.into(), role.into()))?;
+        if self.exhausted {
+            return Ok(None);
+        }
+        let local = match local {
+            Some(AclCell::Delegations(row)) => Some(row),
+            None => None,
+            _ => return Err(err("mismatched role delegation")),
+        };
+        let mut effective = match &local {
+            Some(row) => row.effective(base).map_err(err)?,
+            None => base,
+        };
+        let inactive = self.inactive_profile_grants(&effective, local.as_ref())?;
+        effective.grants.retain(|g| !inactive.contains(&g.id));
+        Ok((!self.exhausted).then_some(effective))
     }
     pub(super) fn acl(&mut self, id: AclIdentity) -> io::Result<Option<AclCell>> {
         let Some(raw) = self.get(id.key(self.generation).map_err(err)?)? else {

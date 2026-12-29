@@ -336,6 +336,38 @@ final class QualityRuleAuthorityClientTlsTest {
     }
 
     @Test
+    void resolvesOnlyAnAuthorizedIdentityWithoutAcceptingCallerIdsOrRules() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = SelectedMetaScope.bind(fixture.client, MetaWireCodec.encodeRoute(ROUTE)).qualityRuleAuthority();
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(20));
+            java.util.function.Supplier<QualityRuleAuthorityClient.IdentityResult> lookup = () ->
+                    client.resolveTable(SCOPE.tenant(), SCOPE.principal(), SCOPE.authorizationRevision(),
+                            SCOPE.catalog(), SCOPE.catalogIncarnation(), 2, SCOPE.schema(), SCOPE.table(),
+                            end, workflow(end));
+            var id = QualityRuleAuthorityClient.selection(MetaWireCodec.encodeRoute(ROUTE), SCOPE, 2, 1, end)
+                    .getTableUuid();
+            Consumer<QualityRulesObservation.Builder> valid = row -> row.setTableUuid(id).setRuleRevision(0);
+            fixture.service.value = valid;
+            assertEquals(SCOPE, assertInstanceOf(QualityRuleAuthorityClient.TableIdentity.class, lookup.get()).scope());
+            var selector = fixture.service.last;
+            assertTrue(selector.getResolveTableIdentity());
+            assertTrue(selector.getTableUuid().isEmpty());
+            assertEquals(0, selector.getLimit());
+            List<Consumer<QualityRulesObservation.Builder>> invalid = List.of(
+                    row -> row.setTenant("another"), row -> row.setTable("other"),
+                    row -> row.setCatalogRevision(3), row -> row.setAuthorizationRevision(0),
+                    row -> row.clearTableUuid(), row -> row.setTableUuid(ByteString.copyFrom(new byte[16])),
+                    row -> row.setRuleRevision(7), row -> row.setNextName("rule"),
+                    row -> row.addRows(QualityRuleObservation.getDefaultInstance()));
+            for (var changed : invalid) {
+                fixture.service.value = valid.andThen(changed);
+                var failure = assertThrows(StatusRuntimeException.class, lookup::get);
+                assertEquals(Status.Code.DATA_LOSS, failure.getStatus().getCode());
+            }
+        }
+    }
+
+    @Test
     void readBindsTableOwnerAndImmutablePageRevisionInUtf8Order() throws Exception {
         try (var fixture = new Fixture()) {
             var client = fixture.api();

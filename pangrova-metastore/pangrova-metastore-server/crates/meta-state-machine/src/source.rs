@@ -180,7 +180,7 @@ fn load_acl(
     };
     let mut grants = Vec::with_capacity(d.roles.len());
     for r in &d.roles {
-        let Some(AclCell::RoleGrants(g)) = selected.acl(AclIdentity::RoleGrants(r.clone()))? else {
+        let Some(g) = selected.effective_role(tenant, r)? else {
             return Ok(None);
         };
         grants.push(g);

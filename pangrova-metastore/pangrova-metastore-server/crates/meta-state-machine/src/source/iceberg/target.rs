@@ -3,36 +3,7 @@
 use crate::source::*;
 use meta_protocol::managed::iceberg::{table_uuid_key, IcebergIdentity, ManagedTableTarget};
 
-pub(in crate::source) struct VerifiedTableRoot {
-    pub catalog_revision: u64,
-    pub root_sha256: [u8; 32],
-}
-
-pub(in crate::source) fn binding(
-    selected: &mut Selected<'_, '_>,
-    t: &ManagedTableTarget,
-    principal: &str,
-    mutation: bool,
-) -> io::Result<Option<VerifiedTableRoot>> {
-    let Some(owned) = load_acl(selected, &t.tenant, principal)? else {
-        return Ok(None);
-    };
-    binding_with_acl(selected, t, principal, mutation, &owned)
-}
-
-pub(in crate::source) fn binding_with_acl(
-    selected: &mut Selected<'_, '_>,
-    t: &ManagedTableTarget,
-    principal: &str,
-    mutation: bool,
-    owned: &OwnedAcl,
-) -> io::Result<Option<VerifiedTableRoot>> {
-    let refs = owned.refs();
-    let Ok(acl) = owned.view(&refs).scope_privileges(principal, &t.tenant) else {
-        return Ok(None);
-    };
-    verified_target(selected, t, &acl, mutation)
-}
+use crate::source::table::identity::VerifiedTableRoot;
 
 pub(in crate::source) fn verified_target(
     selected: &mut Selected<'_, '_>,
@@ -88,6 +59,7 @@ pub(in crate::source) fn verified_target(
     };
     Ok((!selected.exhausted).then_some(VerifiedTableRoot {
         catalog_revision: c.revision,
+        lance: None,
         root_sha256,
     }))
 }

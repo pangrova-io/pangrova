@@ -213,8 +213,11 @@ and an INSERT against five real rows with two violations. The warning case
 withholds the confirmed head change and its first status reply. Recovery
 must prove exactly one publication, the two original journal frames and an
 Iceberg snapshot with six rows. The error case requires a failed execution,
-no publication frames, no head change and no committed receipt. One staged
-Parquet object remains outside the snapshot for independent reclamation.
+no publication frames, no head change and no committed write receipt.
+The gate original must retain the elected Worker's exact versioned receipt.
+After confirmed failure and task drain only the five original object versions
+may remain. The host grants the production task spill budget for the bounded
+Parquet writer and configures a Worker spill directory.
 Both modes read one authorized measurement before and after restart. The
 fixture reads the private object separately and checks its exact key, owner,
 rule definition, source snapshot and counts.

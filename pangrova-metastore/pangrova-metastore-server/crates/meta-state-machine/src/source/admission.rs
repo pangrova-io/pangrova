@@ -556,6 +556,14 @@ pub fn qualify_source_transport(
             };
             auth
         }
+        SourceIntent::Privilege(i) => {
+            let Some((auth, _)) =
+                apply::privilege::authorize(&mut selected, i, target, now, provider)?
+            else {
+                no!()
+            };
+            auth
+        }
         SourceIntent::TenantMembership(i) => {
             let Some((auth, _)) =
                 apply::tenant::authorize(&mut selected, i, target, now, provider)?

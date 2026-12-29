@@ -122,6 +122,16 @@ final class NativeTaskWriteCompletion {
     private void verifySelectedOriginalReceipt(String queryId, TaskStatusReport report,
             org.pangrova.protocol.rest.task.SubmitTaskRequest expected, WriteResultDescriptor result) {
         var state = writeCommitTracker.peekWriteState(queryId);
+        if (state != null && writeCommitTracker.managedInserts().isPresent() && "WRITE".equals(report.taskType())) {
+            if (expected == null || result == null || !result.commitFragments().isEmpty()
+                    || result.commitMetadata() == null || !queryId.equals(report.queryId())
+                    || !report.taskId().equals(expected.taskRequest().getAttempt().getTaskId())) {
+                throw new SecurityException("Managed INSERT lacks its elected original output");
+            }
+            writeCommitTracker.managedApproval(queryId, state)
+                    .requireIssuedReceipt(expected.taskRequest(), result.commitMetadata());
+            return;
+        }
         var runtime = originalSdkWrites;
         if (state == null || runtime == null || !state.outputHandle().requiresOriginalSdkPublication()
                 || !"WRITE".equals(report.taskType())) return;
@@ -376,14 +386,15 @@ final class NativeTaskWriteCompletion {
         boolean allowed;
         try {
             if (managed != null) {
-                var catalog = writeCommitTracker.managedInserts().isPresent()
-                        ? writeCommitTracker.managedApproval(queryId, writeState).catalog()
-                        : catalogRegistry.getCatalog(intent.catalogName());
+                var approval = writeCommitTracker.managedInserts().isPresent()
+                        ? writeCommitTracker.managedApproval(queryId, writeState) : null;
+                var catalog = approval == null ? catalogRegistry.getCatalog(intent.catalogName()) : approval.catalog();
                 if (catalog == null) throw new IllegalStateException("Missing write catalog");
                 if (managed.managed(catalog.getDescriptor())) {
                     var admission = writeCommitTracker.requireAdmission(queryId, writeState);
                     return java.util.Objects.requireNonNull(managed.authorize(anchor, admission, intent, table,
-                            () -> writeState.qualityRows(anchor, intent.fragments())));
+                            () -> writeState.qualityRows(anchor, intent.fragments()), approval,
+                            () -> writeCommitFencer.currentAnchor(queryId)));
                 }
             }
             if (gate == null) return null;

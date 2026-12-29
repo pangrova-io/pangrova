@@ -58,7 +58,9 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
 
     @Override
     public Authorization authorize(ExecutionAnchor anchor, SqlSessionAdmission session, WriteCommitEntry intent,
-            SchemaTableName table, Supplier<List<TypedRow>> input) {
+            SchemaTableName table, Supplier<List<TypedRow>> input,
+            org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.Approval approval,
+            Supplier<ExecutionAnchor> currentGrant) {
         var state = queries.get().getStateMachine(intent.queryId());
         var binding = requireParent(state, anchor, session, intent);
         if (!state.reserveJournalStatement()) throw new SecurityException("Writer lost its live work reservation");
@@ -99,7 +101,10 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         if (!roster.rules().isEmpty()) {
             var measured = new MetaWriteQualityResults(original, roster, objects.orElseThrow(), current);
             try {
-                proof = Optional.of(measured.evaluate(issuer, session, input, requireRunner(runner)));
+                if (intent.fragments().size() != 1) throw new SecurityException("Missing elected INSERT receipt");
+                proof = Optional.of(measured.evaluate(issuer, session, input, requireRunner(runner),
+                        intent.fragments().get(0), rejected -> MetaRejectedInsert.bind(state, original,
+                                intent, approval, currentGrant, rejected)));
             } catch (IOException failure) {
                 throw new UncheckedIOException("Write measurement publication not confirmed", failure);
             }

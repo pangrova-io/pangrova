@@ -8,6 +8,9 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+mod delegation;
+pub use delegation::{Delegations, Override};
+pub mod privilege;
 mod read_members;
 mod scopes;
 mod table_read;
@@ -415,6 +418,18 @@ pub enum AclCell {
     DirectRoles(DirectRoleAssignments),
     RoleGrants(RoleGrants),
     GrantChildren(GrantChildren),
+    Delegations(Delegations),
+    GrantLocation {
+        id: u64,
+        tenant: String,
+        role: String,
+    },
+    PrivilegeRecord {
+        tenant: String,
+        principal: String,
+        request: String,
+        record: privilege::PrivilegeRecord,
+    },
     AuthorizationRevision(u64),
     IcebergRead(Box<IcebergReadPolicy>),
 }
@@ -448,6 +463,31 @@ impl AclCell {
             Self::IcebergRead(policy) => {
                 p.push(7);
                 policy.append(&mut p)?;
+            }
+            Self::Delegations(row) => {
+                p.push(8);
+                row.append(&mut p)?;
+            }
+            Self::GrantLocation { id, tenant, role } => {
+                if !(1..=i64::MAX as u64).contains(id) {
+                    return Err(CodecError::Bounds);
+                }
+                p.push(9);
+                p.extend(id.to_be_bytes());
+                string(&mut p, tenant)?;
+                string(&mut p, role)?;
+            }
+            Self::PrivilegeRecord {
+                tenant,
+                principal,
+                request,
+                record,
+            } => {
+                p.push(10);
+                string(&mut p, tenant)?;
+                string(&mut p, principal)?;
+                string(&mut p, request)?;
+                record.append(&mut p)?;
             }
             Self::AuthorizationRevision(rev) => {
                 if *rev == 0 || *rev > i64::MAX as u64 {
@@ -529,6 +569,18 @@ impl AclCell {
                 }
                 Self::RoleGrants(RoleGrants { role, grants })
             }
+            8 => Self::Delegations(Delegations::read(&mut r)?),
+            9 => Self::GrantLocation {
+                id: r.u64()?,
+                tenant: read_string(&mut r)?,
+                role: read_string(&mut r)?,
+            },
+            10 => Self::PrivilegeRecord {
+                tenant: read_string(&mut r)?,
+                principal: read_string(&mut r)?,
+                request: read_string(&mut r)?,
+                record: privilege::PrivilegeRecord::read(&mut r)?,
+            },
             6 => Self::AuthorizationRevision(r.u64()?),
             7 => Self::IcebergRead(Box::new(IcebergReadPolicy::read(&mut r)?)),
             5 => {
@@ -558,6 +610,14 @@ impl AclCell {
             Self::DirectRoles(a) => AclIdentity::DirectRoles(a.principal.clone()),
             Self::RoleGrants(g) => AclIdentity::RoleGrants(g.role.clone()),
             Self::GrantChildren(c) => AclIdentity::GrantChildren(c.parent),
+            Self::Delegations(d) => AclIdentity::Delegations(d.tenant.clone(), d.role.clone()),
+            Self::GrantLocation { id, .. } => AclIdentity::GrantLocation(*id),
+            Self::PrivilegeRecord {
+                tenant,
+                principal,
+                request,
+                ..
+            } => AclIdentity::PrivilegeRecord(tenant.clone(), principal.clone(), request.clone()),
             Self::AuthorizationRevision(_) => AclIdentity::AuthorizationRevision,
             Self::IcebergRead(policy) => AclIdentity::IcebergRead(
                 policy.table.tenant.clone(),
@@ -575,6 +635,9 @@ pub enum AclIdentity {
     DirectRoles(String),
     RoleGrants(String),
     GrantChildren(u64),
+    Delegations(String, String),
+    GrantLocation(u64),
+    PrivilegeRecord(String, String, String),
     AuthorizationRevision,
     IcebergRead(String, [u8; 16], String),
 }
@@ -728,6 +791,21 @@ impl AclIdentity {
                 }
                 identity.push(5);
                 identity.extend(id.to_be_bytes());
+            }
+            Self::Delegations(tenant, role) => {
+                identity.push(8);
+                string(&mut identity, tenant)?;
+                string(&mut identity, role)?;
+            }
+            Self::GrantLocation(id) => {
+                identity.push(9);
+                identity.extend(id.to_be_bytes());
+            }
+            Self::PrivilegeRecord(tenant, principal, request) => {
+                identity.push(10);
+                for x in [tenant, principal, request] {
+                    string(&mut identity, x)?;
+                }
             }
             Self::AuthorizationRevision => identity.push(6),
             Self::IcebergRead(tenant, uuid, principal) => {

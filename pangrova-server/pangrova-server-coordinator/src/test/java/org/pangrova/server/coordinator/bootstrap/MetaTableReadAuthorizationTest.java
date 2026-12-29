@@ -13,11 +13,14 @@ import org.pangrova.metastore.client.IcebergInputReader.Column;
 import org.pangrova.metastore.client.IcebergInputReader.Input;
 import org.pangrova.metastore.client.IcebergInputReader.Snapshot;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Table;
+import org.pangrova.security.api.authorization.TableReadPolicySource.MetadataScope;
+import org.pangrova.security.api.authorization.TableReadPolicySource.Target;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -56,6 +59,45 @@ class MetaTableReadAuthorizationTest {
             assertThatThrownBy(() -> MetaTableReadAuthorization.Policy.require(selected, changed))
                     .isInstanceOf(AuthorizationDeniedException.class);
         }
+    }
+
+    @Test
+    void exactMetadataReadChecksDeploymentTenantUuidAndSchemaBeforeExposingPolicies() {
+        var scope = new MetadataScope(selected.deployment(), selected.tenant(), selected.identity());
+        var policy = MetaReadPolicyScopes.requireExact(scope, selected, input(uuid, 3, true));
+        assertThat(policy.rowFilter()).contains("id > 0");
+        assertThat(policy.mask("amount")).contains("0");
+        for (var altered : List.of(
+                new MetadataScope(selected.deployment(), "other", selected.identity()),
+                new MetadataScope(new SourceCatalogDeployment("lake", "other", 1), "tenant", selected.identity()),
+                new MetadataScope(new SourceCatalogDeployment("lake", "inc", 2), "tenant", selected.identity()),
+                new MetadataScope(selected.deployment(), "tenant", new TableIdentity(
+                        ConnectorFormat.ICEBERG.formatName(), uuid.toString(), root, "altered")),
+                new MetadataScope(selected.deployment(), "tenant", new TableIdentity(
+                        ConnectorFormat.ICEBERG.formatName(), UUID.randomUUID().toString(), root, "schema")))) {
+            assertThatThrownBy(() -> MetaReadPolicyScopes.requireExact(altered, selected, input(uuid, 3, true)))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+        }
+        assertThatThrownBy(() -> MetaReadPolicyScopes.requireExact(scope, selected, input(uuid, 3, false)))
+                .isInstanceOf(AuthorizationDeniedException.class);
+    }
+
+    @Test
+    void onePlanCannotUseTwoPhysicalTablesBehindTheSameNameOrMixSelectionKinds() {
+        var first = new Target("lake", "sales", "orders",
+                Optional.of(new MetadataScope(selected.deployment(), "tenant", selected.identity())));
+        var other = new Target("lake", "sales", "orders",
+                Optional.of(new MetadataScope(selected.deployment(), "other", selected.identity())));
+        var reader = new MetaIcebergPlanningRead(null, null);
+        assertThatThrownBy(() -> MetaReadPolicyScopes.bind(Set.of(first, other), reader))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> MetaReadPolicyScopes.bind(Set.of(new Target("lake", "sales", "orders")), reader))
+                .isInstanceOf(AuthorizationDeniedException.class);
+        var scopes = MetaReadPolicyScopes.bind(Set.of(first), reader);
+        var bound = new MetaTableReadAuthorization(null, null, scopes);
+        assertThatThrownBy(() -> bound.requireSelected(selected)).isInstanceOf(AuthorizationDeniedException.class);
+        assertThatThrownBy(() -> bound.rowFilter("lake", "sales", "orders"))
+                .isInstanceOf(AuthorizationDeniedException.class);
     }
 
     @Test

@@ -4,6 +4,7 @@ import org.pangrova.metastore.client.SourceCatalogAclView.Check;
 import org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl;
 import org.pangrova.metastore.client.SourceCatalogAclView.Privilege;
 import org.pangrova.security.api.authorization.AccessControl;
+import org.pangrova.security.api.authorization.TableReadPolicySource;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.mask.TableColumnMasks;
@@ -19,9 +20,16 @@ import java.util.Set;
  */
 final class CoordinatorMetaAccessControl implements AccessControl {
     private final CoordinatorMetaCatalogAuthority catalogs;
+    private final Optional<MetaIcebergPlanningRead> declarations;
 
     CoordinatorMetaAccessControl(CoordinatorMetaCatalogAuthority catalogs) {
+        this(catalogs, Optional.empty());
+    }
+
+    CoordinatorMetaAccessControl(CoordinatorMetaCatalogAuthority catalogs,
+            Optional<MetaIcebergPlanningRead> declarations) {
         this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
+        this.declarations = Objects.requireNonNull(declarations);
     }
 
     CoordinatorMetaCatalogAuthority catalogAuthority() {
@@ -97,6 +105,13 @@ final class CoordinatorMetaAccessControl implements AccessControl {
     @Override
     public ReadAuthorization beginReadAuthorization(UserIdentity user) {
         return new MetaTableReadAuthorization(user, catalogs);
+    }
+
+    @Override
+    public ReadAuthorization beginReadAuthorization(UserIdentity user, Set<TableReadPolicySource.Target> targets) {
+        if (targets.isEmpty()) return beginReadAuthorization(user);
+        return new MetaTableReadAuthorization(user, catalogs,
+                MetaReadPolicyScopes.bind(targets, declarations.orElseThrow(() -> unsupported("table metadata"))));
     }
 
     // Only a compiled physical selection can enter the policy pass. Direct name checks remain closed.

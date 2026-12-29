@@ -1067,21 +1067,17 @@ are not exposed by this SQL grammar. Existing roles and trusted bootstrap grants
 are provisioned through their existing administrative stores. No role name or IdP
 group name implicitly grants administrator authority.
 
-`SecurityAdministrationBootstrap` registers the SQL handlers for both supported
-and unavailable configurations, so disabled capability fails explicitly. Mutation
-is enabled only with configured authentication (OAuth2/LDAP) and PostgreSQL.
-Security-disabled and NOOP/bypass configurations cannot mutate privileges, even
-when a supplied identity happens to have a privileged role. The SQL adapter never
-constructs a Store or interprets an HTTP identity claim itself.
-
-`PrivilegeMutationRepository` owns a complete atomic operation. The PostgreSQL
-implementation takes the existing exclusive authorization transaction gate before
-reading current role membership and grants. Each requested privilege requires a
-containing OWNER or matching WITH GRANT OPTION. All recipients must be existing
-roles. The entire multi-role/multi-privilege statement, authorization revision and
-receipt/audit row commit together. Failures roll back the whole statement; there
-is no memory fallback. Namespace policy grants may precede discovery of external
-tables. Storage profile read grants retain the existing database existence guard.
+`SecurityAdministrationBootstrap` exposes privilege SQL on authenticated
+Coordinators with an active Meta authority. Security-disabled and bypass
+configurations cannot mutate privileges. A submitted GRANT or REVOKE binds
+the authenticated principal and tenant to the accepted query ID, statement
+digest, execution owner and expected authorization revision. The state
+machine checks current membership and scope before publishing any grants.
+Each requested privilege needs a covering OWNER or a grant with the grant
+option. All recipient roles must exist. One atomic write records the role
+changes, supporting grant relationships, authorization revision and
+principal's receipt. A conflict leaves the whole statement unapplied.
+A successful no-op records a receipt without advancing the revision.
 
 Each SQL-issued grant records a specific supporting grant. Independent grantors
 retain independent rows. RESTRICT (the default) rejects unresolved descendants;
@@ -1094,18 +1090,14 @@ all table/column grants. Role membership is checked when issuing a grant; changi
 the issuing user's membership does not itself revoke grants already issued as
 that role. Dropping the role or its supporting grant removes their dependent grants.
 
-Initialization lives only in V105 of `pangrova-metastore-migrations`. The parent
-foreign key and mutation guard also prevent trusted low-level Store mutations
-from leaving orphan delegated privileges. Existing migrations are unchanged;
-there is no historical data migration, dual write or compatibility layer.
+Initial grants come from the signed deployment. MetaServer applies
+subsequent grants and revocations to those records in the tenant's scope.
+Other tenants do not acquire the changes through shared role names.
 
 The query UUID is the mutation request ID. A successful SQL result contains
 `request_id`, `authorization_revision`, `changed_grants`, and `recorded_at`.
-The repository returns the same durable outcome for same-ID, same-principal,
-same-payload replay; different content or principal is rejected. Commit
-acknowledgement loss raises `PrivilegeMutationOutcomeUnknownException`, retaining
-the request ID. Callers of the repository confirm by replaying that exact request,
-not by assigning a new ID. End users confirm with
+If the reply is lost, the client checks the original operation within its
+deadline. An unresolved outcome retains the request ID. Use
 `SHOW PRIVILEGE MUTATION '<request UUID>'`. Only the original authenticated
 principal can see the receipt, even after its delegation authority has been
 revoked. `CONFIRMED` carries the committed revision, count and timestamp.
@@ -1114,25 +1106,13 @@ another principal); it is not proof of rollback. Storage read failures propagate
 rather than being reported as unconfirmed. A query failure alone is not proof
 that no privilege change committed.
 
-The built-in RBAC provider resolves the authenticated subject's effective roles
-and grants once during each protected plan authorization pass. The internal
-`ReadAuthorizationSubjectSource` contract connects that read to the Coordinator's
-PostgreSQL role store. The SELECT check, row filters and column masks use those
-same roles. The PostgreSQL read authority reads the current table identities,
-governance bindings, enabled row policies and column masks for the distinct
-authorized tables in one statement snapshot. The statement associates policy rows
-with the exact requested table, including when the query references it under
-multiple aliases. Governance tags apply to the stable table identity and the local
-catalog deployment is checked before applying the policies. A query without
-governed table reads skips role resolution.
-New compilations resolve current membership, grants and policies. The Coordinator
-requires the same authorization provider for admission and both policy
-transformations.
-
-Authorization readers use current database grants rather than process-local
-cached allow decisions. Subsequent checks on another coordinator observe the
-committed revoke. Compilation applies current policy before optimization; the
-legacy coordinator result-cache facade does not serve cached result bytes.
+For managed table reads the Coordinator binds each metadata target to the
+current catalog deployment, stable table UUID, location and schema fingerprint.
+It checks the tenant and authorization revision before using the selected
+row policies, column masks and visible columns. Missing identity or a changed
+binding stops the read. Reusing a name cannot transfer an earlier table's
+policy to a different UUID. New compilations resolve the current grants and
+policies, so a second Coordinator observes a committed revoke.
 This does not promise cancellation of queries already admitted before revocation.
 
 ### Governed AI model authority

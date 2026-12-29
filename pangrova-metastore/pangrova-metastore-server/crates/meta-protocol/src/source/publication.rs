@@ -875,10 +875,38 @@ pub fn source_head_identity_key(
     table: &TableIdentity,
     incarnation: &str,
 ) -> Result<Vec<u8>, CodecError> {
-    let mut identity = Vec::new();
-    table.append(&mut identity)?;
-    string(&mut identity, incarnation)?;
-    source_key(generation, 31, &identity)
+    table.append(&mut Vec::new())?;
+    let mut key = source_head_prefix(
+        generation,
+        &table.tenant,
+        &table.catalog,
+        incarnation,
+        Some(&table.schema),
+    )?;
+    string(&mut key, &table.table)?;
+    Ok(key)
+}
+
+/// A source head is the only current name binding. Version two frames each
+/// component separately so unrelated tenants and deployments fall outside the
+/// range, even when table names have different UTF-8 lengths.
+pub fn source_head_prefix(
+    generation: u64,
+    tenant: &str,
+    catalog: &str,
+    incarnation: &str,
+    schema: Option<&str>,
+) -> Result<Vec<u8>, CodecError> {
+    let mut key = crate::state::generation_prefix(generation)?;
+    key.extend([31, 2]);
+    framed(&mut key, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
+    for field in [tenant, catalog, incarnation].into_iter().chain(schema) {
+        if field == "*" {
+            return Err(CodecError::NonCanonical);
+        }
+        string(&mut key, field)?;
+    }
+    Ok(key)
 }
 pub fn native_name_index_key(
     generation: u64,
@@ -1310,6 +1338,7 @@ pub enum SourceIntent {
     QualityResult(Box<crate::source::quality::QualityResultIntent>),
     QualityAudit(Box<crate::source::quality::QualityAuditIntent>),
     TenantMembership(Box<crate::source::tenant::MembershipIntent>),
+    Privilege(Box<crate::source::acl::privilege::PrivilegeIntent>),
     LineageDelivery(Box<crate::source::lineage::LineageIntent>),
     Semantic(Box<crate::source::semantic::SemanticIntent>),
     ManagedIcebergCatalog(crate::managed::iceberg::ManagedIcebergCatalogIntent),
@@ -1355,6 +1384,7 @@ impl SourceIntent {
             | Self::QualityResult(_)
             | Self::QualityAudit(_)
             | Self::TenantMembership(_)
+            | Self::Privilege(_)
             | Self::LineageDelivery(_)
             | Self::Semantic(_)
             | Self::StorageProfile(_) => Ok(()),
@@ -1380,6 +1410,7 @@ impl SourceIntent {
             SourceIntent::QualityResult(_) => 45,
             SourceIntent::QualityAudit(_) => 46,
             SourceIntent::TenantMembership(_) => 49,
+            SourceIntent::Privilege(_) => 50,
             SourceIntent::LineageDelivery(_) => 48,
             SourceIntent::Semantic(_) => 43,
             SourceIntent::ManagedIcebergCatalog(_) => {
@@ -1440,6 +1471,7 @@ impl SourceIntent {
             SourceIntent::QualityResult(i) => i.append(p)?,
             SourceIntent::QualityAudit(i) => i.append(p)?,
             SourceIntent::TenantMembership(i) => i.append(p)?,
+            SourceIntent::Privilege(i) => i.append(p)?,
             SourceIntent::LineageDelivery(i) => i.append(p)?,
             SourceIntent::Semantic(i) => i.append(p)?,
             SourceIntent::ManagedIcebergCatalog(i) => i.append(p)?,
@@ -1474,6 +1506,9 @@ impl SourceIntent {
             44 => SourceIntent::Quality(Box::new(crate::source::quality::QualityIntent::read(r)?)),
             49 => SourceIntent::TenantMembership(Box::new(
                 crate::source::tenant::MembershipIntent::read(r)?,
+            )),
+            50 => SourceIntent::Privilege(Box::new(
+                crate::source::acl::privilege::PrivilegeIntent::read(r)?,
             )),
             48 => SourceIntent::LineageDelivery(Box::new(
                 crate::source::lineage::LineageIntent::read(r)?,
@@ -1657,6 +1692,7 @@ impl SourceIntent {
             (Self::QualityResult(i), SourceOutcome::QualityResult(o)) => i.matches_outcome(o),
             (Self::QualityAudit(i), SourceOutcome::QualityAudit(o)) => i.matches_outcome(o),
             (Self::TenantMembership(i), SourceOutcome::TenantMembership(o)) => i.matches_outcome(o),
+            (Self::Privilege(i), SourceOutcome::Privilege(o)) => i.matches_outcome(o),
             (Self::LineageDelivery(i), SourceOutcome::LineageDelivery(o)) => i.matches_outcome(o),
             (Self::Semantic(i), SourceOutcome::Semantic(o)) => i.matches_outcome(o),
             (Self::ManagedIcebergCatalog(i), SourceOutcome::ManagedIcebergCatalog(o)) => {
@@ -1792,6 +1828,7 @@ impl SourceIntent {
             Self::QualityResult(i) => i.transport_subject(),
             Self::QualityAudit(i) => i.transport_subject(),
             Self::TenantMembership(i) => i.transport_subject(),
+            Self::Privilege(i) => i.transport_subject(),
             Self::LineageDelivery(i) => i.transport_subject(),
             Self::Semantic(i) => i.transport_subject(),
             Self::ManagedIcebergCatalog(i) => {
@@ -1899,6 +1936,7 @@ impl SourceAuthorityCommand {
         let required_operation = match intent {
             SourceIntent::Semantic(i) => Some(i.operation_id()?),
             SourceIntent::TenantMembership(i) => Some(i.operation_id()?),
+            SourceIntent::Privilege(i) => Some(i.operation_id()?),
             SourceIntent::Quality(i) => Some(i.operation_id()?),
             SourceIntent::QualityResult(i) => Some(i.operation_id()?),
             SourceIntent::QualityAudit(i) => Some(i.operation_id()),
@@ -2116,6 +2154,7 @@ pub enum SourceOutcome {
     QualityResult(crate::source::quality::QualityResultOutcome),
     QualityAudit(crate::source::quality::QualityAuditOutcome),
     TenantMembership(crate::source::tenant::MembershipOutcome),
+    Privilege(crate::source::acl::privilege::PrivilegeOutcome),
     LineageDelivery(crate::source::lineage::DeliveryOutcome),
     Semantic(crate::source::semantic::SemanticOutcome),
     ManagedIcebergCatalog(crate::managed::iceberg::ManagedIcebergCatalogOutcome),
@@ -2367,6 +2406,10 @@ impl SourceAuthorityReceipt {
             }
             SourceOutcome::TenantMembership(ref outcome) => {
                 p.push(26);
+                outcome.append(&mut p)?;
+            }
+            SourceOutcome::Privilege(ref outcome) => {
+                p.push(27);
                 outcome.append(&mut p)?;
             }
             SourceOutcome::LineageDelivery(ref outcome) => {
@@ -2627,6 +2670,9 @@ impl SourceAuthorityReceipt {
             26 => SourceOutcome::TenantMembership(crate::source::tenant::MembershipOutcome::read(
                 &mut r,
             )?),
+            27 => SourceOutcome::Privilege(crate::source::acl::privilege::PrivilegeOutcome::read(
+                &mut r,
+            )?),
             25 => SourceOutcome::LineageDelivery(crate::source::lineage::DeliveryOutcome::read(
                 &mut r,
             )?),
@@ -2734,6 +2780,24 @@ pub struct SourceRelativeRecord {
     pub scope_id: Vec<u8>,
     pub value: SourceRelativeValue,
 }
+/// Primary state families scanned at activation and decoded during recovery.
+pub const SOURCE_TAGS: [u8; 14] = [
+    30,
+    31,
+    32,
+    33,
+    35,
+    36,
+    37,
+    38,
+    41,
+    63,
+    65,
+    68,
+    69,
+    crate::source::file::FILE_REGISTRY_TAG,
+];
+
 pub fn validate_source_relative_record(
     auxiliary: bool,
     key: &[u8],
@@ -2749,12 +2813,12 @@ pub fn validate_source_relative_record(
     if auxiliary {
         return Err(CodecError::Kind);
     }
-    let (revision, canonical, value) = match key.first() {
+    let (revision, canonical, value) = match key.first().copied() {
         Some(30) => {
             let (r, v) = AclCell::decode(raw)?;
             (r, v.identity().key(1)?, SourceRelativeValue::Acl(v))
         }
-        Some(31..=34) => {
+        Some(31..=33 | crate::source::file::FILE_REGISTRY_TAG) => {
             let (r, v) = SourceCell::decode(raw)?;
             (r, v.key(1)?, SourceRelativeValue::Source(v))
         }

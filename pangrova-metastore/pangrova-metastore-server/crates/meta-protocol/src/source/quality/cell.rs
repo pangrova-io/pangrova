@@ -8,6 +8,7 @@ use crate::{
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
     source::{
         acl::FEATURE_SOURCE_PUBLICATION,
+        publication::SourceIdentity,
         session::{hash, id, require_hash},
     },
     state::generation_prefix,
@@ -21,6 +22,8 @@ const OWNED: u8 = 4;
 const TABLE: u8 = 5;
 const RESULT: u8 = 6;
 const EXECUTION: u8 = 7;
+const LANCE_RULE: u8 = 8;
+const LANCE_RETIRED: u8 = 9;
 pub(super) const MAX_CELL: usize = 16 * 1024;
 pub fn quality_result_key(generation: u64, event: &Hash) -> Result<Vec<u8>, CodecError> {
     require_hash(event)?;
@@ -121,6 +124,9 @@ pub fn quality_table_key(
 /// The source catalog revision proves the original deployment even after retirement.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QualityOwner {
+    /// Lance uses an opaque native identity. Retain its original generation and root separately
+    /// from the stable SQL UUID, including after a DROP has released the public rule name.
+    pub lance: Option<Box<SourceIdentity>>,
     pub rule_id: u64,
     pub tenant: String,
     pub catalog: String,
@@ -150,10 +156,22 @@ impl QualityOwner {
         p.extend(self.catalog_revision.to_be_bytes());
         require_hash(&self.root_sha256)?;
         p.extend(self.root_sha256);
+        if let Some(source) = &self.lance {
+            if source.table.tenant != self.tenant
+                || source.table.catalog != self.catalog
+                || source.deployment_incarnation != self.catalog_incarnation
+                || source.deployment_revision != self.catalog_revision
+                || source.table_uuid()? != self.table_uuid
+                || source.table_root_sha256()? != self.root_sha256
+            {
+                return Err(CodecError::Inconsistent);
+            }
+            source.append(p)?;
+        }
         Ok(())
     }
 
-    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+    fn read(r: &mut Cursor<'_>, lance: bool) -> Result<Self, CodecError> {
         Ok(Self {
             rule_id: r.u64()?,
             tenant: string(r, 256)?,
@@ -162,6 +180,11 @@ impl QualityOwner {
             catalog_incarnation: string(r, 256)?,
             catalog_revision: r.u64()?,
             root_sha256: hash(r)?,
+            lance: if lance {
+                Some(Box::new(SourceIdentity::read(r)?))
+            } else {
+                None
+            },
         })
     }
 }
@@ -263,7 +286,11 @@ impl QualityCell {
                 if revision != v.owner.rule_id {
                     return Err(CodecError::Inconsistent);
                 }
-                p.push(RULE);
+                p.push(if v.owner.lance.is_some() {
+                    LANCE_RULE
+                } else {
+                    RULE
+                });
                 v.owner.append(&mut p)?;
                 super::field(&v.principal, 512)?;
                 framed(&mut p, v.principal.as_bytes())?;
@@ -297,7 +324,11 @@ impl QualityCell {
                 if revision <= v.rule_id {
                     return Err(CodecError::Inconsistent);
                 }
-                p.push(RETIRED);
+                p.push(if v.lance.is_some() {
+                    LANCE_RETIRED
+                } else {
+                    RETIRED
+                });
                 v.append(&mut p)?;
             }
         }
@@ -327,8 +358,8 @@ impl QualityCell {
                 execution_id: string(&mut r, crate::command::MAX_ID_BYTES)?,
                 event_sha256: hash(&mut r)?,
             },
-            RULE => Self::Rule(Box::new(QualityRule {
-                owner: QualityOwner::read(&mut r)?,
+            kind @ (RULE | LANCE_RULE) => Self::Rule(Box::new(QualityRule {
+                owner: QualityOwner::read(&mut r, kind == LANCE_RULE)?,
                 principal: string(&mut r, 1536)?,
                 definition: QualityDefinition::read(&mut r)?,
                 created_at: InstantValue::read(&mut r)?,
@@ -349,7 +380,9 @@ impl QualityCell {
                 table_uuid: id(&mut r)?,
                 rule_id: r.u64()?,
             }),
-            RETIRED => Self::Retired(QualityOwner::read(&mut r)?),
+            kind @ (RETIRED | LANCE_RETIRED) => {
+                Self::Retired(QualityOwner::read(&mut r, kind == LANCE_RETIRED)?)
+            }
             _ => return Err(CodecError::Kind),
         };
         r.finish()?;

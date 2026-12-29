@@ -16,17 +16,68 @@ pub fn read_quality_rules(
     generation: u64,
     applied: PersistedLogId,
     target: &MetaScopeRoute,
-    scope: &QualityScope,
-    query: &QualityPageQuery,
+    selector: &QualitySelector,
     transport: &SourceTransportActor,
     now: InstantValue,
     membership: PersistedStoredMembership,
     limits: crate::ApplyLimits,
 ) -> io::Result<Option<QualityRead>> {
-    if query.validate().is_err() {
+    if selector.validate().is_err() {
         return Ok(None);
     }
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
+    let (scope, query) = match selector {
+        QualitySelector::Page(scope, query) => (scope, query),
+        QualitySelector::Resolve {
+            name,
+            incarnation,
+            catalog_revision,
+            principal,
+            authorization_revision,
+        } => {
+            let Some(valid_through) =
+                selected_reader_deadline(&mut selected, target, transport, now)?
+            else {
+                return Ok(None);
+            };
+            if selected.acl(AclIdentity::AuthorizationRevision)?
+                != Some(AclCell::AuthorizationRevision(*authorization_revision))
+            {
+                return Ok(None);
+            }
+            let Some((uuid, binding)) = crate::source::table::identity::resolve(
+                &mut selected,
+                name,
+                incarnation,
+                principal,
+            )?
+            else {
+                return Ok(None);
+            };
+            if *catalog_revision != binding.catalog_revision || selected.exhausted {
+                return Ok(None);
+            }
+            return Ok(Some(QualityRead {
+                scope: QualityScope {
+                    target: QualityTarget {
+                        tenant: name.tenant.clone(),
+                        catalog: name.catalog.clone(),
+                        catalog_incarnation: incarnation.clone(),
+                        schema: name.schema.clone(),
+                        table: name.table.clone(),
+                        table_uuid: uuid,
+                    },
+                    principal: principal.clone(),
+                    catalog_revision: *catalog_revision,
+                    authorization_revision: *authorization_revision,
+                },
+                rows: Vec::new(),
+                next_name: None,
+                rule_revision: 0,
+                valid_through,
+            }));
+        }
+    };
     let Some((valid_through, table)) = authorized(&mut selected, target, scope, transport, now)?
     else {
         return Ok(None);
@@ -136,6 +187,7 @@ fn page(
             Some(_) => return Err(err("unexpected exact quality name record")),
         };
         return Ok(Some(QualityRead {
+            scope: scope.clone(),
             rule_revision,
             rows,
             next_name: None,
@@ -184,6 +236,7 @@ fn page(
         rows.last().map(|rule| rule.definition.name.clone())
     };
     Ok(Some(QualityRead {
+        scope: scope.clone(),
         rule_revision,
         rows,
         next_name,

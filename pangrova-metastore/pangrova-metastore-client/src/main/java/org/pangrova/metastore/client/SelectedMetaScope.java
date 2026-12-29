@@ -99,6 +99,10 @@ public final class SelectedMetaScope {
         return client.tenantMembership(route);
     }
 
+    public PrivilegeAuthorityClient privilegeAuthority() {
+        return client.privilegeAuthority(route);
+    }
+
     public QualityRuleAuthorityClient qualityRuleAuthority() {
         return client.qualityRuleAuthority(route);
     }

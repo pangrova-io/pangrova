@@ -272,6 +272,12 @@ pub(super) fn receipt(
                 claim_expires_at: o.expires_at.map(wire_time),
             })
         }
+        SourceOutcome::Privilege(o) => O::Privilege(wire::SourcePrivilegeOutcome {
+            confirmed: Some(o.0.is_some()),
+            authorization_revision: o.0.as_ref().map(|v| v.authorization_revision),
+            changed_grants: o.0.as_ref().map(|v| v.changed),
+            recorded_at: o.0.as_ref().map(|v| wire_time(v.recorded_at)),
+        }),
         SourceOutcome::TenantMembership(o) => {
             O::TenantMembership(wire::SourceTenantMembershipOutcome {
                 changed: Some(o.changed),

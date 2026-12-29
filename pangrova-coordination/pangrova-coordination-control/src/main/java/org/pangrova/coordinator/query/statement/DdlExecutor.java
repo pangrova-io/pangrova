@@ -117,15 +117,6 @@ public final class DdlExecutor {
         tableControlOperations.setMetadataService(metadataService);
     }
 
-    /**
-     * Name-keyed column masks enforced by the read path. Without it, a rename
-     * would silently stop masking the moved table and a drop would leave its
-     * masks behind for the next table that reuses the name.
-     */
-    public void setColumnMaskStore(org.pangrova.persistence.security.api.mask.ColumnMaskStore store) {
-        tableControlOperations.setColumnMaskStore(store);
-    }
-
     private void invalidateSchemaCache() {
         if (schemaInvalidator != null) {
             schemaInvalidator.run();
@@ -256,7 +247,6 @@ public final class DdlExecutor {
         if (tableControl.enabled()) {
             record.ifPresent(captured -> tableControl.requireCurrentCatalog(captured, "DROP TABLE"));
         }
-        List<String> columns = tableColumns(metadata, session, handle);
         java.util.UUID schemaOperation = prepareDropTableEvent(context.tenantId(), ref, metadata, session, handle);
         try {
             metadata.dropTable(session, handle);
@@ -267,7 +257,6 @@ public final class DdlExecutor {
         commitSchemaChange(schemaOperation, java.util.Optional.empty());
         record.ifPresent(tableControl.registrations()::markDropped);
         record.ifPresent(target -> tableControlOperations.purgeTableState(target, context));
-        record.ifPresent(target -> tableControlOperations.purgeColumnMasks(target, columns));
         invalidateSchemaCache();
         applySchemaChange(schemaOperation);
         LOG.info("event=table_dropped table={}", ref);
@@ -359,7 +348,6 @@ public final class DdlExecutor {
             tableControl.registrations().requireSdkTarget(
                     renameTarget.catalog(), renameTarget.schema(), renameTarget.table());
         }
-        List<String> columns = renameTarget == null ? List.of() : tableColumns(metadata, session, handle);
         java.util.UUID schemaOperation = prepareSchemaChangeEvent(
                 context.tenantId(), ref, stmt, metadata, session, handle);
         // Reserve the index schema operation before changing logical rename ownership.
@@ -392,7 +380,7 @@ public final class DdlExecutor {
             commitSchemaChange(schemaOperation, observeCommittedIdentity(metadata, session, target));
         }
         if (renameTarget != null) {
-            tableControlOperations.moveNameScopedGovernance(ref, renameTarget, columns, context);
+            tableControlOperations.renameTableTags(ref, renameTarget, context);
             if (movedControl != null) {
                 var renamed = ConnectorTableLookup.requireTableHandle(metadata, session, renameTarget);
                 tableControl.renames().complete(movedControl, metadata.getTableIdentity(session, renamed),
@@ -444,16 +432,6 @@ public final class DdlExecutor {
                     "ALTER TABLE column tags require the metadata service");
         }
         return service;
-    }
-
-    private static List<String> tableColumns(ConnectorMetadata metadata, ConnectorSession session,
-            ConnectorTableHandle handle) {
-        try {
-            return metadata.getTableMetadata(session, handle).columns();
-        } catch (RuntimeException unavailable) {
-            LOG.warn("event=table_columns_unavailable error={}", unavailable.toString());
-            return List.of();
-        }
     }
 
     /**

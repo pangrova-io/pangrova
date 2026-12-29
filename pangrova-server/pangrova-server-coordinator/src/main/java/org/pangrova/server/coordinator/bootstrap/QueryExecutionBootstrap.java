@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
 
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 
@@ -336,7 +335,7 @@ final class QueryExecutionBootstrap {
                         new MetaAlterCatalogTask(authority, metaCatalogProjection));
             }
             metadataFactory = new MetadataExecutionFactory(tasks);
-            registerTenantTasks();
+            registerSecurityTasks();
             registerMetaGovernanceTasks();
             registerSemanticViewTasks(metadataFactory);
             if (writeCommitTracker != null && writeCommitTracker.managedInserts().isPresent()) {
@@ -365,12 +364,6 @@ final class QueryExecutionBootstrap {
         ddlExecutor.setMetadataService(metadataBootstrap.metadataService());
         if (indexing != null && indexing.getSchemaEvolutionHandler() != null) {
             ddlExecutor.setSchemaEvolutionHandler(indexing.getSchemaEvolutionHandler());
-        }
-        if (metadataDataSource != null
-                && (config.securityEnabled() || config.governanceEnabled())) {
-            ddlExecutor.setColumnMaskStore(
-                    new org.pangrova.metadata.security.TableControlColumnMaskStore(
-                            catalog.tableGovernance(), new JdbcColumnMaskStore(metadataDataSource)));
         }
         var showDescribeExecutor = metaCatalogAuthority == null
                 ? new org.pangrova.coordinator.query.statement.ShowDescribeExecutor(catalog)
@@ -414,10 +407,7 @@ final class QueryExecutionBootstrap {
                 catalog, dmlDispatch, ctas, queryDispatcherRef::get);
         registerOptionalMetadataTasks(indexing, ctas, queryDispatcherRef);
         registerBranchTasks(metadataFactory, catalog, accessControl);
-        SecurityAdministrationBootstrap.registerPrivileges(metadataFactory, config, metadataDataSource);
-        registerTenantTasks();
-        registerStorageProfileTasks(metadataFactory, accessControl);
-        registerFileSpaceTasks(metadataFactory, accessControl, metadataDataSource, auditEmitter);
+        registerSecurityTasks();
         registerMetaGovernanceTasks();
 
         var planFactory = new org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory(
@@ -461,8 +451,8 @@ final class QueryExecutionBootstrap {
         var catalog = access.catalog(name).orElseThrow(() -> new CatalogBackendException("Catalog unavailable"));
         projection.requireCurrent(tenant, List.of(catalog));
         projection.getCatalogDescriptor(name).filter(catalog::matches)
-                .filter(MetaCatalogDeploymentProjection::managedIceberg)
-                .orElseThrow(() -> new CatalogBackendException("Expected a managed Meta Iceberg catalog"));
+                .filter(MetaCatalogDeploymentProjection::supportsNameListing)
+                .orElseThrow(() -> new CatalogBackendException("Expected a managed Meta catalog"));
         var names = access.visibleNames(catalog, schema);
         var rows = schema.isPresent()
                 ? ShowDescribeExecutor.tableRows(names, table -> access.canSelectTable(name, schema.get(), table))
@@ -485,6 +475,8 @@ final class QueryExecutionBootstrap {
     private StatementDispatcher statementDispatcher(CoordinatorResultService resultSvc,
             Predicate<QueryStateMachine> reserveStatement, List<StatementExecutionFactory<?>> factories,
             List<StatementCompletionListener> listeners) {
+        registerStorageProfileTasks(metadataFactory, accessControl);
+        registerFileSpaceTasks(metadataFactory, accessControl, auditEmitter);
         // DDL leader routing guard: only instantiated when explicitly enabled via config.
         // Default is OFF — DDL executes on any coordinator, relying on connector-level
         // concurrency control and cross-node invalidation propagation for consistency.
@@ -745,7 +737,7 @@ final class QueryExecutionBootstrap {
 
     private void registerFileSpaceTasks(
             org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory,
-            AccessControl authorization, javax.sql.DataSource source,
+            AccessControl authorization,
             org.pangrova.security.audit.AuditEventEmitter auditOutput) {
         if (fileServices == null) {
             return;
@@ -758,12 +750,8 @@ final class QueryExecutionBootstrap {
         var client = access == null ? null
                 : org.pangrova.file.worker.WorkerFileClient
                         .create(config.internalAuthSecret());
-        var refresh = access == null || source == null ? null
-                : new org.pangrova.file.directory.StageDirectoryRefreshService(
-                        new org.pangrova.persistence.file.postgresql.directory.JdbcFileDirectoryIndex(source),
-                        access, client, authorization);
         org.pangrova.coordinator.query.execution.dispatch.task.file.StageTasks.register(
-                factory, registry, authorization, audit, refresh);
+                factory, registry, authorization, audit);
         factory.registerTask(org.pangrova.parser.api.ast.statement.ListStageStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.file.ListStageTask(
                         access, client));
@@ -831,7 +819,10 @@ final class QueryExecutionBootstrap {
                 selected);
     }
 
-    private void registerTenantTasks() {
+    private void registerSecurityTasks() {
+        SecurityAdministrationBootstrap.registerPrivileges(metadataFactory, config,
+                metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority
+                        ? Optional.of(authority::privilegeAdministration) : Optional.empty());
         SecurityAdministrationBootstrap.registerTenants(metadataFactory, config,
                 metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority
                         ? Optional.of(authority.tenantAdministration()) : Optional.empty());

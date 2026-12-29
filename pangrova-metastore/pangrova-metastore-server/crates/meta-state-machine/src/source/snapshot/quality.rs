@@ -20,33 +20,47 @@ impl SourceSnapshotContext<'_, '_> {
 
     fn quality_owner(&mut self, revision: u64, owner: &QualityOwner) -> io::Result<()> {
         let g = self.generation;
-        self.iceberg_catalog(
-            owner.rule_id,
-            &owner.tenant,
-            &owner.catalog,
-            &owner.catalog_incarnation,
-            owner.catalog_revision,
-        )?;
-        let SourceCell::IcebergUuid(identity) =
-            self.source(table_uuid_key(g, owner.table_uuid).map_err(err)?)?
-        else {
-            return Err(err("missing quality rule table UUID"));
-        };
-        let root_key = IcebergIdentity::Retained {
-            table_uuid: owner.table_uuid,
-            root_sha256: owner.root_sha256,
-        }
-        .root_key(g)
-        .map_err(err)?;
-        if identity.root_key(g).map_err(err)? != root_key {
-            return Err(err("quality rule belongs to a different storage root"));
-        }
-        if let IcebergIdentity::Current { binding, .. } = identity.as_ref() {
-            if binding.catalog != owner.catalog
-                || binding.catalog_incarnation != owner.catalog_incarnation
-                || binding.tenant != owner.tenant
+        if let Some(source) = &owner.lance {
+            self.catalog_revision(source)?;
+            let key = source::source_head_key(g, source).map_err(err)?;
+            let SourceCell::Head(head) = self.source(key)? else {
+                return Err(err("missing Lance quality owner"));
+            };
+            if !same_source(source, &head.source)
+                || head.source.table_uuid().map_err(err)? != owner.table_uuid
+                || head.source.table_root_sha256().map_err(err)? != owner.root_sha256
             {
-                return Err(err("quality rule belongs to a different deployment"));
+                return Err(err("Lance quality source generation or root changed"));
+            }
+        } else {
+            self.iceberg_catalog(
+                owner.rule_id,
+                &owner.tenant,
+                &owner.catalog,
+                &owner.catalog_incarnation,
+                owner.catalog_revision,
+            )?;
+            let SourceCell::IcebergUuid(identity) =
+                self.source(table_uuid_key(g, owner.table_uuid).map_err(err)?)?
+            else {
+                return Err(err("missing quality rule table UUID"));
+            };
+            let root_key = IcebergIdentity::Retained {
+                table_uuid: owner.table_uuid,
+                root_sha256: owner.root_sha256,
+            }
+            .root_key(g)
+            .map_err(err)?;
+            if identity.root_key(g).map_err(err)? != root_key {
+                return Err(err("quality rule belongs to a different storage root"));
+            }
+            if let IcebergIdentity::Current { binding, .. } = identity.as_ref() {
+                if binding.catalog != owner.catalog
+                    || binding.catalog_incarnation != owner.catalog_incarnation
+                    || binding.tenant != owner.tenant
+                {
+                    return Err(err("quality rule belongs to a different deployment"));
+                }
             }
         }
         let (at, QualityCell::Table(latest)) =
@@ -76,6 +90,9 @@ impl SourceSnapshotContext<'_, '_> {
             }
             QualityCell::Rule(rule) => {
                 self.quality_owner(revision, &rule.owner)?;
+                if rule.owner.lance.is_some() && rule.definition.schedule.is_some() {
+                    return Err(err("unsupported Lance quality schedule"));
+                }
                 if rule.created_at > self.clock
                     || self
                         .optional_record(quality_retired_key(g, rule.owner.rule_id).map_err(err)?)?
@@ -238,7 +255,8 @@ impl SourceSnapshotContext<'_, '_> {
                 .map(|r| r.value)
             {
                 Some(SourceRelativeValue::Quality(QualityCell::Rule(rule)))
-                    if rule.owner.matches(&request.target)
+                    if rule.owner.lance.is_none()
+                        && rule.owner.matches(&request.target)
                         && rule.principal == request.principal => {}
                 None => {
                     let (dropped, QualityCell::Retired(original)) =
@@ -246,7 +264,10 @@ impl SourceSnapshotContext<'_, '_> {
                     else {
                         return Err(err("missing retained quality result owner"));
                     };
-                    if dropped <= effect.index || !original.matches(&request.target) {
+                    if original.lance.is_some()
+                        || dropped <= effect.index
+                        || !original.matches(&request.target)
+                    {
                         return Err(err("quality result belongs to another rule generation"));
                     }
                 }

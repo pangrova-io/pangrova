@@ -435,6 +435,25 @@ impl OriginalSource {
         plan.receipt
     }
 }
+pub(in crate::source) fn lance_fixture() -> (CatalogDescriptor, SourceHead, Vec<AclCell>) {
+    let source = OriginalSource::new();
+    let mut security = OriginalSecurity::new();
+    let mut owner = grant(1, "OWNER", None, "bootstrap");
+    owner.table = Some("*".into());
+    security.writer_grants.grants = vec![owner];
+    (
+        source.catalog,
+        source.head,
+        vec![
+            AclCell::Tenant(security.tenant),
+            AclCell::Membership(security.writer),
+            AclCell::DirectRoles(security.writer_roles),
+            AclCell::RoleGrants(security.writer_grants),
+            AclCell::AuthorizationRevision(1),
+        ],
+    )
+}
+
 fn subject() -> SourceSubjectAttestation {
     let intent = RevokeSourceIntent {
         owner: ddl_owner("revoke"),

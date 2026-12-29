@@ -116,6 +116,16 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
         return active != null && identity.equals(active.descriptor().identity()) ? active : history.get(identity);
     }
 
+    /** Accept only deployments whose authoritative names can be read in one Meta view. */
+    public static boolean supportsNameListing(CatalogDescriptor descriptor) {
+        if (managedIceberg(descriptor)) return true;
+        var storage = descriptor.storageContract();
+        return "lance".equals(descriptor.provider()) && descriptor.type() == CatalogType.CONNECTOR
+                && descriptor.state() == CatalogState.ACTIVE
+                && descriptor.deploymentUse() == CatalogDeploymentUse.SERVING
+                && descriptor.revision() > 0 && storage != null && "lance".equals(storage.provider());
+    }
+
     /** Only an active internal Meta Iceberg deployment may use the managed authority. */
     public static boolean managedIceberg(CatalogDescriptor descriptor) {
         return "iceberg".equals(descriptor.provider()) && descriptor.type() == CatalogType.CONNECTOR

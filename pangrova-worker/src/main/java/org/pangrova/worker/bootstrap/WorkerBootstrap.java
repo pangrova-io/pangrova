@@ -626,6 +626,10 @@ public final class WorkerBootstrap {
                 role.requireInventory(config.workerId(), refs.nativeCapabilityInventory()));
         refs.retainedBlobExtentEnrollment().ifPresent(role -> role.requireInventory(refs.nativeCapabilityInventory()));
         if (refs.catalogResourceResolver() instanceof WorkerCatalogRuntime catalogs) {
+            var spool = config.resourceConfig().spillDirectory();
+            if (spool != null && !spool.isBlank()) {
+                catalogs.installManagedInsertSpool(java.nio.file.Path.of(spool.trim()).toAbsolutePath());
+            }
             catalogs.requireSdkWriteInventory(refs.nativeCapabilityInventory());
             catalogs.requireTypedOssTargetInventory(config.workerId(), refs.nativeCapabilityInventory());
             catalogs.requireIcebergOssGeneratedSourceInventory(config.workerId(), refs.nativeCapabilityInventory());

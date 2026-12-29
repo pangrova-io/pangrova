@@ -57,6 +57,33 @@ impl Transition<'_> {
                     return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
                 }
                 let mut changes = source_rows(g, revision, cells)?;
+                if matches!(
+                    &receipt.outcome,
+                    SourceOutcome::StorageProfile {
+                        action: _,
+                        profile: Some(_),
+                        changed: true
+                    }
+                ) && !deletes.is_empty()
+                {
+                    // The profile index and stale read grants disappear on one
+                    // cut. Fence a previously captured ACL in this same batch.
+                    let Some(AclCell::AuthorizationRevision(current)) =
+                        selected.acl(AclIdentity::AuthorizationRevision)?
+                    else {
+                        return Err(PlanError::Denied);
+                    };
+                    let next = current
+                        .checked_add(1)
+                        .filter(|v| *v <= i64::MAX as u64)
+                        .ok_or(PlanError::Rejected(SourceAuthorityRejection::Capacity))?;
+                    changes.push(Change::Put(
+                        AclIdentity::AuthorizationRevision.key(g).map_err(err)?,
+                        AclCell::AuthorizationRevision(next)
+                            .encode(revision)
+                            .map_err(err)?,
+                    ));
+                }
                 for key in deletes {
                     changes.push(Change::Delete(key));
                 }

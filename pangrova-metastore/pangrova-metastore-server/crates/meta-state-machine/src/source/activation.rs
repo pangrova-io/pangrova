@@ -21,14 +21,13 @@ use meta_protocol::{
     source::policy::{
         source_scope_policy_key, InitialSourceRoster, SourceActivationBounds, SourceScopePolicy,
     },
-    source::publication::{validate_source_relative_record, SourceRelativeValue},
+    source::publication::{validate_source_relative_record, SourceRelativeValue, SOURCE_TAGS},
     state::generation_prefix,
     storage::PersistedLogId,
 };
 use meta_storage::{AtomicBatch, Family, ReadView, ScanStart, StateFamily};
 use std::io;
 
-const SOURCE_TAGS: [u8; 9] = [30, 31, 32, 33, 35, 36, 37, 38, 41];
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }

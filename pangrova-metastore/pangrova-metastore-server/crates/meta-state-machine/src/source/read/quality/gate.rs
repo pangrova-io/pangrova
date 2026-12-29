@@ -71,7 +71,7 @@ impl Selected<'_, '_> {
         let Some(table) = binding(self, t, &scope.principal, true)? else {
             return Ok(None);
         };
-        if scope.catalog_revision != table.catalog_revision {
+        if scope.catalog_revision != table.catalog_revision || table.lance.is_some() {
             return Ok(None);
         }
         let Some(head) = iceberg::identity::resolve(
@@ -90,7 +90,7 @@ impl Selected<'_, '_> {
         if head.head_revision != query.expected_head_revision {
             return Ok(None);
         }
-        let Some(page) = select_roster(self, t, &table, now, expires)? else {
+        let Some(page) = select_roster(self, scope, &table, now, expires)? else {
             return Ok(None);
         };
         // Never drop a rule on a missing grant. A revoked owner blocks publication.
@@ -107,11 +107,12 @@ impl Selected<'_, '_> {
 }
 pub(super) fn select_roster(
     selected: &mut Selected<'_, '_>,
-    target: &QualityTarget,
+    scope: &QualityScope,
     table: &VerifiedTableRoot,
     now: InstantValue,
     valid_through: InstantValue,
 ) -> io::Result<Option<QualityRead>> {
+    let target = &scope.target;
     let rule_revision = selected.quality_revision(target)?;
     if selected.exhausted || valid_through <= now {
         return Ok(None);
@@ -161,6 +162,7 @@ pub(super) fn select_roster(
         return Ok(None);
     }
     Ok(Some(QualityRead {
+        scope: scope.clone(),
         rule_revision,
         rows,
         next_name: None,
@@ -247,5 +249,24 @@ impl Selected<'_, '_> {
             .all(|(rule, row)| {
                 row.failed_rows == 0 || rule.definition.severity != QualitySeverity::Error
             }))
+    }
+}
+
+impl Selected<'_, '_> {
+    /// A Lance append without a matching measurement cannot cross an active rule.
+    /// Inspect the tenant-wide name index at the publication cut, even for a different writer.
+    pub(in crate::source) fn lance_rules_absent(
+        &mut self,
+        source: &published::SourceIdentity,
+    ) -> io::Result<bool> {
+        let id = source.table_uuid().map_err(err)?;
+        let prefix =
+            quality_table_prefix(self.generation, &source.table.tenant, id).map_err(err)?;
+        let mut empty = true;
+        let complete = self.table_range_after::<QualityCell>(&prefix, None, 1, |_, page| {
+            empty &= page.rows.is_empty();
+            Ok(())
+        })?;
+        Ok(empty && complete && !self.exhausted)
     }
 }

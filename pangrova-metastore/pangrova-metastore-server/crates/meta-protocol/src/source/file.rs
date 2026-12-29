@@ -1027,17 +1027,17 @@ impl StorageProfileIntent {
     }
 }
 
+pub(crate) const FILE_REGISTRY_TAG: u8 = 70;
+
 fn registry_key(generation: u64, identity: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let mut p = generation_prefix(generation)?;
-    p.extend([34u8, 1u8]);
-    framed(&mut p, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
+    let mut p = file_registry_prefix(generation)?;
     framed(&mut p, identity)?;
     Ok(p)
 }
 
 pub fn file_registry_prefix(generation: u64) -> Result<Vec<u8>, CodecError> {
     let mut p = generation_prefix(generation)?;
-    p.extend([34u8, 1u8]);
+    p.extend([FILE_REGISTRY_TAG, 1]);
     framed(&mut p, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
     Ok(p)
 }
@@ -1399,6 +1399,46 @@ mod tests {
             StorageProfileState::read(&mut Cursor::new(&encoded)).unwrap(),
             state
         );
+        verify_registry_snapshot_keys(managed, state);
+    }
+
+    fn verify_registry_snapshot_keys(space: FileSpaceState, profile: StorageProfileState) {
+        use crate::{
+            source::publication::SourceCell,
+            state::{validate_relative_record, RelativeValue},
+        };
+
+        let name = FileSpaceNameIndex {
+            space_type: space.space_type,
+            catalog: space.catalog.clone(),
+            schema: space.schema.clone(),
+            name: space.name.clone(),
+            file_space_id: space.id,
+        };
+        let current = StorageProfileCurrentIndex {
+            name: profile.definition.name.clone(),
+            incarnation_id: profile.incarnation_id,
+            revision: profile.revision,
+        };
+        for cell in [
+            SourceCell::FileSpace(Box::new(space)),
+            SourceCell::FileSpaceName(Box::new(name)),
+            SourceCell::StorageProfile(Box::new(profile)),
+            SourceCell::StorageProfileCurrent(Box::new(current)),
+        ] {
+            let key = cell.key(2).unwrap();
+            let raw = cell.encode(3).unwrap();
+            let relative = key
+                .strip_prefix(generation_prefix(2).unwrap().as_slice())
+                .unwrap();
+            let decoded = validate_relative_record(false, relative, &raw, 4096, 8).unwrap();
+            assert!(matches!(decoded.value, RelativeValue::SourceAuthority(_)));
+            assert_eq!(decoded.revision, 3);
+            assert!(validate_relative_record(true, relative, &raw, 4096, 8).is_err());
+            let mut root = relative.to_vec();
+            root[0] = 34;
+            assert!(validate_relative_record(false, &root, &raw, 4096, 8).is_err());
+        }
     }
 
     #[test]

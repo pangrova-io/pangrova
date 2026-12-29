@@ -432,6 +432,27 @@ public class QueryStateMachine {
         journalTerminalPublished = true;
     }
 
+    private volatile Runnable rejectedWriteCleanup;
+
+    /** One rejected output, owned by the original live statement. Never run on cancellation or an unknown write. */
+    public synchronized void bindRejectedWriteCleanup(ExecutionAnchor original, Runnable cleanup) {
+        if (journalPublisher == null || journalGrant != original || !hasJournalOwnership()
+                || rejectedWriteCleanup != null || isTerminal()) {
+            throw new IllegalStateException("Rejected write requires one live accepted query");
+        }
+        rejectedWriteCleanup = java.util.Objects.requireNonNull(cleanup);
+    }
+
+    /** Called only by the serialized cleanup owner after all task and connector callbacks have exited. */
+    void retireRejectedWrite() {
+        var selected = rejectedWriteCleanup;
+        if (selected == null) return;
+        if (getState() == QueryState.FAILED && journalTerminalPublished && terminalEffectsApplied()) {
+            selected.run();
+        }
+        rejectedWriteCleanup = null;
+    }
+
     private volatile boolean journalTerminalPublished;
 
     /** Resident projection of accepted receipts. A frozen terminal awaiting its first receipt is not published. */
