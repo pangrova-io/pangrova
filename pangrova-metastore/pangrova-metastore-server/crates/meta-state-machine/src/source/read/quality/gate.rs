@@ -87,6 +87,22 @@ impl Selected<'_, '_> {
         let Ok(digest) = query.statement_sha256() else {
             return Ok(None);
         };
+        if query.scope.target.schema == meta_protocol::source::materialization::CANDIDATE_SCHEMA {
+            let scope = &query.scope;
+            let Some(until) =
+                crate::source::apply::refresh::writer_deadline(self, query, target, now, provider)?
+            else {
+                return Ok(None);
+            };
+            let Some(table) = binding(self, &scope.target, &scope.principal, true)? else {
+                return Ok(None);
+            };
+            if table.catalog_revision != scope.catalog_revision || table.lance.is_some() {
+                return Ok(None);
+            }
+            return Ok(select_roster(self, scope, &table, now, until)?
+                .filter(|roster| roster.rows.is_empty() && !self.exhausted));
+        }
         let Some(subject) = self.subject(owner.execution_id.as_bytes())? else {
             return Ok(None);
         };

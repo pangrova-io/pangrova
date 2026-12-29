@@ -44,7 +44,7 @@ class IcebergReadTaskContractTest {
     private static final String ROOT = "s3://bucket/warehouse/17";
     private static final String KEY = "warehouse/17/data/a.parquet";
 
-    private static DataSplit split(String version) {
+    static DataSplit split(String version) {
         String location = "s3://bucket/" + KEY;
         var file = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
                 .setIceberg(IcebergSplitDetail.newBuilder().setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)

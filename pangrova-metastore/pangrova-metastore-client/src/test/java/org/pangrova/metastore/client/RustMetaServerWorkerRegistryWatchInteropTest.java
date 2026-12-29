@@ -632,6 +632,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                         .setProviderScopeSha256(ByteString.copyFrom(HexFormat.of().parseHex(scope)))
                         .setExactKeyPrefix(prefix);
                 var configured = executionPolicy.toBuilder().setJournalProvider(provider);
+                if (election.isPresent()) {
+                    // One independent compaction execution remains retained after its empty group closes.
+                    // The eight ordinary execution identities and all active admission limits stay unchanged.
+                    configured.setMaxAnchors(executionPolicy.getMaxAnchors() + 1);
+                }
                 if (host.isPresent()) {
                     // The remote quality scenario retains COUNT, RUN, a second CREATE and DROP,
                     // plus four child anchors across restart. Keep the active lease limit unchanged.

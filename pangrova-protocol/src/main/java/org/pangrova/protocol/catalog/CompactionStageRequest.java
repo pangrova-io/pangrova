@@ -69,8 +69,7 @@ public final class CompactionStageRequest {
 
     /** Durable lookup coordinates only; the host reopens issuance for the authenticated Worker independently. */
     public CompactionStageLocator locator() {
-        return new CompactionStageLocator(attempt.plan().run().runId(), pageOrdinal, attempt.group().ordinal(),
-                attempt.attemptId(), Sha256Digests.sha256Hex(canonical));
+        return CompactionStageLocator.issued(attempt, pageOrdinal, canonical);
     }
 
     /** No credential or live permission is supplied by this immutable request. */

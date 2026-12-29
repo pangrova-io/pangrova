@@ -22,6 +22,18 @@ final class LiteralInsertTask {
 
     /** The detached prefix binds the literal plan and the exact connector-owned output envelope. */
     static ByteString prefix(TaskRequest task, String provider, ByteString purpose) {
+        var expected = envelope(task, provider);
+        var handle = task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getOutputHandle();
+        var plan = task.getSubstraitPlan();
+        if (!task.equals(expected) || InsertLiteralRows.decode(plan, handle.getWriteColumnNamesList()).isEmpty()) {
+            throw denied();
+        }
+        return purpose.concat(expected.getSubstraitPlanChecksum().getDigest())
+                .concat(ProtocolChecksums.sha256(handle.toByteString()).getDigest());
+    }
+
+    /** Canonical output only. Each purpose also verifies the input and the exact physical plan. */
+    static TaskRequest envelope(TaskRequest task, String provider) {
         var attempt = task.getAttempt();
         var plan = task.getSubstraitPlan();
         var security = task.getSecurity();
@@ -42,7 +54,7 @@ final class LiteralInsertTask {
                 || write.getTargetTable().isBlank()) {
             throw denied();
         }
-        var expected = TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_WRITE)
+        return TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_WRITE)
                 .setProtocol(task.getProtocol()).setAttempt(attempt).setSecurity(security)
                 .setSubstraitPlan(plan).setSubstraitPlanChecksum(ProtocolChecksums.sha256(plan))
                 .setResourceGrant(task.getResourceGrant()).setDeadlineEpochMs(task.getDeadlineEpochMs())
@@ -51,11 +63,6 @@ final class LiteralInsertTask {
                                 .setTargetTable(write.getTargetTable()).setWriteMode("INSERT")
                                 .setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
                                 .setOutputBinding(write.getOutputBinding()))).build();
-        if (!task.equals(expected) || InsertLiteralRows.decode(plan, handle.getWriteColumnNamesList()).isEmpty()) {
-            throw denied();
-        }
-        return purpose.concat(expected.getSubstraitPlanChecksum().getDigest())
-                .concat(ProtocolChecksums.sha256(handle.toByteString()).getDigest());
     }
 
     static ByteString digest(ByteBuffer bytes) {

@@ -226,7 +226,8 @@ class LanceOrdinaryPlanResultTest {
     void stageWireKeepsTheOriginalLocatorAndCorroboratesTheFullManifestInventory() throws Exception {
         var original = sourceFixture();
         var request = original.request();
-        var locator = new CompactionStageLocator(request.run().runId(), 0, 0, UUID.randomUUID(), "1".repeat(64));
+        var locator = new CompactionStageLocator(request.run().tableId(), request.run().runId(),
+                request.run().epoch(), 0, 0, UUID.randomUUID(), "1".repeat(64));
         var source = LanceCompactionStageExchange.Source.from(locator, original.source());
         var serialized = CompactionStageFrames.write(source, CompactionStageFrames.MAX_REPLY_BYTES);
         var restored = CompactionStageFrames.read(new java.io.ByteArrayInputStream(serialized),
@@ -238,9 +239,16 @@ class LanceOrdinaryPlanResultTest {
         assertThat(rebuilt.orderedReceipts()).isEqualTo(original.source().orderedReceipts());
         assertThat(decoded.closure().dataMembershipSha256()).isEqualTo(original.source().completeMembershipSha256());
 
-        var other = new CompactionStageLocator(locator.run(), 0, 0, UUID.randomUUID(), locator.requestSha256());
-        assertThatThrownBy(() -> restored.decode(other, request.catalog(), request.key(), request.table()))
-                .hasMessageContaining("issued attempt");
+        for (var other : List.of(
+                new CompactionStageLocator(locator.tableId(), locator.run(), locator.epoch(), 0, 0,
+                        UUID.randomUUID(), locator.requestSha256()),
+                new CompactionStageLocator(UUID.randomUUID(), locator.run(), locator.epoch(), 0, 0,
+                        locator.attempt(), locator.requestSha256()),
+                new CompactionStageLocator(locator.tableId(), locator.run(), locator.epoch() + 1, 0, 0,
+                        locator.attempt(), locator.requestSha256()))) {
+            assertThatThrownBy(() -> restored.decode(other, request.catalog(), request.key(), request.table()))
+                    .hasMessageContaining("issued attempt");
+        }
         var differentSeal = new LanceCompactionStageExchange.Source(locator, restored.accepted(), restored.receipts(),
                 "e".repeat(64)).decode(locator, request.catalog(), request.key(), request.table());
         assertThatThrownBy(() -> LanceCompactionAuthority.StageSource.complete(differentSeal.reference(), request,

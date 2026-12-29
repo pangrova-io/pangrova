@@ -25,7 +25,9 @@ import org.pangrova.metastore.client.PaimonCatalogClient.SchemaPurpose;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.PaimonAppendSelection;
+import org.pangrova.protocol.catalog.PaimonAppendWinner;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.catalog.PaimonInitialInsert;
 import org.pangrova.protocol.catalog.PaimonServingCatalog.Initial;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -43,6 +45,8 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
     private final ConnectorCatalogHandle handle;
     private final ConnectorMetadata metadata;
     private final Schema parent;
+    private final java.util.concurrent.atomic.AtomicReference<PaimonAppendWinner> winner =
+            new java.util.concurrent.atomic.AtomicReference<>();
     private boolean handleReleased;
     private boolean closed;
 
@@ -232,6 +236,15 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             var initial = lease.context.original();
             var intent = new PaimonCatalogFormat.JournalIntent(entry.tableName(), entry.writeMode(),
                     entry.baseSnapshotId(), entry.writeOutputBinding(), entry.commitFingerprint(), true);
+            var winner = lease.winner.get();
+            if (winner == null) throw new SecurityException("Paimon INSERT lacks an elected Worker output");
+            var plan = new PaimonStagedObject.Plan(initial.root(), initial.revision(), 0, entry.commitFingerprint());
+            var issued = winner.requireJournal(plan, entry.writeOutputBinding(), initial.seed().sha256(),
+                    entry.fragments().get(0));
+            if (!entry.queryId().equals(issued.executionId()) || !issued.matchesOriginalOwner(
+                    entry.ownerId(), entry.ownerIncarnation(), entry.executionFencingToken())) {
+                throw new SecurityException("Paimon journal differs from the original Worker execution");
+            }
             var provider = initial.declaration().provider();
             try (var service = lease.factory.acquireService(provider, PaimonCatalogFormat.class).orElseThrow()) {
                 service.call(format -> {
@@ -268,7 +281,9 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         }
 
         @Override public void requireIssuedReceipt(TaskRequest task, byte[] bytes) {
-            allocation(task).requireReceipt(bytes);
+            var elected = PaimonAppendWinner.elected(allocation(task), bytes);
+            var previous = lease.winner.compareAndExchange(null, elected);
+            if (previous != null) previous.requireSame(elected);
         }
     }
 }

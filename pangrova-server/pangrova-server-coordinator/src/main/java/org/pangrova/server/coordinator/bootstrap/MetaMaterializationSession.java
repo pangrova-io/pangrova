@@ -5,11 +5,12 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.materialization.MaterializationDeclarations;
-import org.pangrova.coordinator.materialization.MaterializationDeclarations.Pending;
+import org.pangrova.coordinator.materialization.MaterializationDeclarations.Definition;
+import org.pangrova.coordinator.materialization.MaterializationDeclarations.Generation;
+import org.pangrova.coordinator.materialization.MaterializationDeclarations.Status;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.QualifiedName;
 import org.pangrova.materialization.api.domain.TenantId;
-import org.pangrova.materialization.api.port.MaterializationStatus;
 import org.pangrova.metastore.client.IcebergInputReader;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Declaration;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Name;
@@ -112,11 +113,11 @@ final class MetaMaterializationSession {
 
     private record Original(int version, Identity identity, String sql, List<String> groups,
             long lagMillis, RefreshMode mode, IncrementalStrategy strategy) {
-        Pending pending() {
+        Definition definition() {
             var name = identity.name();
             var id = new MaterializationId(new TenantId(identity.tenant()),
                     new QualifiedName(List.of(name.catalog(), name.schema(), name.table())));
-            return new Pending(id, identity.dynamic(), identity.incarnation(), identity.principal(),
+            return new Definition(id, identity.dynamic(), identity.incarnation(), identity.principal(),
                     Duration.ofMillis(lagMillis), Optional.ofNullable(mode), Optional.ofNullable(strategy));
         }
     }
@@ -136,10 +137,10 @@ final class MetaMaterializationSession {
         if (directory.heads().stream().anyMatch(row -> selected.isEmpty() || row.name().equals(selected.get()))) {
             throw unavailable();
         }
-        var rows = new ArrayList<MaterializationStatus>();
+        var rows = new ArrayList<Status>();
         for (var row : directory.declarations()) {
             if (selected.isPresent() && !row.name().equals(selected.get())) continue;
-            if (dynamic.isPresent() && row.dynamicTable() != dynamic.get()) continue;
+            if (dynamic.isPresent() && (row.dynamicTable() != dynamic.get() || row.active().isEmpty())) continue;
             rows.add(read(row));
         }
         if (selected.isPresent() && rows.isEmpty()) throw missing();
@@ -147,7 +148,13 @@ final class MetaMaterializationSession {
         return MaterializationDeclarations.result(dynamic, pattern, rows);
     }
 
-    private MaterializationStatus read(Declaration row) {
+    private Status read(Declaration row) {
+        var original = original(row);
+        var published = row.active().map(active -> new Generation(active.id(), active.publishedAt()));
+        return original.definition().status(row.epoch(), row.suspended(), row.created(), row.updated(), published);
+    }
+
+    private Original original(Declaration row) {
         var storage = config.storage().orElseThrow(MetaMaterializations::unavailable);
         try {
             String path = storage.location().requireRevisionPath(storage.provider().storageType(), row.original());
@@ -160,9 +167,7 @@ final class MetaMaterializationSession {
                     access.workflow(), this::requireCurrent);
             var original = JsonMapperFactory.shared().readValue(bytes, Original.class);
             if (original.version() != 1 || !identity(row).equals(original.identity())) throw denied();
-            // A published generation must never be reported as an unrefreshed declaration.
-            if (row.active().isPresent()) throw unavailable();
-            return original.pending().status(row.epoch(), row.suspended(), row.created(), row.updated());
+            return original;
         } catch (IOException failed) {
             throw failure(failed);
         }
@@ -230,7 +235,7 @@ final class MetaMaterializationSession {
                 context.session().userIdentity().groups().stream().sorted().toList(), lag.toMillis(),
                 mode.orElse(null), strategy.orElse(null));
         if (!Duration.ofMillis(original.lagMillis()).equals(lag)) throw unavailable();
-        original.pending().status(0, false, Instant.EPOCH, Instant.EPOCH);
+        original.definition().status(0, false, Instant.EPOCH, Instant.EPOCH, Optional.empty());
         define(original);
         return result(id, "declared, pending initial refresh");
     }

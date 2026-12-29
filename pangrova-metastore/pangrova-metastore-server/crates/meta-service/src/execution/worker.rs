@@ -15,9 +15,11 @@ fn digest(v: Vec<u8>) -> Result<[u8; 32], Status> {
 
 fn task_approval(
     root: &meta_protocol::command::MetaScopeRoute,
-    fields: [Vec<u8>; 7],
+    fields: [Vec<u8>; 8],
 ) -> Result<(Option<SignedReadTaskApproval>, Vec<u8>), ReadFailure> {
-    let [table_free, iceberg, quality, write, external, embedding, paimon] = fields;
+    let [table_free, iceberg, quality, write, external, embedding, paimon, materialization] =
+        fields;
+    let refresh = !materialization.is_empty();
     let append = !paimon.is_empty();
     let managed = !iceberg.is_empty();
     let child = !quality.is_empty();
@@ -25,7 +27,14 @@ fn task_approval(
     let lance = !external.is_empty();
     let model = !embedding.is_empty();
     let mut populated = [
-        table_free, iceberg, quality, write, external, embedding, paimon,
+        table_free,
+        iceberg,
+        quality,
+        write,
+        external,
+        embedding,
+        paimon,
+        materialization,
     ]
     .into_iter()
     .filter(|v| !v.is_empty());
@@ -47,6 +56,7 @@ fn task_approval(
     if signed.is_iceberg() != managed
         || signed.is_quality() != child
         || signed.is_insert() != insert
+        || signed.is_materialization() != refresh
         || signed.is_paimon() != append
         || signed.is_external_lance() != lance
         || signed.is_embedding() != model
@@ -104,10 +114,11 @@ impl ExecutionOwnerService {
                 w.quality_read_approval,
                 w.iceberg_write_approval,
                 w.external_lance_read_approval,
-                w.embedding_approval, w.paimon_write_approval],
+                w.embedding_approval, w.paimon_write_approval,w.materialization_approval],
             )?;
-            let mut digests: [Vec<u8>; 7] = Default::default();
+            let mut digests: [Vec<u8>; 8] = Default::default();
             let slot = match approval.as_ref() {
+                Some(a) if a.is_materialization()=>7,
                 Some(a) if a.is_paimon() => 6,
                 Some(a) if a.is_embedding() => 5,
                 Some(a) if a.is_external_lance() => 4,
@@ -119,7 +130,7 @@ impl ExecutionOwnerService {
             digests[slot] = approval_digest;
             let [table_free_approval_sha256, iceberg_read_approval_sha256, quality_read_approval_sha256,
                 iceberg_write_approval_sha256, external_lance_read_approval_sha256,
-                embedding_approval_sha256, paimon_write_approval_sha256] = digests;
+                embedding_approval_sha256, paimon_write_approval_sha256,materialization_approval_sha256] = digests;
             // The state machine takes ownership of the task and its canonical
             // attempt body. Only these fixed-width fields are echoed.
             let WorkerExecutionProofIntent {
@@ -164,6 +175,7 @@ impl ExecutionOwnerService {
                 external_lance_read_approval_sha256,
                 embedding_approval_sha256,
                 paimon_write_approval_sha256,
+                materialization_approval_sha256,
                 iceberg_write_head: v.selected.write_head.map(|h| wire::IcebergWriteHead {
                     canonical_metadata_ref: h.canonical_metadata_ref,
                     table_location: h.table_location,
@@ -200,9 +212,23 @@ mod tests {
             directory_revision: 2,
             authority_epoch: 3,
         };
+        let mut refresh: [Vec<u8>; 8] = Default::default();
+        refresh[7] = b"\xffMAT".to_vec();
+        assert!(task_approval(&root, refresh.clone())
+            .unwrap()
+            .0
+            .unwrap()
+            .is_materialization());
+        for other in 0..7 {
+            let mut wrong = refresh.clone();
+            wrong.swap(7, other);
+            assert!(task_approval(&root, wrong.clone()).is_err());
+            wrong[7] = refresh[7].clone();
+            assert!(task_approval(&root, wrong).is_err());
+        }
         let external = b"\xffLXR".to_vec();
         let paimon = b"\xffPWR".to_vec();
-        let mut fields: [Vec<u8>; 7] = Default::default();
+        let mut fields: [Vec<u8>; 8] = Default::default();
         fields[6] = paimon.clone();
         let (signed, hash) = task_approval(&root, fields.clone()).unwrap();
         assert_eq!(hash, Sha256::digest(&paimon).to_vec());
@@ -226,6 +252,7 @@ mod tests {
                 vec![],
                 model.clone(),
                 vec![],
+                vec![],
             ],
         )
         .unwrap();
@@ -240,7 +267,16 @@ mod tests {
         ] {
             assert!(task_approval(
                 &root,
-                [vec![], vec![], vec![], vec![], vec![], other, vec![]]
+                [
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![],
+                    other,
+                    vec![],
+                    vec![]
+                ]
             )
             .is_err());
         }
@@ -253,6 +289,7 @@ mod tests {
                 vec![],
                 external.clone(),
                 model.clone(),
+                vec![],
                 vec![]
             ]
         )
@@ -266,6 +303,7 @@ mod tests {
                 vec![],
                 model.clone(),
                 vec![],
+                vec![],
                 vec![]
             ]
         )
@@ -274,6 +312,7 @@ mod tests {
             &root,
             [
                 model.clone(),
+                vec![],
                 vec![],
                 vec![],
                 vec![],
@@ -292,6 +331,7 @@ mod tests {
                 vec![],
                 vec![],
                 model.clone(),
+                vec![],
                 vec![]
             ]
         )
@@ -306,6 +346,7 @@ mod tests {
                 external.clone(),
                 vec![],
                 vec![],
+                vec![],
             ],
         )
         .unwrap();
@@ -315,6 +356,7 @@ mod tests {
             &root,
             [
                 external.clone(),
+                vec![],
                 vec![],
                 vec![],
                 vec![],
@@ -339,6 +381,7 @@ mod tests {
                     vec![],
                     other.clone(),
                     vec![],
+                    vec![],
                     vec![]
                 ]
             )
@@ -351,6 +394,7 @@ mod tests {
                     vec![],
                     vec![],
                     external.clone(),
+                    vec![],
                     vec![],
                     vec![]
                 ]
@@ -365,6 +409,7 @@ mod tests {
                 vec![],
                 vec![],
                 write.clone(),
+                vec![],
                 vec![],
                 vec![],
                 vec![],
@@ -383,19 +428,38 @@ mod tests {
                     other.clone(),
                     vec![],
                     vec![],
+                    vec![],
                     vec![]
                 ]
             )
             .is_err());
             assert!(task_approval(
                 &root,
-                [other, vec![], vec![], write.clone(), vec![], vec![], vec![]]
+                [
+                    other,
+                    vec![],
+                    vec![],
+                    write.clone(),
+                    vec![],
+                    vec![],
+                    vec![],
+                    vec![]
+                ]
             )
             .is_err());
         }
         assert!(task_approval(
             &root,
-            [write, vec![], vec![], vec![], vec![], vec![], vec![]]
+            [
+                write,
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![]
+            ]
         )
         .is_err());
         let (old, hash) = task_approval(
@@ -404,6 +468,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                vec![],
                 vec![],
                 vec![],
                 vec![],
@@ -421,6 +486,7 @@ mod tests {
                 vec![],
                 vec![],
                 vec![],
+                vec![],
                 vec![]
             ]
         )
@@ -434,6 +500,7 @@ mod tests {
                 vec![],
                 vec![],
                 vec![],
+                vec![],
                 vec![]
             ]
         )
@@ -447,6 +514,7 @@ mod tests {
                 vec![],
                 vec![],
                 vec![],
+                vec![],
                 vec![]
             ]
         )
@@ -457,6 +525,7 @@ mod tests {
                 Vec::new(),
                 marker,
                 Vec::new(),
+                vec![],
                 vec![],
                 vec![],
                 vec![],
@@ -478,6 +547,7 @@ mod tests {
                 vec![],
                 vec![],
                 vec![],
+                vec![],
             ],
         )
         .unwrap();
@@ -491,9 +561,11 @@ mod tests {
             (vec![], vec![], b"\xffICE".to_vec()),
             (vec![], vec![], vec![1]),
         ] {
-            assert!(
-                task_approval(&root, [plain, ice, child, vec![], vec![], vec![], vec![]]).is_err()
-            );
+            assert!(task_approval(
+                &root,
+                [plain, ice, child, vec![], vec![], vec![], vec![], vec![]]
+            )
+            .is_err());
         }
         assert!(old.is_none() && hash.is_empty());
         for size in [1, SignedReadTaskApproval::MAX_BYTES] {
@@ -504,6 +576,7 @@ mod tests {
                     raw.clone(),
                     Vec::new(),
                     Vec::new(),
+                    vec![],
                     vec![],
                     vec![],
                     vec![],
@@ -528,6 +601,7 @@ mod tests {
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    vec![],
                     vec![],
                     vec![]
                 ]

@@ -318,8 +318,8 @@ final class StageImportRuntime implements AutoCloseable {
             java.util.function.Supplier<ChildJournals> journals, RemoteTaskDispatcher dispatcher) {
         if (closed || service != null) throw new IllegalStateException("Stage runtime already started or closed");
         var prep = new org.pangrova.coordinator.file.importing.StageImportPreparationDispatcher(
-                imports, journal, deps.workers(), dispatcher, deps.coordination()::getCurrentEpoch,
-                exactQualification);
+                imports, deps.workers(), dispatcher, deps.coordination()::getCurrentEpoch,
+                exactQualification, new MetaStagePreparations(deps.files().stageImports()));
         StageImportChildWriter child = null;
         if (publicationMode == StagePublicationMode.GOVERNED_CONTENT || frozenNativeChild.isPresent()) {
             var selected = journals.get();

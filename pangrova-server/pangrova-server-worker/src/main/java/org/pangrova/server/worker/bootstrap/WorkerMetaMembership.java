@@ -27,7 +27,8 @@ import java.util.concurrent.ScheduledExecutorService;
 final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAuthority.TableFree,
         TaskAdmissionAuthority.Embedding,
         TaskAdmissionAuthority.ExternalLance, TaskAdmissionAuthority.Iceberg, TaskAdmissionAuthority.Quality,
-        TaskAdmissionAuthority.IcebergWrite, TaskAdmissionAuthority.PaimonWrite {
+        TaskAdmissionAuthority.IcebergWrite, TaskAdmissionAuthority.PaimonWrite,
+        TaskAdmissionAuthority.Materialization {
     static final Duration LEASE = Duration.ofSeconds(30);
     static final Duration CALL_CAP = Duration.ofSeconds(5);
     static final Duration RENEWAL = Duration.ofSeconds(10);
@@ -78,6 +79,15 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     @Override
     public TaskAdmissionProof verify(TaskAdmissionSealRequest seal) {
         return readSelection(seal, ByteString.EMPTY);
+    }
+
+    @Override
+    public TaskAdmissionProof verifyMaterialization(TaskAdmissionSealRequest seal, ByteString approval) {
+        if (approval == null || !approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Expected a materialization approval");
+        }
+        return readSelection(seal, approval);
     }
 
     @Override

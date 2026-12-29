@@ -734,6 +734,7 @@ public final class CanonicalTaskRequests {
     /** The full original task contract is required for retained export stages, never the task kind alone. */
     public static void requireTaskReadersSupported(TaskRequest request) {
         PaimonAcceptedSnapshotReadContract.requireTask(request);
+        if (MaterializationTaskContract.requireIfPrivate(request)) return;
         if (request.getSplitsList().stream().anyMatch(NativeLanceExtentPartitionCodec::isCandidate)) {
             NativeLanceExtentPartitionCodec.requireTask(request);
             return;
@@ -769,8 +770,7 @@ public final class CanonicalTaskRequests {
             return;
         }
         if (PaimonOssLogicalReadContract.containsCandidate(request)) {
-            // Only canonical shape is checked at the network boundary. The selected Worker
-            // independently verifies its installed release before lending any local credential.
+            // The Worker verifies its installation separately before lending any local credential.
             PaimonOssLogicalReadContract.requireTask(request);
             return;
         }

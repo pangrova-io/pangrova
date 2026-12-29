@@ -32,6 +32,8 @@ message TaskSubmission {
   bytes external_lance_read_approval = 8;
   // A single bound embedding invocation. Exclusive with COPY, literal, split and write tasks.
   bytes embedding_approval = 9;
+  // A single original materialization scan and its private candidate write.
+  bytes materialization_approval = 10;
 }
 
 message CopyTaskSubmission {

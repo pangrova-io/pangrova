@@ -52,11 +52,18 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
 
     /** Source heads are in the same order as the original definition's stable dependencies. */
     public record Refresh(String definitionSha256, List<Long> sourceHeads,
-            ManagedIcebergCatalogIntentCodec.CreateTable prepared) implements Operation {
+            ManagedIcebergCatalogIntentCodec.CreateTable prepared, ObjectRef metadata) implements Operation {
         public Refresh {
             if (!prepared.namespace().equals(INTERNAL_SCHEMA) || prepared.permit().isEmpty()
                     || !prepared.metadataLocation().startsWith(prepared.location().replaceFirst("/+$", "")
                             + "/metadata/")) {
+                throw invalid(INVALID);
+            }
+            org.pangrova.common.file.StorageObjectScope.object(
+                    "s3", prepared.location(), prepared.metadataLocation());
+            if (!metadata.revision().matchesLocation(prepared.metadataLocation(), metadata.revision().sizeBytes())
+                    || metadata.revision().provider() != org.pangrova.common.enums.StorageType.S3
+                    || metadata.revision().sizeBytes() > MAX_BYTES) {
                 throw invalid(INVALID);
             }
             digestBytes(definitionSha256);
@@ -69,8 +76,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
 
     /** Deterministic physical identity for the single admitted foreground execution. */
     public static String candidate(String executionId) {
-        String digest = org.pangrova.common.crypto.Sha256Digests.sha256Hex(executionId);
-        return "__pg_mat_" + digest.substring(0, ID_BYTES * 2);
+        return org.pangrova.protocol.catalog.MaterializationTaskContract.candidate(executionId);
     }
 
     public record Draft(ExactObjectRevision.Target target, String digest, ProviderActor actor) implements Operation {
@@ -108,6 +114,23 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             }
         }
 
+        /** Match the write gate to this SQL admission's sole private target. */
+        public void requireWriteTarget(WriteQualityRules.Original gate) {
+            var target = gate.scope();
+            if (!(operation instanceof Refresh refresh)
+                    || !owner.equals(gate.owner()) || !acceptanceSha256.equals(gate.acceptanceSha256())
+                    || !scope.tenant().equals(target.tenant()) || !scope.principal().equals(target.principal())
+                    || scope.authorizationRevision() != target.authorizationRevision()
+                    || catalogRevision != gate.catalogRevision() || !name.catalog().equals(target.catalog())
+                    || !catalogIncarnation.equals(target.catalogIncarnation())
+                    || !refresh.prepared().namespace().equals(target.schema())
+                    || !refresh.prepared().table().equals(target.table())
+                    || !refresh.prepared().tableUuid().equals(target.tableUuid())
+                    || gate.expectedHeadRevision() != 1) {
+                throw new SecurityException("Private write differs from its authorized materialization");
+            }
+        }
+
         private void writeCandidate(java.io.DataOutputStream out, ManagedIcebergCatalogIntentCodec.CreateTable row)
                 throws java.io.IOException {
             var permit = new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, acceptanceSha256,
@@ -138,6 +161,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                 out.write(digestBytes(refresh.definitionSha256()));
                 for (long head : refresh.sourceHeads()) out.writeLong(head);
                 writeCandidate(out, refresh.prepared());
+                ImmutableRootRefCodec.writeObject(out, refresh.metadata());
             });
         }
 

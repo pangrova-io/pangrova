@@ -1853,6 +1853,15 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     }
                 }
             }
+            SourceRelativeValue::Source(SourceCell::StagePreparation(task)) => {
+                let key =
+                    meta_protocol::source::file::import::key(self.generation, &task.import_id)
+                        .map_err(err)?;
+                let SourceCell::StageImport(job) = self.source(key)? else {
+                    return Err(err("missing Stage preparation parent"));
+                };
+                task.require_manifest(&job).map_err(err)?;
+            }
             SourceRelativeValue::Source(SourceCell::StagePending(entry)) => {
                 let key = meta_protocol::source::file::import::key(self.generation, &entry.id)
                     .map_err(err)?;

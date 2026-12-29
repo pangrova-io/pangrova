@@ -2,12 +2,14 @@
 //! The immutable Stage request is never a provider observation or an execution grant.
 use super::*;
 mod discovery;
+mod preparation;
 use crate::index::Hash;
 use crate::source::{
     acl::TableIdentity,
     session::{hash, id, require_hash},
 };
 pub use discovery::*;
+pub use preparation::*;
 
 pub const TAG: u8 = 83;
 pub const MAX_SUBMISSION: usize = 48 * 1024;
@@ -97,6 +99,7 @@ pub struct Submission {
     pub catalog_revision: u64,
     pub base_version: u64,
     pub exact: bool,
+    pub backend: Hash,
     pub paths: Vec<Path>,
     /// Includes exact managed column, physical identity, backend, publication mode and ordered selection.
     canonical: Vec<u8>,
@@ -130,7 +133,8 @@ impl Submission {
         }
         let physical_table_id = text(&mut r, 4096)?;
         let _managed_column = text(&mut r, 1024)?;
-        require_hash(&hash(&mut r)?)?;
+        let backend = hash(&mut r)?;
+        require_hash(&backend)?;
         let exact = flag(&mut r)?;
         let paths = selection(&mut r)?;
         r.finish()?;
@@ -149,6 +153,7 @@ impl Submission {
             catalog_revision,
             base_version,
             exact,
+            backend,
             paths,
             canonical,
         })

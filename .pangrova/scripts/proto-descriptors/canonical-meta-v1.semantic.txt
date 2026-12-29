@@ -1766,6 +1766,7 @@ file {
     field { name: "paimon_write_approval" number: 18 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "paimonWriteApproval" }
     field { name: "external_lance_read_approval" number: 19 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "externalLanceReadApproval" }
     field { name: "embedding_approval" number: 20 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "embeddingApproval" }
+    field { name: "materialization_approval" number: 21 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "materializationApproval" }
     oneof_decl { name: "_fencing_token" }
     oneof_decl { name: "_original_control_epoch" }
   }
@@ -1801,6 +1802,7 @@ file {
     field { name: "iceberg_write_head" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergWriteHead" json_name: "icebergWriteHead" }
     field { name: "embedding_approval_sha256" number: 22 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "embeddingApprovalSha256" }
     field { name: "paimon_write_approval_sha256" number: 23 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "paimonWriteApprovalSha256" }
+    field { name: "materialization_approval_sha256" number: 24 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "materializationApprovalSha256" }
     oneof_decl { name: "_task_revision" }
     oneof_decl { name: "_worker_enrollment_revision" }
     oneof_decl { name: "_worker_registration_revision" }
@@ -3918,6 +3920,7 @@ file {
     field { name: "rejected" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.StageImportHead" json_name: "rejected" }
     field { name: "sealed_at" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "sealedAt" }
     field { name: "aborted" number: 8 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "aborted" }
+    field { name: "original_preparation" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalPreparation" }
     oneof_decl { name: "_cancel_requested" }
   }
   message_type {
@@ -3968,6 +3971,8 @@ file {
     field { name: "owner_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ownerId" }
     field { name: "owner_incarnation" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "ownerIncarnation" }
     field { name: "fence" number: 4 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "fence" }
+    field { name: "preparation_task_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "preparationTaskId" proto3_optional: true }
+    oneof_decl { name: "_preparation_task_id" }
   }
   message_type {
     name: "StageImportQueue"

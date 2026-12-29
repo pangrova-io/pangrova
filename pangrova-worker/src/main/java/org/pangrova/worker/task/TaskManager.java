@@ -381,6 +381,11 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "External Lance needs its exclusive Meta approval");
         }
+        if (org.pangrova.protocol.catalog.MaterializationTaskContract.isPrivateOutput(task)
+                != approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Private generation requires its original materialization approval");
+        }
         if (approval.isEmpty()) {
             requireUnsignedAllowed(task);
             var seal = CanonicalTaskAdmissionSeals.create(task);
@@ -397,6 +402,16 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyWorkerExecutionIdentity(task.getAttempt());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = writes.verifyPaimonWrite(seal, approval);
+        } else if (approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.Materialization writes)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Materialization writes require their own Meta task authority");
+            }
+            var seal = org.pangrova.protocol.catalog.MaterializationTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = writes.verifyMaterialization(seal, approval);
         } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) {
             if (!(authority instanceof TaskAdmissionAuthority.IcebergWrite writes)
                     || request.copySourceRead() != null) {
@@ -456,7 +471,8 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             proof = reads.verifyTableFree(seal, approval);
         }
         if (proof != null && proof.writeHead().isPresent()
-                != approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) {
+                != (approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)
+                    || approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX))) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Worker metadata evidence differs from the selected task purpose");
         }

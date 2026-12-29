@@ -138,6 +138,39 @@ public final class ReadTaskApproval {
                 .concat(ByteString.copyFrom(HexFormat.of().parseHex(authorizationSha256)));
     }
 
+    /** The Worker reads one exact admitted source and writes only its own reserved candidate. */
+    public static ByteString materialization(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            TaskRequest task, MaterializationDefinitionClient.Intent intent, String outputSha256,
+            String authorizationSha256) {
+        var prefix = org.pangrova.protocol.catalog.MaterializationTaskContract.prefix(task);
+        if (!(intent.operation() instanceof MaterializationDefinitionClient.Refresh refresh)
+                || !intent.owner().anchor().executionId().equals(task.getAttempt().getQueryOrJobId())
+                || intent.scope().authorizationRevision() != target.authorizationRevision()
+                || !intent.scope().tenant().equals(target.tenant())
+                || !intent.scope().principal().equals(target.principal())
+                || !refresh.sourceHeads().equals(java.util.List.of(input.snapshot().headRevision()))
+                || !Sha256Digests.sha256Hex(task.getExecutionOptions().getWrite().getOutputBinding().toByteArray())
+                        .equals(outputSha256)) {
+            throw new IllegalArgumentException("Materialization execution or source changed");
+        }
+        var source = new MaterializationAuthorityClient.Name(target.catalog(), target.schema(), target.table());
+        var deployment = task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog();
+        if (!deployment.getCatalogName().equals(intent.name().catalog())
+                || !deployment.getCatalogIncarnationId().equals(intent.catalogIncarnation())
+                || deployment.getCatalogRevision() != intent.catalogRevision()
+                || !intent.sources().equals(java.util.List.of(new MaterializationAuthorityClient.Source(
+                        source, target.incarnation(), input.uuid())))) {
+            throw new IllegalArgumentException("Changed materialization source or deployment");
+        }
+        return selected(target, input, task, prefix).concat(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
+            out.writeLong(refresh.prepared().tableUuid().getMostSignificantBits());
+            out.writeLong(refresh.prepared().tableUuid().getLeastSignificantBits());
+            out.write(SourceCatalogIntentCodec.digestBytes(intent.statementSha256()));
+            out.write(SourceCatalogIntentCodec.digestBytes(outputSha256));
+            out.write(SourceCatalogIntentCodec.digestBytes(authorizationSha256));
+        })));
+    }
+
     /** The Worker compares the independently decoded allocation with this exact empty parent. */
     public static ByteString paimonInsert(PaimonCatalogClient.Schema row, TaskRequest task,
             String writeOutputSha256, String authorizationSha256) {
@@ -241,6 +274,7 @@ public final class ReadTaskApproval {
                         && !selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
+                        && !selection.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX))
                         || selection.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) {
                     throw new IllegalArgumentException("Invalid task selection");
@@ -313,6 +347,9 @@ public final class ReadTaskApproval {
         if (selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)) return "pangrova.embedding-task.v1";
         if (selection.isEmpty()) return "pangrova.table-free-task.v1";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) return "pangrova.paimon-write-task.v2";
+        if (selection.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)) {
+            return "pangrova.materialization-task.v1";
+        }
         if (selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) return "pangrova.iceberg-write-task.v1";
         return selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)
                 ? "pangrova.quality-read-task.v1" : "pangrova.iceberg-read-task.v1";

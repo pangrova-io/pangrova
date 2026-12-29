@@ -66,6 +66,7 @@ pub enum Action {
     Seal,
     AbortCancelled,
     Defer,
+    Reserve(Box<Preparation>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -92,6 +93,10 @@ impl Change {
             Action::Seal => p.push(3),
             Action::AbortCancelled => p.push(4),
             Action::Defer => p.push(5),
+            Action::Reserve(v) => {
+                p.push(6);
+                v.append(p)?;
+            }
         }
         Ok(())
     }
@@ -106,6 +111,7 @@ impl Change {
             3 => Action::Seal,
             4 => Action::AbortCancelled,
             5 => Action::Defer,
+            6 => Action::Reserve(Box::new(Preparation::read(r)?)),
             _ => return Err(CodecError::Kind),
         };
         Ok(Self { fence, action })
@@ -299,6 +305,7 @@ pub enum Work {
         coordinator: String,
         incarnation: String,
         fence: i64,
+        task: Option<String>,
     },
 }
 #[derive(Clone, Debug, Eq, PartialEq)]

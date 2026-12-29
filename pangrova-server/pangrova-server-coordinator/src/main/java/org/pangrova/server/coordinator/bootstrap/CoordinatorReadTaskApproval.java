@@ -171,6 +171,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         if (paimonInsert(task)) {
             return paimon(state, task, event);
         }
+        if (task.getSplitsCount() > 0) return materialization(state, task, event);
         var selected = MetaManagedInsert.requireOriginal(writes, event.queryId());
         var grant = task.getResourceGrant();
         if (grant.getSpillBytes() <= 0 || grant.getObjectStoreWriteBytes() <= 0
@@ -184,6 +185,40 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                 admission.scopedRequestFingerprint(), commitment);
         return new Selection(commitment, ReadTaskApproval.insert(selected.target(), selected.input(), task,
                 selected.writeOutputSha256(), selected.authorizationSha256()), ReadTaskWindow.Source.icebergInsert());
+    }
+
+    private Selection materialization(QueryStateMachine state, TaskRequest task, QueryStateEvent event) {
+        var write = writes.peekWriteState(event.queryId());
+        if (write == null || write.copyFile() != null || write.cdcSource() != null
+                || !"INSERT".equals(write.allocationIntent().sqlWriteMode())) {
+            throw new SecurityException("Missing materialization writer");
+        }
+        var session = writes.requireAdmission(event.queryId(), write);
+        var intent = CoordinatorMetaSqlSessionAdmission.requireRefresh(session);
+        var refresh = (org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh) intent.operation();
+        var approval = writes.managedApproval(event.queryId(), write).requireCurrent();
+        var evidence = MetaIcebergReadEvidence.require(state);
+        var grant = task.getResourceGrant();
+        if (grant.getSpillBytes() <= 0 || grant.getObjectStoreWriteBytes() <= 0
+                || grant.getObjectStoreReadBytes() <= Math.addExact(refresh.metadata().revision().sizeBytes(),
+                        evidence.input().metadata().sizeBytes())
+                || !approval.receipt().equals(write.authorizationReceipt()) || approval.snapshotId() != -1
+                || !refresh.prepared().tableUuid().toString().equals(approval.tableUuid())
+                || !evidence.session().equals(java.util.Optional.of(session.state().selection()))
+                || evidence.quality().isPresent() || task.getSplitsCount() != 1
+                || !task.getSplits(0).equals(evidence.split())
+                || !Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray()).equals(evidence.planSha256())) {
+            throw new SecurityException("Changed materialization input or output");
+        }
+        var commitment = state.journalAcceptanceSha256(event);
+        var binding = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session);
+        requireInsertAcceptance(event, state.journalGrant(), binding, evidence.target(),
+                session.scopedRequestFingerprint(), commitment);
+        var output = Sha256Digests.sha256Hex(write.writeOutputBinding());
+        String authorization = org.pangrova.coordinator.query.task.write.ManagedInsertAuthority
+                .authorizationSha256(approval.receipt());
+        return new Selection(commitment, ReadTaskApproval.materialization(evidence.target(), evidence.input(), task,
+                intent, output, authorization), ReadTaskWindow.Source.materialization(evidence.split()));
     }
 
     private Selection paimon(QueryStateMachine state, TaskRequest task, QueryStateEvent event) {

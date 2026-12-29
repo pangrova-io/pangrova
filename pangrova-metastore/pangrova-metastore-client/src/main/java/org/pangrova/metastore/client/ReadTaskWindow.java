@@ -7,9 +7,12 @@ import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.metastore.client.task.TaskWindowChecks;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.RealtimeEventTaskContract;
+import org.pangrova.protocol.catalog.WorkerTerminalTaskReports;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 import org.pangrova.protocol.meta.v1.TaskWindowCancelAction;
+import org.pangrova.protocol.meta.v1.TaskWindowCloseEmptyAction;
 import org.pangrova.protocol.meta.v1.TaskWindowCompleteAction;
 import org.pangrova.protocol.meta.v1.TaskWindowDispatchAction;
 import org.pangrova.protocol.meta.v1.TaskWindowWorker;
@@ -30,6 +33,7 @@ import org.pangrova.protocol.v2.SourceSnapshotReport;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.TaskState;
 
 import java.io.ByteArrayOutputStream;
@@ -52,8 +56,24 @@ public final class ReadTaskWindow {
         private static final Source PAIMON_INSERT = new Source(null, "paimon-insert-output/v1");
         private static final Source INSERT = new Source(null, "iceberg-insert-output/v1");
 
+        private static final String MATERIALIZATION = "materialization-output/v1";
+
         private final DataSplit split;
+        private final TaskRequest event;
         private final ByteString window;
+        private final boolean compaction;
+
+        /** A distinct external-write group in the table maintenance run. */
+        public static Source compaction(CompactionWindow group) {
+            return new Source(group);
+        }
+
+        private Source(CompactionWindow group) {
+            this.split = null;
+            this.event = null;
+            this.window = group.id();
+            this.compaction = true;
+        }
 
         /** A write reserves an external effect. An uncertain dispatch must never become a pure retry. */
         public static Source icebergInsert() {
@@ -64,16 +84,41 @@ public final class ReadTaskWindow {
             return PAIMON_INSERT;
         }
 
-        private boolean externalWrite() { return this == INSERT || this == PAIMON_INSERT; }
+        /** One immutable CDC request owns all fragments staged under its original seal. */
+        public static Source realtimeEvent(TaskRequest task) {
+            var original = MetaWireCodec.snapshot(task, TaskRequest.parser());
+            RealtimeEventTaskContract.inventory(original);
+            return new Source(original);
+        }
+
+        private boolean externalWrite() {
+            return compaction || this == INSERT || this == PAIMON_INSERT || event != null
+                    || window.equals(ByteString.copyFromUtf8(MATERIALIZATION));
+        }
+
+        private Source(TaskRequest event) {
+            this.split = null;
+            this.event = event;
+            this.compaction = false;
+            this.window = ByteString.copyFromUtf8("realtime-event/v1/")
+                    .concat(sha256(CanonicalTaskAdmissionSeals.create(event).toByteString()));
+        }
 
         private Source(DataSplit split, String id) {
             this.split = split;
+            this.event = null;
+            this.compaction = false;
             this.window = ByteString.copyFromUtf8(id);
         }
 
         /** Keep the admitted source for the terminal Native report, including its original split ID. */
         public static Source iceberg(DataSplit split) {
             return managed(split, "iceberg-read-output/v1");
+        }
+
+        /** A private output window preserves the exact source split through the terminal report. */
+        public static Source materialization(DataSplit split) {
+            return managed(split, MATERIALIZATION);
         }
 
         /** A distinct pure read window for one exact external Lance registration. */
@@ -130,6 +175,8 @@ public final class ReadTaskWindow {
         var seal = MetaWireCodec.snapshot(input, TaskAdmissionSealRequest.parser());
         originalSeal = seal;
         this.source = source;
+        require(source.event == null || seal.equals(CanonicalTaskAdmissionSeals.create(source.event)),
+                "Event window belongs to another original request");
         var original = seal.getAttempt();
         task = original.getTaskId();
         CanonicalTaskAdmissionSeals.validate(seal, task);
@@ -180,6 +227,12 @@ public final class ReadTaskWindow {
         return prepare.apply(request(operation, deadline).setOpen(open).build());
     }
 
+    /** Return an unreserved group after a failed acquisition using the exact original Open receipt. */
+    public TaskWindowRecovery.Operation closeEmpty(ByteString operation, Instant deadline, long openedRevision) {
+        var close = TaskWindowCloseEmptyAction.newBuilder().setOwnerFence(fence).setOpenedRevision(openedRevision);
+        return prepare.apply(request(operation, deadline).setCloseEmpty(close).build());
+    }
+
     /** Reserve exactly one credit for the original attempt and its sink contract. */
     public TaskWindowRecovery.Operation reserve(ByteString operation, Instant deadline) {
         var reserve = TaskWindowReserveAction.newBuilder().setOwnerFence(fence).setSlotIndex(0).setTaskId(task)
@@ -200,7 +253,7 @@ public final class ReadTaskWindow {
         return prepare.apply(request(operation, deadline).setDispatch(dispatch).build());
     }
 
-    /** Commit one finished and drained Native output with the verified exact version of its full report. */
+    /** Commit one finished and drained output with the verified exact version of its full report. */
     public TaskWindowRecovery.Operation complete(ByteString operation, Instant deadline, TaskAdmissionSealRequest seal,
             TaskReport report, ExactObjectRevision outputManifest, String verifiedSha256) {
         var actual = requireFinished(seal, report);
@@ -241,8 +294,9 @@ public final class ReadTaskWindow {
 
     private TaskReport requireFinished(TaskAdmissionSealRequest seal, TaskReport report) {
         var actual = requireDrained(seal, report);
-        require(actual.getState() == TaskState.TASK_STATE_FINISHED
-                && actual.getReportOrigin() == TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE
+        require(actual.getState() == TaskState.TASK_STATE_FINISHED, "Expected a finished task");
+        if (source.event != null) return actual;
+        require(actual.getReportOrigin() == TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE
                 && actual.getExecutionDrainState() == ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED,
                 "Expected a finished Native output");
         var coverage = actual.getCoverage();
@@ -288,6 +342,28 @@ public final class ReadTaskWindow {
                 && report.getSerializedSize() <= CanonicalExecutionDrainReports.MAX_CANONICAL_BYTES,
                 "Foreign task seal or oversized drain report");
         var actual = MetaWireCodec.snapshot(report, TaskReport.parser());
+        if (source.event != null) {
+            requireEventReport(actual);
+        } else {
+            requireNativeReport(actual);
+        }
+        var receipt = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(actual);
+        CanonicalExecutionDrainReports.decode(receipt.toByteArray(), originalSeal.getAttempt());
+        return actual;
+    }
+
+    private void requireEventReport(TaskReport actual) {
+        byte[] canonical;
+        if (actual.getState() == TaskState.TASK_STATE_FINISHED) {
+            canonical = WorkerTerminalTaskReports.workerExecuted(source.event, actual.getCdcEventTime());
+        } else {
+            canonical = WorkerTerminalTaskReports.workerExecutedFailure(source.event, actual.getState(),
+                    actual.getError());
+        }
+        require(java.util.Arrays.equals(canonical, actual.toByteArray()), "Foreign Worker event report");
+    }
+
+    private void requireNativeReport(TaskReport actual) {
         require(actual.getAttempt().equals(originalSeal.getAttempt()) && !actual.hasCdcEventTime()
                 && !actual.hasCompactionStageReceipt() && !actual.hasArtifactWork()
                 && matchesOutput(actual) && actual.getWinningAttemptId().isEmpty()
@@ -296,8 +372,5 @@ public final class ReadTaskWindow {
                 && actual.getCoverage().getArtifactsCount() == 0
                 && actual.getCoverage().getExactFallbacksCount() == 0,
                 "Foreign attempt or foreign source coverage");
-        var receipt = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(actual);
-        CanonicalExecutionDrainReports.decode(receipt.toByteArray(), originalSeal.getAttempt());
-        return actual;
     }
 }

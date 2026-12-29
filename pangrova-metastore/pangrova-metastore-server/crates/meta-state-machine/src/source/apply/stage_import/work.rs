@@ -28,6 +28,7 @@ pub(super) fn advance(job: &mut Job, action: &Action, now: InstantValue) -> Resu
     let n = p.discovered.len();
     match action {
         Action::Defer => {}
+        Action::Reserve(task) if (!job.cancelled || task.cleanup) && p.sealed.is_some() => {}
         Action::AbortCancelled if job.cancelled && p.sealed.is_none() => p.aborted = true,
         Action::Observe {
             ordinal,
@@ -129,6 +130,7 @@ pub fn read_stage_work(
             coordinator,
             incarnation,
             fence,
+            task,
         } => {
             if *id == [0; 16] || *fence <= 0 {
                 return Ok(None);
@@ -151,6 +153,18 @@ pub fn read_stage_work(
                 .is_none_or(|(scope, _)| scope != job.stable_scope)
             {
                 return Ok(None);
+            }
+            if let Some(task) = task {
+                let Ok(key) = import::preparation_key(generation, id, task) else {
+                    return Ok(None);
+                };
+                let Some(SourceCell::StagePreparation(original)) = selected.source(key)? else {
+                    return Ok(None);
+                };
+                original.require_manifest(&job).map_err(err)?;
+                return Ok((!selected.exhausted).then(|| {
+                    FileRegistryObservation::Preparation(revision, job, original.bytes().to_vec())
+                }));
             }
             Ok((!selected.exhausted)
                 .then_some(FileRegistryObservation::StageImport(Some((revision, job)))))

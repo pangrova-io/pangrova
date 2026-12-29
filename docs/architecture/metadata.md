@@ -1074,6 +1074,20 @@ empty slot cannot resolve a lost release reply. Resolve the original
 operation by its unchanged intent and operation ID. Term records count
 against the execution budget and are checked during snapshot recovery.
 
+A compaction group has a single external-write slot. Its window ID encodes
+the stable table UUID, original run UUID, table epoch, page and group.
+The stage locator carries these coordinates together with the attempt UUID
+and request digest. The receiver authenticates the Worker and compares
+the locator against the original admitted request before providing access.
+
+For these windows, MetaServer checks the registered Coordinator, run holder,
+table epoch and expiry in the same commit as Open, Reserve and Dispatch.
+Dispatch additionally checks the exact Worker process and endpoint.
+A takeover blocks new effects under the old term. The original Open receipt
+can still close an empty window, and a dispatched group still needs its
+original completion or cancellation and drain evidence. An ambiguous
+result must be resolved under the original operation ID.
+
 Each protected publication must check its own authority at commit.
 Existing database writes that lock a relational leadership row still
 require that row in the same transaction.
@@ -1781,6 +1795,26 @@ physical name, table UUID and storage root, creating the private namespace
 if necessary. The first commit must advance that exact metadata version
 inside the same root. A reservation alone does not publish a result. Replaying the same operation
 can confirm that reservation, but cannot make it a generation.
+
+A full refresh task has its own signed approval. It binds the original
+query, principal, authorization revision, reserved generation, source
+snapshot, exact S3 file revision and connector output handle. The current
+reader accepts a single unfiltered Iceberg Parquet file with an identity
+projection. It rejects deletes, transforms and multiple input files.
+The Worker reselects the source and target together through MetaServer.
+After it binds the selected sink, it supplies a local proof to Native
+covering the admission checksum, approval digest, initial metadata digest,
+output binding and source snapshot and scope. The network request cannot
+provide this proof. Ordinary INSERT and READ approvals cannot be used for
+this task.
+
+A refresh keeps the original signed statement for its entire execution.
+The write quality check revalidates that statement against the reserved
+table UUID, initial head, declaration, authorization revision, source heads
+and current table privileges. An incomplete or nonempty quality roster on
+the private seed blocks publication. The native CAS must bind the elected
+commit fingerprint to the original journal entries. Ordinary writes still
+require their own signed quality statement.
 
 The native commit checks the original authorization and source cut again.
 Its single apply batch includes the guarded table compare-and-set, the

@@ -1178,9 +1178,79 @@ const proto::ObjectStoreExecutionBinding* qualifiedIcebergEqualityRead(
   return &local;
 }
 
+// Worker-local only. Meta selected the source and the initial output head together.
+// Keep this purpose distinct from ordinary reads, literal writes and exports.
+bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string_view admission) {
+  const auto& bindings = request.worker_local_storage_bindings();
+  if (std::none_of(bindings.begin(), bindings.end(),
+          [](const auto& binding) { return binding.has_qualified_materialization_read(); })) {
+    return false;
+  }
+  const auto& attempt = request.attempt();
+  const auto& grant = request.resource_grant();
+  if (bindings.size() != 1 || request.splits_size() != 1 || admission.size() != 32 ||
+      request.task_kind() != proto::TASK_KIND_WRITE || !request.execution_options().has_write() ||
+      attempt.query_or_job_id().empty() || attempt.stage_id() != 0 || attempt.partition_id() != 0 ||
+      request.has_worker_local_copy_input() || request.has_copy_source_staging_command_sha256() ||
+      request.has_worker_local_generated_input_witness_read() || request.has_worker_local_retained_file() ||
+      !request.exchange_inputs().empty() || !request.operator_bindings().empty() ||
+      request.has_cdc_ingest() || request.has_compaction_stage() || !request.source_manifest_sha256().empty() ||
+      grant.object_store_read_bytes() == 0 || grant.object_store_write_bytes() == 0) {
+    throw std::invalid_argument("Materialization requires one original submitted read and write");
+  }
+
+  const auto& local = bindings.Get(0);
+  const auto& marker = local.qualified_materialization_read();
+  const auto& split = request.splits(0);
+  const auto& file = split.file_detail();
+  const auto& revision = split.exact_source_revision();
+  std::vector<const google::protobuf::FieldDescriptor*> fields;
+  local.GetReflection()->ListFields(local, &fields);
+  if (!local.GetReflection()->GetUnknownFields(local).empty() ||
+      !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+      std::any_of(fields.begin(), fields.end(), [](const auto* field) {
+        return field->number() > proto::ObjectStoreExecutionBinding::kS3FieldNumber &&
+            field->number() != proto::ObjectStoreExecutionBinding::kQualifiedMaterializationReadFieldNumber;
+      }) ||
+      !local.has_s3() || local.tenant_id() != request.security().tenant_id() ||
+      local.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
+      !split.has_iceberg_exact_table_root() || split.has_external_iceberg_read() ||
+      revision.provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 ||
+      file.file_format() != proto::FILE_FORMAT_PARQUET || !file.index_eval_hints().empty() ||
+      !split.partition_values().empty() || file.has_split_constraint() ||
+      file.read_unit_case() != proto::FileSplitDetail::READ_UNIT_NOT_SET ||
+      file.iceberg().read_mode() != proto::ICEBERG_READ_MODE_SNAPSHOT || !file.iceberg().delete_files().empty() ||
+      marker.source_snapshot_id() <= 0 || marker.source_snapshot_id() != file.iceberg().snapshot_id() ||
+      marker.source_scope_sha256().size() != 32 || marker.source_scope_sha256() != revision.scope_sha256()) {
+    throw std::invalid_argument("Materialization source differs from its original S3 member");
+  }
+
+  const auto& write = request.execution_options().write();
+  const auto& output = write.output_binding().connector();
+  const auto& query = attempt.query_or_job_id();
+  const auto target = split.catalog().catalog_name() + ".__pangrova_materializations.__pg_mat_" +
+      hex(sha256(query.data(), query.size())).substr(0, 32);
+  const auto binding = write.output_binding().SerializeAsString();
+  const auto validDigest = [](const auto& bytes) {
+    return bytes.size() == 32 && bytes.find_first_not_of('\0') != std::string::npos;
+  };
+  if (write.write_mode() != "INSERT" || write.target_table() != target ||
+      write.file_format() != proto::FILE_FORMAT_PARQUET || !write.partition_spec().empty() ||
+      output.catalog().connector_provider() != "iceberg" ||
+      output.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
+      output.output_handle().type_url() != "pangrova.io/connector/iceberg/output-handle" ||
+      output.output_handle().write_column_names().empty() ||
+      !validDigest(marker.approval_sha256()) || !validDigest(marker.target_metadata_sha256()) ||
+      !constantTimeEqual(marker.task_sha256(), std::string(admission)) ||
+      !constantTimeEqual(marker.output_binding_sha256(), sha256(binding.data(), binding.size()))) {
+    throw std::invalid_argument("Materialization differs from the admitted private sink");
+  }
+  return true;
+}
+
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request,
     std::string_view originalAdmissionDigest, bool paimonOssLogicalRead, bool icebergEqualityRead,
-    bool managedOssParquetRead) {
+    bool managedOssParquetRead, bool materializationRead) {
   // Fixed-PK MOR and MOW are logical READs, not retained physical export/compute qualification.
   if ((pangrova::split::hasPaimonExactMembers(split) || pangrova::split::hasPaimonExactDeletionVector(split)
           || pangrova::split::requiresPaimonExactMorReader(split)
@@ -1191,7 +1261,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
   // The ordinary DWIO path opens current keys and caches by path. It cannot
   // honor an exact provider revision, even if the file length still matches.
   if (pangrova::split::requiresExactSourceReader(split) &&
-      ((request.task_kind() != proto::TASK_KIND_READ && !retainedExportStage(request) &&
+      ((request.task_kind() != proto::TASK_KIND_READ && !materializationRead && !retainedExportStage(request) &&
         !(managedOssParquetRead && request.task_kind() == proto::TASK_KIND_BACKGROUND_BUILD)) ||
        !(split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) ||
        (split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 &&
@@ -3619,6 +3689,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
   config.substrait_plan.assign(
       request.substrait_plan().begin(), request.substrait_plan().end());
 
+  const bool materializationRead = qualifiedMaterializationRead(request, originalAdmissionDigest);
   const bool managedOssParquetRead = qualifiedManagedOssParquetRead(request, originalAdmissionDigest);
   requireRetainedExportReadBudget(request, managedOssParquetRead);
   for (const auto& local : request.worker_local_storage_bindings()) {
@@ -3655,7 +3726,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
       acceptedPaimonMetadataBytes += bytes;
     }
     auto parsed = parseSplit(split, request, originalAdmissionDigest, paimonOssLogicalRead,
-        icebergEqualityStorage != nullptr, managedOssParquetRead);
+        icebergEqualityStorage != nullptr, managedOssParquetRead, materializationRead);
     const auto& detail = split.file_detail();
     if (detail.system_table().kind() == proto::SystemTableSplitDetail::PAIMON_ACCEPTED_FILES) {
       const auto [entry, added] = paimonManifestVersions.emplace(split.source_id(), split.source_snapshot());

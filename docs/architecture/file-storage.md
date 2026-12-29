@@ -518,6 +518,20 @@ time only after all requested paths match. The request and discovery
 prefix share the 64 KiB source record limit. A capacity refusal leaves the
 previous prefix intact and cannot authorize a copy.
 
+The private preparation dispatcher journals its original task through the
+Stage authority before requesting a single-use ticket. In one conditional
+commit Meta checks the current parent fence, sealed manifest, selected
+source, Worker process identity, lease, HTTP and TLS endpoints, destination
+and preparation limits. It reconstructs the Worker request and compares
+its digest with the original admission seal. The journal holds neither
+a ticket nor file bytes.
+
+A recovering parent must pass current authorization to read the original
+by import and task ID. It uses that exact event and endpoint for drain.
+An unresolved write allows a lookup of the same operation only. Reading
+an original grants no right to send another HTTP request. The publication
+authority still controls ticket issuance, I/O join and release.
+
 Cancellation alone cannot establish physical drain. An unsealed job can
 record an abort under its parent fence before dispatch. After sealing,
 the installed publication authority must supply the physical copy, child

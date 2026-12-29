@@ -112,7 +112,7 @@ final class MetaStageImportSubmission {
                 : StageSourceSelectionMode.DISCOVER_CURRENT, sources);
     }
 
-    private static void text(DataOutputStream out, String... values) throws IOException {
+    static void text(DataOutputStream out, String... values) throws IOException {
         for (var value : values) {
             if (value.length() > MAX_TEXT_BYTES
                     || !StandardCharsets.UTF_8.newEncoder().canEncode(value)) throw invalid();
@@ -123,7 +123,7 @@ final class MetaStageImportSubmission {
         }
     }
 
-    private static String text(DataInputStream in) throws IOException {
+    static String text(DataInputStream in) throws IOException {
         int size = in.readUnsignedShort();
         if (size > MAX_TEXT_BYTES) throw invalid();
         byte[] bytes = new byte[size];
@@ -131,13 +131,13 @@ final class MetaStageImportSubmission {
         return new String(bytes, StandardCharsets.UTF_8);
     }
 
-    private static void id(DataOutputStream out, UUID value) throws IOException {
+    static void id(DataOutputStream out, UUID value) throws IOException {
         if (value.equals(new UUID(0, 0))) throw invalid();
         out.writeLong(value.getMostSignificantBits());
         out.writeLong(value.getLeastSignificantBits());
     }
 
-    private static UUID id(DataInputStream in) throws IOException {
+    static UUID id(DataInputStream in) throws IOException {
         return new UUID(in.readLong(), in.readLong());
     }
 

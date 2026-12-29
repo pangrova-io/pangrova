@@ -26,6 +26,10 @@ public interface TaskAdmissionAuthority {
     }
 
     /** Only this separate authority may select an approved managed Iceberg INSERT. */
+    interface Materialization extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyMaterialization(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
     interface IcebergWrite extends TaskAdmissionAuthority {
         TaskAdmissionProof verifyIcebergWrite(TaskAdmissionSealRequest seal, ByteString approval);
     }

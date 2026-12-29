@@ -12,6 +12,7 @@ pub(super) enum Issued {
     Embedding(u64),
     Iceberg(u64),
     ExternalLance(u64),
+    Materialization(u64),
     Insert(u64),
     Paimon(u64),
     Quality(u64, meta_protocol::task::window::QualityReadStage),
@@ -23,6 +24,9 @@ impl Issued {
         }
         if approval.paimon.is_some() {
             return Self::Paimon(revision);
+        }
+        if approval.materialization.is_some() {
+            return Self::Materialization(revision);
         }
         if approval.insert.is_some() {
             return Self::Insert(revision);
@@ -43,6 +47,7 @@ impl Issued {
             Self::Embedding(r) => (r, b"embedding-output/v1"),
             Self::TableFree(r) => (r, b"table-free-output/v1"),
             Self::Paimon(r) => (r, b"paimon-insert-output/v1"),
+            Self::Materialization(r) => (r, b"materialization-output/v1"),
             Self::Insert(r) => (r, b"iceberg-insert-output/v1"),
             Self::ExternalLance(r) => (r, b"external-lance-read-output/v1"),
             Self::Iceberg(r) => (r, b"iceberg-read-output/v1"),
@@ -92,7 +97,10 @@ pub(super) fn select(
     now: InstantValue,
 ) -> io::Result<Option<Dispatch>> {
     let (worker_sha256, endpoint) = participant;
-    let sink = if matches!(issued, Issued::Insert(_) | Issued::Paimon(_)) {
+    let sink = if matches!(
+        issued,
+        Issued::Insert(_) | Issued::Paimon(_) | Issued::Materialization(_)
+    ) {
         TaskWindowSinkContract::ExternalWrites
     } else {
         TaskWindowSinkContract::PureIdempotent

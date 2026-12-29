@@ -64,6 +64,25 @@ pub(super) fn authorized(
         return Ok(None);
     }
     let expires = expires_at.min(actual.valid_through);
+    if let Some(task) = &approval.materialization {
+        if !input.admits(&actual) {
+            return Ok(None);
+        }
+        let Some((until, head)) = crate::source::apply::refresh::task_authority(
+            selected,
+            parent,
+            approval.acceptance_sha256,
+            task,
+            input,
+            route,
+            now,
+            provider,
+        )?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some((expires.min(until), Some(head))));
+    }
     if !insert {
         return Ok(input.admits(&actual).then_some((expires, None)));
     }

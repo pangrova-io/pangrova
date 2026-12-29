@@ -74,6 +74,8 @@ message ReadWorkerExecutionAuthorityRequest {
   bytes external_lance_read_approval = 19;
   // Includes the immutable model digest and the original SQL admission.
   bytes embedding_approval = 20;
+  // Mutually exclusive authorization for a source-bound materialization refresh.
+  bytes materialization_approval = 21;
 }
 
 // Canonical reference to the selected metadata object. Only a Worker admitted
@@ -109,6 +111,7 @@ message WorkerExecutionAuthorityObservation {
   IcebergWriteHead iceberg_write_head = 20;
   bytes embedding_approval_sha256 = 22;
   bytes paimon_write_approval_sha256 = 23;
+  bytes materialization_approval_sha256 = 24;
 }
 
 message ReadWorkerExecutionAuthorityResponse {

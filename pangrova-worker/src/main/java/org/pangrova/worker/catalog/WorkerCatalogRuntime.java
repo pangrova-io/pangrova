@@ -24,6 +24,9 @@ import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.SerializedConnectorOutputHandle;
 import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.catalog.MaterializationTaskContract;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.v2.QualifiedMaterializationRead;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
@@ -494,6 +497,20 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     @Override
     public void bindManagedInsert(String taskId, TaskRequest request, Head head) {
+        if (MaterializationTaskContract.isPrivateOutput(request)) {
+            throw new SecurityException("A private refresh cannot borrow an ordinary INSERT");
+        }
+        bindManagedSink(taskId, request, head, Optional.empty());
+    }
+
+    @Override
+    public void bindMaterialization(String taskId, SubmitTaskRequest submission, Head head) {
+        var marker = MaterializationReadBinding.create(submission, head);
+        bindManagedSink(taskId, submission.taskRequest(), head, Optional.of(marker));
+    }
+
+    private void bindManagedSink(String taskId, TaskRequest request, Head head,
+            Optional<QualifiedMaterializationRead> materialization) {
         var output = request.getExecutionOptions().getWrite().getOutputBinding().getConnector();
         var catalog = output.getCatalog();
         var tenant = request.getSecurity().getTenantId();
@@ -554,7 +571,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             var sink = factory.bindManagedInsert(deployment.resolved(), metadata, session,
                     handle, request.getDeadlineEpochMs());
             try {
-                publish(taskId, new CatalogResources(sink, session, handle, columns),
+                publish(taskId, new CatalogResources(sink, session, handle, columns, materialization),
                         () -> org.pangrova.common.lifecycle.ResourceCloser.closeAll(null, sink::close, lease::close));
             } catch (RuntimeException | Error failure) {
                 org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, sink);

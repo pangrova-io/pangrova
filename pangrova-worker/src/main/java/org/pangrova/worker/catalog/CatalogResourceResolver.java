@@ -8,6 +8,8 @@ import org.pangrova.connector.api.data.RealtimeCdcEventStage;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.v2.QualifiedMaterializationRead;
 import org.pangrova.protocol.v2.TaskRequest;
 import java.util.List;
 import java.util.Optional;
@@ -45,6 +47,11 @@ public interface CatalogResourceResolver {
         throw new UnsupportedOperationException("Managed INSERT is not installed");
     }
 
+    /** The original approval and its independently selected output must stay on one task. */
+    default void bindMaterialization(String taskId, SubmitTaskRequest submission, Head head) {
+        throw new UnsupportedOperationException("Managed materialization is not installed");
+    }
+
     /** An approved first append may only bind through the registered private Paimon SDK role. */
     default void bindPaimonInsert(String taskId, TaskRequest request, PaimonWriteTaskContract.Target target) {
         throw new UnsupportedOperationException("Initial Paimon INSERT is not installed");
@@ -63,9 +70,16 @@ public interface CatalogResourceResolver {
             ConnectorPageSinkProvider pageSinkProvider,
             ConnectorSession session,
             ConnectorOutputTableHandle outputHandle,
-            List<String> writeColumnNames) {
+            List<String> writeColumnNames,
+            Optional<QualifiedMaterializationRead> materialization) {
+
+        public CatalogResources(ConnectorPageSinkProvider pageSinkProvider, ConnectorSession session,
+                ConnectorOutputTableHandle outputHandle, List<String> writeColumnNames) {
+            this(pageSinkProvider, session, outputHandle, writeColumnNames, Optional.empty());
+        }
 
         public CatalogResources {
+            java.util.Objects.requireNonNull(materialization, "materialization");
             if (pageSinkProvider == null) {
                 throw new NullPointerException("pageSinkProvider must not be null");
             }

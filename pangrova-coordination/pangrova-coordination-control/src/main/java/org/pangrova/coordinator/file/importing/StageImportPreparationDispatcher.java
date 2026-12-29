@@ -36,7 +36,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -44,7 +43,17 @@ import java.util.function.Supplier;
 public final class StageImportPreparationDispatcher implements StageImportJobService.Preparation {
     private static final java.time.Duration PREPARATION_DEADLINE = java.time.Duration.ofMinutes(10);
     private final StageImportStore imports;
-    private final Consumer<List<TaskStateEvent>> persistIssuances;
+    private final PreparationJournal journal;
+
+    /** Persist the original before issuing a private capability. Read it under the recovering parent. */
+    public interface PreparationJournal {
+        void reserve(StageImportManifest manifest, StageImportManifest.Source source, StageImportAccess.Attempt attempt,
+                TaskStateEvent event, int copyTlsPort, UserIdentity actor, ExecutionAnchor anchor);
+
+        StageImportAccess.PredecessorIssuance predecessor(StageImportManifest manifest,
+                StageImportAccess.Attempt attempt, UserIdentity actor, ExecutionAnchor anchor);
+    }
+
     private final Supplier<List<WorkerInfo>> activeWorkers;
     private final ManagedFilePreparationTransport dispatcher;
     private final LongSupplier epoch;
@@ -60,9 +69,34 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
     public StageImportPreparationDispatcher(StageImportStore imports, QueryStateJournal journal,
             WorkerManager workers, ManagedFilePreparationTransport dispatcher, LongSupplier epoch,
             Optional<ExactStagePreparationQualification> exactQualification) {
+        this(imports, workers, dispatcher, epoch, exactQualification, ordinary(imports, journal));
+    }
+
+    private static PreparationJournal ordinary(StageImportStore imports, QueryStateJournal journal) {
+        Objects.requireNonNull(journal);
+        return new PreparationJournal() {
+            @Override
+            public void reserve(StageImportManifest manifest, StageImportManifest.Source source,
+                    StageImportAccess.Attempt attempt, TaskStateEvent event, int copyTlsPort,
+                    UserIdentity actor, ExecutionAnchor anchor) {
+                journal.appendTaskIssuancesSync(List.of(event));
+            }
+
+            @Override
+            public StageImportAccess.PredecessorIssuance predecessor(StageImportManifest manifest,
+                    StageImportAccess.Attempt attempt, UserIdentity actor, ExecutionAnchor anchor) {
+                return imports.predecessorIssuance(manifest.importId(), manifest.sha256(), attempt, actor, anchor);
+            }
+        };
+    }
+
+    /** Private preparation uses its own durable original and the existing Worker transport. */
+    public StageImportPreparationDispatcher(StageImportStore imports, WorkerManager workers,
+            ManagedFilePreparationTransport dispatcher, LongSupplier epoch,
+            Optional<ExactStagePreparationQualification> exactQualification, PreparationJournal journal) {
         this.exactQualification = Objects.requireNonNull(exactQualification);
         this.imports = Objects.requireNonNull(imports);
-        this.persistIssuances = Objects.requireNonNull(journal)::appendTaskIssuancesSync;
+        this.journal = Objects.requireNonNull(journal);
         this.activeWorkers = Objects.requireNonNull(workers)::getActiveWorkers;
         this.dispatcher = Objects.requireNonNull(dispatcher);
         this.epoch = Objects.requireNonNull(epoch);
@@ -82,7 +116,7 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
             boolean includeCleanup) {
         for (var attempt : imports.openAttempts(manifest.importId(), manifest.sha256(), actor, anchor)) {
             if (!includeCleanup && attempt.cleanupOnly()) continue;
-            var original = imports.predecessorIssuance(manifest.importId(), manifest.sha256(), attempt, actor, anchor);
+            var original = journal.predecessor(manifest, attempt, actor, anchor);
             if (!attempt.equals(original.attempt())) throw new IllegalStateException("Stage predecessor changed");
             var issued = issuance(original);
             var drain = dispatcher.recoverTaskDrain(issued).join();
@@ -152,8 +186,8 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
                 manifest.executionId(), taskId, target.workerId(), "SCHEDULED", 0, 0,
                 new TaskIssuance(target.host(), worker.httpPort(), anchor.ownerIncarnation(),
                         anchor.fencingToken(), seal.toByteArray()));
-        // No HTTP admission until both ordinary journal issuance and the private nonce are durably committed.
-        persistIssuances.accept(List.of(event));
+        // No HTTP admission until both original journal issuance and the private nonce are durably committed.
+        journal.reserve(manifest, source, attempt, event, target.copyTaskTlsPort(), actor, anchor);
         var ticket = imports.issue(manifest.importId(), manifest.sha256(), source.sha256(), attempt, actor, anchor);
         var request = new StageImportAccess.Request(manifest.importId(), manifest.sha256(), source.sha256(),
                 attempt, ticket);

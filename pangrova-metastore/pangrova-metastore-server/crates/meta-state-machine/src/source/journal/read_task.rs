@@ -35,6 +35,7 @@ pub struct ReadTaskApproval {
     pub iceberg: Option<Box<meta_protocol::managed::iceberg::IcebergTaskSelection>>,
     pub paimon: Option<Box<meta_protocol::source::paimon::PaimonAppendTarget>>,
     /// Digest of the exact output binding and of the original INSERT authorization.
+    pub materialization: Option<meta_protocol::source::materialization::TaskSelection>,
     pub insert: Option<[[u8; 32]; 2]>,
     pub quality: Option<meta_protocol::managed::iceberg::QualityTaskApproval>,
 }
@@ -64,6 +65,16 @@ impl ReadTaskApproval {
                     || self.embedding.is_some())
         {
             return false;
+        }
+        if let Some(m) = &self.materialization {
+            if self.iceberg.is_none()
+                || self.quality.is_some()
+                || self.insert.is_some()
+                || m.table_uuid == [0; 16]
+                || [m.output, m.reservation, m.authorization].contains(&[0; 32])
+            {
+                return false;
+            }
         }
         if let Some(digests) = self.insert {
             if self.iceberg.is_none() || self.quality.is_some() || digests.contains(&[0; 32]) {
@@ -446,7 +457,9 @@ pub fn read_accepted_task_authority(
         expires_at = expires_at.min(until);
         write_head = head;
     }
-    if write_head.is_some() != approval.insert.is_some() || expires_at <= now {
+    if write_head.is_some() != (approval.insert.is_some() || approval.materialization.is_some())
+        || expires_at <= now
+    {
         return Ok(None);
     }
     Ok(Some(SelectedWorkerExecutionProof {

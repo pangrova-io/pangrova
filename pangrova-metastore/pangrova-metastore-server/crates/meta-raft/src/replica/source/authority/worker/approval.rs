@@ -22,6 +22,12 @@ impl SignedReadTaskApproval {
 
     const QUALITY: &[u8] = b"\xffQUA";
 
+    const MATERIALIZATION: &[u8] = b"\xffMAT";
+
+    pub fn is_materialization(&self) -> bool {
+        self.raw.starts_with(Self::MATERIALIZATION)
+    }
+
     const INSERT: &[u8] = b"\xffIWR";
 
     const EXTERNAL_LANCE: &[u8] = b"\xffLXR";
@@ -73,6 +79,7 @@ impl SignedReadTaskApproval {
         } else {
             None
         };
+        let mut materialization = None;
         let mut insert = None;
         let mut external_lance = None;
         let mut paimon = None;
@@ -80,6 +87,16 @@ impl SignedReadTaskApproval {
             input = input.strip_prefix(Self::PAIMON)?;
             paimon = Some(Box::new(paimon_selection(&mut input)?));
             (None, None)
+        } else if self.is_materialization() {
+            input = input.strip_prefix(Self::MATERIALIZATION)?;
+            let source = iceberg_selection(&mut input, false)?;
+            materialization = Some(meta_protocol::source::materialization::TaskSelection {
+                table_uuid: input.split_off(..16)?.try_into().ok()?,
+                reservation: digest(&mut input)?,
+                output: digest(&mut input)?,
+                authorization: digest(&mut input)?,
+            });
+            (Some(Box::new(source)), None)
         } else if self.is_insert() {
             input = input.strip_prefix(Self::INSERT)?;
             let target = iceberg_selection(&mut input, true)?;
@@ -136,6 +153,8 @@ impl SignedReadTaskApproval {
             b"pangrova.embedding-task.v1\0".to_vec()
         } else if paimon.is_some() {
             b"pangrova.paimon-write-task.v2\0".to_vec()
+        } else if materialization.is_some() {
+            b"pangrova.materialization-task.v1\0".to_vec()
         } else if insert.is_some() {
             b"pangrova.iceberg-write-task.v1\0".to_vec()
         } else if quality.is_some() {
@@ -175,6 +194,7 @@ impl SignedReadTaskApproval {
             embedding,
             iceberg,
             paimon,
+            materialization,
             insert,
             quality,
             tenant,

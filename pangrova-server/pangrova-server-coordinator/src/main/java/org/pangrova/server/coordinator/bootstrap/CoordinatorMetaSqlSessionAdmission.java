@@ -161,6 +161,17 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
     }
 
+    static org.pangrova.metastore.client.MaterializationDefinitionClient.Intent requireRefresh(
+            SqlSessionAdmission selection) {
+        var admitted = original(selection);
+        var intent = admitted.materialization.get();
+        if (intent == null || !admitted.binding.owner().equals(intent.owner())
+                || !admitted.binding.acceptanceSha256().equals(intent.acceptanceSha256())) {
+            throw new SecurityException("Missing original materialization selection");
+        }
+        return intent;
+    }
+
     static void attestMaterialization(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
             org.pangrova.metastore.client.MaterializationDefinitionClient.Intent intent,
             Instant expires, MetaCallDeadline workflow) {
@@ -169,6 +180,11 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         }
         attestDdl(selection, client, intent.owner(), intent.scope().tenant(), intent.scope().principal(),
                 intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
+        if (intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh) {
+            var selected = original(selection).materialization;
+            var prior = selected.compareAndExchange(null, intent);
+            if (prior != null && !prior.equals(intent)) throw new SecurityException("Changed refresh admission");
+        }
     }
 
     static void attestStream(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
@@ -211,6 +227,14 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         }
         var scope = gate.scope();
         var current = publicationGuard(original, runtime, scope, expires, workflow);
+        if (original.materialization.get() != null) {
+            // A refresh already owns this query's immutable subject. Revalidate its
+            // original issuer and admission instead of trying to attest a second statement.
+            requireRefresh(selection).requireWriteTarget(gate);
+            verifiedAdmission(selection, runtime.sourceIssuerAuthority(), gate.owner(), scope.tenant(),
+                    scope.principal(), selection.queryId(), expires, workflow, current);
+            return original.request.issuer();
+        }
         attest(selection, runtime.sourceIssuerAuthority(), gate.owner(), scope.tenant(), scope.principal(),
                 selection.queryId(), gate.statementSha256(), expires, workflow, current);
         return original.request.issuer();
@@ -276,6 +300,21 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
     private static String attest(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
             SourceCatalogIntentCodec.DdlOwner owner, String tenant, String principal, String queryId,
             String statement, Instant expires, MetaCallDeadline workflow, Foreground guard) {
+        var issuer = original(selection).request.issuer();
+        var selected = verifiedAdmission(selection, client, owner, tenant, principal,
+                queryId, expires, workflow, guard);
+        var subject = client.issueSubject(issuer, selected, guard.verifiedAt(), expires,
+                statement, expires, workflow);
+        if (!(subject instanceof SourceIssuerAuthorityClient.SubjectCommitted committed)) {
+            throw new SecurityException("DDL subject was not attested");
+        }
+        return committed.attestationSha256();
+    }
+
+    private static SourceIssuerAuthorityClient.VerifiedAdmission verifiedAdmission(
+            SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            SourceCatalogIntentCodec.DdlOwner owner, String tenant, String principal, String queryId,
+            Instant expires, MetaCallDeadline workflow, Foreground guard) {
         var original = original(selection);
         var issuer = original.request.issuer();
         if (guard == null || !original.binding.owner().equals(owner)
@@ -294,12 +333,7 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
             throw new SecurityException("DDL requires the live original admission");
         }
         guard.requireCurrent().run();
-        var subject = client.issueSubject(issuer, selected, guard.verifiedAt(), expires,
-                statement, expires, workflow);
-        if (!(subject instanceof SourceIssuerAuthorityClient.SubjectCommitted committed)) {
-            throw new SecurityException("DDL subject was not attested");
-        }
-        return committed.attestationSha256();
+        return selected;
     }
 
     /** The dispatching session must still hold its original foreground proof. */
@@ -310,6 +344,9 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         private final Instant deadline;
         private final String commitment;
 
+        private final java.util.concurrent.atomic.AtomicReference<
+                org.pangrova.metastore.client.MaterializationDefinitionClient.Intent> materialization =
+                new java.util.concurrent.atomic.AtomicReference<>();
         private final InitialQueryEvent binding;
         private final Foreground foreground;
 

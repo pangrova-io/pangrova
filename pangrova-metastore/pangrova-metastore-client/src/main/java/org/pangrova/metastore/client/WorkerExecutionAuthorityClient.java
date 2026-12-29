@@ -134,13 +134,14 @@ public final class WorkerExecutionAuthorityClient {
         boolean external = approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX);
         boolean iceberg = approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX);
         boolean write = approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX);
+        boolean refresh = approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX);
         boolean paimon = approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX);
-        int limit = write || paimon
+        int limit = write || paimon || refresh
                 ? SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES : SubmitTaskRequest.MAX_READ_APPROVAL_BYTES;
         if (approval.size() > limit) throw denied();
         boolean embedding = approval.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX);
         boolean quality = approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX);
-        boolean literal = !(iceberg || quality || write || paimon || external || embedding);
+        boolean literal = !(iceberg || quality || write || paimon || external || embedding || refresh);
         var approvalDigest = approval.isEmpty() ? ByteString.EMPTY
                 : ByteString.copyFrom(Sha256Digests.sha256().digest(approval.toByteArray()));
         if (!localLease.hasFence() || !localLease.hasRegistrationRevision()
@@ -195,6 +196,7 @@ public final class WorkerExecutionAuthorityClient {
                         .setTableFreeApproval(literal ? approval : ByteString.EMPTY)
                         .setExternalLanceReadApproval(external ? approval : ByteString.EMPTY)
                         .setIcebergReadApproval(iceberg ? approval : ByteString.EMPTY)
+                        .setMaterializationApproval(refresh ? approval : ByteString.EMPTY)
                         .setIcebergWriteApproval(write ? approval : ByteString.EMPTY)
                         .setPaimonWriteApproval(paimon ? approval : ByteString.EMPTY)
                         .setEmbeddingApproval(embedding ? approval : ByteString.EMPTY)
@@ -259,6 +261,7 @@ public final class WorkerExecutionAuthorityClient {
                 || !v.getEmbeddingApprovalSha256().equals(embedding ? approvalDigest : ByteString.EMPTY)
                 || !v.getQualityReadApprovalSha256().equals(quality ? approvalDigest : ByteString.EMPTY)
                 || !v.getIcebergReadApprovalSha256().equals(iceberg ? approvalDigest : ByteString.EMPTY)
+                || !v.getMaterializationApprovalSha256().equals(refresh ? approvalDigest : ByteString.EMPTY)
                 || !v.getIcebergWriteApprovalSha256().equals(write ? approvalDigest : ByteString.EMPTY)
                 || !v.getPaimonWriteApprovalSha256().equals(paimon ? approvalDigest : ByteString.EMPTY)
                 || !v.hasOriginalControlEpoch()
@@ -277,9 +280,9 @@ public final class WorkerExecutionAuthorityClient {
                 || expiry.isAfter(startWall.plusSeconds(5))) throw denied();
         workflow.limit(expiry);
         workflow.requireLive();
-        if (write != v.hasIcebergWriteHead()) throw denied();
+        if ((write || refresh) != v.hasIcebergWriteHead()) throw denied();
         IcebergWriteTaskContract.Head head = null;
-        if (write) {
+        if (write || refresh) {
             var selected = v.getIcebergWriteHead();
             try {
                 var ref = ImmutableRootRefCodec.decodeObject(

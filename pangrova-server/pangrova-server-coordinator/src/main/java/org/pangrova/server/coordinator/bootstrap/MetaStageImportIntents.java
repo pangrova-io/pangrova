@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import com.google.protobuf.ByteString;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.exception.FileStorageException;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Head;
@@ -95,6 +96,25 @@ final class MetaStageImportIntents implements StageImportIntents {
         if (changed instanceof Refused<Long> refused) throw refusal(refused.reason());
     }
 
+    void reserve(Request row, ExecutionAnchor anchor, ByteString preparation) {
+        var owner = owner(row.job().submission().importId(), anchor);
+        var changed = MetaFileRegistryCall.invoke(runtime, "reserve Stage preparation",
+                (client, actor, deadline, workflow) -> client.stageImports().reserve(
+                        actor, owner, row.stored(), preparation, deadline, workflow));
+        if (changed instanceof Refused<Long> refused) throw refusal(refused.reason());
+    }
+
+    ByteString preparation(Request row, ExecutionAnchor anchor, String taskId) {
+        var id = row.job().submission().importId();
+        var owner = owner(id, anchor);
+        var result = MetaFileRegistryCall.invoke(runtime, "read original Stage preparation",
+                (client, actor, deadline, workflow) -> client.stageImports().preparation(
+                        id, actor, owner, row.stored(), taskId, deadline, workflow));
+        if (result instanceof Rejected<ByteString> rejected) throw refusal(rejected.reason());
+        if (!(result instanceof Found<ByteString> found)) throw denied();
+        return found.value();
+    }
+
     Page pending(boolean exact, long after, int limit) {
         var selected = MetaFileRegistryCall.invoke(runtime, "select Stage imports",
                 (client, actor, deadline, workflow) -> client.stageImports().runnable(
@@ -121,7 +141,7 @@ final class MetaStageImportIntents implements StageImportIntents {
         return new Job(original, List.of(), Optional.empty(), cancelled, false, Optional.empty());
     }
 
-    private static void requireActor(UserIdentity actor, String tenant, String principal) {
+    static void requireActor(UserIdentity actor, String tenant, String principal) {
         if (!actor.groups().isEmpty() || !tenant.equals(actor.attributes().get("tenant_id"))
                 || !actor.principal().equals(principal)) throw denied();
     }

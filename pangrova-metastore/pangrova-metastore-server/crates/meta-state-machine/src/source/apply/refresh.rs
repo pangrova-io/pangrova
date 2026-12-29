@@ -141,6 +141,101 @@ fn active(
     Ok(row)
 }
 
+/// A private refresh already has its sole immutable attestation. No second subject
+/// may replace it. A write still needs the current table ACL and a complete empty
+/// quality roster. The native CAS binds the eventual fingerprint to both originals.
+pub(in crate::source) fn writer_deadline(
+    selected: &mut Selected<'_, '_>,
+    query: &meta_protocol::source::quality::WriteQualityQuery,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<InstantValue>> {
+    let key = refresh_key(selected.generation, &query.owner.execution_id).map_err(err)?;
+    let Some((revision, Cell::Refresh(refresh))) = selected.table_cell(key)? else {
+        return Ok(None);
+    };
+    if !refresh.owns_write_target(query) {
+        return Ok(None);
+    }
+    current_seed(selected, &refresh, revision, route, now, provider)
+}
+
+fn current_seed(
+    selected: &mut Selected<'_, '_>,
+    refresh: &Refresh,
+    revision: u64,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<InstantValue>> {
+    let Some(auth) = authorize(selected, refresh, route, now, provider)? else {
+        return Ok(None);
+    };
+    let Some(expires) = auth.expires_at else {
+        return Ok(None);
+    };
+    match active(selected, refresh, now) {
+        Ok(_) => {}
+        Err(PlanError::Storage(error)) => return Err(error),
+        Err(_) => return Ok(None),
+    }
+    let key = refresh.prepared_key(selected.generation).map_err(err)?;
+    if !matches!(selected.table_cell::<SourceCell>(key)?,Some((at,SourceCell::ManagedIcebergTable(row)))
+            if at==revision && row==refresh.prepared)
+        || selected.exhausted
+    {
+        return Ok(None);
+    }
+    Ok(Some(expires))
+}
+
+/// Recheck the physical output and the single admitted source in the same applied view
+/// as the Worker lease and accepted execution. This never grants an ordinary table read.
+pub(in crate::source) fn task_authority(
+    selected: &mut Selected<'_, '_>,
+    owner: &meta_protocol::source::publication::DdlExecutionOwner,
+    acceptance: [u8; 32],
+    selection: &meta_protocol::source::materialization::TaskSelection,
+    input: &meta_protocol::managed::iceberg::IcebergTaskSelection,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<(InstantValue, Box<crate::source::worker::IcebergWriteHead>)>> {
+    let key = refresh_key(selected.generation, &owner.execution_id).map_err(err)?;
+    let Some((revision, Cell::Refresh(refresh))) = selected.table_cell(key)? else {
+        return Ok(None);
+    };
+    let req = &refresh.request;
+    let [source] = req.identity.sources.as_slice() else {
+        return Ok(None);
+    };
+    if req.owner != *owner
+        || req.acceptance != acceptance
+        || req.revision != input.authorization_revision
+        || refresh.operation_id().map_err(err)? != selection.reservation
+        || refresh.prepared.table_uuid != selection.table_uuid
+        || source.table_uuid != input.table_uuid
+        || source.catalog != input.catalog
+        || source.catalog_incarnation != input.catalog_incarnation
+        || source.schema != input.schema
+        || source.table != input.table
+        || refresh.source_heads.as_slice() != [input.snapshot.head_revision]
+    {
+        return Ok(None);
+    }
+    let Some(expires) = current_seed(selected, &refresh, revision, route, now, provider)? else {
+        return Ok(None);
+    };
+    let head = crate::source::worker::IcebergWriteHead {
+        canonical_metadata_ref: refresh.metadata_reference().map_err(err)?,
+        table_location: refresh.prepared.location.clone(),
+        metadata_location: refresh.prepared.metadata_location.clone(),
+        format_version: refresh.prepared.format_version,
+    };
+    Ok(Some((expires, Box::new(head))))
+}
+
 /// Stage the SDK's first metadata version, never an ordinary DDL target. The enclosing
 /// transition owns the SQL admission, name, physical UUID, storage root and original receipt.
 fn prepare(
@@ -303,6 +398,8 @@ impl Commit<'_> {
         let id = &refresh.request.identity;
         let permit = self.permit;
         permit.stream.is_none()
+            && permit.generated.is_none()
+            && permit.proof.is_none()
             && permit.owner == refresh.request.owner
             && permit.acceptance_sha256 == refresh.request.acceptance
             && permit.authorization_revision == refresh.request.revision
@@ -437,6 +534,7 @@ mod tests {
         use meta_storage::{AtomicBatch, CommitOutcome, Family};
         let (root, db, bounds) = source_test_db("materialization-candidate");
         let table = |name: &str, uuid: u8, location: &str| ManagedIcebergTable {
+            generated: None,
             tenant: "tenant".into(),
             catalog: "lake".into(),
             catalog_incarnation: "lake-1".into(),
@@ -450,7 +548,6 @@ mod tests {
             format_version: 2,
             head_revision: 1,
             column_tags: Default::default(),
-            generated: None,
         };
         let plan = |row: &ManagedIcebergTable, revision| {
             let view = db.read_view().unwrap();

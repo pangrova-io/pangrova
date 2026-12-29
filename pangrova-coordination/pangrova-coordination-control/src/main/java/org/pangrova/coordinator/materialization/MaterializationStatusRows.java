@@ -5,6 +5,13 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.time.Instant;
+import java.util.Optional;
+import org.pangrova.materialization.api.domain.GenerationId;
+import org.pangrova.materialization.api.domain.MaterializationObject;
+import org.pangrova.materialization.api.domain.PhysicalTableRef;
+import org.pangrova.materialization.api.domain.Schedule;
+import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.enums.RefreshMode;
 import org.pangrova.materialization.api.port.MaterializationStatus;
 import org.pangrova.query.api.enums.StatementCategory;
@@ -45,6 +52,25 @@ final class MaterializationStatusRows {
 
     static StatementResult result(String nameColumn, List<MaterializationStatus> statuses, StatementCategory category,
             MaterializationSourceFreshness freshness) {
+        return render(nameColumn, statuses.stream().map(View::of).toList(), category, freshness);
+    }
+
+    record Publication(GenerationId generation, long definitionRevision, RefreshKind kind,
+            PhysicalTableRef table, Instant publishedAt) {}
+
+    record View(MaterializationObject object, Schedule schedule,
+            Optional<MaterializationStatus.ActiveRefresh> activeRefresh,
+            boolean activeRefreshMatchesCurrentRevision, Optional<Publication> published, boolean readablePublication) {
+        static View of(MaterializationStatus row) {
+            var head = row.published().map(value -> new Publication(value.generation(), value.definitionRevision(),
+                    value.kind(), value.table(), value.publishedAt()));
+            return new View(row.object(), row.schedule(), row.activeRefresh(),
+                    row.activeRefreshMatchesCurrentRevision(), head, row.readablePublication());
+        }
+    }
+
+    static StatementResult render(String nameColumn, List<View> statuses, StatementCategory category,
+            MaterializationSourceFreshness freshness) {
         if (freshness.state() != MaterializationSourceFreshnessState.NOT_OBSERVED && statuses.size() != 1) {
             throw new IllegalArgumentException("Source observation belongs to one explicit materialization");
         }
@@ -59,7 +85,7 @@ final class MaterializationStatusRows {
                 columns, null, category, types);
     }
 
-    private static TypedRow row(String nameColumn, MaterializationStatus status,
+    private static TypedRow row(String nameColumn, View status,
             MaterializationSourceFreshness freshness) {
         var object = status.object();
         var schedule = status.schedule();

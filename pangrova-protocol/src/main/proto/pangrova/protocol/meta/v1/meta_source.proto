@@ -1211,6 +1211,8 @@ message StageImportObservation {
   StageImportHead rejected = 6;
   AnchorInstant sealed_at = 7;
   bool aborted = 8;
+  // Only returned to the fenced parent requesting a specific preparation.
+  bytes original_preparation = 9;
 }
 
 message StageImportHead {
@@ -1258,6 +1260,7 @@ message StageImportOwned {
   string owner_id = 2;
   string owner_incarnation = 3;
   int64 fence = 4;
+  optional string preparation_task_id = 5;
 }
 
 message StageImportQueue {

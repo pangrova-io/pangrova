@@ -15,6 +15,9 @@ import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.metastore.client.task.ExternalWriteReservation;
 import org.pangrova.metastore.client.task.TaskWindowChecks;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.WorkerTerminalTaskReports;
+import org.pangrova.protocol.v2.CdcEventTimeReport;
+import org.pangrova.protocol.v2.CdcRangeEventTime;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.meta.v1.AnchorInstant;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
@@ -141,6 +144,46 @@ final class TaskWindowRecoveryTest {
                 .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[32]));
         var raw = DataSplitProtoCodec.buildFileSplit(input).toBuilder().setCatalog(catalog).build();
         return ExactSourceReadContract.attachIceberg(raw, original, "s3://bucket/private");
+    }
+
+    @Test
+    void eventWindowBindsOneExternalRequestAndItsWorkerOnlyDrain() throws Exception {
+        try (var f = new Fixture()) {
+            var deadline = now().plusSeconds(5);
+            var request = RealtimeEventWindowFixture.request(originalSeal(deadline));
+            var seal = CanonicalTaskAdmissionSeals.create(request);
+            var source = ReadTaskWindow.Source.realtimeEvent(request);
+            var roster = object("roster", seal.getSerializedSize());
+            var hash = Sha256Digests.sha256Hex(seal.toByteArray());
+            var expiry = Instant.ofEpochMilli(seal.getDeadlineEpochMs());
+            var window = f.recovery.readOutput(source, seal, roster, hash, expiry);
+            var reservation = window.reserve(OP, deadline).original();
+            assertEquals(ByteString.copyFromUtf8("realtime-event/v1/").concat(
+                    ProtocolChecksums.sha256(seal.toByteArray()).getDigest()), reservation.getWindowId());
+            assertEquals(TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES,
+                    reservation.getReserve().getSink());
+            var changed = request.toBuilder().setDeadlineEpochMs(request.getDeadlineEpochMs() + 1).build();
+            assertThrows(IllegalArgumentException.class, () -> f.recovery.readOutput(
+                    ReadTaskWindow.Source.realtimeEvent(changed), seal, roster, hash, expiry));
+            var evidence = CdcEventTimeReport.newBuilder().setSourceProvider("kafka")
+                    .setSourceIncarnation("source-incarnation").setFormatId("canal-json")
+                    .addRanges(CdcRangeEventTime.newBuilder().setRange(request.getCdcIngest().getRanges(0))).build();
+            var report = TaskReport.parseFrom(WorkerTerminalTaskReports.workerExecuted(request, evidence));
+            window.validateTerminal(seal, report);
+            assertThrows(IllegalArgumentException.class, () -> output(f, seal).validateTerminal(seal, report));
+            assertThrows(IllegalArgumentException.class, () -> window.validateTerminal(seal, finished(seal)));
+            assertThrows(IllegalArgumentException.class, () -> window.validateTerminal(seal, report.toBuilder()
+                    .setCdcEventTime(evidence.toBuilder().setSourceIncarnation("replacement")).build()));
+            assertThrows(IllegalArgumentException.class, () -> window.validateTerminal(seal, report.toBuilder()
+                    .setOutputManifestChecksum(ProtocolChecksums.sha256(new byte[]{1})).build()));
+            var error = ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_INTERNAL)
+                    .setCode("FAILED").setFailedComponent("worker").setMessage("Failed to read offsets").build();
+            var failure = TaskReport.parseFrom(WorkerTerminalTaskReports.workerExecutedFailure(
+                    request, TaskState.TASK_STATE_FAILED, error));
+            window.validateTerminal(seal, failure);
+            assertThrows(IllegalArgumentException.class, () -> window.complete(OP, deadline, seal, failure,
+                    object("result", failure.getSerializedSize()), Sha256Digests.sha256Hex(failure.toByteArray())));
+        }
     }
 
     @Test

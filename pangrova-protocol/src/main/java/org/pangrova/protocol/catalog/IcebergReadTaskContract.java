@@ -150,7 +150,7 @@ public final class IcebergReadTaskContract {
                 .put(revision(split)).putLong(split.getFileDetail().getIceberg().getSnapshotId()).array());
     }
 
-    private static byte[] revision(DataSplit split) {
+    static byte[] revision(DataSplit split) {
         var exact = ExactSourceReadContract.require(split);
         var file = split.getFileDetail();
         var iceberg = file.getIceberg();
@@ -177,7 +177,7 @@ public final class IcebergReadTaskContract {
         digest.update(bytes);
     }
 
-    private static Plan parse(ByteString bytes) {
+    static Plan parse(ByteString bytes) {
         try {
             return Plan.parseFrom(bytes);
         } catch (InvalidProtocolBufferException invalid) {
@@ -206,7 +206,7 @@ public final class IcebergReadTaskContract {
         requireNamedTable(aggregate.getInput().getRead(), source);
     }
 
-    private static void requireNamedTable(io.substrait.proto.ReadRel read, String source) {
+    static void requireNamedTable(io.substrait.proto.ReadRel read, String source) {
         if (read.getNamedTable().getNamesCount() != 3
                 || !read.hasNamedTable() || read.hasFilter() || read.hasBestEffortFilter()
                 || read.hasProjection() || read.hasAdvancedExtension() || read.getNamedTable().hasAdvancedExtension()

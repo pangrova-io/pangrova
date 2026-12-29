@@ -1137,7 +1137,11 @@ projection from one fresh metadata snapshot. The logical name column is
 `dt_name`, `mv_name`, or `name`, respectively. The kind-specific commands
 show only readable publications; `SHOW MATERIALIZATIONS` also shows objects
 without one. A suspended object remains readable when its previous publication
-is valid.
+is valid. On MetaServer, an authenticated declaration can appear in
+`SHOW MATERIALIZATIONS` before its first publication. A target lag without
+an admitted schedule remains suspended and has no next due time. After
+publication, the status shows the verified generation and the publication
+time. A manual publication does not set the last scheduled success time.
 
 | Group | Fields |
 | --- | --- |

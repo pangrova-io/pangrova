@@ -110,6 +110,13 @@ fn lance(
     )))
 }
 
+fn preparation(intent: &Intent) -> Option<&import::Preparation> {
+    match &intent.change.as_ref()?.action {
+        import::Action::Reserve(task) => Some(task),
+        _ => None,
+    }
+}
+
 fn qualified(
     selected: &mut Selected<'_, '_>,
     intent: &Intent,
@@ -119,6 +126,15 @@ fn qualified(
     let Some(expiry) = (if let Some(owner) = intent.owner() {
         selected
             .ddl_owner(&owner, target, now)?
+            .filter(|owned| match preparation(intent) {
+                Some(task) => {
+                    task.coordinator == owner.owner_id
+                        && task.incarnation == owner.owner_incarnation
+                        && task.fence == owner.fence as u64
+                        && task.epoch == owned.execution_route.authority_epoch
+                }
+                None => true,
+            })
             .map(|owned| owned.member_expires_at.min(owned.anchor.anchor.expires_at))
     } else {
         selected.coordinator_owner_purpose(
@@ -250,7 +266,8 @@ impl Transition<'_> {
         }
         let before = row.map(|(revision, job)| work::Row(revision, job));
         let after = work::Row(applied_revision, job);
-        let Some(changes) = selected.plan_row(before.as_ref(), Some(&after), applied_revision)?
+        let Some(mut changes) =
+            selected.plan_row(before.as_ref(), Some(&after), applied_revision)?
         else {
             return Err(PlanError::Rejected(if selected.exhausted {
                 SourceAuthorityRejection::Capacity
@@ -258,6 +275,16 @@ impl Transition<'_> {
                 SourceAuthorityRejection::Conflict
             }));
         };
+        if let Some(task) = preparation(i) {
+            changes.push(reserve(
+                selected,
+                task,
+                &after.1,
+                &cmd.route,
+                cmd.observed_at,
+                applied_revision,
+            )?);
+        }
         Ok(Mutation {
             changes,
             receipt: SourceAuthorityReceipt {
@@ -270,6 +297,51 @@ impl Transition<'_> {
             entered_now: false,
         })
     }
+}
+
+// The lease, endpoint, parent and immutable source are selected before the
+// same group commit. A prior journal event never authorizes a new HTTP send.
+fn reserve(
+    selected: &mut Selected<'_, '_>,
+    task: &import::Preparation,
+    job: &Job,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    revision: u64,
+) -> Result<Change, PlanError> {
+    let size = task.require_manifest(job).map_err(|_| PlanError::Denied)?;
+    let Some((registry, _)) = selected.active_route(WORKER_REGISTRY_SCOPE)? else {
+        return Err(PlanError::Denied);
+    };
+    if registry.group_id != route.group_id
+        || registry.cluster_incarnation != route.cluster_incarnation
+        || i128::from(task.deadline)
+            <= i128::from(now.epoch_second) * 1000 + i128::from(now.nano / 1_000_000)
+    {
+        return Err(PlanError::Denied);
+    }
+    let Some(member) = selected.registered_worker(&task.identity, now)? else {
+        return Err(PlanError::Denied);
+    };
+    if member.lifecycle != registry::WorkerLifecycle::Ready
+        || member.expires_at <= now
+        || !task.eligible(&job.original, &member.registration, size)
+    {
+        return Err(PlanError::Denied);
+    }
+    let key = task.key(selected.generation).map_err(err)?;
+    if selected.source(key.clone())?.is_some() {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
+    }
+    if selected.exhausted {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+    }
+    Ok(Change::Put(
+        key,
+        SourceCell::StagePreparation(Box::new(task.clone()))
+            .encode(revision)
+            .map_err(err)?,
+    ))
 }
 
 #[cfg(test)]

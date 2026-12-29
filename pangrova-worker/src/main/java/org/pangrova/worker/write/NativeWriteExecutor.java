@@ -204,30 +204,36 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
 
     /** Pre-binds the exact catalog deployment and output handle before Native starts. */
     public void bindTask(String taskId, org.pangrova.protocol.v2.TaskRequest request) {
-        bindTask(taskId, request, null, null, null);
+        bindTask(taskId, request, null, null, null, null);
     }
 
     /** Bind the already selected network submission before allowing any connector PageSink creation. */
     public void bindSubmission(String taskId, SubmitTaskRequest submission, IcebergWriteTaskContract.Head head) {
         var approval = submission.taskApproval();
-        if (approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX) != (head != null)) {
+        boolean materialization = approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX);
+        boolean insert = approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX);
+        if ((insert || materialization) != (head != null)) {
             throw new IllegalArgumentException("Selected Iceberg INSERT requires its own exact metadata");
         }
         var task = submission.taskRequest();
-        bindTask(taskId, task, approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)
-                ? IcebergWriteTaskContract.selected(task, approval) : null, head,
+        var selected = materialization
+                ? org.pangrova.protocol.catalog.MaterializationTaskContract.selected(task, approval)
+                : insert ? IcebergWriteTaskContract.selected(task, approval) : null;
+        bindTask(taskId, task, selected, head,
                 approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
-                        ? PaimonWriteTaskContract.selected(task, approval) : null);
+                        ? PaimonWriteTaskContract.selected(task, approval) : null, materialization ? submission : null);
     }
 
     private void bindTask(String taskId, org.pangrova.protocol.v2.TaskRequest request,
             IcebergWriteTaskContract.Target selected, IcebergWriteTaskContract.Head head,
-            PaimonWriteTaskContract.Target initial) {
+            PaimonWriteTaskContract.Target initial, SubmitTaskRequest materialization) {
         admission.enter(taskId);
         boolean bound = false;
         try {
             if (initial != null) {
                 catalogLookup.bindPaimonInsert(taskId, request, initial);
+            } else if (materialization != null) {
+                catalogLookup.bindMaterialization(taskId, materialization, head);
             } else if (selected == null) {
                 catalogLookup.bindTask(taskId, request);
             } else {

@@ -108,6 +108,7 @@ fn accepted_event_never_authorizes_another_principal_owner_assignment_or_termina
         iceberg: None,
         paimon: None,
         insert: None,
+        materialization: None,
         quality: None,
         tenant: "tenant".into(),
         principal: "reader".into(),
@@ -380,6 +381,26 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
     assert!(!insert(&db.read_view().unwrap()));
     write.sink = TaskWindowSinkContract::PureIdempotent;
     install(&output, &write);
+    assert!(!paimon(&db.read_view().unwrap()));
+    let mat =
+        |view: &ReadView<'_>| check_issued(view, &anchor, 64, window::Issued::Materialization(3));
+    assert!(!mat(&db.read_view().unwrap()));
+    let mut remove = AtomicBatch::new(limits);
+    for key in [
+        task_window_root_key(1, &output.identity).unwrap(),
+        task_window_slot_key(1, &output.identity, 0).unwrap(),
+    ] {
+        remove.delete(Family::State, &key).unwrap();
+    }
+    assert_eq!(db.commit(remove).unwrap(), CommitOutcome::Applied);
+    output.identity.window_id = b"materialization-output/v1".to_vec();
+    write.identity = output.identity.clone();
+    install(&output, &write);
+    assert!(!mat(&db.read_view().unwrap()));
+    write.sink = TaskWindowSinkContract::ExternalWrites;
+    install(&output, &write);
+    assert!(mat(&db.read_view().unwrap()));
+    assert!(!insert(&db.read_view().unwrap()));
     assert!(!paimon(&db.read_view().unwrap()));
     assert!(!check(&db.read_view().unwrap(), &anchor, 64));
     assert!(check(&pinned, &anchor, 64));

@@ -622,6 +622,7 @@ pub enum SourceCell {
     StreamCheckpoint(Box<crate::source::stream::checkpoint::Enrollment>),
     Stream(Box<crate::source::stream::Cell>),
     StageImport(Box<crate::source::file::import::Job>),
+    StagePreparation(Box<crate::source::file::import::Preparation>),
     StagePending(crate::source::file::import::Pending),
     Cdc(Box<crate::source::cdc::Lease>),
     FileSpace(Box<crate::source::file::FileSpaceState>),
@@ -799,6 +800,10 @@ impl SourceCell {
                 p.push(33);
                 v.append(&mut p)?;
             }
+            Self::StagePreparation(v) => {
+                p.push(45);
+                v.append(&mut p)?;
+            }
             Self::StagePending(v) => {
                 p.push(44);
                 v.append(&mut p)?;
@@ -928,6 +933,9 @@ impl SourceCell {
                 crate::source::stream::checkpoint::Enrollment::read(&mut r)?,
             )),
             33 => Self::Stream(Box::new(crate::source::stream::Cell::read(&mut r)?)),
+            45 => Self::StagePreparation(Box::new(crate::source::file::import::Preparation::read(
+                &mut r,
+            )?)),
             44 => Self::StagePending(crate::source::file::import::Pending::read(&mut r)?),
             40 => Self::StageImport(Box::new(crate::source::file::import::Job::read(&mut r)?)),
             28 => Self::Cdc(Box::new(crate::source::cdc::Lease::read(&mut r)?)),
@@ -1204,6 +1212,7 @@ impl SourceCell {
             Self::StreamCheckpoint(v) => v.key(generation),
             Self::Stream(v) => v.key(generation),
             Self::StagePending(v) => v.key(generation),
+            Self::StagePreparation(v) => v.key(generation),
             Self::StageImport(v) => {
                 crate::source::file::import::key(generation, &v.original.import_id)
             }
@@ -3184,6 +3193,7 @@ pub const SOURCE_TAGS: &[u8] = &[
     69,
     crate::source::file::import::TAG,
     crate::source::file::import::QUEUE_TAG,
+    crate::source::file::import::PREPARATION_TAG,
     crate::source::file::FILE_REGISTRY_TAG,
     71,
     crate::source::indexing::TAG,
@@ -3223,6 +3233,7 @@ pub fn validate_source_relative_record(
             31..=33
             | crate::source::file::import::TAG
             | crate::source::file::import::QUEUE_TAG
+            | crate::source::file::import::PREPARATION_TAG
             | crate::source::file::FILE_REGISTRY_TAG
             | crate::source::file::declaration::DECLARATION_TAG
             | crate::source::external::TAG

@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import com.google.protobuf.ByteString;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ClientCall;
@@ -14,6 +15,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.s3.object.VersionedTestBucket;
 import org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
@@ -21,7 +23,9 @@ import org.pangrova.coordinator.materialization.CoordinatorExecutionFence;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.CompactionWindow;
 import org.pangrova.metastore.client.CoordinatorMembershipSession;
+import org.pangrova.metastore.client.ReadTaskWindow;
 import org.pangrova.metastore.client.ExecutionOwnerClient;
 import org.pangrova.metastore.client.MaterializationAuthorityClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
@@ -31,6 +35,13 @@ import org.pangrova.metastore.client.QueryJournalIntentCodec.TerminalState;
 import org.pangrova.metastore.client.SelectedMetaScope;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.meta.v1.TaskWindowUnavailable;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
 import org.pangrova.protocol.meta.v1.ExecutionOwnerMutationRequest;
@@ -136,7 +147,7 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
                 first::requireConfirmedReady);
         var anchors = new MetaExecutionAnchorStore(budget -> authority, 8,
                 new ProcessIncarnationStore.Identity(UUID.randomUUID().toString(), identity.getIncarnation()));
-        checkTableMaintenance(authority, new MetaExecutionAnchorStore.Authority(
+        checkTableMaintenance(bucket, anchors, execution.authorityEpoch(), authority, new MetaExecutionAnchorStore.Authority(
                 other, secondFence, Optional.of(second), second::requireConfirmedReady));
         var member = SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(registry))
                 .coordinatorMembershipClient(identity);
@@ -200,7 +211,7 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
             assertEquals(before, current(owners, parent));
             var absent = owners.read(CHILD, MetaCallDeadline.absoluteAfter(LIMIT));
             assertTrue(absent.hasObservation() && absent.getObservation().hasMissing(), absent::toString);
-            assertEquals(1, bucket.versions().size());
+            assertEquals(2, bucket.versions().size());
             System.out.println("PASS scheduled parent with live Work cannot lend a child after takeover, "
                     + "no new owner, parent unchanged");
             var scheduledEnd = Instant.now();
@@ -213,7 +224,7 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
             assertTrue(anchors.releaseLocallyDrainedQuery(anchor));
             assertTrue(current(owners, parent).getRetired());
             assertTrue(standby.release());
-            assertEquals(2, bucket.versions().size());
+            assertEquals(3, bucket.versions().size());
 
             var subject = new SourceIssuerIntentCodec.Owner(TENANT, USER);
             String ordinary = "quality-ordinary-parent";
@@ -274,7 +285,7 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
                 assertTrue(current(owners, ordinary).getRetired());
             }
             var prior = bucket.versions();
-            assertEquals(4, prior.size());
+            assertEquals(5, prior.size());
             System.out.println("PASS ordinary 5s admission allowed one Coordinator quality child with its own 30s "
                     + "lease, parent protected until physical retirement");
 
@@ -282,6 +293,13 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
             var pending = anchors.tryAcquireLimitedQuery(query, identity.getCoordinatorId(), identity.getIncarnation(),
                     Duration.ofSeconds(60), TENANT, 1).orElseThrow().anchor();
             var grant = current(owners, query);
+            var overflow = "maintenance-retention-overflow";
+            assertTrue(anchors.tryAcquire(overflow, identity.getCoordinatorId(), identity.getIncarnation(),
+                    Duration.ofSeconds(30)).isEmpty());
+            var missing = owners.read(overflow, MetaCallDeadline.absoluteAfter(LIMIT));
+            assertTrue(missing.hasObservation() && missing.getObservation().hasMissing(), missing::toString);
+            assertEquals(grant, current(owners, query));
+            System.out.println("PASS eight ordinary grants plus one retained group, next grant denied without residue");
             var term = pause(owner, standby);
             var delayed = session(query);
             var raw = LiveScheduledRequest.fingerprint(term, delayed);
@@ -296,7 +314,7 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
             var key = Sha256Digests.sha256Hex("scheduled-quality-v1\0" + query);
             var request = SourceIssuerIntentCodec.scopedRequestCommitment(subject, origin, raw);
             var versions = bucket.versions();
-            assertEquals(5, versions.size());
+            assertEquals(6, versions.size());
             assertTrue(versions.containsAll(prior));
             var exact = versions.stream().filter(version -> !prior.contains(version)).findFirst().orElseThrow();
             var retained = new Pending(bucket, exact, Sha256Digests.sha256Hex(bucket.readExact(exact, LIMIT)),
@@ -328,7 +346,7 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
                     storage.currentProviderActor(deadline, budget), deadline, budget);
             assertEquals(QueryJournalRetainedCondition.QUERY_JOURNAL_RETAINED_PENDING_HELD,
                     assertInstanceOf(QueryJournalAuthorityClient.RetainedCondition.class, read, read::toString).condition());
-            assertEquals(5, bucket.versions().size());
+            assertEquals(6, bucket.versions().size());
             assertEquals(digest, Sha256Digests.sha256Hex(bucket.readExact(original, LIMIT)));
             System.out.println("PASS exact MinIO version and retained draft confirmed, delayed child absent");
         }
@@ -366,13 +384,33 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
         System.out.println("PASS publication directory distinguishes an empty tenant from stale ACL, future or foreign");
     }
 
-    private static void checkTableMaintenance(MetaExecutionAnchorStore.Authority first,
-            MetaExecutionAnchorStore.Authority second) {
+    private static void checkTableMaintenance(VersionedTestBucket bucket, MetaExecutionAnchorStore anchors,
+            long controlEpoch, MetaExecutionAnchorStore.Authority first,
+            MetaExecutionAnchorStore.Authority second) throws Exception {
         var primary = MetaLeadershipLease.tables(budget -> first);
         var peer = MetaLeadershipLease.tables(budget -> second);
-        String key = "table-maintenance:" + UUID.randomUUID();
+        var table = UUID.randomUUID();
+        var run = UUID.randomUUID();
+        String key = "table-maintenance:" + table;
         String other = "table-maintenance:" + UUID.randomUUID();
-        String holder = first.fence().getIdentity().getCoordinatorId() + ":" + UUID.randomUUID();
+        var identity = first.fence().getIdentity();
+        String holder = identity.getCoordinatorId() + ":" + run;
+        var grant = anchors.tryAcquire(run.toString(), identity.getCoordinatorId(), identity.getIncarnation(),
+                Duration.ofSeconds(30)).orElseThrow();
+        var seal = groupSeal(grant, controlEpoch);
+        var bytes = seal.toByteArray();
+        var digest = Sha256Digests.sha256Hex(bytes);
+        ExactObjectRevision roster;
+        try (var provider = bucket.newProvider()) {
+            var location = bucket.location();
+            var accessor = provider.accessor(location.profile());
+            var path = "task-window/" + Sha256Digests.sha256Hex(TENANT) + "/"
+                    + Sha256Digests.sha256Hex(run.toString()) + "/roster/" + digest + ".pb";
+            var target = ReservedObjectTransfer.preflight(accessor, location, path, bytes.length, digest).target();
+            roster = ReservedObjectTransfer.putOriginal(accessor, location, path, target,
+                    new java.io.ByteArrayInputStream(bytes), "application/octet-stream", LIMIT);
+        }
+        assertEquals(digest, Sha256Digests.sha256Hex(bucket.readExact(roster, LIMIT)));
         String rival = first.fence().getIdentity().getCoordinatorId() + ":" + UUID.randomUUID();
         String successor = second.fence().getIdentity().getCoordinatorId() + ":" + UUID.randomUUID();
         Duration duration = Duration.ofSeconds(5);
@@ -385,14 +423,45 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
         assertFalse(primary.release(key, rival, lease.epoch()));
         assertTrue(peer.tryAcquire(key, successor, duration).isEmpty());
         assertTrue(primary.tryRenew(key, holder, lease.epoch(), duration));
+        var recovery = first.client().taskWindows();
+        var slot = recovery.readOutput(ReadTaskWindow.Source.compaction(new CompactionWindow(table, run,
+                lease.epoch(), 0, 0)), seal, roster, digest, Instant.ofEpochMilli(seal.getDeadlineEpochMs()));
+        var opened = slot.open(ByteString.copyFromUtf8("group-open"), MetaCallDeadline.absoluteAfter(LIMIT));
+        var receipt = opened.submit();
+        assertTrue(receipt.getReceipt().hasOpened(), receipt::toString);
+        var paused = slot.reserve(ByteString.copyFromUtf8("group-reserve"), MetaCallDeadline.absoluteAfter(LIMIT));
         assertTrue(primary.release(key, holder, lease.epoch()));
         assertTrue(peer.currentHolder(key).isEmpty());
         var next = peer.tryAcquire(key, successor, duration).orElseThrow();
         assertTrue(next.epoch() > lease.epoch());
         assertFalse(primary.release(key, holder, lease.epoch()));
         assertEquals(next, primary.currentHolder(key).orElseThrow());
+        assertEquals(TaskWindowUnavailable.Reason.PERMISSION_DENIED, paused.submit().getUnavailable().getReason());
+        assertEquals(receipt.getReceipt(), recovery.resolve(opened.original(),
+                MetaCallDeadline.absoluteAfter(LIMIT)).getReceipt());
+        var closed = slot.closeEmpty(ByteString.copyFromUtf8("group-close"), MetaCallDeadline.absoluteAfter(LIMIT),
+                receipt.getReceipt().getAppliedRevision()).submit();
+        assertTrue(closed.getReceipt().getReleased(), closed::toString);
+        assertEquals(0, closed.getReceipt().getSlotsReserved());
+        assertTrue(anchors.release(grant));
         assertTrue(peer.release(key, successor, next.epoch()));
+        System.out.println("PASS paused group Reserve rejected after takeover, original empty window released");
         System.out.println("PASS two real Coordinators kept stable table and attempt fences across takeover");
+    }
+
+    private static TaskAdmissionSealRequest groupSeal(ExecutionAnchor grant, long controlEpoch) {
+        var attempt = TaskAttemptId.newBuilder().setTaskId("compact-" + UUID.randomUUID())
+                .setQueryOrJobId(grant.executionId()).setPlanEpoch(1).setControlEpoch(controlEpoch)
+                .setFencingToken(4_294_967_297L)
+                .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder()
+                        .setAdmissionDomainId(UUID.randomUUID().toString()).setIncarnationId(UUID.randomUUID().toString()))
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(grant.ownerId())
+                        .setOwnerIncarnation(grant.ownerIncarnation()).setFencingToken(grant.fencingToken()));
+        return TaskAdmissionSealRequest.newBuilder().setAttempt(attempt)
+                .setDeadlineEpochMs(grant.expiresAt().toEpochMilli()).setProtocol(CanonicalProtocolIdentity.current())
+                .setCanonicalRequestChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(java.util.HexFormat.of().parseHex(
+                                Sha256Digests.sha256Hex(grant.executionId()))))).build();
     }
 
     private static void checkPublicationFence(HighAvailabilityCoordinationService service, String execution,

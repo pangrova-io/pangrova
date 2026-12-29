@@ -14,8 +14,18 @@ use sha2::{Digest, Sha256};
 pub const CANDIDATE_SCHEMA: &str = "__pangrova_materializations";
 pub const CANDIDATE_PREFIX: &str = "__pg_mat_";
 
+/// Inputs signed for a private CTAS distinct from a literal INSERT.
+#[derive(Clone, Debug)]
+pub struct TaskSelection {
+    pub table_uuid: [u8; 16],
+    pub reservation: Hash,
+    pub output: Hash,
+    pub authorization: Hash,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refresh {
+    pub metadata: ImmutableObjectRef,
     pub prepared: Box<ManagedIcebergTable>,
     pub request: Request,
     pub definition_sha256: Hash,
@@ -50,6 +60,28 @@ impl Refresh {
             catalog_incarnation: id.catalog_incarnation.clone(),
             generation_id: self.generation(),
         }
+    }
+
+    /// The private seed reuses its original subject. It cannot be a different writer's
+    /// target or a second quality statement under the same execution.
+    pub fn owns_write_target(&self, query: &crate::source::quality::WriteQualityQuery) -> bool {
+        let scope = &query.scope;
+        let target = &scope.target;
+        let id = &self.request.identity;
+        let row = &self.prepared;
+        query.owner == self.request.owner
+            && query.acceptance_sha256 == self.request.acceptance
+            && scope.principal == id.subject.principal
+            && scope.authorization_revision == self.request.revision
+            && scope.catalog_revision == id.catalog_revision
+            && target.tenant == id.subject.tenant
+            && target.catalog == id.name.catalog
+            && target.catalog_incarnation == id.catalog_incarnation
+            && target.schema == CANDIDATE_SCHEMA
+            && target.table == self.candidate()
+            && target.table_uuid == row.table_uuid
+            && query.expected_head_revision == 1
+            && query.expected_head_revision == row.head_revision
     }
 
     pub fn current(&self, row: &Declaration) -> bool {
@@ -92,6 +124,7 @@ impl Refresh {
             || row.previous_metadata_location.is_some()
             || row.head_revision != 1
             || row.column_tags != Default::default()
+            || row.generated.is_some()
             || id.sources.iter().any(|s| s.table_uuid == row.table_uuid)
             || !self.owns_metadata(&row.metadata_location)
         {
@@ -117,7 +150,18 @@ impl Refresh {
             p.extend(revision.to_be_bytes());
         }
         self.validate_candidate()?;
-        self.prepared.append(p)
+        self.prepared.append(p)?;
+        if self.metadata.provider != crate::object::ObjectProvider::S3
+            || !self
+                .prepared
+                .metadata_location
+                .split_once("://")
+                .and_then(|(_, path)| path.split_once('/'))
+                .is_some_and(|(_, key)| key == self.metadata.object_key)
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        self.metadata.append(p, MAX_BODY)
     }
 
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -131,7 +175,14 @@ impl Refresh {
             definition_sha256,
             source_heads,
             prepared: Box::new(ManagedIcebergTable::read(r)?),
+            metadata: ImmutableObjectRef::read(r, MAX_BODY)?,
         })
+    }
+
+    pub fn metadata_reference(&self) -> Result<Vec<u8>, CodecError> {
+        let mut bytes = Vec::new();
+        self.metadata.append(&mut bytes, MAX_BODY)?;
+        Ok(bytes)
     }
 
     pub fn operation_id(&self) -> Result<Vec<u8>, CodecError> {
@@ -291,7 +342,16 @@ mod tests {
                 },
             },
             definition_sha256: [0x26; 32],
+            metadata: ImmutableObjectRef {
+                provider: crate::object::ObjectProvider::S3,
+                scope_sha256: [0x12; 32],
+                object_key: "root/gen/metadata/v1.json".into(),
+                version_id: "exact-v1".into(),
+                size_bytes: 64,
+                content_sha256: [0x34; 32],
+            },
             prepared: Box::new(ManagedIcebergTable {
+                generated: None,
                 tenant: "tenant".into(),
                 catalog: "lake".into(),
                 catalog_incarnation: "lake-1".into(),
@@ -305,18 +365,66 @@ mod tests {
                 format_version: 2,
                 head_revision: 1,
                 column_tags: Default::default(),
-                generated: None,
             }),
             source_heads: vec![7],
         }
     }
+    #[test]
+    fn only_the_reserved_writer_and_seed_can_share_the_original_subject() {
+        use crate::source::quality::{QualityScope, WriteQualityQuery};
+        let r = refresh();
+        let table = &r.prepared;
+        let original = WriteQualityQuery {
+            scope: QualityScope {
+                target: ManagedTableTarget {
+                    tenant: table.tenant.clone(),
+                    catalog: table.catalog.clone(),
+                    catalog_incarnation: table.catalog_incarnation.clone(),
+                    schema: table.namespace.clone(),
+                    table: table.table.clone(),
+                    table_uuid: table.table_uuid,
+                },
+                principal: r.request.identity.subject.principal.clone(),
+                authorization_revision: r.request.revision,
+                catalog_revision: table.catalog_revision,
+            },
+            owner: r.request.owner.clone(),
+            expected_head_revision: 1,
+            commit_fingerprint: [25; 32],
+            acceptance_sha256: r.request.acceptance,
+        };
+        assert_ne!(
+            original.statement_sha256().unwrap().as_slice(),
+            r.operation_id().unwrap()
+        );
+        assert!(r.owns_write_target(&original));
+        let reject = |alter: fn(&mut WriteQualityQuery)| {
+            let mut changed = original.clone();
+            alter(&mut changed);
+            assert!(!r.owns_write_target(&changed));
+        };
+        reject(|q| q.owner.fence += 1);
+        reject(|q| q.owner.execution_id.push('2'));
+        reject(|q| q.acceptance_sha256[0] ^= 1);
+        reject(|q| q.scope.principal.push('b'));
+        reject(|q| q.scope.authorization_revision += 1);
+        reject(|q| q.scope.catalog_revision += 1);
+        reject(|q| q.scope.target.tenant.push('b'));
+        reject(|q| q.scope.target.catalog.push('b'));
+        reject(|q| q.scope.target.catalog_incarnation.push('b'));
+        reject(|q| q.scope.target.schema.push('b'));
+        reject(|q| q.scope.target.table.push('b'));
+        reject(|q| q.scope.target.table_uuid[0] ^= 1);
+        reject(|q| q.expected_head_revision += 1);
+    }
+
     #[test]
     fn original_matches_java_and_rejects_inconsistent_cuts() {
         let mut original = refresh();
         let id = original.operation_id().unwrap();
         assert_eq!(
             crate::source::publication::hex(&id.as_slice().try_into().unwrap()),
-            "21b230d717895afa9752d8b1ddc2b076fe7e5f364e5dd3b2d28137bb6f9dcc43"
+            "e604ca768e3d51ba2df19aac583a96b5ac71984d1f3993f8e4c5cc16e6ec3756"
         );
         let cell = MaterializationCell::Refresh(Box::new(original.clone()));
         let bytes = cell.encode(13).unwrap();

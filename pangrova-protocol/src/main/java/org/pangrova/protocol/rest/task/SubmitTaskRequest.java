@@ -36,6 +36,8 @@ public final class SubmitTaskRequest {
     public static final ByteString EMBEDDING_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'E', 'M', 'B'});
     public static final ByteString QUALITY_READ_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'Q', 'U', 'A'});
     public static final ByteString ICEBERG_WRITE_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'W', 'R'});
+    public static final ByteString MATERIALIZATION_PREFIX =
+            ByteString.copyFrom(new byte[] {(byte) 0xff, 'M', 'A', 'T'});
     public static final ByteString PAIMON_WRITE_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'P', 'W', 'R'});
     private static final int SHA256_BYTES = 32;
     public static final int MAX_READ_APPROVAL_BYTES = 3072;
@@ -78,13 +80,15 @@ public final class SubmitTaskRequest {
             throw new IllegalArgumentException("Unexpected fields in task submission");
         }
         var approval = envelope.getTableFreeApproval();
-        if (approval.startsWith(EMBEDDING_PREFIX) || approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)
+        if (approval.startsWith(MATERIALIZATION_PREFIX)
+                || approval.startsWith(EMBEDDING_PREFIX) || approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)
                 || approval.startsWith(ICEBERG_READ_PREFIX) || approval.startsWith(QUALITY_READ_PREFIX)
                 || approval.startsWith(ICEBERG_WRITE_PREFIX) || approval.startsWith(PAIMON_WRITE_PREFIX)) {
             throw new IllegalArgumentException("Conflicting task admission purposes");
         }
         approval = exclusive(approval, envelope.getIcebergReadApproval(), ICEBERG_READ_PREFIX);
         approval = exclusive(approval, envelope.getQualityReadApproval(), QUALITY_READ_PREFIX);
+        approval = exclusive(approval, envelope.getMaterializationApproval(), MATERIALIZATION_PREFIX);
         approval = exclusive(approval, envelope.getIcebergWriteApproval(), ICEBERG_WRITE_PREFIX);
         approval = exclusive(approval, envelope.getPaimonWriteApproval(), PAIMON_WRITE_PREFIX);
         approval = exclusive(approval, envelope.getExternalLanceReadApproval(), EXTERNAL_LANCE_READ_PREFIX);
@@ -168,7 +172,8 @@ public final class SubmitTaskRequest {
     }
 
     private static void requireApprovalPurpose(TaskRequest task, ByteString approval) {
-        if (approval.startsWith(ICEBERG_WRITE_PREFIX) || approval.startsWith(PAIMON_WRITE_PREFIX)) {
+        if (approval.startsWith(ICEBERG_WRITE_PREFIX) || approval.startsWith(PAIMON_WRITE_PREFIX)
+                || approval.startsWith(MATERIALIZATION_PREFIX)) {
             if (approval.size() > MAX_WRITE_APPROVAL_BYTES
                     || task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE) {
                 throw new IllegalArgumentException("Invalid task write approval");
@@ -197,6 +202,8 @@ public final class SubmitTaskRequest {
             requireApprovalPurpose(taskRequest, approval);
             if (approval.startsWith(ICEBERG_WRITE_PREFIX)) {
                 envelope.setIcebergWriteApproval(approval);
+            } else if (approval.startsWith(MATERIALIZATION_PREFIX)) {
+                envelope.setMaterializationApproval(approval);
             } else if (approval.startsWith(PAIMON_WRITE_PREFIX)) {
                 envelope.setPaimonWriteApproval(approval);
             } else if (approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)) {

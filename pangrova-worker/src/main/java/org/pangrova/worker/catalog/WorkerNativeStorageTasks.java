@@ -84,17 +84,26 @@ public final class WorkerNativeStorageTasks {
             throw new IllegalStateException("Missing managed Iceberg read owner");
         }
         var request = submission.taskRequest();
-        if (submission.taskApproval().startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
+        var materialization = submission.taskApproval().startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX);
+        if (!materialization && submission.taskApproval().startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
             IcebergReadTaskContract.requireQuality(request, submission.taskApproval());
-        } else {
+        } else if (!materialization) {
             IcebergReadTaskContract.require(request, submission.taskApproval());
         }
         requireCurrent(request, owner);
         var split = request.getSplits(0);
         try (var lease = catalogs.leaseManagedIceberg(split, request.getSecurity().getTenantId())) {
             requireSplitLocations(request, split.getCatalog(), lease, null);
+            var binding = lease.storageBinding();
+            if (materialization) {
+                var writer = catalogs.resolve(request.getAttempt().getTaskId());
+                var marker = writer.materialization().orElseThrow(() ->
+                        new SecurityException("Materialization requires its own bound output"));
+                MaterializationReadBinding.require(submission, marker);
+                binding = binding.toBuilder().setQualifiedMaterializationRead(marker).build();
+            }
             requireCurrent(request, owner);
-            return request.toBuilder().addWorkerLocalStorageBindings(lease.storageBinding()).build();
+            return request.toBuilder().addWorkerLocalStorageBindings(binding).build();
         }
     }
 

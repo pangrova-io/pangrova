@@ -122,6 +122,7 @@ fn decode_file_query(
                         coordinator: o.owner_id,
                         incarnation: o.owner_incarnation,
                         fence: o.fence,
+                        task: o.preparation_task_id,
                     }
                 }
                 _ => return Err(bad()),
@@ -299,6 +300,17 @@ pub(super) async fn read(
                     rejected: job.progress.rejected.map(wire_head),
                     sealed_at: job.progress.sealed.map(wire_time),
                     aborted: job.progress.aborted,
+                    original_preparation: vec![],
+                })
+            }
+            FileRegistryObservation::Preparation(revision, job, original) => {
+                R::StageImport(wire::StageImportObservation {
+                    cut: Some(cut),
+                    canonical_submission: job.original.bytes().to_vec(),
+                    revision,
+                    cancel_requested: Some(job.cancelled),
+                    original_preparation: original,
+                    ..Default::default()
                 })
             }
             FileRegistryObservation::StageImport(None) => {

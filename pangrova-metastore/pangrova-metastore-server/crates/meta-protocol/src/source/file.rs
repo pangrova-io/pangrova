@@ -1138,6 +1138,7 @@ pub enum FileRegistryObservation {
     StorageProfile(Option<StorageProfileState>),
     StorageProfiles(Vec<StorageProfileState>),
     StageImport(import::Observation),
+    Preparation(u64, Box<import::Job>, Vec<u8>),
     StageWork(import::Page),
     StageBase(Box<import::Capture>, u64),
     ExternalRegistration(Option<Box<crate::source::external::Observation>>),

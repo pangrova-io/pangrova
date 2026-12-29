@@ -381,3 +381,80 @@ fn exact_empty_destination_is_distinct_from_revocation_or_same_name_replacement(
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+// Exact Java StageImportPreparationDispatcher vector. The seal binds both
+// the Worker request and the Stage manifest including its sub-millisecond time.
+#[test]
+fn preparation_binds_the_original_worker_source_and_committed_endpoint() {
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    let data=hex(concat!(
+        "010101010101010101010101010101010100000044444444444444444444444444444444000000000000271000",
+        "027731000b776f726b65722d686f73741f9020fb01450a4408021a20f2c3a8c15e062f0d6cb82aaf8d9a575304",
+        "0f11fe358a0773b4d90546ddf0ed1d221e61692d6e61746976652d66756e6374696f6e2d7265736f757263652d",
+        "723312d2010a3173746167652d696d706f72743a30313031303130312d303130312d303130312d303130312d30",
+        "313031303130313031303120013081808080103a3173746167652d736f757263652d31313131313131312d3131",
+        "31312d313131312d313131312d31313131313131313131313140064a120a05636f6f7264120770726f63657373",
+        "180b524c0a2432323232323232322d323232322d323232322d323232322d323232323232323232323232122433",
+        "333333333333332d333333332d333333332d333333332d3333333333333333333333331a2408011220159a160a",
+        "a19d5e0543cbc74f4c1e9ba85f3101a30dba2759573f118f4fcd899e20d09d25",
+    ));
+    let i = command();
+    let Ok(mut job) = step(None, &i, [7; 32], 0) else {
+        panic!("missing original")
+    };
+    job.progress.discovered.push(import::Head {
+        version: Some("v1".into()),
+        etag: "etag".into(),
+        size: 9,
+    });
+    job.progress.sealed = Some(InstantValue {
+        epoch_second: 10,
+        nano: 0,
+    });
+    let mut body = SourceIntent::StageImport(Box::new(i.clone()))
+        .encode_body()
+        .unwrap();
+    let at = body.len() - i.original.bytes().len() - 10;
+    body[at..at + 8].copy_from_slice(&((1u64 << 63) | 12).to_be_bytes());
+    body.extend(11u64.to_be_bytes());
+    body.push(6);
+    body.extend((data.len() as u16).to_be_bytes());
+    body.extend(data.clone());
+    let decoded = SourceIntent::decode_body(64, &body).unwrap();
+    assert_eq!(decoded.encode_body().unwrap(), body);
+    let SourceIntent::StageImport(intent) = decoded else {
+        panic!("lost original")
+    };
+    let task = preparation(&intent).unwrap();
+    assert_eq!(task.require_manifest(&job), Ok(9));
+    assert_eq!(task.bytes(), data);
+    let cell = SourceCell::StagePreparation(Box::new(task.clone()));
+    assert_eq!(
+        SourceCell::decode(&cell.encode(13).unwrap()).unwrap(),
+        (13, cell)
+    );
+    let mut worker=registry::WorkerRegistration{
+        host:"worker-host".into(),identity:task.identity.clone(),http_port:8080,copy_tls_port:8443,
+        data_locality:vec![],rack_id:None,transport_port:8081,protocol_version:2,result_port:8082,
+        shuffle:None,cdc_ingest_supported:false,
+        stage:Some(registry::StagePreparation{mode:registry::StageMode::GovernedContent,backend_scope:[5;32],max_source_bytes:9,allowed_mime_types:vec!["application/octet-stream".into()]}),
+        capability_inventory:hex("0a4408021a20f2c3a8c15e062f0d6cb82aaf8d9a5753040f11fe358a0773b4d90546ddf0ed1d221e61692d6e61746976652d66756e6374696f6e2d7265736f757263652d7233"),
+    };
+    assert!(task.eligible(&job.original, &worker, 9));
+    worker.copy_tls_port += 1;
+    assert!(!task.eligible(&job.original, &worker, 9));
+    worker.copy_tls_port -= 1;
+    worker.identity.incarnation_id = "44444444-4444-4444-4444-444444444444".into();
+    assert!(!task.eligible(&job.original, &worker, 9));
+    job.progress.discovered[0].etag = "different".into();
+    assert!(task.require_manifest(&job).is_err());
+    job.cancelled = true;
+    assert!(step(Some((12, job)), &intent, [7; 32], 0).is_err());
+    body.pop();
+    assert!(SourceIntent::decode_body(64, &body).is_err());
+}

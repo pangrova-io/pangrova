@@ -1206,6 +1206,57 @@ void addRetainedIcebergInput(proto::TaskRequest& request) {
   settings->set_secret_key("fixture-secret");
 }
 
+TEST(ParseTaskConfigTest, MaterializationRequiresOriginalSourceAndBoundPrivateSink) {
+  auto request = validRequest();
+  addRetainedIcebergInput(request);
+  request.set_task_kind(proto::TASK_KIND_WRITE);
+  request.mutable_attempt()->set_stage_id(0);
+  request.mutable_attempt()->set_partition_id(0);
+  request.mutable_resource_grant()->set_object_store_read_bytes(resource::test::fixture::kSize);
+  request.mutable_resource_grant()->set_object_store_write_bytes(4096);
+  auto* write = request.mutable_execution_options()->mutable_write();
+  write->set_target_table("lake.__pangrova_materializations.__pg_mat_" +
+      toHex(sha256(request.attempt().query_or_job_id())).substr(0, 32));
+  write->set_write_mode("INSERT");
+  write->set_file_format(proto::FILE_FORMAT_PARQUET);
+  addConnectorWriteBinding(write);
+  auto* connector = write->mutable_output_binding()->mutable_connector();
+  *connector->mutable_catalog() = request.splits(0).catalog();
+  connector->mutable_output_handle()->set_type_url("pangrova.io/connector/iceberg/output-handle");
+  connector->mutable_output_handle()->add_write_column_names("id");
+  const auto admission = sha256("original-admission");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::runtime_error);
+
+  auto* storage = request.mutable_worker_local_storage_bindings(0);
+  auto* proof = storage->mutable_qualified_materialization_read();
+  proof->set_task_sha256(admission);
+  proof->set_approval_sha256(sha256("original-approval"));
+  proof->set_target_metadata_sha256(sha256("target-metadata"));
+  proof->set_source_scope_sha256(request.splits(0).exact_source_revision().scope_sha256());
+  proof->set_source_snapshot_id(1);
+  proof->set_output_binding_sha256(sha256(write->output_binding().SerializeAsString()));
+  const auto config = taskConfigFromRequest(request, admission);
+  ASSERT_EQ(config.splits.size(), 1U);
+  ASSERT_TRUE(config.splits.front().exact_source);
+  EXPECT_EQ(config.splits.front().exact_source->split.SerializeAsString(), request.splits(0).SerializeAsString());
+
+  EXPECT_THROW(taskConfigFromRequest(request, sha256("other-admission")), std::invalid_argument);
+  proof->set_source_snapshot_id(2);
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  proof->set_source_snapshot_id(1);
+  proof->clear_target_metadata_sha256();
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  proof->set_target_metadata_sha256(sha256("target-metadata"));
+  storage->mutable_qualified_lance_scalar_read();
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  storage->clear_qualified_lance_scalar_read();
+  connector->mutable_output_handle()->add_write_column_names("extra");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+  proof->set_output_binding_sha256(sha256(write->output_binding().SerializeAsString()));
+  write->set_target_table("lake.db.another");
+  EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);
+}
+
 TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBindingForDwio) {
   auto request = validRequest();
   addRetainedIcebergInput(request);

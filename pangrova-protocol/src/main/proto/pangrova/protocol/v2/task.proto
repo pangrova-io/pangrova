@@ -340,6 +340,17 @@ message ObjectStoreExecutionBinding {
   QualifiedGeneratedValueOutput qualified_generated_value_output = 21;
   // Independently signed, Worker-local generated-value ordinary overlay reads only.
   repeated QualifiedGeneratedValuesRead qualified_generated_values_reads = 22;
+  // Local only, tied to a Meta-admitted full refresh and its already bound private sink.
+  QualifiedMaterializationRead qualified_materialization_read = 23;
+}
+
+message QualifiedMaterializationRead {
+  bytes task_sha256 = 1;
+  bytes approval_sha256 = 2;
+  bytes target_metadata_sha256 = 3;
+  bytes output_binding_sha256 = 4;
+  int64 source_snapshot_id = 5;
+  bytes source_scope_sha256 = 6;
 }
 
 // Original managed Iceberg or append-only Paimon file admission. The data

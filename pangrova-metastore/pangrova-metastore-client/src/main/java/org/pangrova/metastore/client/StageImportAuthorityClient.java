@@ -39,6 +39,8 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.hash;
 public final class StageImportAuthorityClient {
     public static final int MAX_SUBMISSION = 48 * 1024;
     private static final int MAX_HEAD_BYTES = 4096;
+    private static final int MAX_ORIGINAL = 8192;
+    private static final int RESERVE = 6;
     private static final int MAX_SOURCES = 4096;
     private static final byte[] DOMAIN = ascii("PANGROVA-STAGE-IMPORT-V17\0");
     private final FileRegistryAuthorityClient authority;
@@ -150,6 +152,21 @@ public final class StageImportAuthorityClient {
         return commit(actor, current.original(), current.revision(), ByteString.copyFrom(change), deadline, workflow);
     }
 
+    /** The original is a private preparation seal, never a SQL task or an HTTP bearer. */
+    public MutationOutcome<Long> reserve(SourceCoordinatorActor actor, Owner owner, Stored current,
+            ByteString preparation, Instant deadline, MetaCallDeadline workflow) {
+        owner.requireCurrent(actor);
+        if (current.sealedAt() == null || preparation.isEmpty() || preparation.size() > MAX_ORIGINAL) {
+            throw invalid("Invalid Stage preparation");
+        }
+        byte[] change = encode(out -> {
+            out.writeLong(owner.fence());
+            out.writeByte(RESERVE);
+            frame(out, preparation.toByteArray());
+        });
+        return commit(actor, current.original(), current.revision(), ByteString.copyFrom(change), deadline, workflow);
+    }
+
     private MutationOutcome<Long> commit(SourceCoordinatorActor actor, ByteString original,
             long expected, ByteString change, Instant deadline, MetaCallDeadline workflow) {
         byte[] body = encode(out -> {
@@ -185,14 +202,38 @@ public final class StageImportAuthorityClient {
     /** The server checks the current execution anchor and the submitting subject in one view. */
     public ReadResult<Stored> owned(UUID id, SourceCoordinatorActor actor, Owner owner,
             Instant deadline, MetaCallDeadline workflow) {
+        return read(ownedRequest(id, actor, owner, null, deadline), deadline, workflow);
+    }
+
+    private ReadFileRegistryRequest ownedRequest(UUID id, SourceCoordinatorActor actor, Owner owner,
+            String taskId, Instant deadline) {
         owner.requireCurrent(actor);
         var bytes = ByteBuffer.allocate(16).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits());
         var selection = StageImportOwned.newBuilder().setImportId(ByteString.copyFrom(bytes.array()))
                 .setOwnerId(owner.coordinator()).setOwnerIncarnation(owner.incarnation()).setFence(owner.fence());
-        var request = ReadFileRegistryRequest.newBuilder().setRoute(route)
+        if (taskId != null) selection.setPreparationTaskId(taskId);
+        return ReadFileRegistryRequest.newBuilder().setRoute(route)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .setStageWork(StageImportWork.newBuilder().setOwned(selection)).build();
-        return read(request, deadline, workflow);
+    }
+
+    /** Only an exact original authorizes drain. A missing response never implies closure. */
+    public ReadResult<ByteString> preparation(UUID id, SourceCoordinatorActor actor, Owner owner,
+            Stored current, String taskId, Instant deadline, MetaCallDeadline workflow) {
+        var request = ownedRequest(id, actor, owner, Objects.requireNonNull(taskId), deadline);
+        var response = authority.read(request, deadline, workflow);
+        if (response.hasUnavailable()) {
+            return new Rejected<>(SourceAuthorityChecks.requireReason(response.getUnavailable()));
+        }
+        if (!response.hasStageImport()) throw invalid("Missing Stage preparation");
+        var value = response.getStageImport();
+        authority.requireCut(value.getCut(), deadline);
+        if (!current.original().equals(value.getCanonicalSubmission()) || value.getRevision() < current.revision()
+                || value.getRevision() > value.getCut().getApplied().getIndex()
+                || value.getOriginalPreparation().isEmpty() || value.getOriginalPreparation().size() > MAX_ORIGINAL) {
+            throw invalid("Invalid Stage preparation observation");
+        }
+        return new Found<>(MetaWireCodec.snapshot(value.getOriginalPreparation()));
     }
 
     private ReadResult<Stored> read(ReadFileRegistryRequest request, Instant deadline, MetaCallDeadline workflow) {
@@ -207,7 +248,8 @@ public final class StageImportAuthorityClient {
         if (!response.hasStageImport()) throw invalid("Wrong Stage import result");
         var value = response.getStageImport();
         authority.requireCut(value.getCut(), deadline);
-        if (!value.hasCancelRequested() || value.getRevision() > value.getCut().getApplied().getIndex()) {
+        if (!value.hasCancelRequested() || !value.getOriginalPreparation().isEmpty()
+                || value.getRevision() > value.getCut().getApplied().getIndex()) {
             throw invalid("Incomplete Stage import observation");
         }
         return new Found<>(new Stored(value.getCanonicalSubmission(), value.getRevision(), value.getCancelRequested(),

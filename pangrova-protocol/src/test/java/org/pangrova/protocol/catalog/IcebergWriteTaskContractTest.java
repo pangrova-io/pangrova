@@ -87,7 +87,7 @@ class IcebergWriteTaskContractTest {
         }
     }
 
-    private static TaskRequest task(long value) {
+    static TaskRequest task(long value) {
         var plan = Plan.newBuilder();
         var read = plan.addRelationsBuilder().getRootBuilder().getInputBuilder().getReadBuilder();
         read.getBaseSchemaBuilder().addNames("id").getStructBuilder()
