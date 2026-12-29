@@ -19,7 +19,7 @@ use meta_protocol::{
         RootActorEnrollment, RootActorProcess, RootActorRole, SECURITY_SOURCE_PUBLICATION_SCOPE,
     },
     snapshot::SnapshotLimits,
-    source::acl::{AclCell, OriginalGrant, RoleGrants},
+    source::acl::{AclCell, AclIdentity, OriginalGrant, RoleGrants},
     source::catalog::{
         catalog_current_key, catalog_revision_key, CatalogCell, CatalogDescriptor, CatalogState,
         CatalogType, DeploymentUse,
@@ -438,6 +438,20 @@ fn install_managed_catalog(db: &GroupDb, fixture: &Fixture) {
     );
 }
 
+fn install_schema_scope(db: &GroupDb, fixture: &Fixture, schemas: &[&str]) {
+    let key = AclIdentity::Tenant("tenant-a".into())
+        .key(generation(db))
+        .unwrap();
+    let (revision, AclCell::Tenant(mut tenant)) =
+        AclCell::decode(&value(db, Family::State, &key)).unwrap()
+    else {
+        unreachable!()
+    };
+    tenant.allowed_schemas = schemas.iter().map(|s| s.to_string()).collect();
+    let encoded = AclCell::Tenant(tenant).encode(revision).unwrap();
+    write_source_cells(db, fixture, &[(key, encoded, false)]);
+}
+
 fn install_grants(db: &GroupDb, fixture: &Fixture, grants: Vec<OriginalGrant>) {
     let g = generation(db);
     let roles = AclCell::RoleGrants(RoleGrants {
@@ -606,6 +620,8 @@ async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
         vec![original_grant(1, "ALL", "CATALOG", "lake")],
     );
 
+    let expected = ["a", "aa", "raw", "z", "é", "éa", "雪"];
+
     use meta_protocol::{
         managed::iceberg::{namespace_key, namespace_prefix, table_key, table_prefix},
         source::budget::{source_domain_budget_key, SourceDomainBudget},
@@ -619,6 +635,7 @@ async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
             .1
     };
     let initial = budget(&db);
+    install_schema_scope(&db, &fixture, &expected);
 
     // Use the tenant's authorized schema "raw" for all table writes. The
     // former length prefix placed "z" before "aa" in both lists.
@@ -660,7 +677,6 @@ async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
         }
     }
 
-    let expected = ["a", "aa", "raw", "z", "é", "éa", "雪"];
     let schemas = read_state(
         &db,
         &fixture,
@@ -709,6 +725,8 @@ async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
     // Read the same ordered keys one at a time, with a single pinned view.
     // Every point lookup must return that page's exact value. No sorting or
     // full result buffering can hide a page boundary or a missing mapping.
+    // Restore the signed tenant roster before validating the physical indexes.
+    install_schema_scope(&db, &fixture, &["raw"]);
     drop((sm, db));
     let (db, reopened) = fixture.reopen().await.unwrap();
     let mut bytes = 0;
@@ -1004,6 +1022,36 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
         vec![original_grant(1, "ALL", "CATALOG", "lake")],
     );
 
+    // A catalog grant cannot widen the tenant's namespace allowlist.
+    let outside = intent(
+        &f,
+        ManagedIcebergCatalogAction::CreateNamespace {
+            namespace: "private".into(),
+            properties: vec![],
+        },
+    );
+    let denied = apply_intent(
+        &sm,
+        &mut f,
+        &db,
+        &route,
+        activation,
+        outside,
+        b"ns-outside",
+        4,
+    )
+    .await;
+    assert!(
+        matches!(
+            denied,
+            TypedResponse::SourceAuthorityRejected {
+                reason: SourceAuthorityRejection::PermissionDenied,
+                ..
+            }
+        ),
+        "{denied:?}"
+    );
+
     let create_namespace = intent(
         &f,
         ManagedIcebergCatalogAction::CreateNamespace {
@@ -1227,6 +1275,39 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
             }
         ),
         "{rejected:?}"
+    );
+    // The destination binding needs CREATE_TABLE even for same-schema moves.
+    install_grants(
+        &db,
+        &fixture,
+        vec![original_grant(1, "RENAME_TABLE", "CATALOG", "lake")],
+    );
+    let without_create = intent(&f, rename.clone());
+    let denied = apply_intent(
+        &sm,
+        &mut f,
+        &db,
+        &route,
+        activation,
+        without_create,
+        b"rename-only",
+        4,
+    )
+    .await;
+    assert!(
+        matches!(
+            denied,
+            TypedResponse::SourceAuthorityRejected {
+                reason: SourceAuthorityRejection::PermissionDenied,
+                ..
+            }
+        ),
+        "{denied:?}"
+    );
+    install_grants(
+        &db,
+        &fixture,
+        vec![original_grant(1, "ALL", "CATALOG", "lake")],
     );
     let rename_intent = intent(&f, rename);
     let response = apply_intent(
@@ -1981,6 +2062,11 @@ async fn visible_namespaces_pin_acl_and_project_only_selectable_names_after_reop
         &fixture,
         vec![original_grant(1, "ALL", "CATALOG", "lake")],
     );
+    install_schema_scope(
+        &db,
+        &fixture,
+        &["__pangrova_materializations", "private", "raw"],
+    );
     for name in ["raw", "private", "__pangrova_materializations"] {
         let create = intent(
             &f,
@@ -2039,8 +2125,17 @@ async fn visible_namespaces_pin_acl_and_project_only_selectable_names_after_reop
             "{reply:?}"
         );
     }
+    install_schema_scope(&db, &fixture, &["raw"]);
     drop((sm, db));
     let (db, _reopened) = fixture.reopen().await.unwrap();
+    let lookup = |query| read_state(&db, &fixture, &f, &route, query);
+    let all = lookup(ManagedIcebergCatalogQuery::ListNamespaces).unwrap();
+    assert_eq!(all.namespaces.len(), 1);
+    assert_eq!(all.namespaces[0].namespace, "raw");
+    assert!(lookup(ManagedIcebergCatalogQuery::Namespace {
+        namespace: "private".into(),
+    })
+    .is_none());
     let visible = |authorization_revision| {
         read_state(
             &db,

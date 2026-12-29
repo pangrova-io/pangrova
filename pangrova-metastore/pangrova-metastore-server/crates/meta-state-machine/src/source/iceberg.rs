@@ -204,7 +204,10 @@ pub(super) fn authorize(
         covers_tables(&privileges, &intent.catalog, namespace, privilege)
     };
     let allowed = match &intent.action {
-        ManagedIcebergCatalogAction::CreateNamespace { .. } => check(None, "CREATE_SCHEMA"),
+        ManagedIcebergCatalogAction::CreateNamespace { namespace, .. } => {
+            // Require both catalog-wide authority and admission to the target namespace.
+            check(None, "CREATE_SCHEMA") && check(Some(namespace), "CREATE_SCHEMA")
+        }
         ManagedIcebergCatalogAction::AlterNamespace { namespace, .. } => {
             check(Some(namespace), "ALTER_SCHEMA")
         }
@@ -221,7 +224,11 @@ pub(super) fn authorize(
             namespace,
             new_namespace,
             ..
-        } => check(Some(namespace), "RENAME_TABLE") && check(Some(new_namespace), "RENAME_TABLE"),
+        } => {
+            check(Some(namespace), "RENAME_TABLE")
+                && check(Some(new_namespace), "RENAME_TABLE")
+                && check(Some(new_namespace), "CREATE_TABLE")
+        }
         ManagedIcebergCatalogAction::DropTable { namespace, .. } => check(Some(namespace), "DROP"),
     };
     Ok(allowed.then_some(expires))
@@ -741,10 +748,13 @@ pub(crate) fn read(
                     let SourceCell::ManagedIcebergNamespace(value) = cell else {
                         return Err(err("invalid managed Iceberg namespace roster entry"));
                     };
+                    if value.catalog_revision > descriptor.revision {
+                        return Err(err("managed Iceberg namespace ahead of selected catalog"));
+                    }
+                    if !permitted(Some(&value.namespace), "SHOW_SCHEMAS") {
+                        return Ok(());
+                    }
                     if let Some(projection) = &mut read.visible_names {
-                        if value.catalog_revision > descriptor.revision {
-                            return Err(err("managed Iceberg namespace ahead of selected catalog"));
-                        }
                         if value.namespace != VisibleNames::RESERVED
                             && permitted(Some(&value.namespace), "SELECT")
                         {
@@ -758,7 +768,7 @@ pub(crate) fn read(
             )?;
         }
         ManagedIcebergCatalogQuery::Namespace { namespace } => {
-            if !permitted(None, "SHOW_SCHEMAS") {
+            if !permitted(None, "SHOW_SCHEMAS") || !permitted(Some(namespace), "SHOW_SCHEMAS") {
                 return Ok(None);
             }
             if let Some(value) =

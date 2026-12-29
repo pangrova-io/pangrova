@@ -363,6 +363,14 @@ management-owner/config-type mismatch. If either `type` or `catalog-type`
 selects `meta`, both settings must agree when present. Combining `meta`
 with a custom `catalog-impl` is rejected.
 
+Managed Iceberg DDL uses the current tenant scope and namespace-wide grants.
+Creating a schema requires catalog-wide `CREATE_SCHEMA` and a target name
+within the tenant's allowed schemas. Renaming a table stays in the same
+catalog and requires `RENAME_TABLE` on both namespaces and `CREATE_TABLE`
+on the destination. Meta checks the current grants again at apply time.
+An exact table-name grant cannot authorize a replacement with a different
+UUID. Both direct namespace reads and listings enforce tenant scope.
+
 On the dedicated QUERY endpoint, `SHOW SCHEMAS` selects the requested
 catalog and calls `ReadManagedIcebergCatalog` with the authorization revision
 from that selection. Meta checks the revision and filters the namespace

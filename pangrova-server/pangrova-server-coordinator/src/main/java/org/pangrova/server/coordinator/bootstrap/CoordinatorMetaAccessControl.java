@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -138,38 +139,49 @@ final class CoordinatorMetaAccessControl implements AccessControl {
 
     @Override
     public void checkCanCreateSchema(UserIdentity user, String catalog, String schema) {
-        throw unsupported("CREATE SCHEMA");
+        requireTarget(catalog, schema);
+        require(catalogs.read(user).canManage(ManagedDdl.CREATE_SCHEMA, catalog, schema), "CREATE_SCHEMA");
     }
 
     @Override
     public void checkCanDropSchema(UserIdentity user, String catalog, String schema) {
-        throw unsupported("DROP SCHEMA");
+        requireTarget(catalog, schema);
+        require(catalogs.read(user).canManage(ManagedDdl.DROP_SCHEMA, catalog, schema), "DROP_SCHEMA");
     }
 
     @Override
     public void checkCanAlterSchema(UserIdentity user, String catalog, String schema) {
-        throw unsupported("ALTER SCHEMA");
+        requireTarget(catalog, schema);
+        require(catalogs.read(user).canManage(ManagedDdl.ALTER_SCHEMA, catalog, schema), "ALTER_SCHEMA");
     }
 
     @Override
     public void checkCanCreateTable(UserIdentity user, String catalog, String schema, String table) {
-        throw unsupported("CREATE TABLE");
+        requireTarget(catalog, schema, table);
+        require(catalogs.read(user).canManage(ManagedDdl.CREATE_TABLE, catalog, schema), "CREATE_TABLE");
     }
 
     @Override
     public void checkCanDropTable(UserIdentity user, String catalog, String schema, String table) {
-        throw unsupported("DROP TABLE");
+        requireTarget(catalog, schema, table);
+        require(catalogs.read(user).canManage(ManagedDdl.DROP, catalog, schema), "DROP_TABLE");
     }
 
     @Override
     public void checkCanAlterTable(UserIdentity user, String catalog, String schema, String table) {
-        throw unsupported("ALTER TABLE");
+        requireTarget(catalog, schema, table);
+        require(catalogs.read(user).canManage(ManagedDdl.ALTER, catalog, schema), "ALTER_TABLE");
     }
 
     @Override
     public void checkCanRenameTable(UserIdentity user, String catalog, String schema, String oldTable,
             String newCatalog, String newSchema, String newTable) {
-        throw unsupported("RENAME TABLE");
+        requireTarget(catalog, schema, oldTable, newCatalog, newSchema, newTable);
+        require(catalog.equals(newCatalog), "same-catalog RENAME_TABLE");
+        var access = catalogs.read(user);
+        require(access.canManage(ManagedDdl.RENAME_TABLE, catalog, schema)
+                && access.canManage(ManagedDdl.RENAME_TABLE, newCatalog, newSchema)
+                && access.canManage(ManagedDdl.CREATE_TABLE, newCatalog, newSchema), "RENAME_TABLE");
     }
 
     @Override

@@ -47,6 +47,11 @@ public final class SourceCatalogAclView {
 
     private SourceCatalogAclView() {}
 
+    /** Managed catalog actions checked again by the state machine at publication. */
+    public enum ManagedDdl {
+        CREATE_SCHEMA, ALTER_SCHEMA, DROP_SCHEMA, CREATE_TABLE, ALTER, DROP, RENAME_TABLE
+    }
+
     /** The four SQL metadata privileges this read can evaluate. */
     public enum Privilege {
         SELECT("SELECT"),
@@ -321,6 +326,19 @@ public final class SourceCatalogAclView {
         /** Table-scoped grants are evaluated locally on the full verified roster, never as wire read checks. */
         public boolean canCreateTable(String catalog, String schema, String table) {
             return schema != null && table != null && authorizedScope("CREATE_TABLE", catalog, schema, table);
+        }
+
+        /** A name grant cannot follow a different table UUID into a reused name. */
+        public boolean canManage(ManagedDdl action, String catalog, String schema) {
+            if (action == null || !validTarget(schema) || !validTarget(catalog)
+                    || !authorizedScope(action.name(), catalog, schema, null)) {
+                return false;
+            }
+            if (action == ManagedDdl.CREATE_SCHEMA && !grants.covers(action.name(), catalog, null, null)) {
+                return false;
+            }
+            return findCatalog(catalog).filter(c -> c.provider().equals("iceberg")
+                    && c.catalogType().equals("CONNECTOR") && c.catalogState().equals("ACTIVE")).isPresent();
         }
 
         /** A name-only grant cannot follow replacement of an Iceberg table UUID. */

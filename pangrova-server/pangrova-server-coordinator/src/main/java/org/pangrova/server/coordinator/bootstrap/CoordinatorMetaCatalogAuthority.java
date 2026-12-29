@@ -53,7 +53,7 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
     }
 
     /** The security SPI has no session tenant. Meta resolves membership on the same ACL cut. */
-    CatalogAccess read(UserIdentity user) {
+    Access read(UserIdentity user) {
         if (user == null || user.principal() == null || user.principal().isBlank()) {
             throw new AccessDeniedException("Authenticated principal is required for catalog metadata");
         }
@@ -261,6 +261,10 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         Instant deadline() { return evaluate(SourceCatalogAclView.Observation::expiresAt); }
         MetaCallDeadline workflow() { return workflow; }
         String tenant() { return evaluate(SourceCatalogAclView.Observation::tenant); }
+
+        boolean canManage(SourceCatalogAclView.ManagedDdl action, String catalog, String schema) {
+            return evaluate(acl -> acl.canManage(action, catalog, schema));
+        }
 
         List<String> visibleNames(CatalogSnapshot catalog, Optional<String> schema) {
             requireLive();

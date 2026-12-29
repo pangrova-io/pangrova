@@ -2317,6 +2317,51 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void managedDdlRechecksNamespaceGrantsAndBothRenameTargets() throws Exception {
+        try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
+            fixture.runtime.start(18080);
+            var control = new CoordinatorMetaAccessControl(catalogReader(fixture));
+            var meta = fixture.sourceAuthority;
+            meta.catalogAclCatalog = meta.catalogAclCatalog.toBuilder().setProvider("iceberg").build();
+            var user = new UserIdentity("alice", java.util.Set.of(), Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
+            var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            meta.catalogAclGrants = List.of(
+                    catalogGrant(1, "ALL", "SCHEMA", "lake", "raw", null, now),
+                    catalogGrant(2, "CREATE_SCHEMA", "CATALOG", "lake", null, null, now),
+                    catalogGrant(3, "RENAME_TABLE", "SCHEMA", "lake", "mixed", null, now));
+            control.checkCanCreateSchema(user, "lake", "raw");
+            control.checkCanAlterSchema(user, "lake", "raw");
+            control.checkCanDropSchema(user, "lake", "raw");
+            control.checkCanCreateTable(user, "lake", "raw", "events");
+            control.checkCanDropTable(user, "lake", "raw", "events");
+            control.checkCanAlterTable(user, "lake", "raw", "events");
+            assertThatThrownBy(() -> control.checkCanCreateSchema(user, "lake", "private"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> control.checkCanRenameTable(user, "lake", "raw", "events", "lake", "mixed", "new"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            meta.catalogAclRevision++;
+            meta.catalogAclGrants = List.of(
+                    catalogGrant(1, "RENAME_TABLE", "SCHEMA", "lake", "raw", null, now),
+                    catalogGrant(2, "ALL", "SCHEMA", "lake", "mixed", null, now));
+            int before = meta.aclReads.get();
+            control.checkCanRenameTable(user, "lake", "raw", "events", "lake", "mixed", "new");
+            assertThat(meta.aclReads).hasValue(before + 1);
+            assertThatThrownBy(() -> control.checkCanRenameTable(user, "lake", "raw", "events",
+                    "other", "mixed", "new")).isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> control.checkCanCreateTable(user, "lake", "mixed", "*"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            meta.catalogAclRevision++;
+            meta.catalogAclGrants = List.of(catalogGrant(1, "ALL", "TABLE", "lake", "mixed", "new", now));
+            assertThatThrownBy(() -> control.checkCanDropTable(user, "lake", "mixed", "new"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> control.checkCanAlterTable(user, "lake", "mixed", "new"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThatThrownBy(() -> control.checkCanCreateTable(user, "lake", "mixed", "new"))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+        }
+    }
+
+    @Test
     void qualityRuleScopeRequiresCurrentNamespaceAndNeverGrantsDataReads() throws Exception {
         try (var fixture = new Fixture(CoordinatorMetaRuntime.Tuning.defaults())) {
             fixture.runtime.start(18080);
@@ -2395,6 +2440,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .isInstanceOf(AccessDeniedException.class);
             assertThatThrownBy(() -> authority.semanticAccess(user, "tenant-b"))
                     .isInstanceOf(AccessDeniedException.class);
+            assertThat(meta.aclReads).hasValue(1);
             var ordinary = new CoordinatorMetaAccessControl(authority);
             assertThatThrownBy(() -> ordinary.checkCanSelectFromTable(user, "lake", "raw", "events"))
                     .isInstanceOf(AuthorizationDeniedException.class);
@@ -2402,7 +2448,7 @@ final class CoordinatorMetaRuntimeTlsTest {
                     .isInstanceOf(AuthorizationDeniedException.class);
             assertThatThrownBy(() -> ordinary.checkCanAlterTable(user, "lake", "mixed", "metrics"))
                     .isInstanceOf(AuthorizationDeniedException.class);
-            assertThat(meta.aclReads).hasValue(1);
+            assertThat(meta.aclReads).hasValue(3);
 
             meta.catalogAclGrants = List.of();
             meta.catalogAclRevision++;
@@ -2411,7 +2457,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             assertThatThrownBy(() -> revoked.checkPublish(user, view)).isInstanceOf(AuthorizationDeniedException.class);
             assertThatThrownBy(() -> revoked.checkSource(user, "tenant-a", source))
                     .isInstanceOf(AuthorizationDeniedException.class);
-            assertThat(meta.aclReads).hasValue(2);
+            assertThat(meta.aclReads).hasValue(4);
             fixture.runtime.beginDrain();
             assertThatThrownBy(() -> access.checkPublish(user, view)).isInstanceOf(CatalogBackendException.class);
         }
