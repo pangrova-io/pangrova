@@ -1174,6 +1174,49 @@ fn state_auxiliary_scans_share_exact_snapshot_and_bounds() {
 }
 
 #[test]
+fn state_pages_preserve_every_row_at_511_512_and_513() {
+    const PAGE_ROWS: usize = 512;
+    const PAGE_BYTES: usize = 16 * 1024;
+    let root = TestRoot::new("state-page-boundaries");
+    let limits = BatchLimits::new(PAGE_ROWS, 64, 128, PAGE_BYTES).unwrap();
+
+    for count in [511, 512, 513] {
+        let name = format!("rows-{count}");
+        let d = directory(&root, &name);
+        let db = GroupDb::create_new(&d, &identity(name.as_bytes()), limits).unwrap();
+        let expected: Vec<_> = (0..count)
+            .map(|n| ScanRecord {
+                key: format!("row-{n:04}").into_bytes(),
+                value: format!("value-{n:04}").into_bytes(),
+            })
+            .collect();
+        for rows in expected.chunks(128) {
+            let mut batch = AtomicBatch::new(limits);
+            for row in rows {
+                batch.put(Family::State, &row.key, &row.value).unwrap();
+            }
+            assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+        }
+
+        let view = db.read_view().unwrap();
+        let mut cursor = view
+            .state_cursor(StateFamily::State, ScanStart::Beginning, None)
+            .unwrap();
+        let mut consumed = 0;
+        for rows in expected.chunks(PAGE_ROWS) {
+            let page = cursor.next_page(PAGE_ROWS, PAGE_BYTES).unwrap();
+            assert_eq!(page.records, rows, "rows at position {consumed} of {count}");
+            consumed += rows.len();
+            assert_eq!(page.has_more, consumed < expected.len());
+        }
+        assert_eq!(consumed, count);
+        let end = cursor.next_page(PAGE_ROWS, PAGE_BYTES).unwrap();
+        assert!(end.records.is_empty());
+        assert!(!end.has_more);
+    }
+}
+
+#[test]
 fn ordered_log_pages_exact_snapshot_and_atomic_half_open_tombstone() {
     let root = TestRoot::new("log-pages");
     let directory = directory(&root, "group");
