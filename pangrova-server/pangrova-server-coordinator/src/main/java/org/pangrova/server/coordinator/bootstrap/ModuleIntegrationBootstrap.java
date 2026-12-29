@@ -16,11 +16,8 @@ import org.pangrova.coordinator.query.statement.ControlledTableMaintenance;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
-import org.pangrova.persistence.security.memory.tenant.InMemoryTenantStore;
 import org.pangrova.persistence.streaming.memory.InMemoryCdcRegistrationStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcCdcRegistrationStore;
-import org.pangrova.security.tenant.QuotaChecker;
-import org.pangrova.security.tenant.TenantResolver;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.streaming.api.cdc.CdcLifecycleManager;
 import org.pangrova.streaming.api.cdc.CdcRegistrationStore;
@@ -79,11 +76,6 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
 
     // Resilience
     private ResilienceRegistry resilienceRegistry;
-
-    // Tenant
-    private TenantResolver tenantResolver;
-    private QuotaChecker quotaChecker;
-    private org.pangrova.persistence.security.api.tenant.TenantStore tenantStore;
 
     // Operations
     private org.pangrova.server.coordinator.recovery.RecoveryPlaybook recoveryPlaybook;
@@ -292,29 +284,6 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         LOG.info("Phase: resilience — initialized (ResilienceRegistry with {} services)", policies.size());
     }
 
-    void startTenant(CoordinatorBootstrapConfig config, DataSource dataSource) {
-        if (!config.tenantEnabled()) {
-            LOG.info("Phase skipped: tenant not enabled");
-            return;
-        }
-        if (dataSource != null) {
-            tenantStore = new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(dataSource);
-            LOG.info("Phase: tenant — using JDBC-backed tenant store");
-        } else {
-            LOG.warn("Phase: tenant — no datasource configured; using InMemoryTenantStore. "
-                    + "Tenant state is NOT persisted and will not survive restart. "
-                    + "Configure a datasource for production multi-tenancy.");
-            tenantStore = new InMemoryTenantStore();
-        }
-        tenantResolver = new TenantResolver(tenantStore);
-        quotaChecker = new QuotaChecker();
-        LOG.info("Phase: tenant — initialized");
-    }
-
-    public org.pangrova.persistence.security.api.tenant.TenantStore getTenantStore() {
-        return tenantStore;
-    }
-
     void startOperations(CoordinatorBootstrapConfig config) {
         if (!config.operationsEnabled()) {
             LOG.info("Phase skipped: operations not enabled");
@@ -330,8 +299,6 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
 
     CircuitBreakerPolicy getCircuitBreakerPolicy() { return resilienceRegistry; }
     ResilienceRegistry getResilienceRegistry() { return resilienceRegistry; }
-    TenantResolver getTenantResolver() { return tenantResolver; }
-    QuotaChecker getQuotaChecker() { return quotaChecker; }
     org.pangrova.server.coordinator.recovery.RecoveryPlaybook getRecoveryPlaybook() { return recoveryPlaybook; }
     IndexingBootstrap getIndexingBootstrap() { return indexingBootstrap; }
     IndexQueryBootstrap getIndexQueryBootstrap() { return indexQueryBootstrap; }
@@ -390,7 +357,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
 
     /**
      * Closes all modules in LIFO order (reverse of startup):
-     * operations → tenant → resilience → governance → streaming → indexing.
+     * operations → resilience → governance → streaming → indexing.
      */
     @Override
     public synchronized void close() {
@@ -400,7 +367,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         closing = true;
         maintenanceLeader = false;
         ResourceCloser.closeAll(null,
-                this::stopMetaQualitySchedules, catalogMaintenance::close, this::closeOperations, this::closeTenant,
+                this::stopMetaQualitySchedules, catalogMaintenance::close, this::closeOperations,
                 this::closeResilience, this::closeGovernance, this::closeStreaming,
                 this::closeIndexing, this::closeIndexQuery);
         closed = true;
@@ -434,7 +401,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     private void closeGovernance() {
-        closeModule(lineageEmitter, "governance-lineage");
+        if (lineageEmitter == null) return;
+        closeModule(lineageEmitter::closeAndJoin, "governance-lineage");
         lineageEmitter = null;
     }
 
@@ -442,14 +410,6 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         if (resilienceRegistry == null) return;
         resilienceRegistry = null;
         LOG.info("event=module_closed module=resilience");
-    }
-
-    private void closeTenant() {
-        if (tenantResolver == null && quotaChecker == null) return;
-        tenantStore = null;
-        tenantResolver = null;
-        quotaChecker = null;
-        LOG.info("event=module_closed module=tenant");
     }
 
     private void closeOperations() {

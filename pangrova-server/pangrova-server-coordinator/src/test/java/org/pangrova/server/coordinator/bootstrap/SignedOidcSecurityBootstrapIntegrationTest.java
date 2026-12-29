@@ -35,8 +35,7 @@ class SignedOidcSecurityBootstrapIntegrationTest extends ContainerTestBase {
                     "security.enabled", "true", "security.auth.type", "OAUTH2",
                     "security.auth.properties.issuer-uri", issuer.uri(),
                     "security.auth.properties.audience", "pangrova")));
-            var bootstrap = new SecurityBootstrap(configWith(security), dataSource, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
+            var bootstrap = PostgresGrantFixture.bootstrap(configWith(security), dataSource);
             try {
                 bootstrap.start();
                 assertThat(bootstrap.isHealthy()).isTrue();

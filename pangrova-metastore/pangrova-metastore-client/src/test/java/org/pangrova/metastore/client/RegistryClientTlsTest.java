@@ -940,6 +940,39 @@ final class RegistryClientTlsTest {
         }
     }
 
+    @Test void disconnectedRetirementKeepsTheOriginalLease() throws Exception {
+        disconnectedRetirement(false);
+    }
+
+    @Test void disconnectedUnregisterRetainsTheDrainingLease() throws Exception {
+        disconnectedRetirement(true);
+    }
+
+    private void disconnectedRetirement(boolean unregister) throws Exception {
+        try (var f = new Fixture()) {
+            var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));
+            session.register(Optional.empty(), Instant.now().plusSeconds(4));
+            var ready = session.markReady(Instant.now().plusSeconds(4));
+            var current = unregister ? session.beginDrain(Instant.now().plusSeconds(4)) : ready;
+            var channel = (io.grpc.ManagedChannel) f.client.channel();
+            var disconnected = new java.util.concurrent.CountDownLatch(1);
+            channel.notifyWhenStateChanged(io.grpc.ConnectivityState.READY, disconnected::countDown);
+            assertTrue(f.server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS));
+            assertTrue(disconnected.await(5, TimeUnit.SECONDS));
+            assertEquals(Status.Code.DEADLINE_EXCEEDED, assertThrows(StatusRuntimeException.class,
+                    () -> {
+                        var deadline = Instant.now().plusMillis(300);
+                        if (unregister) session.unregister(deadline);
+                        else session.beginDrain(deadline);
+                    }).getStatus().getCode());
+            assertFalse(session.unresolved());
+            assertFalse(session.terminal());
+            assertEquals(current, session.current().orElseThrow());
+            assertEquals(unregister ? 3 : 2, f.service.mutations.get());
+            assertEquals(0, f.service.resolutions.get());
+        }
+    }
+
     @Test void expiredWorkerRenewalPreservesReadyUntilAnActualDispatch() throws Exception {
         try (var f = new Fixture()) {
             var session = f.client.workerMembership(ROUTE, registration("a", 2), Duration.ofSeconds(30));

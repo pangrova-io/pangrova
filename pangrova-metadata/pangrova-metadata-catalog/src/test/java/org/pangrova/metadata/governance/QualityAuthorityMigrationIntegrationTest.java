@@ -1,6 +1,5 @@
 package org.pangrova.metadata.governance;
 
-import org.pangrova.persistence.governance.postgresql.JdbcQualityRuleStore;
 import org.flywaydb.core.Flyway;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 import org.junit.jupiter.api.BeforeEach;
@@ -32,13 +31,18 @@ class QualityAuthorityMigrationIntegrationTest {
         insertLegacyRule();
         insertLegacyResult();
         migrate();
-        var rule = new JdbcQualityRuleStore(dataSource).getRule(1).orElseThrow();
-        assertThat(rule.ruleName()).isEqualTo("legacy_rule");
-        assertThat(rule.checkExpression()).isEqualTo("amount > 0");
-        assertThat(rule.message()).isNull();
-        assertThat(rule.schedule()).isEqualTo("0 0 * * * ?");
-        assertThat(rule.createdAt().toString()).isEqualTo("2026-01-01T00:00:00Z");
-        assertThat(rule.updatedAt().toString()).isEqualTo("2026-01-02T00:00:00Z");
+        try (var connection = dataSource.getConnection(); var statement = connection.createStatement();
+                var rule = statement.executeQuery("SELECT rule_name,check_expression,message,schedule,"
+                        + "created_at,updated_at FROM quality_rules WHERE rule_id=1")) {
+            assertThat(rule.next()).isTrue();
+            assertThat(rule.getString("rule_name")).isEqualTo("legacy_rule");
+            assertThat(rule.getString("check_expression")).isEqualTo("amount > 0");
+            assertThat(rule.getString("message")).isNull();
+            assertThat(rule.getString("schedule")).isEqualTo("0 0 * * * ?");
+            assertThat(rule.getTimestamp("created_at").toInstant().toString()).isEqualTo("2026-01-01T00:00:00Z");
+            assertThat(rule.getTimestamp("updated_at").toInstant().toString()).isEqualTo("2026-01-02T00:00:00Z");
+            assertThat(rule.next()).isFalse();
+        }
         assertThat(count("quality_rules")).isEqualTo(1);
         assertThat(count("quality_check_results")).isEqualTo(1);
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement();

@@ -580,8 +580,6 @@ final class QueryBootstrap {
     }
     private NativeWriteCommitTracker writeCommitTracker;
     private org.pangrova.persistence.query.api.commit.WriteCommitJournal writeCommitJournal;
-    private org.pangrova.coordinator.query.task.write.WriteCommitRecoveryService
-            writeCommitRecoveryService;
     private SelfIntelligenceBootstrap selfIntelligence;
     private volatile java.util.concurrent.ScheduledFuture<?> artifactPoll;
     private static final long TRAINING_PUBLICATION_POLL_SECONDS = 60;
@@ -617,7 +615,7 @@ final class QueryBootstrap {
         this.config = config;
         this.tracingProvider = tracingProvider;
         this.metricsProvider = metricsProvider;
-        fileServices = QueryFileServices.select(metaRuntime, metadataDataSource);
+        fileServices = metaRuntime == null ? null : QueryFileServices.fromMeta(metaRuntime);
         this.metaRuntime = metaRuntime;
         this.accessControl = fileServices == null ? accessControl : fileServices.accessControl(accessControl);
         this.metadataBootstrap = metadataBootstrap;
@@ -674,26 +672,20 @@ final class QueryBootstrap {
         initSpeculation();
         CatalogRegistry catalog = metadataBootstrap != null
                 ? metadataBootstrap.catalogRegistry() : null;
-        if (catalog == null && metaTaskEmitterFactory != null
-                && metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority source) {
-            this.writeCommitTracker = new NativeWriteCommitTracker(new MetaManagedInsert(
-                    source, metaCatalogProjection, secretResolver, config.core().pluginDirectory()));
-        } else {
-            this.writeCommitTracker = catalog != null || metaTaskEmitterFactory != null
-                    ? new NativeWriteCommitTracker() : null;
+        if (metaTaskEmitterFactory == null
+                || !(metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority source)) {
+            throw new IllegalStateException("Query dispatch requires the selected Meta catalog and task authority");
         }
+        writeCommitTracker = new NativeWriteCommitTracker(new MetaManagedInsert(
+                source, metaCatalogProjection, secretResolver, config.core().pluginDirectory()));
         org.pangrova.materialization.usecase.ReaderPinLeases readerPinLeases =
                 createReaderPinLeases();
         var skipRatios = new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator();
         var compilerFactory = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases,
                 accessControl, skipRatios, indexMetadataStore(moduleBootstrap), createNativeMaterializationCommits());
-        SqlCompiler compiler = metadataBootstrap == null
-                && metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority
-                ? compilerFactory.buildSqlCompiler(metaCatalogAuthority, metaCatalogProjection,
-                        new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver))
-                : compilerFactory.buildSqlCompiler();
-        taskScheduler = QueryPlacementFactory.create(
-                moduleBootstrap != null ? moduleBootstrap.getTenantStore() : null, config.query().placementProvider());
+        SqlCompiler compiler = compilerFactory.buildSqlCompiler(source, metaCatalogProjection,
+                new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver));
+        taskScheduler = QueryPlacementFactory.createShared(config.query().placementProvider());
         if (metadataDataSource != null) {
             artifactBuildStore = jdbcStores.generations().builds(
                     metadataDataSource);
@@ -702,8 +694,7 @@ final class QueryBootstrap {
         auditEmitter = runtimeFactory.createAuditEmitter();
         stageImports = new StageImportRuntime.Dependencies(
                 metadataDataSource, catalog, accessControl, config, workerManager, auditEmitter,
-                moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver(), coordinationService,
-                fileServices).open(releasePolicies.exactStage(), secretResolver);
+                tenantResolver(), coordinationService, fileServices).open(releasePolicies.exactStage(), secretResolver);
         wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog, skipRatios), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
                 queryDispatcher, stateJournal, auditEmitter,
@@ -714,18 +705,23 @@ final class QueryBootstrap {
         queryDispatcher.setRealtimeCreateCompletionExecutor(asyncSubmitExecutor);
         submitDeadlines = queryManagerResult.submitDeadlines();
         durableRecovery.installShuffleCleanup(queryManager, queryDispatcher);
-        taskStatusReceiver = buildTaskStatusReceiver();
+        taskStatusReceiver = buildTaskStatusReceiver(source);
+        // The remaining non-SQL journal consumers own CDC checkpoints and specialized
+        // publication receipts. Never expose their authority to the SQL task receiver.
+        if (streamingBootstrap != null || stageImports != null
+                || releasePolicies.retainedRealtimeHistory().isPresent()) {
+            writeCommitJournal = WriteCommitComponentFactory.createJournal(metadataDataSource);
+        }
         if (stageImports != null) {
             stageImports.start(queryManager, stateJournal, writeCommitJournal,
                     remoteTaskDispatcher);
         }
         if (releasePolicies.retainedRealtimeHistory().isPresent()
                 && (queryExecutionBootstrap.trainingDatasetService() == null || moduleBootstrap == null
-                    || moduleBootstrap.getTenantResolver() == null || writeCommitJournal == null)) {
+                    || writeCommitJournal == null)) {
             throw new IllegalStateException("Retained event history requires its original Dataset and journal owners");
         }
-        if (queryExecutionBootstrap.trainingDatasetService() != null && moduleBootstrap != null
-                && moduleBootstrap.getTenantResolver() != null) {
+        if (queryExecutionBootstrap.trainingDatasetService() != null && moduleBootstrap != null) {
             trainingDatasetReads = new org.pangrova.coordinator.feature.TrainingDatasetReadService(
                     queryExecutionBootstrap.trainingDatasetService(), queryManager, queryDispatcher, taskTracker,
                     stateJournal::appendTaskIssuancesSync,
@@ -1255,33 +1251,16 @@ final class QueryBootstrap {
         speculationScheduler.start();
     }
 
-    private TaskStatusReceiver buildTaskStatusReceiver() {
-        CatalogRegistry catalog = metadataBootstrap != null
-                ? metadataBootstrap.catalogRegistry() : null;
+    private TaskStatusReceiver buildTaskStatusReceiver(CoordinatorMetaCatalogAuthority source) {
         DAGDispatchEngine engine = queryDispatcher.dagEngine();
         engine.setOperatorStatsRegistry(queryAuditServices.operatorStatsRegistry());
-        ManagedWriteJournal.CommitAuthority managedWrite = null;
-        if (writeCommitTracker != null && writeCommitTracker.managedInserts().isPresent()) {
-            if (!(metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority source)) {
-                throw new IllegalStateException("Managed writer requires the selected Meta catalog");
-            }
-            managedWrite = new ManagedWriteJournal.CommitAuthority(
-                    new MetaWriteQualityGate(source, metaCatalogProjection,
-                    sourceObjects, () -> qualityReads, () -> queryManager),
-                    WriteCommitComponentFactory.managedJournal(metaQueryJournal));
-        } else {
-            writeCommitJournal = WriteCommitComponentFactory.createJournal(metadataDataSource);
-            writeCommitRecoveryService = WriteCommitComponentFactory.createRecoveryService(
-                    writeCommitJournal, catalog,
-                    WriteCommitComponentFactory.createQuarantineStore(metadataDataSource), originalSdkWrites);
-        }
-        TaskStatusReceiver receiver = createTaskStatusReceiver(catalog, engine, managedWrite);
+        var managedWrite = new ManagedWriteJournal.CommitAuthority(
+                new MetaWriteQualityGate(source, metaCatalogProjection,
+                        sourceObjects, () -> qualityReads, () -> queryManager),
+                WriteCommitComponentFactory.managedJournal(metaQueryJournal));
+        TaskStatusReceiver receiver = createTaskStatusReceiver(engine, managedWrite);
         originalSdkWrites.ifPresent(receiver::setOriginalSdkWrites);
-        org.pangrova.coordinator.query.task.write.WriteCommitFencer fencer =
-                WriteCommitComponentFactory.createFencer(coordinationService);
-        if (fencer != null) {
-            receiver.setWriteCommitFencer(fencer);
-        }
+        receiver.setWriteCommitFencer(WriteCommitComponentFactory.createFencer(coordinationService));
         return receiver;
     }
 
@@ -1359,18 +1338,9 @@ final class QueryBootstrap {
         if (recoveredTaskDrains != null) recoveredTaskDrains.track(claims);
     }
 
-    java.util.Set<String> recoverWriteCommitIntents(
-            java.util.List<org.pangrova.execution.api.ownership.ExecutionAnchor> claimed) {
-        return durableRecovery.recover(claimed, writeCommitRecoveryService);
-    }
-
-    /**
-     * Chooses the receiver wiring: the speculation-aware variant additionally carries the
-     * duplicate-task resolver and remote dispatcher needed to launch a straggler's duplicate and
-     * cancel the loser.
-     */
+    /** The speculative receiver also needs the duplicate launcher and the dispatcher to cancel losers. */
     private TaskStatusReceiver createTaskStatusReceiver(
-            CatalogRegistry catalog, StageCompletionCallback stageCallback,
+            StageCompletionCallback stageCallback,
             ManagedWriteJournal.CommitAuthority managedWrite) {
         boolean speculative = config.speculationEnabled() && speculativeTaskLauncher != null;
         org.pangrova.coordinator.query.task.report.GenerationWorkReportSink artifactSink =
@@ -1385,9 +1355,9 @@ final class QueryBootstrap {
                 speculative ? speculativeTaskLauncher : null,
                 speculative ? new DuplicateTaskResolver() : null,
                 speculative ? remoteTaskDispatcher : null,
-                queryManager.getStateJournal(), catalog, writeCommitTracker, stageCallback,
+                queryManager.getStateJournal(), null, writeCommitTracker, stageCallback,
                 moduleBootstrap != null ? moduleBootstrap.getLineageEmitter() : null,
-                writeCommitJournal, managedWrite, artifactSink));
+                null, managedWrite, artifactSink));
         receiver.setOperatorStatsRegistry(queryAuditServices.operatorStatsRegistry());
         return receiver;
     }
@@ -1434,8 +1404,8 @@ final class QueryBootstrap {
 
     AccessControl accessControl() { return accessControl; }
 
-    org.pangrova.security.tenant.TenantResolver tenantResolver() {
-        return moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver();
+    org.pangrova.security.api.tenant.ActiveTenantResolver tenantResolver() {
+        return java.util.Objects.requireNonNull(metaSqlSessionMembership, "Meta membership must be selected");
     }
 
     org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource() {
@@ -1682,7 +1652,7 @@ final class QueryBootstrap {
     TrainingDatasetsResource trainingDatasetsResource() {
         if (trainingDatasetReads == null) return null;
         return new TrainingDatasetsResource(
-                trainingDatasetReads, moduleBootstrap.getTenantResolver(), new OtelExecutionTraceContextFactory(),
+                trainingDatasetReads, tenantResolver(), new OtelExecutionTraceContextFactory(),
                 java.time.Clock.systemUTC(), config.physicalDatasetQualificationEnabled(),
                 this::retainedHistorySources, this::retainedHistoryProgress);
     }

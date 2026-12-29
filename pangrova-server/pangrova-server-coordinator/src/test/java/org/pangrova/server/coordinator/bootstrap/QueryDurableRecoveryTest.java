@@ -1,7 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import java.util.List;
-
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
@@ -16,7 +14,9 @@ class QueryDurableRecoveryTest {
     void unclaimedExecutionDoesNotEnterWriteOrShuffleRecovery() {
         var config = CoordinatorBootstrapConfig.withDefaults("coordinator-1", 0);
         try (var wiring = new QueryDurableRecovery(config, null, null)) {
-            assertThat(wiring.recover(List.of(), null)).isEmpty();
+            assertThatThrownBy(() -> wiring.cleanupJoinedResult(null, null))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("governed remote Shuffle");
             assertThatThrownBy(() -> wiring.resolveShuffleOwner("query-1"))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("not initialized");

@@ -51,7 +51,7 @@ import org.pangrova.query.api.session.StageImportWritePermit;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.audit.AuditEventEmitter;
-import org.pangrova.security.tenant.TenantResolver;
+import org.pangrova.security.api.tenant.ActiveTenantResolver;
 import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
 import org.pangrova.coordinator.file.importing.enums.StageSubjectGuard;
 import org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource;
@@ -92,7 +92,7 @@ final class StageImportRuntime implements AutoCloseable {
 
     record Dependencies(DataSource source, CatalogRegistry catalogs, AccessControl accessControl,
                         CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
-                        TenantResolver tenants, HighAvailabilityCoordinationService coordination,
+                        ActiveTenantResolver tenants, HighAvailabilityCoordinationService coordination,
                         QueryFileServices files) {
         CoordinatorMetaFileAuthority metaAuthority() {
             return files.metaAuthority();

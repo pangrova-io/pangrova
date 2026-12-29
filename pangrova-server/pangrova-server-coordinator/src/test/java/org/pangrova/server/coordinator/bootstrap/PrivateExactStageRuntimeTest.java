@@ -21,6 +21,9 @@ import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
+import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
+import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority;
+import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
@@ -79,6 +82,9 @@ class PrivateExactStageRuntimeTest {
                 "file.storage.oss.bucket", "stage-fixture", "file.storage.oss.region", "cn-hangzhou",
                 "file.storage.oss.endpoint", "https://storage.example.test", "file.storage.oss.prefix", "managed",
                 "file.storage.oss.sse", "AES256", "file.storage.oss.path-style-access", "true"));
+        var tenants = new JdbcTenantStore(db);
+        var files = new QueryFileServices(new JdbcFileSpaceRegistry(db), new JdbcStorageProfileRegistry(db),
+                new JdbcFileSpaceAuthority(db, tenants));
         try (var owner = new HighAvailabilityCoordinationService(
                     new org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease(db),
                     new JdbcExecutionAnchorStore(db));
@@ -87,7 +93,7 @@ class PrivateExactStageRuntimeTest {
                 var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 50, 24, 1000));
                 var runtime = StageImportRuntime.createPrivateExact(new StageImportRuntime.Dependencies(db, catalog,
                         access, config, new WorkerManager(new InMemoryWorkerRegistry()), new AuditEventEmitter(e -> {}),
-                        new TenantResolver(new JdbcTenantStore(db)), owner, QueryFileServices.select(null, db)),
+                        new TenantResolver(tenants), owner, files),
                         file, keys, new FileSecretProvider(directory))) {
             runtime.start(null, journal, null, remote);
             assertThat(runtime.publicResource()).isNull();

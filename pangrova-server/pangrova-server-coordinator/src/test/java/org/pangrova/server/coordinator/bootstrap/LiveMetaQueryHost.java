@@ -24,6 +24,9 @@ import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
 import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.security.api.authentication.AuthenticationRequest;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 import org.pangrova.server.coordinator.http.endpoint.LiveReceiptRecovery;
 import org.pangrova.transport.client.FlightResultFetcher;
@@ -172,7 +175,7 @@ public final class LiveMetaQueryHost {
                 LiveQualityRuleSql.verify(issuer, port, setup.directory(), false, remote, scheduled ? host : null);
             }
             var witnessed = storage.versions();
-            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? (scheduled ? 18 : remote ? 20 : 14) : 0)).containsAll(versions);
+            assertThat(witnessed).hasSize(versions.size() + (semantic ? 12 : setup.routes().quality() ? (scheduled ? 18 : remote ? 20 : 18) : 0)).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
                     journal.originalEndpoint(), journal.outcome(), witnessed, journal.selection(), journal.audit(),
@@ -419,6 +422,7 @@ public final class LiveMetaQueryHost {
                 assertThat(host.getWorkerManager().getActiveWorkers()).extracting(WorkerInfo::workerId)
                         .containsExactlyElementsOf(initialWorkers);
                 System.out.println("PASS real CoordinatorBootstrap Ready, Rust discovery and no JDBC authority");
+                if (WRITER.equals(id)) verifyActiveTenant(host, config, issuer);
                 result = verification.run(host, identity, issuer);
             }
             assertThat(host.isStarted()).isFalse();
@@ -429,6 +433,23 @@ public final class LiveMetaQueryHost {
                 next.closeAfterDrain(() -> {});
             }
             return result;
+        }
+    }
+
+    private static void verifyActiveTenant(CoordinatorBootstrap host, CoordinatorBootstrapConfig config,
+            SignedOidcIssuer issuer) throws Exception {
+        try (var auth = SecurityBootstrap.startAuthentication(config.securityConfig());
+                var request = new AuthenticationRequest(null, null, issuer.token("pangrova", true, PRINCIPAL),
+                        null, Map.of(), "127.0.0.1")) {
+            var authenticated = auth.authenticate(request);
+            assertThat(authenticated.success()).isTrue();
+            var user = authenticated.userIdentity();
+            assertThat(host.requireActiveTenant(user)).isEqualTo(TENANT);
+            var mismatch = new UserIdentity(user.principal(), user.groups(), Map.of("tenant_id", "foreign"),
+                    user.authenticatedAt());
+            assertThatThrownBy(() -> host.requireActiveTenant(mismatch))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            System.out.println("PASS signed active tenant resolved through Meta and foreign claim rejected");
         }
     }
 

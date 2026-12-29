@@ -235,13 +235,10 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
     // ========================================================================
 
     @Test
-    void tenantResolverAndQuotaCheckerWiredWhenEnabled() {
-        try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startTenant(buildAllModulesEnabled(), null);
-
-            assertThat(wiring.getTenantResolver()).isNotNull();
-            assertThat(wiring.getQuotaChecker()).isNotNull();
-        }
+    void tenantIsolationCannotUseAnUnauthenticatedDeployment() {
+        var disabled = CoordinatorBootstrapConfig.withDefaults("without-tenants", 0);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> SecurityBootstrap.meta(disabled, () -> null))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("tenant isolation");
     }
 
     // ========================================================================

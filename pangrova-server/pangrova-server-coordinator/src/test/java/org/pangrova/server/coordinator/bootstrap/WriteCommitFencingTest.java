@@ -17,6 +17,8 @@ class WriteCommitFencingTest {
                 .isInstanceOf(NullPointerException.class).hasMessage("metadataDataSource");
         assertThatThrownBy(() -> WriteCommitComponentFactory.createQuarantineStore(null))
                 .isInstanceOf(NullPointerException.class).hasMessage("metadataDataSource");
+        assertThatThrownBy(() -> WriteCommitComponentFactory.createFencer(null))
+                .isInstanceOf(NullPointerException.class).hasMessage("coordinationService");
         assertThatThrownBy(() -> WriteCommitComponentFactory.managedJournal(null))
                 .isInstanceOf(NullPointerException.class).hasMessage("Meta journal");
     }

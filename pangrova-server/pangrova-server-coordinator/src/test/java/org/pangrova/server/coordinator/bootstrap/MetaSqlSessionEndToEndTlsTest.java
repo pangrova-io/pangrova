@@ -421,6 +421,48 @@ final class MetaSqlSessionEndToEndTlsTest {
     }
 
     @Test
+    void activeTenantSelectionDoesNotOpenSessionsOrReserveQueries() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
+            var resolver = fixture.sessionMembership();
+            var user = fixture.authenticatedUser(issuer);
+            var state = fixture.state;
+            assertThatThrownBy(() -> resolver.requireActiveTenant(null))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThat(state.membershipReads).hasValue(0);
+            assertThat(resolver.requireActiveTenant(user)).isEqualTo(TENANT);
+            state.membershipTenant = "moved";
+            assertThat(resolver.requireActiveTenant(user)).isEqualTo("moved");
+            var previous = new UserIdentity(user.principal(), user.groups(), Map.of("tenant_id", TENANT),
+                    user.authenticatedAt());
+            assertThatThrownBy(() -> resolver.requireActiveTenant(previous))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThat(state.membershipReads).hasValue(3);
+            assertThat(state.issuerReads).hasValue(0);
+            assertThat(state.initialReservations).hasValue(0);
+        }
+    }
+
+    @Test
+    void activeTenantSelectionRejectsInactiveExpiredAndDrainingAuthority() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
+            var resolver = fixture.sessionMembership();
+            var user = fixture.authenticatedUser(issuer);
+            var state = fixture.state;
+            state.tenantActive = false;
+            assertThatThrownBy(() -> resolver.requireActiveTenant(user))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            state.tenantActive = true;
+            state.expiredMembership = true;
+            assertThatThrownBy(() -> resolver.requireActiveTenant(user)).isInstanceOf(QueryRejectedException.class);
+            state.expiredMembership = false;
+            assertThat(resolver.requireActiveTenant(user)).isEqualTo(TENANT);
+            state.membership = CoordinatorMemberLifecycle.COORDINATOR_MEMBER_DRAINING;
+            assertThatThrownBy(() -> resolver.requireActiveTenant(user)).isInstanceOf(QueryRejectedException.class);
+            assertThat(state.membershipReads).hasValue(3);
+        }
+    }
+
+    @Test
     void zeroCeilingsAndOccupiedLocalSlotsDenyOnlyNewQueryCapacity() throws Exception {
         try (var issuer = new SignedOidcIssuer(); var fixture = new Fixture(List.of(oauth(issuer)))) {
             var port = fixture.queryRuntime(issuer, UUID.randomUUID().toString()).tenantAdmission();

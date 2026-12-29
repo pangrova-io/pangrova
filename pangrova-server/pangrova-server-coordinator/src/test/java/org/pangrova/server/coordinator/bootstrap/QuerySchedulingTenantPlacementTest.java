@@ -3,6 +3,8 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
+import org.pangrova.persistence.security.api.tenant.TenantStore;
+import org.pangrova.scheduler.api.placement.TenantPlacementResolver;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.persistence.security.memory.tenant.InMemoryTenantStore;
 import org.pangrova.security.api.tenant.Tenant;
@@ -20,6 +22,8 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -29,7 +33,7 @@ class QuerySchedulingTenantPlacementTest {
     void configuredAuthorityDistinguishesSharedPoolUnknownAndInactiveTenants() {
         var store = new InMemoryTenantStore();
         store.createTenant(tenant(TenantStatus.ACTIVE, null));
-        var resolver = QueryPlacementFactory.tenantPlacement(store);
+        var resolver = tenantPlacement(store);
         assertThat(resolver.resourcePool("tenant-a")).isEmpty();
         store.updateTenant(tenant(TenantStatus.ACTIVE, "pool-b"));
         assertThat(resolver.resourcePool("tenant-a")).contains("pool-b");
@@ -43,7 +47,13 @@ class QuerySchedulingTenantPlacementTest {
 
     @Test
     void deploymentWithoutTenantAuthorityExplicitlyUsesSharedWorkers() {
-        assertThat(QueryPlacementFactory.tenantPlacement(null).resourcePool("identity-not-pool")).isEmpty();
+        var scheduler = QueryPlacementFactory.createShared("load-balanced");
+        var assigned = worker("tenant-a");
+        var shared = TestWorkerInfoBuilder.active("shared", "127.0.0.1", 8080, 8081);
+        assertThat(scheduler.selectWorkerForTenant(1L, List.of(assigned), "tenant-a")).isEmpty();
+        assertThat(scheduler.selectWorkerForTenant(1L, List.of(assigned, shared), "tenant-a")).contains(shared);
+        assertThatThrownBy(() -> tenantPlacement(null))
+                .isInstanceOf(NullPointerException.class).hasMessageContaining("placement authority");
     }
 
     @Test
@@ -66,7 +76,7 @@ class QuerySchedulingTenantPlacementTest {
             counted.setCurrentSchema(connection.getSchema());
         }
         var scheduler = new TaskScheduler(new LoadBalancedStrategy(),
-                QueryPlacementFactory.tenantPlacement(new JdbcTenantStore(counted)));
+                tenantPlacement(new JdbcTenantStore(counted)));
         var original = worker("pool-a");
         var next = worker("pool-b");
         var candidates = List.of(original, next);
@@ -88,6 +98,22 @@ class QuerySchedulingTenantPlacementTest {
         writer.updateTenant(tenant(TenantStatus.SUSPENDED, "pool-b"));
         assertThatThrownBy(() -> scheduler.bindTenant("tenant-a")).isInstanceOf(NoAvailableWorkerException.class);
         assertThat(reads).hasValue(3);
+    }
+
+    /** Isolated reference store for verifying the scheduler's per-cohort placement contract. */
+    private static TenantPlacementResolver tenantPlacement(TenantStore store) {
+        Objects.requireNonNull(store, "placement authority");
+        return tenantId -> {
+            if (tenantId == null || tenantId.isBlank()) {
+                throw new NoAvailableWorkerException("Tenant identity is required for placement");
+            }
+            var placement = store.getPlacement(tenantId)
+                    .orElseThrow(() -> new NoAvailableWorkerException("Unknown tenant for placement: " + tenantId));
+            if (placement.status() != TenantStatus.ACTIVE) {
+                throw new NoAvailableWorkerException("Inactive tenant for placement: " + tenantId);
+            }
+            return Optional.ofNullable(placement.resourcePool());
+        };
     }
 
     private static WorkerInfo worker(String pool) {

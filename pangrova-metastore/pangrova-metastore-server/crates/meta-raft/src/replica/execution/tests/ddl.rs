@@ -3,7 +3,7 @@
 use super::*;
 use meta_protocol::{
     journal::{
-        acceptance::{JournalProviderActor, JournalTransfer, QueryJournalDraft},
+        acceptance::{JournalProviderActor, JournalTransfer, QueryJournalDraft, QueryWriteDraft},
         command::JournalEventSelector,
         provider::{query_journal_provider_key, QueryJournalProviderAuthority},
     },
@@ -260,32 +260,9 @@ impl Foreground<'_> {
         admission: &OriginalQueryAdmission,
         serial: u8,
     ) -> [u8; 32] {
-        let db = self.db;
-        let actor = &self.journal_actor;
-        let (_, authority) = QueryJournalProviderAuthority::decode(&value(
-            db,
-            Family::State,
-            &query_journal_provider_key(generation(db)).unwrap(),
-        ))
-        .unwrap();
-        let policy = authority.policy;
         let query = &owner.execution_id;
         let event_id = [serial; 16];
-        let content_sha256 = admission.scoped_request_fingerprint;
-        let hex = |b: &[u8]| b.iter().map(|v| format!("{v:02x}")).collect::<String>();
-        let target = ImmutableObjectTarget {
-            provider: policy.provider,
-            scope_sha256: policy.scope_sha256,
-            object_key: format!(
-                "{}/{}/{}/{}.json",
-                policy.key_prefix,
-                hex(&Sha256::digest(query.as_bytes())),
-                hex(&event_id),
-                hex(&content_sha256)
-            ),
-            size_bytes: 42,
-            content_sha256,
-        };
+        let target = self.target(query, event_id, admission.scoped_request_fingerprint);
         let acceptance_sha256 = Sha256::digest(event_id).into();
         let draft = QueryJournalDraft {
             owner: owner.clone(),
@@ -304,10 +281,103 @@ impl Foreground<'_> {
             acceptance_sha256,
             target: target.clone(),
         };
-        let selector = JournalEventSelector {
-            query_id: query.clone(),
+        self.publish(sm, f, owner, QueryJournalIntent::Reserve(draft))
+            .await;
+        acceptance_sha256
+    }
+
+    pub(super) async fn write_original(
+        &self,
+        sm: &RaftReplica,
+        f: &mut QualifiedExecutionFixture,
+        permit: &meta_protocol::managed::iceberg::IcebergWritePermit,
+        source_intent_sha256: Option<[u8; 32]>,
+    ) {
+        let event_id = [if source_intent_sha256.is_none() {
+            171
+        } else {
+            172
+        }; 16];
+        let digest =
+            Sha256::digest(source_intent_sha256.unwrap_or(permit.commit_fingerprint)).into();
+        let draft = QueryWriteDraft {
+            owner: permit.owner.clone(),
             event_id,
-            draft_sha256: draft.commitment(policy.maximum_event_bytes).unwrap(),
+            acceptance_sha256: permit.acceptance_sha256,
+            commit_fingerprint: permit.commit_fingerprint,
+            source_intent_sha256,
+            target: self.target(&permit.owner.execution_id, event_id, digest),
+        };
+        self.publish(
+            sm,
+            f,
+            &permit.owner,
+            QueryJournalIntent::ReserveWrite(draft),
+        )
+        .await;
+    }
+
+    fn policy(&self) -> meta_protocol::journal::provider::QueryJournalProviderPolicy {
+        let (_, authority) = QueryJournalProviderAuthority::decode(&value(
+            self.db,
+            Family::State,
+            &query_journal_provider_key(generation(self.db)).unwrap(),
+        ))
+        .unwrap();
+        authority.policy
+    }
+
+    fn target(
+        &self,
+        query: &str,
+        event_id: [u8; 16],
+        content_sha256: [u8; 32],
+    ) -> ImmutableObjectTarget {
+        let policy = self.policy();
+        let hex = |b: &[u8]| b.iter().map(|v| format!("{v:02x}")).collect::<String>();
+        ImmutableObjectTarget {
+            provider: policy.provider,
+            scope_sha256: policy.scope_sha256,
+            object_key: format!(
+                "{}/{}/{}/{}.json",
+                policy.key_prefix,
+                hex(&Sha256::digest(query.as_bytes())),
+                hex(&event_id),
+                hex(&content_sha256)
+            ),
+            size_bytes: 42,
+            content_sha256,
+        }
+    }
+
+    async fn publish(
+        &self,
+        sm: &RaftReplica,
+        f: &mut QualifiedExecutionFixture,
+        owner: &DdlExecutionOwner,
+        reserve: QueryJournalIntent,
+    ) {
+        let db = self.db;
+        let actor = &self.journal_actor;
+        let policy = self.policy();
+        let max = policy.maximum_event_bytes;
+        let (event_id, draft_sha256, target) = match &reserve {
+            QueryJournalIntent::Reserve(draft) => (
+                draft.event_id,
+                draft.commitment(max).unwrap(),
+                draft.target.clone(),
+            ),
+            QueryJournalIntent::ReserveWrite(draft) => (
+                draft.event_id,
+                draft.commitment(max).unwrap(),
+                draft.target.clone(),
+            ),
+            _ => panic!("expected initial or managed write"),
+        };
+        let selector = JournalEventSelector {
+            query_id: owner.execution_id.clone(),
+            event_id,
+            draft_sha256,
         };
         let start = QueryJournalIntent::Start {
             selector: selector.clone(),
@@ -327,12 +397,12 @@ impl Foreground<'_> {
             provider: target.provider,
             scope_sha256: target.scope_sha256,
             object_key: target.object_key,
-            version_id: format!("published-{serial}"),
+            version_id: format!("published-{}", event_id[0]),
             size_bytes: target.size_bytes,
-            content_sha256,
+            content_sha256: target.content_sha256,
         };
         for op in [
-            QueryJournalIntent::Reserve(draft),
+            reserve,
             start,
             QueryJournalIntent::Ack {
                 selector: selector.clone(),
@@ -367,6 +437,5 @@ impl Foreground<'_> {
                 "{response:?}"
             );
         }
-        acceptance_sha256
     }
 }

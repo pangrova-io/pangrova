@@ -341,12 +341,7 @@ final class QueryExecutionBootstrap {
                         new MetaAlterCatalogTask(authority, metaCatalogProjection));
             }
             metadataFactory = new MetadataExecutionFactory(tasks);
-            if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
-                new MetaColumnTags(authority, metaCatalogProjection, metaSecrets).register(metadataFactory);
-                MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection,
-                        sourceObjects, manualReads, config.role().isMaintenance() && moduleBootstrap != null
-                                ? Optional.of(moduleBootstrap::validateQualitySchedule) : Optional.empty());
-            }
+            registerMetaGovernanceTasks();
             registerSemanticViewTasks(metadataFactory);
             if (writeCommitTracker != null && writeCommitTracker.managedInserts().isPresent()) {
                 var inserts = org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory.managedInsert(
@@ -426,11 +421,7 @@ final class QueryExecutionBootstrap {
         SecurityAdministrationBootstrap.register(metadataFactory, config, metadataDataSource);
         registerStorageProfileTasks(metadataFactory, accessControl);
         registerFileSpaceTasks(metadataFactory, accessControl, metadataDataSource, auditEmitter);
-        if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
-            MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection,
-                    sourceObjects, manualReads, config.role().isMaintenance() && moduleBootstrap != null
-                            ? Optional.of(moduleBootstrap::validateQualitySchedule) : Optional.empty());
-        }
+        registerMetaGovernanceTasks();
 
         var planFactory = new org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory(
                 new org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactoryContext(
@@ -609,8 +600,6 @@ final class QueryExecutionBootstrap {
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.DropBranch.class, alterTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.CreateTag.class, alterTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.DropTag.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.SetColumnTag.class, alterTableTask);
-        tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.UnsetColumnTag.class, alterTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.Adopt.class, alterTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.Unlink.class, alterTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.CreateSchemaStatement.class, createSchemaTask);
@@ -843,6 +832,15 @@ final class QueryExecutionBootstrap {
         return SemanticViewService.forStatement(
                 new MetaSemanticViewStore(selected, sourceObjects.map(SemanticDefinitionObjects::new), context),
                 selected);
+    }
+
+    private void registerMetaGovernanceTasks() {
+        if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
+            new MetaColumnTags(authority, metaCatalogProjection, metaSecrets).register(metadataFactory);
+            MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection,
+                    sourceObjects, manualReads, config.role().isMaintenance() && moduleBootstrap != null
+                            ? Optional.of(moduleBootstrap::validateQualitySchedule) : Optional.empty());
+        }
     }
 
     private void registerSemanticViewTasks(MetadataExecutionFactory factory) {

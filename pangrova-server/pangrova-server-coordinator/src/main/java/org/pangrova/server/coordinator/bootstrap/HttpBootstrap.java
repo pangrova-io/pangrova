@@ -48,7 +48,7 @@ final class HttpBootstrap {
     private final org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource;
     private final org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource
             stageImportSourceResource;
-    private final org.pangrova.security.tenant.TenantResolver tenantResolver;
+    private final org.pangrova.security.api.tenant.ActiveTenantResolver tenantResolver;
     private final org.pangrova.security.api.authorization.AccessControl accessControl;
     private final org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource;
     private final org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource lanceSnapshotResource;

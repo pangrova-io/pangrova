@@ -59,6 +59,7 @@ final class QueryTerminalAuditPages {
     static void verify(ListQueryTerminalAuditsRequest request, QueryTerminalAuditPage page,
             QueryTerminalAuditPage previous) {
         verifySubject(request, page);
+        verifyWindow(request, page);
         verifyCursor(request, page, previous);
         verifyCandidates(page, previous);
     }
@@ -76,14 +77,19 @@ final class QueryTerminalAuditPages {
         }
     }
 
-    private static void verifyCursor(ListQueryTerminalAuditsRequest request, QueryTerminalAuditPage page,
-            QueryTerminalAuditPage previous) {
+    private static void verifyWindow(ListQueryTerminalAuditsRequest request, QueryTerminalAuditPage page) {
         if (request.getLimit() < 1 || request.getLimit() > PAGE_SIZE
                 || page.getCandidatesCount() > request.getLimit()
                 || page.getHasMore() && page.getCandidatesCount() != request.getLimit()
                 || page.getThroughRevision() == 0
-                || Long.compareUnsigned(page.getThroughRevision(), page.getApplied().getIndex()) > 0
-                || page.hasAfterQueryId() != (previous != null)
+                || Long.compareUnsigned(page.getThroughRevision(), page.getApplied().getIndex()) > 0) {
+            throw invalid();
+        }
+    }
+
+    private static void verifyCursor(ListQueryTerminalAuditsRequest request, QueryTerminalAuditPage page,
+            QueryTerminalAuditPage previous) {
+        if (page.hasAfterQueryId() != (previous != null)
                 || !page.getAfterQueryId().equals(request.getAfterQueryId())) {
             throw invalid();
         }

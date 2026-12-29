@@ -25,8 +25,7 @@ import org.pangrova.file.api.authority.FileSpaceAuthority;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.security.api.tenant.ResolvedTenantContext;
-import org.pangrova.security.tenant.TenantResolver;
+import org.pangrova.security.api.tenant.ActiveTenantResolver;
 import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
 
 import java.util.Map;
@@ -55,17 +54,14 @@ public final class StageImportsResource {
     }
 
     /** Only governed imports or an explicitly enabled, fully qualified exact writer may serve clients. */
-    public StageImportsResource(StageImportJobService service, TenantResolver tenants) {
+    public StageImportsResource(StageImportJobService service, ActiveTenantResolver tenants) {
         this(service, tenants, Optional.empty());
     }
 
     /** The transactional deployment retains its original membership and publication locks. */
-    public StageImportsResource(StageImportJobService service, TenantResolver tenants,
+    public StageImportsResource(StageImportJobService service, ActiveTenantResolver tenants,
             Optional<Retirement> retirement) {
-        this(service, user -> tenants.resolve(user).filter(ResolvedTenantContext::isActive)
-                .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"))
-                .tenantId(), Optional.empty(), retirement);
-        Objects.requireNonNull(tenants);
+        this(service, tenants::requireActiveTenant, Optional.empty(), retirement);
     }
 
     /** Pin membership and FILE checks to the same authority through the control response. */

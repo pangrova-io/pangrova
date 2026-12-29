@@ -200,6 +200,14 @@ public final class LineageEventEmitter implements AutoCloseable {
         }
     }
 
+    /** A lifecycle owner may release its reference only after the backend thread has exited. */
+    public void closeAndJoin() {
+        close();
+        if (shutdownTimedOut()) {
+            throw new IllegalStateException("Governance lineage owner has not actually terminated");
+        }
+    }
+
     /** Commits an exact pre-frozen query fact; journal replay uses the same identity and payload. */
     public void record(QueryLineageFact fact) {
         java.util.Objects.requireNonNull(fact, "fact");

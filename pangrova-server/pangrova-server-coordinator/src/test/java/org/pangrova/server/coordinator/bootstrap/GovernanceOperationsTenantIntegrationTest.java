@@ -20,6 +20,7 @@ import org.pangrova.governance.runtime.quality.InMemoryQualityRuleStore;
 import org.pangrova.governance.api.quality.QualityRuleStore;
 import org.pangrova.governance.runtime.quality.CronScheduler;
 import org.pangrova.common.lifecycle.HealthCheckEndpoint;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.tenant.ResourceQuota;
 import org.pangrova.security.api.tenant.Tenant;
 import org.pangrova.security.api.enums.TenantRole;
@@ -48,6 +49,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Integration test verifying Governance, Operations, and Tenant modules
@@ -261,13 +263,17 @@ class GovernanceOperationsTenantIntegrationTest extends org.pangrova.server.coor
     }
 
     @Test
-    void tenantWiredInModuleIntegrationBootstrap() {
-        try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startTenant(buildAllModulesEnabled(), null);
-
-            assertThat(wiring.getTenantResolver()).isNotNull();
-            assertThat(wiring.getQuotaChecker()).isNotNull();
-        }
+    void tenantIdentifierRequiresCurrentMembershipAndMatchingClaim() {
+        var store = new InMemoryTenantStore();
+        store.createTenant(createTenant("t-resolve", 10));
+        store.addUserToTenant("t-resolve", "alice", TenantRole.MEMBER);
+        var resolver = new TenantResolver(store);
+        var user = createIdentity("alice");
+        assertThat(resolver.requireActiveTenant(user)).isEqualTo("t-resolve");
+        var other = new UserIdentity("alice", user.groups(), Map.of("tenant_id", "other"), user.authenticatedAt());
+        assertThatThrownBy(() -> resolver.requireActiveTenant(other)).isInstanceOf(AuthorizationDeniedException.class);
+        store.removeUserFromTenant("t-resolve", "alice");
+        assertThatThrownBy(() -> resolver.requireActiveTenant(user)).isInstanceOf(AuthorizationDeniedException.class);
     }
 
     @Test

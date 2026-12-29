@@ -15,11 +15,7 @@ import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 
-/**
- * Wires the distributed write-commit path: the commit journal, startup recovery of intents a
- * crashed predecessor left behind, and the leadership fence. Extracted from QueryBootstrap to
- * keep bootstrap wiring under the 500-line quality gate.
- */
+/** Binds SQL commits to the accepted Meta query and its live execution anchor. */
 final class WriteCommitComponentFactory {
 
     /** Managed table commits always use the accepted query journal and source CAS. */
@@ -42,14 +38,8 @@ final class WriteCommitComponentFactory {
     static WriteCommitRecoveryService createRecoveryService(
             WriteCommitJournal journal, CatalogRegistry catalog,
             WriteCommitQuarantineStore quarantineStore) {
-        return createRecoveryService(journal, catalog, quarantineStore, java.util.Optional.empty());
-    }
-
-    static WriteCommitRecoveryService createRecoveryService(WriteCommitJournal journal, CatalogRegistry catalog,
-            WriteCommitQuarantineStore quarantineStore,
-            java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
         WriteCommitReconciler reconciler = new DefaultWriteCommitReconciler(journal,
-                catalogName -> resolveCatalog(catalog, catalogName), originalSdkWrites);
+                catalogName -> resolveCatalog(catalog, catalogName));
         return new WriteCommitRecoveryService(journal, reconciler, quarantineStore);
     }
 
@@ -86,7 +76,7 @@ final class WriteCommitComponentFactory {
      * Builds the durable per-execution fence for the catalog-commit path.
      */
     static WriteCommitFencer createFencer(HighAvailabilityCoordinationService coordinationService) {
-        return coordinationService == null ? null : new ExecutionAnchorFencer(coordinationService);
+        return new ExecutionAnchorFencer(java.util.Objects.requireNonNull(coordinationService, "coordinationService"));
     }
 
     /**

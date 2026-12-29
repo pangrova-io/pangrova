@@ -1,14 +1,11 @@
 package org.pangrova.metadata.governance;
 
-import org.pangrova.persistence.governance.postgresql.JdbcQualityRuleStore;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
-import org.pangrova.governance.api.enums.Severity;
-import org.pangrova.governance.api.quality.DataQualityRule;
 import org.pangrova.governance.api.quality.QualityExecutionIdentity;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 
-import java.time.Instant;
+import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -26,12 +23,17 @@ class QualityExecutionIdentityMigrationIntegrationTest {
                     + "(1,'legacy','catalog','schema','orders','amount > 0','ERROR',true,'0 * * * *',now(),now())");
         }
         Flyway.configure().dataSource(source).locations("classpath:db/migration").load().migrate();
-        var store = new JdbcQualityRuleStore(source);
-        var legacy = store.getRule(1).orElseThrow();
-        assertThat(legacy.enabled()).isFalse();
-        assertThat(legacy.executionIdentity()).isNull();
-        assertThat(legacy.checkExpression()).isEqualTo("amount > 0");
-        assertThat(store.getAllEnabledRules()).isEmpty();
+        try (var connection = source.getConnection(); var statement = connection.createStatement();
+                var rule = statement.executeQuery("SELECT rule_id,enabled,execution_principal,execution_tenant,"
+                        + "check_expression FROM quality_rules WHERE rule_id=1 OR enabled")) {
+            assertThat(rule.next()).isTrue();
+            assertThat(rule.getLong("rule_id")).isEqualTo(1);
+            assertThat(rule.getObject("enabled")).isEqualTo(false);
+            assertThat(rule.getString("execution_principal")).isNull();
+            assertThat(rule.getString("execution_tenant")).isNull();
+            assertThat(rule.getString("check_expression")).isEqualTo("amount > 0");
+            assertThat(rule.next()).isFalse();
+        }
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
             assertThatThrownBy(() -> statement.execute("UPDATE quality_rules SET enabled=true WHERE rule_id=1"))
                     .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("quality_rule_execution_identity");
@@ -39,28 +41,43 @@ class QualityExecutionIdentityMigrationIntegrationTest {
                     .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("quality_rule_execution_identity");
         }
         var identity = new QualityExecutionIdentity("quality-owner", "tenant-a");
-        store.saveRule(new DataQualityRule(legacy.ruleId(), legacy.ruleName(), legacy.catalogName(),
-                legacy.schemaName(), legacy.tableName(), legacy.checkExpression(), legacy.severity(),
-                legacy.message(), true, legacy.schedule(), legacy.createdAt(), Instant.now(), identity, null));
-        var restarted = new JdbcQualityRuleStore(source);
-        assertThat(restarted.getAllEnabledRules()).singleElement()
-                .satisfies(rule -> assertThat(rule.executionIdentity()).isEqualTo(identity));
+        assign(source, identity);
+        assertEnabledIdentity(source, identity);
     }
 
     @Test
-    void definitionUpdatePersistsReplacementIdentityAcrossStoreRestart() throws Exception {
+    void definitionUpdatePersistsReplacementIdentityAcrossConnections() throws Exception {
         var source = SharedPostgresContainer.migratedDataSource("quality_identity_store");
-        var store = new JdbcQualityRuleStore(source);
-        Instant created = Instant.parse("2026-01-01T00:00:00Z");
-        store.saveRule(rule(created, new QualityExecutionIdentity("owner-a", "tenant-a")));
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("INSERT INTO quality_rules (rule_id,rule_name,catalog_name,schema_name,table_name,"
+                    + "check_expression,severity,enabled,schedule,created_at,updated_at,execution_principal,"
+                    + "execution_tenant) VALUES (1,'rule','catalog','schema','orders','amount > 0','ERROR',"
+                    + "true,'0 * * * *',now(),now(),'owner-a','tenant-a')");
+        }
+        assertEnabledIdentity(source, new QualityExecutionIdentity("owner-a", "tenant-a"));
         var replacement = new QualityExecutionIdentity("owner-b", "tenant-b");
-        store.saveRule(rule(created, replacement));
-        assertThat(new JdbcQualityRuleStore(source).getRule(1).orElseThrow().executionIdentity())
-                .isEqualTo(replacement);
+        assign(source, replacement);
+        assertEnabledIdentity(source, replacement);
     }
 
-    private static DataQualityRule rule(Instant created, QualityExecutionIdentity identity) {
-        return new DataQualityRule(1, "rule", "catalog", "schema", "orders", "amount > 0",
-                Severity.ERROR, "positive", true, "0 * * * *", created, created, identity, null);
+    private static void assign(DataSource source, QualityExecutionIdentity identity) throws Exception {
+        try (var connection = source.getConnection(); var statement = connection.prepareStatement(
+                "UPDATE quality_rules SET enabled=true,execution_principal=?,execution_tenant=? WHERE rule_id=1")) {
+            statement.setString(1, identity.principal());
+            statement.setString(2, identity.tenantId());
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
+    }
+
+    private static void assertEnabledIdentity(DataSource source, QualityExecutionIdentity expected) throws Exception {
+        try (var connection = source.getConnection(); var statement = connection.createStatement();
+                var row = statement.executeQuery(
+                        "SELECT rule_id,execution_principal,execution_tenant FROM quality_rules WHERE enabled")) {
+            assertThat(row.next()).isTrue();
+            assertThat(row.getLong("rule_id")).isEqualTo(1);
+            assertThat(row.getString("execution_principal")).isEqualTo(expected.principal());
+            assertThat(row.getString("execution_tenant")).isEqualTo(expected.tenantId());
+            assertThat(row.next()).isFalse();
+        }
     }
 }

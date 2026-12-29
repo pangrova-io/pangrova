@@ -96,6 +96,7 @@ pub(super) async fn publish(
     sm: &mut RaftReplica,
     f: &mut QualifiedExecutionFixture,
     case: Case,
+    session: &Foreground<'_>,
     result: &result::Committed,
     target: &QualityTarget,
     managed: &dyn Fn(&QualifiedExecutionFixture, Action, &str) -> SourceAuthorityCommand,
@@ -124,7 +125,12 @@ pub(super) async fn publish(
         let cmd = managed(f, publish(Some(Box::new(wrong))), &format!("wrong-{axis}"));
         denied(Box::pin(submit(sm, f, &cmd)).await);
     }
-    let cmd = managed(f, publish(Some(Box::new(permit))), "gated");
+    let cmd = managed(f, publish(Some(Box::new(permit.clone()))), "gated");
+    // A successful measurement cannot stand in for either journal original.
+    denied(Box::pin(submit(sm, f, &cmd)).await);
+    Box::pin(session.write_original(sm, f, &permit, None)).await;
+    denied(Box::pin(submit(sm, f, &cmd)).await);
+    Box::pin(session.write_original(sm, f, &permit, Some(cmd.intent_sha256))).await;
     let reply = Box::pin(submit(sm, f, &cmd)).await;
     if matches!(case, Case::PublishGate) {
         denied(reply);

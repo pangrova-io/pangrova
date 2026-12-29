@@ -4379,7 +4379,7 @@ artifacts:
       pangrova-metastore-query-memory: compile
       pangrova-metastore-query-postgresql: compile
       pangrova-metastore-security-api: compile
-      pangrova-metastore-security-memory: compile
+      pangrova-metastore-security-memory: test
       pangrova-metastore-security-postgresql: compile
       pangrova-metastore-streaming-memory: compile
       pangrova-metastore-streaming-postgresql: compile
@@ -4464,7 +4464,6 @@ artifacts:
         - pangrova-metastore-query-memory
         - pangrova-metastore-query-postgresql
         - pangrova-metastore-security-api
-        - pangrova-metastore-security-memory
         - pangrova-metastore-security-postgresql
         - pangrova-metastore-streaming-memory
         - pangrova-metastore-streaming-postgresql

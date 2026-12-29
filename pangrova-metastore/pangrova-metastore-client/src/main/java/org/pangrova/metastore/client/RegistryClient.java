@@ -107,8 +107,10 @@ final class RegistryClient {
         boolean registration = registrationMutation(request);
         requireWire(request, registration ? MAX_REGISTRATION_REQUEST : MAX_CONTROL_FRAME);
         RegistryReplyCodec.mutationRequest(request);
-        // Wait only before handing off this renewal. An entered operation still requires exact resolution.
-        if (request.hasRenew()) transport.awaitReady(deadline);
+        // A lease can outlive a connection. Only the handoff below can create an unresolved mutation.
+        if (request.hasRenew() || request.hasBeginDrain() || request.hasUnregister()) {
+            transport.awaitReady(deadline);
+        }
         var method = registration ? MUTATE_REGISTRATION : MUTATE;
         return MetaUnaryInvoker.invoke(channel, method, request, deadline, onDispatch, INVALID_RESPONSE,
                 response -> RegistryReplyCodec.mutation(request, response));
@@ -129,6 +131,7 @@ final class RegistryClient {
         requireWire(request, MAX_CONTROL_FRAME);
         WorkerRegistryIntentCodec.requireOpaque(request.getOperationId());
         WorkerRegistryIntentCodec.requireDigest(request.getIntentSha256());
+        transport.awaitReady(deadline);
         return unary(RESOLVE, request, deadline, response -> RegistryReplyCodec.resolve(request, response));
     }
 

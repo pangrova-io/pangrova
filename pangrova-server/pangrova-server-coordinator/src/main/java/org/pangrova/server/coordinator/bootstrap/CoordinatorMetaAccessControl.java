@@ -24,6 +24,10 @@ final class CoordinatorMetaAccessControl implements AccessControl {
         this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
     }
 
+    CoordinatorMetaCatalogAuthority catalogAuthority() {
+        return catalogs;
+    }
+
     @Override
     public void checkCanAccessCatalog(UserIdentity user, String catalog) {
         requireTarget(catalog);

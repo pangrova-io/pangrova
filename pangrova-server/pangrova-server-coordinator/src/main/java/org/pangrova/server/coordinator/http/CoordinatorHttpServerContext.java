@@ -66,7 +66,7 @@ public record CoordinatorHttpServerContext(
         org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource,
         org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource,
         SqlSessionResource sqlSessionResource,
-        org.pangrova.security.tenant.TenantResolver tenantResolver,
+        org.pangrova.security.api.tenant.ActiveTenantResolver tenantResolver,
         org.pangrova.security.api.authorization.AccessControl accessControl,
         org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource,
         org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource lanceSnapshotResource) {

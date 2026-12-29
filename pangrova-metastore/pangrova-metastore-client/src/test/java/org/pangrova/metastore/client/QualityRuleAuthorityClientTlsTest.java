@@ -50,6 +50,8 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.ReadWriteQualityRulesRequest;
+import org.pangrova.protocol.meta.v1.ReadWriteQualityRulesResponse;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.SourceQualityAuditOutcome;
 import org.pangrova.protocol.meta.v1.SourceQualityRuleOutcome;
@@ -220,6 +222,43 @@ final class QualityRuleAuthorityClientTlsTest {
     }
 
     @Test
+    void unavailableRuleAuthorityCannotBecomeAnEmptyListingOrMissingRule() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.api();
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10));
+            for (var reason : List.of(SourceAuthorityUnavailable.Reason.NO_QUORUM,
+                    SourceAuthorityUnavailable.Reason.ARCHIVE_UNAVAILABLE,
+                    SourceAuthorityUnavailable.Reason.CAPACITY,
+                    SourceAuthorityUnavailable.Reason.PERMISSION_DENIED)) {
+                fixture.service.unavailable = reason;
+                var page = client.read(SCOPE, 2, Optional.empty(), 1, end, workflow(end));
+                assertEquals(reason, assertInstanceOf(Unavailable.class, page).reason());
+                var lookup = client.find(SCOPE, 2, "mine", end, workflow(end));
+                assertEquals(reason, assertInstanceOf(Unavailable.class, lookup).reason());
+            }
+        }
+    }
+
+    @Test
+    void failedWriteGateNeverEmitsAnInventedMeasurementOrAnEmptyPermit() throws Exception {
+        try (var fixture = new Fixture()) {
+            var client = fixture.api();
+            var end = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(10));
+            var anchor = new ExecutionAnchor("quality", "coord", "inc", 3, CREATED, end.plusSeconds(30));
+            var original = new WriteQualityRules.Original(new DdlOwner(anchor, fixture.local, 1),
+                    "21".repeat(32), SCOPE, 11, 3, "22".repeat(32));
+            for (var reason : List.of(SourceAuthorityUnavailable.Reason.NO_QUORUM,
+                    SourceAuthorityUnavailable.Reason.PERMISSION_DENIED)) {
+                fixture.service.unavailable = reason;
+                var failure = assertThrows(IllegalStateException.class,
+                        () -> client.writeRules(original, end, workflow(end)));
+                assertTrue(failure.getMessage().contains(reason.name()));
+                assertEquals(0, fixture.service.mutations.get());
+            }
+        }
+    }
+
+    @Test
     void exactLookupDoesNotAcceptNeighboursOrPagination() throws Exception {
         try (var fixture = new Fixture()) {
             var client = fixture.api();
@@ -376,6 +415,14 @@ final class QualityRuleAuthorityClientTlsTest {
         volatile ReadScheduledQualityRulesRequest discovery;
 
         volatile Consumer<QualityResultObservation.Builder> audit;
+
+        @Override
+        public void readWriteQualityRules(ReadWriteQualityRulesRequest request,
+                StreamObserver<ReadWriteQualityRulesResponse> out) {
+            out.onNext(ReadWriteQualityRulesResponse.newBuilder().setUnavailable(
+                    SourceAuthorityUnavailable.newBuilder().setReason(unavailable)).build());
+            out.onCompleted();
+        }
 
         @Override
         public void readQualityResult(ReadQualityResultRequest request, StreamObserver<ReadQualityResultResponse> out) {

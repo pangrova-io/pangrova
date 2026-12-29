@@ -45,9 +45,16 @@ authenticator, `tenant.enabled=true`, a configured `coordinator.query-peer-key`
 and an active exclusive `coordinator.admission.state-directory` process owner.
 Use the same authority and signed peer key across query-serving
 Coordinators, with independent persistent process directories.
-In Meta mode the Rust service owns session state, tenant reservations and
+The Coordinator obtains catalog permissions and tenant membership from MetaServer.
+It does not load a local grant database or an in-memory tenant list.
+The Rust service owns session state, tenant reservations and
 the acceptance and terminal events of authenticated HTTP queries, with
 or without an explicit SQL session.
+Catalog REST and dataset requests check the same active Meta membership
+without opening a SQL session or reserving a query slot. A conflicting
+tenant claim fails the request. Worker placement uses the shared pool.
+A tenant name does not select a dedicated pool.
+
 Provision a single active membership for each query and SQL session user
 in the signed Meta tenant roster. Query admission and each
 `/v1/sql-sessions` request resolve the authenticated principal through
@@ -58,8 +65,7 @@ match the selected tenant. The built-in OAuth2 and LDAP authenticators
 do not populate this attribute. The lookup uses the Ready Coordinator's
 mTLS connection. The dedicated AuthenticationIssuer channel
 performs the session operation under the remaining request budget.
-Missing Meta credentials or durable admission prerequisites prevent startup
-in Meta mode.
+Missing Meta credentials or durable admission prerequisites prevent startup.
 Outside Meta mode the lifecycle endpoint is absent without its prerequisites.
 
 

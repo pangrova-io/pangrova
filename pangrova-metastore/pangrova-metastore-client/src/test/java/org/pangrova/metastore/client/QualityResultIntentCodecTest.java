@@ -43,6 +43,35 @@ class QualityResultIntentCodecTest {
     }
 
     @Test
+    void concurrentExecutionsCannotAliasDistinctAuthoritiesOrReplayAsNewResults() throws Exception {
+        var writers = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            var events = new java.util.HashSet<String>();
+            var requests = new java.util.ArrayList<java.util.concurrent.Callable<String>>();
+            for (int worker = 0; worker < 4; worker++) {
+                for (int run = 0; run < 10; run++) {
+                    String execution = "writer-" + worker + "-run-" + run;
+                    requests.add(() -> QualityResultIntentCodec.eventSha256("tenant", execution, 7, List.of(4L, 7L)));
+                }
+            }
+            for (var submitted : writers.invokeAll(requests)) events.add(submitted.get());
+            assertEquals(40, events.size());
+            var replay = new java.util.HashSet<String>();
+            for (var repeated : writers.invokeAll(requests)) replay.add(repeated.get());
+            assertEquals(events, replay);
+            for (var foreign : List.of(
+                    QualityResultIntentCodec.eventSha256("other", "writer-0-run-0", 7, List.of(4L, 7L)),
+                    QualityResultIntentCodec.eventSha256("tenant", "writer-0-run-0", 8, List.of(4L, 7L)),
+                    QualityResultIntentCodec.eventSha256("tenant", "writer-0-run-0", 7, List.of(4L)))) {
+                org.junit.jupiter.api.Assertions.assertFalse(events.contains(foreign));
+            }
+        } finally {
+            writers.shutdownNow();
+            org.junit.jupiter.api.Assertions.assertTrue(writers.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     void rejectsPartialUnorderedAndOutOfRevisionSelections() {
         for (var ids : List.of(List.<Long>of(), List.of(0L), List.of(4L, 4L), List.of(5L, 4L), List.of(8L))) {
             assertThrows(IllegalArgumentException.class,

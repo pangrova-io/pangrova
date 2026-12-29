@@ -46,9 +46,8 @@ import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
-import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.security.tenant.TenantResolver;
+import org.pangrova.security.api.tenant.ActiveTenantResolver;
 
 import java.time.Clock;
 import java.util.List;
@@ -67,7 +66,7 @@ public final class TrainingDatasetsResource {
     private static final String RANGE_NOT_READABLE = "Training Dataset version is not readable";
     private static final String SNAPSHOT_NOT_READABLE = "Dataset snapshot version is not readable";
     private final TrainingDatasetReadService reads;
-    private final TenantResolver tenants;
+    private final ActiveTenantResolver tenants;
     private final ExecutionTraceContextFactory traces;
     private final Clock clock;
     private final boolean physicalQualificationEnabled;
@@ -78,7 +77,7 @@ public final class TrainingDatasetsResource {
     private final java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress;
 
     /** Binds authenticated Dataset reads, optional qualification and the original stream journal lookup. */
-    public TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
+    public TrainingDatasetsResource(TrainingDatasetReadService reads, ActiveTenantResolver tenants,
             ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled,
             HistoryDirectory historySources,
             java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress) {
@@ -93,7 +92,7 @@ public final class TrainingDatasetsResource {
                 historySources, historyProgress, Optional.of(new MergeReceipts(owner, peers)), mediaResponses);
     }
 
-    private TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
+    private TrainingDatasetsResource(TrainingDatasetReadService reads, ActiveTenantResolver tenants,
             ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled,
             HistoryDirectory historySources,
             java.util.function.BiFunction<QuerySession, String, Optional<HistoryProgress>> historyProgress,
@@ -1166,9 +1165,8 @@ public final class TrainingDatasetsResource {
         if (!(property instanceof UserIdentity user) || user.principal() == null || user.principal().isBlank()) {
             throw new AuthenticationRequiredException("Training Dataset requires an authenticated principal");
         }
-        var tenant = tenants.resolve(user).filter(org.pangrova.security.api.tenant.ResolvedTenantContext::isActive)
-                .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"));
-        return new QuerySession(UUID.randomUUID().toString(), Map.of(), user, tenant.tenantId(),
+        String tenant = tenants.requireActiveTenant(user);
+        return new QuerySession(UUID.randomUUID().toString(), Map.of(), user, tenant,
                 Optional.empty(), traces.capture(),
                 new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),

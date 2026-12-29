@@ -65,7 +65,8 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var qualityTable = Optional.ofNullable(warehouse).map(LiveQualityTable::new);
             var schedule = quality ? Optional.of(new LiveCatalogSeed.Schedule(bucket, scheduled ? Optional.empty() : Optional.ofNullable(frames))) : Optional.<LiveCatalogSeed.Schedule>empty();
             Optional<LiveQueryHostScenario.CatalogSeed> seed =
-                    Optional.ofNullable(catalog).map(seedBucket -> new LiveCatalogSeed(seedBucket, alter, qualityTable, schedule));
+                    Optional.ofNullable(catalog).map(seedBucket -> new LiveCatalogSeed(
+                            seedBucket, alter, qualityTable, schedule, quality && !remote));
             var worker = new LiveWorkerMembership();
             var process = remote ? new LiveWorkerProcess(qualityWorker) : null;
             var scenario = new LiveQueryHostScenario<Journals>(
@@ -270,7 +271,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             boolean semantic = routes.semantic();
             // SHOW and SET always publish two pairs. The third is ALTER, a Native read or the no-capacity failure.
             int expected = 6;
-            assertEquals(routes.quality() ? (process == null ? 18 : scheduled ? 22 : 24) : semantic ? 16 : expected, original.size());
+            assertEquals(routes.quality() ? (process == null ? 22 : scheduled ? 22 : 24) : semantic ? 16 : expected, original.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {
                 assertEquals(all, bucket.versions());

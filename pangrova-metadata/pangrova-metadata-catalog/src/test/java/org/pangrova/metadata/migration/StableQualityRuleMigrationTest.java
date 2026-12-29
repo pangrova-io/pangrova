@@ -2,7 +2,6 @@ package org.pangrova.metadata.migration;
 
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
-import org.pangrova.persistence.governance.postgresql.JdbcQualityRuleStore;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 
 import javax.sql.DataSource;
@@ -25,12 +24,16 @@ class StableQualityRuleMigrationTest {
         }
         long revision = revision(source);
         Flyway.configure().dataSource(source).locations("classpath:db/migration").load().migrate();
-        assertThat(new JdbcQualityRuleStore(source).getRule(1)).hasValueSatisfying(rule -> {
-            assertThat(rule.tableId()).isNull();
-            assertThat(rule.enabled()).isTrue();
-            assertThat(rule.checkExpression()).isEqualTo("id > 0");
-            assertThat(rule.executionIdentity().principal()).isEqualTo("alice");
-        });
+        try (var connection = source.getConnection(); var statement = connection.createStatement();
+                var row = statement.executeQuery("SELECT table_id,enabled,check_expression,execution_principal "
+                        + "FROM quality_rules WHERE rule_id=1")) {
+            assertThat(row.next()).isTrue();
+            assertThat(row.getObject("table_id")).isNull();
+            assertThat(row.getObject("enabled")).isEqualTo(true);
+            assertThat(row.getString("check_expression")).isEqualTo("id > 0");
+            assertThat(row.getString("execution_principal")).isEqualTo("alice");
+            assertThat(row.next()).isFalse();
+        }
         try (var connection = source.getConnection(); var query = connection.prepareStatement(
                 "SELECT table_id,total_rows,failed_rows,error_message FROM quality_check_results WHERE rule_id=1");
                 var row = query.executeQuery()) {

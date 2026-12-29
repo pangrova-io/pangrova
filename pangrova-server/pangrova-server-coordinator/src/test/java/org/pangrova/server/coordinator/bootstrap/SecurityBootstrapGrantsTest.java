@@ -30,7 +30,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Production bootstrap reads the shared PostgreSQL role and grant authority on every check. */
+/** Isolated store contract checks for consumers that still own PostgreSQL grant records. */
 class SecurityBootstrapGrantsTest extends ContainerTestBase {
     @Test
     void droppedProfileRevokesReadGrantBeforeSameNameRecreation() throws Exception {
@@ -44,8 +44,7 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
                 "old-bucket", "", "", "", Map.of(), Map.of()));
         grants.addGrant(PrivilegeGrant.of("reader", Privilege.READ_STORAGE_PROFILE,
                 "STORAGE_PROFILE", "incoming", null, null, null));
-        var bootstrap = new SecurityBootstrap(config(), source, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
+        var bootstrap = PostgresGrantFixture.bootstrap(config(), source);
         try {
             bootstrap.start();
             var alice = user("alice", Set.of());
@@ -75,8 +74,7 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
                 "hidden-bucket", "", "", "", Map.of(), Map.of()))).isTrue();
         grants.addGrant(PrivilegeGrant.of("profile-viewer", Privilege.VIEW_STORAGE_PROFILE,
                 "STORAGE_PROFILE", "visible", null, null, null));
-        var bootstrap = new SecurityBootstrap(config(), source, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
+        var bootstrap = PostgresGrantFixture.bootstrap(config(), source);
         try {
             bootstrap.start();
             var session = new QuerySession("profile-show", Map.of(), user("alice", Set.of()), "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
@@ -138,10 +136,8 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
         roles.mapGroupToRole(GroupRoleMapping.of("directory-analysts", "reader"));
         var grants = new JdbcGrantStore(source);
         grants.addGrant(PrivilegeGrant.of("reader", Privilege.SELECT, "TABLE", "lake", "public", "facts", null));
-        var first = new SecurityBootstrap(config(), source, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
-        var second = new SecurityBootstrap(config(), source, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
+        var first = PostgresGrantFixture.bootstrap(config(), source);
+        var second = PostgresGrantFixture.bootstrap(config(), source);
         try {
             first.start();
             second.start();
@@ -171,9 +167,7 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
             statement.execute("ALTER TABLE security_grants RENAME COLUMN granted_at TO missing_granted_at");
         }
-        var bootstrap = new SecurityBootstrap(config(), source,
-                org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
+        var bootstrap = PostgresGrantFixture.bootstrap(config(), source);
         assertThatThrownBy(bootstrap::start).isInstanceOf(BootstrapFailedException.class)
                 .hasRootCauseInstanceOf(java.sql.SQLException.class);
         assertThat(bootstrap.isHealthy()).isFalse();
@@ -182,8 +176,7 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
 
     @Test
     void missingDatasourceFailsStartupAndClearsAuthentication() {
-        var bootstrap = new SecurityBootstrap(config(), null, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
+        var bootstrap = PostgresGrantFixture.bootstrap(config(), null);
         assertThatThrownBy(bootstrap::start).isInstanceOf(BootstrapFailedException.class)
                 .hasRootCauseMessage("Security requires the authoritative PostgreSQL datasource");
         assertThat(bootstrap.isHealthy()).isFalse();
@@ -199,8 +192,7 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
         roles.grantRoleToUser(UserRoleAssignment.of("alice", "reader"));
         new JdbcGrantStore(source).addGrant(
                 PrivilegeGrant.of("reader", Privilege.SELECT, "TABLE", "lake", "public", "facts", null));
-        var bootstrap = new SecurityBootstrap(config(), source, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
+        var bootstrap = PostgresGrantFixture.bootstrap(config(), source);
         try {
             bootstrap.start();
             var alice = user("alice", Set.of());
@@ -220,8 +212,7 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
 
     @Test
     void securityDisabledHasNoAuthority() {
-        var bootstrap = new SecurityBootstrap(CoordinatorBootstrapConfig.withDefaults("unsecured", 0), null, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
-                    org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
+        var bootstrap = PostgresGrantFixture.bootstrap(CoordinatorBootstrapConfig.withDefaults("unsecured", 0), null);
         bootstrap.start();
         assertThat(bootstrap.accessControl()).isNull();
     }

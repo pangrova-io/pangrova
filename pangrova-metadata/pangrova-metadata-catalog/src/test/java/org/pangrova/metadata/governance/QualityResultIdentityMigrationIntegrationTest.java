@@ -1,15 +1,11 @@
 package org.pangrova.metadata.governance;
 
-import org.pangrova.persistence.governance.postgresql.JdbcQualityRuleStore;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
-import org.pangrova.governance.api.quality.QualityCheckResult;
-import org.pangrova.governance.api.enums.Severity;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 import org.pangrova.testing.testkit.ContainerTestBase;
 
 import javax.sql.DataSource;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -18,12 +14,12 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Real result history across new executions, concurrent writers and old metadata migration. */
-class JdbcQualityResultIdentityIntegrationTest extends ContainerTestBase {
+class QualityResultIdentityMigrationIntegrationTest extends ContainerTestBase {
     @Test
-    void zeroSentinelMeansANewExecutionAcrossStoreReopen() throws Exception {
+    void generatedIdsSurviveConnectionReopen() throws Exception {
         DataSource dataSource = SharedPostgresContainer.migratedDataSource("quality_result_identity");
-        new JdbcQualityRuleStore(dataSource).saveResult(result("before"));
-        new JdbcQualityRuleStore(dataSource).saveResult(result("after"));
+        insert(dataSource, "before");
+        insert(dataSource, "after");
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement();
                 var rows = statement.executeQuery("SELECT result_id,rule_name FROM quality_check_results ORDER BY result_id")) {
             var names = new ArrayList<String>();
@@ -46,8 +42,7 @@ class JdbcQualityResultIdentityIntegrationTest extends ContainerTestBase {
                 int id = writer;
                 pending.add(executor.submit(() -> {
                     if (!start.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("start missing");
-                    var store = new JdbcQualityRuleStore(dataSource);
-                    for (int run = 0; run < 10; run++) store.saveResult(result("writer-" + id + "-run-" + run));
+                    for (int run = 0; run < 10; run++) insert(dataSource, "writer-" + id + "-run-" + run);
                     return null;
                 }));
             }
@@ -69,29 +64,6 @@ class JdbcQualityResultIdentityIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void actualWriteGateRejectsBothFailuresWithoutFabricatedMeasuredResults() throws Exception {
-        DataSource dataSource = SharedPostgresContainer.migratedDataSource("quality_result_gate");
-        var store = new JdbcQualityRuleStore(dataSource);
-        var time = Instant.parse("2026-01-01T00:00:00Z");
-        store.saveRule(new org.pangrova.governance.api.quality.DataQualityRule(1, "invalid-config",
-                "catalog", "schema", "orders", "amount > 0", Severity.ERROR, "invalid", true, null, time, time,
-                new org.pangrova.governance.api.quality.QualityExecutionIdentity("quality-owner", "quality-tenant"), null));
-        var gate = new org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate(store,
-                new org.pangrova.metadata.governance.TestQualityRuleExecutor());
-        for (int attempt = 0; attempt < 2; attempt++) {
-            org.assertj.core.api.Assertions.assertThatThrownBy(() -> gate.allowsWrite("quality-tenant", "catalog", "schema", "orders"))
-                    .isInstanceOf(org.pangrova.governance.api.exception.GovernanceQueryException.class)
-                    .hasMessageContaining("was not evaluated");
-        }
-        try (var connection = dataSource.getConnection(); var statement = connection.createStatement();
-                var rows = statement.executeQuery("SELECT count(*) FROM quality_check_results "
-                        + "WHERE rule_id=1 AND rule_name='invalid-config'")) {
-            assertThat(rows.next()).isTrue();
-            assertThat(rows.getInt(1)).isZero();
-        }
-    }
-
-    @Test
     void migrationPreservesLegacyRowsAndAllocatesBeyondExistingIdentities() throws Exception {
         DataSource dataSource = SharedPostgresContainer.isolatedDataSource("quality_result_upgrade");
         Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").target("66").load().migrate();
@@ -102,8 +74,8 @@ class JdbcQualityResultIdentityIntegrationTest extends ContainerTestBase {
                     + "(501,1,'legacy-high','orders','ERROR',timestamp '2026-01-01',false,10,2,1)");
         }
         Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").load().migrate();
-        new JdbcQualityRuleStore(dataSource).saveResult(result("new-first"));
-        new JdbcQualityRuleStore(dataSource).saveResult(result("new-second"));
+        insert(dataSource, "new-first");
+        insert(dataSource, "new-second");
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement();
                 var rows = statement.executeQuery("SELECT result_id,rule_name FROM quality_check_results ORDER BY result_id")) {
             var ids = new ArrayList<Long>();
@@ -117,8 +89,13 @@ class JdbcQualityResultIdentityIntegrationTest extends ContainerTestBase {
         }
     }
 
-    private static QualityCheckResult result(String name) {
-        return new QualityCheckResult(0, 1, name, "orders", Severity.ERROR,
-                Instant.parse("2026-01-01T00:00:00Z"), false, 10, 2, 1, "actual failure", null);
+    private static void insert(DataSource source, String name) throws java.sql.SQLException {
+        try (var connection = source.getConnection(); var statement = connection.prepareStatement(
+                "INSERT INTO quality_check_results (rule_id,rule_name,table_name,severity,check_time,"
+                        + "passed,total_rows,failed_rows,execution_time_ms,error_message) "
+                        + "VALUES (1,?,'orders','ERROR',timestamp '2026-01-01',false,10,2,1,'actual failure')")) {
+            statement.setString(1, name);
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
     }
 }

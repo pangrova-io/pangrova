@@ -39,7 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Publish a first revision with the real SDK before a separately enrolled SQL process alters it. */
 record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQualityTable> warehouse,
-        Optional<Schedule> schedule) implements LiveQueryHostScenario.CatalogSeed {
+        Optional<Schedule> schedule, boolean columnTags) implements LiveQueryHostScenario.CatalogSeed {
     private static final long ORDERS_HEAD = 2;
     private static final String QUERY = "catalog-create";
     private static final Duration LIMIT = Duration.ofSeconds(10);
@@ -189,7 +189,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
                 created.headRevision(), previous, 2, table.metadataFileLocation(), Optional.empty()));
         assertTrue(updated.headRevision() > created.headRevision());
         assertEquals(ORDERS_HEAD, updated.headRevision());
-        assertEquals(updated.headRevision(), requireHead(client, table));
+        assertEquals(updated.headRevision(), requireHead(client, table, 0));
     }
 
     private static ManagedIcebergCatalogAuthorityClient.Receipt commit(ManagedIcebergCatalogAuthorityClient client,
@@ -201,7 +201,8 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         return assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Committed.class, result, result::toString).receipt();
     }
 
-    private long requireHead(ManagedIcebergCatalogAuthorityClient client, org.apache.iceberg.TableMetadata table) {
+    private long requireHead(ManagedIcebergCatalogAuthorityClient client, org.apache.iceberg.TableMetadata table,
+            long expectedTagRevision) {
         var deadline = MetaCallDeadline.absoluteAfter(LIMIT);
         var uuid = java.util.UUID.fromString(table.uuid());
         var result = client.read("tenant-a", "lake-owner", "lake", "iceberg-inc", 1,
@@ -224,6 +225,8 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         var input = assertInstanceOf(IcebergInputReader.Input.class, selected, selected::toString);
         var original = warehouse.orElseThrow();
         assertEquals(uuid, input.uuid());
+        assertEquals(expectedTagRevision, input.tagRevision());
+        System.out.println("PASS selected column tag revision " + expectedTagRevision);
         assertEquals(row.headRevision(), input.snapshot().headRevision());
         assertEquals(table.currentSnapshot().snapshotId(), input.snapshot().snapshotId());
         assertEquals(row.metadataLocation(), input.table().metadataLocation());
@@ -288,7 +291,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             Runnable revokeReader) throws Exception {
         var end = MetaCallDeadline.absoluteAfter(LIMIT);
         var metadata = warehouse.orElseThrow().verify();
-        requireHead(coordinator.managedIcebergCatalogAuthority(source), metadata);
+        requireHead(coordinator.managedIcebergCatalogAuthority(source), metadata, columnTags ? 2 : 0);
         var acl = coordinator.sourceCatalogAuthority(source).readCatalogAcl("tenant-a", "lake-owner",
                 Optional.empty(), java.util.OptionalLong.empty(), end, MetaCallDeadline.start(end, LIMIT));
         assertTrue(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl, acl::toString);

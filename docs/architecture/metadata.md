@@ -391,8 +391,9 @@ remains bounded by both its original submission time plus the requested
 duration and the expiry in the receipt. A delayed response cannot extend it.
 
 The Worker checks cancellation, interruption and its remaining time before
-dispatch. When the pinned channel reconnects, a renewal waits for transport
-readiness within its original deadline. This wait sends no RPC and does not
+dispatch. When the pinned channel reconnects, renewal, drain, unregister
+and original-operation status requests wait for transport readiness within
+each request’s original deadline. This wait sends no RPC and does not
 extend the lease. A request refused locally creates no pending operation. A live
 Ready lease keeps its original expiry. If the response is lost after
 dispatch, resolve the original operation before sending another mutation.

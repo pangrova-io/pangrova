@@ -78,7 +78,7 @@ class SqlCompilerSessionIntegrationTest {
     private static void assertDispatcherStartup(
             MetadataBootstrap metadata, SqlCompiler template) {
         var workers = new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry());
-        var scheduler = QueryPlacementFactory.create(null, "load-balanced");
+        var scheduler = QueryPlacementFactory.createShared("load-balanced");
         try (var dispatcher = new RemoteTaskDispatcher(
                 org.pangrova.common.resilience.CircuitBreakerPolicy.noOp(),
                 org.pangrova.testing.testkit.constants.TestObservability.TRACING)) {

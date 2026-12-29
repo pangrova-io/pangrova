@@ -12,7 +12,6 @@ import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.security.api.authentication.AuthenticationRequest;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
-import org.pangrova.security.api.tenant.ResolvedTenantContext;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
@@ -1160,11 +1159,14 @@ public final class CoordinatorBootstrap {
                     || identity.principal() == null || identity.principal().isBlank()) {
                 throw new AuthenticationRequiredException("Stage import requires an authenticated principal");
             }
-            var tenant = query.tenantResolver().resolve(identity).filter(ResolvedTenantContext::isActive)
-                    .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"));
-            return new StageAdmission(runtime, tenant.tenantId(), identity);
+            String tenant = requireActiveTenant(identity);
+            return new StageAdmission(runtime, tenant, identity);
         }
     }
+    String requireActiveTenant(org.pangrova.security.api.identity.UserIdentity identity) {
+        return query.tenantResolver().requireActiveTenant(identity);
+    }
+
     public int getHttpPort() { return http != null && http.httpServer() != null ? http.httpServer().getPort() : -1; }
     public QueryManager getQueryManager() { return query != null ? query.queryManager() : null; }
     public WorkerManager getWorkerManager() { return query != null ? query.workerManager() : null; }
@@ -1721,15 +1723,14 @@ public final class CoordinatorBootstrap {
                     || identity.principal() == null || identity.principal().isBlank()) {
                 throw new AuthenticationRequiredException("Retained FILE requires an authenticated principal");
             }
-            var tenant = query.tenantResolver().resolve(identity).filter(ResolvedTenantContext::isActive)
-                    .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"));
+            String tenant = requireActiveTenant(identity);
             if (!file.object().tenantScope().equals(org.pangrova.common.crypto.Sha256Digests
-                    .sha256Hex(tenant.tenantId()))) {
+                    .sha256Hex(tenant))) {
                 throw new AuthorizationDeniedException("Retained FILE belongs to another tenant");
             }
             var caller = new org.pangrova.query.api.session.QuerySession(queryId,
                     java.util.Map.of("catalog", target.catalog(), "schema", target.schema()), identity,
-                    tenant.tenantId(), java.util.Optional.empty(),
+                    tenant, java.util.Optional.empty(),
                     new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
                     new org.pangrova.query.api.session.QuerySession.SourceSelection(
                             java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),

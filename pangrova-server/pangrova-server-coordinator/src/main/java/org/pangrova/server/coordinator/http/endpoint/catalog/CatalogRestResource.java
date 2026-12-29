@@ -17,10 +17,8 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
-import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.security.api.tenant.ResolvedTenantContext;
-import org.pangrova.security.tenant.TenantResolver;
+import org.pangrova.security.api.tenant.ActiveTenantResolver;
 import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
 import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse.ConfigResponse;
 import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse.ListNamespacesResponse;
@@ -78,9 +76,9 @@ public final class CatalogRestResource {
             "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}");
 
     private final CatalogRestOperations operations;
-    private final TenantResolver tenants;
+    private final ActiveTenantResolver tenants;
 
-    public CatalogRestResource(CatalogRestOperations operations, TenantResolver tenants) {
+    public CatalogRestResource(CatalogRestOperations operations, ActiveTenantResolver tenants) {
         this.operations = checkNotNull(operations, "operations must not be null");
         this.tenants = checkNotNull(tenants, "tenants must not be null");
     }
@@ -121,9 +119,8 @@ public final class CatalogRestResource {
         if (!(property instanceof UserIdentity user) || user.principal() == null || user.principal().isBlank()) {
             throw new AuthenticationRequiredException("REST catalog requires an authenticated principal");
         }
-        var tenant = tenants.resolve(user).filter(ResolvedTenantContext::isActive)
-                .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"));
-        return new CatalogRestOperations.Actor(user, tenant.tenantId());
+        String tenant = tenants.requireActiveTenant(user);
+        return new CatalogRestOperations.Actor(user, tenant);
     }
 
     // ─── Configuration ───────────────────────────────────────────────────────────

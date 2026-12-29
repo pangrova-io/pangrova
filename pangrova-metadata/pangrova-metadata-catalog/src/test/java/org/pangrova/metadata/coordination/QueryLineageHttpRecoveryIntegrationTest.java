@@ -32,9 +32,6 @@ import static org.awaitility.Awaitility.await;
 
 /** Real SDK HTTP, PostgreSQL lock/acknowledgement and successor delivery; no replacement backend. */
 class QueryLineageHttpRecoveryIntegrationTest {
-    private static final java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName, java.util.UUID>
-            tagTableIdentities = new java.util.concurrent.ConcurrentHashMap<>();
-
     private static final int FORMAL_HTTP_TIMEOUT_MS = 5000;
     private static final int STARTUP_HTTP_TIMEOUT_MS = 20_000;
     private static ReferenceLineageBackend reference;
@@ -250,16 +247,7 @@ class QueryLineageHttpRecoveryIntegrationTest {
     private void closeActualGovernanceOwner() throws Exception {
         String run = UUID.randomUUID().toString();
         var emitter = new LineageEventEmitter(transport(null, 1000), outbox, reference.namespace(), 100);
-        var store = new org.pangrova.persistence.governance.postgresql.JdbcQualityRuleStore(dataSource);
-        var handler = new org.pangrova.governance.runtime.quality.GovernanceStatementHandler(store,
-                new org.pangrova.metadata.governance.TestQualityRuleExecutor(),
-                new org.pangrova.governance.runtime.quality.DataQualityAlerter(
-                        new org.pangrova.governance.runtime.quality.AlertChannelRegistry()));
-        var scheduler = new org.pangrova.governance.runtime.quality.CronScheduler(handler);
-        var context = new org.pangrova.governance.runtime.GovernanceContext(
-                new org.pangrova.governance.runtime.GovernanceDeps(emitter, handler, null, scheduler, new org.pangrova.governance.runtime.classification.ColumnTagService(
-                        table -> tagTableIdentities.computeIfAbsent(table, ignored -> java.util.UUID.randomUUID()))));
-        AutoCloseable owner = context;
+        AutoCloseable owner = emitter::closeAndJoin;
         try {
             try (var lock = reference.connection(); var statement = lock.createStatement()) {
                 lock.setAutoCommit(false);

@@ -1,4 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
+import org.pangrova.governance.api.lineage.LineageBackend;
+import org.pangrova.governance.api.lineage.LineageEvent;
+import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
 import org.pangrova.query.runtime.QueryManager;
 
 import org.junit.jupiter.api.AfterEach;
@@ -82,6 +85,41 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     // -- 2. Governance module wiring --
 
     @Test
+    void timedOutDeliveryOwnerRemainsInstalledUntilPhysicalShutdown() {
+        var lock = new java.util.concurrent.locks.ReentrantLock();
+        var closed = new java.util.concurrent.atomic.AtomicBoolean();
+        var backend = new LineageBackend() {
+            @Override public void send(LineageEvent event) {
+                throw new AssertionError("No event was submitted");
+            }
+            @Override public void close() {
+                lock.lock();
+                try {
+                    closed.set(true);
+                } finally {
+                    lock.unlock();
+                }
+            }
+        };
+        var wiring = new ModuleIntegrationBootstrap();
+        lock.lock();
+        try {
+            wiring.startGovernance(buildAllModulesEnabled(), () -> new LineageEventEmitter(backend, 100, 1));
+            var owner = wiring.getLineageEmitter();
+            assertThatThrownBy(wiring::close).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("governance-lineage");
+            assertThat(wiring.getLineageEmitter()).isSameAs(owner);
+            assertThat(owner.shutdownTimedOut()).isTrue();
+            assertThat(closed).isFalse();
+        } finally {
+            lock.unlock();
+            wiring.close();
+        }
+        assertThat(closed).isTrue();
+        assertThat(wiring.getLineageEmitter()).isNull();
+    }
+
+    @Test
     void governanceOwnsOnePublisherAndCannotReplaceTheManagedWriteGate() {
         try (var wiring = new ModuleIntegrationBootstrap()) {
             var config = buildAllModulesEnabled();
@@ -134,26 +172,6 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
             wiring.startResilience(CoordinatorBootstrapConfig.withDefaults("coord-test", 0));
             assertThat(wiring.getCircuitBreakerPolicy()).isNull();
             assertThat(wiring.getResilienceRegistry()).isNull();
-        }
-    }
-
-    // -- 4. Tenant module wiring --
-
-    @Test
-    void startTenantInitializesResolverAndQuotaChecker() {
-        try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startTenant(buildAllModulesEnabled(), null);
-            assertThat(wiring.getTenantResolver()).isNotNull();
-            assertThat(wiring.getQuotaChecker()).isNotNull();
-        }
-    }
-
-    @Test
-    void startTenantSkippedWhenDisabled() {
-        try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startTenant(CoordinatorBootstrapConfig.withDefaults("coord-test", 0), null);
-            assertThat(wiring.getTenantResolver()).isNull();
-            assertThat(wiring.getQuotaChecker()).isNull();
         }
     }
 
@@ -276,19 +294,6 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     }
 
     @Test
-    void closeReleasesTenantComponents() {
-        ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap();
-        wiring.startTenant(buildAllModulesEnabled(), null);
-        assertThat(wiring.getTenantResolver()).isNotNull();
-        assertThat(wiring.getQuotaChecker()).isNotNull();
-
-        wiring.close();
-
-        assertThat(wiring.getTenantResolver()).isNull();
-        assertThat(wiring.getQuotaChecker()).isNull();
-    }
-
-    @Test
     void closeReleasesOperationsComponents() {
         ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap();
         wiring.startOperations(buildAllModulesEnabled());
@@ -307,7 +312,6 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
         wiring.startStreaming(config, null);
         wiring.startGovernance(config, () -> LineageBackendConfiguration.createEmitter(null));
         wiring.startResilience(config);
-        wiring.startTenant(config, null);
         wiring.startOperations(config);
 
         assertThatCode(wiring::close).doesNotThrowAnyException();
@@ -316,8 +320,6 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
         assertThat(wiring.getLineageEmitter()).isNull();
         assertThat(wiring.getResilienceRegistry()).isNull();
         assertThat(wiring.getCircuitBreakerPolicy()).isNull();
-        assertThat(wiring.getTenantResolver()).isNull();
-        assertThat(wiring.getQuotaChecker()).isNull();
         assertThat(wiring.getRecoveryPlaybook()).isNull();
     }
 
@@ -325,7 +327,6 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     void closeIsIdempotent() {
         ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap();
         wiring.startResilience(buildAllModulesEnabled());
-        wiring.startTenant(buildAllModulesEnabled(), null);
         wiring.startOperations(buildAllModulesEnabled());
 
         wiring.close();

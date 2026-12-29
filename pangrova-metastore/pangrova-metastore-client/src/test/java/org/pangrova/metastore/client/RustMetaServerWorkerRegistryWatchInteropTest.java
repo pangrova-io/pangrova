@@ -421,9 +421,11 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     : host.isPresent()
                     ? LiveManagedIcebergCatalog.emptyCatalogRows() : LiveManagedIcebergCatalog.rows();
             var catalogSeed = host.flatMap(LiveQueryHostScenario::seed);
-            if (catalogSeed.isPresent()) {
+            var qualityPolicy = catalogSeed.isPresent() ? catalogSeed.orElseThrow().prepareReadPolicy()
+                    : Optional.<SourceBootstrapCodec.Row>empty();
+            if (qualityPolicy.isPresent()) {
                 var signed = new java.util.ArrayList<>(sourceRows);
-                catalogSeed.orElseThrow().prepareReadPolicy().ifPresent(signed::add);
+                signed.add(qualityPolicy.orElseThrow());
                 sourceRows = java.util.List.copyOf(signed);
             }
             byte[] frameScope = host.map(scenario -> HexFormat.of().parseHex(scenario.frameScope()))
@@ -431,9 +433,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             byte[] configScope = host.map(scenario -> HexFormat.of().parseHex(scenario.catalogScope()))
                     .orElseGet(() -> fill(12));
             var summary = SourceBootstrapCodec.rosterSummary(sourceRows);
-            // Two measured rules and their immutable selection, SQL receipts and retired
-            // sessions coexist with the independent post-restart schedule writer.
-            int sourceRowsLimit = host.filter(LiveQueryHostScenario::qualityResults).isPresent() ? 80 : 64;
+            // Quality retains measured rules, retired sessions and schedule receipts. Allow
+            // the bounded per-query lineage stream, count and ready index when HTTP is enabled.
+            int sourceRowsLimit = qualityPolicy.isPresent() ? 96 : 64;
             var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(sourceRowsLimit, 1_048_576, 128, 64, 262_144,
                     new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame",
                             15 | (host.filter(LiveQueryHostScenario::semantic).isPresent() ? 16 : 0)
@@ -448,8 +450,14 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                                     "private/import/fixture/source.pb", "fixture-v1", 1, summary.hash()),
                             summary.hash(), fill(18), summary.records(), summary.bytes(), 1, summary.maxKeyBytes(),
                             summary.maxValueBytes(), workload == Scenario.LANCE_APPEND ? 128 : 16, 65_536, 1));
-            var sourceProvision = provisionScope(rootAdmin, rootRoute, "provision-source-registry",
-                    sourcePolicyProto(sourcePolicy), fill(21), "archive/source");
+            var sourceScope = scopeSpec(sourcePolicyProto(sourcePolicy), fill(21), "archive/source");
+            if (qualityPolicy.isPresent()) {
+                // Six HTTP operations per query: append, lease and acknowledge START and terminal.
+                int extraReceipts = 6 * 16;
+                sourceScope = sourceScope.toBuilder().setReceipt(sourceScope.getReceipt().toBuilder()
+                        .setMaxCount(sourceScope.getReceipt().getMaxCount() + extraReceipts)).build();
+            }
+            var sourceProvision = provisionScope(rootAdmin, "provision-source-registry", sourceScope);
             MetaRoute sourceRoute = sourceProvision.provisionedRoute();
             assertEquals(SOURCE_SCOPE, ByteString.copyFrom(sourceRoute.scopeId()));
             var sourcePending = pending(rootAdmin.readScopeStatus(SOURCE_SCOPE, deadline(10), call(deadline(10))));
@@ -592,7 +600,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                     // The remote quality scenario retains COUNT, RUN, a second CREATE and DROP,
                     // plus four child anchors across restart. Keep the active lease limit unchanged.
                     boolean remoteQuality = host.orElseThrow().qualityResults();
-                    int retained = 16 + (remoteQuality ? 8 : 0);
+                    // Local quality instead retains SET TAG and UNSET TAG across restart.
+                    int retained = 16 + (remoteQuality ? 8 : qualityPolicy.isPresent() ? 2 : 0);
                     if (remoteQuality) configured.setMaxTaskWindows(5);
                     configured.setMaxAnchors(retained).setMaxProtections(retained)
                             .setMaxJournalRecords(64).setMaxJournalBytes(2 * 1024 * 1024);

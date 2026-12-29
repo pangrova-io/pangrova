@@ -47,6 +47,11 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
         var session = JsonMapperFactory.shared().readValue(execute(sql.client,
                 bearer(post(uri, "quality-session"), sql.member), 200), SqlSessionRevisionResponse.class);
         if (remote) assertEquals("5", sql.executeRule("count", "SELECT COUNT(*) FROM lake.sales.orders", session));
+        else {
+            var column = "ALTER TABLE lake.sales.orders ALTER COLUMN id ";
+            sql.executeRule("tag-set", column + "SET TAG sensitivity_level = 'RESTRICTED'", session);
+            sql.executeRule("tag-unset", column + "UNSET TAG sensitivity_level", session);
+        }
         var rule = sql.executeRule("create", scheduled == null ? CREATE : CREATE + " SCHEDULE '* * * * *'", session);
         if (scheduled != null) verifyScheduled(scheduled, directory, rule);
         sql.executeRule("duplicate", CREATE, session);
@@ -126,6 +131,14 @@ record LiveQualityRuleSql(HttpClient client, String root, String member, String 
                     ready.error().errorCode());
             assertThat(ready.error().message()).endsWith("CONFLICT");
             assertThat(ready.resultEndpoint()).isNull();
+        } else if (key.startsWith("tag-")) {
+            assertThat(ready.error()).isNull();
+            if (ready.resultEndpoint() != null) {
+                try (var fetcher = new FlightResultFetcher();
+                        var cursor = fetcher.open(ready.resultEndpoint(), System.currentTimeMillis() + 10_000)) {
+                    assertThat(cursor.next()).isFalse();
+                }
+            }
         } else {
             assertThat(ready.error()).as("Quality rule SQL %s", key).isNull();
             assertThat(ready.resultEndpoint()).isNotNull();

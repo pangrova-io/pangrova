@@ -356,15 +356,51 @@ pub(super) async fn exercise(
     let rows = observed(f, &scope).unwrap();
     assert_eq!(rows.rule_revision, rule_id);
     assert_eq!(rows.rows.len(), 1);
-    assert_eq!(rows.rows[0].owner.rule_id, rule_id);
-    assert!(observed(
-        f,
-        &QualityScope {
+    let saved = &rows.rows[0];
+    assert_eq!(saved.owner.rule_id, rule_id);
+    assert_eq!(saved.owner.tenant, target.tenant);
+    assert_eq!(saved.owner.table_uuid, target.table_uuid);
+    assert_eq!(saved.owner.catalog, target.catalog);
+    assert_eq!(saved.owner.catalog_incarnation, target.catalog_incarnation);
+    assert_eq!(saved.principal, scope.principal);
+    assert_eq!(
+        QualityMutation::Create(saved.definition.clone()),
+        intent.mutation
+    );
+    // No lookup may resolve a tenant, deployment or object by a coincident name.
+    for candidate in [
+        QualityScope {
             authorization_revision: authorization_revision + 1,
             ..scope.clone()
-        }
-    )
-    .is_none());
+        },
+        QualityScope {
+            principal: "unadmitted-owner".into(),
+            ..scope.clone()
+        },
+        QualityScope {
+            target: QualityTarget {
+                tenant: "foreign-tenant".into(),
+                ..target.clone()
+            },
+            ..scope.clone()
+        },
+        QualityScope {
+            target: QualityTarget {
+                table_uuid: [18; 16],
+                ..target.clone()
+            },
+            ..scope.clone()
+        },
+        QualityScope {
+            target: QualityTarget {
+                catalog_incarnation: "new-deployment".into(),
+                ..target.clone()
+            },
+            ..scope.clone()
+        },
+    ] {
+        assert!(observed(f, &candidate).is_none());
+    }
     let discovery = schedule::Discovery {
         db,
         route,
@@ -397,7 +433,10 @@ pub(super) async fn exercise(
             result::Mode::Write,
         ))
         .await;
-        Box::pin(gate::publish(sm, f, case, &result, &target, &managed)).await;
+        Box::pin(gate::publish(
+            sm, f, case, &session, &result, &target, &managed,
+        ))
+        .await;
         return;
     }
     if matches!(case, Case::Scheduled) {
