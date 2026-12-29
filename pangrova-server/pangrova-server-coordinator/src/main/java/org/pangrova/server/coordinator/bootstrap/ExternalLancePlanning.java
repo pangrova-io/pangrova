@@ -20,6 +20,7 @@ import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection;
 import org.pangrova.protocol.catalog.ExternalLanceReadQualification;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.LanceExternalManifestObservationResult;
 import org.pangrova.types.enums.PangrovaType;
 
 import java.util.HexFormat;
@@ -41,7 +42,8 @@ record ExternalLancePlanning(ExternalLanceReadQualification role, MetaExternalLa
         var row = inventory.registration();
         var scope = current.scope();
         var data = split();
-        var columns = role.declaration().getReadDeclaration().getFieldsList().stream().map(field ->
+        var observation = role.declaration();
+        var columns = observation.getReadDeclaration().getFieldsList().stream().map(field ->
                 new ConnectorTableMetadata.Column(field.getName(), PangrovaType.valueOf(field.getSqlType()),
                         OptionalInt.of(field.getFieldId()))).toList();
         var metadata = new ConnectorTableReadMetadata(new ConnectorTableMetadata(row.key().table(),
@@ -52,7 +54,7 @@ record ExternalLancePlanning(ExternalLanceReadQualification role, MetaExternalLa
         var schema = new ConnectorReadSchemaIdentity(identity, row.registrationId(), columns,
                 FieldIdStability.SELECTED_SOURCE);
         var binding = new ConnectorReadSelection(new Handle(row.registrationId(), row.version()), metadata,
-                TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(row.version()),
+                snapshotEstimates(observation), ReadSnapshotState.SNAPSHOT, OptionalLong.of(row.version()),
                 ExternalRegistrationReadDiscovery.lanceIdentity(inventory.registrationSha256(), role.closureSha256()),
                 Optional.of(schema), Optional.empty(),
                 Optional.of(new PhysicalSourceOwner(inventory.evidenceSha256())));
@@ -64,5 +66,12 @@ record ExternalLancePlanning(ExternalLanceReadQualification role, MetaExternalLa
         return new Selection(binding, new SelectedTableRead(scope.tenant(), scope.principal(),
                 scope.authorizationRevision(), inventory.deployment(), inventory.table(), identity, current.revision(),
                 row.version(), inventory.evidenceSha256(), receipt));
+    }
+
+    /** The already selected ordinary manifest contributes costing estimates only. */
+    static TableStatistics snapshotEstimates(LanceExternalManifestObservationResult observation) {
+        long rows = observation.getRowCount();
+        return observation.hasReadDeclaration() && rows > 0
+                ? new TableStatistics(rows, -1) : TableStatistics.UNKNOWN;
     }
 }

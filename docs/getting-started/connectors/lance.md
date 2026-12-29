@@ -158,8 +158,10 @@ physical types map to BOOLEAN, INTEGER, BIGINT, DOUBLE and VARCHAR. It
 requires a named value projection. Indexes, deletion files, overlays,
 external bases, Blobs, joins across sources and write or export plans
 are outside this profile. Both the SDK and the Worker use the observed
-manifest and DATA version IDs. A missing original fails the read even if
-a newer object exists at the same key. Unregistering closes ordinary reads
+manifest and DATA version IDs. The Coordinator uses the selected manifest's
+ordinary row count for query costing only, never as a substitute for an exact
+COUNT or the original scan. Other table statistics remain unknown.
+A missing original fails the read even if a newer object exists at the same key. Unregistering closes ordinary reads
 without deleting any provider version. The external owner controls retention.
 A replacement registration requires a new read qualification.
 
