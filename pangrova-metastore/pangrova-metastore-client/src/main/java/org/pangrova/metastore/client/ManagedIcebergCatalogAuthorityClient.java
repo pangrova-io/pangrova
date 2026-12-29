@@ -361,9 +361,14 @@ public final class ManagedIcebergCatalogAuthorityClient {
     /** Apply one bounded pointer/binding mutation with unknown-ACK reconciliation by original operation id. */
     public MutationOutcome mutate(ManagedIcebergCatalogIntentCodec.Intent intent,
                                   Instant absoluteDeadline, MetaCallDeadline workflow) {
+        return mutate(intent, newOperation(), absoluteDeadline, workflow);
+    }
+
+    /** Allocate once, before dispatch. A status read must retain this exact operation. */
+    public static ByteString newOperation() {
         byte[] operation = new byte[32];
         RANDOM.nextBytes(operation);
-        return mutate(intent, ByteString.copyFrom(operation), absoluteDeadline, workflow);
+        return ByteString.copyFrom(operation);
     }
 
     /** Applies one original operation id; unknown ACKs resolve the exact same original before returning. */

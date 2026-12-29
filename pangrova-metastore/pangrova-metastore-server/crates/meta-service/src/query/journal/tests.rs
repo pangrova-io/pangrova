@@ -24,6 +24,18 @@ impl JournalRpc for Probe {
     ) -> Result<Response<wire::ResolveQueryJournalResponse>, Status> {
         Err(Status::unimplemented("transport probe only"))
     }
+    async fn read_lineage_delivery(
+        &self,
+        _: Request<wire::ReadLineageDeliveryRequest>,
+    ) -> Result<Response<wire::ReadLineageDeliveryResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
+    async fn list_query_terminal_audits(
+        &self,
+        _: Request<wire::ListQueryTerminalAuditsRequest>,
+    ) -> Result<Response<wire::ListQueryTerminalAuditsResponse>, Status> {
+        Err(Status::unimplemented("transport probe only"))
+    }
     async fn read_query_journal_acceptance(
         &self,
         _: Request<wire::ReadQueryJournalAcceptanceRequest>,

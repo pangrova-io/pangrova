@@ -1,8 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
-
-import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.junit.jupiter.api.Test;
@@ -23,14 +20,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class QueryBootstrapAllocatorCloseTest {
 
-    @Test
-    void shutdownClosesTransportAllocator() throws Exception {
-        CoordinatorBootstrapConfig config = CoordinatorBootstrapConfig.withDefaults("alloc-close-1", 0);
-        QueryBootstrap bootstrap = new QueryBootstrap(
-                config, new NoOpTracingProvider(), null, null, null,
-                new ModuleIntegrationBootstrap(), null, ModelAuthorityFixtures.models());
-
-        bootstrap.start();
+    static void checkShutdown(CoordinatorBootstrap owner) throws Exception {
+        var bootstrap = owner.runningQuery();
 
         // Verify the transport server and allocator were created
         assertThat(bootstrap.coordinatorTransportServer()).isNotNull();
@@ -42,7 +33,7 @@ class QueryBootstrapAllocatorCloseTest {
             assertThat(connection.isConnected()).isTrue();
         }
 
-        bootstrap.shutdown();
+        owner.shutdown();
 
         assertThat(server.isRunning()).isFalse();
         assertThatThrownBy(() -> {

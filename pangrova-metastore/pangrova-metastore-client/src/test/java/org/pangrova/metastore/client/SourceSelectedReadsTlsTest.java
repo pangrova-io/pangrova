@@ -669,7 +669,7 @@ final class SourceSelectedReadsTlsTest {
             Instant deadline = Instant.now().plusSeconds(30);
             var client = f.client.sourceCatalogAuthority(ROUTE);
             var verified = assertInstanceOf(SourceCatalogAuthorityClient.VerifiedCatalogAcl.class,
-                    client.readPrincipalCatalogAcl("alice", deadline, workflow(deadline)));
+                    client.readPrincipalCatalogAcl("alice", Optional.empty(), deadline, workflow(deadline)));
             verified.requireLive();
             assertEquals("alice", verified.observation().principal());
             assertEquals("tenant-a", verified.observation().tenant());
@@ -685,16 +685,17 @@ final class SourceSelectedReadsTlsTest {
             for (int mode : List.of(44, 46, 49, 55, 56, 57)) {
                 f.service.mode = mode;
                 assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
-                        () -> client.readPrincipalCatalogAcl("alice", deadline, workflow(deadline)))
+                        () -> client.readPrincipalCatalogAcl("alice", Optional.empty(), deadline, workflow(deadline)))
                         .getStatus().getCode(), "mode " + mode);
             }
             f.service.mode = 40;
             var denied = assertInstanceOf(SourceCatalogAuthorityClient.Unavailable.class,
-                    client.readPrincipalCatalogAcl("alice", deadline, workflow(deadline)));
+                    client.readPrincipalCatalogAcl("alice", Optional.empty(), deadline, workflow(deadline)));
             assertEquals(SourceAuthorityUnavailable.Reason.PERMISSION_DENIED, denied.reason());
             f.service.mode = 41;
             assertEquals(Status.Code.UNAVAILABLE, assertThrows(StatusRuntimeException.class,
-                    () -> client.readPrincipalCatalogAcl("alice", deadline, workflow(deadline))).getStatus().getCode());
+                    () -> client.readPrincipalCatalogAcl("alice", Optional.empty(), deadline, workflow(deadline)))
+                    .getStatus().getCode());
         }
     }
 

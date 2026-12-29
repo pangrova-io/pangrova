@@ -1924,10 +1924,14 @@ final class CoordinatorMetaRuntimeTlsTest {
                 .hasCauseInstanceOf(io.grpc.StatusRuntimeException.class);
         source.catalogAclCatalog = source.catalogAclCatalog.toBuilder()
                 .setDescriptorSha256(ByteString.copyFrom(HexFormat.of().parseHex("aa".repeat(32)))).build();
+        source.selectedSchemaAuthorized = true;
         int before = source.aclReads.get();
         checks.checkCanAccessCatalog(user, "lake");
         assertThat(source.aclReads.get()).isEqualTo(before + 1);
         assertThat(source.lastCatalogAcl.getResolveTenantFromPrincipal()).isTrue();
+        assertThat(source.lastCatalogAcl.getCatalog()).isEqualTo("lake");
+        assertThat(source.lastCatalogAcl.getPrivilege())
+                .isEqualTo(SourceMetadataPrivilege.SOURCE_METADATA_PRIVILEGE_SELECT);
         assertThat(source.lastCatalogAcl.hasFileCheck()).isFalse();
         assertThat(source.lastCatalogAcl.getTenant()).isEmpty();
         var access = security.metaCatalogAuthority().read("tenant-a", "alice");
@@ -1937,6 +1941,11 @@ final class CoordinatorMetaRuntimeTlsTest {
         assertThatThrownBy(() -> checks.checkCanShowColumns(user, "lake", "raw", "*"))
                 .isInstanceOf(AuthorizationDeniedException.class);
         checks.checkCanShowColumns(user, "lake", "raw", "events");
+        assertThat(source.lastCatalogAcl.getSchema()).isEqualTo("raw");
+        assertThat(source.lastCatalogAcl.getTable()).isEqualTo("events");
+        source.selectedSchemaAuthorized = false;
+        assertThatThrownBy(() -> checks.checkCanShowColumns(user, "lake", "raw", "events"))
+                .isInstanceOf(AuthorizationDeniedException.class);
         assertThatThrownBy(() -> checks.checkCanShowColumns(user, "lake", "raw", "other"))
                 .isInstanceOf(AuthorizationDeniedException.class);
         assertThatThrownBy(() -> checks.checkCanShowTables(user, "lake", "raw"))
@@ -3398,6 +3407,40 @@ final class CoordinatorMetaRuntimeTlsTest {
         return new MetaTenantMembership(fixture.runtime.sourceCatalogAuthority(), fixture.runtime::requireTenantReady);
     }
 
+    @Test
+    void icebergCatalogJoinsOneSelectedRenewalAndPreservesTheReadDenial() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.runtime.start(18080);
+            var source = fixture.sourceAuthority;
+            var descriptor = schemaProjection(source, "meta").getCatalogDescriptor("lake").orElseThrow();
+            var catalog = new CoordinatorMetaIcebergCatalogAuthority(fixture.runtime, descriptor);
+            var actor = new org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Actor(
+                    "tenant-a", "alice");
+            source.namespaceFailure = SourceAuthorityUnavailable.Reason.PERMISSION_DENIED;
+            var reads = new AtomicInteger();
+            source.beforeNamespaceReply = reads::incrementAndGet;
+            var executor = ManagedExecutorFactory.newSingleThreadExecutor("iceberg-read-renewal");
+            var release = new CountDownLatch(1);
+            try {
+                holdNextRenewal(fixture, release);
+                var pending = executor.submit(() -> catalog.table(actor, "sales", "orders"));
+                assertThatThrownBy(() -> pending.get(75, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                assertThat(reads).hasValue(0);
+                release.countDown();
+                assertThatThrownBy(() -> pending.get(2, TimeUnit.SECONDS)).hasCauseInstanceOf(SecurityException.class);
+                assertThat(reads).hasValue(1);
+                fixture.runtime.beginDrain();
+                assertThatThrownBy(() -> catalog.table(actor, "sales", "orders"))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("live Coordinator");
+                assertThat(reads).hasValue(1);
+            } finally {
+                release.countDown();
+                executor.shutdownNow();
+                assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
     private static void holdNextRenewal(Fixture fixture, CountDownLatch release) throws InterruptedException {
         var entered = new CountDownLatch(1);
         fixture.coordinator.beforeRenewalReply.set(() -> {
@@ -4200,10 +4243,287 @@ final class CoordinatorMetaRuntimeTlsTest {
         verifyDedicatedMetaHost(true);
     }
 
+    @Test
+    void metaRegistryOwnsQueryPlacementAndRejectsLocalRegistration() throws Exception {
+        verifyDedicatedMetaHost(false, owner -> {
+            var registry = owner.metaRuntime().workerRegistry();
+            assertThat(owner.runningQuery().workerRegistry()).isSameAs(registry);
+            var manager = owner.getWorkerManager();
+            var current = manager.getActiveWorkers().get(0);
+            assertThatThrownBy(() -> manager.registerWorker(current))
+                    .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("read-only");
+            assertThat(manager.getActiveWorkers()).containsExactly(current);
+        });
+    }
+
+    @Test
+    void metaRegistryPreservesWorkerIdentityAcrossManagerRecreation() throws Exception {
+        verifyDedicatedMetaHost(false, owner -> {
+            var registry = owner.metaRuntime().workerRegistry();
+            var current = owner.getWorkerManager().getActiveWorkers().get(0);
+            var recovered = new WorkerManager(20_000, 60_000, registry, NATIVE);
+            recovered.loadFromRegistry();
+            assertThat(recovered.getWorker(current.workerId()).workerExecutionIdentity())
+                    .isEqualTo(current.workerExecutionIdentity());
+            assertThat(recovered.getActiveWorkers()).extracting(WorkerInfo::workerId)
+                    .containsExactly(current.workerId());
+        });
+    }
+
+    @Test
+    void shutdownTerminatesSchedulerExecutor() throws Exception {
+        verifyDedicatedMetaHost(false, QueryBootstrapSchedulerExecutorShutdownTest::checkShutdown);
+    }
+
+    @Test
+    void shutdownClosesTransportAllocator() throws Exception {
+        verifyDedicatedMetaHost(false, QueryBootstrapAllocatorCloseTest::checkShutdown);
+    }
+
+    @FunctionalInterface
+    private interface ReadyHostCheck {
+        void verify(CoordinatorBootstrap bootstrap) throws Exception;
+    }
+
+    @Test
+    void programmaticTenantBootstrapRejectsMissingAuthentication() throws Exception {
+        var defaults = CoordinatorBootstrapConfig.withDefaults("coord-tenant-guard", 0);
+        var flags = new CoordinatorBootstrapConfig.FeatureFlags(
+                false, false, false, false, false, false, true, false);
+        var config = new CoordinatorBootstrapConfig(
+                defaults.core(), flags, defaults.query(), defaults.transport(),
+                defaults.workerHealth(), null, null, null);
+
+        try (var fixture = new MetaAuthorityFixture()) {
+            var ledger = temporary.resolve("tenant-auth");
+            var bootstrap = new CoordinatorBootstrap(config, ledger);
+            bootstrap.configureMetaDeployment(fixture.selected);
+            assertThatThrownBy(bootstrap::start).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Tenant isolation requires");
+            assertThat(Files.exists(ledger)).isFalse();
+            assertThat(fixture.coordinator.events).isEmpty();
+        }
+    }
+
+    @Test
+    void programmaticTenantBootstrapRejectsNoOpAuthentication() throws Exception {
+        var defaults = CoordinatorBootstrapConfig.withDefaults("coord-tenant-noop", 0);
+        var flags = new CoordinatorBootstrapConfig.FeatureFlags(
+                false, true, false, false, false, false, true, false);
+        var config = new CoordinatorBootstrapConfig(
+                defaults.core(), flags, defaults.query(), defaults.transport(),
+                defaults.workerHealth(), null, CoordinatorBootstrapConfig.SecurityConfig.noop(), null);
+
+        try (var fixture = new MetaAuthorityFixture()) {
+            var ledger = temporary.resolve("tenant-auth");
+            var bootstrap = new CoordinatorBootstrap(config, ledger);
+            bootstrap.configureMetaDeployment(fixture.selected);
+            assertThatThrownBy(bootstrap::start).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Tenant isolation requires");
+            assertThat(Files.exists(ledger)).isFalse();
+            assertThat(fixture.coordinator.events).isEmpty();
+        }
+    }
+
+    @Test
+    void metaQueryHostRejectsNoOpEvenWithAnInternalSecret() throws Exception {
+        try (var fixture = new MetaAuthorityFixture()) {
+            var ledger = temporary.resolve("unauthenticated-query");
+            var core = new CoordinatorBootstrapConfig.CoreConfig(COORDINATOR_ID, 0,
+                    CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
+                    org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole.QUERY, "127.0.0.1");
+            var flags = new CoordinatorBootstrapConfig.FeatureFlags(
+                    false, true, false, false, false, false, false, false);
+            var security = new CoordinatorBootstrapConfig.SecurityConfig("NOOP", "internal-service-secret", Map.of());
+            var bootstrap = new CoordinatorBootstrap(new CoordinatorBootstrapConfig(
+                    core, flags, CoordinatorBootstrapConfig.QueryConfig.defaults(),
+                    CoordinatorBootstrapConfig.TransportConfig.defaults(),
+                    CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, security, null), ledger);
+            bootstrap.configureMetaDeployment(fixture.selected);
+            bootstrap.configureMetaSqlSession(fixture.sqlSessionSettings);
+            var journal = new FrameObjectProvider();
+            bootstrap.configureMetaQueryJournalProvider(OriginalTaskHarness.location(), journal);
+            try {
+                assertThatThrownBy(bootstrap::start).isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("require authentication, tenant isolation and signed peer routing");
+                assertThat(bootstrap.isStarted()).isFalse();
+                assertThat(bootstrap.getHttpPort()).isEqualTo(-1);
+                assertThat(Files.exists(ledger)).isFalse();
+                assertThat(fixture.coordinator.events).isEmpty();
+                assertThat(journal.closes).hasValue(1);
+            } finally {
+                bootstrap.shutdown();
+            }
+            assertThat(journal.closes).hasValue(1);
+        }
+    }
+
+    @Test
+    void missingInternalSecretClosesEnrolledProcessAndStorageWithoutStartingHttp() throws Exception {
+        try (var issuer = new SignedOidcIssuer(); var fixture = new MetaAuthorityFixture()) {
+            var ledger = temporary.resolve("failed-security");
+            var config = dedicatedQueryConfig(issuer, Map.of("coordinator.internal-auth-secret", ""));
+            var bootstrap = new CoordinatorBootstrap(config, ledger);
+            bootstrap.configureMetaDeployment(fixture.selected);
+            bootstrap.configureMetaSqlSession(fixture.sqlSessionSettings);
+            var journal = new FrameObjectProvider();
+            var frames = OriginalTaskHarness.frameProvider();
+            bootstrap.configureMetaQueryJournalProvider(OriginalTaskHarness.location(), journal);
+            bootstrap.configureMetaSourceFrameProvider(OriginalTaskHarness.location(), frames);
+            var starter = ManagedExecutorFactory.newSingleThreadExecutor("meta-coordinator-rejected-security");
+            try {
+                var started = starter.submit(bootstrap::start);
+                var process = enroll(bootstrap, fixture, ledger, started);
+                assertThatThrownBy(() -> started.get(10, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("internalAuthSecret is required");
+                assertThat(bootstrap.isStarted()).isFalse();
+                assertThat(bootstrap.getHttpPort()).isEqualTo(-1);
+                assertThat(bootstrap.metadataDataSource()).isNull();
+                assertThat(fixture.coordinator.events).isEmpty();
+                assertThat(journal.closes).hasValue(1);
+                assertThat(frames.closes).hasValue(1);
+                var successor = ProcessIncarnationStore.open(ledger);
+                try {
+                    assertThat(successor.isRetired(process)).isTrue();
+                } finally {
+                    successor.closeAfterDrain(() -> {});
+                }
+            } finally {
+                starter.shutdownNow();
+                try {
+                    bootstrap.shutdown();
+                } finally {
+                    assertThat(starter.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+                }
+            }
+            assertThat(journal.closes).hasValue(1);
+            assertThat(frames.closes).hasValue(1);
+        }
+    }
+
+    private static ProcessIncarnationStore.Identity enroll(CoordinatorBootstrap bootstrap, MetaAuthorityFixture fixture,
+            Path ledger, java.util.concurrent.Future<?> started) throws Exception {
+        var process = await().atMost(Duration.ofSeconds(10)).ignoreException(IOException.class).until(() -> {
+            if (started.isDone()) {
+                started.get();
+                throw new AssertionError("Host started without operator enrollment");
+            }
+            return ProcessIncarnationStore.readPublishedIdentity(ledger);
+        }, java.util.Objects::nonNull);
+        assertThat(bootstrap.isStarted()).isFalse();
+        assertThat(fixture.coordinator.current).isNull();
+        fixture.coordinator.enrolledIncarnation = process.incarnationId();
+        Files.createFile(fixture.selected.enrollmentReadyDirectory().resolve(process.ownershipDomainId()
+                        + "." + process.incarnationId() + "." + fixture.selected.leafSha256() + ".ready"),
+                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+        return process;
+    }
+
+    @Test
+    void startCompletesWithMinimalConfig() throws Exception {
+        verifyDedicatedMetaHost(false, bootstrap -> {
+            assertThat(bootstrap.isStarted()).isTrue();
+            assertThat(bootstrap.getHttpPort()).isGreaterThan(0);
+            assertThat(bootstrap.getQueryManager()).isNotNull();
+            assertThat(bootstrap.getWorkerManager()).isNotNull();
+
+            bootstrap.shutdown();
+        });
+    }
+
+    @Test
+    void shutdownCompletesWithoutError() throws Exception {
+        verifyDedicatedMetaHost(false, bootstrap -> {
+            org.assertj.core.api.Assertions.assertThatCode(bootstrap::shutdown).doesNotThrowAnyException();
+            assertThat(bootstrap.isStarted()).isFalse();
+        });
+    }
+
+    @Test
+    void processWaitsForOwnedShutdownToComplete() throws Exception {
+        verifyDedicatedMetaHost(false, bootstrap -> {
+            var awaiting = java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try {
+                    bootstrap.awaitShutdown();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(interrupted);
+                }
+            });
+            try {
+                assertThat(awaiting.isDone()).isFalse();
+            } finally {
+                bootstrap.shutdown();
+            }
+            awaiting.get(5, TimeUnit.SECONDS);
+            assertThat(awaiting.isDone()).isTrue();
+        });
+    }
+
+    @Test
+    void startThenShutdownIsIdempotent() throws Exception {
+        verifyDedicatedMetaHost(false, bootstrap -> {
+            bootstrap.shutdown();
+
+            // Second shutdown should be a no-op
+            org.assertj.core.api.Assertions.assertThatCode(bootstrap::shutdown).doesNotThrowAnyException();
+            assertThat(bootstrap.isStarted()).isFalse();
+        });
+    }
+
+    @Test
+    void doubleStartThrowsIllegalState() throws Exception {
+        verifyDedicatedMetaHost(false, bootstrap -> {
+            try {
+                assertThatThrownBy(bootstrap::start)
+                        .isInstanceOf(IllegalStateException.class);
+            } finally {
+                bootstrap.shutdown();
+            }
+        });
+    }
+
+    @Test
+    void securityEnabledAuthFilterRejectsUnauthenticatedQueryWhenOAuth2() throws Exception {
+        verifyDedicatedMetaHost(false, bootstrap -> {
+            try {
+                int port = bootstrap.getHttpPort();
+                HttpResponse<String> resp = HttpClient.newHttpClient().send(
+                        HttpRequest.newBuilder()
+                                .uri(URI.create("http://localhost:" + port + "/v1/query/submit"))
+                                .POST(HttpRequest.BodyPublishers.ofString("{\"query\":\"SELECT 1\"}"))
+                                .header("Content-Type", "application/json")
+                                .build(),
+                        HttpResponse.BodyHandlers.ofString());
+                // OAuth2 authenticator rejects requests without a valid token
+                assertThat(resp.statusCode()).isEqualTo(401);
+            } finally {
+                bootstrap.shutdown();
+            }
+        });
+    }
+
     private void verifyDedicatedMetaHost(boolean failJournalClose) throws Exception {
+        verifyDedicatedMetaHost(failJournalClose, host -> assertThat(host.isStarted()).isTrue());
+    }
+
+    @Test
+    void dedicatedMetaGovernanceStartsWithoutJdbc() throws Exception {
+        verifyDedicatedMetaHost(false, Map.of("governance.enabled", "true"), owner ->
+                assertThat(owner.runningQuery().lineageResource()).isNotNull());
+    }
+
+    private void verifyDedicatedMetaHost(boolean failJournalClose, ReadyHostCheck check) throws Exception {
+        verifyDedicatedMetaHost(failJournalClose, Map.of(), check);
+    }
+
+    private void verifyDedicatedMetaHost(boolean failJournalClose, Map<String, String> overrides,
+            ReadyHostCheck check) throws Exception {
         try (var issuer = new SignedOidcIssuer(); var fixture = new MetaAuthorityFixture()) {
             var ledger = temporary.resolve("admission");
-            var config = dedicatedQueryConfig(issuer, Map.of());
+            var config = dedicatedQueryConfig(issuer, overrides);
             var bootstrap = new CoordinatorBootstrap(config, ledger);
             bootstrap.configureMetaDeployment(fixture.selected);
             bootstrap.configureMetaSqlSession(fixture.sqlSessionSettings);
@@ -4217,28 +4537,17 @@ final class CoordinatorMetaRuntimeTlsTest {
             var starter = ManagedExecutorFactory.newSingleThreadExecutor("meta-coordinator-start");
             try {
                 var started = starter.submit(bootstrap::start);
-                process = await().atMost(Duration.ofSeconds(10)).ignoreException(IOException.class).until(() -> {
-                    if (started.isDone()) {
-                        started.get();
-                        throw new AssertionError("Host started without operator enrollment");
-                    }
-                    return ProcessIncarnationStore.readPublishedIdentity(ledger);
-                }, java.util.Objects::nonNull);
-                assertThat(bootstrap.isStarted()).isFalse();
-                assertThat(fixture.coordinator.current).isNull();
-                fixture.coordinator.enrolledIncarnation = process.incarnationId();
-                Files.createFile(fixture.selected.enrollmentReadyDirectory().resolve(process.ownershipDomainId()
-                                + "." + process.incarnationId() + "." + fixture.selected.leafSha256() + ".ready"),
-                        java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
-                                java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+                process = enroll(bootstrap, fixture, ledger, started);
                 started.get(30, TimeUnit.SECONDS);
                 assertThat(bootstrap.isStarted()).isTrue();
                 assertThat(bootstrap.metadataDataSource()).isNull();
-                assertThat(bootstrap.coordinatorRegistry()).isNull();
+                assertThat(bootstrap.metaRuntime().currentProcessFence().getIdentity().getIncarnation())
+                        .isEqualTo(process.incarnationId());
                 assertThat(bootstrap.getQueryManager()).isNotNull();
                 assertThatThrownBy(() -> ProcessIncarnationStore.open(ledger))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("already owned");
                 assertReadyHost(bootstrap, fixture, config, process);
+                check.verify(bootstrap);
                 if (failJournalClose) {
                     journal.closeFailure = new IllegalStateException("journal owner still closing");
                     for (int attempt = 1; attempt <= 2; attempt++) {
@@ -4284,7 +4593,6 @@ final class CoordinatorMetaRuntimeTlsTest {
                 "coordinator.role", "QUERY",
                 "governance.enabled", "false",
                 "streaming.enabled", "false",
-                "metadata.enabled", "false",
                 "tenant.enabled", "true"));
         settings.putAll(Map.of(
                 "security.enabled", "true",
@@ -4329,7 +4637,7 @@ final class CoordinatorMetaRuntimeTlsTest {
     void dedicatedMetaPreflightFailurePreservesCauseAndClosesIndependentRoutes() throws Exception {
         try (var issuer = new SignedOidcIssuer(); var fixture = new MetaAuthorityFixture()) {
             var ledger = temporary.resolve("owner-failure");
-            var config = dedicatedQueryConfig(issuer, Map.of("governance.enabled", "true"));
+            var config = dedicatedQueryConfig(issuer, Map.of("streaming.enabled", "true"));
             var bootstrap = new CoordinatorBootstrap(config, ledger);
             bootstrap.configureMetaDeployment(fixture.selected);
             bootstrap.configureMetaSqlSession(fixture.sqlSessionSettings);
@@ -4342,7 +4650,7 @@ final class CoordinatorMetaRuntimeTlsTest {
             catalog.closeFailure = new IllegalStateException("catalog owner still closing");
             try {
                 assertThatThrownBy(bootstrap::start).isInstanceOf(IllegalStateException.class)
-                        .hasMessageContaining("Meta query serving without JDBC")
+                        .hasMessageContaining("Meta query serving excludes dedicated control and storage jobs")
                         .hasSuppressedException(catalog.closeFailure);
                 assertThat(Files.exists(ledger)).isFalse();
                 assertThat(journal.closes).hasValue(1);
@@ -4402,9 +4710,9 @@ final class CoordinatorMetaRuntimeTlsTest {
         try (var issuer = new SignedOidcIssuer(); var fixture = new MetaAuthorityFixture()) {
             var ledger = temporary.resolve("conflict");
             for (var conflict : List.of(Map.of("coordinator.role", "COMBINED"),
-                    Map.of("governance.enabled", "true"), Map.of("streaming.enabled", "true"),
+                    Map.of("embedding.enabled", "true"), Map.of("streaming.enabled", "true"),
                     Map.of("coordinator.ha.ddl-leader-routing", "true"),
-                    Map.of("metadata.jdbc-url", "jdbc:postgresql://invalid/conflict"),
+                    Map.of("coordinator.role", "MAINTENANCE"),
                     Map.of("tenant.enabled", "false"))) {
                 var bootstrap = new CoordinatorBootstrap(dedicatedQueryConfig(issuer, conflict), ledger);
                 bootstrap.configureMetaDeployment(fixture.selected);

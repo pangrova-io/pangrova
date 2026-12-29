@@ -48,7 +48,7 @@ class StructuredLoggingPropertyTest {
     private static final List<String> CRITICAL_PATH_CLASSES = List.of(
             "QueryManager.java",
             "TaskManager.java",
-            "HeartbeatSender.java",
+            "WorkerSoftTelemetrySender.java",
             "WorkerHealthScheduler.java",
             "RemoteTaskDispatcher.java",
             "RemoteTaskStatusReporter.java",

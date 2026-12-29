@@ -1,5 +1,6 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.config.file.FileStorageConfig;
 
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
@@ -16,13 +17,8 @@ import net.jqwik.api.Tag;
 import net.jqwik.api.lifecycle.AfterProperty;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.write.TestCatalogResourceResolver;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-
-import net.jqwik.api.lifecycle.AfterContainer;
-import net.jqwik.api.lifecycle.BeforeContainer;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -46,7 +42,6 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 class ResourceGovernanceTest {
 
     private static final HttpClient HTTP = HttpClient.newHttpClient();
-    private static StubCoordinatorServer stubCoordinator;
 
     private WorkerBootstrap workerBootstrap;
 
@@ -58,20 +53,6 @@ class ResourceGovernanceTest {
     @AfterProperty
     void tearDownJqwik() {
         shutdownAll();
-    }
-
-    @BeforeAll
-    @BeforeContainer
-    static void startStub() throws Exception {
-        stubCoordinator = StubCoordinatorServer.start();
-    }
-
-    @AfterAll
-    @AfterContainer
-    static void stopStub() {
-        if (stubCoordinator != null) {
-            stubCoordinator.close();
-        }
     }
 
     // -- Providers --
@@ -170,7 +151,7 @@ class ResourceGovernanceTest {
     private void startWorker(String workerId) {
         shutdownWorker();
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                workerId, 0, 0, stubCoordinator.baseUrl(),
+                workerId, 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, WorkerBootstrapConfig.ResourceConfig.defaults(),
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
@@ -179,6 +160,7 @@ class ResourceGovernanceTest {
                 null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
                 FileStorageConfig.unconfigured());
         workerBootstrap = new WorkerBootstrap(TestShuffleServiceConfig.config(config), event -> {});
+        new NativeWorkerMembership().install(workerBootstrap);
         workerBootstrap.setCatalogResourceResolver(new TestCatalogResourceResolver(
                 (taskId) -> {
                     throw new AssertionError("Resource governance test must not resolve a catalog");

@@ -276,6 +276,7 @@ impl SourceSnapshotContext<'_, '_> {
             accepted_transfer,
             terminal_proof,
             terminal_transfer,
+            ..
         } = record
         else {
             return Err(err("quality result missing accepted query"));

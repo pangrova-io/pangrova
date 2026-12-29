@@ -3,6 +3,8 @@
 //! SDK/object store; Meta owns bounded catalog bindings, current pointers
 //! and the exclusive identity indexes.
 pub(super) mod identity;
+mod tags;
+pub(super) mod target;
 
 use super::table::TableCell;
 use super::{err, load_acl, prior, Change, Selected, SOURCE_PAGE_BYTES, SOURCE_PAGE_RECORDS};
@@ -217,6 +219,9 @@ pub(super) fn authorize(
         ManagedIcebergCatalogAction::CreateTable { namespace, .. } => {
             check(Some(namespace), "CREATE_TABLE")
         }
+        ManagedIcebergCatalogAction::ColumnTag { namespace, .. } => {
+            check(Some(namespace), "ALTER") && check(Some(namespace), "SELECT")
+        }
         ManagedIcebergCatalogAction::CommitTable { namespace, .. } => {
             check(Some(namespace), "ALTER")
         }
@@ -241,6 +246,9 @@ pub(super) fn plan(
 ) -> io::Result<PlanDecision> {
     let g = selected.generation;
     match &intent.action {
+        ManagedIcebergCatalogAction::ColumnTag { change, .. } => {
+            tags::plan(selected, intent, revision, change)
+        }
         ManagedIcebergCatalogAction::CreateNamespace {
             namespace,
             properties,
@@ -350,7 +358,12 @@ pub(super) fn plan(
             if existing.revision != *expected_revision {
                 return Ok(PlanDecision::Conflict);
             }
-            if prefix_has_records(
+            if !selected.publication_namespace_empty(
+                &intent.tenant,
+                &intent.catalog,
+                &intent.catalog_incarnation,
+                namespace,
+            )? || prefix_has_records(
                 selected,
                 table_prefix(
                     g,
@@ -400,6 +413,7 @@ pub(super) fn plan(
                 return Ok(PlanDecision::Conflict);
             };
             let record = ManagedIcebergTable {
+                column_tags: Default::default(),
                 catalog_incarnation: intent.catalog_incarnation.clone(),
                 catalog_revision: intent.catalog_revision,
                 tenant: intent.tenant.clone(),
@@ -413,6 +427,12 @@ pub(super) fn plan(
                 format_version: *format_version,
                 head_revision: 1,
             };
+            if !selected.publication_name_available(
+                &intent.catalog_incarnation,
+                &intent.table_identity(namespace, table),
+            )? {
+                return Ok(PlanDecision::Conflict);
+            }
             let Some(changes) = selected.plan_row(None, Some(&record), revision)? else {
                 return Ok(PlanDecision::Conflict);
             };
@@ -569,6 +589,12 @@ pub(super) fn plan(
                 head_revision: next_revision,
                 ..existing.clone()
             };
+            if !selected.publication_name_available(
+                &intent.catalog_incarnation,
+                &intent.table_identity(new_namespace, new_table),
+            )? {
+                return Ok(PlanDecision::Conflict);
+            }
             let Some(changes) = selected.plan_row(Some(&existing), Some(&record), revision)? else {
                 return Ok(PlanDecision::Conflict);
             };

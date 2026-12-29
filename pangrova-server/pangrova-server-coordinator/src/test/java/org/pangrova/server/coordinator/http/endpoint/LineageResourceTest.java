@@ -255,16 +255,26 @@ class LineageResourceTest {
                 }), (id, access) -> {
                     repository.beforeReply.run();
                     return Optional.of(repository.row);
-                }, NAMESPACE);
+                }, (scope, access, dataset, limit, source) -> source
+                        ? repository.findBySourceDataset(scope, dataset, limit)
+                        : repository.findByTargetDataset(scope, dataset, limit), NAMESPACE);
         assertThat(selected.findByQueryId(QUERY_ID, caller("alice")).getStatus()).isEqualTo(200);
         assertThatThrownBy(() -> selected.findByQueryId(QUERY_ID, caller("alice", java.util.Map.of("tenant_id", OTHER_TENANT))))
                 .isInstanceOf(ForbiddenException.class);
         assertThatThrownBy(() -> selected.findByQueryId(QUERY_ID, caller("bob"))).isInstanceOf(NotFoundException.class);
         assertThatThrownBy(() -> selected.findByQueryId(QUERY_ID, null)).isInstanceOf(ForbiddenException.class);
-        assertThat(assertThrows(jakarta.ws.rs.WebApplicationException.class,
-                () -> selected.findBySourceDataset("ds", 1, caller("alice"))).getResponse().getStatus())
-                .isEqualTo(501);
+        assertThat(listSize(selected.findBySourceDataset("ds", 1, caller("alice")))).isOne();
+        assertThat(listSize(selected.findByTargetDataset("target", 100, caller("alice")))).isOne();
+        assertThat(listSize(selected.findByTargetDataset("ds", 1, caller("alice")))).isZero();
+        assertThat(listSize(selected.findBySourceDataset("ds", 1, caller("bob")))).isZero();
+        assertThatThrownBy(() -> selected.findByTargetDataset("target", 101, caller("alice")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> selected.findBySourceDataset("ds", 0, caller("alice")))
+                .isInstanceOf(IllegalArgumentException.class);
         repository.beforeReply = () -> revoked.set(true);
+        assertThatThrownBy(() -> selected.findBySourceDataset("ds", 1, caller("alice")))
+                .isInstanceOf(ForbiddenException.class);
+        revoked.set(false);
         assertThatThrownBy(() -> selected.findByQueryId(QUERY_ID, caller("alice")))
                 .isInstanceOf(ForbiddenException.class);
     }

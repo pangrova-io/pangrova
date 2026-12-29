@@ -4,7 +4,7 @@ import java.time.Duration;
 
 /**
  * Configuration for shared HTTP client instances.
- * Used by RemoteTaskDispatcher, RemoteTaskStatusReporter, HeartbeatSender.
+ * Used by RemoteTaskDispatcher and RemoteTaskStatusReporter.
  *
  * @param name logical name used for thread naming ({name}-http-client-{n})
  * @param maxConnections maximum number of concurrent connections

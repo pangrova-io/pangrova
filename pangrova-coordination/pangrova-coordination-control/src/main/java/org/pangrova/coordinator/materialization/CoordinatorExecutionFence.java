@@ -26,7 +26,12 @@ public final class CoordinatorExecutionFence implements LeaseService, FenceValid
     private final String queryId;
     private final LongSupplier leaderEpoch;
 
-    public CoordinatorExecutionFence(HighAvailabilityCoordinationService coordination,
+    /** Select the control epoch of the same process that owns this execution. */
+    public CoordinatorExecutionFence(HighAvailabilityCoordinationService coordination, String queryId) {
+        this(coordination, queryId, () -> coordination.localLeaderEpoch(coordination.getLocalNodeId()));
+    }
+
+    CoordinatorExecutionFence(HighAvailabilityCoordinationService coordination,
             String queryId, LongSupplier leaderEpoch) {
         this.coordination = Objects.requireNonNull(coordination, "coordination");
         this.queryId = Objects.requireNonNull(queryId, "queryId");

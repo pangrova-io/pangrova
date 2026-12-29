@@ -82,8 +82,17 @@ public final class SelectedMetaScope {
         return client.managedIcebergCatalogAuthority(route);
     }
 
+    public MaterializationAuthorityClient materializationAuthority() {
+        return client.materializationAuthority(route);
+    }
+
     public SemanticViewAuthorityClient semanticViewAuthority() {
         return client.semanticViewAuthority(route);
+    }
+
+    /** Persistent HTTP delivery on the selected Coordinator source channel. */
+    public LineageDeliveryClient lineageDelivery() {
+        return client.lineageDelivery(route);
     }
 
     public QualityRuleAuthorityClient qualityRuleAuthority() {

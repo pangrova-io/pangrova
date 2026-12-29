@@ -1,5 +1,6 @@
 //! Check the publication boundary on a recovered OpenRaft voter. The request
 //! clock is independent of the node's recovery and election clock.
+mod membership_queue;
 use super::*;
 use crate::replica::{
     authority::selection,
@@ -542,6 +543,8 @@ async fn coordinator_read_case() {
         live.authority_expires_at(),
     ))
     .await;
+
+    Box::pin(membership_queue::qualify_registration_queue(&ingress, &f)).await;
 
     // The catalog descriptor, physical route and Coordinator registration
     // remain intact. Only the selected source recovery proof is missing.

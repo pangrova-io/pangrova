@@ -88,7 +88,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
                 Optional.empty(), Optional.empty(), access.deadline(), access.workflow());
         if (!(data instanceof Input input) || input.signedRosterSha256().isEmpty()
                 || input.rowFilter().isPresent() || input.columns().isEmpty()
-                || input.columns().stream().anyMatch(column -> !column.readable() || column.mask().isPresent())) {
+                || input.columns().stream().anyMatch(column -> !column.readable() || column.requiresMask())) {
             throw new SecurityException("Managed INSERT requires the exact unrestricted input");
         }
         var binding = MetaIcebergOriginals.open(descriptor.properties(), secrets, access, input);

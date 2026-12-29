@@ -53,6 +53,7 @@ impl RunningGroup {
         clock: Arc<dyn TrustedReadClock>,
     ) -> Result<TypedResponse, ReadFailure> {
         if certificate != intent.certificate_sha256
+            || deadline.absolute > intent.absolute_deadline
             || intent.digest().map_err(|_| ReadFailure::PermissionDenied)? != digest
         {
             return Err(ReadFailure::PermissionDenied);

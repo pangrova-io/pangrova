@@ -37,8 +37,8 @@ class MetaTableReadAuthorizationTest {
         var table = new Table("sales", "orders", id.toString(), root, receipt.uri(), null, 2, 2);
         return new Input(id, table, new Snapshot(2, snapshot, digest), receipt.revision(), receipt.sha256(),
                 Optional.empty(), Optional.empty(), List.of(), Optional.of("id > 0"),
-                List.of(new Column(1, "id", readable, Optional.empty()),
-                        new Column(2, "amount", true, Optional.of("0"))), Instant.now().plusSeconds(1));
+                List.of(new Column(1, "id", readable, Optional.empty(), java.util.Map.of()),
+                        new Column(2, "amount", true, Optional.of("0"), java.util.Map.of())), 0, Instant.now().plusSeconds(1));
     }
 
     @Test
@@ -65,5 +65,20 @@ class MetaTableReadAuthorizationTest {
                 .isInstanceOf(AuthorizationDeniedException.class);
         assertThatThrownBy(() -> unbound.rowFilter("lake", "sales", "orders"))
                 .isInstanceOf(AuthorizationDeniedException.class);
+    }
+
+    @Test
+    void piiUsesTheAuthenticatedFieldAndCannotDisplaceAnExistingPolicy() {
+        var tags = java.util.Map.of("pii_type", "PII_EMAIL");
+        var field = new Column(1, "email", true, Optional.empty(), tags);
+        assertThat(MetaColumnTags.field(List.of(field), "EMAIL")).isSameAs(field);
+        assertThatThrownBy(() -> MetaColumnTags.field(List.of(field, field), "email"))
+                .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+        var policy = new MetaTableReadAuthorization.Policy(selected, Optional.empty(), java.util.Map.of("email", field));
+        assertThat(policy.mask("email")).hasValueSatisfying(mask -> assertThat(mask).contains("***@***"));
+        var conflicting = new Column(1, "email", true, Optional.of("NULL"), tags);
+        var denied = new MetaTableReadAuthorization.Policy(selected, Optional.empty(),
+                java.util.Map.of("email", conflicting));
+        assertThatThrownBy(() -> denied.mask("email")).isInstanceOf(AuthorizationDeniedException.class);
     }
 }

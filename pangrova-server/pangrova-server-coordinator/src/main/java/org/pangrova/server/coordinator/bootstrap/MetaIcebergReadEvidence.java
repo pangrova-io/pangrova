@@ -25,7 +25,7 @@ record MetaIcebergReadEvidence(SelectedTableRead selection, IcebergInputReader.T
                 || !selection.name().schema().equals(target.schema())
                 || !selection.name().table().equals(target.table())
                 || split == null || input.rowFilter().isPresent()
-                || input.columns().stream().anyMatch(c -> c.mask().isPresent())) {
+                || input.columns().stream().anyMatch(c -> c.requiresMask())) {
             throw new SecurityException("Different selected Iceberg read");
         }
         MetaTableReadAuthorization.Policy.require(selection, input);

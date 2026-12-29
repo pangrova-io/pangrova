@@ -110,11 +110,8 @@ public final class ReadTaskApproval {
             TaskRequest task, org.pangrova.protocol.v2.CatalogExecutionBinding deployment, ByteString prefix) {
         var table = input.table();
         var snapshot = input.snapshot();
-        if (input.signedRosterSha256().isEmpty() || input.membershipSha256().isPresent()
-                || !Instant.now().isBefore(input.expiresAt()) || input.columns().isEmpty()
-                || input.rowFilter().isPresent() || input.columns().stream().anyMatch(c -> !c.readable()
-                        || c.mask().isPresent())
-                || !task.getSecurity().getPrincipal().equals(target.principal())
+        requireUnfilteredSnapshot(input);
+        if (!task.getSecurity().getPrincipal().equals(target.principal())
                 || !task.getSecurity().getTenantId().equals(target.tenant())
                 || !deployment.getCatalogName().equals(target.catalog())
                 || !deployment.getCatalogIncarnationId().equals(target.incarnation())
@@ -140,10 +137,18 @@ public final class ReadTaskApproval {
         }));
     }
 
+    private static void requireUnfilteredSnapshot(IcebergInputReader.Input input) {
+        if (input.signedRosterSha256().isEmpty() || input.membershipSha256().isPresent()
+                || !Instant.now().isBefore(input.expiresAt()) || input.columns().isEmpty()
+                || input.rowFilter().isPresent() || input.columns().stream().anyMatch(c -> !c.readable()
+                        || c.requiresMask())) {
+            throw new IllegalArgumentException("Changed Iceberg authority or projection");
+        }
+    }
+
     /** Sign one approved task with the enrolled Coordinator leaf and original admission commitment. */
     public static ByteString sign(ByteString selection, ReadRoute root, TaskAdmissionSealRequest seal,
-            String tenant,
-            String principal, String acceptanceSha256, String workerId, long enrollmentRevision,
+            SourceIssuerIntentCodec.Owner subject, String acceptanceSha256, String workerId, long enrollmentRevision,
             Instant expiresAt, X509Certificate leaf, PrivateKey key) {
         var attempt = seal.getAttempt();
         var owner = attempt.getExecutionOwner();
@@ -168,8 +173,8 @@ public final class ReadTaskApproval {
                 }
                 selection.writeTo(fields);
             }
-            text(fields, tenant);
-            text(fields, principal);
+            text(fields, subject.tenant());
+            text(fields, subject.principal());
             fields.write(HexFormat.of().parseHex(acceptanceSha256));
             text(fields, workerId);
             fields.writeLong(enrollmentRevision);
@@ -192,27 +197,7 @@ public final class ReadTaskApproval {
             binding.write(Sha256Digests.sha256().digest(seal.toByteArray()));
             envelope.writeTo(binding);
 
-            int scheme = switch (key.getAlgorithm()) {
-                case "RSA" -> RSA_PSS_SHA256;
-                case "EC" -> ECDSA_P256_SHA256;
-                case "EdDSA", "Ed25519" -> ED25519;
-                default -> throw new IllegalArgumentException("Unsupported Coordinator signing key");
-            };
-            var signer = switch (scheme) {
-                case RSA_PSS_SHA256 -> Signature.getInstance("RSASSA-PSS");
-                case ECDSA_P256_SHA256 -> Signature.getInstance("SHA256withECDSA");
-                case ED25519 -> Signature.getInstance("Ed25519");
-                default -> throw new IllegalArgumentException("Unsupported approval scheme");
-            };
-            if (scheme == RSA_PSS_SHA256) {
-                signer.setParameter(new PSSParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, 32, 1));
-            }
-            signer.initSign(key);
-            signer.update(message.toByteArray());
-            byte[] signature = signer.sign();
-            fields.writeShort(scheme);
-            fields.writeShort(signature.length);
-            fields.write(signature);
+            appendSignature(fields, message.toByteArray(), key);
             if (envelope.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) {
                 throw new IllegalArgumentException("Task approval exceeds the wire limit");
             }
@@ -220,6 +205,31 @@ public final class ReadTaskApproval {
         } catch (GeneralSecurityException | IOException failure) {
             throw new IllegalStateException("Cannot sign the original read task", failure);
         }
+    }
+
+    private static void appendSignature(DataOutputStream fields, byte[] message, PrivateKey key)
+            throws GeneralSecurityException, IOException {
+        int scheme = switch (key.getAlgorithm()) {
+            case "RSA" -> RSA_PSS_SHA256;
+            case "EC" -> ECDSA_P256_SHA256;
+            case "EdDSA", "Ed25519" -> ED25519;
+            default -> throw new IllegalArgumentException("Unsupported Coordinator signing key");
+        };
+        var signer = switch (scheme) {
+            case RSA_PSS_SHA256 -> Signature.getInstance("RSASSA-PSS");
+            case ECDSA_P256_SHA256 -> Signature.getInstance("SHA256withECDSA");
+            case ED25519 -> Signature.getInstance("Ed25519");
+            default -> throw new IllegalArgumentException("Unsupported approval scheme");
+        };
+        if (scheme == RSA_PSS_SHA256) {
+            signer.setParameter(new PSSParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, 32, 1));
+        }
+        signer.initSign(key);
+        signer.update(message);
+        byte[] signature = signer.sign();
+        fields.writeShort(scheme);
+        fields.writeShort(signature.length);
+        fields.write(signature);
     }
 
     private static String domain(ByteString selection) {

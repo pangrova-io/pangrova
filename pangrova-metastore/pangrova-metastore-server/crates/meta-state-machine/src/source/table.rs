@@ -26,6 +26,29 @@ impl TableCell for SourceCell {
     }
 }
 
+impl TableCell for meta_protocol::source::materialization::MaterializationCell {
+    fn key_at(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
+        self.key(generation)
+    }
+    fn value_at(&self, revision: u64) -> Result<Vec<u8>, CodecError> {
+        self.encode(revision)
+    }
+    fn decode_at(raw: &[u8], _applied: PersistedLogId) -> io::Result<(u64, Self)> {
+        Self::decode(raw).map_err(err)
+    }
+}
+
+impl TableCell for meta_protocol::source::lineage::LineageCell {
+    fn key_at(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
+        self.key(generation)
+    }
+    fn value_at(&self, revision: u64) -> Result<Vec<u8>, CodecError> {
+        self.encode(revision)
+    }
+    fn decode_at(raw: &[u8], _applied: PersistedLogId) -> io::Result<(u64, Self)> {
+        Self::decode(raw).map_err(err)
+    }
+}
 impl TableCell for SemanticCell {
     fn key_at(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
         self.key(generation)

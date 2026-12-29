@@ -1,15 +1,10 @@
 package org.pangrova.testing.integration.e2e.cancellation;
 
 import org.junit.jupiter.api.BeforeEach;
-import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
-import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
-import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.common.client.query.SubmitQueryResponse;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.rest.worker.HeartbeatRequest;
-import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
@@ -28,10 +23,9 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Owns actual SQL, authenticated registration and transparent single-Worker transport. */
+/** Owns actual SQL and transparent task transport to the registered Worker. */
 abstract class TaskCancellationTestBase extends SqlE2ETestBase {
     private static final String CATALOG = "task_admission_cancellation";
-    protected static final com.fasterxml.jackson.databind.ObjectMapper MAPPER = JsonMapperFactory.create();
     private static final HttpClient CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(30)).build();
     private String table;
@@ -97,28 +91,8 @@ abstract class TaskCancellationTestBase extends SqlE2ETestBase {
         return URI.create("http://" + workerAdvertisedHost() + ":" + workerHttpServer.getPort());
     }
 
-    private static void registerActualWorker(WorkerInfo actual, int httpPort) throws Exception {
-        var request = new WorkerRegistrationRequest(actual.workerId(), actual.host(), httpPort,
-                actual.transportPort(), actual.resultServerPort(), actual.protocolVersion(), actual.rackId(),
-                actual.dataLocality(), null, CapabilityInventoryCodec.encode(actual.capabilityInventory()), actual.workerExecutionIdentity());
-        postInternal("/v1/workers/register", MAPPER.writeValueAsBytes(request));
-        postInternal("/v1/worker/heartbeat", MAPPER.writeValueAsBytes(new HeartbeatRequest(actual.workerId(),
-                actual.memoryPressure().name(), actual.cpuUtilization(), actual.inFlightTaskCount(),
-                actual.availableMemoryBytes(), actual.workerExecutionIdentity())));
-    }
-
-    private static void postInternal(String path, byte[] body) throws Exception {
-        var response = CLIENT.send(HttpRequest.newBuilder(URI.create("http://localhost:"
-                        + coordinatorHttpServer.getPort() + path)).timeout(Duration.ofSeconds(30))
-                .header("X-Internal-Auth", E2E_INTERNAL_AUTH_SECRET).header("Content-Type", "application/json")
-                .header("Authorization", "Bearer " + E2E_INTERNAL_AUTH_SECRET)
-                .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build(),
-                HttpResponse.BodyHandlers.ofByteArray());
-        assertThat(response.statusCode()).as("real authenticated endpoint %s", path).isEqualTo(200);
-    }
-
     protected final class Scenario implements AutoCloseable {
-        private final WorkerInfo original = java.util.Objects.requireNonNull(workerManager.getWorker(WORKER_ID));
+        private AutoCloseable route;
         final TaskHttpTransport transport = new TaskHttpTransport(workerUri());
         private final ExecutorService submitter = Executors.newSingleThreadExecutor();
         private Future<SubmitQueryResponse> submittedQuery;
@@ -127,7 +101,7 @@ abstract class TaskCancellationTestBase extends SqlE2ETestBase {
 
         private Scenario(String sql) throws Exception {
             try {
-                registerActualWorker(original, transport.port());
+                route = interceptTaskRequests(workerUri(), transport.port());
                 submittedQuery = submitter.submit(() -> submitQueryViaHttp(sql));
                 submission = transport.awaitSubmission();
                 queryId = submission.request().taskRequest().getAttempt().getQueryOrJobId();
@@ -169,7 +143,7 @@ abstract class TaskCancellationTestBase extends SqlE2ETestBase {
             } catch (Throwable cleanup) {
                 if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
             }
-            try { registerActualWorker(original, original.httpPort()); }
+            try { if (route != null) route.close(); }
             catch (Throwable cleanup) {
                 if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
             }

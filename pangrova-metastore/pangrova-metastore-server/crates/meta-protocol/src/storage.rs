@@ -46,6 +46,8 @@ pub enum Kind {
     SourceCatalogDescriptor = 50,
     SourceSemantic = 80,
     SourceQuality = 82,
+    SourceMaterialization = 84,
+    SourceLineage = 86,
     SourceSqlQueryAdmission = 47,
     SourceSqlSession = 46,
     SourceSubjectAttestation = 45,

@@ -5,8 +5,8 @@ use super::*;
 use crate::source::quality::binding_with_acl;
 use meta_protocol::{
     command::InstantValue,
+    execution::owner::LeadershipPurpose,
     managed::iceberg::{table_uuid_key, IcebergIdentity},
-    root::directory::EXECUTION_OWNER_SCOPE,
     source::{quality::*, transport::SourceTransportActor},
     storage::{PersistedLogId, PersistedStoredMembership},
 };
@@ -76,25 +76,10 @@ fn maintenance_deadline(
     ready: InstantValue,
     now: InstantValue,
 ) -> io::Result<Option<InstantValue>> {
-    let Some((execution, _)) = selected.active_route(EXECUTION_OWNER_SCOPE)? else {
-        return Ok(None);
-    };
-    if execution.group_id != target.group_id
-        || execution.cluster_incarnation != target.cluster_incarnation
-    {
-        return Ok(None);
-    }
-    let key = coordinator::member_key(selected.generation, &holder.identity.coordinator_id)
-        .map_err(err)?;
-    let Some(raw) = selected.get(key)? else {
-        return Ok(None);
-    };
-    let (rev, current) = CoordinatorMembershipCell::decode(&raw).map_err(err)?;
-    prior(rev, selected.previous)?;
-    if &current.member.fence != holder {
-        return Ok(None);
-    }
-    Ok(journal::maintenance_until(selected, holder, epoch, now)?.map(|until| ready.min(until)))
+    Ok(selected
+        .leadership(target, LeadershipPurpose::MaintenanceControl, epoch, now)?
+        .filter(|term| &term.holder == holder)
+        .map(|term| term.valid_through.min(ready)))
 }
 
 pub(super) fn page(
@@ -226,54 +211,31 @@ impl Selected<'_, '_> {
         process: Option<&published::DdlExecutionOwner>,
         now: InstantValue,
     ) -> io::Result<Option<(InstantValue, QualityTarget)>> {
-        use meta_protocol::execution::owner;
-        let g = self.generation;
-        let Some(raw) = self.get(
-            meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl
-                .key(g)
-                .map_err(err)?,
-        )?
-        else {
+        let Some((target, _)) = self.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)? else {
             return Ok(None);
         };
-        let (revision, term) = owner::LeadershipTerm::decode_slot(
-            &raw,
-            meta_protocol::execution::owner::LeadershipPurpose::MaintenanceControl,
-        )
-        .map_err(err)?;
-        prior(revision, self.previous)?;
-        let Some(term) = term else {
+        let Some(term) = self.leadership(
+            &target,
+            LeadershipPurpose::MaintenanceControl,
+            run.epoch,
+            now,
+        )?
+        else {
             return Ok(None);
         };
         let holder = &term.holder;
         let id = &holder.identity;
         if run.occurrence() > now
-            || !term.held_by(holder, run.epoch, now)
             || holder.generation != run.holder_generation
             || holder.token != run.holder_token
             || process.is_some_and(|p| {
                 p.owner_id != id.coordinator_id || p.owner_incarnation != id.incarnation
             })
-        {
-            return Ok(None);
-        }
-        let Some(raw) = self.get(coordinator::member_key(g, &id.coordinator_id).map_err(err)?)?
-        else {
-            return Ok(None);
-        };
-        let (revision, current) = CoordinatorMembershipCell::decode(&raw).map_err(err)?;
-        prior(revision, self.previous)?;
-        if current.member.fence != *holder
-            || current.member.lifecycle != coordinator::CoordinatorLifecycle::Ready
-            || current.member.expires_at <= now
             || self.acl(AclIdentity::AuthorizationRevision)?
                 != Some(AclCell::AuthorizationRevision(run.authorization_revision))
         {
             return Ok(None);
         }
-        let Some(until) = journal::maintenance_until(self, holder, run.epoch, now)? else {
-            return Ok(None);
-        };
         let Some(rule) = self.quality_rule(run.rule_id)? else {
             return Ok(None);
         };
@@ -288,7 +250,7 @@ impl Selected<'_, '_> {
         };
         Ok(
             (self.quality_revision(&row.target)? == run.rule_revision && !self.exhausted)
-                .then_some((until.min(current.member.expires_at), row.target)),
+                .then_some((term.valid_through, row.target)),
         )
     }
 }

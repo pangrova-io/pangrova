@@ -21,8 +21,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Inputs to a host qualification on the same authenticated Rust cluster as the registry test. */
 record LiveQueryHostScenario<T>(String frameScope, String catalogScope, String journalScope,
         String journalPrefix, boolean semantic, boolean taskWindows, boolean qualityResults,
-        Optional<CatalogSeed> seed, WorkerStart worker,
-        Start<T> host) {
+        Optional<CatalogSeed> seed, Participants<T> participants) {
+
+    sealed interface Participants<T> permits Query, Lifecycle {
+        String workerId();
+    }
+
+    record Query<T>(WorkerStart worker, Start<T> host) implements Participants<T> {
+        @Override public String workerId() { return "worker-alpha"; }
+    }
+
+    record Lifecycle<T>(String workerId, WorkerLifecycle verify) implements Participants<T> {}
+
+    @FunctionalInterface
+    interface WorkerLifecycle {
+        void run(Deployment coordinator, WorkerDeployment worker) throws Exception;
+    }
 
     interface CatalogSeed {
         /** Publish and verify the native snapshot before the initial authority signs its policy. */

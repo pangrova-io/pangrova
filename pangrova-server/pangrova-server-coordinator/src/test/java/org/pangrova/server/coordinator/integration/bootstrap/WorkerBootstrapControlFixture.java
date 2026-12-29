@@ -28,11 +28,13 @@ import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.pangrova.testing.testkit.constants.TestObservability;
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.testing.nativefixture.TestShuffleServiceConfig;
+import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 
-/** Actual authenticated Worker control endpoints for lifecycle integration, not SQL E2E. */
+/** Real HTTP task reporter and Native process with a lifecycle-only Meta membership observer. */
 final class WorkerBootstrapControlFixture implements AutoCloseable {
     private final String workerHost = actualWorkerHost();
     private final String secret = UUID.randomUUID().toString();
@@ -42,6 +44,7 @@ final class WorkerBootstrapControlFixture implements AutoCloseable {
     private final QueryManager queries;
     private final CoordinatorHttpServer server;
     private final List<WorkerBootstrap> workers = new ArrayList<>();
+    private final NativeWorkerMembership membership = new NativeWorkerMembership();
     private final WorkerManager registrations =
             new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry());
 
@@ -63,7 +66,7 @@ final class WorkerBootstrapControlFixture implements AutoCloseable {
         }
     }
 
-    WorkerBootstrapConfig config(String workerId) {
+    private WorkerBootstrapConfig config(String workerId) {
         var original = TestShuffleServiceConfig.config(WorkerBootstrapConfig.withDefaults(workerId));
         return new WorkerBootstrapConfig(original.workerId(), 0, 0, "http://127.0.0.1:" + server.getPort(),
                 original.heartbeatIntervalMs(), original.observabilityEnabled(),
@@ -75,14 +78,24 @@ final class WorkerBootstrapControlFixture implements AutoCloseable {
     }
 
     WorkerBootstrap bootstrap(String workerId) {
-        var worker = new WorkerBootstrap(config(workerId), event -> {});
-        workers.add(worker);
+        var worker = unconfiguredCatalog(workerId);
         worker.installProductionCatalogRuntime();
         return worker;
     }
 
-    org.pangrova.coordinator.worker.WorkerInfo registration(String workerId) {
-        return registrations.getWorker(workerId);
+    WorkerBootstrap unconfiguredCatalog(String workerId) {
+        var worker = new WorkerBootstrap(config(workerId), event -> {});
+        membership.install(worker);
+        workers.add(worker);
+        return worker;
+    }
+
+    WorkerRegistrationRequest registration(String workerId) {
+        return membership.activeRegistration().filter(value -> value.workerId().equals(workerId)).orElse(null);
+    }
+
+    boolean retiredAndClosed() {
+        return membership.retiredAndClosed();
     }
 
     private static String actualWorkerHost() throws IOException {

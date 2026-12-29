@@ -121,30 +121,43 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
             throw new SecurityException("Write quality admission changed");
         }
         var scope = gate.scope();
-        if (original.foreground == null || !(original.foreground.requireCurrent()
-                instanceof MetaQueryJournalLifecycle.AdmissionGuard admission)) {
-            throw new SecurityException("Write requires the authenticated foreground admission");
-        }
-        admission.identity().run();
-        var membership = new MetaTenantMembership(runtime.sourceCatalogAuthority(), runtime::requireTenantReady)
-                .resolve(scope.principal(), scope.tenant(), java.util.OptionalLong.of(scope.authorizationRevision()),
-                        expires, workflow);
-        var current = new Foreground(original.foreground.verifiedAt(), admission.forPublication(membership));
+        var current = publicationGuard(original, runtime, scope, expires, workflow);
         attest(selection, runtime.sourceIssuerAuthority(), gate.owner(), scope.tenant(), scope.principal(),
                 selection.queryId(), gate.statementSha256(), expires, workflow, current);
         return original.request.issuer();
     }
 
-    static void attestQualityResult(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+    /**
+     * Worker execution can outlive the initial membership read. Revalidate at the selected
+     * authorization revision within the publication budget, preserving the authenticated request.
+     */
+    private static Foreground publicationGuard(Original original, CoordinatorMetaRuntime runtime,
+            org.pangrova.metastore.client.QualityRuleAuthorityClient.Scope scope,
+            Instant expires, MetaCallDeadline workflow) {
+        if (original.foreground == null || !(original.foreground.requireCurrent()
+                instanceof MetaQueryJournalLifecycle.AdmissionGuard admission)) {
+            throw new SecurityException("Quality publication requires the authenticated foreground admission");
+        }
+        admission.identity().run();
+        var membership = new MetaTenantMembership(runtime.sourceCatalogAuthority(), runtime::requireTenantReady)
+                .resolve(scope.principal(), scope.tenant(), java.util.OptionalLong.of(scope.authorizationRevision()),
+                        expires, workflow);
+        return new Foreground(original.foreground.verifiedAt(), admission.forPublication(membership));
+    }
+
+    static void attestQualityResult(SqlSessionAdmission selection, CoordinatorMetaRuntime runtime,
             org.pangrova.metastore.client.QualityResultAuthorityClient.Intent intent,
             Instant expires, MetaCallDeadline workflow) {
-        if (!initialQueryEvent(selection).acceptanceSha256().equals(intent.acceptanceSha256())) {
+        var original = original(selection);
+        if (!original.binding.acceptanceSha256().equals(intent.acceptanceSha256())) {
             throw new SecurityException("Quality result admission changed");
         }
-        attestDdl(selection, client, intent.owner(), intent.scope().tenant(), intent.scope().principal(),
+        var scope = intent.scope();
+        var current = publicationGuard(original, runtime, scope, expires, workflow);
+        attest(selection, runtime.sourceIssuerAuthority(), intent.owner(), scope.tenant(), scope.principal(),
                 intent.owner().anchor().executionId(),
                 org.pangrova.metastore.client.QualityResultAuthorityClient.statementSha256(intent),
-                expires, workflow);
+                expires, workflow, current);
     }
 
     static void attestSemantic(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,

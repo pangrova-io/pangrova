@@ -7,14 +7,19 @@ import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAncho
 import org.pangrova.coordinator.query.task.write.WriteCommitFencer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WriteCommitFencingTest {
 
     @Test
-    void eachCoordinatorOwnsItsProcessLocalWriteJournal() {
-        assertThat(WriteCommitComponentFactory.createJournal(null)).isNotSameAs(WriteCommitComponentFactory.createJournal(null));
+    void missingAuthorityNeverSelectsAProcessLocalJournalOrQuarantine() {
+        assertThatThrownBy(() -> WriteCommitComponentFactory.createJournal(null))
+                .isInstanceOf(NullPointerException.class).hasMessage("metadataDataSource");
+        assertThatThrownBy(() -> WriteCommitComponentFactory.createQuarantineStore(null))
+                .isInstanceOf(NullPointerException.class).hasMessage("metadataDataSource");
+        assertThatThrownBy(() -> WriteCommitComponentFactory.managedJournal(null))
+                .isInstanceOf(NullPointerException.class).hasMessage("Meta journal");
     }
-
 
     @Test
     void nonControlLeaderCanCommitWithItsOwnExecutionAnchor() {

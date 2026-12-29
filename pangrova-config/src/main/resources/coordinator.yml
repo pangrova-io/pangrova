@@ -71,10 +71,6 @@ coordinator:
 
 
 metadata:
-  enabled: true
-  # jdbc-url: "jdbc:postgresql://localhost:5432/pangrova_metadata"
-  jdbc-username: "${PANGROVA_DB_USERNAME:-}"
-  jdbc-password: "${PANGROVA_DB_PASSWORD:-}"
   cache:
     l1-max-size: 10000
     l1-ttl: "60s"

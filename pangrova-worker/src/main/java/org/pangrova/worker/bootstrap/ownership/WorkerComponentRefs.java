@@ -16,9 +16,7 @@ import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.shuffle.exchange.ExchangeTransport;
 import org.pangrova.worker.PangrovaWorker;
-import org.pangrova.worker.bootstrap.registration.WorkerRegistrationClient;
 import org.pangrova.worker.buffer.ShuffleBufferManager;
-import org.pangrova.worker.heartbeat.HeartbeatSender;
 import org.pangrova.worker.http.WorkerHttpServer;
 import org.pangrova.worker.catalog.CatalogResourceResolver;
 import org.pangrova.worker.write.NativeWriteExecutor;
@@ -114,13 +112,10 @@ public final class WorkerComponentRefs {
     }
 
     private WorkerHttpServer httpServer;
-    private HeartbeatSender heartbeatSender;
-    private ScheduledExecutorService heartbeatExecutor;
     private AutoCloseable softTelemetrySender;
     private ScheduledExecutorService softTelemetryExecutor;
     private ScheduledExecutorService metricsExecutor;
     private PangrovaWorker worker;
-    private WorkerRegistrationClient registrationClient;
     private NativeMetricsPublisher nativeMetricsPublisher;
     private org.pangrova.observability.sdk.metrics.WorkerMetrics workerMetrics;
     private ShuffleBufferManager shuffleBufferManager;
@@ -698,22 +693,6 @@ public final class WorkerComponentRefs {
         this.httpServer = v;
     }
 
-    public HeartbeatSender heartbeatSender() {
-        return heartbeatSender;
-    }
-
-    public void setHeartbeatSender(HeartbeatSender v) {
-        this.heartbeatSender = v;
-    }
-
-    public ScheduledExecutorService heartbeatExecutor() {
-        return heartbeatExecutor;
-    }
-
-    public void setHeartbeatExecutor(ScheduledExecutorService v) {
-        this.heartbeatExecutor = v;
-    }
-
     public AutoCloseable softTelemetrySender() {
         return softTelemetrySender;
     }
@@ -754,16 +733,7 @@ public final class WorkerComponentRefs {
         this.worker = v;
     }
 
-    public WorkerRegistrationClient registrationClient() {
-        return registrationClient;
-    }
-
-    public void setRegistrationClient(WorkerRegistrationClient v) {
-        this.registrationClient = v;
-    }
-
     private org.pangrova.worker.bootstrap.membership.WorkerMembership metaMembership;
-    private org.pangrova.worker.task.admission.TaskAdmissionAuthority taskAdmissionAuthority;
 
     public org.pangrova.worker.bootstrap.membership.WorkerMembership metaMembership() {
         return metaMembership;
@@ -773,14 +743,12 @@ public final class WorkerComponentRefs {
         this.metaMembership = v;
     }
 
-    /** Exact Meta task-selection authority sharing the installed hard membership channel. */
-    public org.pangrova.worker.task.admission.TaskAdmissionAuthority taskAdmissionAuthority() {
-        return taskAdmissionAuthority;
-    }
-
-    public void setTaskAdmissionAuthority(
-            org.pangrova.worker.task.admission.TaskAdmissionAuthority v) {
-        this.taskAdmissionAuthority = v;
+    /** Registration and task admission share the same live Meta process identity. */
+    public org.pangrova.worker.bootstrap.membership.WorkerMembership requireMetaMembership() {
+        if (metaMembership == null) {
+            throw new IllegalStateException("Worker requires MetaServer membership");
+        }
+        return metaMembership;
     }
 
     public NativeMetricsPublisher nativeMetricsPublisher() {

@@ -693,25 +693,34 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                             "enroll-quality-result", deadline(10));
                     results = Optional.of(result);
                 }
+                var participants = host.orElseThrow().participants();
                 var worker = new LiveQueryHostScenario.WorkerDeployment(work, rootRoute, workerRoute, workerTls,
                         HexFormat.of().formatHex(alphaLeaf), ByteString.copyFrom(inventory),
                         identity -> enroll(enrolled, actor(alphaLeaf, RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
-                                "worker-alpha", identity.getIncarnationId(), identity.getAdmissionDomainId(),
+                                participants.workerId(), identity.getIncarnationId(), identity.getAdmissionDomainId(),
                                 List.of(WORKER_SCOPE)), "enroll-worker-alpha", deadline(10)));
+                var hostId = authority.issueForMappedEndpoint("query-host", "localhost", loopback);
+                var hostLeaf = HexFormat.of().parseHex(leafSha256Hex(hostId.certificateChain()));
+                var coordinator = new MetaClientConfig("localhost", userPort, "localhost",
+                        CLUSTER, GROUP, authority.root(),
+                        hostId.certificateChain(), hostId.privateKey(), userLeafHex);
+                var deployment = new LiveQueryHostScenario.Deployment(work, rootRoute, coordinator, issuerId, journalId,
+                        catalogProvider, definition, results, identity -> enroll(enrolled, actor(hostLeaf,
+                                RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
+                                identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
+                                "enroll-dedicated-host", deadline(10)));
+                if (participants instanceof LiveQueryHostScenario.Lifecycle<T> lifecycle) {
+                    lifecycle.verify().run(deployment, worker);
+                    clients.forEach(MetaClient::close);
+                    clients.clear();
+                    server.stopGracefully();
+                    return;
+                }
+                var query = (LiveQueryHostScenario.Query<T>) participants;
                 LiveMetaServerProcess restarted;
-                try (var running = host.orElseThrow().worker().start(worker)) {
+                try (var running = query.worker().start(worker)) {
                     assertNotNull(running);
-                    var hostId = authority.issueForMappedEndpoint("query-host", "localhost", loopback);
-                    var hostLeaf = HexFormat.of().parseHex(leafSha256Hex(hostId.certificateChain()));
-                    var coordinator = new MetaClientConfig("localhost", userPort, "localhost",
-                            CLUSTER, GROUP, authority.root(),
-                            hostId.certificateChain(), hostId.privateKey(), userLeafHex);
-                    var deployment = new LiveQueryHostScenario.Deployment(work, rootRoute, coordinator, issuerId, journalId,
-                            catalogProvider, definition, results, identity -> enroll(enrolled, actor(hostLeaf,
-                                    RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
-                                    identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
-                                    "enroll-dedicated-host", deadline(10)));
-                    var live = host.orElseThrow().host().start(deployment);
+                    var live = query.host().start(deployment);
                     var original = live.observe(deployment, coordRoute, sourceRoute, execution, deadline(10));
                     assertArrayEquals(hostLeaf, original.certificate().toByteArray());
                     adminFinal.close();

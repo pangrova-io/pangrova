@@ -15,9 +15,15 @@ import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.s3.object.VersionedTestBucket;
+import org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority;
+import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.coordinator.materialization.CoordinatorExecutionFence;
+import org.pangrova.materialization.api.domain.MaterializationId;
+import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.CoordinatorMembershipSession;
 import org.pangrova.metastore.client.ExecutionOwnerClient;
+import org.pangrova.metastore.client.MaterializationAuthorityClient;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.MetaClient;
 import org.pangrova.metastore.client.QueryJournalAuthorityClient;
@@ -142,6 +148,7 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
             }
         };
         var catalog = SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(source));
+        verifyPublicationDirectory(catalog.materializationAuthority());
         var sessions = catalog.on(issuer).sourceIssuerAuthority();
         var reader = route.on(issuer).queryJournalAuthority();
         var storage = route.on(provider).queryJournalAuthority();
@@ -206,38 +213,51 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
             assertTrue(standby.release());
             assertEquals(2, bucket.versions().size());
 
+            var subject = new SourceIssuerIntentCodec.Owner(TENANT, USER);
             String ordinary = "quality-ordinary-parent";
             started = System.nanoTime();
-            var active = anchors.tryAcquireLimitedQuery(ordinary, identity.getCoordinatorId(), identity.getIncarnation(),
-                    Duration.ofSeconds(60), TENANT, 1).orElseThrow().anchor();
-            var subject = new SourceIssuerIntentCodec.Owner(TENANT, USER);
-            var statement = Sha256Digests.sha256Hex("RUN DATA QUALITY CHECK ON lake.sales.orders");
-            var scoped = SourceIssuerIntentCodec.scopedRequestCommitment(
-                    subject, new SourceIssuerIntentCodec.Ordinary(), statement);
-            var ticket = new QueryAcceptanceRequest(USER, Sha256Digests.sha256Hex(ordinary), scoped, null, false);
-            var guard = MetaCallDeadline.start(MetaCallDeadline.absoluteAfter(LIMIT), LIMIT);
-            var receipt = publisher.publishOrdinary(subject, statement, ticket, active, 600_000L,
-                    () -> first.requireConfirmedReady(guard));
-            assertTrue(anchors.reserveCoordinatorStatement(active, receipt.admissionExpiry()));
-            var child = anchors.tryAcquireQualityRead("quality-ordinary-child", active, Duration.ofSeconds(30),
-                    TENANT).orElseThrow().anchor();
-            assertEquals(active.fencingToken(), current(owners, child.executionId()).getQualityParent().getFencingToken());
-            var ordinaryEnd = Instant.now();
-            publisher.terminal(receipt, active, TerminalState.CANCELLED, UUID.randomUUID(),
-                    ordinaryEnd.toEpochMilli(), new QueryTerminalOutcome(ResultDisposition.NONE, null, null),
-                    new MetaQueryAudit(null, 0, null, null, null, null,
-                            Duration.ofNanos(System.nanoTime() - started).toMillis(), ordinaryEnd, null),
-                    new QueryJournalAuthorityClient.ReservationAttempt());
-            anchors.recordCoordinatorExit(active);
-            assertFalse(anchors.releaseLocallyDrainedQuery(active));
-            assertFalse(current(owners, ordinary).getRetired());
-            assertTrue(anchors.releaseLocallyDrainedQuery(child));
-            assertTrue(current(owners, child.executionId()).getRetired());
-            // The original protected retirement belongs to the roster reconciler. Never resubmit it.
-            var visible = anchors.renewOwned(identity.getCoordinatorId(), identity.getIncarnation(),
-                    Duration.ofSeconds(60));
-            assertTrue(visible.stream().noneMatch(grant -> ordinary.equals(grant.executionId())));
-            assertTrue(current(owners, ordinary).getRetired());
+            // Exercise the control fence on the same live execution. No extra retained slot
+            // and no authority over publication is inferred from this local selection.
+            var control = MetaLeadershipLease.control(budget -> authority);
+            var peerControl = MetaLeadershipLease.control(budget -> new MetaExecutionAnchorStore.Authority(
+                    other, secondFence, Optional.of(second), second::requireConfirmedReady));
+            try (var executionOwner = new CoordinatorExecutionAuthority(anchors, identity.getCoordinatorId(),
+                    identity.getIncarnation(), Duration.ofSeconds(60));
+                    var service = HighAvailabilityCoordinationService.withExternalMembership(
+                            executionOwner, Optional.of(control), null)) {
+                service.start(identity.getCoordinatorId());
+                var active = service.acquireQueryOwnership(ordinary, identity.getCoordinatorId(), TENANT,
+                        java.util.OptionalInt.of(1)).orElseThrow().anchor();
+                checkPublicationFence(service, ordinary, peerControl, LiveMaintenanceLeader.process(second));
+                var statement = Sha256Digests.sha256Hex("RUN DATA QUALITY CHECK ON lake.sales.orders");
+                var scoped = SourceIssuerIntentCodec.scopedRequestCommitment(
+                        subject, new SourceIssuerIntentCodec.Ordinary(), statement);
+                var ticket = new QueryAcceptanceRequest(USER, Sha256Digests.sha256Hex(ordinary), scoped, null, false);
+                var guard = MetaCallDeadline.start(MetaCallDeadline.absoluteAfter(LIMIT), LIMIT);
+                var receipt = publisher.publishOrdinary(subject, statement, ticket, active, 600_000L,
+                        () -> first.requireConfirmedReady(guard));
+                assertTrue(anchors.reserveCoordinatorStatement(active, receipt.admissionExpiry()));
+                var child = anchors.tryAcquireQualityRead("quality-ordinary-child", active, Duration.ofSeconds(30),
+                        TENANT).orElseThrow().anchor();
+                assertEquals(active.fencingToken(),
+                        current(owners, child.executionId()).getQualityParent().getFencingToken());
+                var ordinaryEnd = Instant.now();
+                publisher.terminal(receipt, active, TerminalState.CANCELLED, UUID.randomUUID(),
+                        ordinaryEnd.toEpochMilli(), new QueryTerminalOutcome(ResultDisposition.NONE, null, null),
+                        new MetaQueryAudit(null, 0, null, null, null, null,
+                                Duration.ofNanos(System.nanoTime() - started).toMillis(), ordinaryEnd, null),
+                        new QueryJournalAuthorityClient.ReservationAttempt());
+                anchors.recordCoordinatorExit(active);
+                assertFalse(anchors.releaseLocallyDrainedQuery(active));
+                assertFalse(current(owners, ordinary).getRetired());
+                assertTrue(anchors.releaseLocallyDrainedQuery(child));
+                assertTrue(current(owners, child.executionId()).getRetired());
+                // The original protected retirement belongs to the roster reconciler. Never resubmit it.
+                var visible = anchors.renewOwned(identity.getCoordinatorId(), identity.getIncarnation(),
+                        Duration.ofSeconds(60));
+                assertTrue(visible.stream().noneMatch(grant -> ordinary.equals(grant.executionId())));
+                assertTrue(current(owners, ordinary).getRetired());
+            }
             var prior = bucket.versions();
             assertEquals(4, prior.size());
             System.out.println("PASS ordinary 5s admission allowed one Coordinator quality child with its own 30s "
@@ -312,4 +332,44 @@ public final class LiveMaintenanceCutover implements ClientInterceptor {
                 new QuerySession.SourceSelection(Map.of(), Map.of(), Map.of()), Map.of(), false,
                 OptionalLong.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
+
+    private static void verifyPublicationDirectory(MaterializationAuthorityClient client) {
+        var end = MetaCallDeadline.absoluteAfter(LIMIT);
+        var workflow = MetaCallDeadline.start(end, LIMIT);
+        var original = new MaterializationAuthorityClient.Scope(TENANT, USER, 1, 0);
+        var result = client.publications(original, end, workflow);
+        var empty = assertInstanceOf(MaterializationAuthorityClient.Observation.class, result, result::toString);
+        assertEquals(0, empty.revision());
+        assertTrue(empty.heads().isEmpty());
+        for (var denied : List.of(
+                new MaterializationAuthorityClient.Scope(TENANT, USER, 2, 0),
+                new MaterializationAuthorityClient.Scope(TENANT, USER, 1, 1),
+                new MaterializationAuthorityClient.Scope("tenant-b", USER, 1, 0))) {
+            assertInstanceOf(MaterializationAuthorityClient.Unavailable.class,
+                    client.publications(denied, end, workflow));
+        }
+        System.out.println("PASS publication directory distinguishes an empty tenant from stale ACL, future or foreign");
+    }
+
+    private static void checkPublicationFence(HighAvailabilityCoordinationService service, String execution,
+            MetaLeadershipLease peer, String nextOwner) {
+        String key = "coordinator_leader";
+        String id = service.getLocalNodeId();
+        var duration = Duration.ofSeconds(10);
+        var validator = new CoordinatorExecutionFence(service, execution);
+        var table = MaterializationId.parse("tenant-a/catalog.schema.daily");
+        var fence = validator.issueExecutionFence(table, duration);
+        assertEquals(service.localLeaderEpoch(id), fence.controlEpoch());
+        validator.requireValid(fence, Instant.now());
+        service.stopExternalControl();
+        var next = peer.tryAcquire(key, nextOwner, duration).orElseThrow();
+        assertTrue(next.epoch() > fence.controlEpoch());
+        assertEquals(next.epoch(), service.getActiveLeaderEpoch());
+        assertEquals(0, service.localLeaderEpoch(id));
+        assertThrows(MaterializationException.class, () -> validator.requireValid(fence, Instant.now()));
+        assertThrows(MaterializationException.class, () -> validator.issueExecutionFence(table, duration));
+        assertTrue(peer.release(key, nextOwner, next.epoch()));
+        System.out.println("PASS Materialization retained query grant during control drain and rejected successor epoch");
+    }
+
 }

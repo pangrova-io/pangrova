@@ -136,11 +136,14 @@ final class QueryExecutionBootstrap {
     private org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter metaTaskSelectionEmitter;
     private CatalogMetadataAuthority metaCatalogAuthority;
     private MetaCatalogDeploymentProjection metaCatalogProjection;
+    private org.pangrova.security.api.secret.SecretResolver metaSecrets;
 
     /** Selects the sole Meta catalog/ACL metadata authority before any SHOW execution. */
     void configureMetaCatalogAuthority(CatalogMetadataAuthority authority, MetaCatalogDeploymentProjection projection,
             java.util.Optional<MetaSourceObjects> objects,
-            java.util.function.Supplier<CoordinatorQualityQueryRunner.Manual> reads) {
+            java.util.function.Supplier<CoordinatorQualityQueryRunner.Manual> reads,
+            org.pangrova.security.api.secret.SecretResolver secrets) {
+        metaSecrets = secrets;
         if (metaCatalogAuthority != null || metadataFactory != null) {
             throw new IllegalStateException("Meta catalog metadata authority is already configured");
         }
@@ -339,6 +342,7 @@ final class QueryExecutionBootstrap {
             }
             metadataFactory = new MetadataExecutionFactory(tasks);
             if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
+                new MetaColumnTags(authority, metaCatalogProjection, metaSecrets).register(metadataFactory);
                 MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection,
                         sourceObjects, manualReads, config.role().isMaintenance() && moduleBootstrap != null
                                 ? Optional.of(moduleBootstrap::validateQualitySchedule) : Optional.empty());
@@ -422,10 +426,10 @@ final class QueryExecutionBootstrap {
         SecurityAdministrationBootstrap.register(metadataFactory, config, metadataDataSource);
         registerStorageProfileTasks(metadataFactory, accessControl);
         registerFileSpaceTasks(metadataFactory, accessControl, metadataDataSource, auditEmitter);
-        if (moduleBootstrap != null && moduleBootstrap.getGovernanceContext() != null) {
-            org.pangrova.server.coordinator.governance.CoordinatorQualityStatements.register(
-                    metadataFactory, moduleBootstrap.getGovernanceContext(), catalog,
-                    moduleBootstrap.getTenantResolver(), accessControl, moduleBootstrap::qualityReadExecutor);
+        if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
+            MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection,
+                    sourceObjects, manualReads, config.role().isMaintenance() && moduleBootstrap != null
+                            ? Optional.of(moduleBootstrap::validateQualitySchedule) : Optional.empty());
         }
 
         var planFactory = new org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory(

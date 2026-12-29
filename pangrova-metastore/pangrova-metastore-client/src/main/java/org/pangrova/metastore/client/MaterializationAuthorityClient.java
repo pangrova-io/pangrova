@@ -1,0 +1,208 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import io.grpc.Channel;
+import io.grpc.MethodDescriptor;
+import io.grpc.Status;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.MaterializationDirectory;
+import org.pangrova.protocol.meta.v1.MaterializationHead;
+import org.pangrova.protocol.meta.v1.ReadMaterializationPublicationsRequest;
+import org.pangrova.protocol.meta.v1.ReadMaterializationPublicationsResponse;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+/** Current, ACL-filtered publication headers and their exact protected object identities. */
+@Internal
+public final class MaterializationAuthorityClient {
+    private static final int REQUEST_BYTES = 16 * 1024;
+    private static final int RESPONSE_BYTES = 4 * 1024 * 1024;
+    private static final int BODY_BYTES = 1024 * 1024;
+    private static final int MAX_HEADS = 1024;
+    private static final int MAX_SOURCES = 512;
+    private static final int MAX_PRINCIPAL = 512;
+    private static final int NANOS_PER_MICRO = 1000;
+    private static final ByteString SOURCE = ByteString.copyFromUtf8("system/security-source-publication/v1");
+    private static final MethodDescriptor<ReadMaterializationPublicationsRequest,
+            ReadMaterializationPublicationsResponse>
+            READ = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadMaterializationPublicationsMethod(),
+                    ReadMaterializationPublicationsResponse.parser(), RESPONSE_BYTES);
+    private final Channel channel;
+    private final ReadRoute route;
+
+    MaterializationAuthorityClient(Channel channel, MetaRoute route) {
+        this.channel = Objects.requireNonNull(channel);
+        this.route = MetaWireCodec.encodeRoute(route);
+        if (!SOURCE.equals(this.route.getScopeId())) throw invalid();
+    }
+
+    public record Scope(String tenant, String principal, long authorizationRevision, long minimumPublicationRevision) {
+        public Scope {
+            identifier(tenant);
+            if (principal.isBlank() || principal.indexOf('\0') >= 0 || principal.length() > MAX_PRINCIPAL
+                    || !StandardCharsets.UTF_8.newEncoder().canEncode(principal)
+                    || authorizationRevision <= 0 || minimumPublicationRevision < 0) throw invalid();
+        }
+    }
+
+    public record Name(String catalog, String schema, String table) {
+        public Name {
+            identifier(catalog);
+            identifier(schema);
+            identifier(table);
+        }
+
+        private byte[] orderKey() {
+            return (catalog + '\0' + schema + '\0' + table).getBytes(StandardCharsets.UTF_8);
+        }
+    }
+
+    public record Source(Name name, String catalogIncarnation, UUID tableUuid) {}
+
+    public record Head(Name name, String catalogIncarnation, UUID generation, long definitionRevision,
+            boolean suspended, Instant publishedAt, ExactObjectRevision publication, String contentSha256,
+            List<Source> sources) {
+        public Head {
+            sources = List.copyOf(sources);
+        }
+    }
+
+    public sealed interface Result permits Observation, Unavailable {}
+
+    public record Unavailable(SourceAuthorityUnavailable.Reason reason) implements Result {}
+
+    /** Reading the directory after the original authority deadline is forbidden. */
+    public static final class Observation implements Result {
+        private final long revision;
+        private final List<Head> heads;
+        private final MetaCallDeadline workflow;
+
+        private Observation(long revision, List<Head> heads, MetaCallDeadline workflow) {
+            this.revision = revision;
+            this.heads = List.copyOf(heads);
+            this.workflow = workflow;
+        }
+
+        public long revision() {
+            workflow.requireLive();
+            return revision;
+        }
+
+        public List<Head> heads() {
+            workflow.requireLive();
+            return heads;
+        }
+    }
+
+    /** Both visible heads and every dependency are checked under the statement's exact authorization revision. */
+    public Result publications(Scope scope, Instant deadline, MetaCallDeadline workflow) {
+        workflow.limit(deadline);
+        var request = ReadMaterializationPublicationsRequest.newBuilder().setRoute(route)
+                .setTenant(scope.tenant()).setPrincipal(scope.principal())
+                .setExpectedAuthorizationRevision(scope.authorizationRevision())
+                .setMinimumPublicationRevision(scope.minimumPublicationRevision())
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+        var response = MetaClient.unary(channel, READ, request, REQUEST_BYTES, workflow);
+        if (response.hasUnavailable()) {
+            return new Unavailable(SourceAuthorityChecks.requireReason(response.getUnavailable()));
+        }
+        var observed = response.getObservation();
+        if (!response.hasObservation() || !observed.getTenant().equals(scope.tenant())
+                || !observed.getPrincipal().equals(scope.principal())
+                || observed.getAuthorizationRevision() != scope.authorizationRevision()
+                || observed.getPublicationRevision() < scope.minimumPublicationRevision()
+                || Long.compareUnsigned(observed.getPublicationRevision(), observed.getApplied().getIndex()) > 0) {
+            throw SourceAuthorityChecks.invalid("Materialization publication scope or revision mismatch");
+        }
+        var at = ReadObservationChecks.requireReadCut(route, observed.getRoute(), observed.getApplied(),
+                observed.getObservedAt(), deadline);
+        var expires = ReadObservationChecks.requireExpiry(at, observed.getObservationExpiresAt(), deadline,
+                "Invalid publication observation expiry");
+        try {
+            var heads = decode(observed, at);
+            workflow.limit(expires);
+            return new Observation(observed.getPublicationRevision(), heads, workflow);
+        } catch (IOException | IllegalArgumentException malformed) {
+            throw Status.DATA_LOSS.withDescription("Malformed publication directory")
+                    .withCause(malformed).asRuntimeException();
+        }
+    }
+
+    static List<Head> decode(MaterializationDirectory directory, Instant observed) throws IOException {
+        if (directory.getRowsCount() > MAX_HEADS
+                || directory.getRowsCount() > 0 && directory.getPublicationRevision() <= 0) throw invalid();
+        var generations = new HashSet<UUID>();
+        var heads = new ArrayList<Head>(directory.getRowsCount());
+        byte[] previous = null;
+        for (var row : directory.getRowsList()) {
+            var name = new Name(row.getCatalog(), row.getSchema(), row.getName());
+            previous = ordered(previous, name);
+            var generation = uuid(row.getGenerationId());
+            if (!generations.add(generation)) throw invalid();
+            heads.add(head(row, name, generation, observed));
+        }
+        return List.copyOf(heads);
+    }
+
+    private static Head head(MaterializationHead row, Name name, UUID generation, Instant observed) throws IOException {
+        var published = ReadObservationChecks.requireInstant(row.getPublishedAt(), "Invalid publication time");
+        if (published.getNano() % NANOS_PER_MICRO != 0 || published.isAfter(observed)
+                || row.getDefinitionRevision() <= 0 || !row.hasSuspended()
+                || row.getSourcesCount() == 0 || row.getSourcesCount() > MAX_SOURCES) throw invalid();
+        identifier(row.getCatalogIncarnation());
+        var ref = ImmutableRootRefCodec.decodeObject(row.getCanonicalPublicationRef().toByteArray(), BODY_BYTES);
+        var hex = HexFormat.of();
+        SourceAuthorityChecks.requireNonzeroDigest(hex.parseHex(ref.revision().scopeSha256()), "publication scope");
+        SourceAuthorityChecks.requireNonzeroDigest(hex.parseHex(ref.contentSha256()), "publication digest");
+        var sources = new ArrayList<Source>(row.getSourcesCount());
+        var ids = new HashSet<UUID>();
+        byte[] previous = null;
+        for (var source : row.getSourcesList()) {
+            var table = new Name(source.getCatalog(), source.getSchema(), source.getTable());
+            previous = ordered(previous, table);
+            identifier(source.getCatalogIncarnation());
+            var id = uuid(source.getTableUuid());
+            if (!ids.add(id)) throw invalid();
+            sources.add(new Source(table, source.getCatalogIncarnation(), id));
+        }
+        return new Head(name, row.getCatalogIncarnation(), generation, row.getDefinitionRevision(), row.getSuspended(),
+                published, ref.revision(), ref.contentSha256(), sources);
+    }
+
+    private static byte[] ordered(byte[] previous, Name name) {
+        var key = name.orderKey();
+        if (previous != null && Arrays.compareUnsigned(previous, key) >= 0) throw invalid();
+        return key;
+    }
+
+    private static UUID uuid(ByteString value) {
+        if (value.size() != 2 * Long.BYTES) throw invalid();
+        var bytes = value.asReadOnlyByteBuffer();
+        var result = new UUID(bytes.getLong(), bytes.getLong());
+        if (result.equals(new UUID(0, 0))) throw invalid();
+        return result;
+    }
+
+    private static void identifier(String name) {
+        if (!ManagedIcebergCatalogIntentCodec.validIdentifier(name)) throw invalid();
+    }
+
+    private static IllegalArgumentException invalid() {
+        return new IllegalArgumentException("Invalid materialization publication identity");
+    }
+}

@@ -30,8 +30,7 @@ import java.util.function.Supplier;
 /**
  * JAX-RS resource exposing query lineage lookups.
  *
- * <p>Reads terminal facts by query identity. Dataset lookup additionally requires
- * a deployment with the source and target indexes.</p>
+ * <p>Reads terminal facts by query identity or by input and output dataset.</p>
  *
  * <p>Lineage is visible only to the principal that submitted the query in the caller's
  * active tenant. Ownership is read from the durable query audit record, so access does not
@@ -48,7 +47,13 @@ public final class LineageResource {
 
     private static final String DENIAL = "Lineage requires an active tenant-bound identity";
 
-    private final Optional<LineageQueryRepository> datasets;
+    /** A dataset traversal under the same admission and visibility scope as a query lookup. */
+    @FunctionalInterface
+    public interface DatasetHistory {
+        List<OwnedFact> find(Scope caller, QueryAccess access, String dataset, int limit, boolean source);
+    }
+
+    private final DatasetHistory datasets;
     private final Function<UserIdentity, QueryAccess> membership;
     private final BiFunction<String, QueryAccess, Optional<OwnedFact>> history;
     private final String namespace;
@@ -56,24 +61,26 @@ public final class LineageResource {
     /** Binds the durable lineage reads to the audit-ownership and tenant authorities. */
     public LineageResource(LineageQueryRepository repository,
             Supplier<TenantResolver> tenants, String namespace) {
-        this(Optional.of(repository), user -> {
-            Scope original = resolve(tenants, namespace, user);
-            return QueryAccess.scoped(original.principal(), original.tenantId(), () -> {
-                if (!original.equals(resolve(tenants, namespace, user))) throw new ForbiddenException(DENIAL);
-            });
-        }, (id, access) -> repository.findByQueryId(scope(namespace, access), id), namespace);
+        this((caller, access, dataset, limit, source) -> source
+                ? repository.findBySourceDataset(caller, dataset, limit)
+                : repository.findByTargetDataset(caller, dataset, limit), user -> {
+                Scope original = resolve(tenants, namespace, user);
+                return QueryAccess.scoped(original.principal(), original.tenantId(), () -> {
+                    if (!original.equals(resolve(tenants, namespace, user))) throw new ForbiddenException(DENIAL);
+                });
+            }, (id, access) -> repository.findByQueryId(scope(namespace, access), id), namespace);
     }
 
-    /** Select one authenticated terminal journal. The host has no outbox-backed dataset index. */
+    /** Select one authenticated terminal journal for query and dataset lookups. */
     public static LineageResource terminalHistory(BiFunction<String, String, QueryAccess> membership,
-            BiFunction<String, QueryAccess, Optional<OwnedFact>> history, String namespace) {
-        return new LineageResource(Optional.empty(), user ->
+            BiFunction<String, QueryAccess, Optional<OwnedFact>> history, DatasetHistory datasets, String namespace) {
+        return new LineageResource(datasets, user ->
                 membership.apply(user.principal(), user.attributes().get("tenant_id")), history, namespace);
     }
 
-    private LineageResource(Optional<LineageQueryRepository> datasets, Function<UserIdentity, QueryAccess> membership,
+    private LineageResource(DatasetHistory datasets, Function<UserIdentity, QueryAccess> membership,
             BiFunction<String, QueryAccess, Optional<OwnedFact>> history, String namespace) {
-        this.datasets = datasets;
+        this.datasets = Objects.requireNonNull(datasets);
         this.membership = Objects.requireNonNull(membership);
         this.history = Objects.requireNonNull(history);
         this.namespace = Objects.requireNonNull(namespace);
@@ -123,15 +130,16 @@ public final class LineageResource {
         }
         var access = requireAccess(request);
         var caller = scope(namespace, access);
-        var repository = datasets.orElseThrow(() -> new jakarta.ws.rs.WebApplicationException(
-                "Dataset lineage index is unavailable on this deployment", Response.Status.NOT_IMPLEMENTED));
-        var selected = source ? repository.findBySourceDataset(caller, dataset, limit)
-                : repository.findByTargetDataset(caller, dataset, limit);
+        if (limit < 1 || limit > 100) {
+            throw new IllegalArgumentException("Lineage query limit must be within (0, 100]");
+        }
+        var selected = datasets.find(caller, access, dataset, limit, source);
         var facts = selected.stream()
                 .filter(row -> visible(row, caller))
                 .map(OwnedFact::fact)
                 .filter(fact -> (source ? fact.lineage().inputs() : fact.lineage().outputs()).stream()
                         .anyMatch(member -> dataset.equals(member.name())))
+                .limit(limit)
                 .toList();
         var response = LineageListResponse.from(facts);
         access.requireCurrent();

@@ -15,10 +15,6 @@ import org.pangrova.query.lifecycle.TenantAdmissionPort;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
-import org.pangrova.coordinator.worker.WorkerManager;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.scheduler.admission.TenantQuotaAdmissionController;
-import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
 import org.pangrova.query.audit.QueryAuditService;
 import org.pangrova.query.profiling.OperatorStatsSource;
 import org.pangrova.security.audit.AuditEventEmitter;
@@ -27,7 +23,6 @@ import org.pangrova.server.coordinator.assembly.security.audit.AuditWriterFactor
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
-import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.slf4j.Logger;
@@ -60,16 +55,8 @@ final class QueryRuntimeFactory {
     }
 
     WorkerRegistry createWorkerRegistry() {
-        if (dependencies.metaWorkerRegistry().isPresent()) {
-            LOG.info("event=worker_registry_selected type=MetaServer");
-            return dependencies.metaWorkerRegistry().orElseThrow();
-        }
-        if (dependencies.metadataDataSource() != null) {
-            LOG.info("event=worker_registry_selected type=JDBC");
-            return new JdbcWorkerRegistry(dependencies.metadataDataSource());
-        }
-        LOG.warn("event=worker_registry_selected type=InMemory reason=no_datasource");
-        return new InMemoryWorkerRegistry();
+        return dependencies.metaWorkerRegistry().orElseThrow(
+                () -> new IllegalStateException("Worker discovery requires MetaServer"));
     }
 
     QueryStateJournal createStateJournal(
@@ -90,14 +77,12 @@ final class QueryRuntimeFactory {
         boolean eligible = durableStatementOwner
                 && config.securityEnabled() && config.tenantEnabled() && config.securityConfig() != null
                 && config.securityConfig().authenticatesClients() && config.securityConfig().queryPeerKey() != null;
-        if (meta.isEmpty() && !eligible) return null;
         if (!eligible) {
             throw new IllegalStateException(
                     "Meta SQL session endpoint requires durable statement ownership, authenticated "
                             + "tenancy and a configured query peer key");
         }
-        return meta.orElseThrow(() -> new IllegalStateException(
-                "Durable SQL sessions require Meta SQL session membership and QueryJournal")).store();
+        return meta.store();
     }
 
     org.pangrova.ai.control.embedding.EmbeddingModelRegistry createEmbeddingModelRegistry() {
@@ -128,7 +113,7 @@ final class QueryRuntimeFactory {
             SqlSessionStore sqlSessions) {
         java.util.Objects.requireNonNull(stateJournal, "stateJournal must be selected explicitly");
         var meta = dependencies.selectedMetaMembership();
-        if (meta.isPresent() && meta.orElseThrow().store() != sqlSessions) {
+        if (meta.store() != sqlSessions) {
             throw new IllegalStateException("Query admission requires the selected Meta SQL session store");
         }
         var tenant = tenantAdmission();
@@ -149,9 +134,7 @@ final class QueryRuntimeFactory {
                     dependencies.operatorStats());
             QueryJournalLifecyclePort journal = org.pangrova.coordinator.query.QueryManagerCollaborators
                     .journal(stateJournal, audit);
-            if (dependencies.metaQueryJournal().isPresent()) {
-                journal = dependencies.metaQueryJournal().orElseThrow().open(journal, dependencies.operatorStats());
-            }
+            journal = dependencies.metaQueryJournal().orElseThrow().open(journal, dependencies.operatorStats());
             QueryManagerContext context = new QueryManagerContext(
                     queryDispatcher, dependencies.tracingProvider(), dependencies.metricsProvider(),
                     tenant, admission, audit, journal,
@@ -169,32 +152,14 @@ final class QueryRuntimeFactory {
         return new QueryManagerResult(queryManager, auditEmitter, asyncExecutor, submitDeadlines);
     }
 
-    /** Both entry points must use the selected Meta membership client before any process-local resolver. */
     TenantAdmissionPort tenantAdmission() {
-        var meta = dependencies.selectedMetaMembership();
-        if (meta.isPresent()) {
-            var sessions = meta.orElseThrow();
-            return new MetaTenantAdmission(sessions.tenants(), sessions.store().callTimeout());
-        }
-        var modules = dependencies.moduleBootstrap();
-        return org.pangrova.coordinator.query.QueryManagerCollaborators.tenant(
-                modules.getTenantResolver(), modules.getQuotaChecker());
+        var sessions = dependencies.selectedMetaMembership();
+        return new MetaTenantAdmission(sessions.tenants(), sessions.store().callTimeout());
     }
 
-    /** Configure tenant budget enforcement before accepting submissions. */
-    void configureTenantAdmission(QueryManager manager, WorkerManager workers) {
-        if (dependencies.selectedMetaMembership().isPresent()) {
-            manager.enableDurableTenantCapacity();
-            return;
-        }
-        var modules = dependencies.moduleBootstrap();
-        if (modules == null || modules.getTenantResolver() == null || modules.getQuotaChecker() == null) return;
-        if (dependencies.metadataDataSource() != null) {
-            JdbcExecutionAnchorStore.verifyTenantReservations(dependencies.metadataDataSource());
-            manager.enableDurableTenantCapacity();
-        } else {
-            manager.setClusterAdmissionController(new TenantQuotaAdmissionController(workers.tenantUsageView(), null));
-        }
+    void configureTenantAdmission(QueryManager manager) {
+        dependencies.selectedMetaMembership();
+        manager.enableDurableTenantCapacity();
     }
 
     static ExecutorService createAsyncSubmitExecutor() {
@@ -219,16 +184,12 @@ final class QueryRuntimeFactory {
             java.util.Objects.requireNonNull(metaQueryJournal, "metaQueryJournal");
         }
 
-        /** A partial Meta assembly must never select a JDBC or in-memory tenant resolver. */
-        java.util.Optional<MetaSqlSessionMembership> selectedMetaMembership() {
-            if (metaSqlSessionMembership.isEmpty() && metaWorkerRegistry.isEmpty() && metaQueryJournal.isEmpty()) {
-                return java.util.Optional.empty();
-            }
+        MetaSqlSessionMembership selectedMetaMembership() {
             if (metaSqlSessionMembership.isEmpty() || metaWorkerRegistry.isEmpty() || metaQueryJournal.isEmpty()) {
                 throw new IllegalStateException(
                         "Meta queries require Worker discovery, Meta SQL session membership and QueryJournal");
             }
-            return metaSqlSessionMembership;
+            return metaSqlSessionMembership.orElseThrow();
         }
 
         Dependencies(

@@ -173,7 +173,6 @@
             <artifactId>caffeine</artifactId>
         </dependency>
 
-        <!-- A-HA-01 ZooKeeper/Curator live in the optional pangrova-coordination-zookeeper leaf. -->
 
         <!-- Test dependencies -->
         <dependency>

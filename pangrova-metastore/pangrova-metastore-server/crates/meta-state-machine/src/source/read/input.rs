@@ -129,7 +129,8 @@ pub(in crate::source) fn select(
     if selected.exhausted
         || policy.columns.is_empty()
         || matches!(request.purpose, IcebergReadPurpose::Quality { .. })
-            && (policy.row_filter.is_some()
+            && (table.column_tags.requires_mask()
+                || policy.row_filter.is_some()
                 || policy
                     .columns
                     .iter()

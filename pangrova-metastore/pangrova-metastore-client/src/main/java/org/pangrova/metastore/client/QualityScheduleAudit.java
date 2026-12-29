@@ -2,22 +2,17 @@ package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
 import io.grpc.Channel;
-import io.grpc.Context;
-import io.grpc.StatusRuntimeException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessFence;
 import org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment;
 import org.pangrova.protocol.meta.v1.ReadRoute;
-import org.pangrova.protocol.meta.v1.ResolveSourceAuthorityRequest;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
 import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
-import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
 
 import java.time.Instant;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.ascii;
@@ -121,39 +116,7 @@ public final class QualityScheduleAudit {
 
     static Receipt submit(Channel channel, Original original, SourceAuthorityMutationRequest request,
             Instant deadline, MetaCallDeadline budget) {
-        budget.limit(deadline);
-        var dispatched = new AtomicBoolean();
-        try {
-            var reply = MetaUnaryInvoker.invoke(channel, SourceAuthorityChecks.mutationMethod(MAX_FRAME),
-                    request, MAX_FRAME, budget, () -> dispatched.set(true));
-            if (reply.hasReceipt()) return original.checked(request, reply.getReceipt());
-            if (!reply.hasUnavailable()) throw invalid("Missing quality audit disposition");
-            var reason = SourceAuthorityChecks.requireReason(reply.getUnavailable());
-            if (reason != SourceAuthorityUnavailable.Reason.DEADLINE
-                    && reason != SourceAuthorityUnavailable.Reason.UNAVAILABLE) {
-                throw new IllegalStateException("Quality audit declined: " + reason);
-            }
-        } catch (StatusRuntimeException failure) {
-            if (!dispatched.get() || !SourceAuthorityChecks.unknownAck(failure.getStatus().getCode())) {
-                throw failure;
-            }
-        }
-        if (Thread.currentThread().isInterrupted() || Context.current().isCancelled()) {
-            throw new IllegalStateException("Quality audit cancelled without a receipt");
-        }
-        var status = SourceAuthorityChecks.statusDeadline(deadline, budget);
-        budget.limit(status);
-        var resolved = MetaClient.unary(channel, SourceAuthorityChecks.resolutionMethod(MAX_FRAME),
-                ResolveSourceAuthorityRequest.newBuilder().setOriginal(request)
-                        .setStatusDeadline(MetaWireCodec.encodeInstant(status)).build(), MAX_FRAME, budget);
-        if (resolved.hasReceipt()) return original.checked(request, resolved.getReceipt());
-        if (resolved.hasMissing()) {
-            SourceAuthorityChecks.requireMissing(request, status, resolved.getMissing());
-        } else if (resolved.hasUnavailable()) {
-            SourceAuthorityChecks.requireReason(resolved.getUnavailable());
-        } else {
-            throw invalid("Missing quality audit status");
-        }
-        throw new IllegalStateException("Quality audit is unconfirmed");
+        var receipt = SourceMutation.submit(channel, request, deadline, budget, MAX_FRAME);
+        return original.checked(request, receipt);
     }
 }

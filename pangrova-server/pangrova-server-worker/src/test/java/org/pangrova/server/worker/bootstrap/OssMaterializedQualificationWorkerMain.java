@@ -15,6 +15,7 @@ public final class OssMaterializedQualificationWorkerMain {
         PangrovaWorkerMain.validateProductionConfig(config);
         var bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
         try {
+            PangrovaWorkerMain.installMembership(properties, bootstrap);
             bootstrap.setCatalogResourceResolver(WorkerCatalogRuntime.discoverTrainingArtifactQualification(
                     config.coordinatorUrl(), config.internalAuthSecret(),
                     Thread.currentThread().getContextClassLoader(), config.pluginDirectory()));

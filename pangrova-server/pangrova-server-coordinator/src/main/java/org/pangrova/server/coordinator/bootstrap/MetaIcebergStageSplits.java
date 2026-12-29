@@ -68,7 +68,7 @@ record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCata
 
     static Map<ReadMemberKind, MetadataReceipt> requireRoster(Input input) {
         if (input.membershipSha256().isPresent() || input.signedRosterSha256().isEmpty() || input.members().size() != 3
-                || input.rowFilter().isPresent() || input.columns().stream().anyMatch(c -> c.mask().isPresent())) {
+                || input.rowFilter().isPresent() || input.columns().stream().anyMatch(c -> c.requiresMask())) {
             throw denied();
         }
         var root = input.table().location();

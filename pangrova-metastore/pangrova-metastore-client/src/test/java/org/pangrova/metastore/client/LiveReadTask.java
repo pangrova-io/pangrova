@@ -81,7 +81,7 @@ record LiveReadTask(MetaRoute root, MetaRoute execution, WorkerLease lease, Work
     private Active approval(EventFields fields, Instant end, WorkerExecutionAuthorityClient worker, WorkerLease lease) {
         var seal = seal(fields, end, lease);
         var approval = ReadTaskApproval.sign(com.google.protobuf.ByteString.EMPTY, MetaWireCodec.encodeRoute(root),
-                seal, fields.subject().tenant(), fields.subject().principal(),
+                seal, fields.subject(),
                 fields.acceptanceSha256(), lease.getFence().getIdentity().getWorkerId(),
                 fields.owner().enrollmentRevision(), end, leaf, key);
         return new Active(worker, lease, seal, approval);
@@ -107,12 +107,12 @@ record LiveReadTask(MetaRoute root, MetaRoute execution, WorkerLease lease, Work
         new Active(worker, lease, changed, approval).requireDenied();
         // The enrolled signer may shorten approval, but cannot replace the roster seal.
         var signedChange = ReadTaskApproval.sign(com.google.protobuf.ByteString.EMPTY, MetaWireCodec.encodeRoute(root),
-                changed, subject.tenant(), subject.principal(),
+                changed, subject,
                 fields.acceptanceSha256(), workerId, fields.owner().enrollmentRevision(),
                 Instant.ofEpochMilli(changed.getDeadlineEpochMs()), leaf, key);
         new Active(worker, lease, changed, signedChange).requireDenied();
         var wrongEvent = ReadTaskApproval.sign(com.google.protobuf.ByteString.EMPTY, MetaWireCodec.encodeRoute(root),
-                seal, subject.tenant(), subject.principal(),
+                seal, subject,
                 "22".repeat(32), workerId, fields.owner().enrollmentRevision(), end, leaf, key);
         new Active(worker, lease, seal, wrongEvent).requireDenied();
         requireExpired(fields, active);
@@ -130,8 +130,8 @@ record LiveReadTask(MetaRoute root, MetaRoute execution, WorkerLease lease, Work
     private void requireExpired(EventFields fields, Active active) {
         var expiry = Instant.now().plusMillis(500);
         var shortProof = ReadTaskApproval.sign(com.google.protobuf.ByteString.EMPTY, MetaWireCodec.encodeRoute(root),
-                active.seal(), fields.subject().tenant(),
-                fields.subject().principal(), fields.acceptanceSha256(), lease.getFence().getIdentity().getWorkerId(),
+                active.seal(), fields.subject(), fields.acceptanceSha256(),
+                lease.getFence().getIdentity().getWorkerId(),
                 fields.owner().enrollmentRevision(), expiry, leaf, key);
         var proof = worker.read(active.seal(), lease, LIMIT, shortProof);
         proof.requireFresh();
@@ -159,7 +159,8 @@ record LiveReadTask(MetaRoute root, MetaRoute execution, WorkerLease lease, Work
                 .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
                         .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken()))
                 .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder()
-                        .setAdmissionDomainId(identity.getAdmissionDomainId()).setIncarnationId(identity.getIncarnationId()));
+                        .setAdmissionDomainId(identity.getAdmissionDomainId())
+                        .setIncarnationId(identity.getIncarnationId()));
         String policy = "5a".repeat(32);
         var request = TaskRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current()).setAttempt(attempt)
                 .setTaskKind(TaskKind.TASK_KIND_READ).setSecurity(SecurityContext.newBuilder()
@@ -170,7 +171,8 @@ record LiveReadTask(MetaRoute root, MetaRoute execution, WorkerLease lease, Work
                         .setNativeMemoryBytes(1_048_576).setShuffleBufferBytes(65_536))
                 .setTraceContext(TraceContext.newBuilder().setTraceId("41".repeat(16)).setSpanId("12".repeat(8)))
                 .setDeadlineEpochMs(end.toEpochMilli()).setExecutionOptions(TaskExecutionOptions.newBuilder()
-                        .putSessionProperties("pangrova.policy_context_hash", policy).setDirectResultOutput(true)).build();
+                        .putSessionProperties("pangrova.policy_context_hash", policy)
+                        .setDirectResultOutput(true)).build();
         return TableFreeReadTaskContract.require(request);
     }
 }

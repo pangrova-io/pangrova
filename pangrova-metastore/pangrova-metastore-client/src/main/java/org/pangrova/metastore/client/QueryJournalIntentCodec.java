@@ -36,6 +36,8 @@ public final class QueryJournalIntentCodec {
     private static final long MAX_OBJECT_BYTES = Long.MAX_VALUE;
     private static final int MAX_KEY_PREFIX_BYTES = 800;
     private static final int TERMINAL_COMMIT = 11;
+    private static final int WRITE_RESERVE = 12;
+    private static final byte[] WRITE_DOMAIN = ascii("PANGROVA-QUERY-JOURNAL-WRITE-DRAFT-V17\0");
 
     private QueryJournalIntentCodec() {}
 
@@ -100,7 +102,7 @@ public final class QueryJournalIntentCodec {
     }
 
     /** The event type selects all five original actions, including the single-use START. */
-    public sealed interface ProviderEvent permits EventFields, TerminalFields {
+    public sealed interface ProviderEvent permits EventFields, TerminalFields, WriteFields {
         SourceCatalogIntentCodec.DdlOwner owner();
         UUID eventId();
         String acceptanceSha256();
@@ -184,6 +186,37 @@ public final class QueryJournalIntentCodec {
         }
     }
 
+    /** Redo first, then one candidate bound to an exact source proposal. */
+    public record WriteFields(SourceCatalogIntentCodec.DdlOwner owner, UUID eventId, String acceptanceSha256,
+            String commitFingerprint, Optional<String> sourceIntentSha256) implements ProviderEvent {
+        public WriteFields {
+            Objects.requireNonNull(owner);
+            requireEvent(eventId);
+            digestBytes(acceptanceSha256);
+            digestBytes(commitFingerprint);
+            sourceIntentSha256.ifPresent(SourceCatalogIntentCodec::digestBytes);
+        }
+
+        @Override
+        public byte[] canonicalBytes() {
+            return encode(out -> {
+                SourceCatalogIntentCodec.writeOwner(out, owner);
+                writePublication(out, eventId, acceptanceSha256, commitFingerprint, sourceIntentSha256);
+            });
+        }
+
+        @Override
+        public EncodedJournalIntent reserve(TransferTarget target, Instant deadline) {
+            byte[] draft = encode(out -> {
+                out.write(canonicalBytes());
+                out.write(target.canonicalBytes(MAX_OBJECT_BYTES));
+            });
+            String sha = HexFormat.of().formatHex(hash(WRITE_DOMAIN, draft));
+            var selector = new Selector(owner.anchor().executionId(), eventId, sha);
+            return action(WRITE_RESERVE, selector, deadline, out -> out.write(draft));
+        }
+    }
+
     /** Deterministic accepted-event semantic digest; nonzero and bound to its original admission event. */
     public static String eventAcceptanceSha256(String admissionSha256, UUID eventId) {
         digestBytes(admissionSha256);
@@ -242,11 +275,13 @@ public final class QueryJournalIntentCodec {
             ByteString body) {
         byte[] raw = body.toByteArray();
         byte[] target = exactTarget.canonicalBytes(MAX_OBJECT_BYTES);
-        if (raw.length <= target.length || raw[0] != (terminal ? 7 : 2)
+        boolean write = !terminal && raw.length > 0 && raw[0] == WRITE_RESERVE;
+        byte[] domain = terminal ? TERMINAL_DOMAIN : DRAFT_DOMAIN;
+        if (raw.length <= target.length || !write && raw[0] != (terminal ? 7 : 2)
                 || !java.security.MessageDigest.isEqual(target,
                         java.util.Arrays.copyOfRange(raw, raw.length - target.length, raw.length))
                 || !java.security.MessageDigest.isEqual(digestBytes(selected.draftSha256()),
-                        hash(terminal ? TERMINAL_DOMAIN : DRAFT_DOMAIN,
+                        hash(write ? WRITE_DOMAIN : domain,
                                 java.util.Arrays.copyOfRange(raw, 1, raw.length)))) {
             throw invalid();
         }
@@ -381,6 +416,22 @@ public final class QueryJournalIntentCodec {
             writeHistoricalOwner(out, record.owner());
             writeTerminalPayload(out, event.state(), event.eventId(), event.timestampMillis());
         });
+    }
+
+    static byte[] publicationBytes(AcceptedRecord record, UUID eventId, String commit, Optional<String> source) {
+        return encode(out -> {
+            writeHistoricalOwner(out, record.owner());
+            writePublication(out, eventId, record.accepted().acceptanceSha256(), commit, source);
+        });
+    }
+
+    private static void writePublication(DataOutputStream out, UUID eventId, String acceptance,
+            String commit, Optional<String> source) throws IOException {
+        SourceIssuerIntentCodec.writeUuid(out, eventId);
+        out.write(digestBytes(acceptance));
+        out.write(digestBytes(commit));
+        out.writeBoolean(source.isPresent());
+        if (source.isPresent()) out.write(digestBytes(source.orElseThrow()));
     }
 
     private static void writeHistoricalOwner(DataOutputStream out, HistoricalOwner owner) throws IOException {

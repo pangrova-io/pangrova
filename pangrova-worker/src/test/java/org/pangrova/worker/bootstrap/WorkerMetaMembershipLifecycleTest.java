@@ -1,28 +1,17 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
-import org.pangrova.protocol.meta.v1.ReportWorkerSoftTelemetryRequest;
-import org.pangrova.protocol.meta.v1.WorkerLease;
-import org.pangrova.protocol.meta.v1.WorkerProcessFence;
-import org.pangrova.protocol.meta.v1.WorkerSoftTelemetry;
-import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
-import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
-import org.pangrova.worker.bootstrap.membership.WorkerMembership;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 import org.pangrova.worker.bootstrap.phase.WorkerHeartbeatBootstrap;
 import org.pangrova.worker.bootstrap.phase.WorkerTelemetryInitializer;
 import org.pangrova.worker.task.TaskManager;
-import org.pangrova.worker.task.admission.TaskAdmissionProof;
 import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Instant;
 import java.util.concurrent.TimeUnit;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Optional;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -34,12 +23,21 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Hard membership, local drain ordering and isolated Native process shutdown. */
 class WorkerMetaMembershipLifecycleTest {
     @Test
+    void startupWithoutMetaFailsBeforeRegisteringOrStartingListeners() {
+        var worker = new WorkerBootstrap(WorkerBootstrapConfig.withDefaults("missing-meta"), event -> {});
+        assertThatThrownBy(worker::start).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("requires MetaServer membership");
+        assertThat(worker.isStarted()).isFalse();
+        assertThat(worker.getHttpPort()).isEqualTo(-1);
+        worker.shutdown();
+    }
+
+    @Test
     void metaMembershipOwnsRegistrationRenewalDrainAndUnregister() {
         var refs = new WorkerComponentRefs();
-        var membership = new RecordingMembership();
+        var membership = new TestWorkerBootstrap.Membership();
         try (var tasks = TaskManager.forHttpWiringOnly()) {
             refs.setMetaMembership(membership);
-            refs.setTaskAdmissionAuthority(membership);
             refs.setTaskManager(tasks);
             refs.setNativeCapabilityInventory(CapabilityInventoryCodec.encode(
                     ActualNativeCatalogue.inventory()));
@@ -50,12 +48,10 @@ class WorkerMetaMembershipLifecycleTest {
             assertThat(membership.predecessor).isEmpty();
             assertThat(membership.request.workerExecutionIdentity())
                     .isEqualTo(tasks.workerExecutionIdentity());
-            assertThat(refs.registrationClient()).isNull();
-            assertThat(refs.taskAdmissionAuthority()).isSameAs(membership);
+            assertThat(refs.requireMetaMembership()).isSameAs(membership);
 
             WorkerHeartbeatBootstrap.startHeartbeat(config, refs);
             assertThat(membership.events).containsExactly("register", "startRenewal");
-            assertThat(refs.heartbeatExecutor()).isNull();
             membership.fence.run();
             assertThat(membership.events).containsExactly("register", "startRenewal", "fence");
 
@@ -75,7 +71,7 @@ class WorkerMetaMembershipLifecycleTest {
     @Test
     void cleanupDrainsBeforeUnregisteringAndClosesMetaMembershipLast() {
         var refs = new WorkerComponentRefs();
-        var membership = new RecordingMembership();
+        var membership = new TestWorkerBootstrap.Membership();
         refs.setMetaMembership(membership);
         var config = WorkerBootstrapConfig.withDefaults("meta-cleanup");
         refs.addWorkerExecutedTaskBackend(
@@ -91,7 +87,7 @@ class WorkerMetaMembershipLifecycleTest {
     @Test
     void repeatedShutdownDoesNotReplayRetiredMetaMembership() {
         var refs = new WorkerComponentRefs();
-        var membership = new RecordingMembership();
+        var membership = new TestWorkerBootstrap.Membership();
         refs.setMetaMembership(membership);
         var config = WorkerBootstrapConfig.withDefaults("meta-cleanup-retry");
         var cleanup = new WorkerBootstrapCleanup(refs);
@@ -106,7 +102,7 @@ class WorkerMetaMembershipLifecycleTest {
     @Test
     void processExitPreservesUnresolvedDrainAndFailureOfALocalOwner() {
         var refs = new WorkerComponentRefs();
-        var membership = new RecordingMembership();
+        var membership = new TestWorkerBootstrap.Membership();
         membership.pending = true;
         refs.setMetaMembership(membership);
         var local = new IllegalStateException("backend still owns work");
@@ -127,7 +123,7 @@ class WorkerMetaMembershipLifecycleTest {
     @Test
     void processExitRetainsMembershipWhenUnregisterIsUnresolved() {
         var refs = new WorkerComponentRefs();
-        var membership = new RecordingMembership();
+        var membership = new TestWorkerBootstrap.Membership();
         membership.retirementPending = true;
         refs.setMetaMembership(membership);
         var cleanup = new WorkerBootstrapCleanup(refs);
@@ -163,107 +159,22 @@ class WorkerMetaMembershipLifecycleTest {
         private UnresolvedRegistration() {}
 
         public static void main(String[] args) throws Exception {
-            try (var coordinator = StubCoordinatorServer.start()) {
-                verifyExit(coordinator.baseUrl());
-            }
+            verifyExit(NativeWorkerMembership.UNUSED_REPORTER_URL);
         }
 
         private static void verifyExit(String coordinatorUrl) {
-            var membership = new RecordingMembership();
+            var membership = new TestWorkerBootstrap.Membership();
             membership.pending = true;
-            var worker = TestWorkerBootstrap.create(new WorkerBootstrapConfig(
+            var worker = TestWorkerBootstrap.withMembership(membership, new WorkerBootstrapConfig(
                     "meta-pending", 0, 0, coordinatorUrl, WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                     false, null, null, 0, false, null, null, null, null, null, null, null, null, null,
                     org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
                     org.pangrova.config.file.FileStorageConfig.unconfigured()));
-            worker.configureMetaMembership(incarnation -> membership);
             assertThatThrownBy(worker::start).isSameAs(membership.registrationFailure)
                     .hasSuppressedException(membership.drainFailure);
             assertThatThrownBy(worker::shutdownForProcessExit).isSameAs(membership.drainFailure);
             assertThat(membership.events).containsExactly("register", "beginDrain", "beginDrain");
             assertThat(org.pangrova.worker.jni.NativeRuntime.isInitialized()).isFalse();
-        }
-    }
-
-    private static final class RecordingMembership implements WorkerMembership {
-        private boolean pending;
-        private boolean retirementPending;
-        private final IllegalStateException registrationFailure = new IllegalStateException("Unknown registration");
-        private final IllegalStateException drainFailure = new IllegalStateException("Unresolved membership");
-        private final List<String> events = new ArrayList<>();
-        private Runnable fence;
-        private WorkerRegistrationRequest request;
-        private Optional<WorkerProcessFence> predecessor;
-
-        private void recordTaskClosed() {
-            events.add("taskClosed");
-        }
-
-        @Override
-        public void register(WorkerRegistrationRequest original, Optional<WorkerProcessFence> prior) {
-            request = original;
-            predecessor = prior;
-            events.add("register");
-            if (pending) throw registrationFailure;
-        }
-
-        @Override
-        public void startRenewal(Runnable permanentFence) {
-            fence = () -> {
-                events.add("fence");
-                permanentFence.run();
-            };
-            events.add("startRenewal");
-        }
-
-        @Override
-        public boolean admissionOpen() {
-            return true;
-        }
-
-        @Override
-        public Optional<WorkerLease> sampleLease() {
-            return admissionOpen() ? Optional.ofNullable(currentReadyLease()) : Optional.empty();
-        }
-
-        @Override
-        public WorkerLease currentReadyLease() {
-            throw new IllegalStateException("not ready in lifecycle fixture");
-        }
-
-        @Override
-        public ReportWorkerSoftTelemetryRequest reportSoftTelemetry(WorkerLease expected, WorkerSoftTelemetry sample) {
-            events.add("reportSoftTelemetry");
-            return ReportWorkerSoftTelemetryRequest.newBuilder()
-                    .setExpected(expected.getFence()).setSample(sample).build();
-        }
-
-        @Override
-        public TaskAdmissionProof verify(TaskAdmissionSealRequest seal) {
-            events.add("verify");
-            return new TaskAdmissionProof(1L, Instant.now().plusSeconds(30));
-        }
-
-        @Override
-        public void requireLive() {
-            assertThat(request).isNotNull();
-        }
-
-        @Override
-        public void beginDrain() {
-            events.add("beginDrain");
-            if (pending) throw drainFailure;
-        }
-
-        @Override
-        public void unregisterAfterDrain() {
-            events.add("unregisterAfterDrain");
-            if (retirementPending) throw drainFailure;
-        }
-
-        @Override
-        public void close() {
-            events.add("close");
         }
     }
 }

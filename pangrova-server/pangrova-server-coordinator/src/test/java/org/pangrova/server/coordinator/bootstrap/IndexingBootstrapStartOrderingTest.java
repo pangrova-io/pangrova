@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
@@ -115,35 +116,33 @@ class IndexingBootstrapStartOrderingTest {
         var first = new NoOpIndexMetadataStore();
         var second = new NoOpIndexMetadataStore();
         String key = "maintenance-control";
-        try (var observer = CoordinatorLeaseBootstrap.resolve(source)) {
-            var lease = observer.lease();
-            try (var successor = new CoordinatorIndexingFixture(
-                    source, indexDir.resolve("successor").toString(), null, null)) {
-                successor.indexing().start(second, new UnusedBuildClaims(),
+        var lease = new JdbcDistributedLease(source);
+        try (var successor = new CoordinatorIndexingFixture(
+                source, indexDir.resolve("successor").toString(), null, null)) {
+            successor.indexing().start(second, new UnusedBuildClaims(),
+                    new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()), null, null);
+            LeaseEntry original;
+            try (var owner = new CoordinatorIndexingFixture(
+                    source, indexDir.resolve("owner").toString(), null, null)) {
+                owner.indexing().start(first, new UnusedBuildClaims(),
                         new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()), null, null);
-                LeaseEntry original;
-                try (var owner = new CoordinatorIndexingFixture(
-                        source, indexDir.resolve("owner").toString(), null, null)) {
-                    owner.indexing().start(first, new UnusedBuildClaims(),
-                            new CatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments()), null, null);
-                    owner.startLeadership();
-                    original = lease.currentHolder(key).orElseThrow();
-                    assertThat(first.recoveryLookups).isOne();
-                    assertThatThrownBy(successor::startLeadership).isInstanceOf(IllegalStateException.class)
-                            .hasMessageContaining("did not acquire maintenance leadership");
-                    assertThat(second.recoveryLookups).isZero();
-                    assertThat(lease.currentHolder(key).orElseThrow().epoch()).isEqualTo(original.epoch());
-                }
-                successor.startLeadership();
-                var next = lease.currentHolder(key).orElseThrow();
-                assertThat(next.epoch()).isGreaterThan(original.epoch());
-                assertThat(next.holderId()).isNotEqualTo(original.holderId());
-                assertThat(lease.release(key, original.holderId(), original.epoch())).isFalse();
-                assertThat(lease.currentHolder(key).orElseThrow().epoch()).isEqualTo(next.epoch());
-                assertThat(second.recoveryLookups).isOne();
+                owner.startLeadership();
+                original = lease.currentHolder(key).orElseThrow();
+                assertThat(first.recoveryLookups).isOne();
+                assertThatThrownBy(successor::startLeadership).isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("did not acquire maintenance leadership");
+                assertThat(second.recoveryLookups).isZero();
+                assertThat(lease.currentHolder(key).orElseThrow().epoch()).isEqualTo(original.epoch());
             }
-            assertThat(lease.currentHolder(key)).isEmpty();
+            successor.startLeadership();
+            var next = lease.currentHolder(key).orElseThrow();
+            assertThat(next.epoch()).isGreaterThan(original.epoch());
+            assertThat(next.holderId()).isNotEqualTo(original.holderId());
+            assertThat(lease.release(key, original.holderId(), original.epoch())).isFalse();
+            assertThat(lease.currentHolder(key).orElseThrow().epoch()).isEqualTo(next.epoch());
+            assertThat(second.recoveryLookups).isOne();
         }
+        assertThat(lease.currentHolder(key)).isEmpty();
     }
 
     @Test

@@ -54,10 +54,18 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
 
     /** The security SPI has no session tenant. Meta resolves membership on the same ACL cut. */
     Access read(UserIdentity user) {
+        return read(user, Optional.empty());
+    }
+
+    boolean authorized(UserIdentity user, SourceCatalogAclView.Check check) {
+        return read(user, Optional.of(check)).evaluate(SourceCatalogAclView.Observation::authorized);
+    }
+
+    private Access read(UserIdentity user, Optional<SourceCatalogAclView.Check> check) {
         if (user == null || user.principal() == null || user.principal().isBlank()) {
             throw new AccessDeniedException("Authenticated principal is required for catalog metadata");
         }
-        return load(Optional.empty(), user.principal(), user.attributes().get("tenant_id"));
+        return load(Optional.empty(), user.principal(), user.attributes().get("tenant_id"), check);
     }
 
     @Override
@@ -223,7 +231,7 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
             var result = tenant.isPresent()
                     ? client.readCatalogAcl(tenant.orElseThrow(), principal, check,
                             OptionalLong.empty(), deadline, workflow)
-                    : client.readPrincipalCatalogAcl(principal, deadline, workflow);
+                    : client.readPrincipalCatalogAcl(principal, check, deadline, workflow);
             if (result instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl verified) {
                 var access = new Access(runtime, verified, workflow);
                 if (claim != null && !claim.equals(verified.observation().tenant())) {

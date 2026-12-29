@@ -27,7 +27,6 @@ import org.pangrova.server.coordinator.http.endpoint.StreamingResource;
 import org.pangrova.server.coordinator.http.endpoint.TracingFilter;
 import org.pangrova.server.coordinator.http.endpoint.WebUiResource;
 import org.pangrova.server.coordinator.http.endpoint.WebUiStaticResource;
-import org.pangrova.server.coordinator.http.endpoint.WorkerResource;
 import org.pangrova.server.coordinator.http.endpoint.WorkerTelemetryResource;
 import org.pangrova.protocol.rest.task.WorkerTelemetryWire;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogDeploymentResource;
@@ -255,8 +254,6 @@ public final class CoordinatorHttpServer {
                 CoordinatorHttpServer.class.getPackage().getImplementationVersion()));
         config.register(new CoordinatorTaskResource(deps.receiver(), custody));
         registerIfPresent(config, deps.healthCheckEndpoint(), CoordinatorHealthResource::new);
-        registerIfPresent(config, deps.workerManager(),
-                manager -> new WorkerResource(manager, deps.coordinatorEpochSupplier()));
         registerIfPresent(config, deps.cdcHandler(), StreamingResource::new);
         registerCatalogRestResources(config, deps);
         if (deps.copySourceReadResource() != null) {

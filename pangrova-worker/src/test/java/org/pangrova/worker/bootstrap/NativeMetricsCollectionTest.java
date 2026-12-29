@@ -1,5 +1,6 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.config.file.FileStorageConfig;
 
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
@@ -13,8 +14,6 @@ import org.pangrova.testing.testkit.constants.TestObservability;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.observability.api.metrics.ObservableDoubleGauge;
 import org.pangrova.observability.api.metrics.MetricAttributes;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -35,20 +34,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 @Tag("native-required")
 class NativeMetricsCollectionTest {
-
-    private static StubCoordinatorServer stubCoordinator;
-
-    @BeforeAll
-    static void startStub() throws Exception {
-        stubCoordinator = StubCoordinatorServer.start();
-    }
-
-    @AfterAll
-    static void stopStub() {
-        if (stubCoordinator != null) {
-            stubCoordinator.close();
-        }
-    }
 
     @Test
     void nativeAvailableCreatesAndSchedulesPuller() throws Exception {
@@ -107,7 +92,7 @@ class NativeMetricsCollectionTest {
     @Test
     void workerBootstrapStartsAndStopsWithPackagedNative() {
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                "wiring-test-worker", 0, 0, stubCoordinator.baseUrl(),
+                "wiring-test-worker", 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, WorkerBootstrapConfig.ResourceConfig.defaults(),
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,

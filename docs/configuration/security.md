@@ -58,8 +58,10 @@ Catalog replacement and pending rename also reject reads.
 
 Coordinator-to-worker control calls carry an `X-Internal-Auth` header verified
 against a shared secret on each worker.
-Worker registration, heartbeat and task reports authenticate to the Coordinator
-with the same secret as a Bearer token; it does not grant client SQL permissions.
+Workers authenticate task reports with the internal Bearer token.
+Registration and renewal require the enrolled Worker certificate on the
+MetaServer mTLS channel. The internal secret grants neither membership
+nor client SQL privileges.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|

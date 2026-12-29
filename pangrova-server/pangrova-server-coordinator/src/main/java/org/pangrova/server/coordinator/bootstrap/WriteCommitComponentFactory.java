@@ -3,9 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import javax.sql.DataSource;
 
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
-import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal;
 import org.pangrova.coordinator.query.task.DefaultWriteCommitReconciler;
-import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitQuarantineStore;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitQuarantineStore;
 import org.pangrova.coordinator.query.task.write.WriteCommitFencer;
 import org.pangrova.persistence.query.api.transaction.WriteCommitQuarantineStore;
@@ -24,29 +22,21 @@ import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
  */
 final class WriteCommitComponentFactory {
 
+    /** Managed table commits always use the accepted query journal and source CAS. */
+    static MetaWriteJournal managedJournal(MetaQueryJournalLifecycle.Authority authority) {
+        return new MetaWriteJournal(java.util.Objects.requireNonNull(authority, "Meta journal").publisher());
+    }
+
     private WriteCommitComponentFactory() {
     }
 
-    /**
-     * A-COMMIT-01: selects the DURABLE journal when a metadata datasource is configured, so
-     * distributed-write intents survive coordinator crash/failover. Falls back to the in-memory
-     * journal only for single-node / no-datasource deployments.
-     */
     static WriteCommitJournal createJournal(DataSource metadataDataSource) {
-        return metadataDataSource != null
-                ? new JdbcWriteCommitJournal(metadataDataSource)
-                : new InMemoryWriteCommitJournal();
+        return new JdbcWriteCommitJournal(java.util.Objects.requireNonNull(metadataDataSource, "metadataDataSource"));
     }
 
-    /**
-     * Quarantine decisions must outlive the coordinator that made them: a peer that
-     * takes over recovery must see them too. Only datasource-less deployments fall
-     * back to the process-local store.
-     */
     static WriteCommitQuarantineStore createQuarantineStore(DataSource metadataDataSource) {
-        return metadataDataSource != null
-                ? new JdbcWriteCommitQuarantineStore(metadataDataSource)
-                : new InMemoryWriteCommitQuarantineStore();
+        return new JdbcWriteCommitQuarantineStore(
+                java.util.Objects.requireNonNull(metadataDataSource, "metadataDataSource"));
     }
 
     static WriteCommitRecoveryService createRecoveryService(

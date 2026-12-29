@@ -62,7 +62,7 @@ final class LiveWorkerProcess {
         Files.createDirectory(work.resolve("shuffle"));
         Path config = Files.createFile(work.resolve("worker.yml"),
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-        Files.writeString(config, JsonMapperFactory.shared().writeValueAsString(settings(deployment, work, ledger)));
+        Files.writeString(config, JsonMapperFactory.shared().writeValueAsString(settings(deployment, work, ledger, ID, internalKey, workerPort, coordinatorPort)));
         String cp = Files.readString(Path.of(System.getenv("META_WORKER_CLASSPATH_FILE"))).strip();
         assertTrue(!cp.isBlank());
         Path output = work.resolve("process.log");
@@ -82,11 +82,7 @@ final class LiveWorkerProcess {
                 assertTrue(child.isAlive(), "Worker exited before enrollment");
                 return ProcessIncarnationStore.readPublishedIdentity(ledger);
             }, java.util.Objects::nonNull);
-            deployment.enroll().accept(WorkerProcessIdentity.newBuilder().setWorkerId(ID)
-                    .setAdmissionDomainId(identity.ownershipDomainId()).setIncarnationId(identity.incarnationId()).build());
-            Files.createFile(work.resolve(identity.ownershipDomainId() + "." + identity.incarnationId() + "."
-                    + deployment.leafSha256() + ".ready"),
-                    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+            enroll(deployment, ID, work, identity);
             var health = HttpRequest.newBuilder(URI.create("http://" + HOST + ":" + workerPort + "/v1/health"))
                     .timeout(Duration.ofSeconds(3)).build();
             var http = HttpClient.newHttpClient();
@@ -189,12 +185,22 @@ final class LiveWorkerProcess {
         return lease;
     }
 
-    private Map<String, String> settings(LiveQueryHostScenario.WorkerDeployment deployment, Path work, Path ledger) {
+    static void enroll(LiveQueryHostScenario.WorkerDeployment deployment, String workerId, Path work,
+            ProcessIncarnationStore.Identity identity) throws IOException {
+        deployment.enroll().accept(WorkerProcessIdentity.newBuilder().setWorkerId(workerId)
+                .setAdmissionDomainId(identity.ownershipDomainId()).setIncarnationId(identity.incarnationId()).build());
+        Files.createFile(work.resolve(identity.ownershipDomainId() + "." + identity.incarnationId() + "."
+                + deployment.leafSha256() + ".ready"),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+    }
+
+    static Map<String, String> settings(LiveQueryHostScenario.WorkerDeployment deployment, Path work,
+            Path ledger, String workerId, String internalKey, int workerPort, int coordinatorPort) {
         var root = deployment.root();
         var tls = deployment.worker();
         var hex = HexFormat.of();
         return Map.ofEntries(
-                Map.entry("worker.id", ID), Map.entry("worker.host", HOST), Map.entry("worker.advertised-host", HOST),
+                Map.entry("worker.id", workerId), Map.entry("worker.host", HOST), Map.entry("worker.advertised-host", HOST),
                 Map.entry("worker.port", Integer.toString(workerPort)), Map.entry("worker.transport.port", "0"),
                 Map.entry("worker.coordinator-url", "http://" + HOST + ":" + coordinatorPort),
                 Map.entry("worker.internal-auth-secret", internalKey),

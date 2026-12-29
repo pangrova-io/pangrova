@@ -144,6 +144,12 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
     protected static final String READ_POLICY_SNAPSHOT =
             "WITH read_target(catalog_name, schema_name, table_name, target_ordinal) AS (%JOIN table_control_registry%"
                     + "FROM row_policy%FROM column_mask%FROM table_control_governance_binding%";
+    private static final TaskRequestRoutes TASK_ROUTES = new TaskRequestRoutes();
+
+    protected static AutoCloseable interceptTaskRequests(URI worker, int port) {
+        return TASK_ROUTES.intercept(worker, port);
+    }
+
     private static final String IN_PROCESS_WORKER_HOST = resolveWorkerAdvertisedHost();
 
     protected static String workerAdvertisedHost() {
@@ -2462,6 +2468,8 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
 
     protected static RemoteTaskDispatcher createE2ETaskDispatcher() {
         RemoteTaskDispatcher dispatcher = new RemoteTaskDispatcher(
+                HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+                        .connectTimeout(java.time.Duration.ofSeconds(5)).proxy(TASK_ROUTES).build(),
                 CircuitBreakerPolicy.noOp(),
                 TRACING_PROVIDER,
                 E2E_INTERNAL_AUTH_SECRET);

@@ -366,7 +366,7 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
             g,
             applied,
             &source,
-            "tenant-a",
+            Some("tenant-a"),
             "alice",
             check.as_ref(),
             expected,
@@ -411,7 +411,7 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
         g,
         applied,
         &source,
-        "tenant-b",
+        Some("tenant-b"),
         "alice",
         None,
         None,
@@ -427,7 +427,7 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
         g,
         applied,
         &source,
-        "tenant-a",
+        Some("tenant-a"),
         "bob",
         None,
         None,
@@ -445,7 +445,7 @@ async fn actual_source_catalog_acl_read_enforces_current_grants_revocation_and_a
         g,
         applied,
         &source,
-        "tenant-a",
+        Some("tenant-a"),
         "alice",
         None,
         None,
@@ -644,15 +644,16 @@ async fn actual_checked_acl_reads_only_its_target_under_the_committed_budget() {
         nano: f.root.base.nano,
     };
     let transport = coordinator_transport(&db, &f, &source);
-    let read = |view: &meta_storage::ReadView<'_>,
-                check: Option<&meta_state_machine::source::CatalogAclCheck>,
-                scan_records| {
+    let scoped = |tenant: Option<&str>,
+                  view: &meta_storage::ReadView<'_>,
+                  check: Option<&meta_state_machine::source::CatalogAclCheck>,
+                  scan_records| {
         meta_state_machine::source::read_catalog_acl(
             view,
             g,
             applied,
             &source,
-            "tenant-a",
+            tenant,
             "alice",
             check,
             Some(2),
@@ -665,6 +666,9 @@ async fn actual_checked_acl_reads_only_its_target_under_the_committed_budget() {
             },
         )
     };
+    let read = |view: &meta_storage::ReadView<'_>,
+                check: Option<&meta_state_machine::source::CatalogAclCheck>,
+                scan_records| scoped(Some("tenant-a"), view, check, scan_records);
     let select = meta_state_machine::source::CatalogAclCheck {
         privilege: "SELECT".into(),
         catalog: "lake".into(),
@@ -708,7 +712,17 @@ async fn actual_checked_acl_reads_only_its_target_under_the_committed_budget() {
     let acl_records = (1..=max)
         .find(|&n| matches!(read(&view, None, n), Ok(Some(_))))
         .unwrap();
+    let principal_budget = (1..=max)
+        .find(|&n| matches!(scoped(None, &view, Some(&select), n), Ok(Some(_))))
+        .unwrap();
     let check_cost = |view: &meta_storage::ReadView<'_>| {
+        // Resolve the principal and the exact catalog on one cut, even with unrelated damage.
+        let resolved = scoped(None, view, Some(&select), principal_budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.tenant.tenant, "tenant-a");
+        assert!(resolved.checked && resolved.authorized);
+        assert_eq!(resolved.catalogs, initial.catalogs);
         // Two more selected keys: the budget and current descriptor.
         assert!(read(view, Some(&select), acl_records + 1).is_err());
         let selected = read(view, Some(&select), acl_records + 2).unwrap().unwrap();

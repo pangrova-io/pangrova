@@ -16,7 +16,7 @@ pub(super) fn printable(value: &str, max: usize) -> Result<(), CodecError> {
     Ok(())
 }
 
-pub(super) fn require_name(value: &str) -> Result<(), CodecError> {
+pub(crate) fn require_name(value: &str) -> Result<(), CodecError> {
     printable(value, MAX_IDENTIFIER_BYTES)?;
     if value == "*" {
         return Err(CodecError::Bounds);

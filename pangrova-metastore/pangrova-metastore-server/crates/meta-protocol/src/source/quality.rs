@@ -18,7 +18,6 @@ pub use write::*;
 
 use crate::{
     command::{framed, read_frame, text},
-    source::session::id,
     storage::{CodecError, Cursor},
 };
 
@@ -65,48 +64,7 @@ fn optional(r: &mut Cursor<'_>, units: usize) -> Result<Option<String>, CodecErr
     }
 }
 
-/// Name is part of the attested statement. Rename resolution follows the UUID,
-/// but a command authorized under an earlier name must be selected again.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct QualityTarget {
-    pub tenant: String,
-    pub catalog: String,
-    pub catalog_incarnation: String,
-    pub schema: String,
-    pub table: String,
-    pub table_uuid: [u8; 16],
-}
-
-impl QualityTarget {
-    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        for name in [
-            &self.tenant,
-            &self.catalog,
-            &self.catalog_incarnation,
-            &self.schema,
-            &self.table,
-        ] {
-            identifier(name)?;
-            framed(p, name.as_bytes())?;
-        }
-        if self.table_uuid == [0; 16] {
-            return Err(CodecError::Bounds);
-        }
-        p.extend(self.table_uuid);
-        Ok(())
-    }
-
-    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        Ok(Self {
-            tenant: string(r, 256)?,
-            catalog: string(r, 256)?,
-            catalog_incarnation: string(r, 256)?,
-            schema: string(r, 256)?,
-            table: string(r, 256)?,
-            table_uuid: id(r)?,
-        })
-    }
-}
+pub use crate::managed::iceberg::ManagedTableTarget as QualityTarget;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]

@@ -9,6 +9,7 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metastore.client.IcebergInputReader;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.ReadTaskApproval;
+import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.metastore.client.ReadTaskWindow;
 import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -68,8 +69,8 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                 throw new IllegalStateException("Task approval requires the enrolled Coordinator certificate");
             }
             var approval = ReadTaskApproval.sign(chosen.selection(), runtime.rootRoute(), seal,
-                    subject.getTenantId(),
-                    subject.getPrincipal(), commitment, worker.workerId(), enrollment.getEnrollmentRevision(),
+                    new SourceIssuerIntentCodec.Owner(subject.getTenantId(), subject.getPrincipal()),
+                    commitment, worker.workerId(), enrollment.getEnrollmentRevision(),
                     expires, leaf, PemMutualTls.privateKey(settings.privateKey()));
             runtime.requireConfirmedReady(workflow);
             if (!Instant.now().isBefore(expires) || !chosen.same(select(state, request, seal))) {

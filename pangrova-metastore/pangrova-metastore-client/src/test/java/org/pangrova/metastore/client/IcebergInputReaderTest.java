@@ -46,7 +46,8 @@ class IcebergInputReaderTest {
             .build();
 
     private IcebergInputObservation.Builder observation() {
-        var value = IcebergInputObservation.newBuilder().setSelection(request).setRoute(request.getRoute())
+        var value = IcebergInputObservation.newBuilder().setColumnTagRevision(0)
+                .setSelection(request).setRoute(request.getRoute())
                 .setObservedAt(MetaWireCodec.encodeInstant(now)).setObservationExpiresAt(MetaWireCodec.encodeInstant(deadline))
                 .setApplied(RaftLogId.newBuilder().setIndex(5).setNodeId(1).setTerm(1))
                 .setTableUuid(DIGEST.substring(0, 16)).setFormatVersion(2).setTableLocation("s3://bucket/orders")
@@ -168,5 +169,28 @@ class IcebergInputReaderTest {
         change.accept(value);
         assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class,
                 () -> IcebergInputReader.decode(request, value.build(), deadline)).getStatus().getCode());
+    }
+
+    @Test
+    void columnTagsArePartOfTheSignedFieldSelection() {
+        var value = observation().setColumnTagRevision(1);
+        var field = value.getColumnsBuilder(0);
+        var tag = org.pangrova.protocol.meta.v1.ManagedIcebergProperty.newBuilder()
+                .setKey("pii_type").setValue("PII_EMAIL").build();
+        field.addColumnTags(tag);
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(request, value.build(), deadline));
+        value.getSnapshotBuilder().setHeadSha256(IcebergInputReader.signedHead(value.build()));
+        var input = IcebergInputReader.decode(request, value.build(), deadline);
+        assertEquals(1, input.tagRevision());
+        assertTrue(input.columns().get(0).requiresMask());
+        assertEquals("PII_EMAIL", input.columns().get(0).tags().get("pii_type"));
+        field.addColumnTags(tag);
+        value.setColumnTagRevision(2);
+        value.getSnapshotBuilder().setHeadSha256(IcebergInputReader.signedHead(value.build()));
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(request, value.build(), deadline));
+        field.clearColumnTags();
+        value.clearColumnTagRevision();
+        value.getSnapshotBuilder().setHeadSha256(IcebergInputReader.signedHead(value.build()));
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(request, value.build(), deadline));
     }
 }

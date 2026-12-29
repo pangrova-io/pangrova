@@ -564,7 +564,45 @@ impl<'a, 'b> QueryJournalSnapshot<'a, 'b> {
                 accepted_transfer,
                 terminal_proof,
                 terminal_transfer,
+                write_commit,
+                custody,
             } => {
+                for frame in custody.frames() {
+                    if let Some((reference, proof)) = frame.committed().map_err(err)? {
+                        owner_committed(self, &proof, revision)?;
+                        self.require_committed(&proof)?;
+                        Self::require_reference(
+                            &self.authority.policy,
+                            record.query_id(),
+                            frame.draft.event_id,
+                            &reference,
+                        )?;
+                    } else {
+                        owner_transfer(self, &frame.transfer, revision)?;
+                        self.require_transfer(
+                            record,
+                            false,
+                            &frame.transfer,
+                            &frame.draft.target,
+                            revision,
+                        )?;
+                    }
+                }
+                if let Some(link) = write_commit {
+                    let scope = directory::SECURITY_SOURCE_PUBLICATION_SCOPE;
+                    let key = state::receipt_budget_key(self.g, scope).map_err(err)?;
+                    let (rev, budget) =
+                        ReceiptBudget::decode(&self.need(Family::State, &key)?).map_err(err)?;
+                    prior(rev, self.applied)?;
+                    let key = state::receipt_key(self.g, scope, link.operation()).map_err(err)?;
+                    let receipt =
+                        meta_protocol::source::publication::SourceAuthorityReceipt::decode(
+                            &self.need(Family::Auxiliary, &key)?,
+                            budget.max_receipt_payload as usize,
+                        )
+                        .map_err(err)?;
+                    link.require_receipt(&receipt).map_err(err)?;
+                }
                 owner_committed(self, accepted_transfer, revision)?;
                 self.require_committed(accepted_transfer)?;
                 Self::require_reference(

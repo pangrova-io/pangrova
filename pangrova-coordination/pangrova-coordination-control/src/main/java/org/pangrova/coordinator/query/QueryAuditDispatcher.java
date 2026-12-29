@@ -76,6 +76,8 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
         if (fact != null) {
             if (journalCommitsLineage && state.hasJournalOwnership() && !state.hasJournalPublisher()) {
                 lineageEmitter.committedFactAvailable();
+            } else if (lineageEmitter.isDurable()) {
+                state.commitLineageStart(lineageEmitter::record);
             } else {
                 lineageEmitter.record(fact);
             }
@@ -157,14 +159,17 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
         return queryDispatcher.lineageWithObservedSnapshots(queryId, state.lineageMetadata());
     }
 
-    /** Unadmitted failures also require a committed fact before logical cleanup can be released. */
+    /** Both unadmitted failures and the Meta HTTP path must commit before logical cleanup is released. */
     @Override
     public void persistTerminalLineage(String queryId, QueryStateMachine state) {
+        if (!lineageEnabled || state.hasJournalPublisher() && !lineageEmitter.isDurable()) return;
         QueryLineageFact fact = terminalFact(queryId, state, state.getState());
         if (fact != null) {
-            QueryLineageFact start = state.lineageStart();
-            if (start == null) throw new IllegalStateException("Query has no frozen START lineage fact");
-            lineageEmitter.record(start);
+            if (lineageEmitter.isDurable()) {
+                state.commitLineageStart(lineageEmitter::record);
+            } else {
+                lineageEmitter.record(java.util.Objects.requireNonNull(state.lineageStart(), "START lineage"));
+            }
             lineageEmitter.record(fact);
         }
     }
@@ -173,9 +178,9 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
             Optional<String> error, QueryAuditRecord audit) {
         QueryLineageFact fact = terminalFact(queryId, state, state.getState());
         QueryLineageMetadata lineage = terminalLineage(queryId, state);
-        // Cleanup already published both facts for unjournaled work. The durable journal publishes owned facts.
+        // Durable publisher-owned facts committed under the terminal cleanup owner.
         if (lineageEnabled && fact != null && state.hasJournalOwnership()) {
-            if (journalCommitsLineage && !state.hasJournalPublisher()) {
+            if (state.hasJournalPublisher() ? lineageEmitter.isDurable() : journalCommitsLineage) {
                 lineageEmitter.committedFactAvailable();
             } else {
                 lineageEmitter.record(fact);

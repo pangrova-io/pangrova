@@ -1,13 +1,12 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.config.file.FileStorageConfig;
 
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -19,8 +18,8 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 /**
  * Verifies Worker bootstrap component assembly completeness.
  *
- * <p>Audits that WorkerBootstrap correctly wires NativeRuntime (with NoOp fallback),
- * TaskManager, HeartbeatSender, DataProducer, ExchangeManager, and
+ * <p>Audits that WorkerBootstrap correctly wires NativeRuntime,
+ * TaskManager, Meta membership, DataProducer, ExchangeManager, and
  * worker resource governance (MemoryArbitrator + ThreadBudgetTracker + SpillManager).</p>
  *
  * <p>Also verifies shutdown order is reverse of startup (LIFO).</p>
@@ -30,20 +29,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 @Tag("native-required")
 class WorkerBootstrapComponentAssemblyTest {
 
-    private static StubCoordinatorServer stubCoordinator;
     private WorkerBootstrap bootstrap;
-
-    @BeforeAll
-    static void startStub() throws Exception {
-        stubCoordinator = StubCoordinatorServer.start();
-    }
-
-    @AfterAll
-    static void stopStub() {
-        if (stubCoordinator != null) {
-            stubCoordinator.close();
-        }
-    }
 
     @AfterEach
     void tearDown() {
@@ -80,15 +66,13 @@ class WorkerBootstrapComponentAssemblyTest {
         assertThat(exchangeTransport).isNotNull();
     }
 
-    // -- Graceful native fallback --
+    // -- Native execution --
 
     @Test
-    void taskManagerFunctionalRegardlessOfNativeAvailability() throws Exception {
-        startDefaultWorker("comp-noop");
-        // nativeAvailable depends on whether the native .dylib/.so is present on this machine.
-        // The key invariant: TaskManager is always assembled, using either NativeTaskExecutor
-        // or a graceful fallback when native is unavailable.
+    void taskManagerOwnsTheNativeExecutor() {
+        startDefaultWorker("comp-native");
         assertThat(bootstrap.getTaskManager()).isNotNull();
+        assertThat(bootstrap.getTaskManager().getSharedNativeExecutor()).isPresent();
         assertThat(bootstrap.getTaskManager().getRunningTaskCount()).isZero();
     }
 
@@ -113,7 +97,7 @@ class WorkerBootstrapComponentAssemblyTest {
                 WorkerBootstrapConfig.ResourceConfig.DEFAULT_SHUFFLE_SPILL_FILES, null,
                 WorkerBootstrapConfig.ResourceConfig.defaults().shuffleChannelLimits());
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                "comp-mem", 0, 0, stubCoordinator.baseUrl(),
+                "comp-mem", 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, rc, 0, false,
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,
@@ -162,9 +146,9 @@ class WorkerBootstrapComponentAssemblyTest {
     // -- Heartbeat wiring --
 
     @Test
-    void heartbeatStartedWithCoordinatorUrl() throws Exception {
+    void metaTelemetryStartsWithMembership() throws Exception {
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                "comp-hb-start", 0, 0, stubCoordinator.baseUrl(),
+                "comp-hb-start", 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, null, 0, false, null, null, null,
                 null, null,
@@ -172,8 +156,8 @@ class WorkerBootstrapComponentAssemblyTest {
                 FileStorageConfig.unconfigured());
         bootstrap = configuredBootstrap(config);
         bootstrap.start();
-        Object heartbeatSender = getRefField(bootstrap, "heartbeatSender");
-        assertThat(heartbeatSender).isNotNull();
+        assertThat(getRefField(bootstrap, "metaMembership")).isNotNull();
+        assertThat(getRefField(bootstrap, "softTelemetrySender")).isNotNull();
     }
 
     // -- Shutdown order is reverse of startup --
@@ -237,7 +221,7 @@ class WorkerBootstrapComponentAssemblyTest {
 
     private static WorkerBootstrapConfig testConfig(String workerId) {
         return new WorkerBootstrapConfig(
-                workerId, 0, 0, stubCoordinator.baseUrl(),
+                workerId, 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, null, 0, false,
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,

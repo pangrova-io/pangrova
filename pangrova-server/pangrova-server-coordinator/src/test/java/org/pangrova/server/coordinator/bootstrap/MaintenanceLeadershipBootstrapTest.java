@@ -39,8 +39,8 @@ class MaintenanceLeadershipBootstrapTest {
             long epoch = owner.verifiedHeldEpoch().orElseThrow();
             assertThat(standby.verifiedHeldEpoch()).isEmpty();
             assertThat(observations.poll(5, TimeUnit.SECONDS)).isEqualTo(epoch);
-            assertThat(primary.getGovernanceContext()).isNull();
-            assertThat(primary.getWriteQualityGate()).isNull();
+            assertThat(primary.getLineageEmitter()).isNull();
+            assertThat(secondary.getLineageEmitter()).isNull();
 
             first.close();
             second.poll();

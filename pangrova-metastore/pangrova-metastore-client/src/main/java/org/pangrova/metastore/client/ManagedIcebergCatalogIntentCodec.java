@@ -36,7 +36,7 @@ public final class ManagedIcebergCatalogIntentCodec {
     private ManagedIcebergCatalogIntentCodec() {}
 
     public sealed interface Action permits CreateNamespace, AlterNamespace, DropNamespace,
-            CreateTable, CommitTable, RenameTable, DropTable {
+            CreateTable, CommitTable, RenameTable, DropTable, ColumnTag {
         int tag();
         String namespace();
     }
@@ -135,6 +135,24 @@ public final class ManagedIcebergCatalogIntentCodec {
             checkLocation(expectedMetadataLocation, "expected metadata location");
         }
         @Override public int tag() { return 7; }
+    }
+
+    /** The native pointer and field identity are independently checked at apply. */
+    public record ColumnTag(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
+            String expectedMetadataLocation, long authorizationRevision, long expectedTagRevision,
+            int fieldId, String column, String key, Optional<String> value) implements Action {
+        public ColumnTag {
+            identifier(namespace, "namespace");
+            identifier(table, "table");
+            nonZero(tableUuid);
+            checkLocation(expectedMetadataLocation, "expected metadata location");
+            if (expectedHeadRevision <= 0 || authorizationRevision <= 0 || expectedTagRevision < 0
+                    || expectedTagRevision == Long.MAX_VALUE || fieldId < 1) throw invalid("column tag binding");
+            identifier(column, "column");
+            identifier(key, "tag key");
+            value.ifPresent(v -> identifier(v, "tag value"));
+        }
+        @Override public int tag() { return 9; }
     }
 
     public record Intent(String coordinatorCertificate, String tenant, String principal,
@@ -239,6 +257,19 @@ public final class ManagedIcebergCatalogIntentCodec {
             writeLocation(out, a.expectedMetadataLocation());
             bounded(out, a.newNamespace(), MAX_IDENTIFIER_BYTES);
             bounded(out, a.newTable(), MAX_IDENTIFIER_BYTES);
+        } else if (action instanceof ColumnTag a) {
+            bounded(out, a.namespace(), MAX_IDENTIFIER_BYTES);
+            bounded(out, a.table(), MAX_IDENTIFIER_BYTES);
+            uuid(out, a.tableUuid());
+            out.writeLong(a.expectedHeadRevision());
+            writeLocation(out, a.expectedMetadataLocation());
+            out.writeLong(a.authorizationRevision());
+            out.writeLong(a.expectedTagRevision());
+            out.writeInt(a.fieldId());
+            bounded(out, a.column(), MAX_IDENTIFIER_BYTES);
+            bounded(out, a.key(), MAX_IDENTIFIER_BYTES);
+            out.writeBoolean(a.value().isPresent());
+            if (a.value().isPresent()) bounded(out, a.value().orElseThrow(), MAX_IDENTIFIER_BYTES);
         } else if (action instanceof DropTable a) {
             bounded(out, a.namespace(), MAX_IDENTIFIER_BYTES);
             bounded(out, a.table(), MAX_IDENTIFIER_BYTES);
@@ -383,6 +414,10 @@ public final class ManagedIcebergCatalogIntentCodec {
             return table.equals(commit.table()) && uuid.equals(uuidHex(commit.tableUuid()))
                     && SourceAuthorityChecks.nextRevision(commit.expectedHeadRevision(), head)
                     && location.equals(commit.nextMetadataLocation());
+        }
+        if (action instanceof ColumnTag tag) {
+            return table.equals(tag.table()) && uuid.equals(uuidHex(tag.tableUuid()))
+                    && tag.expectedHeadRevision() == head && location.equals(tag.expectedMetadataLocation());
         }
         return matchesRenameOrDrop(action, table, uuid, head, location);
     }

@@ -836,6 +836,13 @@ ownership ends. Receipt lookup uses its own status deadline and cannot
 issue another START. A conflict with a retained terminal event expires no
 later than the event's replay window.
 
+Coordinator and Worker membership changes sample the leader's trusted clock
+again inside the serialized proposal gate just before append. The selected
+actor, original operation digest and absolute deadline stay fixed. This
+orders a queued registration behind an intervening renewal. A backward
+clock step or an elapsed deadline blocks dispatch, and every replica still
+checks the resulting sample against both the root and registry clocks.
+
 A Java Coordinator membership session can poll the catalog journal without
 suspending query admission on a verified empty interval. A changed interval
 closes local admission before waiting for any concurrent renewal. Renewal
@@ -1052,6 +1059,15 @@ the same client. The other term and execution anchors can still renew.
 Each protected publication must check its own authority at commit.
 Existing database writes that lock a relational leadership row still
 require that row in the same transaction.
+
+A combined Coordinator with `coordinator.ha.ddl-leader-routing=true`
+elects a control leader through MetaServer after its process becomes Ready.
+A dedicated QUERY process rejects this option. A standby resolves its
+redirect by matching the registered process and reading the same control
+epoch again. Observing another leader's epoch cannot issue a local
+materialization execution fence. During shutdown the process stops the
+election and relinquishes control before it publishes Draining. Query
+anchors stay bound until execution drain is confirmed.
 
 A Coordinator configured for Meta membership takes its maintenance term
 only after registration. In a combined deployment, scheduled quality
@@ -1569,6 +1585,25 @@ cannot be resent as a new output. Visibility still requires a successful
 catalog head comparison and the applicable quality checks. A staged file
 or a drained task alone does not establish visibility.
 
+After the quality gate approves the write, the Coordinator records the
+elected fragments, output binding, base snapshot, authorization receipt and
+execution owner in an immutable journal object. Once the Iceberg SDK has
+prepared its metadata, the Coordinator records a second object containing
+the exact catalog proposal, operation ID and original deadline. The journal
+provider verifies each version before the next step can start. A lease
+renewal can extend the same grant. It cannot change the original process,
+acquisition time or fencing token.
+
+Meta checks the two reservations against the accepted query and publishes
+the new head, source receipt and query-to-publication binding in one Raft
+apply. If the catalog response is lost, the Coordinator reads the original
+query receipt and checks the exact proposal. It never issues a second
+catalog mutation on that basis. Receipt recovery uses a current issuer
+and a dedicated journal provider to verify both objects at the same primary
+revision. Missing evidence leaves the outcome unresolved. A confirmed
+publication alone cannot retire an execution with unfinished journal or
+drain work.
+
 ### Quality rules on managed Iceberg tables
 
 The source group owns the definition, its tenant and principal, the catalog
@@ -1597,6 +1632,15 @@ rule revision invalidates the continuation. Discard incomplete results
 when the server rejects a page. Execution results and audit history are
 outside these definition records.
 
+Scheduled reads bind their original maintenance epoch and process fence.
+MetaServer reads the term, current registration, credential and clock
+floors in the same applied view as the journal entry. A paused reservation
+cannot commit after another term takes over. Even a new term held by the
+same process requires fresh authorization. A query reservation and its
+journal selection can share a key comparison only if both observed the
+same bytes or both observed absence. A disagreement rejects the entire
+batch. The maintenance and Coordinator control terms occupy separate keys.
+
 ### Manual checks on a dedicated Meta QUERY host
 
 `RUN DATA QUALITY CHECK ON lake.sales.orders` resolves the caller's rules
@@ -1624,6 +1668,35 @@ After an uncertain response the original phase can be queried. A replayed
 START cannot grant another upload. The result includes the rule digest
 and observed source revision. SQL exposes the numeric source selector
 without disclosing the private object path.
+
+### Materialization publication directory
+
+`SourceAuthorityService.ReadMaterializationPublications` returns the
+published generation headers visible to a principal in one tenant.
+The request includes the current authorization revision and the earliest
+acceptable publication revision. The authenticated Coordinator must hold a
+live Ready registration. A stale revision, expired observation or exceeded
+read budget makes the directory unavailable. The client must discard an
+incomplete directory.
+
+The source group orders heads by UTF-8 catalog, catalog incarnation,
+schema and name within the tenant. A separate generation UUID index points
+back to each head at the same revision. A suspended head still reserves
+its name. Creating or renaming an Iceberg table into that name conflicts,
+and a namespace with a published head cannot be removed. A replacement
+catalog has a separate namespace. Snapshot checks reject missing parents,
+colliding physical names and inconsistent generation links.
+The tenant publication clock provides the revision even if the directory
+is empty. A fresh tenant with no publications has revision zero.
+
+Selection checks the serving catalog incarnation, schema-wide `SHOW_TABLES`
+and `SELECT`, and the current name, UUID and read permission of every
+managed Iceberg source. The response contains the exact immutable provider
+reference. Definition SQL, source vectors and output schema remain in the
+protected object. The read handles up to 1,024 heads in one snapshot,
+subject to the selected read budget and a 4 MiB response limit. This API
+provides discovery only. Publishing a generation and pinning it for an
+execution require separate authorization.
 
 ### Semantic View version records
 
@@ -1819,8 +1892,15 @@ roles, all applicable role grants and the current authorization revision
 on one pinned view. A missing grant record, stale requested revision,
 foreign scope or inactive actor prevents authorization.
 
-An explicit tenant and principal select one membership key. When a FILE
-request omits the tenant, the server seeks the exact length-framed
+For catalog and schema access or a `SHOW SCHEMAS`, `SHOW TABLES` or
+`SHOW COLUMNS` privilege check, the Coordinator sends the exact target with
+the authenticated principal. Meta resolves membership and checks the target
+in one read view. Only the selected catalog descriptor can be returned.
+The Coordinator checks the tenant claim and honors a denial even when a
+local grant would appear to authorize the operation.
+
+An explicit tenant and principal select one membership key. When a SQL
+metadata or FILE request omits the tenant, the server seeks the exact length-framed
 principal prefix in the selected generation. It reads one membership and
 checks for a second key before accepting the result. Missing or ambiguous
 membership grants no access. Other principals do not consume the request's

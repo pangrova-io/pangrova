@@ -48,6 +48,7 @@ impl IcebergTaskSelection {
             || input.snapshot != self.snapshot
             || input.table.table_uuid != self.table_uuid
             || p.members.is_empty()
+            || input.table.column_tags.requires_mask()
             || p.row_filter.is_some()
             || p.columns.is_empty()
             || p.columns.iter().any(|c| !c.readable || c.mask.is_some())

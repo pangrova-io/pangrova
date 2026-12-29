@@ -63,6 +63,23 @@ impl Transition<'_> {
                             absolute_deadline: cmd.absolute_deadline,
                             outcome: SourceOutcome::ManagedIcebergCatalog(outcome),
                         };
+                        if let ManagedIcebergCatalogAction::CommitTable {
+                            permit: Some(permit),
+                            ..
+                        } = &i.action
+                        {
+                            let Some(plan) = journal::write::plan_commit(
+                                selected,
+                                &permit.owner.execution_id,
+                                cmd,
+                                &receipt,
+                                self.applied,
+                            )?
+                            else {
+                                return Err(PlanError::Denied);
+                            };
+                            self.write_commit = Some(plan);
+                        }
                         Mutation {
                             changes,
                             receipt,

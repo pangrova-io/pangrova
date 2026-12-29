@@ -1,7 +1,5 @@
 package org.pangrova.worker.bootstrap.lifecycle;
 
-import org.pangrova.worker.bootstrap.registration.WorkerRegistrationClient;
-
 import org.pangrova.observability.metrics.MetricsScope;
 import org.pangrova.observability.sdk.config.TelemetryInitializer;
 import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsPublisher;
@@ -9,7 +7,6 @@ import org.pangrova.worker.resource.ResourceManager;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.thread.ThreadBudgetTracker;
 import org.pangrova.worker.PangrovaWorker;
-import org.pangrova.worker.heartbeat.HeartbeatSender;
 import org.pangrova.worker.http.WorkerHttpServer;
 import org.pangrova.worker.jni.NativeRuntime;
 import org.pangrova.worker.task.TaskManager;
@@ -28,14 +25,6 @@ public final class WorkerShutdownSequence {
 
     private WorkerShutdownSequence() {}
 
-    /** Sends worker deregistration to the coordinator. */
-    public static void deregister(WorkerRegistrationClient client, String workerId) {
-        if (client != null) {
-            client.deregister(workerId);
-            LOG.info("event=deregister_sent workerId={}", workerId);
-        }
-    }
-
     /** Stops the bounded Meta soft telemetry sender and its scheduler. */
     public static void stopSoftTelemetry(AutoCloseable sender, ScheduledExecutorService executor) {
         if (sender != null) {
@@ -46,15 +35,6 @@ public final class WorkerShutdownSequence {
             }
         }
         stopExecutor(executor, false);
-    }
-
-    /** Stops the heartbeat sender and its scheduler. */
-    public static void stopHeartbeat(HeartbeatSender sender, ScheduledExecutorService executor) {
-        // An interrupted HTTP send can leave the Coordinator writing an ACK
-        // to a closed socket. Keep the HTTP client live until the callback exits.
-        if (sender != null) sender.stopScheduling();
-        stopExecutor(executor, false);
-        if (sender != null) sender.stop();
     }
 
     /** Drains running tasks before shutdown. */

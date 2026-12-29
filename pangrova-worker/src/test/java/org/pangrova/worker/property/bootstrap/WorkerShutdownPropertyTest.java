@@ -1,8 +1,8 @@
 package org.pangrova.worker.property.bootstrap;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.config.file.FileStorageConfig;
 
-import org.pangrova.worker.bootstrap.StubCoordinatorServer;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 
@@ -12,12 +12,6 @@ import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
 import net.jqwik.api.Provide;
 import net.jqwik.api.Tag;
-
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
-
-import net.jqwik.api.lifecycle.AfterContainer;
-import net.jqwik.api.lifecycle.BeforeContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -32,22 +26,6 @@ import static org.assertj.core.api.Assertions.assertThatCode;
  */
 @org.junit.jupiter.api.Tag("native-required")
 class WorkerShutdownPropertyTest {
-
-    private static StubCoordinatorServer stubCoordinator;
-
-    @BeforeAll
-    @BeforeContainer
-    static void startStub() throws Exception {
-        stubCoordinator = StubCoordinatorServer.start();
-    }
-
-    @AfterAll
-    @AfterContainer
-    static void stopStub() {
-        if (stubCoordinator != null) {
-            stubCoordinator.close();
-        }
-    }
 
     @Provide
     Arbitrary<String> workerIds() {
@@ -67,7 +45,7 @@ class WorkerShutdownPropertyTest {
             @ForAll("workerIds") String workerId) {
 
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                workerId, 0, 0, stubCoordinator.baseUrl(),
+                workerId, 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, null, 0, false,
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,
@@ -97,7 +75,7 @@ class WorkerShutdownPropertyTest {
             @ForAll("workerIds") String workerId) {
 
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                workerId, 0, 0, stubCoordinator.baseUrl(),
+                workerId, 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, null, 0, false,
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,

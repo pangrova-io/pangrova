@@ -34,7 +34,7 @@ The root README is an introduction; development inventories belong here.
 | `pangrova-generation` | Durable generation jobs: core contracts/codecs/routing; PostgreSQL job/stage/exchange storage lives in `pangrova-metastore/pangrova-metastore-generation-postgresql` |
 | `pangrova-metastore` | Control-plane store contracts/backends and the canonical PostgreSQL bootstrap resources in the `pangrova-metastore-migrations` submodule |
 | `pangrova-query` | Query runtime services and profiling/audit orchestration; JDBC/in-memory durable state lives in `pangrova-metastore/pangrova-metastore-query-*` |
-| `pangrova-coordination` | Coordination API/Core plus the optional ZooKeeper provider; PostgreSQL and Memory persistence providers live under `pangrova-metastore/pangrova-metastore-coordination-*` |
+| `pangrova-coordination` | Cluster membership contracts and control services. Server processes obtain membership and maintenance terms from MetaServer. |
 | `pangrova-server` | Coordinator, Worker and standalone role assemblies, bootstrap and HTTP entry points |
 | `pangrova-worker` | Worker process, task lifecycle, transport and JNI native bridge |
 | `pangrova-velox` | C++20 execution, JNI, Velox adapters and Lance FFI |

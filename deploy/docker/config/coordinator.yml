@@ -11,11 +11,6 @@ coordinator:
   internal-auth-secret: "${PANGROVA_INTERNAL_AUTH_SECRET}"
   ha:
     enabled: false
-metadata:
-  enabled: true
-  jdbc-url: "jdbc:postgresql://metadata:5432/pangrova_meta"
-  jdbc-username: "${PANGROVA_DB_USERNAME}"
-  jdbc-password: "${PANGROVA_DB_PASSWORD}"
 security:
   # Explicit development-only bypass still instantiates the internal-service
   # authentication filter required for Worker control.

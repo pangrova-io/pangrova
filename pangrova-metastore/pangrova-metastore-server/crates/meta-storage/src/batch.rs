@@ -1,5 +1,5 @@
 use crate::identity::{FORMAT_KEY, IDENTITY_KEY};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Four logical authority families. RocksDB's mandatory default CF is
@@ -210,7 +210,7 @@ pub struct AtomicBatch {
     pub(crate) limits: BatchLimits,
     pub(crate) comparisons: Vec<Comparison>,
     pub(crate) mutations: Vec<Mutation>,
-    comparisons_seen: BTreeSet<(Family, Vec<u8>)>,
+    comparisons_seen: BTreeMap<(Family, Vec<u8>), usize>,
     mutations_seen: BTreeSet<(Family, Vec<u8>)>,
     total_bytes: usize,
     invalidated: bool,
@@ -228,7 +228,7 @@ impl AtomicBatch {
             limits,
             comparisons: Vec::new(),
             mutations: Vec::new(),
-            comparisons_seen: BTreeSet::new(),
+            comparisons_seen: BTreeMap::new(),
             mutations_seen: BTreeSet::new(),
             total_bytes: 0,
             invalidated: false,
@@ -266,15 +266,43 @@ impl AtomicBatch {
         key: &[u8],
         expected: Option<&[u8]>,
     ) -> Result<(), BatchError> {
+        self.add_comparison(family, key, expected, false)
+    }
+
+    /// Independent domain selectors may depend on the exact same physical
+    /// preimage. Keep one comparison and one charge. A disagreement about
+    /// existence or contents invalidates the entire batch.
+    pub fn compare_shared(
+        &mut self,
+        family: Family,
+        key: &[u8],
+        expected: Option<&[u8]>,
+    ) -> Result<(), BatchError> {
+        self.add_comparison(family, key, expected, true)
+    }
+
+    fn add_comparison(
+        &mut self,
+        family: Family,
+        key: &[u8],
+        expected: Option<&[u8]>,
+        shared: bool,
+    ) -> Result<(), BatchError> {
         if self.invalidated {
             return Err(BatchError::Invalidated);
         }
         let result = (|| {
             self.limits.validate_key(family, key)?;
-            let size = self.next_size(key, expected)?;
-            if !self.comparisons_seen.insert((family, key.to_vec())) {
+            let identity = (family, key.to_vec());
+            if let Some(&index) = self.comparisons_seen.get(&identity) {
+                if shared && self.comparisons[index].expected.as_deref() == expected {
+                    return Ok(());
+                }
                 return Err(BatchError::DuplicateCompare);
             }
+            let size = self.next_size(key, expected)?;
+            self.comparisons_seen
+                .insert(identity, self.comparisons.len());
             self.comparisons.push(Comparison {
                 family,
                 key: key.to_vec(),
@@ -381,6 +409,28 @@ impl AtomicBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_preimages_charge_once_and_disagreement_invalidates_every_mutation() {
+        let limits = BatchLimits::new(3, 8, 8, 8).unwrap();
+        for first in [None, Some(b"abc".as_slice())] {
+            let mut batch = AtomicBatch::new(limits);
+            batch.compare(Family::State, b"k", first).unwrap();
+            batch.compare_shared(Family::Auxiliary, b"k", None).unwrap();
+            batch.put(Family::State, b"k", b"v").unwrap();
+            batch.compare_shared(Family::State, b"k", first).unwrap();
+            assert_eq!(batch.comparisons.len(), 2);
+            batch.validate_for_commit(limits).unwrap();
+            assert_eq!(
+                batch.compare_shared(Family::State, b"k", Some(b"d")),
+                Err(BatchError::DuplicateCompare)
+            );
+            assert_eq!(
+                batch.validate_for_commit(limits),
+                Err(BatchError::Invalidated)
+            );
+        }
+    }
 
     #[test]
     fn compare_and_mutation_budget_fail_closed_after_builder_error() {

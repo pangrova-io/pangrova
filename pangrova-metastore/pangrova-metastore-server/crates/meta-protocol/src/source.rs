@@ -5,6 +5,8 @@ pub mod budget;
 pub mod catalog;
 pub mod file;
 pub mod input;
+pub mod lineage;
+pub mod materialization;
 pub mod policy;
 pub mod prepare;
 pub mod publication;

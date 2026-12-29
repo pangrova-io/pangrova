@@ -7,6 +7,7 @@ use meta_protocol::storage::PersistedLogId;
 
 mod catalog_mutation;
 mod file_registry;
+mod lineage;
 mod managed;
 mod quality;
 mod quality_result;
@@ -38,6 +39,7 @@ pub(super) struct Transition<'a> {
     pub(super) format_domain: SourceDomainBudget,
     pub(super) native_reserve: Option<(u64, u64)>,
     pub(super) catalog_watch: Option<(String, String, u64, [u8; 32])>,
+    pub(super) write_commit: Option<journal::write::WriteCommitPlan>,
     pub(super) proven_new: Option<bool>,
 }
 
@@ -135,6 +137,7 @@ impl Transition<'_> {
             SourceIntent::SqlSession(i) => self.sql_session(selected, i),
             SourceIntent::FreezeQuery(i) => self.freeze_query(selected, i),
             SourceIntent::QualityAudit(i) => self.quality_audit(selected, i),
+            SourceIntent::LineageDelivery(i) => self.lineage_delivery(selected, i),
             SourceIntent::QualityResult(i) => self.quality_result(selected, i),
             SourceIntent::Quality(i) => self.quality_mutation(selected, i),
             SourceIntent::Semantic(i) => self.semantic_mutation(selected, i),

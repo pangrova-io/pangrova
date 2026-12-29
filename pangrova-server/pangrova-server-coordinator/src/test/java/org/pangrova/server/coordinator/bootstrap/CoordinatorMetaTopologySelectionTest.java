@@ -63,13 +63,16 @@ final class CoordinatorMetaTopologySelectionTest {
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> factory.createSqlSessionStore(true))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("QueryJournal");
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> factory.configureTenantAdmission(null, null))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> factory.configureTenantAdmission(null))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
 
-        var configuredDatabase = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
-                config, null, null, null, new org.postgresql.ds.PGSimpleDataSource(), null, null,
-                Optional.empty(), Optional.of(metaRegistry), Optional.empty()));
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> configuredDatabase.createSqlSessionStore(true))
+        var missing = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
+                config, null, null, null, null, null, null));
+        org.assertj.core.api.Assertions.assertThatThrownBy(missing::createWorkerRegistry)
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("requires MetaServer");
+        org.assertj.core.api.Assertions.assertThatThrownBy(missing::tenantAdmission)
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> missing.createSqlSessionStore(true))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
                 QueryBootstrap.sessionMembership(null, new StubSqlSessionStore()))

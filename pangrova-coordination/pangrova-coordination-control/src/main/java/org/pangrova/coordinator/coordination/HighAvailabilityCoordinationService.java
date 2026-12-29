@@ -99,6 +99,8 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
     private volatile CoordinatorExecutionAuthority processAuthority;
     @javax.annotation.concurrent.GuardedBy("this")
     private boolean electionStarted;
+    @javax.annotation.concurrent.GuardedBy("this")
+    private boolean controlStopped;
 
     public HighAvailabilityCoordinationService(DistributedLease lease, ExecutionAnchorStore anchors) {
         this(lease, CoordinationConfig.defaults(), anchors);
@@ -220,6 +222,7 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
     }
 
     private synchronized LeaseBackedLeaderElection beginElection() {
+        if (controlStopped) return null;
         electionStarted = true;
         return leaseElection;
     }
@@ -409,22 +412,25 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
                 queryId, coordinatorId, requireLocalIncarnation());
     }
 
-    /**
-     * Checks whether any node currently holds an active (non-expired) leader lease.
-     * This does NOT check if the local node is the leader — use {@link #isLeader(String)} for that.
-     */
+    /** Checks for any live leader. Use {@link #isLeader(String)} to confirm local ownership. */
     public boolean hasActiveLeader() {
         return leaseElection != null && leaseElection.currentLeader().isPresent();
     }
 
     /** Confirms this process still holds its own registered term on the lease backend. */
     public boolean isLeader(String coordinatorId) {
+        return localLeaderEpoch(coordinatorId) > 0;
+    }
+
+    /** Returns the confirmed local control epoch or zero. A peer's term cannot authorize this writer. */
+    public long localLeaderEpoch(String coordinatorId) {
         var held = localLease.get();
         if (held == null || role.get() != CoordinatorRole.LEADER || !coordinatorId.equals(localNodeId.get())
-                || !registered(coordinatorId, held)) return false;
-        return leaseElection.currentLeaderEntry()
+                || !registered(coordinatorId, held)) return 0;
+        boolean current = leaseElection.currentLeaderEntry()
                 .filter(live -> live.holderId().equals(held.holderId()) && live.epoch() == held.epoch())
-                .isPresent() && localLease.get() == held;
+                .isPresent();
+        return current && localLease.get() == held && role.get() == CoordinatorRole.LEADER ? held.epoch() : 0;
     }
 
     /** Returns the logical coordinator name of the observed leader in this authority domain. */
@@ -440,19 +446,12 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
         return epoch.get();
     }
 
-    /**
-     * Returns the durable epoch of the active control leader, including when this
-     * node is a standby. Metadata commits use this term, not the locally cached one.
-     */
+    /** Returns the observed durable control epoch, including on a standby. */
     public long getActiveLeaderEpoch() {
         return leaseElection == null ? 0L : leaseElection.currentLeaderEntry().map(LeaseEntry::epoch).orElse(0L);
     }
 
-    /**
-     * Checks that this node's cached cluster term is still the active durable
-     * control term. This is used only at metadata commit boundaries; the query
-     * data plane must not synchronously consult the coordination backend.
-     */
+    /** Confirms the cached term against durable authority at a metadata commit boundary. */
     public boolean isCurrentControlTerm() {
         if (leaseElection == null) return false;
         Optional<LeaseEntry> active = leaseElection.currentLeaderEntry();
@@ -571,15 +570,32 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
     }
 
     private synchronized boolean beginStartup() {
+        if (controlStopped) throw new IllegalStateException("Coordinator control has already drained");
         return running.compareAndSet(false, true);
     }
 
     /**
-     * Starts the HA lifecycle for the given node. On startup, the node
-     * attempts to become leader. If successful, it starts periodic lease
-     * renewal. Otherwise, it enters standby mode and periodically checks
-     * for leader failure to attempt takeover.
+     * Stops singleton callbacks and relinquishes the registered process's grant
+     * before its external membership leaves Ready. Query anchors must stay bound
+     * until the execution owner confirms physical task drain and calls close.
      */
+    public void stopExternalControl() {
+        if (!externalMembership) throw new IllegalStateException("Control requires external membership");
+        if (leaseElection == null) return;
+        synchronized (this) {
+            controlStopped = true;
+            running.set(false);
+        }
+        var scheduler = electionScheduler;
+        if (scheduler != null) {
+            scheduler.cancelScheduledTask();
+            scheduler.shutdown();
+        }
+        String node = localNodeId.get();
+        if (node != null) stepDown(node);
+    }
+
+    /** Starts query ownership and, when selected, control election, renewal and standby detection. */
     public void start(String coordinatorId) {
         Objects.requireNonNull(coordinatorId, "coordinatorId must not be null");
         CoordinatorExecutionAuthority authority = processAuthority;
@@ -627,10 +643,7 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
         return new SchedulerCallback();
     }
 
-    /**
-     * Bridges {@link ElectionScheduler} timer callbacks onto this service's
-     * lease, registry and ownership state.
-     */
+    /** Binds election callbacks to the local process. */
     private final class SchedulerCallback implements ElectionScheduler.Callback {
 
         @Override
@@ -731,9 +744,7 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
         if (callback != null) callback.run();
     }
 
-    /**
-     * Refreshes the coordinator registry heartbeat timestamp.
-     */
+    /** Updates the heartbeat only for locally managed registration. */
     private void refreshRegistryHeartbeat(String coordinatorId) {
         if (registryClient != null && !registryClient.registry().heartbeat(coordinatorId, requireLocalIncarnation())) {
             throw new IllegalStateException("Coordinator registration lost before heartbeat");
@@ -767,11 +778,7 @@ public class HighAvailabilityCoordinationService implements LocalExecutionOwners
         }
     }
 
-    /**
-     * Synchronizes the local epoch counter from the distributed lease backend.
-     * Ensures the local epoch is at least as high as the persisted epoch,
-     * preventing stale-epoch operations after failover.
-     */
+    /** Advance local epoch to at least the durable value before election. */
     private void syncEpochFromLease() {
         leaseElection.currentLeaderEntry().ifPresent(entry -> {
             long persistedEpoch = entry.epoch();

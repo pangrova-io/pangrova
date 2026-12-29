@@ -190,7 +190,7 @@ public final class LiveMaintenanceLeader implements ClientInterceptor {
         System.out.println("PASS independent control and maintenance terms, lost reply and stale process rejection");
     }
 
-    private static String process(CoordinatorMembershipSession session) {
+    static String process(CoordinatorMembershipSession session) {
         var id = session.expectedPrivatePeerFence().getIdentity();
         return new org.pangrova.execution.api.ownership.ExecutionProcess(
                 id.getCoordinatorId(), id.getIncarnation()).leaseHolderId();

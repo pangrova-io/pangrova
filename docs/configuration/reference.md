@@ -102,9 +102,6 @@ Coordinator:
 
 | Property | Default | Description |
 |----------|---------|-------------|
-| `pangrova.coordination.lease.backend` | `jdbc` | Lease backend: `jdbc` / `zookeeper` |
-| `pangrova.coordination.lease.zookeeper.connectString` | — | ZK ensemble (zookeeper backend) |
-| `pangrova.coordination.lease.zookeeper.basePath` | `/pangrova/leases` | ZK lease parent znode |
 | `pangrova.http.max-requests-per-minute` | `100` | HTTP request rate limit |
 | `pangrova.index.basePath` | — | Legacy process-level fallback for `indexing.base-path`; prefer YAML/`PANGROVA_INDEX_BASE_PATH` |
 

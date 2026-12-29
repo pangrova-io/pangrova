@@ -421,7 +421,7 @@ impl RunningGroup {
     pub async fn read_catalog_acl(
         &self,
         route: meta_protocol::command::MetaScopeRoute,
-        tenant: String,
+        tenant: Option<String>,
         principal: String,
         check: Option<meta_state_machine::source::CatalogAclCheck>,
         expected_authorization_revision: Option<u64>,
@@ -575,6 +575,28 @@ impl RunningGroup {
         ReadFailure,
     > {
         authority::read_quality_result(&self.raft, route, query, certificate, deadline, clock).await
+    }
+
+    pub async fn read_materialization_publications(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::source::materialization::PublicationQuery,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::source::materialization::PublicationRead>,
+        ReadFailure,
+    > {
+        authority::read_materialization_publications(
+            &self.raft,
+            route,
+            query,
+            certificate,
+            deadline,
+            clock,
+        )
+        .await
     }
 
     pub async fn read_semantic_view(

@@ -133,6 +133,7 @@ public class QueryStateMachine {
     private volatile Runnable admissionRelease;
     @GuardedBy("this")
     private boolean admissionHealthProbe;
+    private volatile boolean lineageStartCommitted;
     private final AtomicReference<org.pangrova.query.api.lineage.QueryLineageFact> lineageStart =
             new AtomicReference<>();
     private final AtomicReference<org.pangrova.query.api.lineage.QueryLineageFact> lineageTerminal =
@@ -192,6 +193,17 @@ public class QueryStateMachine {
 
     /** Returns the frozen submission fact, or null before the submission owner creates it. */
     public org.pangrova.query.api.lineage.QueryLineageFact lineageStart() { return lineageStart.get(); }
+
+    /** A failed or uncertain append leaves the same frozen START for terminal cleanup.
+     * The outbox enforces idempotence across concurrent submission and cancellation. */
+    public void commitLineageStart(
+            java.util.function.Consumer<org.pangrova.query.api.lineage.QueryLineageFact> append) {
+        if (lineageStartCommitted) return;
+        var start = lineageStart();
+        if (start == null) throw new IllegalStateException("Query has no frozen START lineage fact");
+        append.accept(start);
+        lineageStartCommitted = true;
+    }
 
     /** The frozen terminal fact contains the actual source revisions observed at dispatch. */
     public java.util.Optional<org.pangrova.query.api.lineage.QueryLineageFact> terminalLineage() {

@@ -37,13 +37,12 @@ class WorkerMetaAdmissionFenceTest {
             var refs = new WorkerComponentRefs();
             var membership = new MetaAuthorityStub();
             refs.setMetaMembership(membership);
-            refs.setTaskAdmissionAuthority(membership);
             refs.setTaskManager(tasks);
             refs.setNativeCapabilityInventory(CapabilityInventoryCodec.encode(
                     ActualNativeCatalogue.inventory()));
             var config = configWithCoordinatorUrl("http://coordinator.invalid:8080");
 
-            WorkerTaskBootstrap.configureAdmissionFence(config, refs, tasks);
+            WorkerTaskBootstrap.configureAdmissionFence(refs, tasks);
 
             assertThat(tasks.metaTaskAdmissionConfigured()).isTrue();
             assertThatThrownBy(() -> tasks.verifyControlEpochForAdmission(1L))
@@ -52,24 +51,22 @@ class WorkerMetaAdmissionFenceTest {
                     .isEqualTo(ControlEpochFenceReason.CONTROL_PLANE_NOT_READY);
             WorkerHeartbeatBootstrap.register(config, refs);
             assertThat(membership.events).containsExactly("register");
-            assertThat(refs.registrationClient()).isNull();
-            assertThat(refs.taskAdmissionAuthority()).isSameAs(membership);
+            assertThat(refs.requireMetaMembership()).isSameAs(membership);
         }
     }
 
     @Test
-    void legacyCoordinatorModeStillRequiresTheControlEpochHandshake() {
+    void missingMetaMembershipRejectsAdmissionRegistrationAndRenewal() {
         try (var tasks = TaskManager.forHttpWiringOnly()) {
             var refs = new WorkerComponentRefs();
-            WorkerTaskBootstrap.configureAdmissionFence(
-                    configWithCoordinatorUrl("http://coordinator.invalid:8080"), refs, tasks);
-            assertThat(tasks.metaTaskAdmissionConfigured()).isFalse();
-            assertThatThrownBy(() -> tasks.verifyControlEpochForAdmission(1L))
-                    .isInstanceOf(ControlEpochFenceException.class)
-                    .extracting(error -> ((ControlEpochFenceException) error).reason())
-                    .isEqualTo(ControlEpochFenceReason.CONTROL_PLANE_NOT_READY);
-            tasks.observeControlEpoch(1L);
-            tasks.verifyControlEpochForAdmission(1L);
+            var config = WorkerBootstrapConfig.withDefaults("missing-meta");
+            assertThatThrownBy(() -> WorkerTaskBootstrap.configureAdmissionFence(refs, tasks))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("MetaServer membership");
+            assertThatThrownBy(() -> WorkerHeartbeatBootstrap.register(config, refs))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("MetaServer membership");
+            assertThatThrownBy(() -> WorkerHeartbeatBootstrap.startHeartbeat(config, refs))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("MetaServer membership");
+            assertThat(refs.softTelemetryExecutor()).isNull();
         }
     }
 

@@ -97,11 +97,6 @@ public final class TaskStatusReceiver {
         writes.setWriteQualityGate(gate == null ? null : (parent, input) -> gate.apply(parent));
     }
 
-    /** Supplies the rows proved by the same elected attempt and immutable pre-commit intent. */
-    public void setManagedWriteQualityGate(ManagedWriteQualityGate gate) {
-        writes.setManagedWriteQualityGate(gate);
-    }
-
     public void setWriteQualityGateWithInput(
             BiFunction<ExecutionAnchor, Supplier<List<TypedRow>>, WriteQualityGate> gate) {
         writes.setWriteQualityGate(gate);

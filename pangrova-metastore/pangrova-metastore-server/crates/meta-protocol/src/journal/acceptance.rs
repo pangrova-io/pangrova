@@ -3,6 +3,9 @@
 //! exact immutable objects. These values never mint original provider VERIFY,
 //! initial accepted event, current execution ownership or terminal evidence.
 mod closure;
+mod custody;
+pub use custody::{QueryWriteDraft, WriteCustody, WriteFrame, WriteReferences};
+mod write;
 use crate::{
     command::{framed, read_frame, InstantValue, MetaScopeRoute},
     index::Hash,
@@ -19,6 +22,7 @@ use crate::{
 };
 pub use closure::ScheduledQualityClosure;
 use sha2::{Digest, Sha256};
+pub use write::{JournalWriteCommit, VerifiedWriteCommit};
 
 pub const FEATURE_QUERY_JOURNAL: u64 = 1024;
 pub const MAX_ACCEPTANCE_RECORD_BYTES: usize = 16 * 1024;
@@ -71,6 +75,12 @@ pub fn query_acceptance_key(g: u64, query: &str) -> Result<Vec<u8>, CodecError> 
     }
     key(g, ACCEPTANCE_TAG, &[query.as_bytes()])
 }
+/// Principal reverse index in original key digest order. Each primary still needs a tenant check.
+pub fn query_idempotency_prefix(g: u64, principal: &str) -> Result<Vec<u8>, CodecError> {
+    text(&mut Vec::new(), principal)?;
+    key(g, IDEMPOTENCY_TAG, &[principal.as_bytes()])
+}
+
 pub fn query_idempotency_key(
     g: u64,
     principal: &str,
@@ -951,6 +961,8 @@ pub enum QueryJournalRecord {
     Accepted {
         value: QueryJournalAcceptance,
         accepted_transfer: CommittedJournalTransfer,
+        write_commit: Option<Box<JournalWriteCommit>>,
+        custody: WriteCustody,
         terminal_proof: Option<CommittedJournalTransfer>,
         terminal_transfer: Option<PendingJournalTerminal>,
     },
@@ -995,6 +1007,10 @@ impl QueryJournalRecord {
         max: u64,
     ) -> Result<([u8; 16], Hash), CodecError> {
         match self {
+            Self::Accepted { .. } if !terminal => {
+                let draft = &self.pending_write().ok_or(CodecError::Inconsistent)?.draft;
+                Ok((draft.event_id, draft.commitment(max)?))
+            }
             Self::Pending(v) | Self::Closed { original: v, .. } if !terminal => {
                 Ok((v.draft.event_id, v.draft.commitment(max)?))
             }
@@ -1018,6 +1034,11 @@ impl QueryJournalRecord {
         }
         match self {
             Self::Pending(v) => 5 + remaining(&v.transfer.phase),
+            Self::Accepted { custody, .. } if custody.current().is_some() => {
+                5 + custody
+                    .current()
+                    .map_or(0, |step| remaining(&step.transfer.phase))
+            }
             Self::Closed { .. } => 0,
             Self::Accepted {
                 value,
@@ -1052,6 +1073,15 @@ impl QueryJournalRecord {
     ) -> Result<JournalSelectedTransfer, CodecError> {
         use crate::journal::command::QueryJournalIntent;
         let (intent, target, transfer, original_event_acceptance_sha256) = match self {
+            Self::Accepted { .. } if !terminal => {
+                let step = self.pending_write().ok_or(CodecError::Inconsistent)?;
+                (
+                    QueryJournalIntent::ReserveWrite(step.draft.clone()),
+                    &step.draft.target,
+                    &step.transfer,
+                    step.draft.acceptance_sha256,
+                )
+            }
             Self::Pending(v) | Self::Closed { original: v, .. } if !terminal => (
                 QueryJournalIntent::Reserve(v.draft.clone()),
                 &v.draft.target,
@@ -1107,6 +1137,15 @@ impl QueryJournalRecord {
     }
     /// No future-leader phase witness in an earlier selected physical preimage.
     pub fn require_at(&self, applied: PersistedLogId) -> Result<(), CodecError> {
+        if self
+            .write_commit()
+            .is_some_and(|write| !write.committed_at.at_or_before(applied))
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        if let Self::Accepted { custody, .. } = self {
+            custody.require_at(applied)?;
+        }
         match self {
             Self::Closed { original, proof } => {
                 if !proof.applied.at_or_before(applied) {
@@ -1191,6 +1230,8 @@ impl QueryJournalRecord {
             Self::Accepted {
                 value,
                 accepted_transfer,
+                write_commit,
+                custody,
                 terminal_proof,
                 terminal_transfer,
             } => {
@@ -1203,7 +1244,11 @@ impl QueryJournalRecord {
                     &draft.target,
                     max,
                 )?;
-                p.push(2);
+                let has_write = !custody.frames().is_empty();
+                if !has_write && write_commit.is_some() {
+                    return Err(CodecError::Inconsistent);
+                }
+                p.push(if has_write { 4 } else { 2 });
                 value.append(&mut p, max)?;
                 accepted_transfer.append(&mut p)?;
                 if accepted_transfer.committed_at.index > revision {
@@ -1260,6 +1305,41 @@ impl QueryJournalRecord {
                         t.transfer.append(&mut p, &t.draft.target, max)?;
                     }
                 }
+                if has_write {
+                    let terminal = terminal_transfer
+                        .as_ref()
+                        .map(|t| (t.draft.event_id, t.draft.state))
+                        .or_else(|| value.terminal.as_ref().map(|t| (t.event_id, t.state)));
+                    if terminal.is_some_and(|(event, state)| {
+                        write_commit.is_none()
+                            || state != TerminalQueryState::Finished
+                            || custody.frames().iter().any(|v| v.draft.event_id == event)
+                    }) {
+                        return Err(CodecError::Inconsistent);
+                    }
+                    custody.append(
+                        &mut p,
+                        max,
+                        value,
+                        accepted_transfer.committed_at,
+                        revision,
+                        write_commit.as_deref(),
+                    )?;
+                    p.push(u8::from(write_commit.is_some()));
+                }
+                if let Some(write) = write_commit {
+                    let terminal = terminal_proof
+                        .as_ref()
+                        .map(|v| v.reserved_at)
+                        .or_else(|| terminal_transfer.as_ref().map(|v| v.transfer.reserved_at));
+                    write.append(
+                        &mut p,
+                        value,
+                        accepted_transfer.committed_at,
+                        terminal,
+                        revision,
+                    )?;
+                }
             }
         }
         storage::encode(
@@ -1296,7 +1376,7 @@ impl QueryJournalRecord {
                     proof,
                 }
             }
-            2 => {
+            tag @ (2 | 4) => {
                 let value = QueryJournalAcceptance::read(&mut c, max)?;
                 let accepted_transfer = CommittedJournalTransfer::read(&mut c)?;
                 let terminal_proof = if value.terminal.is_some() {
@@ -1316,6 +1396,16 @@ impl QueryJournalRecord {
                 Self::Accepted {
                     value,
                     accepted_transfer,
+                    custody: if tag == 4 {
+                        WriteCustody::read(&mut c, max)?
+                    } else {
+                        WriteCustody::default()
+                    },
+                    write_commit: if tag == 4 && flag(&mut c)? {
+                        Some(Box::new(JournalWriteCommit::read(&mut c)?))
+                    } else {
+                        None
+                    },
                     terminal_proof,
                     terminal_transfer,
                 }
@@ -1356,12 +1446,24 @@ impl QueryJournalRecord {
         let Self::Accepted {
             value,
             accepted_transfer,
+            write_commit,
+            custody,
             terminal_proof,
             terminal_transfer: None,
         } = self
         else {
             return Err(CodecError::Inconsistent);
         };
+        if !custody.frames().is_empty()
+            && (write_commit.is_none()
+                || draft.state != TerminalQueryState::Finished
+                || custody
+                    .frames()
+                    .iter()
+                    .any(|v| v.draft.event_id == draft.event_id))
+        {
+            return Err(CodecError::Inconsistent);
+        }
         draft.require_current(value, policy, current, route, clock)?;
         if accepted_transfer.committed_at.index >= reserved_at.index
             || !accepted_transfer.committed_at.at_or_before(reserved_at)
@@ -1371,6 +1473,8 @@ impl QueryJournalRecord {
         Ok(Self::Accepted {
             value: value.clone(),
             accepted_transfer: accepted_transfer.clone(),
+            write_commit: write_commit.clone(),
+            custody: custody.clone(),
             terminal_proof: terminal_proof.clone(),
             terminal_transfer: Some(PendingJournalTerminal {
                 draft,
@@ -1389,6 +1493,14 @@ impl QueryJournalRecord {
         ) -> Result<JournalTransfer, CodecError>,
     ) -> Result<Self, CodecError> {
         match self {
+            Self::Accepted { .. } if !terminal => self.change_write(|step| {
+                step.transfer = change(
+                    &step.transfer,
+                    step.draft.commitment(max)?,
+                    &step.draft.target,
+                )?;
+                Ok(())
+            }),
             Self::Pending(v) if !terminal => Ok(Self::Pending(PendingJournalAcceptance {
                 draft: v.draft.clone(),
                 transfer: change(&v.transfer, v.draft.commitment(max)?, &v.draft.target)?,
@@ -1396,11 +1508,15 @@ impl QueryJournalRecord {
             Self::Accepted {
                 value,
                 accepted_transfer,
+                write_commit,
+                custody,
                 terminal_proof,
                 terminal_transfer: Some(t),
             } if terminal => Ok(Self::Accepted {
                 value: value.clone(),
                 accepted_transfer: accepted_transfer.clone(),
+                write_commit: write_commit.clone(),
+                custody: custody.clone(),
                 terminal_proof: terminal_proof.clone(),
                 terminal_transfer: Some(PendingJournalTerminal {
                     draft: t.draft.clone(),
@@ -1420,6 +1536,13 @@ impl QueryJournalRecord {
         clock: InstantValue,
     ) -> Result<(), CodecError> {
         match self {
+            Self::Accepted { value, .. } if !terminal => {
+                self.require_original_admission(admission.ok_or(CodecError::Inconsistent)?)?;
+                self.pending_write()
+                    .ok_or(CodecError::Inconsistent)?
+                    .draft
+                    .require_current(value, policy, current, route, clock)
+            }
             Self::Pending(v) if !terminal => v.draft.require_current(
                 policy,
                 admission.ok_or(CodecError::Inconsistent)?,
@@ -1532,6 +1655,20 @@ impl QueryJournalRecord {
         clock: InstantValue,
         applied: PersistedLogId,
     ) -> Result<Self, CodecError> {
+        if self.pending_write().is_some() {
+            self.require_live_transfer(false, policy, Some(admission), current, route, clock)?;
+            return self.change_write(|step| {
+                policy.require_revision(
+                    &step.draft.owner.execution_id,
+                    step.draft.event_id,
+                    &step.draft.target,
+                    &step.transfer.verified()?,
+                )?;
+                step.transfer.committed(applied)?;
+                step.committed_at = Some(applied);
+                Ok(())
+            });
+        }
         let Self::Pending(v) = self else {
             return Err(CodecError::Inconsistent);
         };
@@ -1547,6 +1684,8 @@ impl QueryJournalRecord {
         Ok(Self::Accepted {
             value: v.draft.accepted(exact, policy.maximum_event_bytes)?,
             accepted_transfer: v.transfer.committed(applied)?,
+            write_commit: None,
+            custody: WriteCustody::default(),
             terminal_proof: None,
             terminal_transfer: None,
         })
@@ -1562,6 +1701,8 @@ impl QueryJournalRecord {
         let Self::Accepted {
             value,
             accepted_transfer,
+            write_commit,
+            custody,
             terminal_proof: None,
             terminal_transfer: Some(t),
         } = self
@@ -1588,6 +1729,8 @@ impl QueryJournalRecord {
         Ok(Self::Accepted {
             value: next,
             accepted_transfer: accepted_transfer.clone(),
+            write_commit: write_commit.clone(),
+            custody: custody.clone(),
             terminal_proof: Some(t.transfer.committed(applied)?),
             terminal_transfer: None,
         })
@@ -2068,6 +2211,8 @@ fn fixture_committed_record(
     Ok(QueryJournalRecord::Accepted {
         value: value.clone(),
         accepted_transfer,
+        write_commit: None,
+        custody: WriteCustody::default(),
         terminal_proof,
         terminal_transfer: None,
     })
@@ -2082,7 +2227,7 @@ mod tests {
             nano: 0,
         }
     }
-    fn fixture() -> (
+    pub(super) fn fixture() -> (
         QueryJournalAcceptance,
         OriginalQueryAdmission,
         MetaScopeRoute,
@@ -2190,7 +2335,7 @@ mod tests {
         })
     }
 
-    fn ordinary() -> (QueryJournalAcceptance, OriginalQueryAdmission) {
+    pub(super) fn ordinary() -> (QueryJournalAcceptance, OriginalQueryAdmission) {
         let (mut value, mut admission, _, _) = fixture();
         admission.origin = QueryOrigin::Ordinary;
         admission.scoped_request_fingerprint = admission

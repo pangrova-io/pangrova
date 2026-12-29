@@ -505,7 +505,6 @@ artifacts:
       - org.pangrova.common.enums
       - org.pangrova.common.exception
       - org.pangrova.common.file
-      - org.pangrova.common.http
       - org.pangrova.common.json
       - org.pangrova.common.lifecycle
       - org.pangrova.common.maintenance.constants
@@ -1241,26 +1240,6 @@ artifacts:
       - org.pangrova.coordinator.worker
     providers:
       {}
-  pangrova-coordination-zookeeper:
-    path: pangrova-coordination/pangrova-coordination-zookeeper
-    mainPackages:
-      - org.pangrova.coordination.zookeeper
-    pomDependencies:
-      pangrova-common: compile
-      pangrova-coordination-api: compile
-      pangrova-metastore-coordination-api: compile
-    imports:
-      main:
-        - pangrova-common
-        - pangrova-coordination-api
-        - pangrova-metastore-coordination-api
-      test:
-        - pangrova-coordination-api
-        - pangrova-metastore-coordination-api
-    exportedPackages: []
-    providers:
-      "org.pangrova.persistence.coordination.api.provider.CoordinationProviderFactory":
-        - org.pangrova.coordination.zookeeper.ZooKeeperCoordinationProviderFactory
   pangrova-execution-api:
     path: pangrova-execution/pangrova-execution-api
     mainPackages:
@@ -2468,7 +2447,6 @@ artifacts:
       - org.pangrova.persistence.coordination.api.exception
       - org.pangrova.persistence.coordination.api.lease
       - org.pangrova.persistence.coordination.api.membership
-      - org.pangrova.persistence.coordination.api.provider
     pomDependencies:
       pangrova-common: compile
       pangrova-coordination-api: compile
@@ -2484,7 +2462,6 @@ artifacts:
       - org.pangrova.persistence.coordination.api.exception
       - org.pangrova.persistence.coordination.api.lease
       - org.pangrova.persistence.coordination.api.membership
-      - org.pangrova.persistence.coordination.api.provider
     providers:
       {}
   pangrova-metastore-coordination-memory:
@@ -2515,7 +2492,6 @@ artifacts:
     mainPackages:
       - org.pangrova.persistence.coordination.postgresql.lease
       - org.pangrova.persistence.coordination.postgresql.membership
-      - org.pangrova.persistence.coordination.postgresql.provider
     pomDependencies:
       pangrova-common: compile
       pangrova-coordination-api: compile
@@ -2538,8 +2514,7 @@ artifacts:
       - org.pangrova.persistence.coordination.postgresql.lease
       - org.pangrova.persistence.coordination.postgresql.membership
     providers:
-      "org.pangrova.persistence.coordination.api.provider.CoordinationProviderFactory":
-        - org.pangrova.persistence.coordination.postgresql.provider.JdbcCoordinationProviderFactory
+      {}
   pangrova-metastore-file-api:
     path: pangrova-metastore/pangrova-metastore-file-api
     mainPackages:
@@ -4362,7 +4337,6 @@ artifacts:
       pangrova-connector-runtime: compile
       pangrova-coordination-api: compile
       pangrova-coordination-control: compile
-      pangrova-coordination-zookeeper: runtime
       pangrova-execution-api: compile
       pangrova-execution-context: compile
       pangrova-file: compile
@@ -4389,13 +4363,13 @@ artifacts:
       pangrova-metastore-catalog-postgresql: compile
       pangrova-metastore-client: compile
       pangrova-metastore-coordination-api: compile
-      pangrova-metastore-coordination-memory: compile
-      pangrova-metastore-coordination-postgresql: compile
+      pangrova-metastore-coordination-memory: test
+      pangrova-metastore-coordination-postgresql: test
       pangrova-metastore-file-api: compile
       pangrova-metastore-file-postgresql: compile
       pangrova-metastore-generation-api: compile
       pangrova-metastore-generation-postgresql: compile
-      pangrova-metastore-governance-postgresql: compile
+      pangrova-metastore-governance-postgresql: test
       pangrova-metastore-indexing-api: compile
       pangrova-metastore-indexing-postgresql: compile
       pangrova-metastore-jdbc-api: compile
@@ -4478,12 +4452,9 @@ artifacts:
         - pangrova-metastore-catalog-postgresql
         - pangrova-metastore-client
         - pangrova-metastore-coordination-api
-        - pangrova-metastore-coordination-memory
-        - pangrova-metastore-coordination-postgresql
         - pangrova-metastore-file-api
         - pangrova-metastore-file-postgresql
         - pangrova-metastore-generation-api
-        - pangrova-metastore-governance-postgresql
         - pangrova-metastore-indexing-api
         - pangrova-metastore-indexing-postgresql
         - pangrova-metastore-jdbc-api
@@ -4919,7 +4890,6 @@ artifacts:
       pangrova-common: compile
       pangrova-config: compile
       pangrova-coordination-control: compile
-      pangrova-coordination-zookeeper: compile
       pangrova-server-bootstrap: compile
       pangrova-server-coordinator: compile
       pangrova-server-worker: compile
@@ -5550,7 +5520,6 @@ artifacts:
       - org.pangrova.worker.bootstrap.membership
       - org.pangrova.worker.bootstrap.ownership
       - org.pangrova.worker.bootstrap.phase
-      - org.pangrova.worker.bootstrap.registration
       - org.pangrova.worker.buffer
       - org.pangrova.worker.cache
       - org.pangrova.worker.catalog
@@ -5681,7 +5650,6 @@ artifacts:
       - org.pangrova.worker.bootstrap.membership
       - org.pangrova.worker.bootstrap.ownership
       - org.pangrova.worker.bootstrap.phase
-      - org.pangrova.worker.bootstrap.registration
       - org.pangrova.worker.catalog
       - org.pangrova.worker.connector.session
       - org.pangrova.worker.copy

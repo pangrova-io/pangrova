@@ -32,10 +32,6 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-coordination-zookeeper</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-server-worker</artifactId>
         </dependency>
         <dependency>

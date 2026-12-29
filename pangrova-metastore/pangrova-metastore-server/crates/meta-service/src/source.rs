@@ -9,6 +9,7 @@ mod codec;
 mod command;
 mod file;
 mod iceberg_input;
+mod materialization;
 mod quality;
 mod semantic;
 mod session;
@@ -157,6 +158,13 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
     ) -> Result<Response<wire::ReadQualityResultResponse>, Status> {
         let (certificate, _permit) = self.admit(&request)?;
         quality::result::read(self, certificate, request.into_inner()).await
+    }
+    async fn read_materialization_publications(
+        &self,
+        request: Request<wire::ReadMaterializationPublicationsRequest>,
+    ) -> Result<Response<wire::ReadMaterializationPublicationsResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        materialization::read(self, certificate, request.into_inner()).await
     }
     async fn read_semantic_view(
         &self,

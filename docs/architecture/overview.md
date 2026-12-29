@@ -67,7 +67,7 @@ through real Kafka and Paimon, including Worker loss after staging and
 Coordinator restart after a snapshot is published. Other failure windows and
 connectors remain subject to release acceptance.
 
-Coordinator leases use JDBC by default; ZooKeeper is an optional backend.
+Coordinators require MetaServer for membership and maintenance terms.
 Durable metadata/journal storage and external catalogs remain availability
 dependencies. Redis, automatic Worker scaling, additional connectors, and a
 particular deployment topology are not prerequisites implied by this diagram.
@@ -132,7 +132,7 @@ unlimited scaling nor automatic transparent result recovery is established here.
 | Communication path | Protocol / representation | Purpose |
 |---|---|---|
 | Client → Coordinator | HTTP REST | Submission, status, cancellation, endpoint discovery |
-| Coordinator ↔ Worker | HTTP REST | Task control, registration, heartbeats, reports |
+| Coordinator ↔ Worker | HTTP REST | Task control and status reports |
 | Worker ↔ Worker | Arrow Flight | Data exchange; Native shuffle implementation |
 | Output Worker → Client | Arrow Flight | Query results |
 | Worker Java ↔ Native | Canonical v2 Protobuf; Arrow interoperability where applicable | Task bindings, lifecycle/status/reporting, typed data boundaries |

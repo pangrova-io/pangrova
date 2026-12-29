@@ -60,14 +60,12 @@ matches from other users of the same dataset.
 
 #### Internal control-plane endpoints
 
-Worker and CDC registrations and heartbeats belong to cluster components, not
-applications. See the [distributed architecture](../../architecture/distributed.md)
-for component ownership.
+Worker membership is managed over authenticated MetaServer RPCs.
+The [distributed architecture](../../architecture/distributed.md) describes
+registration and renewal. The following HTTP routes belong to CDC consumers.
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `POST` | `/v1/workers/register` | Worker registration |
-| `POST` | `/v1/worker/heartbeat` | Worker heartbeat |
 | `POST` | `/v1/streaming/cdc/register` | CDC consumer registration |
 | `POST` | `/v1/streaming/cdc/heartbeat` | CDC consumer heartbeat |
 

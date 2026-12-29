@@ -116,14 +116,10 @@ class WorkerSoftTelemetrySenderTest {
             var membership = new RecordingMembership();
             membership.ready = readyLease();
             refs.setMetaMembership(membership);
-            refs.setTaskAdmissionAuthority(membership);
             var config = config("sender-bootstrap", 10);
             WorkerHeartbeatBootstrap.startHeartbeat(config, refs);
             try {
                 assertThat(membership.renewalStarted).isTrue();
-                assertThat(refs.heartbeatSender()).isNull();
-                assertThat(refs.heartbeatExecutor()).isNull();
-                assertThat(refs.registrationClient()).isNull();
                 assertThat(refs.softTelemetrySender()).isNotNull();
                 assertThat(refs.softTelemetryExecutor()).isNotNull();
                 await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->

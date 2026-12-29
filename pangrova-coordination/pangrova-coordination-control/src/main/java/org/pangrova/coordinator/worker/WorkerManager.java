@@ -576,11 +576,6 @@ public final class WorkerManager {
         return registry.expireStale(threshold);
     }
 
-    /** Whether this Coordinator accepts HTTP Worker registration and heartbeat writes. */
-    public boolean acceptsHttpRegistration() {
-        return !(registry instanceof ExternalWorkerRegistry);
-    }
-
     /** Whether the matching installed Workers require single-incarnation, disk-backed placement. */
     public boolean requiresLocalShuffle() {
         return shuffleDeployment != null && "LOCAL".equals(shuffleDeployment.mode());

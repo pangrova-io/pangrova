@@ -37,6 +37,11 @@ DROP DATA QUALITY RULE positive ON lake.sales.orders;
 ```
 
 The dedicated QUERY host uses Meta for definitions and measurements.
+At publication the host checks the original accepted query and authenticated
+subject, then verifies active membership at the selected authorization
+revision within the remaining publication deadline. A measurement can
+outlive its initial membership read. Changed authorization or a lost
+identity blocks publication without rerunning the measurement.
 It rejects scheduled definitions and does not enforce candidate writes.
 A manual read requires a signed, authorized snapshot, a Ready Worker
 with the Native runtime, and the versioned frame route described in

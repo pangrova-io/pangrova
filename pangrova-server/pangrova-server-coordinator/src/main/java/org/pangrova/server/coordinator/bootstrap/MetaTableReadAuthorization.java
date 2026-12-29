@@ -4,6 +4,7 @@ import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
+import org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy;
 import org.pangrova.metastore.client.IcebergInputReader;
 import org.pangrova.metastore.client.IcebergInputReader.Column;
 import org.pangrova.metastore.client.IcebergInputReader.Input;
@@ -101,7 +102,13 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         Optional<String> mask(String name) {
             var column = columns.get(name);
             if (column == null) throw denied();
-            return column.mask();
+            var pii = column.tags().get("pii_type");
+            if (pii == null) return column.mask();
+            var derived = TagBasedSecurityPolicy.piiTypeToMaskExpression(pii);
+            if (derived == null || column.mask().isPresent() && !column.mask().get().equals(derived)) {
+                throw denied();
+            }
+            return Optional.of(derived);
         }
     }
 

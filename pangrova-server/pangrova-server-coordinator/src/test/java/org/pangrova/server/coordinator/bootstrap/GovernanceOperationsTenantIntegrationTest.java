@@ -149,9 +149,7 @@ class GovernanceOperationsTenantIntegrationTest extends org.pangrova.server.coor
     @Test
     void governanceWiredInModuleIntegrationBootstrap() throws Exception {
         try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            var source = org.pangrova.coordinator.testinfra.SharedPostgresContainer
-                    .migratedDataSource("governance_wiring");
-            wiring.startGovernance(buildAllModulesEnabled(), source, GovernanceBootstrapTestAuthority.bind(wiring, source));
+            wiring.startGovernance(buildAllModulesEnabled(), () -> LineageBackendConfiguration.createEmitter(null));
 
             assertThat(wiring.getLineageEmitter()).isNotNull();
         }

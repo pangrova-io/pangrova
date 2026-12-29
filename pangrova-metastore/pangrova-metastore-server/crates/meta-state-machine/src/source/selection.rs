@@ -1,6 +1,7 @@
 //! Bounded reads at one pinned generation. All consumed preimages enter the same batch.
 use super::*;
 
+mod materialization;
 mod policy;
 mod quality;
 mod semantic;

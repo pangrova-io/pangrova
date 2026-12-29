@@ -5,136 +5,49 @@ import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import java.util.List;
 import java.util.concurrent.ScheduledExecutorService;
 
-import org.pangrova.common.concurrency.BackoffStrategy;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
-import org.pangrova.common.concurrency.ThreadSleeper;
-import org.pangrova.common.exception.BootstrapFailedException;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
-import org.pangrova.worker.bootstrap.registration.WorkerRegistrationClient;
 import org.pangrova.worker.bootstrap.lifecycle.WorkerShutdownSequence;
-import org.pangrova.worker.heartbeat.HeartbeatConfig;
 import org.pangrova.protocol.rest.worker.HeartbeatRequest;
 import org.pangrova.protocol.rest.worker.TenantUsageSnapshot;
-import org.pangrova.worker.heartbeat.HeartbeatSender;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/**
- * Manages Worker heartbeat lifecycle: periodic heartbeat sending,
- * Coordinator registration, and deregistration.
- */
+/** Owns Worker registration, hard renewal and advisory telemetry through MetaServer. */
 public final class WorkerHeartbeatBootstrap {
 
     private static final Logger LOG = LoggerFactory.getLogger(WorkerHeartbeatBootstrap.class);
 
     private WorkerHeartbeatBootstrap() {}
 
-    /**
-     * Starts periodic heartbeat sending to the Coordinator.
-     */
+    /** Renew hard membership independently of advisory resource samples. */
     public static void startHeartbeat(WorkerBootstrapConfig config, WorkerComponentRefs refs) {
-        var meta = refs.metaMembership();
-        if (meta != null) {
-            meta.startRenewal(() -> {
-                if (refs.taskManager() != null) {
-                    refs.taskManager().fenceAdmission();
-                }
-            });
-            ScheduledExecutorService telemetryExecutor =
-                    ManagedExecutorFactory.newSingleThreadScheduledExecutor("worker-soft-telemetry");
-            try {
-                var sender = new WorkerSoftTelemetrySender(config, refs, meta, telemetryExecutor);
-                sender.start();
-                refs.setSoftTelemetryExecutor(telemetryExecutor);
-                refs.setSoftTelemetrySender(sender);
-            } catch (RuntimeException failure) {
-                telemetryExecutor.shutdownNow();
-                throw failure;
-            }
-            LOG.info("event=phase_started phase=heartbeat authority=MetaServer softTelemetry=true workerId={}",
-                    config.workerId());
-            return;
-        }
-        String coordinatorUrl = config.coordinatorUrl();
-        if (coordinatorUrl == null || coordinatorUrl.isBlank()) {
-            LOG.info("event=phase_skipped phase=heartbeat reason=no_coordinator_url");
-            return;
-        }
-        ScheduledExecutorService executor = ManagedExecutorFactory.newSingleThreadScheduledExecutor(
-                "worker-heartbeat");
-        refs.setHeartbeatExecutor(executor);
-        HeartbeatSender sender = createHeartbeatSender(config, refs, executor);
-        sender.start();
-        refs.setHeartbeatSender(sender);
-        LOG.info("event=phase_started phase=heartbeat workerId={}", config.workerId());
-    }
-
-    private static HeartbeatSender createHeartbeatSender(
-            WorkerBootstrapConfig config, WorkerComponentRefs refs,
-            ScheduledExecutorService executor) {
-        HeartbeatConfig hbConfig = new HeartbeatConfig(
-                config.coordinatorUrl(), config.workerId(), config.heartbeatIntervalMs());
-        HeartbeatSender sender = new HeartbeatSender(
-                hbConfig, () -> collectHeartbeatRequest(config, refs), executor,
-                config.internalAuthSecret());
-        sender.setCoordinatorEpochObserver(epoch -> {
+        var meta = refs.requireMetaMembership();
+        meta.startRenewal(() -> {
             if (refs.taskManager() != null) {
-                refs.taskManager().observeControlEpoch(epoch);
+                refs.taskManager().fenceAdmission();
             }
         });
-        sender.setFencedCallback(() -> refs.taskManager().fenceAdmission());
-        sender.setReRegistrationCallback(() -> {
-            try {
-                register(config, refs);
-                LOG.info("event=heartbeat_triggered_reregistration workerId={}", config.workerId());
-            } catch (Exception e) {
-                LOG.warn("event=heartbeat_reregistration_failed workerId={} error={}",
-                        config.workerId(), e.getMessage());
-            }
-        });
-        return sender;
+        ScheduledExecutorService telemetryExecutor =
+                ManagedExecutorFactory.newSingleThreadScheduledExecutor("worker-soft-telemetry");
+        try {
+            var sender = new WorkerSoftTelemetrySender(config, refs, meta, telemetryExecutor);
+            sender.start();
+            refs.setSoftTelemetryExecutor(telemetryExecutor);
+            refs.setSoftTelemetrySender(sender);
+        } catch (RuntimeException | Error failure) {
+            telemetryExecutor.shutdownNow();
+            throw failure;
+        }
+        LOG.info("event=phase_started phase=heartbeat authority=MetaServer softTelemetry=true workerId={}",
+                config.workerId());
     }
 
-    /**
-     * Registers this Worker with the Coordinator via HTTP.
-     */
+    /** Meta resolves the exact retired predecessor when required by the local incarnation ledger. */
     public static void register(WorkerBootstrapConfig config, WorkerComponentRefs refs) {
-        var meta = refs.metaMembership();
-        if (meta != null) {
-            // The selected Meta deployment resolves the exact retired local predecessor when needed.
-            meta.register(registrationRequest(config, refs), java.util.Optional.empty());
-            LOG.info("event=registration_sent authority=MetaServer workerId={}", config.workerId());
-            return;
-        }
-        String coordinatorUrl = config.coordinatorUrl();
-        if (coordinatorUrl == null || coordinatorUrl.isBlank()) {
-            LOG.info("event=phase_skipped phase=registration reason=no_coordinator_url");
-            return;
-        }
-        WorkerRegistrationClient client = refs.registrationClient();
-        boolean ownsNewClient = client == null;
-        if (ownsNewClient) {
-            client = new WorkerRegistrationClient(
-                    coordinatorUrl, config.internalAuthSecret());
-        }
-        org.pangrova.protocol.rest.worker.WorkerRegistrationRequest request =
-                registrationRequest(config, refs);
-        long coordinatorEpoch;
-        try {
-            coordinatorEpoch = attemptRegistration(client, request, config);
-        } catch (RuntimeException e) {
-            if (ownsNewClient) {
-                client.close();
-            }
-            throw e;
-        }
-        if (refs.taskManager() != null) {
-            refs.taskManager().observeControlEpoch(coordinatorEpoch);
-        }
-        refs.setRegistrationClient(client);
-        LOG.info("event=registration_sent coordinatorUrl={} coordinatorEpoch={}",
-                coordinatorUrl, coordinatorEpoch);
+        refs.requireMetaMembership().register(registrationRequest(config, refs), java.util.Optional.empty());
+        LOG.info("event=registration_sent authority=MetaServer workerId={}", config.workerId());
     }
 
     static org.pangrova.protocol.rest.worker.WorkerRegistrationRequest registrationRequest(
@@ -171,24 +84,17 @@ public final class WorkerHeartbeatBootstrap {
         }
     }
 
-    /**
-     * Deregisters this Worker from the Coordinator (delegated to WorkerShutdownSequence).
-     */
+    /** A failed startup may not have installed membership yet. */
     public static void deregister(WorkerComponentRefs refs, String workerId) {
         var meta = refs.metaMembership();
         if (meta != null) {
             meta.unregisterAfterDrain();
             LOG.info("event=meta_membership_unregistered workerId={}", workerId);
-            return;
         }
-        WorkerShutdownSequence.deregister(refs.registrationClient(), workerId);
     }
 
-    /**
-     * Stops the heartbeat sender and executor (delegated to WorkerShutdownSequence).
-     */
+    /** Stop advisory telemetry after the local task drain. */
     public static void stopHeartbeat(WorkerComponentRefs refs) {
-        WorkerShutdownSequence.stopHeartbeat(refs.heartbeatSender(), refs.heartbeatExecutor());
         WorkerShutdownSequence.stopSoftTelemetry(refs.softTelemetrySender(), refs.softTelemetryExecutor());
         refs.setSoftTelemetrySender(null);
         refs.setSoftTelemetryExecutor(null);
@@ -225,45 +131,5 @@ public final class WorkerHeartbeatBootstrap {
                 ? List.of() : List.copyOf(refs.tenantResourceTracker().snapshotUsage().values());
         return new HeartbeatRequest(config.workerId(), pressure, cpuUtilization, inFlightTasks, availableMemory,
                 cachedFilePaths, usage, refs.taskManager().workerExecutionIdentity());
-    }
-
-    private static long attemptRegistration(WorkerRegistrationClient client,
-                                            org.pangrova.protocol.rest.worker.WorkerRegistrationRequest request,
-                                            WorkerBootstrapConfig config) {
-        WorkerBootstrapConfig.RegistrationRetryConfig retry = config.registrationRetryConfig();
-        BackoffStrategy backoff = BackoffStrategy.retry(retry.initialBackoffMs(), retry.maxBackoffMs());
-        for (int attempt = 1; attempt <= retry.maxAttempts(); attempt++) {
-            try {
-                return client.register(request).requireCoordinatorEpoch();
-            } catch (Exception e) {
-                handleRegistrationFailure(e, attempt, retry, backoff, config);
-            }
-        }
-        throw new IllegalStateException("Registration retry loop exited unexpectedly");
-    }
-
-    private static void handleRegistrationFailure(Exception e, int attempt,
-                                                   WorkerBootstrapConfig.RegistrationRetryConfig retry,
-                                                   BackoffStrategy backoff,
-                                                   WorkerBootstrapConfig config) {
-        if (attempt == retry.maxAttempts()) {
-            LOG.error("event=registration_exhausted workerId={} attempts={} maxAttempts={} errorType={} error={}",
-                    config.workerId(), attempt, retry.maxAttempts(),
-                    e.getClass().getSimpleName(), e.getMessage());
-            throw new BootstrapFailedException("registration", e);
-        }
-        long backoffMs = backoff.next();
-        LOG.warn("event=registration_retry workerId={} attempt={} maxAttempts={} backoffMs={} errorType={} error={}",
-                config.workerId(), attempt, retry.maxAttempts(), backoffMs,
-                e.getClass().getSimpleName(), e.getMessage());
-        sleepOrThrow(backoffMs);
-    }
-
-    private static void sleepOrThrow(long backoffMs) {
-        ThreadSleeper.sleepQuietly(backoffMs);
-        if (Thread.currentThread().isInterrupted()) {
-            throw new BootstrapFailedException("registration",
-                    new RuntimeException("Interrupted during registration backoff"));
-        }
     }
 }

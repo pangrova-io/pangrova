@@ -16,6 +16,7 @@ import static org.pangrova.server.coordinator.testinfra.SecuredCoordinatorFixtur
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Verifies ModuleIntegrationBootstrap correctly assembles all 8 cross-cutting
@@ -81,58 +82,38 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     // -- 2. Governance module wiring --
 
     @Test
-    void startGovernanceInitializesLineageAndQualityComponents() throws Exception {
-        try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            var source = org.pangrova.coordinator.testinfra.SharedPostgresContainer
-                    .migratedDataSource("governance_wiring");
-            wiring.startGovernance(buildAllModulesEnabled(), source, GovernanceBootstrapTestAuthority.bind(wiring, source));
-            assertThat(wiring.getLineageEmitter()).isNotNull();
-            assertThat(wiring.getWriteQualityGate()).isNotNull();
-            GovernanceBootstrapTestAuthority.assertMissingRunnerBlocks(
-                    wiring.getWriteQualityGate().apply(null, java.util.List::of), source);
+    void governanceOwnsOnePublisherAndCannotReplaceTheManagedWriteGate() {
+        try (var wiring = new ModuleIntegrationBootstrap()) {
+            var config = buildAllModulesEnabled();
+            wiring.startGovernance(config, () -> LineageBackendConfiguration.createEmitter(null));
+            var owned = wiring.getLineageEmitter();
+            assertThat(owned).isNotNull();
+            assertThatThrownBy(() -> wiring.startGovernance(config, () -> {
+                throw new AssertionError("duplicate publisher opened");
+            })).isInstanceOf(IllegalStateException.class);
+            assertThat(wiring.getLineageEmitter()).isSameAs(owned);
+            assertThatThrownBy(() -> MetaWriteQualityGate.requireRunner(() -> null))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("measurement runner");
         }
     }
 
     @Test
-    void maintenanceWithoutMetaRejectsPersistedSchedulesBeforeOpeningGovernance() throws Exception {
-        var source = org.pangrova.coordinator.testinfra.SharedPostgresContainer
-                .migratedDataSource("governance_schedule");
-        var catalogs = GovernanceBootstrapTestAuthority.registry(source);
+    void scheduledRulesRequireAnInstalledMaintenanceOwnerEvenWhenDeliveryIsReady() {
         try (var wiring = new ModuleIntegrationBootstrap()) {
-            var tags = GovernanceBootstrapTestAuthority.bind(wiring, catalogs);
-            wiring.startGovernance(buildAllModulesEnabled(), source, tags);
-            GovernanceBootstrapTestAuthority.assertMissingRunnerBlocks(
-                    wiring.getWriteQualityGate().apply(null, java.util.List::of), source);
-        }
-        var rules = org.pangrova.persistence.governance.postgresql.QualityRuleStores.jdbc(source);
-        var first = rules.getRule(1L).orElseThrow();
-        int boundary = org.pangrova.governance.api.quality.QualityRuleStore.MAX_SCHEDULE_PAGE;
-        for (long id = 2; id <= boundary + 1; id++) {
-            rules.createRule(new org.pangrova.governance.api.quality.DataQualityRule(
-                    id, "quality_" + id, first.catalogName(), first.schemaName(), first.tableName(),
-                    first.checkExpression(), first.severity(), first.message(), true,
-                    id <= boundary ? null : "*/5 * * * *", first.createdAt(), first.updatedAt(),
-                    first.executionIdentity(), first.tableId()));
-        }
-        try (var wiring = new ModuleIntegrationBootstrap()) {
-            var tags = GovernanceBootstrapTestAuthority.bind(wiring, catalogs);
-            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
-                    wiring.startGovernance(buildAllModulesEnabled(), source, tags))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("COMBINED Coordinator with Meta");
-            assertThat(wiring.getLineageEmitter()).isNull();
-            assertThat(wiring.getGovernanceContext()).isNull();
-            assertThat(wiring.getWriteQualityGate()).isNull();
-            assertThat(rules.getRule(boundary + 1L)).isPresent();
+            wiring.startGovernance(buildAllModulesEnabled(), () -> LineageBackendConfiguration.createEmitter(null));
+            assertThatThrownBy(() -> wiring.validateQualitySchedule("*/5 * * * *"))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("Quality scheduling");
+            assertThat(wiring.getLineageEmitter()).isNotNull();
         }
     }
 
     @Test
     void startGovernanceSkippedWhenDisabled() {
-        try (ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap()) {
-            wiring.startGovernance(CoordinatorBootstrapConfig.withDefaults("coord-test", 0), null, null);
+        try (var wiring = new ModuleIntegrationBootstrap()) {
+            wiring.startGovernance(CoordinatorBootstrapConfig.withDefaults("coord-test", 0), () -> {
+                throw new AssertionError("disabled publisher opened");
+            });
             assertThat(wiring.getLineageEmitter()).isNull();
-            assertThat(wiring.getWriteQualityGate()).isNull();
         }
     }
 
@@ -324,9 +305,7 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
         ModuleIntegrationBootstrap wiring = new ModuleIntegrationBootstrap();
         CoordinatorBootstrapConfig config = buildAllModulesEnabled();
         wiring.startStreaming(config, null);
-        var source = org.pangrova.coordinator.testinfra.SharedPostgresContainer
-                .migratedDataSource("governance_close");
-        wiring.startGovernance(config, source, GovernanceBootstrapTestAuthority.bind(wiring, source));
+        wiring.startGovernance(config, () -> LineageBackendConfiguration.createEmitter(null));
         wiring.startResilience(config);
         wiring.startTenant(config, null);
         wiring.startOperations(config);
@@ -334,6 +313,7 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
         assertThatCode(wiring::close).doesNotThrowAnyException();
 
         // All components should be null after close
+        assertThat(wiring.getLineageEmitter()).isNull();
         assertThat(wiring.getResilienceRegistry()).isNull();
         assertThat(wiring.getCircuitBreakerPolicy()).isNull();
         assertThat(wiring.getTenantResolver()).isNull();
@@ -353,14 +333,13 @@ class ModuleIntegrationBootstrapTest extends org.pangrova.server.coordinator.tes
     }
 
     @Test
-    void enabledGovernanceRejectsMissingDurableDatasourceBeforePublishingComponents() {
-        try (var wiring = new ModuleIntegrationBootstrap()) {
-            org.assertj.core.api.Assertions.assertThatThrownBy(
-                    () -> wiring.startGovernance(buildAllModulesEnabled(), null, null))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("durable metadata datasource");
-            assertThat(wiring.getLineageEmitter()).isNull();
-        }
+    void governanceCannotReopenAfterShutdown() {
+        var wiring = new ModuleIntegrationBootstrap();
+        wiring.close();
+        assertThatThrownBy(() -> wiring.startGovernance(buildAllModulesEnabled(), () -> {
+            throw new AssertionError("publisher opened after shutdown");
+        })).isInstanceOf(IllegalStateException.class);
+        assertThat(wiring.getLineageEmitter()).isNull();
     }
 
     // -- Helpers --

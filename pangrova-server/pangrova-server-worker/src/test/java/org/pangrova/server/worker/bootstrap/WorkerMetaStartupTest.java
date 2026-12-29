@@ -57,18 +57,8 @@ final class WorkerMetaStartupTest {
     private static final String ADMISSION = "worker.admission.state-directory";
 
     @Test
-    void noMetaKeysLeaveTheMembershipOwnerUnselected() {
-        var configuration = settings(Map.of());
-        var bootstrap = new WorkerBootstrap(EmbeddedWorker.buildConfig(configuration, 18080),
-                new LoggingAuditEventWriter());
-        try {
-            PangrovaWorkerMain.installConfiguredRoles(configuration, bootstrap, Optional.empty());
-            bootstrap.configureMetaMembership(process -> {
-                throw new AssertionError("Configuration must not start membership");
-            });
-        } finally {
-            bootstrap.shutdown();
-        }
+    void workerRequiresAnExplicitMetaServerIdentity() {
+        reject(Map.of(), "meta.client.host");
     }
 
     @Test

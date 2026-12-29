@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.query.api.audit.QueryAuditRecord;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.SubmitQueryRequest;
 import org.pangrova.common.client.query.SubmitQueryResponse;
@@ -52,7 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContext initial,
         JournalEventContext terminal, QueryOwnerEndpoint originalEndpoint, QueryTerminalOutcome outcome,
         List<ExactObjectRevision> versions, Optional<SourceIssuerIntentCodec.Session> selection,
-        QueryAuditRecord audit, Optional<String> countQuery) {
+        MetaQueryAudit audit, Optional<String> countQuery) {
     static final String KEY = "show-catalogs-original";
     static final String ALTER_KEY = "alter-lake";
     static final String ALTER = "ALTER CATALOG lake SET PROPERTIES ('client.note' = 'edition-two')";
@@ -85,7 +84,8 @@ public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContex
         assertEquals(new QueryTerminalOutcome(expected, null, null), finished.terminalOutcome());
         return new LiveQueryJournalReadback(local.journalGrant(), accepted.context(), finished.context(),
                 receipt.ownerEndpoint(), finished.terminalOutcome(), versions, selection,
-                local.terminalAudit().orElseThrow(), Optional.empty());
+                MetaQueryAudit.capture(local.terminalAudit().orElseThrow(), SUBJECT, local.lineageStart(), finished),
+                Optional.empty());
     }
 
     public record Journal(AcceptedRecord record, long revision, QueryJournalProviderPolicyObservation policy) {}
@@ -155,10 +155,7 @@ public record LiveQueryJournalReadback(ExecutionAnchor grant, JournalEventContex
         requireOriginal(objects, frame, workflow, accepted.eventId(), first.reference(),
                 MetaQueryReceiptFrame.initial(accepted, originalEndpoint.routeTicket()));
         requireOriginal(objects, frame, workflow, finished.eventId(), last.reference(),
-                MetaQueryReceiptFrame.forPublication(finished, outcome,
-                        new MetaQueryAudit(audit.sql(), audit.stageCount(), audit.nativeAttemptCount(),
-                                audit.nativeCpuTimeMs(), audit.nativeSpilledBytes(), audit.outputRows(),
-                                audit.wallTimeMs(), audit.completedAt(), null),
+                MetaQueryReceiptFrame.forPublication(finished, outcome, audit,
                         Math.toIntExact(policy.getMaximumEventBytes())));
         frame.requireLive(workflow);
         assertEquals(versions, objects.versions());

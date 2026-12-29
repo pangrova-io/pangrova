@@ -46,7 +46,6 @@ final class CoordinatorShutdownSequence {
             PluginConnectorHandleFactory connectorHandleFactory,
             org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority executionAuthority,
             DataSource metadataDataSource, SecurityBootstrap security, ObservabilityBootstrap observability,
-            org.pangrova.persistence.coordination.api.provider.CoordinationProvider coordinationProvider,
             CoordinatorMetaRuntime metaRuntime, ObjectStoreAccessorProvider catalogConfig,
             ObjectStoreAccessorProvider sourceFrames, ObjectStoreAccessorProvider queryJournal) {}
 
@@ -71,13 +70,14 @@ final class CoordinatorShutdownSequence {
         if (owners.ha() != null) owners.ha().stopQueryScheduling();
         lifecycle.step("meta-quality-schedules",
                 present(owners.moduleBootstrap(), ModuleIntegrationBootstrap::stopMetaQualitySchedules));
-        // Releasing the maintenance term requires the current Ready process fence.
+        // Both independent leadership terms require the current Ready process fence.
         // Stop the elected work and settle its lease before publishing Draining.
         ResourceCloser.closeAll(null,
                 () -> lifecycle.step("maintenance",
                         present(owners.maintenanceLeadership(), MaintenanceLeadershipBootstrap::close)),
                 () -> lifecycle.step("table-maintenance-drain",
-                        present(owners.moduleBootstrap(), ModuleIntegrationBootstrap::drainTableMaintenance)));
+                        present(owners.moduleBootstrap(), ModuleIntegrationBootstrap::drainTableMaintenance)),
+                () -> lifecycle.step("control-term", present(owners.ha(), HighAvailabilityBootstrap::stopControl)));
         if (owners.metaRuntime() != null) {
             try {
                 owners.metaRuntime().beginDrain();
@@ -124,8 +124,6 @@ final class CoordinatorShutdownSequence {
                 org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority::close));
         ResourceCloser.closeAll(primary,
                 () -> closeMetaOwners(lifecycle, owners),
-                () -> lifecycle.step("coordinationProvider", present(owners.coordinationProvider(),
-                        org.pangrova.persistence.coordination.api.provider.CoordinationProvider::close)),
                 () -> lifecycle.step("datasource",
                         present(owners.metadataDataSource(), CoordinatorShutdownSequence::closeDataSource)),
                 () -> lifecycle.step("security", present(owners.security(), SecurityBootstrap::shutdown)),

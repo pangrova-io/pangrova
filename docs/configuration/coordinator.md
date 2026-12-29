@@ -25,7 +25,7 @@ in the `pangrova-config` module. The bundled defaults ship in
 | `coordinator.internal-auth-secret` | string | — | Shared internal control-plane secret, identical to `worker.internal-auth-secret`. The production process rejects absent, blank or fewer than 32 UTF-8 bytes, independently of client authentication. Inject through the YAML `${PANGROVA_INTERNAL_AUTH_SECRET}` placeholder. |
 | `coordinator.query-peer-key` | string | — | Enables live query forwarding through shared HTTP ingress. Use a separate signing key of at least 32 UTF-8 bytes shared by query-serving Coordinators with client authentication enabled. |
 
-| `coordinator.admission.state-directory` | string | `"data/coordinator-admission"` | Persistent local directory for the exclusive Coordinator process identity. Required in Meta mode and used by the QUERY and COMBINED roles with PostgreSQL. |
+| `coordinator.admission.state-directory` | string | `"data/coordinator-admission"` | Persistent local directory for the exclusive Coordinator process identity. Required for enrollment and process fencing. |
 
 Give each query-serving Coordinator a separate persistent directory. Keep the
 same directory across process restarts. Only a replacement holding its exclusive
@@ -39,7 +39,7 @@ replacement publishes exit proof and normal recovery verifies physical drain.
 ### Durable SQL sessions
 
 Query-serving Coordinators install the [SQL session API](../sql-reference/session.md)
-with either Meta or PostgreSQL session storage. Both require
+with MetaServer session storage. The service requires
 `security.enabled=true` and a non-NOOP client
 authenticator, `tenant.enabled=true`, a configured `coordinator.query-peer-key`
 and an active exclusive `coordinator.admission.state-directory` process owner.
@@ -65,17 +65,11 @@ Outside Meta mode the lifecycle endpoint is absent without its prerequisites.
 
 ### Meta mode
 
-When `meta.client.host` is present, the Coordinator installs one
-`CoordinatorMetaRuntime` over the selected mTLS MetaServer connection. It does
-not install legacy PostgreSQL Coordinator registry self-registration and does
-not use the PostgreSQL/JDBC Worker registry for membership discovery. In Meta
-mode the Coordinator also selects Meta execution-owner anchors and a read-only
-verified catalog deployment projection instead of their PostgreSQL stores;
-table projections and unrelated metadata stores remain on their configured
-backends until their separate Meta cutover. Missing, partial or malformed
-`meta.client.*` values fail startup; setting any other `meta.client.*` key
-without `meta.client.host` also fails startup. With `meta.client.host` absent,
-legacy behavior is unchanged.
+Coordinator startup requires an explicit `meta.client.host`, a complete mTLS
+identity and the exact initial root route. MetaServer owns registration,
+discovery, execution grants and catalog deployment revisions. The server
+does not create an internal JDBC pool from the launch configuration.
+A missing endpoint or invalid identity stops startup before enrollment.
 
 ### Dedicated query service without JDBC
 
@@ -86,10 +80,9 @@ authenticator, tenant roster and peer key separately.
 
 ```yaml
 coordinator.role: QUERY
-metadata.enabled: false
 security.enabled: true
 tenant.enabled: true
-governance.enabled: false
+governance.enabled: true
 streaming.enabled: false
 indexing.enabled: false
 embedding.enabled: false
@@ -116,26 +109,21 @@ switch the connector or the native format owner. An unconfirmed publication
 requires reconciliation against the original transfer before further action.
 This path does not create or drop catalogs.
 
-Use the existing JDBC-backed deployment for workloads that require these
-services. Setting `metadata.enabled=true` still requires the configured
-metadata store. An unavailable store never selects this mode.
+Only enable roles that have a complete MetaServer execution path. A workload
+that still needs internal SQL storage cannot be deployed on this configuration.
 
-### Scheduling rules stored in the governance database
-
-With `governance.enabled=true`, scheduled checks require a `COMBINED`
-Coordinator using Meta for membership, maintenance and query admission.
-Keep the same governance database when enabling this mode. A maintenance
-host without scheduled admission rejects startup if that database contains
-an enabled schedule. A query host without scheduled admission rejects new
-`SCHEDULE` clauses. Manual rules and write gates remain available.
-The dedicated mode below uses a separate rule authority and does not
-import existing database rules.
+With `governance.enabled: true`, the default `LOG` lineage provider publishes
+events in the `pangrova` namespace. Query history and dataset lineage reads
+use the authenticated subject and tenant. An unauthenticated caller receives
+HTTP 401. An authenticated caller without active tenant membership receives
+HTTP 403. A missing immutable terminal object fails the read with HTTP 503.
 
 ### Scheduled quality checks without JDBC
 
 Use the dedicated query settings above and explicitly set
-`coordinator.role: COMBINED`. Keep `metadata.enabled`, `governance.enabled`
-and the other background services disabled. Supply the following in
+`coordinator.role: COMBINED`. Leave unrelated background services disabled.
+The maintenance term determines scheduling authority. The governance
+switch controls the lineage publisher. Supply the following in
 addition to the query credentials and journal route.
 
 - Grant the Coordinator read access to the selected versions of the catalog
@@ -272,7 +260,7 @@ a missing or unsupported provider fails startup before `MarkReady`.
 
 Creating immutable Semantic View definitions requires a separately enrolled
 `SemanticDefinitionProvider` (role 9) on a dedicated Meta QUERY host with
-`metadata.enabled=false`. Set both
+the MetaServer deployment settings. Set both
 `meta.client.semantic-definition-provider.certificate-chain` and
 `meta.client.semantic-definition-provider.private-key`. The key pair must
 differ from the Coordinator, Worker, AuthenticationIssuer, QueryJournalProvider
@@ -290,7 +278,7 @@ namespace or missing original version blocks the operation.
 For immutable quality results, enroll a dedicated
 `QualityResultProvider` (role 10). Configure the certificate chain and
 private key together on an explicitly selected Meta `QUERY` or `COMBINED` host with
-`metadata.enabled=false` and an explicit versioned
+the MetaServer deployment settings and an explicit versioned
 `meta.source-frame-provider.storage.*` route. Use a separate identity from
 the other clients and providers, including the SemanticDefinitionProvider.
 Grant the quality result purpose (bit `64`) on that route. This identity
@@ -299,7 +287,7 @@ run a scheduled query.
 
 Catalog configuration writes require a separately enrolled
 `CatalogConfigProvider` (role 7). Configure this write identity only on
-the dedicated Meta QUERY host with `metadata.enabled=false`. Set both
+the dedicated Meta QUERY host with the MetaServer deployment settings. Set both
 `meta.client.catalog-config-provider.certificate-chain` and
 `meta.client.catalog-config-provider.private-key` together with the explicit
 `meta.catalog-config-provider.storage.*` route. Use a distinct key pair from
@@ -319,15 +307,6 @@ resume. A resynchronization request or a superseded installation requires
 a fresh baseline. If a membership mutation has an unknown outcome, the
 Coordinator resolves its original receipt before attempting another change.
 
-When a Meta Coordinator also uses PostgreSQL table projections, it replays the
-retained database invalidation log from the beginning on startup. These entries
-invalidate cached tables and catalogs. Only the verified Meta catalog journal
-changes the installed catalog roster. The projection reader never borrows or
-updates a database Coordinator registration, even when the IDs match.
-The Meta cursor cannot establish a safe deletion point for the database log,
-so this reader cannot prune or publish entries. Monitor retained log size while
-these projections remain deployed. The configured control lease still governs
-maintenance and DDL.
 
 In explicit Meta mode, SQL metadata visibility (`SHOW CATALOGS`, `SHOW SCHEMAS`,
 `SHOW TABLES` and `DESCRIBE CATALOG`) reads the typed
@@ -405,10 +384,8 @@ sample bounds and freshness before populating the Worker's pressure, CPU,
 in-flight, available-memory and cache summary. Absence, expiry, a stale or
 foreign observation, or an unavailable telemetry read keeps the fail-closed
 empty sample; the Coordinator retains no local soft sample cache or per-sample
-history and never falls back to HTTP. HTTP
-`/v1/workers/register`, `/v1/workers/refresh`, `/v1/worker/heartbeat` and worker
-withdrawal return `409` with action `meta-managed`; Workers in Meta mode must not
-send HTTP registration or heartbeat traffic.
+history. The Coordinator exposes no HTTP Worker registration, refresh,
+heartbeat or withdrawal routes.
 
 Meta mode requires a durable `coordinator.admission.state-directory` and the
 operator-provisioned enrolled Coordinator identity and catalog baseline on the
@@ -573,7 +550,7 @@ synthetic record or fallback provider is used.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `meta.client.host` | string | — | MetaServer dial address; enables Meta mode |
+| `meta.client.host` | string | — | Required MetaServer dial address |
 | `meta.client.port` | int | — | Selected Meta TLS port |
 | `meta.client.tls-server-name` | string | — | Required TLS authority for certificate verification and SNI. For example, dial `10.0.0.8` with the certificate name `meta.example.org`. Set it explicitly even when it matches the dial address. The CA and leaf pin are also required. |
 | `meta.client.cluster-incarnation` | hex | — | Exact opaque cluster incarnation |
@@ -1116,16 +1093,13 @@ read capacity for independent version checks as well as source scans.
 
 ## coordinator.ha
 
-The JDBC control provider uses the metadata DataSource and the
-`distributed_lease` table in `pangrova_meta`. All Coordinators participating
-in that election must share the same metadata database. There is no separate
-HA database or `coordinator.ha.jdbc-url` configuration key. A dedicated Meta
-QUERY process does not join this control election.
+MetaServer owns Coordinator membership and execution grants. A dedicated
+QUERY process has no separate control election.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `coordinator.ha.enabled` | bool | `false` | Declared in `CoordinatorOptions`; not read by the current production bootstrap |
-| `coordinator.ha.ddl-leader-routing` | bool | `false` | When enabled, a non-leader rejects DDL that requires leader routing. |
+| `coordinator.ha.ddl-leader-routing` | bool | `false` | On a `COMBINED` host, elect a MetaServer control leader after registration. A standby rejects leader-only DDL and reports the live leader endpoint when confirmed. A dedicated `QUERY` host rejects this setting at startup when enabled. |
 
 A rejected statement can include the leader address only if the same holder
 and epoch remain active before and after the registration lookup. Where the
@@ -1159,34 +1133,10 @@ at startup, including when it holds the separate maintenance term.
 
 ### Distributed lease backend (JVM system properties)
 
-For a standalone `MAINTENANCE` role using Meta with `streaming.enabled=false`,
-omit `pangrova.coordination.lease.backend`. Explicit backend selection in
-that configuration rejects startup. The Coordinator registers with Meta,
-acquires the maintenance term and recovers stalled index builds before
-scheduling work. Indexing cannot acquire or release a separate term.
-The metadata and indexing stores still require JDBC.
-
-With streaming enabled, periodic table maintenance still uses SQL leases.
-Query roles with JDBC metadata also require a control leader for writes
-protected inside a database transaction. The dedicated Meta QUERY process
-uses neither of those leases.
-
-When Meta manages membership, the configured provider opens only the
-required control leases. Coordinator registration and endpoint lookup
-stay with Meta even when JDBC metadata or ZooKeeper leases are enabled.
-Without Meta, the configured provider also supplies Coordinator registration.
-
-For deployments selecting a control backend, the distribution includes
-JDBC and ZooKeeper factories. JDBC is the default. To use ZooKeeper for
-leader election, set these JVM properties on each participating Coordinator.
-Explicit backend selection requires metadata and its JDBC data source for the durable journal. A loopback role with metadata disabled can use a process-local lease only when the backend property is absent.
-
-| System property | Default | Description |
-|-----------------|---------|-------------|
-| `pangrova.speculation.single-task-duration-threshold-ms` | `0` (disabled) | When speculation is enabled, a one-task stage may launch one copy on another Worker after this elapsed time. Values below 10,000 ms still use the detector's 10-second minimum; peer-based stages retain the 75% completion rule. |
-| `pangrova.coordination.lease.backend` | `jdbc` | Lease backend: `jdbc` (single DB) or `zookeeper` (quorum) |
-| `pangrova.coordination.lease.zookeeper.connectString` | — | Required when backend=`zookeeper`. ZK ensemble, e.g. `zk1:2181,zk2:2181,zk3:2181` |
-| `pangrova.coordination.lease.zookeeper.basePath` | `/pangrova/leases` | Parent znode under which lease nodes are stored |
+MetaServer owns membership and lease decisions. Remove the
+`pangrova.coordination.lease.backend` property before launch. An explicit
+backend selector fails startup. A missing or unconfirmed MetaServer
+identity prevents admission.
 
 ## coordinator.query
 
@@ -1232,32 +1182,11 @@ capability secret. `BROADCAST` exchange is not supported in `REMOTE` mode.
 
 ## Metadata (`metadata`)
 
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `metadata.enabled` | bool | `true` | Enable the metadata module |
-| `metadata.jdbc-url` | string | — | JDBC URL for the metadata catalog store |
-| `metadata.jdbc-username` | string | `""` | Database username supplied separately from the JDBC URL |
-| `metadata.jdbc-password` | string | `""` | Database password supplied separately from the JDBC URL; use an environment placeholder |
-| `metadata.cache.l1-max-size` | int | `10000` | Maximum number of entries in the L1 (on-heap) metadata cache |
-| `metadata.cache.l1-ttl` | duration | `"60s"` | Time-to-live for L1 metadata cache entries |
-
-Keep credentials out of `metadata.jdbc-url`: supply `metadata.jdbc-username` and
-`metadata.jdbc-password` through the existing YAML environment placeholders.
-The production `etc/coordinator.yml` requires `PANGROVA_DB_USERNAME` and
-`PANGROVA_DB_PASSWORD`; missing variables reject configuration loading. Values
-are passed unchanged to the metadata connection pool. Configuration summaries
-redact the connection parameters. The bundled development defaults retain empty
-credentials for deployments that deliberately use the JDBC driver's default
-authentication mode.
-
-The metadata pool is the only `javax.sql.DataSource` the Coordinator creates. Its
-retirement belongs to the same owner that created it, so the shutdown sequence
-closes the pool through `PooledDataSourceFactory.close` and rejects a
-`DataSource` of any other type rather than skipping an uncloseable one; a
-Coordinator that reports a clean shutdown has therefore released its metadata
-connections.
-
----
+Use the MetaServer endpoint and role credentials described under
+[Meta enrollment and readiness](#meta-enrollment-and-readiness).
+The Coordinator no longer loads internal database URLs, passwords or
+catalog seeds. JDBC properties of external catalogs belong to their
+respective connectors.
 
 ## Feature Flags
 
@@ -1401,10 +1330,6 @@ coordinator:
 
 
 metadata:
-  enabled: true
-  jdbc-url: "jdbc:postgresql://${PANGROVA_DB_HOST:-localhost}:5432/pangrova_meta"
-  jdbc-username: "${PANGROVA_DB_USERNAME}"
-  jdbc-password: "${PANGROVA_DB_PASSWORD}"
   cache:
     l1-max-size: 10000
     l1-ttl: "60s"

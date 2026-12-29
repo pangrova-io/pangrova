@@ -1,6 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.metastore.client.SourceCatalogAclView.Check;
 import org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl;
+import org.pangrova.metastore.client.SourceCatalogAclView.Privilege;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -25,31 +27,31 @@ final class CoordinatorMetaAccessControl implements AccessControl {
     @Override
     public void checkCanAccessCatalog(UserIdentity user, String catalog) {
         requireTarget(catalog);
-        require(catalogs.read(user).canAccessCatalog(catalog), "catalog SELECT");
+        require(catalogs.authorized(user, new Check(Privilege.SELECT, catalog, null, null)), "catalog SELECT");
     }
 
     @Override
     public void checkCanAccessSchema(UserIdentity user, String catalog, String schema) {
         requireTarget(catalog, schema);
-        require(catalogs.read(user).canAccessSchema(catalog, schema), "schema SELECT");
+        require(catalogs.authorized(user, new Check(Privilege.SELECT, catalog, schema, null)), "schema SELECT");
     }
 
     @Override
     public void checkCanShowSchemas(UserIdentity user, String catalog) {
         requireTarget(catalog);
-        require(catalogs.read(user).canShowSchemas(catalog), "SHOW_SCHEMAS");
+        require(catalogs.authorized(user, new Check(Privilege.SHOW_SCHEMAS, catalog, null, null)), "SHOW_SCHEMAS");
     }
 
     @Override
     public void checkCanShowTables(UserIdentity user, String catalog, String schema) {
         requireTarget(catalog, schema);
-        require(catalogs.read(user).canShowTables(catalog, schema), "SHOW_TABLES");
+        require(catalogs.authorized(user, new Check(Privilege.SHOW_TABLES, catalog, schema, null)), "SHOW_TABLES");
     }
 
     @Override
     public void checkCanShowColumns(UserIdentity user, String catalog, String schema, String table) {
         requireTarget(catalog, schema, table);
-        require(catalogs.read(user).canShowColumns(catalog, schema, table), "SHOW_COLUMNS");
+        require(catalogs.authorized(user, new Check(Privilege.SHOW_COLUMNS, catalog, schema, table)), "SHOW_COLUMNS");
     }
 
     private static void requireTarget(String... names) {

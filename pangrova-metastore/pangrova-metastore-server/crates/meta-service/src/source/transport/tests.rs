@@ -140,6 +140,15 @@ impl SourceRpc for Probe {
             result: None,
         }))
     }
+    async fn read_materialization_publications(
+        &self,
+        _: Request<wire::ReadMaterializationPublicationsRequest>,
+    ) -> Result<Response<wire::ReadMaterializationPublicationsResponse>, Status> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(
+            wire::ReadMaterializationPublicationsResponse { result: None },
+        ))
+    }
     async fn read_semantic_view(
         &self,
         _: Request<wire::ReadSemanticViewRequest>,

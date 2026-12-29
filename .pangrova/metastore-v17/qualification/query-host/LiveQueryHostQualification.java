@@ -72,9 +72,12 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                     routes.frames().orElse(LiveMetaQueryHost.FRAMES).revisionScopeSha256(),
                     routes.catalog().orElse(LiveMetaQueryHost.CATALOG).revisionScopeSha256(),
                     location.revisionScopeSha256(), location.baseKey(), semantic, remote, qualityWorker, seed,
-                    remote ? process::start : fixture -> worker.register(fixture.directory(), fixture.root(), fixture.registry(), fixture.worker(),
-                            fixture.leafSha256(), fixture.fixtureInventory(), fixture.enroll()),
-                    deployment -> start(deployment, routes, storage, bucket, worker, process, unresolved, schedule, scheduled));
+                    new LiveQueryHostScenario.Query<>(
+                            remote ? process::start : fixture -> worker.register(fixture.directory(), fixture.root(),
+                                    fixture.registry(), fixture.worker(), fixture.leafSha256(),
+                                    fixture.fixtureInventory(), fixture.enroll()),
+                            deployment -> start(deployment, routes, storage, bucket, worker, process,
+                                    unresolved, schedule, scheduled)));
             if (unresolved) {
                 var refusal = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
                         () -> RustMetaServerWorkerRegistryWatchInteropTest.qualify(Path.of(args[0]), Optional.of(scenario)));
@@ -265,7 +268,8 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             assertEquals(original.size() + extra.size(), all.size());
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
             boolean semantic = routes.semantic();
-            int expected = process != null || routes.catalog().isPresent() ? 6 : 4;
+            // SHOW and SET always publish two pairs. The third is ALTER, a Native read or the no-capacity failure.
+            int expected = 6;
             assertEquals(routes.quality() ? (process == null ? 18 : scheduled ? 22 : 24) : semantic ? 16 : expected, original.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {

@@ -270,16 +270,7 @@ public final class PangrovaWorkerMain {
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance,
             QualifiedLanceCatalogRoles lanceCatalogRoles) {
-        MetaDeploymentSettings.selectWorker(configuration).ifPresent(selected -> {
-            Path ready = workerEnrollmentDirectory(configuration);
-            validateInternalSecret(configuration.getString(WorkerOptions.INTERNAL_AUTH_SECRET));
-            bootstrap.configureMetaMembership(process -> {
-                awaitWorkerEnrollment(ready, process.identity(), selected.leafSha256());
-                return new WorkerMetaMembership(selected, process);
-            });
-            LOG.info("event=worker_membership_selected type=MetaServer workerId={}",
-                    configuration.getString(WorkerOptions.WORKER_ID));
-        });
+        installMembership(configuration, bootstrap);
         var selectedOssAcceptance = lanceCatalogRoles.selectedOss();
         var lancePlanner = lanceCatalogRoles.lancePlanner();
         var lanceFinalization = lanceCatalogRoles.lanceFinalization();
@@ -323,6 +314,19 @@ public final class PangrovaWorkerMain {
         scalarReadQualification.ifPresent(role -> bootstrap.installQualifiedScalarIndexRead(
                 org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadWorkerId(
                         officialIndex.scalarRead().orElseThrow()), role));
+    }
+
+    static void installMembership(PangrovaConfiguration configuration, WorkerBootstrap bootstrap) {
+        var membership = MetaDeploymentSettings.selectWorker(configuration).orElseThrow(
+                () -> new IllegalArgumentException("Worker requires meta.client.host"));
+        Path ready = workerEnrollmentDirectory(configuration);
+        validateInternalSecret(configuration.getString(WorkerOptions.INTERNAL_AUTH_SECRET));
+        bootstrap.configureMetaMembership(process -> {
+            awaitWorkerEnrollment(ready, process.identity(), membership.leafSha256());
+            return new WorkerMetaMembership(membership, process);
+        });
+        LOG.info("event=worker_membership_selected type=MetaServer workerId={}",
+                configuration.getString(WorkerOptions.WORKER_ID));
     }
 
     private static Path workerEnrollmentDirectory(PangrovaConfiguration configuration) {

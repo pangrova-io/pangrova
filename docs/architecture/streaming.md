@@ -933,10 +933,9 @@ See [14 §7](./observability.md) for structured logging format.
 
 
 
-> **CDC execution boundary.** A `COMBINED` Coordinator with CDC enabled dispatches
-> bounded tasks to Worker JVMs. A `MAINTENANCE` Coordinator with CDC enabled stages
-> those ranges locally. Kafka supplies partition inventory and
-> ZooKeeper remains an optional coordination backend. Catalog publication precedes
+> **CDC execution boundary.** The MetaServer Coordinator currently rejects
+> CDC startup until the durable CDC journal and publication path are available.
+> Kafka supplies partition inventory. Catalog publication precedes
 > source acknowledgement, with a failure window between the two operations.
 
 

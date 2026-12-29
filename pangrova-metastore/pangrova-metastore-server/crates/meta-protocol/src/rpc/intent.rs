@@ -55,6 +55,7 @@ impl TryFrom<source_authority_mutation_request::Action> for SourceIntent {
             Action::ManagedIceberg(v) => (Kind::ManagedIceberg, v),
             Action::QualityResult(v) => (Kind::QualityResult, v),
             Action::QualityAudit(v) => (Kind::QualityAudit, v),
+            Action::LineageDelivery(v) => (Kind::LineageDelivery, v),
             Action::QualityRule(v) => (Kind::QualityRule, v),
             Action::Semantic(v) => (Kind::Semantic, v),
         };
@@ -81,6 +82,7 @@ impl TryFrom<query_journal_mutation_request::Action> for QueryJournalIntent {
             Action::AckTerminal(v) => (Kind::AckTerminal, v),
             Action::VerifyTerminal(v) => (Kind::VerifyTerminal, v),
             Action::CommitTerminal(v) => (Kind::CommitTerminal, v),
+            Action::ReserveWrite(v) => (Kind::ReserveWrite, v),
         };
         let tag = u16::try_from(tag as i32).map_err(|_| CodecError::Kind)?;
         let intent = Self::decode_body(envelope.checked_body(tag)?)?;

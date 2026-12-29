@@ -44,7 +44,7 @@ class PangrovaCoordinatorMainTest {
         CoordinatorBootstrapConfig result = PangrovaCoordinatorMain.buildBootstrapConfig(config);
 
         assertThat(result.query().placementProvider()).isEqualTo("load-balanced");
-        assertThat(result.metadataEnabled()).isTrue();
+        assertThat(result.metadataEnabled()).isFalse();
         assertThat(result.governanceEnabled()).isTrue();
         assertThat(result.resilienceEnabled()).isTrue();
         assertThat(result.streamingEnabled()).isTrue();
@@ -55,16 +55,15 @@ class PangrovaCoordinatorMainTest {
     }
 
     @Test
-    void embeddingCatalogRequiresAnExplicitOptInAndDurableMetadata() {
+    void embeddingCatalogRequiresAnExplicitOptIn() {
         assertThat(PangrovaCoordinatorMain.buildBootstrapConfig(
                 PangrovaConfiguration.fromYaml(Map.of())).embeddingEnabled()).isFalse();
         var enabled = PangrovaCoordinatorMain.buildBootstrapConfig(
                 PangrovaConfiguration.fromYaml(Map.of("embedding.enabled", "true")));
         assertThat(enabled.embeddingEnabled()).isTrue();
         assertThat(enabled.indexingEnabled()).isFalse();
-        assertThatThrownBy(() -> PangrovaCoordinatorMain.buildBootstrapConfig(
-                PangrovaConfiguration.fromYaml(Map.of("embedding.enabled", "true", "metadata.enabled", "false"))))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("metadata.enabled");
+        assertThat(enabled.metadataJdbcConfig()).isNull();
+        assertThat(enabled.metadataEnabled()).isFalse();
     }
 
     @Test
@@ -112,8 +111,7 @@ class PangrovaCoordinatorMainTest {
                 "coordinator.host", "127.0.0.1",
                 "security.enabled", "true",
                 "security.auth.type", "OAUTH2",
-                "security.auth.properties.issuer-uri", "http://127.0.0.1:9",
-                "metadata.enabled", "false"
+                "security.auth.properties.issuer-uri", "http://127.0.0.1:9"
         ));
         CoordinatorBootstrapConfig result = PangrovaCoordinatorMain.buildBootstrapConfig(config);
 
@@ -235,14 +233,9 @@ class PangrovaCoordinatorMainTest {
     }
 
     @Test
-    void buildBootstrapConfig_metadataJdbcConfigSetWhenUrlProvided() {
-        PangrovaConfiguration config = PangrovaConfiguration.fromYaml(Map.of(
-                "metadata.jdbc-url", "jdbc:postgresql://localhost:5432/pangrova"
-        ));
-        CoordinatorBootstrapConfig result = PangrovaCoordinatorMain.buildBootstrapConfig(config);
-
-        assertThat(result.metadataJdbcConfig()).isNotNull();
-        assertThat(result.metadataJdbcConfig().jdbcUrl()).isEqualTo("jdbc:postgresql://localhost:5432/pangrova");
+    void coordinatorRequiresAnExplicitMetaServerIdentity() {
+        assertThatThrownBy(() -> configured(Map.of()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("meta.client.host");
     }
 
     @Test
@@ -351,18 +344,12 @@ class PangrovaCoordinatorMainTest {
                     .orElseThrow().catalogConfigProvider()).isEmpty();
             configured(readOnly).shutdown();
             for (var conflict : List.of(Map.of("coordinator.role", "COMBINED"),
-                    Map.of("coordinator.role", "MAINTENANCE"), Map.of("metadata.enabled", "true"),
-                    Map.of("metadata.jdbc-url", "jdbc:postgresql://invalid/unused"),
-                    Map.of("metadata.enabled", "true", "metadata.jdbc-url", "jdbc:postgresql://invalid/unused"))) {
-                var mixed = new HashMap<>(settings);
-                mixed.putAll(conflict);
-                assertThatThrownBy(() -> configured(mixed)).isInstanceOf(IllegalArgumentException.class)
+                    Map.of("coordinator.role", "MAINTENANCE"))) {
+                var invalid = new HashMap<>(settings);
+                invalid.putAll(conflict);
+                assertThatThrownBy(() -> configured(invalid)).isInstanceOf(IllegalArgumentException.class)
                         .hasMessageContaining("CatalogConfigProvider requires a dedicated Meta QUERY");
             }
-            readOnly.put("coordinator.role", "COMBINED");
-            readOnly.put("metadata.enabled", "true");
-            readOnly.put("metadata.jdbc-url", "jdbc:postgresql://invalid/unused");
-            configured(readOnly).shutdown();
             var noRoute = new HashMap<>(settings);
             noRoute.keySet().removeIf(name -> name.startsWith("meta.catalog-config-provider.storage."));
             assertThatThrownBy(() -> configured(noRoute)).isInstanceOf(IllegalArgumentException.class)
@@ -483,7 +470,6 @@ class PangrovaCoordinatorMainTest {
         var base = metaConfig(ca, coordinator, issuer, journal, ready);
         var settings = new HashMap<>(base);
         settings.put("coordinator.role", "QUERY");
-        settings.put("metadata.enabled", "false");
         settings.put("meta.client.catalog-config-provider.certificate-chain", writer.certificateChain().toString());
         settings.put("meta.client.catalog-config-provider.private-key", writer.privateKey().toString());
         base.forEach((key, value) -> {

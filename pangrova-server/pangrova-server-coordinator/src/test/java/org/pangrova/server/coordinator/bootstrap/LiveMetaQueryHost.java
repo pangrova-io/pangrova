@@ -19,14 +19,16 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.QueryJournalIntentCodec;
 import org.pangrova.metastore.client.SourceIssuerAuthorityClient;
 import org.pangrova.metastore.client.SourceIssuerIntentCodec;
 import org.pangrova.protocol.meta.v1.CoordinatorProcessIdentity;
+import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
 import org.pangrova.server.coordinator.http.endpoint.LiveReceiptRecovery;
 import org.pangrova.transport.client.FlightResultFetcher;
 
-import java.io.IOException;
+import java.nio.file.NoSuchFileException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -82,6 +84,10 @@ public final class LiveMetaQueryHost {
     public record Routes(ObjectLocation location, Supplier<ObjectStoreAccessorProvider> newProvider,
             Supplier<ObjectStoreAccessorProvider> unusedProvider,
             Optional<ObjectLocation> frames, Optional<ObjectLocation> catalog, boolean quality) {
+        boolean membershipOnly() {
+            return !quality && catalog.isEmpty() && frames.isEmpty();
+        }
+
         public boolean semantic() {
             return !quality && catalog.isPresent() && frames.isPresent();
         }
@@ -119,7 +125,7 @@ public final class LiveMetaQueryHost {
     public static Published verify(Configuration setup, JournalStorage storage, int coordinatorPort,
             String internalKey, boolean unresolved, Consumer<WorkerInfo> checkWorker) throws Exception {
         var receipts = new LiveReceiptRecovery(UUID.randomUUID().toString());
-        return withHost(WRITER, setup, receipts, coordinatorPort, internalKey, (host, identity, issuer) -> {
+        return withHost(WRITER, setup, receipts, coordinatorPort, internalKey, List.of("worker-alpha"), (host, identity, issuer) -> {
             var members = host.getWorkerManager().getActiveWorkers();
             assertThat(members).hasSize(1);
             var worker = members.get(0);
@@ -153,8 +159,12 @@ public final class LiveMetaQueryHost {
                 });
                 if (!setup.routes().quality()) verifyWorkerQuery(issuer, port, storage, worker, unresolved);
             }
+            if (setup.routes().membershipOnly()) {
+                verifyNoPlacement(issuer, host, worker, storage, beforeDispatch, setup.directory());
+            }
             var versions = storage.versions();
-            assertThat(versions).hasSize((remote && !setup.routes().quality() ? 6 : 4) + (alter ? 2 : 0)).containsAll(beforeDispatch);
+            int added = (remote && !setup.routes().quality()) || setup.routes().membershipOnly() ? 2 : 0;
+            assertThat(versions).hasSize(beforeDispatch.size() + added).containsAll(beforeDispatch);
             assertThat(versions).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
             boolean scheduled = remote && setup.routes().quality() && setup.identity().catalogConfigProvider().isEmpty();
@@ -183,7 +193,7 @@ public final class LiveMetaQueryHost {
     /** Serve a diagnostic read on a separately enrolled Coordinator with no local copy of the submitted query. */
     public static void verifyHistory(Configuration setup, LiveReceiptRecovery receipts,
             String id, QueryOwnerEndpoint original, Assignment assignment, Runnable removeVersion) throws Exception {
-        withHost(READER, setup, receipts, 0, UUID.randomUUID().toString(), (host, identity, issuer) -> {
+        withHost(READER, setup, receipts, 0, UUID.randomUUID().toString(), List.of("worker-alpha"), (host, identity, issuer) -> {
             assertThat(identity.getCoordinatorId()).isNotEqualTo(original.coordinatorId());
             assertThat(identity.getIncarnation()).isNotEqualTo(original.incarnation());
             assertThat(host.getQueryManager().getStateMachine(id)).isNull();
@@ -235,9 +245,23 @@ public final class LiveMetaQueryHost {
                 assertEquals("lake.sales.orders", terminal.path("inputs").get(0).path("name").asText());
                 assertThat(terminal.path("outputs")).isEmpty();
                 assertThat(host.getQueryManager().getStateMachine(count)).isNull();
+                var inputs = lineage.resolve("/v1/lineage/source?dataset=lake.sales.orders&limit=100");
+                execute(client, HttpRequest.newBuilder(inputs).GET(), 401);
+                execute(client, bearer(HttpRequest.newBuilder(inputs).GET(), outsider), 403);
+                var source = json.readTree(execute(client, bearer(HttpRequest.newBuilder(inputs).GET(), member), 200));
+                assertThat(source.required("results").findValuesAsText("queryId")).containsOnlyOnce(count);
+                var outputs = lineage.resolve("/v1/lineage/target?dataset=lake.sales.orders&limit=100");
+                execute(client, HttpRequest.newBuilder(outputs).GET(), 401);
+                execute(client, bearer(HttpRequest.newBuilder(outputs).GET(), outsider), 403);
+                var target = json.readTree(execute(client, bearer(HttpRequest.newBuilder(outputs).GET(), member), 200));
+                assertThat(target.required("results").findValuesAsText("queryId")).doesNotContain(count);
+                System.out.println("PASS lineage dataset lookup after restart, COUNT in source only, both 401/403");
                 System.out.println("PASS lineage 401/403/404 and authenticated COUNT source without resident state");
             }
             System.out.println("PASS history 401/403/404 and exact query_id plus FINISHED without local state");
+            if (setup.routes().membershipOnly()) {
+                verifyNoPlacementRecovery(setup.directory(), host, client, base, member, outsider);
+            }
             if (setup.routes().semantic()) {
                 String semantic = Files.readString(setup.directory().resolve("semantic-query-id"));
                 assertThat(host.getQueryManager().getStateMachine(semantic)).isNull();
@@ -322,14 +346,30 @@ public final class LiveMetaQueryHost {
         });
     }
 
+    @FunctionalInterface
+    public interface WorkerLifecycle {
+        void run(CoordinatorBootstrap host) throws Exception;
+    }
+
+    /** Starts discovery before the Worker enrolls, then observes admission and retirement on the same host. */
+    public static void verifyWorkerLifecycle(String id, Configuration setup, String internalKey,
+            WorkerLifecycle lifecycle) throws Exception {
+        var receipts = new LiveReceiptRecovery(UUID.randomUUID().toString());
+        withHost(id, setup, receipts, 0, internalKey, List.of(), (host, identity, issuer) -> {
+            lifecycle.run(host);
+            return identity;
+        });
+    }
+
     private static <T> T withHost(String id, Configuration setup, LiveReceiptRecovery receipts,
-            int httpPort, String internalKey, Verification<T> verification) throws Exception {
+            int httpPort, String internalKey, List<String> initialWorkers, Verification<T> verification) throws Exception {
         var selected = setup.identity();
         var storage = setup.routes();
         try (var issuer = new SignedOidcIssuer()) {
             var ledger = setup.directory().resolve(id);
             var config = dedicatedQueryConfig(issuer, id, receipts.peerKey(), httpPort, internalKey,
-                    selected.qualityResultProvider().isPresent() && selected.catalogConfigProvider().isEmpty());
+                    selected.qualityResultProvider().isPresent() && selected.catalogConfigProvider().isEmpty(),
+                    setup.routes().quality());
             var host = new CoordinatorBootstrap(config, ledger);
             host.configureMetaDeployment(selected);
             host.configureMetaSqlSession(setup.sessions());
@@ -350,7 +390,7 @@ public final class LiveMetaQueryHost {
                         assertThat(starter.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
                     }) {
                 var started = starter.submit(host::start);
-                process = await().atMost(CALL).ignoreException(IOException.class).until(() -> {
+                process = await().atMost(CALL).ignoreException(NoSuchFileException.class).until(() -> {
                     if (started.isDone()) {
                         started.get();
                         throw new AssertionError("Host started without enrollment");
@@ -367,7 +407,8 @@ public final class LiveMetaQueryHost {
                 started.get(45, TimeUnit.SECONDS);
                 assertThat(host.isStarted()).isTrue();
                 assertThat(host.metadataDataSource()).isNull();
-                assertThat(host.coordinatorRegistry()).isNull();
+                assertThat(host.metaRuntime().currentProcessFence().getIdentity().getIncarnation())
+                        .isEqualTo(process.incarnationId());
                 assertThat(host.getQueryManager()).isNotNull();
                 assertThatThrownBy(() -> ProcessIncarnationStore.open(ledger))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("already owned");
@@ -376,7 +417,7 @@ public final class LiveMetaQueryHost {
                 assertThat(host.queryOwnerEndpoint(port)).isEqualTo(new QueryOwnerEndpoint(id,
                         process.incarnationId(), config.coordinatorTransportAdvertisedHost(), port));
                 assertThat(host.getWorkerManager().getActiveWorkers()).extracting(WorkerInfo::workerId)
-                        .containsExactly("worker-alpha");
+                        .containsExactlyElementsOf(initialWorkers);
                 System.out.println("PASS real CoordinatorBootstrap Ready, Rust discovery and no JDBC authority");
                 result = verification.run(host, identity, issuer);
             }
@@ -444,6 +485,79 @@ public final class LiveMetaQueryHost {
         System.out.println("PASS real SHOW CATALOGS, Flight consumed, FINISHED/drained, two immutable "
                 + "MinIO versions, explicit replay without a second transfer");
         return LiveQueryJournalReadback.capture(local, receipt, pair, Optional.empty());
+    }
+
+    private static void verifyNoPlacement(SignedOidcIssuer issuer, CoordinatorBootstrap host, WorkerInfo worker,
+            JournalStorage storage, List<ExactObjectRevision> prior, Path directory) throws Exception {
+        // The control-only member has a live lease but no capacity sample. A valid user is still admitted.
+        assertThat(worker.availableMemoryBytes()).isZero();
+        var client = HttpClient.newHttpClient();
+        var token = issuer.token("pangrova", true, PRINCIPAL);
+        String base = "http://127.0.0.1:" + host.getHttpPort() + "/v1/query/";
+        var submit = bearer(HttpRequest.newBuilder(URI.create(base + "submit")), token)
+                .header("Idempotency-Key", "query-without-placement").header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("{\"query\":\"SELECT 1\"}"));
+        var original = client.send(submit.timeout(CALL).build(), HttpResponse.BodyHandlers.ofString());
+        var manager = host.getQueryManager();
+        org.pangrova.server.coordinator.testinfra.QuerySubmissionTestSupport
+                .assertAdmissionThenWorkerFailure(manager, original);
+        var receipt = JsonMapperFactory.shared().readValue(original.body(), SubmitQueryResponse.class);
+        String path = base + receipt.queryId() + "/state";
+        await().atMost(CALL).until(() -> Boolean.TRUE.equals(readState(client, path, token).drained()));
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(manager.getActiveQueryCount()).isZero());
+        var terminal = readState(client, path, token);
+        assertEquals("FAILED", terminal.state());
+        assertEquals("COORDINATOR-0001", terminal.error().errorCode());
+        assertThat(terminal.resultEndpoint()).isNull();
+        var pair = storage.versions().stream().filter(item -> !prior.contains(item)).toList();
+        assertThat(pair).hasSize(2).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
+        var owner = manager.getStateMachine(receipt.queryId());
+        assertEquals(PRINCIPAL, owner.getAuditPrincipal());
+        assertEquals(TENANT, owner.getTenantId());
+        var remaining = new java.util.ArrayList<>(pair);
+        for (var state : List.of(QueryState.QUEUED, QueryState.FAILED)) {
+            var event = owner.journalEvent(state, () -> {
+                throw new AssertionError("Missing original " + state + " event");
+            });
+            var route = storage.location();
+            boolean matched = remaining.removeIf(revision -> {
+                byte[] content = storage.readExact().apply(revision, CALL);
+                var expected = QueryJournalIntentCodec.providerTarget(route.baseKey(), route.revisionScopeSha256(),
+                        route.profile().type(), receipt.queryId(), event.context().eventId(), content);
+                return revision.equals(expected.target().acknowledged(revision.versionId()));
+            });
+            assertThat(matched).as("MinIO version for %s", state).isTrue();
+        }
+        assertThat(remaining).isEmpty();
+        var json = JsonMapperFactory.shared();
+        assertEquals(receipt, json.readValue(execute(client, submit, 200), SubmitQueryResponse.class));
+        assertThat(storage.versions()).containsAll(prior).containsAll(pair).hasSize(prior.size() + 2);
+        Files.writeString(directory.resolve("no-placement-receipt"), json.writeValueAsString(receipt));
+        System.out.println("PASS signed SELECT admitted, no schedulable Worker, exact failure replay and drain");
+    }
+
+    private static void verifyNoPlacementRecovery(Path directory, CoordinatorBootstrap host, HttpClient client,
+            String base, String member, String outsider) throws Exception {
+        var json = JsonMapperFactory.shared();
+        var receipt = json.readValue(Files.readString(directory.resolve("no-placement-receipt")),
+                SubmitQueryResponse.class);
+        String id = receipt.queryId();
+        assertThat(host.getQueryManager().getStateMachine(id)).isNull();
+        assertEquals(QueryStatusResponse.historical(id, "FAILED"),
+                readState(client, base + id + "/state?history=true", member));
+        var recovery = HttpRequest.newBuilder(URI.create(base + id + "/receipt-recovery")).GET()
+                .header(QueryOwnerEndpoint.ROUTE_HEADER, receipt.ownerEndpoint().routeTicket());
+        execute(client, recovery.copy(), 401);
+        execute(client, bearer(recovery.copy(), outsider), 404);
+        var restored = json.readValue(execute(client, bearer(recovery, member), 200), QueryStatusResponse.class);
+        assertEquals(id, restored.queryId());
+        assertEquals("FAILED", restored.state());
+        assertEquals("COORDINATOR-0001", restored.error().errorCode());
+        assertThat(restored.error().message()).contains("No available worker for task dispatch");
+        assertThat(restored.recovered()).isTrue();
+        assertThat(restored.resultEndpoint()).isNull();
+        assertThat(host.getQueryManager().getStateMachine(id)).isNull();
+        System.out.println("PASS original signed no-capacity failure recovered by independent Coordinator");
     }
 
     private static void verifyWorkerQuery(SignedOidcIssuer issuer, int port, JournalStorage storage, WorkerInfo worker,
@@ -756,7 +870,8 @@ public final class LiveMetaQueryHost {
     }
 
     private static CoordinatorBootstrapConfig dedicatedQueryConfig(
-            SignedOidcIssuer issuer, String id, String peerKey, int httpPort, String internalKey, boolean combined) {
+            SignedOidcIssuer issuer, String id, String peerKey, int httpPort, String internalKey, boolean combined,
+            boolean governance) {
         var security = SecurityConfigurationLoader.load(PangrovaConfiguration.fromYaml(Map.of(
                 "security.enabled", "true",
                 "security.auth.type", "OAUTH2",
@@ -767,7 +882,8 @@ public final class LiveMetaQueryHost {
         return new CoordinatorBootstrapConfig(new CoordinatorBootstrapConfig.CoreConfig(id, httpPort,
                 CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
                 combined ? CoordinatorDeploymentRole.COMBINED : CoordinatorDeploymentRole.QUERY, "127.0.0.1"),
-                new CoordinatorBootstrapConfig.FeatureFlags(false, true, false, false, false, false, true, false),
+                new CoordinatorBootstrapConfig.FeatureFlags(
+                        false, true, false, false, governance, false, true, false),
                 CoordinatorBootstrapConfig.QueryConfig.defaults(),
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
                 CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, security, null);

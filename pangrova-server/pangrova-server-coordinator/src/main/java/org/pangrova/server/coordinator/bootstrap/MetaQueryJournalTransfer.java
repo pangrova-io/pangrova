@@ -93,6 +93,12 @@ final class MetaQueryJournalTransfer {
         });
     }
 
+    void publishWrite(QueryJournalIntentCodec.WriteFields event, byte[] content, Instant deadline,
+            MetaCallDeadline workflow) throws IOException {
+        publish(event, content, deadline, workflow, new ReservationAttempt(),
+                () -> requireExistingExecution.accept(workflow));
+    }
+
     void publishTerminal(TerminalFields event, byte[] content, Instant deadline, MetaCallDeadline workflow,
             ReservationAttempt attempt) throws IOException {
         publish(event, content, deadline, workflow, attempt, () -> requireExistingExecution.accept(workflow));
@@ -103,7 +109,7 @@ final class MetaQueryJournalTransfer {
             ReservationAttempt attempt, Runnable requireReservation) throws IOException {
         workflow.limit(deadline);
         boolean terminal = event.terminal();
-        Runnable requireLive = terminal ? requireReservation : () -> requireReady.accept(workflow);
+        Runnable requireLive = event instanceof EventFields ? () -> requireReady.accept(workflow) : requireReservation;
         var target = target(event, content);
         String prefix = location.baseKey() + "/";
         String key = target.objectKey();
@@ -256,10 +262,22 @@ final class MetaQueryJournalTransfer {
         var record = selected.record();
         var reference = terminal ? record.terminal().orElseThrow().reference() : record.accepted().reference();
         UUID eventId = terminal ? record.terminal().orElseThrow().eventId() : record.accepted().eventId();
+        return readExact(selected, eventId, reference, MetaQueryReceiptFrame.MAX_BYTES, workflow, requireCurrent);
+    }
+
+    byte[] readWrite(VerifiedAcceptedFrame selected, org.pangrova.metastore.client.QueryJournalWrite.Frame frame,
+            MetaCallDeadline workflow, Runnable requireCurrent) throws IOException {
+        return readExact(selected, frame.eventId(), frame.reference(),
+                selected.observation().getProviderPolicy().getMaximumEventBytes(), workflow, requireCurrent);
+    }
+
+    private byte[] readExact(VerifiedAcceptedFrame selected, UUID eventId, TransferObject reference, long maximum,
+            MetaCallDeadline workflow, Runnable requireCurrent) throws IOException {
+        var record = selected.record();
         validatePolicy(selected.observation().getProviderPolicy(), reference.revision().sizeBytes());
         var expected = QueryJournalIntentCodec.providerTarget(location.baseKey(), location.revisionScopeSha256(),
                 location.profile().type(), record.owner().queryId(), eventId, reference);
-        expected.requireMatches(reference, MetaQueryReceiptFrame.MAX_BYTES);
+        expected.requireMatches(reference, maximum);
         Runnable checkpoint = () -> {
             requireCurrent.run();
             selected.requireLive(workflow);

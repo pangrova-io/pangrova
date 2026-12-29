@@ -98,7 +98,7 @@ public final class WorkerHttpBootstrap {
                             stageLeases,
                             fileSpace,
                             reclusterResource(refs),
-                            refs.taskAdmissionAuthority());
+                            refs.requireMetaMembership());
             } catch (RuntimeException | Error failure) {
                 closeAfterFailure(failure, fileSpace, stageLeases, control);
                 throw failure;

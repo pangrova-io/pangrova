@@ -125,7 +125,7 @@ macro_rules! typed_tag_pattern {
         $lit
     };
     (dynamic) => {
-        22..=31 | 37 | 40..=46
+        22..=31 | 37 | 40..=46 | 48
     };
 }
 
@@ -397,7 +397,7 @@ typed_command_table! {
         activation: command.activation_version,
         decode: Self::Worker(<crate::worker::WorkerCommand>::decode_payload(raw, activation_version, max_sub)?),
         reserved: Ok(ReservedClass::Ordinary),
-        dispatch: None,
+        dispatch: Some(&mut command.observed_at),
         recovery: Ok(None),
         bootstrap: None,
     },
@@ -508,7 +508,7 @@ typed_command_table! {
         activation: command.activation_version,
         decode: Self::CoordinatorMembership(<crate::coordinator::CoordinatorMembershipCommand>::decode_payload(raw, activation_version, max_sub)?),
         reserved: Ok(ReservedClass::Ordinary),
-        dispatch: None,
+        dispatch: Some(&mut command.observed_at),
         recovery: Ok(None),
         bootstrap: None,
     },
@@ -872,7 +872,7 @@ mod tests {
                 );
             }
         }
-        let dynamic_range = |tag: u16| matches!(tag, 22..=31 | 37 | 40..=46);
+        let dynamic_range = |tag: u16| matches!(tag, typed_tag_pattern!(dynamic));
         for tag in &fixed {
             assert!(
                 !dynamic_range(*tag),
@@ -905,6 +905,18 @@ mod tests {
         assert!(catalog.iter().any(
             |entry| entry.variant == "SourceAuthority" && entry.tag == CommandTagSpec::Dynamic
         ));
+    }
+    #[test]
+    fn lineage_delivery_raft_tag_enters_the_source_authority_decoder() {
+        assert_eq!(
+            TypedCommand::decode_payload(
+                &48u16.to_be_bytes(),
+                crate::source::publication::REQUIRED_FEATURES ^ 1,
+                0,
+                4096,
+            ),
+            Err(CodecError::Feature)
+        );
     }
     #[test]
     fn reserved_route_classifies_only_the_root_directory_scope() {
@@ -961,7 +973,7 @@ mod common_worker_entry_test {
             registry_authority_epoch: route.authority_epoch,
             permanent_process_sha256: [3; 32],
         };
-        let c = TypedCommand::Worker(WorkerCommand {
+        let mut c = TypedCommand::Worker(WorkerCommand {
             archive_evidence: None,
             authority,
             route,
@@ -973,6 +985,9 @@ mod common_worker_entry_test {
             },
             activation_version: 1,
         });
+        let dispatch = c.dispatch_time_mut().unwrap();
+        assert_eq!(dispatch.epoch_second, 100);
+        dispatch.epoch_second = 101;
         let limits = EntryLimits {
             max_entry_payload_bytes: 65536,
             max_command_bytes: 32768,

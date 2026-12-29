@@ -95,7 +95,7 @@ package ownership. The table summarizes the responsibilities of each family.
 | `pangrova-planner` | Calcite planning, optimization, fragmentation, Substrait conversion |
 | `pangrova-query` | Submission, session, query/stage state, retention, audit, recovery |
 | `pangrova-scheduler` | Admission, placement eligibility, speculation; injected ranking |
-| `pangrova-coordination` | Membership/lease values; control plane; optional ZooKeeper quorum |
+| `pangrova-coordination` | Membership and lease values, control plane and MetaServer discovery |
 | `pangrova-worker` | Worker bootstrap, task execution, JNI command channel, Native runtime lifecycle |
 | `pangrova-shuffle` | Shuffle contracts, Native codecs, exchange orchestration, remote/local providers, deployable service |
 | `pangrova-transport` | Arrow/Flight result client and server; embedded HTTP server and clients |

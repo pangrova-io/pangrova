@@ -29,6 +29,7 @@ const NOW: InstantValue = InstantValue {
 
 fn table() -> ManagedIcebergTable {
     ManagedIcebergTable {
+        column_tags: Default::default(),
         tenant: "tenant".into(),
         catalog: "lake".into(),
         catalog_incarnation: "d1".into(),
@@ -290,6 +291,97 @@ fn iceberg_read_policy_denies_a_nested_table_sharing_a_parent_metadata_prefix() 
     current.location = format!("s3://bucket/{nested}");
     assert_eq!(read(&pinned, &current, 3, 6), Some(policy));
     drop(pinned);
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn iceberg_column_tag_requires_the_same_field_and_authority_at_commit() {
+    use crate::source::iceberg::{plan, PlanDecision};
+    use meta_protocol::managed::iceberg::{
+        ColumnTagChange, ManagedIcebergCatalogAction, ManagedIcebergCatalogIntent,
+        ManagedIcebergNamespace,
+    };
+    use meta_protocol::source::publication::SourceCell;
+    let (path, db, limits) = source_test_db("iceberg-tag");
+    initialize(&db, limits);
+    install(&db, limits, [AclCell::IcebergRead(Box::new(signed()))]);
+    let current = table();
+    let namespace = ManagedIcebergNamespace {
+        tenant: current.tenant.clone(),
+        catalog: current.catalog.clone(),
+        catalog_incarnation: current.catalog_incarnation.clone(),
+        catalog_revision: current.catalog_revision,
+        namespace: current.namespace.clone(),
+        revision: 1,
+        properties: vec![],
+    };
+    let mut batch = AtomicBatch::new(limits);
+    for row in [
+        SourceCell::ManagedIcebergNamespace(Box::new(namespace)),
+        SourceCell::ManagedIcebergTable(Box::new(current.clone())),
+        SourceCell::IcebergRoot(Box::new(current.identity())),
+        SourceCell::IcebergUuid(Box::new(current.identity())),
+    ] {
+        batch
+            .put(Family::State, &row.key(2).unwrap(), &row.encode(1).unwrap())
+            .unwrap();
+    }
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    let decide = |field_id, auth, rev, uuid, head| {
+        let intent = ManagedIcebergCatalogIntent {
+            coordinator_certificate_sha256: [3; 32],
+            tenant: current.tenant.clone(),
+            principal: PRINCIPAL.into(),
+            catalog: current.catalog.clone(),
+            catalog_incarnation: current.catalog_incarnation.clone(),
+            catalog_revision: current.catalog_revision,
+            action: ManagedIcebergCatalogAction::ColumnTag {
+                namespace: current.namespace.clone(),
+                table: current.table.clone(),
+                table_uuid: uuid,
+                expected_head_revision: head,
+                expected_metadata_location: current.metadata_location.clone(),
+                change: ColumnTagChange {
+                    authorization_revision: auth,
+                    expected_tag_revision: rev,
+                    field_id,
+                    column: "id".into(),
+                    key: "classification".into(),
+                    value: Some("internal".into()),
+                },
+            },
+        };
+        let view = db.read_view().unwrap();
+        let mut selected = Selected::at_prior(
+            &view,
+            2,
+            CUT,
+            PersistedStoredMembership {
+                log_id: None,
+                membership: PersistedMembership {
+                    configs: vec![vec![1]],
+                    nodes: vec![(1, "node:1".into())],
+                },
+            },
+            crate::ApplyLimits {
+                max_anchors: 10,
+                max_receipt_bytes: 32768,
+                scan_records: 16,
+                scan_bytes: 1024 * 1024,
+            },
+        );
+        matches!(
+            plan(&mut selected, &intent, CUT.index + 1).unwrap(),
+            PlanDecision::Applied { .. }
+        )
+    };
+    assert!(decide(1, 3, 0, current.table_uuid, 2));
+    assert!(!decide(2, 3, 0, current.table_uuid, 2));
+    assert!(!decide(1, 2, 0, current.table_uuid, 2));
+    assert!(!decide(1, 3, 1, current.table_uuid, 2));
+    assert!(!decide(1, 3, 0, [4; 16], 2));
+    assert!(!decide(1, 3, 0, current.table_uuid, 1));
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }

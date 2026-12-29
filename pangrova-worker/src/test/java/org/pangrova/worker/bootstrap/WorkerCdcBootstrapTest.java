@@ -1,12 +1,11 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.config.file.FileStorageConfig;
 
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -23,20 +22,8 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 @Tag("native-required")
 class WorkerCdcBootstrapTest {
 
-    private static StubCoordinatorServer stubCoordinator;
+    private final NativeWorkerMembership membership = new NativeWorkerMembership();
     private WorkerBootstrap bootstrap;
-
-    @BeforeAll
-    static void startStub() throws Exception {
-        stubCoordinator = StubCoordinatorServer.start();
-    }
-
-    @AfterAll
-    static void stopStub() {
-        if (stubCoordinator != null) {
-            stubCoordinator.close();
-        }
-    }
 
     @AfterEach
     void tearDown() {
@@ -79,7 +66,7 @@ class WorkerCdcBootstrapTest {
         bootstrap = createCdcEnabledBootstrap();
         // No setCdcConsumer call
         assertThatCode(() -> bootstrap.start()).doesNotThrowAnyException();
-        assertThat(stubCoordinator.registration().cdcIngestSupported()).isFalse();
+        assertThat(membership.activeRegistration().orElseThrow().cdcIngestSupported()).isFalse();
     }
 
     @Test
@@ -90,23 +77,23 @@ class WorkerCdcBootstrapTest {
                 new WorkerBootstrapPrestartOwnershipTest.CloseOnlyBackend(closes::incrementAndGet));
 
         bootstrap.start();
-        assertThat(stubCoordinator.registration().cdcIngestSupported()).isTrue();
+        assertThat(membership.activeRegistration().orElseThrow().cdcIngestSupported()).isTrue();
 
         bootstrap.shutdown();
         assertThat(closes).hasValue(1);
     }
 
-    private static WorkerBootstrap createCdcEnabledBootstrap() {
-        return TestWorkerBootstrap.create(buildConfig(true));
+    private WorkerBootstrap createCdcEnabledBootstrap() {
+        return TestWorkerBootstrap.withMembership(membership, buildConfig(true));
     }
 
-    private static WorkerBootstrap createCdcDisabledBootstrap() {
-        return TestWorkerBootstrap.create(buildConfig(false));
+    private WorkerBootstrap createCdcDisabledBootstrap() {
+        return TestWorkerBootstrap.withMembership(membership, buildConfig(false));
     }
 
     private static WorkerBootstrapConfig buildConfig(boolean cdcEnabled) {
         return new WorkerBootstrapConfig(
-                "cdc-test-worker", 0, 0, stubCoordinator.baseUrl(),
+                "cdc-test-worker", 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, null, 0, cdcEnabled,
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,

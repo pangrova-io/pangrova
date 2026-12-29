@@ -1,12 +1,11 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.config.file.FileStorageConfig;
 
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -15,7 +14,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
-
 /**
  * Integration tests for WorkerBootstrap startup/shutdown lifecycle.
  * Requires native engine — excluded from unit test runs via {@code native-required} tag.
@@ -23,20 +21,7 @@ import java.util.concurrent.TimeUnit;
 @Tag("native-required")
 class WorkerBootstrapTest {
 
-    private static StubCoordinatorServer stubCoordinator;
     private WorkerBootstrap bootstrap;
-
-    @BeforeAll
-    static void startStub() throws Exception {
-        stubCoordinator = StubCoordinatorServer.start();
-    }
-
-    @AfterAll
-    static void stopStub() {
-        if (stubCoordinator != null) {
-            stubCoordinator.close();
-        }
-    }
 
     @AfterEach
     void tearDown() {
@@ -118,7 +103,7 @@ class WorkerBootstrapTest {
 
     private static WorkerBootstrapConfig testConfig(String workerId) {
         return new WorkerBootstrapConfig(
-                workerId, 0, 0, stubCoordinator.baseUrl(),
+                workerId, 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, null, 0, false,
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1),

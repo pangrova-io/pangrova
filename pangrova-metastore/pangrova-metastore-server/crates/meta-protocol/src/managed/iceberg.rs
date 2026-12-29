@@ -12,6 +12,10 @@ mod namespace;
 mod permit;
 pub use permit::IcebergWritePermit;
 mod table;
+mod tags;
+pub use tags::{ColumnTagChange, ColumnTags};
+mod target;
+pub use target::ManagedTableTarget;
 mod task;
 pub use task::{IcebergTaskSelection, QualityTaskApproval};
 #[cfg(test)]
@@ -34,7 +38,8 @@ use crate::{
     source::acl::TableIdentity,
     storage::{CodecError, Cursor},
 };
-use catalog::{read_name, require_name, revision};
+pub(crate) use catalog::require_name;
+use catalog::{read_name, revision};
 use table::{read_location, require_location, uuid_bytes};
 
 pub const FEATURE_MANAGED_ICEBERG_CATALOG: u64 = 4096;
@@ -170,6 +175,20 @@ impl ManagedIcebergCatalogIntent {
                     && outcome.table_uuid == *table_uuid
                     && next_revision(*expected_head_revision) == Ok(Some(outcome.head_revision))
                     && outcome.metadata_location == *next_metadata_location
+            }
+            ColumnTag {
+                namespace,
+                table,
+                table_uuid,
+                expected_head_revision,
+                expected_metadata_location,
+                ..
+            } => {
+                outcome.namespace == *namespace
+                    && outcome.table == *table
+                    && outcome.table_uuid == *table_uuid
+                    && outcome.head_revision == *expected_head_revision
+                    && outcome.metadata_location == *expected_metadata_location
             }
             RenameTable {
                 table_uuid,
@@ -372,7 +391,7 @@ impl ManagedIcebergCatalogOutcome {
                     return Err(CodecError::Inconsistent);
                 }
             }
-            4..=6 => {
+            4..=6 | 9 => {
                 require_name(&self.table)?;
                 uuid_bytes(self.table_uuid)?;
                 revision(self.head_revision)?;

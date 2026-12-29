@@ -197,10 +197,21 @@ public final class MetaClient implements AutoCloseable {
                 java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
     }
 
+    /** Current tenant publication directory on the selected source channel. */
+    MaterializationAuthorityClient materializationAuthority(MetaRoute route) {
+        requireRoute(route);
+        return new MaterializationAuthorityClient(selected.channel(), route);
+    }
+
     /** Bounded Semantic View observations on the selected source channel. */
     SemanticViewAuthorityClient semanticViewAuthority(MetaRoute route) {
         requireRoute(route);
         return new SemanticViewAuthorityClient(selected.channel(), route);
+    }
+
+    LineageDeliveryClient lineageDelivery(MetaRoute route) {
+        requireRoute(route);
+        return new LineageDeliveryClient(selected.channel(), route, selected.localLeafSha256());
     }
 
     /** Quality rule authority bound to this Coordinator's source channel. */

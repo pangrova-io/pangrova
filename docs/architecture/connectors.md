@@ -393,7 +393,7 @@ retain the existing explicit drain semantics.
 
 
 
-> **Authoritative definition**: The full `CatalogRegistry` implementation (PostgreSQL persistence, ZooKeeper synchronization, health monitoring, dynamic catalog lifecycle management) is defined in [metadata.md §3.2](./metadata.md). This section describes only the Connector-side integration points.
+> **Authoritative definition**: The full `CatalogRegistry` implementation (health monitoring, dynamic catalog lifecycle management) is defined in [metadata.md §3.2](./metadata.md). This section describes only the Connector-side integration points.
 
 Note: Catalog registration and lifecycle management are handled uniformly by `MetadataService`/`CatalogRegistry` (see [metadata.md §3.2](./metadata.md)). This section describes the target-state implementation of the Connector-side Catalog registration, table-reference resolution, and plugin loading.
 
@@ -412,7 +412,7 @@ still pins its own immutable metadata and source identity through the query life
  * - Iceberg Catalog: org.apache.iceberg.catalog.Catalog, used for Iceberg table management
  *
  * The authoritative CatalogRegistry (07 §3.2) manages:
- *   - Catalog persistence (PostgreSQL) and cross-Coordinator sync (ZooKeeper Watch)
+ *   - Catalog lifecycle and invalidation
  *   - Catalog lifecycle (CREATING → ACTIVE → DEGRADED → SUSPENDED → DROPPING)
  *   - Health monitoring and dynamic load/unload
  *

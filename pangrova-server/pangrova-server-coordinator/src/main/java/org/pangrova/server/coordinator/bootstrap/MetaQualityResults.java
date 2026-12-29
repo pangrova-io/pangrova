@@ -53,7 +53,7 @@ record MetaQualityResults(MetaSourceObjects objects, CoordinatorMetaCatalogAutho
             writer = runtime.qualityResultIssuer();
         } else {
             CoordinatorMetaSqlSessionAdmission.attestQualityResult(
-                    context.session().sqlSessionAdmission().orElseThrow(), runtime.sourceIssuerAuthority(),
+                    context.session().sqlSessionAdmission().orElseThrow(), runtime,
                     intent, deadline, workflow);
         }
         current.run();

@@ -2,6 +2,8 @@ use super::*;
 mod input;
 pub(in crate::source) use input::select as select_iceberg_input;
 pub use input::{read_iceberg_input, IcebergInputContext};
+mod materialization;
+pub use materialization::read_materialization_publications;
 mod quality;
 mod result;
 pub use result::read_quality_result;
@@ -835,7 +837,6 @@ fn read_effective_acl(
     let resolved = match tenant {
         Some("") => return Ok(None),
         Some(_) => None,
-        None if metadata_check.is_some() => return Ok(None),
         None => resolve_principal_tenant(&mut selected, principal)?,
     };
     let Some(tenant) = tenant.or_else(|| resolved.as_ref().map(|m| m.tenant.as_str())) else {
@@ -1033,7 +1034,7 @@ pub fn read_catalog_acl(
     g: u64,
     applied: meta_protocol::storage::PersistedLogId,
     target: &MetaScopeRoute,
-    tenant: &str,
+    tenant: Option<&str>,
     principal: &str,
     check: Option<&CatalogAclCheck>,
     expected_authorization_revision: Option<u64>,
@@ -1047,7 +1048,7 @@ pub fn read_catalog_acl(
         g,
         applied,
         target,
-        Some(tenant),
+        tenant,
         principal,
         check,
         None,

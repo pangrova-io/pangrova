@@ -44,25 +44,16 @@ final class WorkerBootstrapCleanup {
     private void drain(WorkerBootstrapConfig config, WorkerTelemetryInitializer observability,
             WorkerCleanupSteps retirement) {
         steps.attempt(this::closeCdc);
-        // Stop accepting work first, but keep heartbeating through the drain.
-        // Stopping the heartbeat before draining made the Coordinator declare
-        // this worker dead once coordinator.worker.heartbeat-timeout elapsed,
-        // which failed every in-flight query the drain was trying to finish.
+        // Keep the hard lease alive while local tasks drain.
         steps.attempt(() -> WorkerHeartbeatBootstrap.beginDrain(refs, retirement));
         steps.attempt(() -> WorkerHttpBootstrap.stopHttp(refs));
         steps.attempt(() -> WorkerShutdownSequence.drainTasks(refs.worker(), refs.taskManager()));
         steps.attempt(this::closeTasks);
         steps.requireSuccess();
         closePendingWorkerBackends();
-        if (refs.metaMembership() == null) {
-            steps.attempt(this::closeHeartbeat);
-            steps.attempt(() -> WorkerHeartbeatBootstrap.deregister(refs, config.workerId()));
-        } else {
-            retirement.then(() -> WorkerHeartbeatBootstrap.deregister(refs, config.workerId()));
-            steps.attempt(this::closeHeartbeat);
-        }
+        retirement.then(() -> WorkerHeartbeatBootstrap.deregister(refs, config.workerId()));
+        steps.attempt(this::closeHeartbeat);
         steps.requireSuccess();
-        steps.attempt(this::closeRegistrationClient);
         retirement.then(this::closeMetaMembership);
         steps.requireSuccess();
         steps.attempt(this::closeWriter);
@@ -82,15 +73,6 @@ final class WorkerBootstrapCleanup {
         WorkerHeartbeatBootstrap.stopHeartbeat(refs);
     }
 
-    private void closeRegistrationClient() {
-        var client = refs.registrationClient();
-        if (client == null) {
-            return;
-        }
-        client.close();
-        refs.setRegistrationClient(null);
-    }
-
     private void closeMetaMembership() {
         var membership = refs.metaMembership();
         if (membership == null) {
@@ -98,7 +80,6 @@ final class WorkerBootstrapCleanup {
         }
         membership.close();
         refs.setMetaMembership(null);
-        refs.setTaskAdmissionAuthority(null);
     }
 
     private void closeTasks() {

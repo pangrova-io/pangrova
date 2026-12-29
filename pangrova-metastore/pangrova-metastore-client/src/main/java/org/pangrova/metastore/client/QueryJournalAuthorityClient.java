@@ -186,6 +186,7 @@ public final class QueryJournalAuthorityClient {
             ReservationAttempt attempt) {
         var action = QueryJournalAction.forNumber(original.action());
         if (action != QueryJournalAction.QUERY_JOURNAL_ACTION_RESERVE
+                && action != QueryJournalAction.QUERY_JOURNAL_ACTION_RESERVE_WRITE
                 && action != QueryJournalAction.QUERY_JOURNAL_ACTION_RESERVE_TERMINAL) {
             throw new IllegalArgumentException("Expected a query journal reservation");
         }
@@ -416,6 +417,7 @@ public final class QueryJournalAuthorityClient {
     public static final class VerifiedAcceptance implements AcceptanceRead {
         private final QueryJournalAcceptedRecordCodec.AcceptedRecord record;
         private final QueryJournalAcceptanceObservation observation;
+        private final Optional<QueryJournalWrite> write;
         private final MetaCallDeadline workflow;
         private final ReadObservationChecks.ProofExpiry expiry;
 
@@ -424,11 +426,19 @@ public final class QueryJournalAuthorityClient {
                 ReadObservationChecks.ProofExpiry expiry) {
             this.record = record;
             this.observation = observation;
+            this.write = observation.hasWriteCommit()
+                    ? Optional.of(new QueryJournalWrite(observation, record)) : Optional.empty();
             this.workflow = workflow;
             this.expiry = expiry;
         }
 
         public QueryJournalAcceptedRecordCodec.AcceptedRecord record() { return record; }
+
+        /** A missing write is inconclusive and grants no replay or cleanup permission. */
+        public Optional<QueryJournalWrite> committedWrite(MetaCallDeadline sameWorkflow) {
+            requireLive(sameWorkflow);
+            return write;
+        }
 
         /** Only an ID lookup can prove retirement. Missing evidence does not establish a drain. */
         public Optional<Boolean> executionRetired(MetaCallDeadline sameWorkflow) {
@@ -482,6 +492,46 @@ public final class QueryJournalAuthorityClient {
         var selector = ReadQueryJournalAcceptanceRequest.newBuilder().setAuditQueryId(queryId);
         return selectAcceptance(sourceIssuer, subject, selector, issuer, dedicatedProvider, intendedProvider,
                 deadline, workflow);
+    }
+
+    /** Consumes one reauthorized audit under the caller's original workflow. */
+    @FunctionalInterface
+    public interface TerminalAuditConsumer {
+        void accept(VerifiedAcceptance accepted) throws IOException;
+    }
+
+    /** List candidates by owner, then acquire each exact original frame claim independently. */
+    public void forEachTerminalAudit(SourceIssuerAuthorityClient sourceIssuer,
+            SourceCatalogAuthorityClient.ActiveTenantMembership subject,
+            SourceAuthorityActorClient.VerifiedCurrentActor issuer,
+            QueryJournalAuthorityClient provider,
+            SourceAuthorityActorClient.VerifiedCurrentActor intendedProvider,
+            MetaCallDeadline workflow, TerminalAuditConsumer consumer) throws IOException {
+        var source = sourceIssuer.sourceRoute(channel);
+        requireSameGroup(source);
+        if (!route.equals(provider.route)) throw invalid();
+        var owner = new SourceIssuerIntentCodec.Owner(subject.tenant(), subject.principal());
+        org.pangrova.protocol.meta.v1.QueryTerminalAuditPage page = null;
+        do {
+            issuer.require(channel, source, ISSUER, workflow);
+            provider.requireProviderActor(intendedProvider, workflow);
+            page = QueryTerminalAuditPages.read(channel, source, route, subject, page, workflow);
+            for (var candidate : page.getCandidatesList()) {
+                var selected = readTerminalAudit(sourceIssuer, owner, candidate.getQueryId(), issuer,
+                        provider, intendedProvider, subject.expiresAt(), workflow);
+                if (!(selected instanceof VerifiedAcceptance accepted)
+                        || !MetaWireCodec.covers(page.getApplied(), accepted.observation.getApplied())
+                        || accepted.observation.getPrimaryRevision() != candidate.getPrimaryRevision()
+                        || !accepted.observation.getOriginalIdempotencyKeySha256()
+                                .equals(candidate.getOriginalIdempotencyKeySha256())
+                        || !accepted.observation.getTerminal().getEventId().equals(candidate.getTerminalEventId())) {
+                    throw invalid();
+                }
+                consumer.accept(accepted);
+                accepted.requireLive(workflow);
+            }
+        } while (page.getHasMore());
+        workflow.requireLive();
     }
 
     private AcceptanceRead selectAcceptance(SourceIssuerAuthorityClient sourceIssuer,
@@ -544,7 +594,7 @@ public final class QueryJournalAuthorityClient {
                 || !value.getTenant().equals(request.getTenant())
                 || !value.getPrincipal().equals(request.getPrincipal())
                 || !matchesSelector(request, value)
-                || (value.hasExecutionRetired() && !request.hasQueryId())
+                || ((value.hasExecutionRetired() || value.hasWriteCommit()) && !request.hasQueryId())
                 || (value.getExecutionRetired() && !value.hasTerminal())) {
             throw invalid();
         }
@@ -621,6 +671,17 @@ public final class QueryJournalAuthorityClient {
 
         public QueryJournalAcceptedRecordCodec.AcceptedRecord record() { return original.record(); }
         public QueryJournalAcceptedFrameObservation observation() { return observation.toBuilder().build(); }
+
+        /** Only a query ID receipt coupled to a live same-revision provider selection yields write objects. */
+        public Optional<QueryJournalWrite.Originals> committedWriteOriginals(MetaCallDeadline sameWorkflow)
+                throws IOException {
+            requireLive(sameWorkflow);
+            var write = original.committedWrite(sameWorkflow);
+            if (write.isEmpty()) return Optional.empty();
+            if (!observation.hasWriteFrames()) throw invalid();
+            return Optional.of(write.orElseThrow().originals(record(), observation.getWriteFrames(),
+                    observation.getProviderPolicy().getMaximumEventBytes()));
+        }
 
         /** Exact shorter of both selected proof budgets and the original workflow for provider I/O. */
         public long remainingNanos(MetaCallDeadline sameWorkflow) {
@@ -741,6 +802,7 @@ public final class QueryJournalAuthorityClient {
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(original.originalDeadline()));
         return switch (action) {
             case QUERY_JOURNAL_ACTION_RESERVE -> request.setReserve(envelope).build();
+            case QUERY_JOURNAL_ACTION_RESERVE_WRITE -> request.setReserveWrite(envelope).build();
             case QUERY_JOURNAL_ACTION_START -> request.setStart(envelope).build();
             case QUERY_JOURNAL_ACTION_ACK -> request.setAck(envelope).build();
             case QUERY_JOURNAL_ACTION_VERIFY -> request.setVerify(envelope).build();

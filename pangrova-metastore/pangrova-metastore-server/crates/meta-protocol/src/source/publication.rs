@@ -1309,6 +1309,7 @@ pub enum SourceIntent {
     Quality(Box<crate::source::quality::QualityIntent>),
     QualityResult(Box<crate::source::quality::QualityResultIntent>),
     QualityAudit(Box<crate::source::quality::QualityAuditIntent>),
+    LineageDelivery(Box<crate::source::lineage::LineageIntent>),
     Semantic(Box<crate::source::semantic::SemanticIntent>),
     ManagedIcebergCatalog(crate::managed::iceberg::ManagedIcebergCatalogIntent),
     FileSpace(Box<crate::source::file::FileSpaceIntent>),
@@ -1352,6 +1353,7 @@ impl SourceIntent {
             | Self::Quality(_)
             | Self::QualityResult(_)
             | Self::QualityAudit(_)
+            | Self::LineageDelivery(_)
             | Self::Semantic(_)
             | Self::StorageProfile(_) => Ok(()),
         }
@@ -1375,6 +1377,7 @@ impl SourceIntent {
             SourceIntent::Quality(_) => 44,
             SourceIntent::QualityResult(_) => 45,
             SourceIntent::QualityAudit(_) => 46,
+            SourceIntent::LineageDelivery(_) => 48,
             SourceIntent::Semantic(_) => 43,
             SourceIntent::ManagedIcebergCatalog(_) => {
                 crate::managed::iceberg::MANAGED_ICEBERG_INTENT_TAG
@@ -1433,6 +1436,7 @@ impl SourceIntent {
             SourceIntent::Quality(i) => i.append(p)?,
             SourceIntent::QualityResult(i) => i.append(p)?,
             SourceIntent::QualityAudit(i) => i.append(p)?,
+            SourceIntent::LineageDelivery(i) => i.append(p)?,
             SourceIntent::Semantic(i) => i.append(p)?,
             SourceIntent::ManagedIcebergCatalog(i) => i.append(p)?,
             SourceIntent::FileSpace(i) => {
@@ -1464,6 +1468,9 @@ impl SourceIntent {
             }
             41 => SourceIntent::FileSpace(Box::new(crate::source::file::FileSpaceIntent::read(r)?)),
             44 => SourceIntent::Quality(Box::new(crate::source::quality::QualityIntent::read(r)?)),
+            48 => SourceIntent::LineageDelivery(Box::new(
+                crate::source::lineage::LineageIntent::read(r)?,
+            )),
             46 => SourceIntent::QualityAudit(Box::new(
                 crate::source::quality::QualityAuditIntent::read(r)?,
             )),
@@ -1642,6 +1649,7 @@ impl SourceIntent {
             (Self::Quality(i), SourceOutcome::Quality(o)) => i.matches_outcome(o),
             (Self::QualityResult(i), SourceOutcome::QualityResult(o)) => i.matches_outcome(o),
             (Self::QualityAudit(i), SourceOutcome::QualityAudit(o)) => i.matches_outcome(o),
+            (Self::LineageDelivery(i), SourceOutcome::LineageDelivery(o)) => i.matches_outcome(o),
             (Self::Semantic(i), SourceOutcome::Semantic(o)) => i.matches_outcome(o),
             (Self::ManagedIcebergCatalog(i), SourceOutcome::ManagedIcebergCatalog(o)) => {
                 i.matches_outcome(o)
@@ -1775,6 +1783,7 @@ impl SourceIntent {
             Self::Quality(i) => i.transport_subject(),
             Self::QualityResult(i) => i.transport_subject(),
             Self::QualityAudit(i) => i.transport_subject(),
+            Self::LineageDelivery(i) => i.transport_subject(),
             Self::Semantic(i) => i.transport_subject(),
             Self::ManagedIcebergCatalog(i) => {
                 (Role::Coordinator, i.coordinator_certificate_sha256, None)
@@ -2096,6 +2105,7 @@ pub enum SourceOutcome {
     Quality(crate::source::quality::QualityOutcome),
     QualityResult(crate::source::quality::QualityResultOutcome),
     QualityAudit(crate::source::quality::QualityAuditOutcome),
+    LineageDelivery(crate::source::lineage::DeliveryOutcome),
     Semantic(crate::source::semantic::SemanticOutcome),
     ManagedIcebergCatalog(crate::managed::iceberg::ManagedIcebergCatalogOutcome),
     FileSpace {
@@ -2343,6 +2353,10 @@ impl SourceAuthorityReceipt {
                 nonzero(&state_sha256)?;
                 p.extend([10, action]);
                 p.extend(state_sha256);
+            }
+            SourceOutcome::LineageDelivery(ref outcome) => {
+                p.push(25);
+                outcome.append(&mut p, self.applied_revision)?;
             }
             SourceOutcome::QualityAudit(ref outcome) => {
                 p.push(23);
@@ -2595,6 +2609,9 @@ impl SourceAuthorityReceipt {
                 }
             }
             21 => SourceOutcome::Quality(crate::source::quality::QualityOutcome::read(&mut r)?),
+            25 => SourceOutcome::LineageDelivery(crate::source::lineage::DeliveryOutcome::read(
+                &mut r,
+            )?),
             23 => SourceOutcome::QualityAudit(crate::source::quality::QualityAuditOutcome::read(
                 &mut r,
             )?),
@@ -2690,6 +2707,8 @@ pub enum SourceRelativeValue {
     Catalog(crate::source::catalog::CatalogCell),
     Semantic(crate::source::semantic::SemanticCell),
     Quality(crate::source::quality::QualityCell),
+    Materialization(crate::source::materialization::MaterializationCell),
+    Lineage(crate::source::lineage::LineageCell),
 }
 #[derive(Debug)]
 pub struct SourceRelativeRecord {
@@ -2740,6 +2759,14 @@ pub fn validate_source_relative_record(
                 admission_key(1, &v.query_operation_id)?,
                 SourceRelativeValue::Admission(v),
             )
+        }
+        Some(69) => {
+            let (r, v) = crate::source::lineage::LineageCell::decode(raw)?;
+            (r, v.key(1)?, SourceRelativeValue::Lineage(v))
+        }
+        Some(68) => {
+            let (r, v) = crate::source::materialization::MaterializationCell::decode(raw)?;
+            (r, v.key(1)?, SourceRelativeValue::Materialization(v))
         }
         Some(65) => {
             let (r, v) = crate::source::quality::QualityCell::decode(raw)?;

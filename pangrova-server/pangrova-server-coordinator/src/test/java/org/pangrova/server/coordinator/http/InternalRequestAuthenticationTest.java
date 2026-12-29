@@ -43,7 +43,7 @@ import java.util.Map;
 /**
  * Regression test for the internal-auth shared secret being omitted from
  * wired into the coordinator {@code AuthenticationFilter}, so with user OAuth2/LDAP auth enabled,
- * worker→coordinator internal calls (heartbeat/registration/task status) carrying the internal
+ * internal catalog deployment reads carrying the internal
  * secret were wrongly rejected with HTTP 401.
  *
  * <p>This test starts a real {@link CoordinatorHttpServer} with a production OAuth2 authenticator,
@@ -56,11 +56,7 @@ import java.util.Map;
 class InternalRequestAuthenticationTest {
 
     private static final String SECRET = "super-internal-secret";
-    private static final String HEARTBEAT = """
-            {"worker_id":"unregistered-auth-worker", "memory_pressure":"NONE", "worker_execution_identity": {
-                "admission_domain_id":"00000000-0000-0000-0000-0000000000d1",
-                "incarnation_id":"00000000-0000-0000-0000-0000000000e1"}}
-            """;
+    private static final String DEPLOYMENT = "/v1/internal/catalog-deployments/lake?incarnation=inc&revision=3";
 
     private CoordinatorHttpServer httpServer;
     private SignedOidcIssuer issuer;
@@ -138,21 +134,20 @@ class InternalRequestAuthenticationTest {
 
     @Test
     void internalRequestWithSecretIsNotRejectedWhenOAuthEnabled() throws Exception {
-        // Worker heartbeat is a real internal endpoint registered by WorkerResource.
-        HttpResponse<String> response = post("/v1/worker/heartbeat", HEARTBEAT, "Bearer " + SECRET);
+        HttpResponse<String> response = get(DEPLOYMENT, SECRET);
 
         // The internal secret must short-circuit the OAuth2/LDAP filter. Before the fix the
         // filter never received the secret, so this returned 401.
         assertThat(response.statusCode())
                 .as("internal request carrying the secret must bypass OAuth2/LDAP auth")
                 .isNotEqualTo(401);
-        assertThat(response.statusCode()).isEqualTo(409);
-        assertThat(response.body()).contains("re-register", "unregistered-auth-worker");
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains("tenant").doesNotContain(SECRET);
     }
 
     @Test
     void externalRequestWithoutSecretIsStillRejected() throws Exception {
-        HttpResponse<String> response = post("/v1/worker/heartbeat", HEARTBEAT, "Bearer not-the-secret");
+        HttpResponse<String> response = get(DEPLOYMENT, "not-the-secret");
 
         assertThat(response.statusCode())
                 .as("external requests without the internal secret must still be 401 under OAuth2/LDAP")
@@ -161,7 +156,7 @@ class InternalRequestAuthenticationTest {
 
     @Test
     void externalRequestWithNoAuthHeaderIsStillRejected() throws Exception {
-        HttpResponse<String> response = post("/v1/worker/heartbeat", HEARTBEAT, null);
+        HttpResponse<String> response = get(DEPLOYMENT, null);
 
         assertThat(response.statusCode()).isEqualTo(401);
     }
@@ -173,14 +168,14 @@ class InternalRequestAuthenticationTest {
                 null, null, token, null, Map.of(), "127.0.0.1"));
         assertThat(identity.success()).isTrue();
         assertThat(identity.userIdentity().principal()).isEqualTo("alice");
-        var response = post("/v1/worker/heartbeat", HEARTBEAT, "Bearer " + token);
+        var response = get(DEPLOYMENT, token);
         assertThat(response.statusCode()).isEqualTo(403);
         assertThat(response.body()).contains("ACCESS_DENIED", "USER_ERROR").doesNotContain(SECRET);
     }
 
     @Test
     void exactDeploymentLookupOnlyServesInternalRequestsWithoutMetadataService() throws Exception {
-        var path = "/v1/internal/catalog-deployments/lake?incarnation=inc&revision=3";
+        var path = DEPLOYMENT;
         var response = get(path, SECRET);
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.body()).contains("${ENV:KEY}", "tenant").doesNotContain(SECRET);
@@ -194,21 +189,10 @@ class InternalRequestAuthenticationTest {
 
     private HttpResponse<String> get(String path, String token) throws Exception {
         var request = HttpRequest.newBuilder(URI.create(baseUrl + path))
-                .header(ApiVersion.HEADER_NAME, Integer.toString(ApiVersion.CURRENT))
-                .header("Authorization", "Bearer " + token).GET().build();
-        return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-    }
-
-    private HttpResponse<String> post(String path, String body, String authHeader)
-            throws Exception {
-        HttpRequest.Builder builder = HttpRequest.newBuilder()
-                .uri(URI.create(baseUrl + path))
-                .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(body));
-        if (authHeader != null) {
-            builder.header("Authorization", authHeader);
+                .header(ApiVersion.HEADER_NAME, Integer.toString(ApiVersion.CURRENT));
+        if (token != null) {
+            request.header("Authorization", "Bearer " + token);
         }
-        return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+        return httpClient.send(request.GET().build(), HttpResponse.BodyHandlers.ofString());
     }
-
 }

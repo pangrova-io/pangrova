@@ -2238,13 +2238,22 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
     );
 
     expect_mounted(
+        "SourceAuthorityService/ReadMaterializationPublications",
+        source
+            .read_materialization_publications(
+                wire::ReadMaterializationPublicationsRequest::default(),
+            )
+            .await,
+    );
+
+    expect_mounted(
         "SourceAuthorityService/ReadSemanticView",
         source
             .read_semantic_view(wire::ReadSemanticViewRequest::default())
             .await,
     );
 
-    // QueryJournalService (6)
+    // QueryJournalService (8)
     let mut journal =
         wire::query_journal_service_client::QueryJournalServiceClient::new(channel.clone());
     expect_mounted(
@@ -2257,6 +2266,18 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
         "QueryJournalService/ResolveQueryJournal",
         journal
             .resolve_query_journal(wire::ResolveQueryJournalRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "QueryJournalService/ReadLineageDelivery",
+        journal
+            .read_lineage_delivery(wire::ReadLineageDeliveryRequest::default())
+            .await,
+    );
+    expect_mounted(
+        "QueryJournalService/ListQueryTerminalAudits",
+        journal
+            .list_query_terminal_audits(wire::ListQueryTerminalAuditsRequest::default())
             .await,
     );
     expect_mounted(

@@ -71,14 +71,10 @@ present invalid grant. Worker registration bounds every port field to 0–65535;
 the existing zero representation is retained without changing endpoint startup
 rules.
 
-Worker registration carries the unchanged canonical v2 capability inventory in
-its JSON control envelope. Only an authenticated internal service POST to
-`/v1/workers/register` receives the protocol's inclusive 4 MiB encoded-inventory
-bound plus 64 KiB of envelope metadata. Both declared length and streamed bytes
-are limited. Public SQL and other control routes retain their existing request
-limits; a route name or caller-supplied bearer header alone cannot grant the
-registration allowance. This aligns the transport with the existing inventory
-contract rather than removing the ingress bound or adding an AI-specific proto.
+The Worker publishes its canonical v2 Native capability inventory during
+MetaServer registration. The Coordinator uses that process-bound inventory
+for placement. Public HTTP endpoints cannot register a Worker or supply
+a replacement inventory.
 
 The planner places a hash exchange on grouping columns **before** a grouped
 Aggregate, or a singleton exchange before a global Aggregate. An unbounded

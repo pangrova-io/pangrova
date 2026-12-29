@@ -219,18 +219,15 @@ Worker-wide limit; it cannot borrow ordinary stage or Shuffle capacity.
 | `worker.port` | int | `8081` | Listen port for the worker HTTP server |
 | `worker.advertised-host` | string | — | Hostname advertised to the coordinator for control and result fetching. Set explicitly when auto-detection fails (e.g. behind NAT) |
 | `worker.id` | string | `"worker-1"` | Unique identifier for this worker instance |
-| `worker.coordinator-url` | string | — | Coordinator endpoint for status reports and result delivery. Also used for HTTP registration when Meta is absent |
-| `worker.heartbeat-interval` | duration | `"10s"` | Interval between heartbeat reports to the coordinator. Must be smaller than `coordinator.worker.heartbeat-timeout` |
+| `worker.coordinator-url` | string | — | Coordinator endpoint for status reports and result delivery. Membership is handled by MetaServer |
+| `worker.heartbeat-interval` | duration | `"10s"` | Publication interval for the Worker soft telemetry sample in MetaServer |
 
 ## Meta hard membership
 
-The standalone Worker process, the configuration-based `EmbeddedWorker`
-entry point and the combined Coordinator and Worker process all select Meta
-membership when the configuration contains any `meta.client.*` key. Supply
-the full route and TLS settings below. Incomplete settings fail startup.
-Omit the entire `meta.client.*` section to keep HTTP registration.
-To embed a Meta Worker, call `EmbeddedWorker.start(PangrovaConfiguration, int)`.
-The overload that takes a prebuilt `WorkerBootstrapConfig` has no Meta settings.
+Standalone and embedded Workers require the MetaServer route, trust roots
+and enrollment settings. A missing or incomplete selection stops startup.
+Use `EmbeddedWorker.start(PangrovaConfiguration, int)` to supply these
+settings to an embedded Worker.
 
 Enroll the Worker separately and set `meta.client.worker.certificate-chain`
 and `meta.client.worker.private-key` in every topology. Move any existing
@@ -292,7 +289,7 @@ Register, MarkReady, Renew, BeginDrain and Unregister use the typed mTLS
 [Rust MetaServer on bare metal](../deployment/meta-server-bare-metal.md).
 The Worker still uses `worker.coordinator-url` and
 `worker.internal-auth-secret` for task status reporting and result delivery.
-The shared secret must contain at least 32 UTF-8 bytes in Meta mode.
+The Worker requires `meta.client.host` and a shared secret of at least 32 UTF-8 bytes.
 An embedded Worker can derive the URL from the local Coordinator port.
 
 The Worker selects the exact `system/worker-registry/v1` route from the
@@ -328,7 +325,6 @@ shuts down Native and finalizes the process SDK even if the remote outcome
 remains unknown. A failed local drain blocks that finalization. On restart,
 use the same admission directory to reconcile the original membership.
 
-Meta mode does not start the legacy HTTP heartbeat sender. In its place,
 `WorkerHeartbeatBootstrap` schedules one bounded soft telemetry sender at
 `worker.heartbeat-interval` on the same selected mTLS channel while the exact
 current hard lease is Ready and live. Each report carries one monotonic sample
@@ -372,18 +368,18 @@ or change task authorization.
 
 With Meta hard membership installed, the Worker verifies each original canonical task
 through the selected Meta task-selection authority on the same channel using its
-current Ready lease before any admission side effect. The legacy control-epoch fence
+current Ready lease before any admission side effect. The control-epoch fence
 remains armed: only the exact original control epoch returned by that verified proof
 is bound, so retained and maintenance paths sharing the fence stay closed until then
 and afterwards require the exact bound epoch. Unavailable, deadline, expired or
 malformed authority responses reject submission as service unavailable; denied,
 foreign-lease or control-epoch proofs reject as conflict; malformed canonical tasks
-remain bad requests. HTTP registration and the legacy control-epoch handshake remain
-absent in Meta mode, and the legacy handshake remains in use when Meta is not selected.
+remain bad requests. The Worker obtains membership and its control epoch through MetaServer.
+Missing MetaServer settings stop startup before registration.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `meta.client.host` | string | — | MetaServer dial address |
+| `meta.client.host` | string | — | Required MetaServer dial address |
 | `meta.client.port` | int | — | Selected Meta TLS port |
 | `meta.client.tls-server-name` | string | — | Required TLS authority for certificate verification and SNI. For example, dial `10.0.0.8` with the certificate name `meta.example.org`. Set it explicitly even when it matches the dial address. The CA and leaf pin are also required. |
 | `meta.client.cluster-incarnation` | hex | — | Exact opaque cluster incarnation |

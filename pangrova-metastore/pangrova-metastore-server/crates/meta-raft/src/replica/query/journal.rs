@@ -17,6 +17,7 @@ use meta_protocol::{
 };
 pub use meta_state_machine::source::JournalTransferReadPurpose;
 pub use meta_state_machine::source::{
+    DeliveryQuery, DeliveryRead, QueryAuditListing, QueryAuditPage,
     QueryJournalAcceptanceObservation, QueryJournalAcceptanceReadIntent,
     QueryJournalAcceptanceSelector, QueryJournalAcceptedFrameIdentity,
     QueryJournalAcceptedFrameObservation, QueryJournalTransferObservation,
@@ -71,6 +72,119 @@ pub struct JournalClaimIdentity {
     pub accepted_frame: QueryJournalAcceptedFrameIdentity,
     pub terminal_frame: Option<QueryJournalAcceptedFrameIdentity>,
     pub original_replay_valid_through: Option<InstantValue>,
+}
+pub(crate) async fn read_lineage_delivery(
+    root: &ActualRaft,
+    intent: DeliveryQuery,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<JournalReadCut<DeliveryRead>, ReadFailure> {
+    let cut = with_verified_view(
+        root,
+        deadline,
+        clock,
+        move |inner, view, selected, cluster, group, applied, observed| {
+            let (_, _, actor) = match select_actor(
+                inner,
+                view,
+                selected,
+                cluster,
+                group,
+                applied,
+                observed,
+                &intent.source_route,
+                &RootActorRole::Coordinator,
+                certificate,
+                None,
+            )? {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
+            let Some(value) = meta_state_machine::source::read_lineage_delivery(
+                view,
+                selected.generation,
+                applied,
+                &intent,
+                &actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+            )?
+            else {
+                return Ok(Err(ReadFailure::PermissionDenied));
+            };
+            let expires = match expiry(deadline, observed, Some(value.valid_through)) {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(JournalReadCut {
+                applied,
+                observed,
+                expires,
+                value,
+            }))
+        },
+    )
+    .await?;
+    Ok(cut.value)
+}
+pub(crate) async fn list_terminal_audits(
+    root: &ActualRaft,
+    intent: QueryAuditListing,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<JournalReadCut<QueryAuditPage>, ReadFailure> {
+    let cut = with_verified_view(
+        root,
+        deadline,
+        clock,
+        move |inner, view, selected, cluster, group, applied, observed| {
+            let (_, _, issuer) = match select_actor(
+                inner,
+                view,
+                selected,
+                cluster,
+                group,
+                applied,
+                observed,
+                &intent.source_route,
+                &RootActorRole::AuthenticationIssuer,
+                certificate,
+                None,
+            )? {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
+            let Some(value) = meta_state_machine::source::list_query_terminal_audits(
+                view,
+                selected.generation,
+                applied,
+                &intent,
+                &issuer,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+                inner.crypto_provider()?,
+            )?
+            else {
+                return Ok(Err(ReadFailure::PermissionDenied));
+            };
+            let expires = match expiry(deadline, observed, Some(value.valid_through)) {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(JournalReadCut {
+                applied,
+                observed,
+                expires,
+                value,
+            }))
+        },
+    )
+    .await?;
+    Ok(cut.value)
 }
 pub(crate) async fn read_acceptance(
     root: &ActualRaft,

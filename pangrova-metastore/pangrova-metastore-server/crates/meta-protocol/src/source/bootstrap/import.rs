@@ -1059,6 +1059,8 @@ impl PendingSourceImportProof {
         if matches!(
             record.value,
             crate::source::publication::SourceRelativeValue::Subject(_)
+                | crate::source::publication::SourceRelativeValue::Materialization(_)
+                | crate::source::publication::SourceRelativeValue::Lineage(_)
                 | crate::source::publication::SourceRelativeValue::Semantic(_)
                 | crate::source::publication::SourceRelativeValue::Quality(_)
         ) {

@@ -1,9 +1,11 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
@@ -32,6 +34,20 @@ record MetaIcebergPlanningRead(MetaCatalogDeploymentProjection projection, Secre
                 || snapshot.isPresent() && snapshot.getAsLong() != input.snapshot().snapshotId()) {
             throw new AccessDeniedException("Managed Iceberg snapshot is unavailable to this subject");
         }
+        var selectedDeclaration = declaration(table, catalog, access, input);
+        var declaration = selectedDeclaration.selection();
+        access.requireLive();
+        var deployment = new SourceCatalogDeployment(catalog.name(), catalog.incarnationId(), catalog.revision());
+        var proof = new SelectedTableRead(access.tenant(), session.getUser(), access.revision(), deployment, table,
+                declaration.schemaIdentity().orElseThrow().tableIdentity(), input.snapshot().headRevision(),
+                input.snapshot().snapshotId(), input.snapshot().headSha256(), selectedDeclaration.receipt());
+        return Optional.of(new Selection(declaration, proof));
+    }
+
+    record Declaration(ConnectorReadSelection selection, MetadataReceipt receipt) {}
+
+    Declaration declaration(QualifiedTableName table, CatalogSnapshot catalog,
+            CoordinatorMetaCatalogAuthority.Access access, Input input) {
         var descriptor = projection.getCatalogDescriptor(catalog.name()).filter(catalog::matches)
                 .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow(() ->
                         new CatalogBackendException("The managed Iceberg deployment changed"));
@@ -40,11 +56,6 @@ record MetaIcebergPlanningRead(MetaCatalogDeploymentProjection projection, Secre
         var metadata = MetaIcebergOriginals.open(descriptor.properties(), secrets, access, input).primary();
         var declaration = MetaIcebergOriginals.decoder().bind(new SchemaTableName(table.schema(), table.table()),
                 input.uuid(), input.table().location(), input.snapshot().snapshotId(), fields, metadata);
-        access.requireLive();
-        var deployment = new SourceCatalogDeployment(catalog.name(), catalog.incarnationId(), catalog.revision());
-        var proof = new SelectedTableRead(access.tenant(), session.getUser(), access.revision(), deployment, table,
-                declaration.schemaIdentity().orElseThrow().tableIdentity(), input.snapshot().headRevision(),
-                input.snapshot().snapshotId(), input.snapshot().headSha256(), metadata.receipt());
-        return Optional.of(new Selection(declaration, proof));
+        return new Declaration(declaration, metadata.receipt());
     }
 }

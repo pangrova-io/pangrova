@@ -55,6 +55,12 @@ impl Selected<'_, '_> {
             || policy.catalog_incarnation != table.catalog_incarnation
             || policy.head_revision != table.head_revision
             || policy.metadata_location != table.metadata_location
+            || table.column_tags.bindings.keys().any(|(id, _)| {
+                policy
+                    .columns
+                    .binary_search_by_key(id, |column| column.field_id)
+                    .is_err()
+            })
         {
             return Ok(None);
         }

@@ -1346,7 +1346,7 @@ where
 pub(crate) async fn read_catalog_acl(
     root: &ActualRaft,
     route: MetaScopeRoute,
-    tenant: String,
+    tenant: Option<String>,
     principal: String,
     check: Option<meta_state_machine::source::CatalogAclCheck>,
     expected_authorization_revision: Option<u64>,
@@ -1367,7 +1367,7 @@ pub(crate) async fn read_catalog_acl(
                 selected.generation,
                 applied,
                 target,
-                &tenant,
+                tenant.as_deref(),
                 &principal,
                 check.as_ref(),
                 expected_authorization_revision,
@@ -1553,6 +1553,43 @@ pub(crate) async fn read_quality_result(
         clock.clone(),
         move |inner, view, selected, applied, observed, target, actor| {
             meta_state_machine::source::read_quality_result(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &query,
+                actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+            )
+        },
+    )
+    .await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
+/// Select all data and grants from the same view and retain the shorter recovery floor.
+pub(crate) async fn read_materialization_publications(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    query: meta_protocol::source::materialization::PublicationQuery,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<
+    CoordinatorMetadataRead<meta_protocol::source::materialization::PublicationRead>,
+    ReadFailure,
+> {
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_materialization_publications(
                 view,
                 selected.generation,
                 applied,

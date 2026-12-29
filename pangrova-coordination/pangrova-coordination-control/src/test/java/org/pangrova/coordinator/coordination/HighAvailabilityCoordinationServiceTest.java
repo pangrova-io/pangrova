@@ -130,6 +130,18 @@ class HighAvailabilityCoordinationServiceTest {
             assertThat(control.currentLeaderRegistration()).isEmpty();
             assertThat(control.renewLease("node")).isTrue();
             assertThat(control.acquireQueryOwnership("query", "node")).isTrue();
+            long issued = control.getActiveLeaderEpoch();
+            control.stopExternalControl();
+            assertThat(lease.currentHolder("coordinator_leader")).isEmpty();
+            assertThat(control.isLeader("node")).isFalse();
+            assertThat(control.tryBecomeLeader("node")).isFalse();
+            assertThat(control.renewLease("node")).isFalse();
+            assertThatThrownBy(() -> control.start("node")).isInstanceOf(IllegalStateException.class);
+            var successor = lease.tryAcquire("coordinator_leader", "next", Duration.ofSeconds(30)).orElseThrow();
+            assertThat(successor.epoch()).isGreaterThan(issued);
+            control.stopExternalControl();
+            assertThat(lease.currentHolder("coordinator_leader")).contains(successor);
+            assertThat(lease.release("coordinator_leader", "next", successor.epoch())).isTrue();
             assertThat(control.releaseQueryOwnership("query", "node")).isTrue();
             assertThat(unused.coordinatorCount()).isZero();
         }

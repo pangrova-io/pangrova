@@ -124,6 +124,9 @@ service SourceAuthorityService {
   rpc ReadQualityRules(ReadQualityRulesRequest) returns (ReadQualityRulesResponse);
   // Point read only. Returns neither samples nor any authority to execute a rule.
   rpc ReadQualityResult(ReadQualityResultRequest) returns (ReadQualityResultResponse);
+  // Fail closed if one authorized directory exceeds the selected read budget.
+  rpc ReadMaterializationPublications(ReadMaterializationPublicationsRequest)
+      returns (ReadMaterializationPublicationsResponse);
   rpc ReadSemanticView(ReadSemanticViewRequest) returns (ReadSemanticViewResponse);
   // Exact original task admission selection for one canonical network TaskRequest
   // and its externally uploaded immutable write/request frames. No new authority.
@@ -182,6 +185,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_QUALITY_RULE = 44;
   SOURCE_INTENT_KIND_QUALITY_RESULT = 45;
   SOURCE_INTENT_KIND_QUALITY_AUDIT = 46;
+  SOURCE_INTENT_KIND_LINEAGE_DELIVERY = 48;
 }
 
 message SourceAuthorityMutationRequest {
@@ -209,6 +213,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope quality_rule = 25;
     IntentEnvelope quality_result = 26;
     IntentEnvelope quality_audit = 27;
+    IntentEnvelope lineage_delivery = 29;
   }
 }
 
@@ -372,6 +377,16 @@ message SourceQualityRuleOutcome {
 }
 
 // Only a new START grants an upload. Replayed receipts never authorize a PUT.
+// Receipts do not expose SQL, data sets or other retained event details.
+// Only the bound operation can confirm APPEND, CLAIM, ACK or RELEASE.
+message SourceLineageDeliveryOutcome {
+  uint32 action = 1;
+  bytes event_sha256 = 2;
+  bytes payload_sha256 = 3;
+  uint64 claim_revision = 4;
+  AnchorInstant claim_expires_at = 5;
+}
+
 message SourceQualityAuditOutcome {
   bytes occurrence_sha256 = 1;
   int64 epoch = 2;
@@ -432,6 +447,7 @@ message SourceAuthorityMutationReceipt {
     SourceQualityRuleOutcome quality_rule = 28;
     SourceQualityResultOutcome quality_result = 29;
     SourceQualityAuditOutcome quality_audit = 30;
+    SourceLineageDeliveryOutcome lineage_delivery = 32;
   }
 }
 
@@ -714,7 +730,7 @@ message ReadSourceCatalogAclRequest {
   SourceFileAclCheck file_check = 10;
   // When true, tenant must be empty and the server resolves the exact current
   // active tenant membership by principal inside the pinned selected view.
-  // No metadata target fields may accompany this mode.
+  // An exact SQL or FILE target restricts this same view to its selected catalog.
   bool resolve_tenant_from_principal = 11;
   // Projection for a unique current membership. Requires principal resolution
   // and excludes every catalog, privilege and FILE target.
@@ -845,6 +861,8 @@ message IcebergReadColumn {
   string name = 2;
   optional bool readable = 3;
   optional string mask = 4;
+  // Sorted, immutable field-ID bindings selected with this same read policy.
+  repeated ManagedIcebergProperty column_tags = 5;
 }
 
 // A missing policy or an unverified head is unavailable. Never project a
@@ -885,6 +903,8 @@ message IcebergInputObservation {
   repeated IcebergReadColumn columns = 11;
   optional bytes signed_roster_sha256 = 17;
   repeated IcebergReadMember members = 18;
+  // Zero identifies a table that has never accepted a tag mutation.
+  optional uint64 column_tag_revision = 19;
 }
 
 message ReadIcebergInputResponse {
@@ -1063,6 +1083,56 @@ message FileRegistryStorageProfileListObservation {
 message FileRegistryMissing { FileRegistryCut cut = 1; }
 
 // One current source cut. The selected grants must still match this statement's ACL revision.
+message ReadMaterializationPublicationsRequest {
+  ReadRoute route = 1;
+  string tenant = 2;
+  string principal = 3;
+  uint64 expected_authorization_revision = 4;
+  uint64 minimum_publication_revision = 5;
+  AnchorInstant absolute_deadline = 6;
+}
+
+message MaterializationSourceTable {
+  string catalog = 1;
+  string catalog_incarnation = 2;
+  string schema = 3;
+  string table = 4;
+  bytes table_uuid = 5;
+}
+
+// SQL, source vectors and schema bodies stay in the exact provider version.
+message MaterializationHead {
+  string catalog = 1;
+  string catalog_incarnation = 2;
+  string schema = 3;
+  string name = 4;
+  bytes generation_id = 5;
+  uint64 definition_revision = 6;
+  optional bool suspended = 7;
+  AnchorInstant published_at = 8;
+  bytes canonical_publication_ref = 9;
+  repeated MaterializationSourceTable sources = 10;
+}
+
+message MaterializationDirectory {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  string tenant = 5;
+  string principal = 6;
+  uint64 authorization_revision = 7;
+  uint64 publication_revision = 8;
+  repeated MaterializationHead rows = 9;
+}
+
+message ReadMaterializationPublicationsResponse {
+  oneof result {
+    MaterializationDirectory observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
 message ReadSemanticViewRequest {
   ReadRoute route = 1;
   string tenant = 2;

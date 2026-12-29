@@ -7,6 +7,8 @@ mod apply;
 mod file;
 mod iceberg;
 pub(crate) mod journal;
+mod leadership;
+mod lineage;
 mod publication;
 mod quality;
 pub(crate) mod read;
@@ -25,23 +27,25 @@ pub use admission::{
 pub use bootstrap::page::SourceImportView;
 pub use file::registry::read_file_registry;
 pub use journal::{
-    qualify_query_journal_start, qualify_query_journal_transport, read_accepted_task_authority,
-    read_current_query_journal_provider_actor, read_query_journal_acceptance,
-    read_query_journal_transfer, require_journal_owner, JournalTransferReadPurpose,
+    list_query_terminal_audits, qualify_query_journal_start, qualify_query_journal_transport,
+    read_accepted_task_authority, read_current_query_journal_provider_actor,
+    read_query_journal_acceptance, read_query_journal_transfer, require_journal_owner,
+    JournalTransferReadPurpose, QueryAuditListing, QueryAuditPage,
     QueryJournalAcceptanceObservation, QueryJournalAcceptanceReadIntent,
     QueryJournalAcceptanceSelector, QueryJournalAcceptedFrameIdentity,
     QueryJournalAcceptedFrameObservation, QueryJournalTransferObservation,
     QueryJournalTransferReadIntent, ReadTaskApproval, SelectedJournalClaim,
     SelectedQueryJournalAcceptance,
 };
+pub use lineage::{read_lineage_delivery, DeliveryQuery, DeliveryRead};
 pub use meta_protocol::source::acl::{FileAclCheck, FileAclObject};
 pub use read::{
     read_catalog_acl, read_catalog_config_transfer, read_file_acl, read_iceberg_input,
-    read_managed_iceberg_catalog, read_quality_result, read_quality_rules,
-    read_scheduled_quality_rules, read_semantic_view, read_source_active_tenant,
-    read_source_query_admission, read_source_sql_open_receipt, read_source_sql_session,
-    read_write_quality_rules, CatalogAclCheck, EffectiveCatalogAcl, IcebergInputContext,
-    SourceActiveTenantRead, SourceSqlSessionRead,
+    read_managed_iceberg_catalog, read_materialization_publications, read_quality_result,
+    read_quality_rules, read_scheduled_quality_rules, read_semantic_view,
+    read_source_active_tenant, read_source_query_admission, read_source_sql_open_receipt,
+    read_source_sql_session, read_write_quality_rules, CatalogAclCheck, EffectiveCatalogAcl,
+    IcebergInputContext, SourceActiveTenantRead, SourceSqlSessionRead,
 };
 pub use worker::{
     read_worker_execution_authority, SelectedWorkerExecutionProof, WorkerExecutionProofIntent,
@@ -594,6 +598,7 @@ pub(crate) fn stage_source_authority(
         format_domain: domain,
         native_reserve: None,
         catalog_watch: None,
+        write_commit: None,
         proven_new: None,
     };
     let mutation = match transition.plan(&mut selected) {
@@ -614,6 +619,7 @@ pub(crate) fn stage_source_authority(
         native_reserve,
         catalog_watch,
         proven_new,
+        write_commit,
         ..
     } = transition;
     let proven_new =
@@ -677,7 +683,7 @@ pub(crate) fn stage_source_authority(
     };
     selected.compare(batch)?;
     if !proven_new {
-        if !mutation.changes.is_empty() {
+        if !mutation.changes.is_empty() || write_commit.is_some() {
             return Err(err("exact source replay attempted mutation"));
         }
         return Ok(TypedResponse::SourceAuthority(mutation.receipt));
@@ -743,6 +749,9 @@ pub(crate) fn stage_source_authority(
                 &next_domain.encode(revision).map_err(err)?,
             )
             .map_err(err)?;
+    }
+    if let Some(commit) = write_commit {
+        commit.stage(batch)?;
     }
     for change in mutation.changes {
         match change {

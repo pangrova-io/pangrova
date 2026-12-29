@@ -92,7 +92,8 @@ pub use snapshot::{
 
 pub use execution::anchor::{AnchorOutcome, AnchorRequest};
 pub use query::journal::{
-    JournalAcceptanceRead, JournalClaimIdentity, JournalReadCut, JournalTransferReadPurpose,
+    DeliveryQuery, DeliveryRead, JournalAcceptanceRead, JournalClaimIdentity, JournalReadCut,
+    JournalTransferReadPurpose, QueryAuditListing, QueryAuditPage,
     QueryJournalAcceptanceObservation, QueryJournalAcceptanceReadIntent,
     QueryJournalAcceptanceSelector, QueryJournalAcceptedFrameIdentity,
     QueryJournalAcceptedFrameObservation, QueryJournalOriginal, QueryJournalTransferObservation,

@@ -1,5 +1,6 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.config.file.FileStorageConfig;
 
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
@@ -10,9 +11,7 @@ import org.pangrova.worker.resource.memory.NodeMemoryPool;
 import org.pangrova.worker.resource.memory.QueryMemoryPool;
 import org.pangrova.worker.resource.memory.TaskMemoryPool;
 import org.pangrova.worker.write.TestCatalogResourceResolver;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -29,20 +28,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @Tag("native-required")
 class MemoryPoolAssemblyVerificationTest {
 
-    private static StubCoordinatorServer stubCoordinator;
     private WorkerBootstrap bootstrap;
-
-    @BeforeAll
-    static void startStub() throws Exception {
-        stubCoordinator = StubCoordinatorServer.start();
-    }
-
-    @AfterAll
-    static void stopStub() {
-        if (stubCoordinator != null) {
-            stubCoordinator.close();
-        }
-    }
 
     @AfterEach
     void tearDown() {
@@ -132,7 +118,7 @@ class MemoryPoolAssemblyVerificationTest {
                 WorkerBootstrapConfig.ResourceConfig.DEFAULT_SHUFFLE_SPILL_FILES, null,
                 WorkerBootstrapConfig.ResourceConfig.defaults().shuffleChannelLimits());
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                "mem-pool-config", 0, 0, stubCoordinator.baseUrl(),
+                "mem-pool-config", 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, rc, 0, false, new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,
                 null, null,
@@ -154,6 +140,7 @@ class MemoryPoolAssemblyVerificationTest {
 
     private static WorkerBootstrap configuredBootstrap(WorkerBootstrapConfig config) {
         WorkerBootstrap worker = new WorkerBootstrap(TestShuffleServiceConfig.config(config), event -> {});
+        new NativeWorkerMembership().install(worker);
         worker.setCatalogResourceResolver(new TestCatalogResourceResolver((taskId) -> {
             throw new AssertionError("Memory pool assembly must not resolve a catalog");
         }));
@@ -162,7 +149,7 @@ class MemoryPoolAssemblyVerificationTest {
 
     private static WorkerBootstrapConfig configWithDefaults(String workerId) {
         return new WorkerBootstrapConfig(
-                workerId, 0, 0, stubCoordinator.baseUrl(),
+                workerId, 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, WorkerBootstrapConfig.ResourceConfig.defaults(),
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,

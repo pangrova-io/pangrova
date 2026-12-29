@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.persistence.query.api.lineage.LineageQueryRepository.OwnedFact;
+import org.pangrova.persistence.query.api.lineage.LineageQueryRepository.Scope;
 import org.pangrova.query.api.audit.QueryAuditRecord;
 import org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess;
 import io.grpc.Status;
@@ -56,6 +57,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -129,6 +131,20 @@ final class MetaQueryJournalPublisher {
                 new MetaTenantMembership(runtime.sourceCatalogAuthority(), runtime::requireTenantReady),
                 runtime.coordinatorQueryJournalAuthority(), runtime.issuerQueryJournalAuthority(),
                 runtime.queryJournalProviderAuthority());
+    }
+
+    void publishWrite(QueryJournalIntentCodec.WriteFields event, byte[] content) {
+        var deadline = MetaCallDeadline.absoluteAfter(callTimeout);
+        publishWrite(event, content, deadline, MetaCallDeadline.start(deadline, callTimeout));
+    }
+
+    void publishWrite(QueryJournalIntentCodec.WriteFields event, byte[] content, Instant deadline,
+            MetaCallDeadline workflow) {
+        try {
+            transfer.publishWrite(event, content, deadline, workflow);
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException("Managed write transfer remains unconfirmed", failure);
+        }
     }
 
     /** Accepts or exactly replays one already-admitted SQL session query. */
@@ -400,25 +416,54 @@ final class MetaQueryJournalPublisher {
         access.requireCurrent();
         var scope = access.tenant().orElseThrow(() -> new SecurityException("Missing tenant-bound profile identity"));
         return readHistory(queryId, access.principal(), scope.tenantId(), HistoryPurpose.TERMINAL_AUDIT,
-                (accepted, actor, selected) -> {
-                var record = accepted.record();
-                if (record.terminal().isEmpty()) return Optional.empty();
-                access.requireCurrent();
-                var workflow = selected.workflow();
-                var frames = redeem(accepted, actor, selected);
-                var content = transfer.readFrame(frames, true, workflow, () -> {
-                    access.requireCurrent();
-                    selected.requireCurrent().run();
-                    authorities.providerJournal().requireProviderActor(actor, workflow);
-                });
-                var terminal = MetaQueryReceiptFrame.readTerminal(content,
-                        QueryJournalIntentCodec.terminalBytes(record));
-                var audit = terminal.audit().orElseThrow(
-                        () -> new QueryRejectedException("Query evidence exceeded the retained frame budget"));
-                access.requireCurrent();
-                frames.requireLive(workflow);
-                return Optional.of(new TerminalEvidence(record.subject(), recordedState(record), audit));
-            });
+                (accepted, actor, selected) -> terminalEvidence(accepted, actor, selected, access));
+    }
+
+    /** Keep one authorization revision, read horizon and absolute budget across all pages. */
+    List<OwnedFact> datasetLineage(Scope caller, QueryAccess access, String dataset, int limit, boolean source) {
+        access.requireCurrent();
+        var matches = new MetaDatasetLineage(caller, dataset, limit, source);
+        var selected = authorities.tenants().resolve(caller.principal(), caller.tenantId(), callTimeout);
+        var workflow = selected.workflow();
+        var deadline = selected.active().expiresAt();
+        try {
+            var issuer = authorities.issuer().currentIssuerActor(deadline, workflow);
+            var provider = authorities.providerJournal();
+            var actor = provider.currentProviderActor(deadline, workflow);
+            authorities.issuerJournal().forEachTerminalAudit(authorities.issuer(), selected.active(),
+                    issuer, provider, actor, workflow, accepted -> {
+                        var row = terminalEvidence(accepted, actor, selected, access).orElseThrow();
+                        var id = accepted.record().owner().queryId();
+                        row.audit().terminalLineage(id, row.owner(), row.state()).ifPresent(matches::add);
+                    });
+            authorities.tenants().resolve(caller.principal(), caller.tenantId(),
+                    OptionalLong.of(selected.active().authorizationRevision()), deadline, workflow);
+            access.requireCurrent();
+            return matches.results();
+        } catch (StatusRuntimeException | IOException | IllegalStateException | IllegalArgumentException failure) {
+            throw new QueryRejectedException("Meta dataset lineage is unavailable");
+        }
+    }
+
+    private Optional<TerminalEvidence> terminalEvidence(VerifiedAcceptance accepted, VerifiedCurrentActor actor,
+            MetaTenantMembership.Selection selected, QueryAccess access) throws IOException {
+        var record = accepted.record();
+        if (record.terminal().isEmpty()) return Optional.empty();
+        access.requireCurrent();
+        var workflow = selected.workflow();
+        var frames = redeem(accepted, actor, selected);
+        var content = transfer.readFrame(frames, true, workflow, () -> {
+            access.requireCurrent();
+            selected.requireCurrent().run();
+            authorities.providerJournal().requireProviderActor(actor, workflow);
+        });
+        var terminal = MetaQueryReceiptFrame.readTerminal(content,
+                QueryJournalIntentCodec.terminalBytes(record));
+        var audit = terminal.audit().orElseThrow(
+                () -> new QueryRejectedException("Query evidence exceeded the retained frame budget"));
+        access.requireCurrent();
+        frames.requireLive(workflow);
+        return Optional.of(new TerminalEvidence(record.subject(), recordedState(record), audit));
     }
 
     private QueryJournalAuthorityClient.VerifiedAcceptedFrame redeem(VerifiedAcceptance accepted,
@@ -450,6 +495,13 @@ final class MetaQueryJournalPublisher {
                     () -> new QueryRejectedException("Meta execution retirement evidence is unavailable"));
             if (!retired) {
                 return Optional.of(new ReceiptRecovery(null, null));
+            }
+            var write = frames.committedWriteOriginals(workflow);
+            if (write.isPresent()) {
+                var originals = write.orElseThrow();
+                MetaWriteFrame.requireOriginals(record, originals,
+                        transfer.readWrite(frames, originals.redo(), workflow, current),
+                        transfer.readWrite(frames, originals.proposal(), workflow, current));
             }
             var terminal = transfer.readFrame(frames, true, workflow, current);
             var outcome = MetaQueryReceiptFrame.outcome(terminal, QueryJournalIntentCodec.terminalBytes(record));

@@ -1240,6 +1240,7 @@ mod tests {
             head_sha256: good.commitment().unwrap(),
         };
         let table = crate::managed::iceberg::ManagedIcebergTable {
+            column_tags: Default::default(),
             tenant: id.table.tenant.clone(),
             catalog: id.table.catalog.clone(),
             namespace: id.table.schema.clone(),

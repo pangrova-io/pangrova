@@ -99,7 +99,7 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         if (!roster.rules().isEmpty()) {
             var measured = new MetaWriteQualityResults(original, roster, objects.orElseThrow(), current);
             try {
-                proof = Optional.of(measured.evaluate(issuer, session, input, runner.get()));
+                proof = Optional.of(measured.evaluate(issuer, session, input, requireRunner(runner)));
             } catch (IOException failure) {
                 throw new UncheckedIOException("Write measurement publication not confirmed", failure);
             }
@@ -109,11 +109,24 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         return authorization;
     }
 
+    static CoordinatorQualityQueryRunner.Manual requireRunner(Supplier<CoordinatorQualityQueryRunner.Manual> runner) {
+        var active = runner.get();
+        if (active == null) throw new IllegalStateException("Write quality rules require a live measurement runner");
+        return active;
+    }
+
+    /** The admission is immutable. A renewal may only extend the lease of that exact grant. */
+    static boolean currentGrant(ExecutionAnchor admitted, ExecutionAnchor current) {
+        return current != null && MetaExecutionGrants.sameGrant(admitted, current)
+                && !current.expiresAt().isBefore(admitted.expiresAt());
+    }
+
     private static MetaQueryJournalPublisher.InitialQueryEvent requireParent(QueryStateMachine state,
             ExecutionAnchor anchor, SqlSessionAdmission session, WriteCommitEntry intent) {
         var parent = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session);
         if (state == null || state.isTerminal() || !state.hasJournalOwnership() || !state.hasJournalPublisher()
-                || !parent.owner().anchor().equals(anchor) || !parent.owner().anchor().equals(state.journalGrant())
+                || !currentGrant(parent.owner().anchor(), anchor)
+                || !parent.owner().anchor().equals(state.journalGrant())
                 || !state.isOwnedBy(intent.principal()) || !intent.queryId().equals(session.queryId())
                 || !anchor.executionId().equals(session.queryId()) || !intent.tenantId().equals(state.getTenantId())
                 || !intent.principal().equals(parent.subject().principal())

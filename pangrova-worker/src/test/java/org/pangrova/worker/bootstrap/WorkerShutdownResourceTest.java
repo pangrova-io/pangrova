@@ -1,13 +1,12 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.config.file.FileStorageConfig;
 
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.thread.ThreadBudgetTracker;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -20,20 +19,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 @Tag("native-required")
 class WorkerShutdownResourceTest {
-
-    private static StubCoordinatorServer stubCoordinator;
-
-    @BeforeAll
-    static void startStub() throws Exception {
-        stubCoordinator = StubCoordinatorServer.start();
-    }
-
-    @AfterAll
-    static void stopStub() {
-        if (stubCoordinator != null) {
-            stubCoordinator.close();
-        }
-    }
 
     @Test
     void threadPoolShutdown_releasesAllAllocatedThreads() {
@@ -65,7 +50,7 @@ class WorkerShutdownResourceTest {
     @Test
     void bootstrapShutdown_completesWithoutError() {
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                "w-shutdown", 0, 0, stubCoordinator.baseUrl(),
+                "w-shutdown", 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, WorkerBootstrapConfig.ResourceConfig.defaults(),
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
@@ -85,7 +70,7 @@ class WorkerShutdownResourceTest {
     @Test
     void bootstrapShutdown_idempotent() {
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                "w-shutdown-idem", 0, 0, stubCoordinator.baseUrl(),
+                "w-shutdown-idem", 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, WorkerBootstrapConfig.ResourceConfig.defaults(),
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,

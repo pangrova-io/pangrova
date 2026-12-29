@@ -157,12 +157,6 @@ public final class CoordinatorOptions {
 
     // ---- Feature Flags (all default true except security) ----
 
-    public static final ConfigOption<Boolean> METADATA_ENABLED = ConfigOptions.key("metadata.enabled")
-            .booleanType()
-            .defaultValue(true)
-            .withDescription("Enable the metadata module")
-            .build();
-
     public static final ConfigOption<Boolean> GOVERNANCE_ENABLED = ConfigOptions.key("governance.enabled")
             .booleanType()
             .defaultValue(true)
@@ -340,27 +334,6 @@ public final class CoordinatorOptions {
             .build();
 
     // ---- Metadata ----
-
-    public static final ConfigOption<String> METADATA_CATALOG_SEED_DIRECTORY =
-            ConfigOptions.key("metadata.catalog-seed-directory").stringType()
-                    .withDescription("Optional directory of operator-selected, one-time catalog declarations").build();
-
-    public static final ConfigOption<String> METADATA_JDBC_URL = ConfigOptions.key("metadata.jdbc-url")
-            .stringType()
-            .withDescription("JDBC URL for the metadata catalog store")
-            .build();
-
-    public static final ConfigOption<String> METADATA_JDBC_USERNAME = ConfigOptions.key("metadata.jdbc-username")
-            .stringType()
-            .defaultValue("")
-            .withDescription("Metadata database username, supplied separately from the JDBC URL")
-            .build();
-
-    public static final ConfigOption<String> METADATA_JDBC_PASSWORD = ConfigOptions.key("metadata.jdbc-password")
-            .stringType()
-            .defaultValue("")
-            .withDescription("Metadata database password, supplied separately from the JDBC URL")
-            .build();
 
     public static final ConfigOption<String> METADATA_CACHE_L2_PROVIDER = ConfigOptions.key(
             "metadata.cache.l2.provider")

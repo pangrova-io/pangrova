@@ -236,8 +236,6 @@
             <artifactId>pangrova-metastore-materialization-postgresql</artifactId>
             <scope>test</scope>
         </dependency>
-        <!-- Optional quorum coordination (pangrova-coordination-zookeeper) is loaded reflectively
-             by CoordinatorLeaseBootstrap so the default relational backend carries no ZooKeeper SDK. -->
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-indexing-lifecycle</artifactId>

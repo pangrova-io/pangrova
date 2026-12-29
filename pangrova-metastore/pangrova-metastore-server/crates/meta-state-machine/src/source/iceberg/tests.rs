@@ -51,6 +51,7 @@ fn namespace(revision: u64, properties: Vec<(String, String)>) -> SourceCell {
 
 fn table(head_revision: u64) -> SourceCell {
     SourceCell::ManagedIcebergTable(Box::new(ManagedIcebergTable {
+        column_tags: Default::default(),
         tenant: "tenant".into(),
         catalog: "lake".into(),
         catalog_incarnation: "lake-1".into(),
@@ -350,5 +351,78 @@ fn unproven_pointer_change_cannot_race_a_rule_on_the_same_tenant_and_uuid() {
             let plan = decide(db, action.clone()).unwrap();
             assert_eq!(matches!(plan, PlanDecision::Conflict), blocked);
         }
+    });
+}
+
+#[test]
+fn materialization_occupies_original_namespace_and_prevents_table_shadowing() {
+    use meta_protocol::source::materialization::MaterializationCell as Cell;
+    with_db("publication-name", |db, limits| {
+        put(db, limits, namespace(1, vec![]));
+        let create = CreateTable {
+            namespace: "raw".into(),
+            table: "daily".into(),
+            table_uuid: [8; 16],
+            location: "/warehouse/daily".into(),
+            metadata_location: "/warehouse/daily/metadata/init.json".into(),
+            format_version: 2,
+        };
+        let drop_namespace = DropNamespace {
+            namespace: "raw".into(),
+            expected_revision: 1,
+        };
+        let install = |incarnation: &str, id: u8| {
+            let mut head = crate::source::tests::publication("daily", id);
+            head.id.name.schema = "raw".into();
+            head.id.catalog_incarnation = incarnation.into();
+            head.suspended = true;
+            let mut batch = AtomicBatch::new(limits);
+            for cell in [
+                Cell::Clock("tenant".into()),
+                Cell::Generation(head.id.clone()),
+                Cell::Head(Box::new(head)),
+            ] {
+                batch
+                    .put(
+                        Family::State,
+                        &cell.key(1).unwrap(),
+                        &cell.encode(8).unwrap(),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+        };
+        install("retired", 3);
+        assert!(matches!(
+            decide(db, create.clone()).unwrap(),
+            PlanDecision::Applied { .. }
+        ));
+        assert!(matches!(
+            decide(db, drop_namespace.clone()).unwrap(),
+            PlanDecision::Applied { .. }
+        ));
+        install("lake-1", 4);
+        assert!(matches!(
+            decide(db, create).unwrap(),
+            PlanDecision::Conflict
+        ));
+        assert!(matches!(
+            decide(db, drop_namespace).unwrap(),
+            PlanDecision::Conflict
+        ));
+        put(db, limits, table(1));
+        let rename = RenameTable {
+            namespace: "raw".into(),
+            table: "events".into(),
+            table_uuid: [7; 16],
+            expected_head_revision: 1,
+            expected_metadata_location: LOCATION.into(),
+            new_namespace: "raw".into(),
+            new_table: "daily".into(),
+        };
+        assert!(matches!(
+            decide(db, rename).unwrap(),
+            PlanDecision::Conflict
+        ));
     });
 }

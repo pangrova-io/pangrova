@@ -1,5 +1,6 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.testing.nativefixture.NativeWorkerMembership;
 import org.pangrova.config.file.FileStorageConfig;
 
 import java.util.Map;
@@ -10,9 +11,7 @@ import org.pangrova.observability.sdk.config.ObservabilityConfig;
 
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -26,20 +25,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 @Tag("native-required")
 class WorkerObservabilityBootstrapTest {
 
-    private static StubCoordinatorServer stubCoordinator;
     private WorkerBootstrap bootstrap;
-
-    @BeforeAll
-    static void startStub() throws Exception {
-        stubCoordinator = StubCoordinatorServer.start();
-    }
-
-    @AfterAll
-    static void stopStub() {
-        if (stubCoordinator != null) {
-            stubCoordinator.close();
-        }
-    }
 
     @AfterEach
     void tearDown() {
@@ -51,7 +37,7 @@ class WorkerObservabilityBootstrapTest {
     @Test
     void disabledObservabilityStartsCleanly() {
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                "worker-obs-1", 0, 0, stubCoordinator.baseUrl(),
+                "worker-obs-1", 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, WorkerBootstrapConfig.ResourceConfig.defaults(),
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
@@ -68,7 +54,7 @@ class WorkerObservabilityBootstrapTest {
     @Test
     void enabledWithoutOtelConfigFallsBackToNoOp() {
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                "worker-obs-2", 0, 0, stubCoordinator.baseUrl(),
+                "worker-obs-2", 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS, true, null, null, 0, false,
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,
                 null, null,
@@ -85,7 +71,7 @@ class WorkerObservabilityBootstrapTest {
         var obsCfg = new ObservabilityConfig(PangrovaConfiguration.fromYaml(Map.of(
                 "observability.service-name", "pangrova-worker", "observability.otlp-endpoint", "http://localhost:4317")));
         WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                "worker-obs-3", 0, 0, stubCoordinator.baseUrl(),
+                "worker-obs-3", 0, 0, NativeWorkerMembership.UNUSED_REPORTER_URL,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS, true, obsCfg, null, 0, false,
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,
                 null, null,

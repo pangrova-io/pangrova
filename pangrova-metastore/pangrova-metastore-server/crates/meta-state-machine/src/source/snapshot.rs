@@ -2,6 +2,8 @@
 //! selected canonical records from the same inactive/pinned generation.
 //! No provider IO, current ACL replay override, or compatibility row parser.
 mod iceberg;
+mod lineage;
+mod materialization;
 mod quality;
 mod semantic;
 
@@ -424,6 +426,10 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             return Err(err("managed native authority requires qualified original SDK and external recovery proof"));
         }
         match &record.value {
+            SourceRelativeValue::Lineage(cell) => self.check_lineage(record.revision, cell)?,
+            SourceRelativeValue::Materialization(cell) => {
+                self.check_materialization(record.revision, cell)?
+            }
             SourceRelativeValue::Quality(cell) => self.check_quality(record.revision, cell)?,
             SourceRelativeValue::Semantic(cell) => self.check_semantic(record.revision, cell)?,
             SourceRelativeValue::Budget(b) => {
@@ -1709,6 +1715,7 @@ pub struct SourceSnapshotProof {
     stage_slots: BTreeMap<[u8; 32], BTreeSet<u16>>,
     tenant_commitments: BTreeSet<[u8; 32]>,
     session_rosters: BTreeSet<[u8; 32]>,
+    lineage: BTreeMap<String, (u64, Option<u64>)>,
 }
 impl SourceSnapshotProof {
     pub fn new(max_records: usize, max_bytes: usize) -> io::Result<Self> {
@@ -1736,6 +1743,7 @@ impl SourceSnapshotProof {
             stage_slots: BTreeMap::new(),
             tenant_commitments: BTreeSet::new(),
             session_rosters: BTreeSet::new(),
+            lineage: BTreeMap::new(),
         })
     }
     fn observe_reference(
@@ -1754,6 +1762,9 @@ impl SourceSnapshotProof {
         Ok(())
     }
     pub fn observe(&mut self, r: &SourceRelativeRecord, encoded_bytes: usize) -> io::Result<()> {
+        if let SourceRelativeValue::Lineage(cell) = &r.value {
+            self.observe_lineage(cell)?;
+        }
         if r.scope_id != SECURITY_SOURCE_PUBLICATION_SCOPE {
             return Err(err("source snapshot aggregate foreign scope"));
         }
@@ -1934,6 +1945,9 @@ impl SourceSnapshotProof {
         Ok(())
     }
     pub fn finish(self) -> io::Result<Option<(u64, u64)>> {
+        if self.lineage.values().any(|(n, stored)| Some(*n) != *stored) {
+            return Err(err("lineage pending count differs from active deliveries"));
+        }
         if self.records == 0 && self.budget.is_none() {
             return Ok(None);
         }

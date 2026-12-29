@@ -88,9 +88,6 @@ pub(super) async fn read(
             "membership projection requires an unqualified principal",
         ));
     }
-    if resolve_tenant && has_metadata_target {
-        return Err(invalid("resolved tenant ACL read carries metadata target"));
-    }
     let file_check = if let Some(value) = w.file_check.as_ref() {
         if has_metadata_target {
             return Err(invalid("file ACL check cannot carry metadata target"));
@@ -177,12 +174,8 @@ pub(super) async fn read(
             };
             return publish(service, R::Membership(observation), v.publication);
         }
-        let v = if file_check.is_some() || resolve_tenant {
-            let tenant = if resolve_tenant {
-                None
-            } else {
-                Some(w.tenant.clone())
-            };
+        let tenant = (!resolve_tenant).then(|| w.tenant.clone());
+        let v = if file_check.is_some() {
             service
                 .root
                 .read_file_acl(
@@ -201,7 +194,7 @@ pub(super) async fn read(
                 .root
                 .read_catalog_acl(
                     target.clone(),
-                    w.tenant.clone(),
+                    tenant,
                     w.principal.clone(),
                     metadata_check,
                     expected,

@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Tenant directory of published generations. Publication bodies remain immutable
+//! provider objects. The tenant clock survives deletion of the last head.
+use crate::{
+    command::{framed, read_frame, text, InstantValue},
+    managed::iceberg::{require_name as identifier, ManagedTableTarget, MAX_IDENTIFIER_BYTES},
+    object::ImmutableObjectRef,
+    root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
+    source::{
+        acl::{TableIdentity, FEATURE_SOURCE_PUBLICATION},
+        session::{id, require_hash},
+    },
+    state::generation_prefix,
+    storage::{self, CodecError, Cursor, Kind},
+};
+
+const CLOCK: u8 = 1;
+const HEAD: u8 = 2;
+const GENERATION: u8 = 3;
+const MAX_CELL: usize = 64 * 1024;
+const MAX_BODY: u64 = 1024 * 1024;
+const MAX_SOURCES: usize = 512;
+pub const MAX_HEADS: usize = 1024;
+
+fn string(r: &mut Cursor<'_>) -> Result<String, CodecError> {
+    String::from_utf8(read_frame(r, MAX_IDENTIFIER_BYTES)?).map_err(|_| CodecError::Utf8)
+}
+
+fn prefix(generation: u64, kind: u8) -> Result<Vec<u8>, CodecError> {
+    let mut key = generation_prefix(generation)?;
+    key.extend([68, 1]);
+    framed(&mut key, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
+    framed(&mut key, &[kind])?;
+    Ok(key)
+}
+
+fn scoped(generation: u64, kind: u8, tenant: &str) -> Result<Vec<u8>, CodecError> {
+    identifier(tenant)?;
+    let mut key = prefix(generation, kind)?;
+    framed(&mut key, tenant.as_bytes())?;
+    Ok(key)
+}
+
+pub fn clock_key(generation: u64, tenant: &str) -> Result<Vec<u8>, CodecError> {
+    scoped(generation, CLOCK, tenant)
+}
+
+pub fn heads_prefix(generation: u64, tenant: &str) -> Result<Vec<u8>, CodecError> {
+    scoped(generation, HEAD, tenant)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicationId {
+    pub name: TableIdentity,
+    pub catalog_incarnation: String,
+    pub generation_id: [u8; 16],
+}
+
+/// Group names by their owning catalog incarnation. A recreated catalog
+/// cannot inherit a published name or obstruct retirement of a prior owner.
+pub fn namespace_prefix(
+    generation: u64,
+    tenant: &str,
+    catalog: &str,
+    incarnation: &str,
+    namespace: &str,
+) -> Result<Vec<u8>, CodecError> {
+    let mut key = heads_prefix(generation, tenant)?;
+    for value in [catalog, incarnation, namespace] {
+        identifier(value)?;
+        key.extend(value.as_bytes());
+        key.push(0);
+    }
+    Ok(key)
+}
+
+pub fn head_key(
+    generation: u64,
+    incarnation: &str,
+    name: &TableIdentity,
+) -> Result<Vec<u8>, CodecError> {
+    let mut key = namespace_prefix(
+        generation,
+        &name.tenant,
+        &name.catalog,
+        incarnation,
+        &name.schema,
+    )?;
+    identifier(&name.table)?;
+    key.extend(name.table.as_bytes());
+    key.push(0);
+    Ok(key)
+}
+
+impl PublicationId {
+    pub fn head_key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
+        head_key(generation, &self.catalog_incarnation, &self.name)
+    }
+    pub fn generation_key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
+        if self.generation_id == [0; 16] {
+            return Err(CodecError::Bounds);
+        }
+        let mut key = prefix(generation, GENERATION)?;
+        key.extend(self.generation_id);
+        Ok(key)
+    }
+    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.head_key(1)?;
+        self.generation_key(1)?;
+        self.name.append(p)?;
+        identifier(&self.catalog_incarnation)?;
+        framed(p, self.catalog_incarnation.as_bytes())?;
+        p.extend(self.generation_id);
+        Ok(())
+    }
+    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            name: TableIdentity::read(r)?,
+            catalog_incarnation: string(r)?,
+            generation_id: id(r)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaterializationHead {
+    pub id: PublicationId,
+    pub definition_revision: u64,
+    pub suspended: bool,
+    pub published_at: InstantValue,
+    pub publication: ImmutableObjectRef,
+    pub sources: Vec<ManagedTableTarget>,
+}
+
+impl MaterializationHead {
+    pub fn publication_reference(&self) -> Result<Vec<u8>, CodecError> {
+        let mut out = Vec::new();
+        require_hash(&self.publication.scope_sha256)?;
+        require_hash(&self.publication.content_sha256)?;
+        self.publication.append(&mut out, MAX_BODY)?;
+        Ok(out)
+    }
+
+    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.id.append(p)?;
+        if self.definition_revision == 0
+            || self.definition_revision > i64::MAX as u64
+            || self.sources.is_empty()
+            || self.sources.len() > MAX_SOURCES
+        {
+            return Err(CodecError::Bounds);
+        }
+        p.extend(self.definition_revision.to_be_bytes());
+        p.push(self.suspended.into());
+        self.published_at.validate_micros()?;
+        self.published_at.append(p);
+        p.extend(self.publication_reference()?);
+        p.extend((self.sources.len() as u16).to_be_bytes());
+        let mut previous = None;
+        let mut unique = std::collections::BTreeSet::new();
+        for source in &self.sources {
+            let key = (&source.catalog, &source.schema, &source.table);
+            if source.tenant != self.id.name.tenant
+                || previous.is_some_and(|prior| prior >= key)
+                || !unique.insert(source.table_uuid)
+            {
+                return Err(CodecError::Inconsistent);
+            }
+            source.append(p)?;
+            if p.len() > MAX_CELL {
+                return Err(CodecError::Bounds);
+            }
+            previous = Some(key);
+        }
+        Ok(())
+    }
+
+    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let id = PublicationId::read(r)?;
+        let definition_revision = r.u64()?;
+        let suspended = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(CodecError::NonCanonical),
+        };
+        let published_at = InstantValue::read(r)?;
+        let publication = ImmutableObjectRef::read(r, MAX_BODY)?;
+        let n = usize::from(r.u16()?);
+        if n == 0 || n > MAX_SOURCES {
+            return Err(CodecError::Bounds);
+        }
+        let sources = (0..n)
+            .map(|_| ManagedTableTarget::read(r))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            id,
+            definition_revision,
+            suspended,
+            published_at,
+            publication,
+            sources,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MaterializationCell {
+    Clock(String),
+    Head(Box<MaterializationHead>),
+    Generation(PublicationId),
+}
+
+impl MaterializationCell {
+    pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
+        match self {
+            Self::Clock(tenant) => clock_key(generation, tenant),
+            Self::Head(head) => head.id.head_key(generation),
+            Self::Generation(id) => id.generation_key(generation),
+        }
+    }
+    pub fn encode(&self, revision: u64) -> Result<Vec<u8>, CodecError> {
+        if revision == 0 || revision > i64::MAX as u64 {
+            return Err(CodecError::Bounds);
+        }
+        let mut p = Vec::new();
+        match self {
+            Self::Clock(tenant) => {
+                identifier(tenant)?;
+                p.push(CLOCK);
+                framed(&mut p, tenant.as_bytes())?;
+            }
+            Self::Head(head) => {
+                p.push(HEAD);
+                head.append(&mut p)?;
+            }
+            Self::Generation(id) => {
+                p.push(GENERATION);
+                id.append(&mut p)?;
+            }
+        }
+        storage::encode(
+            Kind::SourceMaterialization,
+            revision,
+            FEATURE_SOURCE_PUBLICATION,
+            &p,
+            MAX_CELL,
+        )
+    }
+    pub fn decode(bytes: &[u8]) -> Result<(u64, Self), CodecError> {
+        let (revision, _, payload) = storage::decode(
+            Kind::SourceMaterialization,
+            bytes,
+            FEATURE_SOURCE_PUBLICATION,
+            MAX_CELL,
+        )?;
+        let mut r = Cursor::new(payload);
+        let value = match r.u8()? {
+            CLOCK => Self::Clock(string(&mut r)?),
+            HEAD => Self::Head(Box::new(MaterializationHead::read(&mut r)?)),
+            GENERATION => Self::Generation(PublicationId::read(&mut r)?),
+            _ => return Err(CodecError::Kind),
+        };
+        r.finish()?;
+        if value.encode(revision)? != bytes {
+            return Err(CodecError::NonCanonical);
+        }
+        Ok((revision, value))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PublicationQuery {
+    pub tenant: String,
+    pub principal: String,
+    pub authorization_revision: u64,
+    pub minimum_publication_revision: u64,
+}
+
+impl PublicationQuery {
+    pub fn validate(&self) -> Result<(), CodecError> {
+        identifier(&self.tenant)?;
+        text(&self.principal)?;
+        if self.principal.contains('\0')
+            || self.principal.encode_utf16().count() > 512
+            || self.authorization_revision == 0
+            || self.authorization_revision > i64::MAX as u64
+            || self.minimum_publication_revision > i64::MAX as u64
+        {
+            return Err(CodecError::Bounds);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PublicationRead {
+    pub valid_through: InstantValue,
+    pub revision: u64,
+    pub rows: Vec<MaterializationHead>,
+}

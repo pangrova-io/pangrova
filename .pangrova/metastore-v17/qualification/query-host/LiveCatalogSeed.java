@@ -229,7 +229,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         assertEquals(row.metadataLocation(), input.table().metadataLocation());
         assertEquals(original.metadataRevision(), input.metadata());
         assertEquals(original.metadataSha256(), input.metadataSha256());
-        assertEquals(List.of(new IcebergInputReader.Column(1, "id", true, Optional.empty())), input.columns());
+        assertEquals(List.of(new IcebergInputReader.Column(1, "id", true, Optional.empty(), Map.of())), input.columns());
         assertTrue(input.rowFilter().isEmpty());
         assertTrue(input.membershipSha256().isEmpty());
         assertTrue(input.signedRosterSha256().isPresent());

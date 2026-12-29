@@ -52,6 +52,14 @@ pub enum ManagedIcebergCatalogAction {
         new_namespace: String,
         new_table: String,
     },
+    ColumnTag {
+        namespace: String,
+        table: String,
+        table_uuid: [u8; 16],
+        expected_head_revision: u64,
+        expected_metadata_location: String,
+        change: super::ColumnTagChange,
+    },
     DropTable {
         namespace: String,
         table: String,
@@ -71,6 +79,7 @@ impl ManagedIcebergCatalogAction {
             Self::CommitTable { .. } => 5,
             Self::RenameTable { .. } => 6,
             Self::DropTable { .. } => 7,
+            Self::ColumnTag { .. } => 9,
         }
     }
 
@@ -173,6 +182,21 @@ impl ManagedIcebergCatalogAction {
                     return Err(CodecError::Inconsistent);
                 }
             }
+            Self::ColumnTag {
+                namespace,
+                table,
+                table_uuid,
+                expected_head_revision,
+                expected_metadata_location,
+                change,
+            } => {
+                append_name(out, namespace)?;
+                append_name(out, table)?;
+                out.extend(uuid_bytes(*table_uuid)?);
+                out.extend(revision(*expected_head_revision)?.to_be_bytes());
+                append_location(out, expected_metadata_location)?;
+                change.append(out)?;
+            }
             Self::DropTable {
                 namespace,
                 table,
@@ -261,6 +285,14 @@ impl ManagedIcebergCatalogAction {
                 expected_metadata_location: read_location(r)?,
                 new_namespace: read_name(r)?,
                 new_table: read_name(r)?,
+            },
+            9 => Self::ColumnTag {
+                namespace: read_name(r)?,
+                table: read_name(r)?,
+                table_uuid: r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,
+                expected_head_revision: r.u64()?,
+                expected_metadata_location: read_location(r)?,
+                change: super::ColumnTagChange::read(r)?,
             },
             7 => Self::DropTable {
                 namespace: read_name(r)?,

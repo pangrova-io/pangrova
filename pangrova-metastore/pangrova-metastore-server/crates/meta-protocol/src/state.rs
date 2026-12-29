@@ -1696,7 +1696,7 @@ pub fn validate_relative_record(
             value,
         });
     }
-    if matches!(k.first(), Some(30..=33 | 35..=38 | 41 | 63 | 65)) {
+    if matches!(k.first(), Some(30..=33 | 35..=38 | 41 | 63 | 65 | 68 | 69)) {
         let record =
             crate::source::publication::validate_source_relative_record(auxiliary, k, value)?;
         let scope_id = record.scope_id.clone();

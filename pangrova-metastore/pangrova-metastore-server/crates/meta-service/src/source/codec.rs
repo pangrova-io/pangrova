@@ -263,6 +263,15 @@ pub(super) fn receipt(
             exclusive_namespace_sha256: exclusive_namespace_sha256.to_vec(),
             custody_root_sha256: custody_root_sha256.to_vec(),
         }),
+        SourceOutcome::LineageDelivery(o) => {
+            O::LineageDelivery(wire::SourceLineageDeliveryOutcome {
+                action: u32::from(o.action),
+                event_sha256: o.event_sha256.to_vec(),
+                payload_sha256: o.payload_sha256.to_vec(),
+                claim_revision: o.claim_revision,
+                claim_expires_at: o.expires_at.map(wire_time),
+            })
+        }
         SourceOutcome::QualityAudit(o) => O::QualityAudit(wire::SourceQualityAuditOutcome {
             occurrence_sha256: o.occurrence_sha256.to_vec(),
             epoch: o.epoch,

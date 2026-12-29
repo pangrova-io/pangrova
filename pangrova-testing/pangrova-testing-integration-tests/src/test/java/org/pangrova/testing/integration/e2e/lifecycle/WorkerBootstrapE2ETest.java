@@ -1,180 +1,112 @@
 package org.pangrova.testing.integration.e2e.lifecycle;
 
-import org.pangrova.config.file.FileStorageConfig;
-
-import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap;
-import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig;
-import org.pangrova.worker.bootstrap.WorkerBootstrap;
-import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
-import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.TestProjectPaths;
 
+import javax.tools.ToolProvider;
+import java.io.File;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
 
 /**
- * E2E test: Worker bootstrap against a real Coordinator.
- *
- * <p>Starts a real CoordinatorBootstrap on an ephemeral port, then starts
- * WorkerBootstrap pointing at that coordinator URL. Validates the full
- * registration chain: Worker HTTP POST /v1/workers/register → Coordinator
- * WorkerResource → WorkerManager.registerWorker.</p>
- *
- * <p>Requires the latest packaged Native runtime and its real result server.
- * The {@code native-required} tag selects prerequisites, not a simulated
- * execution mode; full-regression must execute these tests.</p>
+ * Each trial starts an actual Coordinator before a Native Worker, then follows the same
+ * incarnation through Ready and retirement on a separately launched Rust MetaServer.
+ * The isolated process owns the JNI runtime, mTLS identities and versioned MinIO bucket.
  */
 @Tag("native-required")
 @Tag("native-runtime-owner")
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @ResourceLock("pangrova-packaged-native-runtime")
 class WorkerBootstrapE2ETest extends ContainerTestBase {
+    private static final Path ROOT = TestProjectPaths.findProjectRoot();
+    private String lifecycleClasspath;
 
-    private CoordinatorBootstrap coordinator;
-    private WorkerBootstrap worker;
-    private BootstrapSecurityAuthority authority;
-    @TempDir
-    Path shuffleSpillDirectory;
-
-    @AfterEach
-    void tearDown() throws Exception {
-        Exception failure = null;
-        if (worker != null) {
-            try { worker.shutdown(); } catch (RuntimeException cleanup) { failure = cleanup; }
-            worker = null;
+    @BeforeAll
+    void assembleLifecycleProbe(@TempDir Path classes) {
+        // Reuse the reactor's own test outputs without introducing client-to-server dependencies.
+        var runtime = new ArrayList<String>();
+        runtime.add(classes.toString());
+        runtime.add(System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")));
+        for (String module : List.of("pangrova-metastore/pangrova-metastore-client",
+                "pangrova-server/pangrova-server-coordinator", "pangrova-coordination/pangrova-coordination-control",
+                "pangrova-filesystem/pangrova-filesystem-s3")) {
+            var fixtures = ROOT.resolve(module).resolve("target/test-classes");
+            assertThat(fixtures).as("Same-revision reactor fixtures for %s", module).isDirectory();
+            runtime.add(fixtures.toString());
         }
-        if (coordinator != null) {
-            try { coordinator.shutdown(); } catch (RuntimeException cleanup) {
-                if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
-            }
-            coordinator = null;
-        }
-        if (authority != null) {
-            try { authority.close(); } catch (Exception cleanup) {
-                if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
-            }
-            authority = null;
-        }
-        if (failure != null) throw failure;
+        lifecycleClasspath = String.join(File.pathSeparator, runtime);
+        var source = ROOT.resolve(".pangrova/metastore-v17/qualification/query-host");
+        int result = ToolProvider.getSystemJavaCompiler().run(null, null, null,
+                "-proc:none", "--release", "17", "-encoding", "UTF-8", "-cp", lifecycleClasspath,
+                "-d", classes.toString(), source.resolve("LiveWorkerProcess.java").toString(),
+                source.resolve("WorkerLifecycleQualification.java").toString());
+        assertThat(result).as("Worker lifecycle probe compilation").isZero();
     }
 
     @Test
-    void workerRegistersWithRealCoordinator() throws Exception {
-        coordinator = startCoordinator("coord-e2e-reg");
-        String coordinatorUrl = "http://localhost:" + coordinator.getHttpPort();
-
-        worker = startWorker("worker-e2e-reg", coordinatorUrl, shuffleSpillDirectory);
-
-        assertThat(worker.isStarted()).isTrue();
-        assertThat(worker.getTaskManager()).isNotNull();
-        assertThat(worker.getHttpPort()).isGreaterThan(0);
-
-        // Coordinator should have the worker registered
-        assertThat(coordinator.getWorkerManager()).isNotNull();
-        assertThat(coordinator.getWorkerManager().getActiveWorkers()).hasSize(1);
+    void workerRegistersWithRealCoordinator(@TempDir Path work) throws Exception {
+        verifyLifecycle("coord-e2e-reg", "worker-e2e-reg", work);
     }
 
     @Test
-    void workerShutdownDeregistersFromCoordinator() throws Exception {
-        coordinator = startCoordinator("coord-e2e-dereg");
-        String coordinatorUrl = "http://localhost:" + coordinator.getHttpPort();
-
-        worker = startWorker("worker-e2e-dereg", coordinatorUrl, shuffleSpillDirectory);
-        assertThat(coordinator.getWorkerManager().getActiveWorkers()).hasSize(1);
-
-        worker.shutdown();
-        worker = null;
-
-        // After deregistration, worker count should drop
-        assertThat(coordinator.getWorkerManager().getActiveWorkers()).isEmpty();
+    void workerShutdownDeregistersFromCoordinator(@TempDir Path work) throws Exception {
+        verifyLifecycle("coord-e2e-dereg", "worker-e2e-dereg", work);
     }
 
     @Test
-    void workerBootstrapFullLifecycleWithRealCoordinator() throws Exception {
-        coordinator = startCoordinator("coord-e2e-lc");
-        String coordinatorUrl = "http://localhost:" + coordinator.getHttpPort();
-
-        worker = startWorker("worker-e2e-lc", coordinatorUrl, shuffleSpillDirectory);
-        assertThat(worker.isStarted()).isTrue();
-
-        assertThatCode(() -> {
-            worker.shutdown();
-            worker = null;
-        }).doesNotThrowAnyException();
+    void workerBootstrapFullLifecycleWithRealCoordinator(@TempDir Path work) throws Exception {
+        verifyLifecycle("coord-e2e-lc", "worker-e2e-lc", work);
     }
 
     @Test
-    void bootstrapStartsAndStopsCleanlyForDistinctWorkerIds() throws Exception {
-        // Preserve the original five property trials using actual registered Worker identities.
+    void bootstrapStartsAndStopsCleanlyForDistinctWorkerIds(@TempDir Path work) throws Exception {
         for (int trial = 0; trial < 5; trial++) {
-            coordinator = startCoordinator("coord-property-" + trial);
-            String id = "wec-" + UUID.randomUUID();
-            worker = startWorker(id, "http://localhost:" + coordinator.getHttpPort(), shuffleSpillDirectory);
-            assertThat(worker.isStarted()).isTrue();
-            assertThat(worker.getTaskManager()).isNotNull();
-            assertThat(coordinator.getWorkerManager().getActiveWorkers()).hasSize(1);
-            worker.shutdown();
-            assertThat(worker.isStarted()).isFalse();
-            assertThat(coordinator.getWorkerManager().getActiveWorkers()).isEmpty();
-            tearDown();
+            verifyLifecycle("coord-property-" + trial, "wec-" + UUID.randomUUID(),
+                    Files.createDirectory(work.resolve("trial-" + trial)));
         }
     }
 
     @Test
-    void workerBootstrapStartsWithExecutionEngine() throws Exception {
-        coordinator = startCoordinator("coord-engine");
-        worker = startWorker("wec-engine-test", "http://localhost:" + coordinator.getHttpPort(),
-                shuffleSpillDirectory);
-        assertThat(worker.isStarted()).isTrue();
-        assertThat(worker.getTaskManager()).isNotNull();
-        assertThat(worker.getTaskManager().getSharedNativeExecutor()).isPresent();
-        assertThatCode(worker::shutdown).doesNotThrowAnyException();
-        assertThat(worker.isStarted()).isFalse();
+    void workerBootstrapStartsWithExecutionEngine(@TempDir Path work) throws Exception {
+        verifyLifecycle("coord-engine", "wec-engine-test", work);
     }
 
-    private CoordinatorBootstrap startCoordinator(String id) throws Exception {
-        authority = new BootstrapSecurityAuthority();
-        CoordinatorBootstrapConfig config = authority.config(id);
-        coordinator = new CoordinatorBootstrap(config);
-        coordinator.start();
-        assertThat(coordinator.isStarted()).isTrue();
-        assertThat(coordinator.getHttpPort()).isGreaterThan(0);
-        return coordinator;
-    }
-
-    private WorkerBootstrap startWorker(
-            String workerId, String coordinatorUrl, Path shuffleSpillDirectory) throws java.io.IOException {
-        var defaults = WorkerBootstrapConfig.ResourceConfig.defaults();
-        var resources = new WorkerBootstrapConfig.ResourceConfig(
-                defaults.memoryBudgetBytes(), defaults.systemReservedBytes(),
-                defaults.queryThreads(), defaults.ioThreads(), defaults.schedulerThreads(),
-                defaults.spillDirectory(), defaults.nodeMemoryBytes(),
-                defaults.pressureThresholdLow(), defaults.pressureThresholdMedium(),
-                defaults.pressureThresholdHigh(), defaults.pressureThresholdCritical(),
-                defaults.shuffleRetentionBytes(), defaults.shuffleTransitBytes(),
-                defaults.shuffleSpillBytes(), defaults.shuffleSpillFiles(),
-                shuffleSpillDirectory.toAbsolutePath().toString(), defaults.shuffleChannelLimits());
-        WorkerBootstrapConfig config = new WorkerBootstrapConfig(
-                workerId, 0, 0, coordinatorUrl,
-                WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
-                false, null, resources, 0, false,
-                new WorkerBootstrapConfig.RegistrationRetryConfig(3, 100, 1000),
-                null, authority.secret(),
-                null, null,
-                org.pangrova.testing.testkit.network.TestNetworkAddresses.routableIpv4().getHostAddress(),
-                null,
-                org.pangrova.worker.function.NativeFunctionConfig.DEFAULT,
-                WorkerBootstrapConfig.TransportSecurityConfig.disabled(), org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
-                FileStorageConfig.unconfigured());
-        worker = new WorkerBootstrap(config, event -> {});
-        worker.installProductionCatalogRuntime();
-        worker.start();
-        return worker;
+    private void verifyLifecycle(String coordinator, String worker, Path work) throws Exception {
+        var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "--add-opens=java.base/java.nio=ALL-UNNAMED", "--add-opens=java.base/java.util=ALL-UNNAMED",
+                "-Xmx1g", "-Djava.io.tmpdir=" + work));
+        var binary = System.getProperty("pangrova.meta.server.bin");
+        if (binary != null) command.add("-Dpangrova.meta.server.bin=" + Path.of(binary).toAbsolutePath());
+        command.addAll(List.of("-cp", lifecycleClasspath, "org.pangrova.metastore.client.WorkerLifecycleQualification",
+                Files.createDirectory(work.resolve("authority")).toString(), coordinator, worker));
+        var log = work.resolve("lifecycle.log");
+        var builder = new ProcessBuilder(command).directory(ROOT.toFile()).redirectErrorStream(true)
+                .redirectOutput(log.toFile());
+        builder.environment().put("PANGROVA_REQUIRE_META_INTEROP", "1");
+        var process = builder.start();
+        try {
+            assertThat(process.waitFor(5, TimeUnit.MINUTES)).as("Worker lifecycle deadline for %s", worker).isTrue();
+            var output = Files.readString(log);
+            assertThat(process.exitValue()).withFailMessage(() -> output).isZero();
+            assertThat(output).contains("PASS Worker lifecycle " + coordinator + " " + worker)
+                    .doesNotContain("finalizeS3FileSystem() was not called", "SIGSEGV");
+        } finally {
+            if (process.isAlive()) {
+                process.descendants().forEach(ProcessHandle::destroy);
+                process.destroyForcibly().waitFor();
+            }
+        }
     }
 }

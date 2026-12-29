@@ -38,6 +38,6 @@ final class MetaManagedInsertTest {
                 version, 1024);
         return new Input(uuid, table, new Snapshot(1, snapshot, "13".repeat(32)), metadata, "14".repeat(32),
                 Optional.empty(), Optional.of("15".repeat(32)), List.of(), filter ? Optional.of("id > 3")
-                        : Optional.empty(), List.of(new Column(1, "id", true, Optional.empty())), end);
+                        : Optional.empty(), List.of(new Column(1, "id", true, Optional.empty(), java.util.Map.of())), 0, end);
     }
 }

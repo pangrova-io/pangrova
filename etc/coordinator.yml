@@ -62,11 +62,7 @@ coordinator:
 
   # ── High Availability ───────────────────────────────────────
   #
-  # Leader election uses the metadata DataSource and the distributed_lease
-  # table in pangrova_meta. All coordinator nodes MUST share that metadata
-  # database. There is no separate HA database and no coordinator.ha.jdbc-url
-  # option. coordinator.ha.enabled is declared in CoordinatorOptions but is
-  # not read by the current bootstrap.
+  # Membership and execution ownership require an enrolled MetaServer identity.
   ha:
     enabled: true
 
@@ -118,12 +114,6 @@ coordinator:
 
 # ── Metadata ─────────────────────────────────────────────────
 metadata:
-  enabled: true
-  jdbc-url: "jdbc:postgresql://${PANGROVA_DB_HOST}:${PANGROVA_DB_PORT:-5432}/pangrova_meta"
-  jdbc-username: "${PANGROVA_DB_USERNAME}"
-  jdbc-password: "${PANGROVA_DB_PASSWORD}"
-
-  # ── Metadata Cache ────────────────────────────────────────
   cache:
     # Per-node on-heap cache for schema and partition stats.
     l1-max-size: 50000

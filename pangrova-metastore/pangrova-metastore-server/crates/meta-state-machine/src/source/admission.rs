@@ -529,6 +529,16 @@ pub fn qualify_source_transport(
             }
             SourceAuthorization { expires_at: None }
         }
+        SourceIntent::LineageDelivery(_) => {
+            let Some(until) =
+                super::read::selected_reader_deadline(&mut selected, target, transport, now)?
+            else {
+                no!()
+            };
+            SourceAuthorization {
+                expires_at: Some(until),
+            }
+        }
         SourceIntent::QualityAudit(i) => {
             let Some((until, _)) = selected.quality_audit(target, transport, i, now, provider)?
             else {

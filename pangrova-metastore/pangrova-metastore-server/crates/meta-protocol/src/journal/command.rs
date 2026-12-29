@@ -5,7 +5,7 @@ use crate::{
     index::Hash,
     journal::acceptance::{
         JournalProviderActor, QueryJournalDraft, QueryJournalRecord, QueryJournalTerminalDraft,
-        FEATURE_QUERY_JOURNAL,
+        QueryWriteDraft, FEATURE_QUERY_JOURNAL,
     },
     object::ImmutableObjectRef,
     receipt::archive::retention::{ArchiveAdmissionEvidence, FEATURE_ARCHIVE},
@@ -128,6 +128,7 @@ pub enum QueryJournalIntent {
         terminal: bool,
     },
     ReserveTerminal(QueryJournalTerminalDraft),
+    ReserveWrite(QueryWriteDraft),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JournalTransportRole {
@@ -153,6 +154,7 @@ impl QueryJournalIntent {
                 terminal: false, ..
             } => 6,
             Self::ReserveTerminal(_) => 7,
+            Self::ReserveWrite(_) => 12,
             Self::Start { terminal: true, .. } => 8,
             Self::Ack { terminal: true, .. } => 9,
             Self::Verify { terminal: true, .. } => 10,
@@ -171,6 +173,11 @@ impl QueryJournalIntent {
                 *administrator_revision,
             ),
             Self::Reserve(v) => (
+                JournalTransportRole::Coordinator,
+                v.owner.coordinator_certificate_sha256,
+                v.owner.coordinator_enrollment_revision,
+            ),
+            Self::ReserveWrite(v) => (
                 JournalTransportRole::Coordinator,
                 v.owner.coordinator_certificate_sha256,
                 v.owner.coordinator_enrollment_revision,
@@ -209,6 +216,10 @@ impl QueryJournalIntent {
                 query(&mut p, &v.owner.execution_id)?;
                 p.extend(v.event_id);
             }
+            Self::ReserveWrite(v) => {
+                query(&mut p, &v.owner.execution_id)?;
+                p.extend(v.event_id);
+            }
             Self::ReserveTerminal(v) => {
                 query(&mut p, &v.owner.execution_id)?;
                 p.extend(v.event_id);
@@ -228,6 +239,7 @@ impl QueryJournalIntent {
         match self {
             Self::Reserve(v) => Some((&v.owner.execution_id, v.event_id)),
             Self::ReserveTerminal(v) => Some((&v.owner.execution_id, v.event_id)),
+            Self::ReserveWrite(v) => Some((&v.owner.execution_id, v.event_id)),
             Self::Start { selector, .. }
             | Self::Ack { selector, .. }
             | Self::Verify { selector, .. }
@@ -279,6 +291,7 @@ impl QueryJournalIntent {
             }
             Self::Reserve(v) => v.append(p, MAX_EVENT_BYTES)?,
             Self::ReserveTerminal(v) => v.append(p, MAX_EVENT_BYTES)?,
+            Self::ReserveWrite(v) => v.append(p, MAX_EVENT_BYTES)?,
             Self::Start {
                 selector, actor, ..
             } => {
@@ -337,6 +350,7 @@ impl QueryJournalIntent {
             },
             2 => Self::Reserve(QueryJournalDraft::read(r, MAX_EVENT_BYTES)?),
             7 => Self::ReserveTerminal(QueryJournalTerminalDraft::read(r, MAX_EVENT_BYTES)?),
+            12 => Self::ReserveWrite(QueryWriteDraft::read(r, MAX_EVENT_BYTES)?),
             3 | 8 => Self::Start {
                 selector: JournalEventSelector::read(r)?,
                 actor: JournalProviderActor::read(r)?,
@@ -567,7 +581,7 @@ impl QueryJournalReceipt {
                 event_id,
                 primary_sha256,
             } => {
-                if !(2..=11).contains(action) || *event_id == [0; 16] {
+                if !(2..=12).contains(action) || *event_id == [0; 16] {
                     return Err(CodecError::Bounds);
                 }
                 p.push(*action);
@@ -600,7 +614,7 @@ impl QueryJournalReceipt {
                 policy_sha256: hash(&mut r)?,
                 acceptance_sha256: hash(&mut r)?,
             },
-            action @ 2..=11 => QueryJournalOutcome::Progress {
+            action @ 2..=12 => QueryJournalOutcome::Progress {
                 action,
                 query_id: read_query(&mut r)?,
                 event_id: event(&mut r)?,

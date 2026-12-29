@@ -11,6 +11,7 @@ fn properties() -> Vec<(String, String)> {
 
 fn binding() -> ManagedIcebergTable {
     ManagedIcebergTable {
+        column_tags: Default::default(),
         tenant: "tenant-a".into(),
         catalog: "lake".into(),
         catalog_incarnation: "inc".into(),
@@ -43,6 +44,7 @@ fn managed_iceberg_table_roundtrip_keeps_only_small_pointer_fields() {
 #[test]
 fn managed_iceberg_cancel_requires_new_location_and_nonzero_uuid() {
     let mut table = ManagedIcebergTable {
+        column_tags: Default::default(),
         tenant: "tenant-a".into(),
         catalog: "lake".into(),
         catalog_incarnation: "inc".into(),
@@ -755,4 +757,70 @@ fn guarded_commit_carries_a_single_unambiguous_target_and_proof() {
         meta_common::hex::encode_lower(&digest(request)),
         "ee097d9be212519f9ee986c164ae52670f4c38724aa35c70ddae70c24f70e5f2"
     );
+}
+
+#[test]
+fn iceberg_column_tags_follow_uuid_and_field_across_replay_and_clear() {
+    let mut table = binding();
+    let change = ColumnTagChange {
+        authorization_revision: 4,
+        expected_tag_revision: 0,
+        field_id: 3,
+        column: "email".into(),
+        key: "pii_type".into(),
+        value: Some("PII_EMAIL".into()),
+    };
+    let action = ManagedIcebergCatalogAction::ColumnTag {
+        namespace: table.namespace.clone(),
+        table: table.table.clone(),
+        table_uuid: table.table_uuid,
+        expected_head_revision: table.head_revision,
+        expected_metadata_location: table.metadata_location.clone(),
+        change: change.clone(),
+    };
+    let intent = SourceIntent::ManagedIcebergCatalog(catalog_intent(action));
+    let body = intent.encode_body().unwrap();
+    assert_eq!(
+        SourceIntent::decode_body(MANAGED_ICEBERG_INTENT_TAG, &body).unwrap(),
+        intent
+    );
+    assert_eq!(
+        meta_common::hex::encode_lower(&digest(intent)),
+        "32965a7d745bad41238b74f0a86f09ea1382f0358088c77db90f0c10ef99099f"
+    );
+    assert!(table
+        .column_tags
+        .changed(&ColumnTagChange {
+            value: Some("custom".into()),
+            ..change.clone()
+        })
+        .is_none());
+    table.column_tags = table.column_tags.changed(&change).unwrap();
+    assert!(table.column_tags.requires_mask());
+    assert!(table.column_tags.changed(&change).is_none());
+    table.table = "renamed".into();
+    let mut bytes = Vec::new();
+    table.append(&mut bytes).unwrap();
+    assert_eq!(
+        ManagedIcebergTable::read(&mut Cursor::new(&bytes)).unwrap(),
+        table
+    );
+    assert!(ManagedIcebergTable::read(&mut Cursor::new(&bytes[..bytes.len() - 1])).is_err());
+    table.column_tags = table
+        .column_tags
+        .changed(&ColumnTagChange {
+            expected_tag_revision: 1,
+            value: None,
+            ..change.clone()
+        })
+        .unwrap();
+    assert!(!table.column_tags.requires_mask());
+    assert!(table.column_tags.changed(&change).is_none());
+    bytes.clear();
+    table.append(&mut bytes).unwrap();
+    assert_eq!(
+        ManagedIcebergTable::read(&mut Cursor::new(&bytes)).unwrap(),
+        table
+    );
+    assert!(binding().column_tags.bindings.is_empty());
 }

@@ -1,3 +1,4 @@
+mod leadership;
 use super::*;
 use meta_protocol::{
     command::InstantValue,
@@ -32,6 +33,44 @@ pub(super) fn execution_anchor(expires_at: InstantValue) -> AnchorState {
         query_tenant: None,
         coordinator_work: None,
         quality_parent: None,
+    }
+}
+
+pub(super) fn publication(
+    name: &str,
+    id: u8,
+) -> meta_protocol::source::materialization::MaterializationHead {
+    use meta_protocol::{
+        managed::iceberg::ManagedTableTarget,
+        source::{
+            acl::TableIdentity,
+            materialization::{MaterializationHead, PublicationId},
+        },
+    };
+    let version = semantic_version();
+    MaterializationHead {
+        id: PublicationId {
+            name: TableIdentity {
+                tenant: "tenant".into(),
+                catalog: "lake".into(),
+                schema: "sales".into(),
+                table: name.into(),
+            },
+            catalog_incarnation: "lake-1".into(),
+            generation_id: [id; 16],
+        },
+        definition_revision: 1,
+        published_at: version.created_at,
+        suspended: false,
+        publication: version.definition,
+        sources: vec![ManagedTableTarget {
+            tenant: "tenant".into(),
+            catalog: "lake".into(),
+            catalog_incarnation: "lake-1".into(),
+            schema: "sales".into(),
+            table: "orders".into(),
+            table_uuid: [55; 16],
+        }],
     }
 }
 
@@ -578,6 +617,14 @@ fn actual_selected_coordinator_auxiliary_current_registry_clock_and_membership()
     .unwrap();
     assert_eq!(db.commit(b).unwrap(), CommitOutcome::Applied);
     assert!(check(t(3), membership.clone()));
+    leadership::commit_requires_original_role_and_term(
+        &db,
+        limits,
+        &target,
+        &credential.fence,
+        membership.clone(),
+        applied,
+    );
     // The original persisted qualification can be checksummed and have an
     // earlier index yet still be from a future leader. The incoming command
     // must not make its own leader authoritative for the Selected preimage.

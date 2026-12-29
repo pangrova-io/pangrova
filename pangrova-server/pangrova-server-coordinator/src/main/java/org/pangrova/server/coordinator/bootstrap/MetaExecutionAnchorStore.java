@@ -804,7 +804,12 @@ final class MetaExecutionAnchorStore implements ExecutionAnchorStore {
     private ExecutionOwnerMutationResponse submit(ExecutionOwnerOperation operation, Instant statusLimit) {
         try {
             var response = operation.submit();
-            if (response.hasUnavailable()) return resolveUnknown(operation, null, statusLimit);
+            if (response.hasUnavailable()) {
+                var request = operation.original();
+                LOG.warn("event=meta_execution_outcome_unavailable executionId={} action={} reason={}",
+                        request.getExecutionId(), request.getActionCase(), response.getUnavailable().getReason());
+                return resolveUnknown(operation, null, statusLimit);
+            }
             return response;
         } catch (StatusRuntimeException failure) {
             var code = failure.getStatus().getCode();

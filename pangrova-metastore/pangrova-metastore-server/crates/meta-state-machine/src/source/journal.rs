@@ -11,18 +11,20 @@ use meta_protocol::{
         JournalTransportRole, QueryJournalCommand, QueryJournalIntent, QueryJournalOutcome,
         QueryJournalReceipt,
     },
-    journal::provider::{QueryJournalProviderAuthority, query_journal_provider_key},
+    journal::provider::{query_journal_provider_key, QueryJournalProviderAuthority},
     root::directory::EXECUTION_OWNER_SCOPE,
     storage::{PersistedLogId, PersistedStoredMembership},
 };
 use sha2::{Digest, Sha256};
 pub(crate) mod closure;
+mod history;
+pub use history::{list_query_terminal_audits, QueryAuditListing, QueryAuditPage};
 mod quality;
-pub(super) use quality::maintenance_until;
 pub(super) use quality::quality_observation;
 mod read_task;
+pub(super) mod write;
 pub(super) use read_task::quality_expiry;
-pub use read_task::{ReadTaskApproval, read_accepted_task_authority};
+pub use read_task::{read_accepted_task_authority, ReadTaskApproval};
 
 fn owner_and_subject(
     record: &QueryJournalRecord,
@@ -223,6 +225,7 @@ fn select_journal_command(
         let initial = matches!(
             cmd.intent,
             QueryJournalIntent::Reserve(_)
+                | QueryJournalIntent::ReserveWrite(_)
                 | QueryJournalIntent::Start {
                     terminal: false,
                     ..
@@ -464,6 +467,31 @@ pub fn stage_query_journal(
         other => {
             let Some((_, record)) = &old else { deny!() };
             match other {
+                QueryJournalIntent::ReserveWrite(draft) => {
+                    let Some(admission) = admission.as_ref() else {
+                        deny!()
+                    };
+                    let Some(owner) = owned.as_ref() else { deny!() };
+                    if admission.origin.maintenance_term().is_some()
+                        || record.require_original_admission(admission).is_err()
+                        || owner.anchor.recovery_drain_state != 0
+                        || owner.anchor.coordinator_work.as_ref().is_none_or(|w| {
+                            w.exited
+                                || w.token != expected.fence
+                                || w.incarnation_id != expected.owner_incarnation
+                        })
+                    {
+                        deny!();
+                    }
+                    record.reserve_write(
+                        draft.clone(),
+                        policy,
+                        &live()?,
+                        &route,
+                        cmd.observed_at,
+                        applied,
+                    )
+                }
                 QueryJournalIntent::ReserveTerminal(draft) => record.reserve_terminal(
                     draft.clone(),
                     policy,
@@ -638,7 +666,27 @@ pub fn stage_query_journal(
     let (next_count, next_bytes) =
         QueryJournalReceipt::future_receipt_reserve(&next, rb.max_receipt_payload as usize)
             .map_err(err)?;
-    let next_rb = if let Some((_, r)) = &old {
+    let next_rb = if matches!(cmd.intent, QueryJournalIntent::ReserveWrite(_)) {
+        // Reserve the exact remaining four phases. Keep the terminal
+        // reservation untouched, including after an ambiguous provider PUT.
+        let Some((_, prior)) = &old else { deny!() };
+        let (count, bytes) =
+            QueryJournalReceipt::future_receipt_reserve(prior, rb.max_receipt_payload as usize)
+                .map_err(err)?;
+        let Some(extra) = next_bytes.checked_sub(bytes) else {
+            deny!()
+        };
+        if next_count.checked_sub(count) != Some(4) || amount.checked_mul(4) != Some(extra) {
+            return Err(err("write journal reserve phase mismatch"));
+        }
+        let Some(budget) = rb
+            .reserve_and_admit_encoded_bytes(amount, 4, extra)
+            .map_err(err)?
+        else {
+            deny!()
+        };
+        budget
+    } else if let Some((_, r)) = &old {
         let (old_count, old_bytes) =
             QueryJournalReceipt::future_receipt_reserve(r, rb.max_receipt_payload as usize)
                 .map_err(err)?;
@@ -710,7 +758,7 @@ pub fn stage_pending_qualification(
 ) -> io::Result<TypedResponse> {
     use crate::root::admin;
     use meta_protocol::{
-        root::genesis::{ROOT_GENESIS_KEY, RootGenesisCommitment},
+        root::genesis::{RootGenesisCommitment, ROOT_GENESIS_KEY},
         root::scope::scope_recovery_pending_key,
     };
     let unavailable = || TypedResponse::ArchiveUnavailable {
@@ -991,6 +1039,8 @@ pub struct QueryJournalAcceptanceReadIntent {
 pub struct QueryJournalAcceptanceObservation {
     pub primary_revision: u64,
     pub acceptance: journal::QueryJournalAcceptance,
+    pub write_commit: Option<journal::VerifiedWriteCommit>,
+    pub write_frames: Option<journal::WriteReferences>,
     pub maximum_event_bytes: u64,
     pub valid_through: meta_protocol::command::InstantValue,
     pub original_replay_valid_through: Option<meta_protocol::command::InstantValue>,
@@ -1097,19 +1147,6 @@ fn selected_index(
     }
     Ok(Some((rev, index)))
 }
-fn current_scope_clock(
-    selected: &mut Selected<'_, '_>,
-    scope: &[u8],
-    now: meta_protocol::command::InstantValue,
-) -> io::Result<bool> {
-    let Some(raw) = selected.get(state::clock_key(selected.generation, scope).map_err(err)?)?
-    else {
-        return Ok(false);
-    };
-    let (rev, clock) = state::decode_clock(&raw).map_err(err)?;
-    prior(rev, selected.previous)?;
-    Ok(now >= clock)
-}
 /// A pending event still needs its original publisher. Only a completed
 /// journal can retain a historical identity after a later grant.
 pub fn require_journal_owner(
@@ -1189,6 +1226,51 @@ fn selected_retirement(
     Ok((!selected.exhausted).then_some(true))
 }
 
+/// All owner history reads require the same issuer, route, clocks, tenant and provider cut.
+fn journal_reader(
+    selected: &mut Selected<'_, '_>,
+    source_route: &MetaScopeRoute,
+    execution_route: &MetaScopeRoute,
+    owner: &sql::SqlOwner,
+    actor: &meta_protocol::source::transport::SourceTransportActor,
+    now: meta_protocol::command::InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<(meta_protocol::command::InstantValue, u64)>> {
+    let applied = selected.applied;
+    let Some((source, _)) = selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)? else {
+        return Ok(None);
+    };
+    let Some((execution, _)) = selected.active_route(EXECUTION_OWNER_SCOPE)? else {
+        return Ok(None);
+    };
+    if &source != source_route
+        || &execution != execution_route
+        || source.group_id != execution.group_id
+        || source.cluster_incarnation != execution.cluster_incarnation
+        || !selected.require_transport_subject(
+            &RootActorRole::AuthenticationIssuer,
+            actor.certificate_sha256,
+            Some(actor.enrollment_revision),
+            actor,
+            &source,
+            applied,
+        )?
+        || selected_source_policy(selected, &source, now, provider)?.is_none()
+        || !active_tenant_member(selected, &owner.tenant, &owner.principal)?
+        || !selected.current_scope_clock(EXECUTION_OWNER_SCOPE, now)?
+    {
+        return Ok(None);
+    }
+    let Some(floor) = selected_floor_deadline(selected, &execution, now, applied)? else {
+        return Ok(None);
+    };
+    let Some((authority, _)) = selected_journal_policy(selected, provider)? else {
+        return Ok(None);
+    };
+    let max = authority.policy.maximum_event_bytes;
+    Ok(Some((floor, max)))
+}
+
 /// Read on the genuine current AuthenticationIssuer TLS channel only. The
 /// current issuer selects and authenticates the exact request independently;
 /// historical accepted identity does not need or renew the old anchor.
@@ -1208,37 +1290,18 @@ pub fn read_query_journal_acceptance<'view, 'db>(
         return Ok(Unavailable);
     }
     let mut selected = selected_for_read(view, g, applied, membership, limits);
-    let Some((source, _)) = selected.active_route(SECURITY_SOURCE_PUBLICATION_SCOPE)? else {
+    let Some((floor, max)) = journal_reader(
+        &mut selected,
+        &intent.source_route,
+        &intent.execution_route,
+        &intent.owner,
+        actor,
+        now,
+        provider,
+    )?
+    else {
         return Ok(Unavailable);
     };
-    let Some((execution, _)) = selected.active_route(EXECUTION_OWNER_SCOPE)? else {
-        return Ok(Unavailable);
-    };
-    if source != intent.source_route
-        || execution != intent.execution_route
-        || source.group_id != execution.group_id
-        || source.cluster_incarnation != execution.cluster_incarnation
-        || !selected.require_transport_subject(
-            &RootActorRole::AuthenticationIssuer,
-            actor.certificate_sha256,
-            Some(actor.enrollment_revision),
-            actor,
-            &source,
-            applied,
-        )?
-        || selected_source_policy(&mut selected, &source, now, provider)?.is_none()
-        || !active_tenant_member(&mut selected, &intent.owner.tenant, &intent.owner.principal)?
-        || !current_scope_clock(&mut selected, EXECUTION_OWNER_SCOPE, now)?
-    {
-        return Ok(Unavailable);
-    }
-    let Some(floor) = selected_floor_deadline(&mut selected, &execution, now, applied)? else {
-        return Ok(Unavailable);
-    };
-    let Some((authority, _)) = selected_journal_policy(&mut selected, provider)? else {
-        return Ok(Unavailable);
-    };
-    let max = authority.policy.maximum_event_bytes;
     // Both directions use at most one primary and one index point read. A missing
     // counterpart is corruption, while exhaustion cannot establish an absence.
     let (query, indexed, fingerprint) = match &intent.selector {
@@ -1366,6 +1429,18 @@ pub fn read_query_journal_acceptance<'view, 'db>(
         | QueryJournalAcceptanceSelector::TerminalAudit(_)
         | QueryJournalAcceptanceSelector::TerminalAuditClaim { .. } => None,
     };
+    let write_commit = match (&intent.selector, record.write_commit()) {
+        (QueryJournalAcceptanceSelector::QueryId(_), Some(link)) => {
+            let Some(commit) = write::selected_commit(&mut selected, link)? else {
+                return Ok(Unavailable);
+            };
+            if selected.exhausted {
+                return Ok(Unavailable);
+            }
+            Some(commit)
+        }
+        _ => None,
+    };
     // The provider selection has always had its own bounded read allowance.
     // Start it empty on this same pin. Issuer reads cannot consume its budget
     // or pre-populate its independent provider and policy checks.
@@ -1375,6 +1450,12 @@ pub fn read_query_journal_acceptance<'view, 'db>(
         observation: QueryJournalAcceptanceObservation {
             primary_revision: pr,
             acceptance: acceptance.clone(),
+            write_commit,
+            write_frames: if audit {
+                None
+            } else {
+                record.write_references(max).map_err(err)?
+            },
             maximum_event_bytes: max,
             valid_through,
             original_replay_valid_through,
@@ -1593,7 +1674,7 @@ pub fn qualify_query_journal_start(
             &route,
             applied,
         )?
-        || !current_scope_clock(&mut selected, EXECUTION_OWNER_SCOPE, now)?
+        || !selected.current_scope_clock(EXECUTION_OWNER_SCOPE, now)?
     {
         return Ok(false);
     }
@@ -1724,7 +1805,7 @@ fn current_provider(
         [u8; 32],
     )>,
 > {
-    if !current_scope_clock(selected, EXECUTION_OWNER_SCOPE, now)? {
+    if !selected.current_scope_clock(EXECUTION_OWNER_SCOPE, now)? {
         return Ok(None);
     }
     let Some((authority, digest)) = selected_journal_policy(selected, crypto)? else {
@@ -1964,16 +2045,6 @@ pub(crate) fn permits_coordinator_work(
             return Ok(false);
         };
         horizon = horizon.min(until);
-        // The execution owner already compares the current member and advances
-        // its own execution clock atomically with this reservation.
-        selected.raw.remove(&(
-            Family::State,
-            coordinator::member_key(generation, &original.owner_id).map_err(err)?,
-        ));
-        selected.raw.remove(&(
-            Family::State,
-            state::clock_key(generation, EXECUTION_OWNER_SCOPE).map_err(err)?,
-        ));
     }
     if selected.exhausted
         || record.require_original_admission(&admission).is_err()
@@ -1981,11 +2052,13 @@ pub(crate) fn permits_coordinator_work(
     {
         return Ok(false);
     }
-    // Execution authorization already compared this exact group from the same view.
-    // The batch rejects a second compare of the same key.
-    let group = directory::group_key(generation, &command.route.group_id).map_err(err)?;
-    selected.raw.remove(&(Family::State, group));
-    selected.compare(batch)?;
+    // Both selectors depend on the same routes, processes and clocks. Only
+    // identical bytes (including absence) can share a comparison at commit.
+    for ((family, key), value) in &selected.raw {
+        batch
+            .compare_shared(*family, key, value.as_deref())
+            .map_err(err)?;
+    }
     Ok(true)
 }
 
@@ -2029,7 +2102,7 @@ pub(super) fn permits_active_statement(
     now: meta_protocol::command::InstantValue,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<bool> {
-    if !current_scope_clock(selected, EXECUTION_OWNER_SCOPE, now)? {
+    if !selected.current_scope_clock(EXECUTION_OWNER_SCOPE, now)? {
         return Ok(false);
     }
     let Some((policy, _)) = selected_journal_policy(selected, provider)? else {

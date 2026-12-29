@@ -8,6 +8,9 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.governance.api.lineage.SourceSnapshot;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.QueryStateEvent;
+import org.pangrova.persistence.query.api.lineage.QueryLineageOutbox;
+import org.pangrova.query.api.lineage.QueryLineageFact;
+import org.pangrova.query.lifecycle.QueryTerminalCleanup;
 import org.pangrova.query.api.lineage.QueryLineageMetadata;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort.ManualQualityRead;
 import org.pangrova.query.runtime.QueryManager;
@@ -69,6 +72,50 @@ class QueryManagerLineageTest {
         if (emitter != null) {
             emitter.close();
         }
+    }
+
+    @Test
+    void durableDeliveryFailureKeepsTheOriginalTerminalUnderTheCleanupOwner() {
+        var attempts = new java.util.ArrayList<QueryLineageFact>();
+        var outbox = new QueryLineageOutbox() {
+            private boolean interrupted = true;
+            @Override public void append(QueryLineageFact fact) {
+                attempts.add(fact);
+                if (fact.phase() == LineageEventType.COMPLETE && interrupted) {
+                    interrupted = false;
+                    throw new IllegalStateException("append unconfirmed");
+                }
+            }
+            @Override public java.util.Optional<Delivery> claim(String ns, java.time.Duration lease) {
+                return java.util.Optional.empty();
+            }
+            @Override public void acknowledge(Delivery delivery) { throw new AssertionError(); }
+            @Override public void release(Delivery delivery) { throw new AssertionError(); }
+            @Override public long pendingCount() { return 0; }
+        };
+        emitter = new LineageEventEmitter(new CapturingLineageBackend(new CopyOnWriteArrayList<>()), outbox, "ns");
+        var dispatcher = new QueryAuditDispatcher(null, emitter, buildOrchestrator(), null);
+        var state = new QueryStateMachine(false, "analyst");
+        var now = Instant.now();
+        state.bindJournalGrant(new ExecutionAnchor("read", "coord", "inc", 7, now, now.plusSeconds(30)));
+        var start = dispatcher.prepareSubmittedLineage("read", "SELECT 1", null, state);
+        var request = new QueryAcceptanceRequest("analyst", "a".repeat(64), "b".repeat(64));
+        var accepted = QueryAcceptance.pending(request, "read", QueryAcceptance.DEFAULT_RETENTION_MS);
+        var event = new QueryStateEvent(JournalEventContext.create(now.toEpochMilli(), "coord"),
+                "read", "SELECT 1", null, "QUEUED", start, accepted);
+        var observations = new java.util.ArrayList<QueryStateEvent>();
+        state.bindJournalPublisher(event, ignored -> true, observations::add, ignored -> { });
+        state.toFinisher().run();
+        var context = new QueryTerminalCleanup.Context("read", state, "done");
+        var lifecycle = new QueryJournalLifecycle(new InMemoryQueryStateJournal(), dispatcher);
+        assertThatThrownBy(() -> lifecycle.terminal(context)).hasMessage("append unconfirmed");
+        lifecycle.terminal(context);
+        var terminal = state.terminalLineage().orElseThrow();
+        dispatcher.emitAuditCompleted("read", state);
+        assertThat(observations).hasSize(2);
+        assertThat(observations.get(0)).isSameAs(observations.get(1));
+        assertThat(observations.get(0).lineage()).isSameAs(terminal);
+        assertThat(attempts).containsExactly(start, terminal, terminal);
     }
 
     @Test

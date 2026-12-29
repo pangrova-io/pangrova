@@ -394,26 +394,29 @@ public final class SourceCatalogAuthorityClient {
         Objects.requireNonNull(check, "check");
         var builder = aclRequest(principal, expectedAuthorizationRevision, absoluteDeadline, workflow)
                 .setTenant(tenant);
+        selectMetadataTarget(builder, check);
+        return readAcl(builder.build(), absoluteDeadline, workflow,
+                value -> SourceCatalogAclView.decode(value, tenant, principal, check.orElse(null)));
+    }
+
+    private static void selectMetadataTarget(ReadSourceCatalogAclRequest.Builder builder,
+            Optional<SourceCatalogAclView.Check> check) {
         if (check.isPresent()) {
             var selected = check.orElseThrow();
             builder.setPrivilege(protoPrivilege(selected.privilege())).setCatalog(selected.catalog());
             if (selected.schema() != null) builder.setSchema(selected.schema());
             if (selected.table() != null) builder.setTable(selected.table());
         }
-        return readAcl(builder.build(), absoluteDeadline, workflow,
-                value -> SourceCatalogAclView.decode(value, tenant, principal, check.orElse(null)));
     }
 
-    /**
-     * Read the full catalog ACL for a principal without a session tenant. The service
-     * resolves one active membership and its grants in the same selected view.
-     */
-    public CatalogAclResult readPrincipalCatalogAcl(String principal, Instant absoluteDeadline,
-            MetaCallDeadline workflow) {
+    /** Resolve the unique membership and the optional exact SQL target on the same selected view. */
+    public CatalogAclResult readPrincipalCatalogAcl(String principal, Optional<SourceCatalogAclView.Check> check,
+            Instant absoluteDeadline, MetaCallDeadline workflow) {
         var request = aclRequest(principal, OptionalLong.empty(), absoluteDeadline, workflow)
-                .setResolveTenantFromPrincipal(true).build();
-        return readAcl(request, absoluteDeadline, workflow,
-                value -> SourceCatalogAclView.decode(value, null, principal, null));
+                .setResolveTenantFromPrincipal(true);
+        selectMetadataTarget(request, check);
+        return readAcl(request.build(), absoluteDeadline, workflow,
+                value -> SourceCatalogAclView.decode(value, null, principal, check.orElse(null)));
     }
 
     /**

@@ -155,6 +155,7 @@ pub(super) async fn read(
                         Provenance::MembershipSha256(digest.to_vec())
                     }
                 }),
+                column_tag_revision: Some(value.table.column_tags.revision),
                 row_filter: value.policy.row_filter,
                 columns: value
                     .policy
@@ -165,6 +166,17 @@ pub(super) async fn read(
                         name: column.name,
                         readable: Some(column.readable),
                         mask: column.mask,
+                        column_tags: value
+                            .table
+                            .column_tags
+                            .bindings
+                            .iter()
+                            .filter(|((field, _), _)| *field == column.field_id)
+                            .map(|((_, key), tag)| wire::ManagedIcebergProperty {
+                                key: key.clone(),
+                                value: tag.clone(),
+                            })
+                            .collect(),
                     })
                     .collect(),
             })),

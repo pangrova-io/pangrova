@@ -95,4 +95,18 @@ final class ManagedIcebergCatalogIntentCodecTest {
         assertThrows(IllegalArgumentException.class, () -> new ManagedIcebergCatalogIntentCodec.Intent(
                 "03".repeat(32), "tenant-a", "alice", "lake", "inc", 3, action));
     }
+
+    @Test
+    void columnTagMatchesTheRustFieldAndRevisionBoundIntent() {
+        var id = UUID.fromString("07070707-0707-0707-0707-070707070707");
+        var change = new ManagedIcebergCatalogIntentCodec.ColumnTag("raw", "events", id, 3,
+                "file:///warehouse/lake/raw/events/metadata/00001.json", 4, 0, 3,
+                "email", "pii_type", Optional.of("PII_EMAIL"));
+        var intent = new ManagedIcebergCatalogIntentCodec.Intent("03".repeat(32), "tenant-a", "alice",
+                "lake", "inc", 2, change);
+        var encoded = ManagedIcebergCatalogIntentCodec.original(intent,
+                ByteString.copyFromUtf8("catalog-operation"), Instant.ofEpochSecond(15));
+        assertEquals("32965a7d745bad41238b74f0a86f09ea1382f0358088c77db90f0c10ef99099f",
+                HexFormat.of().formatHex(encoded.intentSha256().toByteArray()));
+    }
 }

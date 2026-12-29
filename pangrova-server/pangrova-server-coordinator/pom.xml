@@ -67,9 +67,9 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-query-memory</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-coordination-api</artifactId></dependency>
 
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-coordination-postgresql</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-coordination-postgresql</artifactId><scope>test</scope></dependency>
 
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-coordination-memory</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-metastore-coordination-memory</artifactId><scope>test</scope></dependency>
 
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-shuffle-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-indexing-codec</artifactId></dependency>
@@ -261,12 +261,6 @@
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-metastore-materialization-postgresql</artifactId>
         </dependency>
-        <!-- The Coordinator role discovers quorum support at runtime. -->
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-coordination-zookeeper</artifactId>
-            <scope>runtime</scope>
-        </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-indexing-lifecycle</artifactId>
@@ -317,6 +311,7 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-metastore-governance-postgresql</artifactId>
+            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -436,13 +431,6 @@
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-connector-iceberg</artifactId>
             <scope>runtime</scope>
-            <exclusions>
-                <!-- Hadoop's shorter path would mix its Curator client with the quorum provider's framework. -->
-                <exclusion>
-                    <groupId>org.apache.curator</groupId>
-                    <artifactId>curator-client</artifactId>
-                </exclusion>
-            </exclusions>
         </dependency>
 
         <dependency>

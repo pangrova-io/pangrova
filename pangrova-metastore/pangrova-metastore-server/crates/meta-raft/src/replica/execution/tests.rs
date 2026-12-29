@@ -8,9 +8,9 @@ use meta_protocol::{
     command::{InstantValue, MetaScopeRoute, TypedCommand, TypedResponse},
     coordinator::cache::CoordinatorCacheBaseline,
     coordinator::{
-        COORDINATOR_REGISTRY_SCOPE, CoordinatorFence, CoordinatorIdentity, CoordinatorLifecycle,
-        CoordinatorMembershipAction, CoordinatorMembershipCommand, CoordinatorMembershipIntent,
-        CoordinatorRegistration, CoordinatorRegistryBudget,
+        CoordinatorFence, CoordinatorIdentity, CoordinatorLifecycle, CoordinatorMembershipAction,
+        CoordinatorMembershipCommand, CoordinatorMembershipIntent, CoordinatorRegistration,
+        CoordinatorRegistryBudget, COORDINATOR_REGISTRY_SCOPE,
     },
     execution::owner::{
         self, ExecutionAction, ExecutionExpiryIndex, ExecutionOwnerBudget, ExecutionOwnerCommand,
@@ -20,16 +20,16 @@ use meta_protocol::{
     journal::provider::QueryJournalProviderPolicy,
     object::ObjectProvider,
     receipt::archive::{
-        ArchiveRoot,
         retention::{ArchiveAdmissionEvidence, ArchiveRetentionPolicy},
         transfer::ArchiveNamespace,
+        ArchiveRoot,
     },
     root::actor::{RootActorChange, RootActorCommand, RootActorIntent},
     root::directory::{
-        EXECUTION_OWNER_SCOPE, RootActorEnrollment, RootActorRole,
+        RootActorEnrollment, RootActorRole, EXECUTION_OWNER_SCOPE,
         SECURITY_SOURCE_PUBLICATION_SCOPE,
     },
-    root::scope::{MIN_EXECUTION_RECEIPTS, RegistryProvisionPolicy, RootScopeSpec},
+    root::scope::{RegistryProvisionPolicy, RootScopeSpec, MIN_EXECUTION_RECEIPTS},
     snapshot::{SnapshotFamily, SnapshotLimits},
     source::bootstrap::command::{SourceBootstrapCommand, SourceBootstrapIntent},
     source::bootstrap::import::{SourceBootstrapAction, SourceBootstrapImportPage},
@@ -2075,12 +2075,10 @@ async fn check_work_exit_budget(
     assert!(admit(before.bytes).is_none());
     assert!(admit(charged.bytes - 1).is_none());
     let exact = admit(charged.bytes).unwrap();
-    assert!(
-        exact
-            .replace_occupancy(0, 1, false, false)
-            .unwrap()
-            .is_none()
-    );
+    assert!(exact
+        .replace_occupancy(0, 1, false, false)
+        .unwrap()
+        .is_none());
 
     let renewed = f
         .operation(
@@ -2487,7 +2485,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             QueryJournalTerminalDraft, TerminalQueryState,
         },
         journal::command::{JournalEventSelector, QueryJournalReceipt},
-        journal::provider::{QueryJournalProviderAuthority, query_journal_provider_key},
+        journal::provider::{query_journal_provider_key, QueryJournalProviderAuthority},
         object::{ImmutableObjectRef, ImmutableObjectTarget},
         source::input::FrameTransferPhase,
         source::publication::DdlExecutionOwner,
@@ -2497,9 +2495,9 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         },
     };
     use meta_state_machine::source::{
-        QueryJournalAcceptanceReadIntent,
+        read_query_journal_acceptance, QueryJournalAcceptanceReadIntent,
         QueryJournalAcceptanceSelector::{Original, QueryId},
-        SelectedQueryJournalAcceptance as Selection, read_query_journal_acceptance,
+        SelectedQueryJournalAcceptance as Selection,
     };
     use sha2::{Digest, Sha256};
     struct Clock(InstantValue);
@@ -3550,28 +3548,23 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         assert_eq!(custody.valid_through, None);
         let live = transfer(&provider_actor, Purpose::LiveOriginalOwner, apply_limits, 7).unwrap();
         assert_eq!(live.transfer, custody.transfer);
-        assert!(
-            live.valid_through
-                .is_some_and(|expires| expires <= renewed.expires_at)
-        );
-        assert!(
-            transfer(
-                &provider_actor,
-                Purpose::LiveOriginalOwner,
-                apply_limits,
-                30
-            )
-            .is_none()
-        );
-        assert!(
-            transfer(
-                &provider_actor,
-                Purpose::OriginalStartedCustody,
-                apply_limits,
-                30
-            )
-            .is_some()
-        );
+        assert!(live
+            .valid_through
+            .is_some_and(|expires| expires <= renewed.expires_at));
+        assert!(transfer(
+            &provider_actor,
+            Purpose::LiveOriginalOwner,
+            apply_limits,
+            30
+        )
+        .is_none());
+        assert!(transfer(
+            &provider_actor,
+            Purpose::OriginalStartedCustody,
+            apply_limits,
+            30
+        )
+        .is_some());
         let mut foreign = provider_actor.clone();
         foreign.enrollment_revision += 1;
         assert!(transfer(&foreign, Purpose::OriginalStartedCustody, apply_limits, 7).is_none());
@@ -3889,6 +3882,72 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             TerminalAudit, TerminalAuditClaim,
         };
         verify_terminal_evidence(TerminalAudit(query.into()));
+        // Keep page fixtures out of the async state machine's poll frame.
+        let verify_list = || {
+            use meta_protocol::source::acl::{AclCell, AclIdentity};
+            use meta_state_machine::source::{list_query_terminal_audits, QueryAuditListing};
+            let (_, AclCell::AuthorizationRevision(authorization_revision)) =
+                AclCell::decode(&value(
+                    &db,
+                    Family::State,
+                    &AclIdentity::AuthorizationRevision.key(g).unwrap(),
+                ))
+                .unwrap()
+            else {
+                panic!("missing authorization revision");
+            };
+            let listing = QueryAuditListing {
+                source_route: intent.source_route.clone(),
+                execution_route: intent.execution_route.clone(),
+                owner: intent.owner.clone(),
+                authorization_revision,
+                limit: 1,
+                through_revision: None,
+                after_query_id: None,
+            };
+            let list = |request: &QueryAuditListing, limits| {
+                list_query_terminal_audits(
+                    &view,
+                    g,
+                    applied_log,
+                    request,
+                    &actor,
+                    replay_end,
+                    membership.clone(),
+                    limits,
+                    &provider,
+                )
+                .unwrap()
+            };
+            let page = list(&listing, apply_limits).expect("audit survives receipt expiration");
+            assert_eq!(page.through_revision, applied_log.index);
+            assert!(!page.has_more);
+            assert_eq!(page.candidates.len(), 1);
+            let item = &page.candidates[0];
+            assert_eq!(item.query_id, query);
+            assert_eq!(item.original_key, [28; 32]);
+            assert_eq!(item.primary_revision, claim.accepted.primary_revision);
+            let mut next = listing.clone();
+            next.after_query_id = Some(query.into());
+            assert!(list(&next, apply_limits).is_none());
+            next.through_revision = Some(page.through_revision);
+            assert!(list(&next, apply_limits).unwrap().candidates.is_empty());
+            next.through_revision = Some(item.primary_revision - 1);
+            assert!(list(&next, apply_limits).is_none());
+            let mut wrong = listing.clone();
+            wrong.owner.tenant.push_str("-other");
+            assert!(list(&wrong, apply_limits).is_none());
+            let mut stale = listing.clone();
+            stale.authorization_revision += 1;
+            assert!(list(&stale, apply_limits).is_none());
+            let mut limited = apply_limits;
+            limited.scan_records = 1;
+            assert!(list(&listing, limited).is_none());
+            let mut oversized = listing;
+            oversized.limit = 17;
+            assert!(list(&oversized, apply_limits).is_none());
+        };
+        verify_list();
         verify_terminal_evidence(TerminalAuditClaim {
             idempotency_key_sha256: [28; 32],
             scoped_request_sha256: admission.scoped_request_fingerprint,
@@ -4050,12 +4109,10 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     let changed =
         meta_protocol::source::publication::SourceAuthorityReceipt::decode(&encoded, 32768)
             .unwrap();
-    assert!(
-        check(&view, g, &changed)
-            .unwrap_err()
-            .to_string()
-            .contains("retained SET differs")
-    );
+    assert!(check(&view, g, &changed)
+        .unwrap_err()
+        .to_string()
+        .contains("retained SET differs"));
     // Actual selected snapshot proof accepts the genuine original chronology.
     // A checksum-valid alternative with the same exact original semantic event
     // and index cannot transplant a Reserve before original admission.
@@ -4233,12 +4290,12 @@ async fn run_original_query_journal(scenario: JournalScenario) {
 async fn actual_file_space_and_storage_profile_lifecycle_is_atomic_and_exact() {
     use meta_protocol::source::{
         file::{
-            FileSpaceAction, FileSpaceIntent, FileSpaceMutation, FileSpaceType, FileStorageType,
-            MAX_PROFILE_OPTION_VALUE_BYTES, StorageProfileAction, StorageProfileDefinition,
-            StorageProfileIntent, StorageProfileState, storage_profile_incarnation,
+            storage_profile_incarnation, FileSpaceAction, FileSpaceIntent, FileSpaceMutation,
+            FileSpaceType, FileStorageType, StorageProfileAction, StorageProfileDefinition,
+            StorageProfileIntent, StorageProfileState, MAX_PROFILE_OPTION_VALUE_BYTES,
         },
         publication::{
-            MAX_SOURCE_CELL_BYTES, SourceAuthorityReceipt, SourceAuthorityRejection, SourceCell,
+            SourceAuthorityReceipt, SourceAuthorityRejection, SourceCell, MAX_SOURCE_CELL_BYTES,
         },
     };
     let folder = std::env::temp_dir().join(format!(
@@ -4776,14 +4833,13 @@ async fn actual_file_space_and_storage_profile_lifecycle_is_atomic_and_exact() {
             profile: Some(_)
         }
     ));
-    assert!(
-        db.read(
+    assert!(db
+        .read(
             Family::State,
             &meta_protocol::source::file::storage_profile_current_key(g, "media").unwrap()
         )
         .unwrap()
-        .is_none()
-    );
+        .is_none());
     assert!(db.read(Family::State, &revision_key).unwrap().is_some());
     let response = send(
         &db,
@@ -4836,14 +4892,13 @@ async fn actual_file_space_and_storage_profile_lifecycle_is_atomic_and_exact() {
             space: Some(_)
         }
     ));
-    assert!(
-        db.read(
+    assert!(db
+        .read(
             Family::State,
             &meta_protocol::source::file::file_space_key(g, &volume.id).unwrap()
         )
         .unwrap()
-        .is_none()
-    );
+        .is_none());
     let response = send(
         &db,
         &sm,

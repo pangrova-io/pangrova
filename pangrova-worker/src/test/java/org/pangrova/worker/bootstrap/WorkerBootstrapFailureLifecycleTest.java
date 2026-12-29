@@ -24,6 +24,7 @@ class WorkerBootstrapFailureLifecycleTest {
         WorkerBootstrap bootstrap = new WorkerBootstrap(
                 TestShuffleServiceConfig.config(withFunctions(defaults, NativeFunctionConfig.DEFAULT)), event -> {});
         AtomicInteger closeCount = new AtomicInteger();
+        bootstrap.configureMetaMembership(incarnation -> new TestWorkerBootstrap.Membership());
         bootstrap.setCdcConsumer(closeCount::incrementAndGet);
 
         assertThatThrownBy(bootstrap::start)
@@ -42,11 +43,13 @@ class WorkerBootstrapFailureLifecycleTest {
         WorkerBootstrap bootstrap = new WorkerBootstrap(
                 TestShuffleServiceConfig.config(withFunctions(defaults, NativeFunctionConfig.DEFAULT)), event -> {});
         AtomicInteger closeCount = new AtomicInteger();
+        var membership = new TestWorkerBootstrap.Membership();
+        membership.registrationRejected = true;
+        bootstrap.configureMetaMembership(incarnation -> membership);
         bootstrap.setCatalogResourceResolver(new ClosingCatalogResolver(closeCount));
 
         assertThatThrownBy(bootstrap::start)
-                .isInstanceOf(BootstrapFailedException.class)
-                .hasMessageContaining("register failed");
+                .isSameAs(membership.registrationFailure);
         assertThat(closeCount).hasValue(1);
     }
 

@@ -19,7 +19,7 @@ class JdbcCoordinatorRegistryFailureTest extends ContainerTestBase {
             statement.execute("ALTER TABLE coordinator_registry DROP COLUMN last_processed_invalidation_id");
         }
         for (Runnable operation : java.util.List.<Runnable>of(() -> registry.getCoordinator("node"),
-                registry::getLeader, () -> registry.getAllCoordinators(Duration.ofSeconds(30)),
+                () -> registry.liveLeaderRegistration("node", 1), () -> registry.getAllCoordinators(Duration.ofSeconds(30)),
                 () -> registry.updateLastProcessedInvalidationId("node", null, 1))) {
             assertThatThrownBy(operation::run).isInstanceOf(CoordinationStorageException.class)
                     .hasCauseInstanceOf(SQLException.class);

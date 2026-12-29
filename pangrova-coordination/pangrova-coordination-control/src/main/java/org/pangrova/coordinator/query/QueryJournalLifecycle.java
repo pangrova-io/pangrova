@@ -206,6 +206,9 @@ final class QueryJournalLifecycle
                         null, grant == null ? null : terminalOutcome(state.status())));
         if (state.hasJournalPublisher()) {
             state.publishJournalTerminal(fact);
+            // Publish before the one-shot observability effects. A failed outbox append
+            // retains the terminal cleanup owner and its original immutable events.
+            if (audit != null) audit.persistTerminalLineage(context.queryId(), state);
         } else if (grant == null) {
             journal.appendQueryEventSync(fact);
         } else {

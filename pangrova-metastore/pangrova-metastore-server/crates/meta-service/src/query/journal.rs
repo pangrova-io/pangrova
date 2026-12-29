@@ -9,9 +9,9 @@ mod tests;
 
 use crate::{
     codec::{invalid, post_commit_failure, required, route, time, wire_log, wire_route, wire_time},
-    transport::{ReadCursorSeal, certificate},
+    transport::{certificate, ReadCursorSeal},
 };
-use claim::{DOMAIN, FrameProof, decode_claim, make_claim};
+use claim::{decode_claim, make_claim, FrameProof, DOMAIN};
 use codec::{event, failure, frames, hash, original_request, policy, receipt, wire_actor};
 use meta_protocol::{
     command::{InstantValue, TypedResponse},
@@ -22,9 +22,9 @@ use meta_protocol::{
 use meta_raft::{
     node::RunningGroup,
     replica::{
-        JournalAcceptanceRead, JournalTransferReadPurpose, QueryJournalAcceptanceReadIntent,
-        QueryJournalTransferReadIntent, ReadDeadline, ReadFailure, ReadPublication,
-        TrustedReadClock, check_publication,
+        check_publication, JournalAcceptanceRead, JournalTransferReadPurpose,
+        QueryJournalAcceptanceReadIntent, QueryJournalTransferReadIntent, ReadDeadline,
+        ReadFailure, ReadPublication, TrustedReadClock,
     },
 };
 use prost::Message;
@@ -131,12 +131,132 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
             result: Some(result),
         }))
     }
+    async fn read_lineage_delivery(
+        &self,
+        request: Request<wire::ReadLineageDeliveryRequest>,
+    ) -> Result<Response<wire::ReadLineageDeliveryResponse>, Status> {
+        use wire::read_lineage_delivery_response::Result as R;
+        let cert = certificate(&request)?;
+        let _permit = self
+            .admission
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("journal admission"))?;
+        let w = request.into_inner();
+        let absolute = time(required(w.absolute_deadline, "lineage deadline")?)?;
+        let intent = meta_raft::replica::DeliveryQuery {
+            source_route: route(required(w.source_route, "source route")?)?,
+            namespace: w.namespace,
+        };
+        if meta_protocol::source::lineage::count_key(1, &intent.namespace).is_err() {
+            return Err(invalid("invalid lineage deployment"));
+        }
+        let result = async {
+            let d = ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
+            let cut = self
+                .root
+                .read_lineage_delivery(intent.clone(), cert, d, self.clock.clone())
+                .await?;
+            let response = wire::LineageDeliveryObservation {
+                source_route: Some(wire_route(intent.source_route)),
+                applied: Some(wire_log(cut.applied)),
+                observed_at: Some(wire_time(cut.observed)),
+                observation_expires_at: Some(wire_time(cut.expires)),
+                namespace: intent.namespace,
+                pending: Some(cut.value.pending),
+                candidate: cut
+                    .value
+                    .candidate
+                    .map(|row| wire::LineageDeliveryCandidate {
+                        query_id: row.query_id,
+                        terminal: row.terminal,
+                        payload_sha256: row.digest.to_vec(),
+                        frozen_fact: row.payload,
+                        event_revision: row.revision,
+                    }),
+            };
+            check_publication(d, self.clock.as_ref(), cut.observed, cut.expires)?;
+            Ok(R::Observation(response))
+        }
+        .await
+        .unwrap_or_else(|e| R::Unavailable(failure(e)));
+        Ok(Response::new(wire::ReadLineageDeliveryResponse {
+            result: Some(result),
+        }))
+    }
+
+    async fn list_query_terminal_audits(
+        &self,
+        request: Request<wire::ListQueryTerminalAuditsRequest>,
+    ) -> Result<Response<wire::ListQueryTerminalAuditsResponse>, Status> {
+        use wire::list_query_terminal_audits_response::Result as R;
+        let cert = certificate(&request)?;
+        let _permit = self
+            .admission
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("journal admission"))?;
+        let w = request.into_inner();
+        let absolute = time(required(w.absolute_deadline, "audit page deadline")?)?;
+        let intent = meta_raft::replica::QueryAuditListing {
+            source_route: route(required(w.source_route, "source route")?)?,
+            execution_route: route(required(w.execution_route, "execution route")?)?,
+            owner: SqlOwner {
+                tenant: w.tenant,
+                principal: w.principal,
+            },
+            authorization_revision: w.authorization_revision,
+            limit: w.limit,
+            through_revision: w.through_revision,
+            after_query_id: w.after_query_id,
+        };
+        if !intent.valid() {
+            return Err(invalid("invalid audit page request"));
+        }
+        let result = async {
+            let d = ReadDeadline::for_request(self.clock.as_ref(), absolute)?;
+            let cut = self
+                .root
+                .list_query_terminal_audits(intent.clone(), cert, d, self.clock.clone())
+                .await?;
+            let page = wire::QueryTerminalAuditPage {
+                source_route: Some(wire_route(intent.source_route)),
+                execution_route: Some(wire_route(intent.execution_route)),
+                applied: Some(wire_log(cut.applied)),
+                observed_at: Some(wire_time(cut.observed)),
+                observation_expires_at: Some(wire_time(cut.expires)),
+                tenant: intent.owner.tenant,
+                principal: intent.owner.principal,
+                authorization_revision: intent.authorization_revision,
+                through_revision: cut.value.through_revision,
+                after_query_id: intent.after_query_id,
+                has_more: Some(cut.value.has_more),
+                candidates: cut
+                    .value
+                    .candidates
+                    .into_iter()
+                    .map(|item| wire::QueryTerminalAuditCandidate {
+                        query_id: item.query_id,
+                        primary_revision: item.primary_revision,
+                        original_idempotency_key_sha256: item.original_key.to_vec(),
+                        terminal_event_id: item.terminal_event_id.to_vec(),
+                    })
+                    .collect(),
+            };
+            check_publication(d, self.clock.as_ref(), cut.observed, cut.expires)?;
+            Ok(R::Page(page))
+        }
+        .await
+        .unwrap_or_else(|e| R::Unavailable(failure(e)));
+        Ok(Response::new(wire::ListQueryTerminalAuditsResponse {
+            result: Some(result),
+        }))
+    }
+
     async fn read_query_journal_acceptance(
         &self,
         request: Request<wire::ReadQueryJournalAcceptanceRequest>,
     ) -> Result<Response<wire::ReadQueryJournalAcceptanceResponse>, Status> {
-        use wire::QueryJournalRetainedCondition as Condition;
         use wire::read_query_journal_acceptance_response::Result as R;
+        use wire::QueryJournalRetainedCondition as Condition;
         let cert = certificate(&request)?;
         let _permit = self
             .admission
@@ -240,6 +360,22 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
                 original_replay_valid_through: v.original_replay_valid_through.map(wire_time),
                 frame_claim: Some(claim),
                 execution_retired,
+                write_commit: v
+                    .write_commit
+                    .as_ref()
+                    .map(|w| wire::QueryJournalWriteCommit {
+                        operation_id: w.operation_id.clone(),
+                        intent_sha256: w.intent_sha256.to_vec(),
+                        absolute_deadline: Some(wire_time(w.absolute_deadline)),
+                        committed_at: Some(wire_log(w.committed_at)),
+                        acceptance_sha256: w.acceptance_sha256.to_vec(),
+                        commit_fingerprint: w.commit_fingerprint.to_vec(),
+                        table_uuid: w.table_uuid.to_vec(),
+                        expected_head_revision: Some(w.expected_head_revision),
+                        committed_head_revision: Some(w.committed_head_revision),
+                        namespace_revision: Some(w.namespace_revision),
+                        metadata_location_sha256: w.metadata_location_sha256.to_vec(),
+                    }),
             });
             check_publication(sealed_deadline, self.clock.as_ref(), now, cut.expires)?;
             Ok(result)
@@ -296,6 +432,14 @@ impl wire::query_journal_service_server::QueryJournalService for QueryJournalSer
                 primary_revision: Some(cut.value.accepted.primary_revision),
                 accepted: Some(a),
                 terminal: t,
+                write_frames: cut.value.accepted.write_frames.map(|v| {
+                    wire::QueryJournalWriteFrames {
+                        redo_event_id: v.redo_event_id.to_vec(),
+                        canonical_redo_ref: v.canonical_redo_ref,
+                        proposal_event_id: v.proposal_event_id.to_vec(),
+                        canonical_proposal_ref: v.canonical_proposal_ref,
+                    }
+                }),
                 provider_policy: Some(policy(
                     cut.value.policy,
                     cut.value.policy_sha256,

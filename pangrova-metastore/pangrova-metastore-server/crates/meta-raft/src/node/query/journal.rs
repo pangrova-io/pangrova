@@ -18,6 +18,7 @@ use meta_protocol::{
     state::OperationReceipt,
 };
 use meta_state_machine::source::{
+    DeliveryQuery, DeliveryRead, QueryAuditListing, QueryAuditPage,
     QueryJournalAcceptanceReadIntent, QueryJournalTransferObservation,
     QueryJournalTransferReadIntent,
 };
@@ -156,6 +157,25 @@ impl RunningGroup {
             _ => Err(ReadFailure::Unavailable),
         }
     }
+    pub async fn read_lineage_delivery(
+        &self,
+        intent: DeliveryQuery,
+        cert: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<JournalReadCut<DeliveryRead>, ReadFailure> {
+        journal::read_lineage_delivery(&self.raft, intent, cert, deadline, clock).await
+    }
+    pub async fn list_query_terminal_audits(
+        &self,
+        intent: QueryAuditListing,
+        cert: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<JournalReadCut<QueryAuditPage>, ReadFailure> {
+        journal::list_terminal_audits(&self.raft, intent, cert, deadline, clock).await
+    }
+
     pub async fn read_query_journal_acceptance(
         &self,
         intent: QueryJournalAcceptanceReadIntent,

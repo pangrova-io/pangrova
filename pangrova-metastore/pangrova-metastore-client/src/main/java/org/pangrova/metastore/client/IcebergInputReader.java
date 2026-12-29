@@ -21,10 +21,12 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -105,12 +107,20 @@ public final class IcebergInputReader {
 
     public record Unavailable(SourceAuthorityUnavailable.Reason reason) implements Result {}
 
-    public record Column(int id, String name, boolean readable, Optional<String> mask) {}
+    public record Column(int id, String name, boolean readable, Optional<String> mask, Map<String, String> tags) {
+        public Column {
+            tags = Map.copyOf(tags);
+        }
+
+        public boolean requiresMask() {
+            return mask.isPresent() || tags.containsKey("pii_type");
+        }
+    }
 
     /** Native membership, a signed SDK roster and metadata-only observations remain distinct. */
     public record Input(UUID uuid, Table table, Snapshot snapshot, ExactObjectRevision metadata, String metadataSha256,
             Optional<String> membershipSha256, Optional<String> signedRosterSha256, List<ReadMember> members,
-            Optional<String> rowFilter, List<Column> columns, Instant expiresAt)
+            Optional<String> rowFilter, List<Column> columns, long tagRevision, Instant expiresAt)
             implements Result {
         public Input {
             columns = List.copyOf(columns);
@@ -184,7 +194,8 @@ public final class IcebergInputReader {
                     new TransferObject(metadata.revision(), metadata.contentSha256()));
             var roster = members.isEmpty() ? Optional.<String>empty() : Optional.of(hex(value.getSignedRosterSha256()));
             return new Input(uuid, table, snapshot, metadata.revision(), metadata.contentSha256(), membership,
-                    roster, members, expression(value.hasRowFilter(), value.getRowFilter()), fields, expires);
+                    roster, members, expression(value.hasRowFilter(), value.getRowFilter()), fields,
+                    value.getColumnTagRevision(), expires);
         } catch (IOException | IllegalArgumentException malformed) {
             throw invalid("Invalid Iceberg input metadata or policy");
         }
@@ -194,6 +205,7 @@ public final class IcebergInputReader {
         var fields = new ArrayList<Column>(value.getColumnsCount());
         var names = new HashSet<String>();
         int previous = 0;
+        int total = 0;
         for (var field : value.getColumnsList()) {
             QualityRuleIntentCodec.identifier(field.getName(), 1024);
             if (!field.hasReadable() || field.getFieldId() <= previous || !field.getReadable() && field.hasMask()
@@ -201,8 +213,21 @@ public final class IcebergInputReader {
                 throw invalid("Invalid Iceberg field coverage");
             }
             previous = field.getFieldId();
+            var tags = new HashMap<String, String>();
+            var previousKey = ByteString.EMPTY;
+            for (var tag : field.getColumnTagsList()) {
+                QualityRuleIntentCodec.identifier(tag.getKey(), 256);
+                QualityRuleIntentCodec.identifier(tag.getValue(), 256);
+                if (ByteString.unsignedLexicographicalComparator().compare(previousKey, tag.getKeyBytes()) >= 0
+                        || ++total > 64) throw invalid("Unordered or excessive Iceberg column tags");
+                tags.put(tag.getKey(), tag.getValue());
+                previousKey = tag.getKeyBytes();
+            }
             fields.add(new Column(previous, field.getName(), field.getReadable(),
-                    expression(field.hasMask(), field.getMask())));
+                    expression(field.hasMask(), field.getMask()), tags));
+        }
+        if (!value.hasColumnTagRevision() || value.getColumnTagRevision() < total) {
+            throw invalid("Missing or inconsistent Iceberg column tag revision");
         }
         return fields;
     }
@@ -233,7 +258,19 @@ public final class IcebergInputReader {
                 SourceCatalogIntentCodec.text(out, value.getPreviousMetadataLocation(), MAX_LOCATION_BYTES);
             }
             out.writeByte(value.getFormatVersion());
-            out.writeLong(value.getSnapshot().getHeadRevision());
+            var head = value.getSnapshot().getHeadRevision();
+            out.writeLong(value.getColumnTagRevision() == 0 ? head : head | Long.MIN_VALUE);
+            if (value.getColumnTagRevision() > 0) {
+                out.writeLong(value.getColumnTagRevision());
+                out.writeByte(value.getColumnsList().stream().mapToInt(c -> c.getColumnTagsCount()).sum());
+                for (var column : value.getColumnsList()) {
+                    for (var tag : column.getColumnTagsList()) {
+                        out.writeInt(column.getFieldId());
+                        SourceCatalogIntentCodec.text(out, tag.getKey(), 256);
+                        SourceCatalogIntentCodec.text(out, tag.getValue(), 256);
+                    }
+                }
+            }
             out.writeLong(value.getSnapshot().getSnapshotId());
             value.getCanonicalMetadataRef().writeTo(out);
             if (value.hasSignedRosterSha256()) value.getSignedRosterSha256().writeTo(out);

@@ -215,7 +215,7 @@ pub fn read_accepted_task_authority(
     };
     if source != *source_route
         || execution != *execution_route
-        || !current_scope_clock(&mut selected, EXECUTION_OWNER_SCOPE, now)?
+        || !selected.current_scope_clock(EXECUTION_OWNER_SCOPE, now)?
     {
         return Ok(None);
     }

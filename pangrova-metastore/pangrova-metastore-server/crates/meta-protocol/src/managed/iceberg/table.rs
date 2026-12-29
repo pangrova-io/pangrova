@@ -7,6 +7,9 @@ use crate::{
 };
 
 pub const MAX_LOCATION_BYTES: usize = 4096;
+// Heads are positive signed 64-bit values. The high bit indicates that a
+// classification revision follows, including after the final tag is removed.
+const TAGS: u64 = 1 << 63;
 
 pub(super) fn require_location(value: &str) -> Result<(), CodecError> {
     printable(value, MAX_LOCATION_BYTES)
@@ -59,6 +62,7 @@ pub struct ManagedIcebergTable {
     pub previous_metadata_location: Option<String>,
     pub format_version: u8,
     pub head_revision: u64,
+    pub column_tags: super::ColumnTags,
 }
 
 impl ManagedIcebergTable {
@@ -104,8 +108,12 @@ impl ManagedIcebergTable {
             }
         }
         out.push(self.format_version);
-        out.extend(self.head_revision.to_be_bytes());
-        Ok(())
+        if self.column_tags.revision == 0 && self.column_tags.bindings.is_empty() {
+            out.extend(self.head_revision.to_be_bytes());
+            return Ok(());
+        }
+        out.extend((self.head_revision | TAGS).to_be_bytes());
+        self.column_tags.append(out)
     }
 
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -124,7 +132,15 @@ impl ManagedIcebergTable {
             _ => return Err(CodecError::NonCanonical),
         };
         let format_version = r.u8()?;
-        let head_revision = r.u64()?;
+        let encoded = r.u64()?;
+        let head_revision = encoded & !TAGS;
+        let column_tags = if encoded & TAGS == 0 {
+            super::ColumnTags::default()
+        } else {
+            let tags = super::ColumnTags::read(r)?;
+            revision(tags.revision)?;
+            tags
+        };
         let value = Self {
             tenant,
             catalog,
@@ -138,6 +154,7 @@ impl ManagedIcebergTable {
             previous_metadata_location,
             format_version,
             head_revision,
+            column_tags,
         };
         value.validate()?;
         Ok(value)

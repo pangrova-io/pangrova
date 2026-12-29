@@ -475,6 +475,11 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return sourceRoute.on(client).fileRegistryAuthority();
     }
 
+    synchronized org.pangrova.metastore.client.LineageDeliveryClient lineageDelivery() {
+        requireLive();
+        return sourceRoute.on(client).lineageDelivery();
+    }
+
     synchronized org.pangrova.metastore.client.QualityRuleAuthorityClient qualityRuleAuthority() {
         requireLive();
         return sourceRoute.on(client).qualityRuleAuthority();

@@ -24,7 +24,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.transport.http.EmbeddedHttpServerFactory;
 import org.pangrova.server.coordinator.http.request.RequestLimitConfig;
-import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
+import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.security.api.authentication.AuthenticationRequest;
 import org.pangrova.security.api.authentication.AuthenticationResult;
@@ -50,7 +50,7 @@ class RequestLimitControlIsolationTest {
                 .register(new AuthenticationFilter(authentication, SECRET))
                 .register(CoordinatorExceptionMapper.class)
                 .register(org.glassfish.jersey.jackson.JacksonFeature.class)
-                .register(UserEndpoint.class).register(ControlEndpoint.class).register(RegistrationEndpoint.class);
+                .register(UserEndpoint.class).register(ControlEndpoint.class).register(StatusReportEndpoint.class);
         var handler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
         handler.setContextPath("/");
         handler.addServlet(new ServletHolder(new ServletContainer(config)), "/*");
@@ -85,15 +85,15 @@ class RequestLimitControlIsolationTest {
         }
         assertThat(get("/v1/query", "Bearer user", null).statusCode()).isEqualTo(429);
         for (int i = 0; i < LIMIT + 1; i++) {
-            assertThat(get("/v1/worker/heartbeat", "Bearer " + SECRET, null).statusCode()).isEqualTo(200);
+            assertThat(get("/v1/task/status", "Bearer " + SECRET, null).statusCode()).isEqualTo(200);
         }
-        assertThat(get("/v1/worker/heartbeat", "Bearer forged", null).statusCode()).isEqualTo(401);
+        assertThat(get("/v1/task/status", "Bearer forged", null).statusCode()).isEqualTo(401);
         assertThat(get("/v1/query", "Bearer " + SECRET, null).statusCode()).isEqualTo(403);
     }
 
     @Test
     void authenticatedControlStillEnforcesBodyLimit() throws Exception {
-        var request = HttpRequest.newBuilder(base.resolve("/v1/worker/heartbeat"))
+        var request = HttpRequest.newBuilder(base.resolve("/v1/task/status"))
                 .header("Authorization", "Bearer " + SECRET)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(new byte[129])).build();
         assertThat(client.send(request, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(413);
@@ -101,7 +101,7 @@ class RequestLimitControlIsolationTest {
 
     @Test
     void exactBodyLimitIsAllowed() throws Exception {
-        var exact = HttpRequest.newBuilder(base.resolve("/v1/worker/heartbeat"))
+        var exact = HttpRequest.newBuilder(base.resolve("/v1/task/status"))
                 .header("Authorization", "Bearer " + SECRET)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(new byte[128])).build();
         var accepted = client.send(exact, HttpResponse.BodyHandlers.ofString());
@@ -111,7 +111,7 @@ class RequestLimitControlIsolationTest {
 
     @Test
     void chunkedOversizeIsRejectedWithClientError() throws Exception {
-        var chunked = HttpRequest.newBuilder(base.resolve("/v1/worker/heartbeat"))
+        var chunked = HttpRequest.newBuilder(base.resolve("/v1/task/status"))
                 .header("Authorization", "Bearer " + SECRET)
                 .POST(HttpRequest.BodyPublishers.ofInputStream(
                         () -> new java.io.ByteArrayInputStream(new byte[129]))).build();
@@ -121,9 +121,9 @@ class RequestLimitControlIsolationTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"/v1/workers/register", "/v1/workers/refresh"})
-    void authenticatedRegistrationAcceptsTheBoundedCanonicalInventoryEnvelope(String path) throws Exception {
-        int maximum = 4 * 1024 * 1024 + 64 * 1024;
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"/v1/task/status-report", "/v1/task/status-report?trace=1"})
+    void authenticatedStatusReportAcceptsTheBoundedTerminalEnvelope(String path) throws Exception {
+        int maximum = TaskStatusReport.MAX_HTTP_BODY_BYTES;
         var response = client.send(HttpRequest.newBuilder(base.resolve(path))
                 .header("Authorization", "Bearer " + SECRET)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(new byte[maximum])).build(), HttpResponse.BodyHandlers.ofString());
@@ -132,11 +132,11 @@ class RequestLimitControlIsolationTest {
     }
 
     @Test
-    void authenticatedRegistrationRejectsDeclaredEnvelopeOverflow() throws Exception {
+    void authenticatedStatusReportRejectsDeclaredEnvelopeOverflow() throws Exception {
         var body = HttpRequest.BodyPublishers.fromPublisher(subscriber -> {
-            throw new AssertionError("Oversized registration body was requested");
-        }, WorkerRegistrationRequest.MAX_REGISTRATION_BODY_BYTES + 1L);
-        var request = HttpRequest.newBuilder(base.resolve("/v1/workers/register"))
+            throw new AssertionError("Oversized report body was requested");
+        }, TaskStatusReport.MAX_HTTP_BODY_BYTES + 1L);
+        var request = HttpRequest.newBuilder(base.resolve("/v1/task/status-report"))
                 .header("Authorization", "Bearer " + SECRET)
                 .expectContinue(true)
                 .POST(body)
@@ -147,30 +147,30 @@ class RequestLimitControlIsolationTest {
     }
 
     @Test
-    void authenticatedRegistrationRejectsChunkedEnvelopeOverflow() throws Exception {
-        var response = postRegistration("Bearer " + SECRET,
+    void authenticatedStatusReportRejectsChunkedEnvelopeOverflow() throws Exception {
+        var response = postStatusReport("Bearer " + SECRET,
                 HttpRequest.BodyPublishers.ofInputStream(() ->
                         new java.io.ByteArrayInputStream(
-                                new byte[WorkerRegistrationRequest.MAX_REGISTRATION_BODY_BYTES + 1])));
+                                new byte[TaskStatusReport.MAX_HTTP_BODY_BYTES + 1])));
         assertThat(response.statusCode()).isEqualTo(413);
         assertThat(response.body()).contains("PAYLOAD_TOO_LARGE");
     }
 
     @Test
-    void ordinaryUserCannotBorrowTheRegistrationEnvelopeAllowance() throws Exception {
-        assertThat(postRegistration("Bearer user", HttpRequest.BodyPublishers.ofByteArray(new byte[129]))
+    void ordinaryUserCannotBorrowTheStatusReportEnvelopeAllowance() throws Exception {
+        assertThat(postStatusReport("Bearer user", HttpRequest.BodyPublishers.ofByteArray(new byte[129]))
                 .statusCode()).isEqualTo(413);
     }
 
     @Test
-    void forgedInternalTokenCannotBorrowTheRegistrationEnvelopeAllowance() throws Exception {
-        assertThat(postRegistration("Bearer forged", HttpRequest.BodyPublishers.ofByteArray(new byte[129]))
+    void forgedInternalTokenCannotBorrowTheStatusReportEnvelopeAllowance() throws Exception {
+        assertThat(postStatusReport("Bearer forged", HttpRequest.BodyPublishers.ofByteArray(new byte[129]))
                 .statusCode()).isEqualTo(401);
     }
 
-    private HttpResponse<String> postRegistration(String authorization, HttpRequest.BodyPublisher body)
+    private HttpResponse<String> postStatusReport(String authorization, HttpRequest.BodyPublisher body)
             throws Exception {
-        return client.send(HttpRequest.newBuilder(base.resolve("/v1/workers/register"))
+        return client.send(HttpRequest.newBuilder(base.resolve("/v1/task/status-report"))
                 .header("Authorization", authorization).POST(body).build(), HttpResponse.BodyHandlers.ofString());
     }
 
@@ -186,7 +186,7 @@ class RequestLimitControlIsolationTest {
         public String get() { return "user"; }
     }
 
-    @Path("/v1/worker/heartbeat")
+    @Path("/v1/task/status")
     public static class ControlEndpoint {
         @GET
         public String get(@Context ContainerRequestContext context) {
@@ -201,8 +201,8 @@ class RequestLimitControlIsolationTest {
         }
     }
 
-    @Path("/v1/workers/{operation:register|refresh}")
-    public static class RegistrationEndpoint {
+    @Path("/v1/task/status-report")
+    public static class StatusReportEndpoint {
         @POST
         public String post(@Context ContainerRequestContext context, byte[] body) {
             AuthenticationFilter.requireInternalServiceIdentity(context);
