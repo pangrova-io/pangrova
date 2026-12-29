@@ -19,6 +19,7 @@ pub mod object;
 pub mod receipt;
 pub mod root;
 pub mod scope;
+pub mod shuffle;
 pub mod snapshot;
 pub mod source;
 pub mod state;
