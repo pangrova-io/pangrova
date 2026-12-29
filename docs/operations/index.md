@@ -100,10 +100,11 @@ bin/pangrova-stop.sh --all
 # Docker (after preparing verified images and issued bundles; see Docker deployment)
 cd deploy/docker && docker compose config --quiet && docker compose up -d
 
-# Kubernetes
+# Kubernetes (after preparing verified images and issued deployment inputs)
+helm dependency build deploy/helm/pangrova
 helm install pangrova deploy/helm/pangrova \
-  --namespace pangrova --create-namespace \
-  --set developmentMode=true
+  --namespace pangrova -f deployment-values.yaml
 ```
-`developmentMode=true` selects the embedded NOOP profile for local evaluation.
-Configure OAUTH2 or LDAP and remove it for production.
+See [Helm / Kubernetes](../deployment/helm-kubernetes.md) for the actual Meta,
+Coordinator and Worker deployment prerequisites. Rendering is not production
+qualification.

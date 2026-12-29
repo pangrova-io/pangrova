@@ -2,8 +2,11 @@
 
 This chart is the isolated zero-PostgreSQL deployment surface for the existing Rust
 `meta-server` binary. It installs no PostgreSQL, ZooKeeper, etcd, JDBC, second Meta
-backend, compatibility gateway or Java recovery daemon. It does not update the existing
-Pangrova Coordinator/Worker release and is **not a production cutover authorization**.
+backend, compatibility gateway or Java recovery daemon. The standard Pangrova product
+chart (`deploy/helm/pangrova`) uses this exact chart as its local dependency and
+separately deploys operator-issued Coordinator and Worker instances. Installing
+this chart by itself does not deploy those roles. Neither chart authorizes a
+production cutover.
 
 The chart, bare-metal systemd unit and Meta container image all execute the same
 production binary path: `/usr/local/bin/meta-server`. The container build contract is

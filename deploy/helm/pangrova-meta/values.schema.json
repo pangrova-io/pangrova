@@ -19,6 +19,11 @@
     "voters"
   ],
   "properties": {
+    "global": {
+      "description": "Helm inserts an empty global object when this chart is a dependency; no global overrides are supported.",
+      "type": "object",
+      "additionalProperties": false
+    },
     "candidateOnly": {
       "type": "boolean"
     },

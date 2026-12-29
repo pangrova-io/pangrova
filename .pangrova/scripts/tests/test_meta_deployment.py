@@ -210,6 +210,26 @@ class MetaDeploymentTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     deployment.validate_env_file(path, probe_only=True)
 
+    def test_default_product_helm_owns_one_meta_dependency_and_explicit_roles(self):
+        chart = ROOT / "deploy/helm/pangrova"
+        manifest = (chart / "Chart.yaml").read_text()
+        self.assertIn("name: pangrova-meta", manifest)
+        self.assertIn("repository: file://../pangrova-meta", manifest)
+        self.assertTrue((chart / "Chart.lock").is_file())
+        values = (chart / "values.yaml").read_text().lower()
+        self.assertNotIn("postgres", values)
+        self.assertNotIn("noop", values)
+        self.assertNotIn("tag: latest", values)
+        role_template = (chart / "templates/role-statefulsets.yaml").read_text()
+        self.assertIn("independently provisioned instance", role_template)
+        self.assertIn("persistentVolumeClaim:", role_template)
+        self.assertIn("/pangrova-role-enrollment", role_template)
+        self.assertIn("path: /v1/health", role_template)
+        self.assertNotIn("PANGROVA_DB_", role_template)
+        schema = json.loads((chart.parent / "pangrova-meta/values.schema.json").read_text())
+        self.assertFalse(schema["additionalProperties"])
+        self.assertFalse(schema["properties"]["global"]["additionalProperties"])
+
     def test_systemd_unit_and_container_binary_path_contract(self):
         unit = (DEPLOY / "pangrova-meta@.service").read_text()
         deployment.validate_systemd_unit(unit)

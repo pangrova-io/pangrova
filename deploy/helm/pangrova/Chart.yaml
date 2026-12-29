@@ -15,3 +15,9 @@ sources:
   - https://github.com/pangrova/pangrova
 maintainers:
   - name: Pangrova Contributors
+kubeVersion: ">=1.32.0-0"
+dependencies:
+  - name: pangrova-meta
+    alias: meta
+    version: 0.1.0
+    repository: file://../pangrova-meta

@@ -1,0 +1,151 @@
+{{- $root := . -}}
+{{- range $legacy := list "metadata" "developmentMode" "config" "persistence" "indexing" "internalAuth" "namespace" }}
+{{- if hasKey $.Values $legacy }}{{ fail (printf "legacy product deployment value %s is not supported by the MetaServer chart; use independently provisioned role bundles" $legacy) }}{{ end }}
+{{- end }}
+{{- if or .Values.autoscaling.enabled .Values.multiTenancy.enabled .Values.shuffle.enabled }}
+{{- fail "autoscaling, tenant-specific workers and the external shuffle deployment require separately qualified MetaServer product integration" }}
+{{- end }}
+{{- if not (regexMatch "^[^[:space:]@]+$" .Values.image.repository) }}{{ fail "explicit verified Pangrova image repository required" }}{{ end }}
+{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" .Values.image.digest) }}{{ fail "exact Pangrova image digest required" }}{{ end }}
+{{- if not .Values.meta.voters }}{{ fail "explicit Meta root voter roster required" }}{{ end }}
+{{- range .Values.meta.voters }}{{ if ne (default "root" .profile) "root" }}{{ fail "the Pangrova product requires the root MetaServer deployment" }}{{ end }}{{ end }}
+{{- $claims := dict -}}
+{{- $secrets := dict -}}
+{{- range $role := list "coordinator" "worker" -}}
+{{- $config := get $root.Values $role -}}
+{{- if not $config.instances }}{{ fail (printf "each %s requires at least one independently provisioned instance" $role) }}{{ end }}
+{{- if and (eq $role "worker") (lt (int $config.terminationGracePeriodSeconds) 120) }}{{ fail "worker termination grace must cover drain and shutdown" }}{{ end }}
+{{- $names := dict -}}
+{{- range $instance := $config.instances }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,18}[a-z0-9])?$" (default "" $instance.name)) }}{{ fail "invalid explicit role instance name" }}{{ end }}
+{{- range $value := list $instance.claimName $instance.runtimeSecret }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" (default "" $value)) }}{{ fail "each role requires an issued claim and runtime Secret reference" }}{{ end }}
+{{- end }}
+{{- if or (hasKey $names $instance.name) (hasKey $claims $instance.claimName) (hasKey $secrets $instance.runtimeSecret) }}{{ fail "role instances must not share names, claims or issued runtime Secret references" }}{{ end }}
+{{- $_ := set $names $instance.name true -}}
+{{- $_ := set $claims $instance.claimName true -}}
+{{- $_ := set $secrets $instance.runtimeSecret true -}}
+{{- $name := printf "pangrova-%s-%s" $role $instance.name -}}
+{{- $labels := dict "app" "pangrova" "component" $role "app.kubernetes.io/instance" $root.Release.Name "pangrova.io/role-instance" $instance.name -}}
+{{- $clientAllowed := false -}}
+{{- range $client := $root.Values.meta.clients -}}
+{{- if eq $client.namespace $root.Release.Namespace -}}
+{{- $matches := true -}}
+{{- range $key, $value := $client.podLabels -}}
+{{- if ne (toString (get $labels $key)) (toString $value) }}{{ $matches = false }}{{ end -}}
+{{- end -}}
+{{- if and $matches (eq (get $client.podLabels "app" | toString) "pangrova") (eq (get $client.podLabels "component" | toString) $role) (eq (get $client.podLabels "app.kubernetes.io/instance" | toString) $root.Release.Name) }}{{ $clientAllowed = true }}{{ end -}}
+{{- end -}}
+{{- end -}}
+{{- if not $clientAllowed }}{{ fail (printf "Meta client selectors must explicitly admit planned role instance %s" $name) }}{{ end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $root.Release.Namespace }}
+  labels: {{- toYaml $labels | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: http
+      port: {{ if eq $role "coordinator" }}8080{{ else }}8081{{ end }}
+      targetPort: http
+  selector: {{- toYaml $labels | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ $root.Release.Namespace }}
+  labels: {{- toYaml $labels | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels: {{- toYaml $labels | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- toYaml $labels | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ if eq $role "coordinator" }}180{{ else }}{{ $config.terminationGracePeriodSeconds }}{{ end }}
+      # Preserve the operator-issued owner-only file modes: do not recursively
+      # reassign the claim's ownership using fsGroup.
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: {{ $role }}
+          image: {{ printf "%s@%s" $root.Values.image.repository $root.Values.image.digest | quote }}
+          imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+          command: ["/opt/pangrova/bin/pangrova.sh"]
+          args: ["start", {{ $role | quote }}]
+          ports:
+            - name: http
+              containerPort: {{ if eq $role "coordinator" }}8080{{ else }}8081{{ end }}
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: {{ $instance.runtimeSecret | quote }}
+          env:
+            - name: PANGROVA_HOME
+              value: /opt/pangrova
+            - name: PANGROVA_CONF_DIR
+              value: /opt/pangrova/config
+            - name: PANGROVA_LOG_DIR
+              value: /opt/pangrova/logs
+            - name: PANGROVA_JAVA_OPTS
+              value: {{ $config.javaOpts | quote }}
+            {{- if eq $role "worker" }}
+            - name: PANGROVA_ADVERTISED_HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- end }}
+          # Actual process registration and enrollment may take time. The Worker
+          # starts independently and must not wait on Coordinator SQL readiness.
+          startupProbe:
+            httpGet:
+              path: /v1/health/live
+              port: http
+            periodSeconds: 5
+            failureThreshold: 150
+          readinessProbe:
+            httpGet:
+              path: /v1/health
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /v1/health/live
+              port: http
+            periodSeconds: 10
+          resources: {{- toYaml $config.resources | nindent 12 }}
+          volumeMounts:
+            - name: issued-role
+              mountPath: {{ printf "/opt/pangrova/config/%s.yml" $role }}
+              subPath: {{ printf "%s.yml" $role }}
+              readOnly: true
+            - name: issued-role
+              mountPath: /pangrova-role-input
+              subPath: input
+              readOnly: true
+            - name: issued-role
+              mountPath: /pangrova-role-enrollment
+              subPath: enrollment
+              readOnly: true
+            - name: issued-role
+              mountPath: /opt/pangrova/data
+              subPath: data
+            - name: issued-role
+              mountPath: /opt/pangrova/logs
+              subPath: logs
+      volumes:
+        - name: issued-role
+          persistentVolumeClaim:
+            claimName: {{ $instance.claimName | quote }}
+{{- end }}
+{{- end }}
