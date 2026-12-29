@@ -134,7 +134,9 @@ version or attempts historical access. A failed cross-window read leaves its
 cursor unchanged; discard an output buffer from a failed readinto. A read
 that could return more than the configured per-call bound (8 MiB default),
 including unbounded read/readall of a large remainder, is rejected before
-allocation or network access. readinto returns at most that bound, and
+allocation or network access. As with Python binary streams, `read(None)` and
+`readline(None)` behave like `read()` and `readline()` under the same byte bounds.
+readinto returns at most that bound, and
 collecting all lines is unsupported. Consumers must also bound their own
 decoded-media buffers; the adapter cannot limit allocations made by other
 libraries or unbounded wrappers.

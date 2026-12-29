@@ -1029,16 +1029,16 @@ class SeekableFileReader(io.RawIOBase):
     def _available(self) -> int:
         return max(0, self._length - self._position)
 
-    def _bounded_count(self, size: int) -> int:
+    def _bounded_count(self, size: int | None) -> int:
         self._require_open()
-        size = index(size)
+        size = -1 if size is None else index(size)
         available = self._available()
         count = available if size < 0 else min(size, available)
         if count > self._max_read_bytes:
             raise ValueError("FILE read exceeds the configured byte bound; use bounded reads or open_range")
         return count
 
-    def read(self, size: int = -1) -> bytes:
+    def read(self, size: int | None = -1) -> bytes:
         count = self._bounded_count(size)
         start = self._position
         if count and count <= self._window_bytes - start % self._window_bytes:
@@ -1069,11 +1069,11 @@ class SeekableFileReader(io.RawIOBase):
                     self._copy(selected)
                 return count
 
-    def readline(self, size: int = -1) -> bytes:
+    def readline(self, size: int | None = -1) -> bytes:
         # A default line read is bounded by the line, not the remainder of
         # the object. Explicit sizes retain the same bound as read(size).
         self._require_open()
-        size = index(size)
+        size = -1 if size is None else index(size)
         count = self._bounded_count(self._max_read_bytes if size < 0 else size)
         start = self._position
         data = bytearray()
