@@ -491,6 +491,10 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return sourceRoute.on(selectedClient()).cdcAuthority();
     }
 
+    synchronized org.pangrova.metastore.client.IndexAuthorityClient indexAuthority() {
+        return sourceRoute.on(selectedClient()).indexAuthority();
+    }
+
     synchronized org.pangrova.metastore.client.FileRegistryAuthorityClient fileRegistryAuthority() {
         if (closed || retired) {
             throw new IllegalStateException("Coordinator Meta runtime is closed");

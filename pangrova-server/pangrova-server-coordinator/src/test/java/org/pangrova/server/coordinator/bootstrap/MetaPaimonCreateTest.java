@@ -1,6 +1,10 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.metastore.client.PaimonCatalogClient;
+import org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
@@ -75,6 +79,69 @@ class MetaPaimonCreateTest {
         var statement = parse("CREATE TABLE lake.db.events (" + columns + ")");
         assertThatThrownBy(() -> PaimonCreateDeclaration.build(statement, TABLE, PROPERTIES, Optional.empty()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("48 KiB");
+    }
+
+    @Test
+    void onlyTheUnpublishedFixedPrimaryKeyDeclarationCanAddOneBigint() {
+        var created = fixedPrimaryKey();
+        var initial = previous(created, created.schema(), 0);
+        var next = MetaPaimonAlterTask.add(add("score BIGINT"), initial, PROPERTIES, Optional.empty());
+        assertThat(next.objectUri()).isEqualTo(created.root() + "/schema/schema-1");
+        assertThat(next.fingerprint()).isNotEqualTo(initial.fingerprint());
+        var successor = previous(created, next, 1);
+        PaimonSchema.installed(Optional.empty(), format -> {
+            var zero = PaimonSchema.restore(format, PROPERTIES, initial);
+            var one = PaimonSchema.restore(format, PROPERTIES, successor);
+            assertThat(format.describeUnpublished(zero.root(), zero.seed()).columns()).containsExactly("id", "payload");
+            var metadata = format.describeUnpublished(one.root(), one.seed());
+            assertThat(metadata.columns()).containsExactly("id", "payload", "score");
+            assertThat(metadata.typedColumns().get(2).type().name()).isEqualTo("BIGINT");
+            assertThatThrownBy(() -> format.describeUnpublished(one.root(), zero.seed()))
+                    .isInstanceOf(IllegalStateException.class);
+            return metadata;
+        });
+        assertThatThrownBy(() -> MetaPaimonAlterTask.add(add("extra BIGINT"), successor, PROPERTIES, Optional.empty()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MetaPaimonAlterTask.add(add("payload BIGINT"), initial, PROPERTIES, Optional.empty()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MetaPaimonAlterTask.add(add("score INT"), initial, PROPERTIES, Optional.empty()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void alteredStorageAndNonPrimaryDeclarationsDoNotEvolve() {
+        var created = fixedPrimaryKey();
+        var initial = previous(created, created.schema(), 0);
+        var route = new HashMap<>(PROPERTIES);
+        route.put("native.storage.s3.endpoint", "https://other.invalid");
+        assertThatThrownBy(() -> MetaPaimonAlterTask.add(add("score BIGINT"), initial, route, Optional.empty()))
+                .isInstanceOf(SecurityException.class).hasMessageContaining("namespace");
+        route.put("warehouse", "s3://fixture-bucket/different");
+        assertThatThrownBy(() -> MetaPaimonAlterTask.add(add("score BIGINT"), initial, route, Optional.empty()))
+                .isInstanceOf(SecurityException.class).hasMessageContaining("root");
+        var ordinary = PaimonCreateDeclaration.build(parse("CREATE TABLE lake.db.events (id BIGINT)"),
+                TABLE, PROPERTIES, Optional.empty());
+        assertThatThrownBy(() -> MetaPaimonAlterTask.add(add("score BIGINT"),
+                previous(ordinary, ordinary.schema(), 0), PROPERTIES, Optional.empty()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static PaimonCreateDeclaration fixedPrimaryKey() {
+        return PaimonCreateDeclaration.build(parse("CREATE TABLE lake.db.events (id BIGINT, payload BIGINT, "
+                + "PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet','bucket'='1')"),
+                TABLE, PROPERTIES, Optional.empty());
+    }
+
+    private static PaimonCatalogClient.Schema previous(PaimonCreateDeclaration created,
+            PaimonInitialSchema schema, long id) {
+        return new PaimonCatalogClient.Schema("tenant", "user", "lake", "first", 1, "db", "events",
+                created.uuid(), created.root(), Sha256Digests.sha256Hex(created.storageNamespace()),
+                ByteString.copyFromUtf8("managed"), id, schema.fingerprint(), schema.sha256(), schema.wire(),
+                "a".repeat(64), 1);
+    }
+
+    private static AddColumn add(String column) {
+        return (AddColumn) new AntlrSqlParser().parse("ALTER TABLE lake.db.events ADD COLUMN " + column);
     }
 
     private static CreateTableStatement parse(String sql) {

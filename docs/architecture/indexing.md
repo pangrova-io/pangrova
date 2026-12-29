@@ -11,9 +11,27 @@ description: "Index contracts, build and maintenance paths, and pruning boundari
 
 ## Index storage
 
-PostgreSQL is the control-plane authority for descriptors, mappings, generation
-manifests and durable artifact job/page/output metadata. It never stores index
-payload bytes.
+MetaServer owns SQL index declarations. Each directory key contains the
+tenant, catalog incarnation and physical table UUID. Renaming the table
+preserves the directory. Recreating a table with the same name gives it a
+separate directory. A single Raft operation checks the SQL execution owner,
+authorization revision, catalog, table root and expected directory revision
+before changing a declaration and recording the receipt. Active names are
+unique. A directory holds at most 64 identities, including retained drops,
+and must fit the source record size limit.
+
+On a managed Iceberg table, CREATE INDEX and REBUILD bind the exact snapshot,
+selected columns and schema fingerprint. The commit rejects a changed head,
+a row filter, or unauthorized or masked build columns. SHOW INDEXES reads
+active declarations from the selected table. DROP retains the original
+identity, so a new declaration with that name cannot accept the old receipt.
+
+A BUILDING result confirms the declaration only. This path does not yet
+dispatch a physical build, publish an artifact, or authorize pruning.
+SHOW INDEXES WITH STATUS restricts coverage details. Format-specific
+publication requires its own authority and is unavailable on this path.
+Artifact jobs, manifests and mappings still have separate persistence
+dependencies. Payload bytes remain in object storage.
 
 - Scalar `.idx` objects live under `indexing.base-path` using
   `v3/{catalog}/{schema}/{table}/{indexId}/g{generation}/{attemptId}/{hash}.idx`.

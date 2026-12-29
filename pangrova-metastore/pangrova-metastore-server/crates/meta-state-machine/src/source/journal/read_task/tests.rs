@@ -521,13 +521,15 @@ fn roster_requires_explicit_purpose_and_selected_tenant_scope() {
         size_bytes: 123,
         content_sha256: [3; 32],
     };
-    for mask in [15, 31, 47, 63, 64, 79, 95, 111, 127, 191, 255] {
+    // Stream uses bit 128. Exactly bit 32 confers the independent window purpose.
+    for mask in 0..=u8::MAX {
         policy.purpose_mask = mask;
         assert_eq!(
             policy
                 .require_task_roster("tenant", "execution", &roster)
                 .is_ok(),
-            matches!(mask, 47 | 63 | 111 | 127)
+            mask & 32 != 0,
+            "frame purpose mask {mask}"
         );
     }
     policy.purpose_mask = 63;

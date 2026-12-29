@@ -2934,9 +2934,11 @@ file {
     field { name: "stream" number: 37 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "stream" }
     field { name: "security_audit" number: 33 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "securityAudit" }
     field { name: "paimon_create" number: 36 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonCreate" }
+    field { name: "paimon_add_column" number: 40 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonAddColumn" }
     field { name: "privilege" number: 31 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "privilege" }
     field { name: "embedding" number: 39 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "embedding" }
     field { name: "cdc" number: 32 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "cdc" }
+    field { name: "index" number: 35 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "index" }
     field { name: "declare_snapshot" number: 34 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "declareSnapshot" }
     field { name: "external" number: 38 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "external" }
     oneof_decl { name: "action" }
@@ -3185,6 +3187,70 @@ file {
     oneof_decl { name: "_changed_grants" }
   }
   message_type {
+    name: "SourceIndexOutcome"
+    field { name: "index_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "indexId" }
+    field { name: "generation" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "generation" proto3_optional: true }
+    field { name: "dropped" number: 3 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 1 json_name: "dropped" proto3_optional: true }
+    oneof_decl { name: "_generation" }
+    oneof_decl { name: "_dropped" }
+  }
+  message_type {
+    name: "ReadIndexDirectoryRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "tenant" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "principal" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
+    field { name: "authorization_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
+    field { name: "catalog" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalog" }
+    field { name: "catalog_incarnation" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogIncarnation" }
+    field { name: "catalog_revision" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "catalogRevision" }
+    field { name: "schema" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "schema" }
+    field { name: "table" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
+  }
+  message_type {
+    name: "IndexDefinitionObservation"
+    field { name: "index_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "indexId" }
+    field { name: "name" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
+    field { name: "index_type" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "indexType" }
+    field { name: "columns" number: 4 label: LABEL_REPEATED type: TYPE_STRING json_name: "columns" }
+    field { name: "properties" number: 5 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IndexProperty" json_name: "properties" }
+    field { name: "source_snapshot" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergInputSnapshot" json_name: "sourceSnapshot" }
+    field { name: "generation" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "generation" proto3_optional: true }
+    field { name: "created_at" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "createdAt" }
+    field { name: "updated_at" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "updatedAt" }
+    oneof_decl { name: "_generation" }
+  }
+  message_type {
+    name: "IndexProperty"
+    field { name: "name" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
+    field { name: "value" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "value" }
+  }
+  message_type {
+    name: "IndexDirectoryObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "observation_expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
+    field { name: "tenant" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "principal" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
+    field { name: "authorization_revision" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
+    field { name: "catalog" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalog" }
+    field { name: "catalog_incarnation" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalogIncarnation" }
+    field { name: "catalog_revision" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "catalogRevision" }
+    field { name: "schema" number: 11 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "schema" }
+    field { name: "table" number: 12 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
+    field { name: "table_uuid" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableUuid" }
+    field { name: "directory_revision" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "directoryRevision" proto3_optional: true }
+    field { name: "rows" number: 15 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IndexDefinitionObservation" json_name: "rows" }
+    oneof_decl { name: "_directory_revision" }
+  }
+  message_type {
+    name: "ReadIndexDirectoryResponse"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IndexDirectoryObservation" oneof_index: 0 json_name: "observation" }
+    field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
+    oneof_decl { name: "result" }
+  }
+  message_type {
     name: "SourceAuthorityMutationReceipt"
     field { name: "operation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "operationId" }
     field { name: "intent_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intentSha256" }
@@ -3218,7 +3284,9 @@ file {
     field { name: "stream" number: 40 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceStreamOutcome" oneof_index: 0 json_name: "stream" }
     field { name: "security_audit" number: 36 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSecurityAuditOutcome" oneof_index: 0 json_name: "securityAudit" }
     field { name: "paimon_create" number: 39 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePaimonCreateOutcome" oneof_index: 0 json_name: "paimonCreate" }
+    field { name: "paimon_add_column" number: 43 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePaimonAddColumnOutcome" oneof_index: 0 json_name: "paimonAddColumn" }
     field { name: "privilege" number: 34 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePrivilegeOutcome" oneof_index: 0 json_name: "privilege" }
+    field { name: "index" number: 38 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceIndexOutcome" oneof_index: 0 json_name: "index" }
     field { name: "embedding" number: 42 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceEmbeddingOutcome" oneof_index: 0 json_name: "embedding" }
     field { name: "cdc" number: 35 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceCdcOutcome" oneof_index: 0 json_name: "cdc" }
     oneof_decl { name: "outcome" }
@@ -3668,7 +3736,29 @@ file {
     field { name: "table_by_id" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableByIdQuery" oneof_index: 0 json_name: "tableById" }
     field { name: "visible_namespaces" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergVisibleNamespaces" oneof_index: 0 json_name: "visibleNamespaces" }
     field { name: "visible_tables" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergVisibleTables" oneof_index: 0 json_name: "visibleTables" }
+    field { name: "paimon_schema" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonSchemaQuery" oneof_index: 0 json_name: "paimonSchema" }
     oneof_decl { name: "query" }
+  }
+  message_type {
+    name: "ManagedPaimonSchemaQuery"
+    field { name: "namespace" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
+    field { name: "table" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
+    field { name: "for_alter" number: 3 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "forAlter" }
+  }
+  message_type {
+    name: "ManagedPaimonSchemaObservation"
+    field { name: "namespace" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "namespace" }
+    field { name: "table" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "table" }
+    field { name: "table_uuid" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableUuid" }
+    field { name: "root" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "root" }
+    field { name: "storage_namespace_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "storageNamespaceSha256" }
+    field { name: "native_namespace" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "nativeNamespace" }
+    field { name: "schema_id" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "schemaId" }
+    field { name: "fingerprint" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "fingerprint" }
+    field { name: "schema_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "schemaSha256" }
+    field { name: "schema_json" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "schemaJson" }
+    field { name: "declaration_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "declarationSha256" }
+    field { name: "authorization_revision" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
   }
   message_type {
     name: "ManagedIcebergTableByIdQuery"
@@ -3749,6 +3839,7 @@ file {
     field { name: "tables" number: 10 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableObservation" json_name: "tables" }
     field { name: "visible_namespaces" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergNamespaceNames" json_name: "visibleNamespaces" }
     field { name: "visible_tables" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableNames" json_name: "visibleTables" }
+    field { name: "paimon_schema" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonSchemaObservation" json_name: "paimonSchema" }
   }
   message_type {
     name: "ReadManagedIcebergCatalogResponse"
@@ -4344,6 +4435,10 @@ file {
     oneof_decl { name: "result" }
   }
   message_type {
+    name: "SourcePaimonAddColumnOutcome"
+    field { name: "evolution_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "evolutionSha256" }
+  }
+  message_type {
     name: "SourcePaimonCreateOutcome"
     field { name: "declaration_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "declarationSha256" }
   }
@@ -4417,9 +4512,11 @@ file {
     value { name: "SOURCE_INTENT_KIND_STREAM" number: 56 }
     value { name: "SOURCE_INTENT_KIND_SECURITY_AUDIT" number: 52 }
     value { name: "SOURCE_INTENT_KIND_PAIMON_CREATE" number: 55 }
+    value { name: "SOURCE_INTENT_KIND_PAIMON_ADD_COLUMN" number: 59 }
     value { name: "SOURCE_INTENT_KIND_PRIVILEGE" number: 50 }
     value { name: "SOURCE_INTENT_KIND_EMBEDDING" number: 58 }
     value { name: "SOURCE_INTENT_KIND_CDC" number: 51 }
+    value { name: "SOURCE_INTENT_KIND_INDEX" number: 54 }
     value { name: "SOURCE_INTENT_KIND_DECLARE_SNAPSHOT" number: 53 }
     value { name: "SOURCE_INTENT_KIND_EXTERNAL" number: 57 }
   }
@@ -4484,6 +4581,7 @@ file {
     method { name: "ReadWriteQualityRules" input_type: ".pangrova.protocol.meta.v1.ReadWriteQualityRulesRequest" output_type: ".pangrova.protocol.meta.v1.ReadWriteQualityRulesResponse" }
     method { name: "ReadQualityRules" input_type: ".pangrova.protocol.meta.v1.ReadQualityRulesRequest" output_type: ".pangrova.protocol.meta.v1.ReadQualityRulesResponse" }
     method { name: "ReadQualityResult" input_type: ".pangrova.protocol.meta.v1.ReadQualityResultRequest" output_type: ".pangrova.protocol.meta.v1.ReadQualityResultResponse" }
+    method { name: "ReadIndexDirectory" input_type: ".pangrova.protocol.meta.v1.ReadIndexDirectoryRequest" output_type: ".pangrova.protocol.meta.v1.ReadIndexDirectoryResponse" }
     method { name: "ReadMaterializationPublications" input_type: ".pangrova.protocol.meta.v1.ReadMaterializationPublicationsRequest" output_type: ".pangrova.protocol.meta.v1.ReadMaterializationPublicationsResponse" }
     method { name: "ReadSemanticView" input_type: ".pangrova.protocol.meta.v1.ReadSemanticViewRequest" output_type: ".pangrova.protocol.meta.v1.ReadSemanticViewResponse" }
     method { name: "RegisterOriginalSourceTask" input_type: ".pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest" output_type: ".pangrova.protocol.meta.v1.SourceAuthorityMutationResponse" }

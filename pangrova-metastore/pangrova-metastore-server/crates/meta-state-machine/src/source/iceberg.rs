@@ -732,6 +732,7 @@ pub(crate) fn read(
         catalog_revision: descriptor.revision,
         present: false,
         visible_names: None,
+        paimon_schema: None,
         namespaces: vec![],
         tables: vec![],
     };
@@ -764,7 +765,7 @@ pub(crate) fn read(
             names: Vec::new(),
         });
     }
-    if implicit_schemas {
+    if implicit_schemas && !matches!(query, ManagedIcebergCatalogQuery::PaimonSchema { .. }) {
         // Only the names-only SQL projection is common across formats.
         let Some(names) = read.visible_names.as_mut() else {
             return Ok(None);
@@ -783,6 +784,26 @@ pub(crate) fn read(
         return Ok(Some(read));
     }
     match query {
+        ManagedIcebergCatalogQuery::PaimonSchema {
+            namespace,
+            table,
+            for_alter,
+        } => {
+            let Some(schema) = super::table::declaration::authorized(
+                &mut selected,
+                &descriptor,
+                tenant,
+                &privileges,
+                namespace,
+                table,
+                *for_alter,
+            )?
+            else {
+                return Ok(None);
+            };
+            read.paimon_schema = Some(schema);
+            read.present = true;
+        }
         ManagedIcebergCatalogQuery::ListNamespaces
         | ManagedIcebergCatalogQuery::VisibleNamespaces { .. } => {
             if !permitted(None, "SHOW_SCHEMAS") {

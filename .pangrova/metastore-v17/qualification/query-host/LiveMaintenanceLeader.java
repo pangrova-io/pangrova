@@ -174,6 +174,9 @@ public final class LiveMaintenanceLeader implements ClientInterceptor {
         var grant = other.currentHolder(key).orElseThrow();
         assertEquals(owner, grant.holderId());
         assertTrue(other.tryAcquire(key, peer, duration).isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> control.release(key, peer, grant.epoch()));
+        assertFalse(other.release(key, peer, grant.epoch()));
+        assertEquals(grant, other.currentHolder(key).orElseThrow());
         var maintenance = lease(second, b);
         String maintainer = MetaLeadershipLease.maintenanceHolder(b.expectedPrivatePeerFence());
         var job = maintenance.tryAcquire(KEY, maintainer, duration).orElseThrow();
@@ -184,8 +187,11 @@ public final class LiveMaintenanceLeader implements ClientInterceptor {
         var replacement = other.tryAcquire(key, peer, duration).orElseThrow();
         assertTrue(replacement.epoch() > grant.epoch());
         assertFalse(control.release(key, owner, grant.epoch()));
+        assertFalse(control.tryRenew(key, owner, grant.epoch(), duration));
+        assertEquals(replacement, control.currentHolder(key).orElseThrow());
         assertEquals(job, maintenance.currentHolder(KEY).orElseThrow());
         assertTrue(other.release(key, peer, replacement.epoch()));
+        assertTrue(control.currentHolder(key).isEmpty());
         assertTrue(maintenance.release(KEY, maintainer, job.epoch()));
         System.out.println("PASS independent control and maintenance terms, lost reply and stale process rejection");
     }

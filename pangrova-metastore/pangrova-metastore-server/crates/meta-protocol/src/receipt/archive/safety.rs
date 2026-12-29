@@ -595,9 +595,11 @@ fn terminal_source_receipt(r: &crate::source::publication::SourceAuthorityReceip
   // Start/Ack/Verify progress remain held for in-flight/UNKNOWN externals.
   |O::TenantMembership(_)
   |O::SecurityAudit(_)
+  |O::Index(_)
   |O::Embedding(_)
   |O::Stream(_)
   |O::Cdc(_)
+  |O::PaimonAddColumn(_)
   |O::PaimonCreate(_)
   |O::Privilege(_)
   |O::TaskProgress{action:3|4|5,..}|O::QualityAudit(_)|O::LineageDelivery(_)

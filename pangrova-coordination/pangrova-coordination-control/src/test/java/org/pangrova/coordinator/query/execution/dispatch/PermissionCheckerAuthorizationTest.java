@@ -290,6 +290,22 @@ class PermissionCheckerAuthorizationTest {
     }
 
     @Test
+    void registrationAndRemovalRequireDistinctPrivileges() {
+        var parser = new AntlrSqlParser();
+        var register = parser.parse("REGISTER TABLE secured.source_schema.docs "
+                + "LOCATION 'oss://bucket/events.lance' VERSION 1");
+        var remove = parser.parse("UNREGISTER TABLE secured.source_schema.docs");
+        var create = accessControl(grant(Privilege.CREATE_TABLE, "secured", "source_schema", "docs"));
+        var alter = accessControl(grant(Privilege.ALTER, "secured", "source_schema", "docs"));
+        assertThatCode(() -> PermissionChecker.check(register, SESSION, create)).doesNotThrowAnyException();
+        assertThatThrownBy(() -> PermissionChecker.check(register, SESSION, alter))
+                .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("CREATE_TABLE");
+        assertThatCode(() -> PermissionChecker.check(remove, SESSION, alter)).doesNotThrowAnyException();
+        assertThatThrownBy(() -> PermissionChecker.check(remove, SESSION, create))
+                .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("ALTER");
+    }
+
+    @Test
     void renameRequiresSourceRenameAndExactDestinationCreatePrivileges() {
         var rename = new AntlrSqlParser().parse("ALTER TABLE secured.source_schema.docs RENAME TO target_schema.renamed");
         var sourceOnly = accessControl(grant(Privilege.RENAME_TABLE, "secured", "source_schema", "docs"));

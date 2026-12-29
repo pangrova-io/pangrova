@@ -189,6 +189,14 @@ final class CoordinatorMetaAccessControl implements AccessControl {
     }
 
     @Override
+    public void checkExternalRegistration(UserIdentity user, String catalog, String schema,
+            String table, boolean register) {
+        requireTarget(catalog, schema, table);
+        require(catalogs.read(user).canChangeRegistration(catalog, schema, register),
+                register ? "REGISTER TABLE" : "UNREGISTER TABLE");
+    }
+
+    @Override
     public void checkCanCreateTable(UserIdentity user, String catalog, String schema, String table) {
         requireTarget(catalog, schema, table);
         require(catalogs.read(user).canManage(ManagedDdl.CREATE_TABLE, catalog, schema), "CREATE_TABLE");

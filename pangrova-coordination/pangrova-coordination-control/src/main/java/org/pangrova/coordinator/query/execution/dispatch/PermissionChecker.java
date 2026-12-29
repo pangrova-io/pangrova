@@ -337,8 +337,9 @@ public final class PermissionChecker {
             ac.checkCanDropView(user, c, s, t);
         } else if (stmt instanceof DropTableStatement) {
             ac.checkCanDropTable(user, c, s, t);
-        } else if (stmt instanceof CreateTableStatement || stmt instanceof CreateTableAsSelectStatement
-                || stmt instanceof ExternalTableStatement.Register) {
+        } else if (stmt instanceof ExternalTableStatement) {
+            ac.checkExternalRegistration(user, c, s, t, stmt instanceof ExternalTableStatement.Register);
+        } else if (stmt instanceof CreateTableStatement || stmt instanceof CreateTableAsSelectStatement) {
             ac.checkCanCreateTable(user, c, s, t);
         } else if (stmt instanceof AlterTableStatement.RenameTable rename) {
             var target = QualifiedTableNames.resolveRenameTarget(rename.newName().parts(), source);

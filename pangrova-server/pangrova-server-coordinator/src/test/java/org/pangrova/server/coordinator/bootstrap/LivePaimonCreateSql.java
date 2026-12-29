@@ -24,6 +24,9 @@ import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.readSt
 /** Authenticated DDL and Flight reads against two separately enrolled Coordinators. */
 record LivePaimonCreateSql(HttpClient client, String root, String member, String outsider) {
     private static final String CREATE = "CREATE TABLE lake.sales.orders (id BIGINT)";
+    private static final String PRIMARY = "CREATE TABLE lake.sales.orders (id BIGINT, payload BIGINT, "
+            + "PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet','bucket'='1')";
+    private static final String DESCRIBE = "DESCRIBE TABLE lake.sales.orders";
 
     static void verify(SignedOidcIssuer issuer, int port, boolean restart) throws Exception {
         var sql = new LivePaimonCreateSql(HttpClient.newHttpClient(), "http://127.0.0.1:" + port + "/v1/",
@@ -32,12 +35,22 @@ record LivePaimonCreateSql(HttpClient client, String root, String member, String
             var sessions = URI.create(sql.root + "sql-sessions");
             var session = JsonMapperFactory.shared().readValue(execute(sql.client,
                     bearer(post(sessions, "paimon-session"), sql.member), 200), SqlSessionRevisionResponse.class);
-            sql.run("create", CREATE, session, null);
-            sql.run("duplicate", CREATE, session, null);
+            if (LiveMetaQueryHost.PAIMON_EVOLVE) {
+                sql.run("create", PRIMARY, session, null);
+                sql.run("describe-initial", DESCRIBE, session, "id,payload");
+                sql.run("add", "ALTER TABLE lake.sales.orders ADD COLUMN score BIGINT", session, null);
+            } else {
+                sql.run("create", CREATE, session, null);
+                sql.run("duplicate", CREATE, session, null);
+            }
             execute(sql.client, bearer(HttpRequest.newBuilder(URI.create(sessions + "/" + session.sessionId()))
                     .DELETE(), sql.member), 204);
         }
         var suffix = restart ? "-restart" : "";
+        if (LiveMetaQueryHost.PAIMON_EVOLVE) {
+            sql.run("describe" + suffix, DESCRIBE, null, "id,payload,score");
+            return;
+        }
         sql.run("schemas" + suffix, "SHOW SCHEMAS IN lake", null, "sales");
         sql.run("tables" + suffix, "SHOW TABLES IN lake.sales", null, "orders");
     }
@@ -76,7 +89,17 @@ record LivePaimonCreateSql(HttpClient client, String root, String member, String
             if (result.resultEndpoint() != null) {
                 try (var fetcher = new FlightResultFetcher();
                         var cursor = fetcher.open(result.resultEndpoint(), System.currentTimeMillis() + 10_000)) {
-                    if (expected != null) {
+                    if (key.startsWith("describe")) {
+                        assertThat(cursor.columns()).hasSize(2);
+                        assertEquals("column_name", cursor.columns().get(0).name());
+                        assertEquals("data_type", cursor.columns().get(1).name());
+                        for (String column : expected.split(",")) {
+                            assertTrue(cursor.next());
+                            assertEquals(column, cursor.value(0).toString());
+                            assertEquals("BIGINT", cursor.value(1).toString());
+                        }
+                        System.out.println("PASS Paimon " + key + " exposes " + expected);
+                    } else if (expected != null) {
                         assertTrue(cursor.next());
                         assertThat(cursor.columns()).hasSize(1);
                         assertEquals(key.startsWith("tables") ? "table_name" : "schema_name",

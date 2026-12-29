@@ -62,6 +62,19 @@ final class PaimonRetainedReadSelection {
 
     private static ConnectorReadSelection fromDeclaration(PaimonRetainedPublication.Root root, TableSchema schema,
             TableStatistics statistics, ReadSnapshotState state, OptionalLong snapshot, String selectedIdentity) {
+        var columns = declaration(root, schema);
+        var fields = columns.typedColumns();
+        var declaration = new ConnectorTableReadMetadata(columns, TableDeclarationEvidence.EXACT);
+        var identity = tableIdentity(root);
+        var handle = new Handle(identity, selectedIdentity, snapshot.orElse(-1), schema.partitionKeys());
+        var schemaIdentity = new ConnectorReadSchemaIdentity(identity, "paimon.branch-fields.v1:" + root.branch(),
+                fields, FieldIdStability.SELECTED_SOURCE);
+        return new ConnectorReadSelection(handle, declaration, statistics, state, snapshot, handle.readIdentity(),
+                Optional.of(schemaIdentity), Optional.empty(),
+                snapshot.isPresent() ? Optional.of(PaimonRetainedPhysicalOwners.owner(root)) : Optional.empty());
+    }
+
+    static ConnectorTableMetadata declaration(PaimonRetainedPublication.Root root, TableSchema schema) {
         if (root.schemaId() != schema.id()
                 || !root.schemaFingerprint().equals(PaimonTableIdentity.schemaFingerprint(schema))) {
             throw new IllegalStateException("Retained Paimon selected schema differs from the accepted publication");
@@ -76,17 +89,8 @@ final class PaimonRetainedReadSelection {
             throw new IllegalStateException("Retained Paimon SDK options changed the accepted physical root");
         }
         var fields = PaimonTypeMapper.toPangrovaColumns(schema.logicalRowType(), options);
-        var declaration = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
-                new SchemaTableName(root.schema(), root.table()),
-                fields.stream().map(ConnectorTableMetadata.Column::name).toList(), fields, options),
-                TableDeclarationEvidence.EXACT);
-        var identity = tableIdentity(root);
-        var handle = new Handle(identity, selectedIdentity, snapshot.orElse(-1), schema.partitionKeys());
-        var schemaIdentity = new ConnectorReadSchemaIdentity(identity, "paimon.branch-fields.v1:" + root.branch(),
-                fields, FieldIdStability.SELECTED_SOURCE);
-        return new ConnectorReadSelection(handle, declaration, statistics, state, snapshot, handle.readIdentity(),
-                Optional.of(schemaIdentity), Optional.empty(),
-                snapshot.isPresent() ? Optional.of(PaimonRetainedPhysicalOwners.owner(root)) : Optional.empty());
+        return new ConnectorTableMetadata(new SchemaTableName(root.schema(), root.table()),
+                fields.stream().map(ConnectorTableMetadata.Column::name).toList(), fields, options);
     }
 
     static TableIdentity tableIdentity(PaimonRetainedPublication.Root root) {

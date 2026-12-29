@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::*;
+use meta_protocol::{
+    managed::iceberg::{IcebergSnapshot, ManagedTableTarget},
+    source::{
+        indexing::Definition,
+        publication::{DdlExecutionOwner, SourceIntent},
+    },
+};
+const NOW: InstantValue = InstantValue {
+    epoch_second: 100,
+    nano: 0,
+};
+
+fn create() -> Intent {
+    Intent {
+        owner: DdlExecutionOwner {
+            execution_id: "quality".into(),
+            owner_id: "coord".into(),
+            owner_incarnation: "inc".into(),
+            fence: 3,
+            coordinator_certificate_sha256: [0x19; 32],
+            coordinator_enrollment_revision: 1,
+        },
+        acceptance_sha256: [0x21; 32],
+        principal: "alice".into(),
+        authorization_revision: 7,
+        target: ManagedTableTarget {
+            tenant: "tenant".into(),
+            catalog: "lake".into(),
+            catalog_incarnation: "inc-lake".into(),
+            schema: "sales".into(),
+            table: "orders".into(),
+            table_uuid: 0x0123456789abcdef0123456789abcdefu128.to_be_bytes(),
+        },
+        catalog_revision: 12,
+        expected_revision: 0,
+        index_id: [0x24; 16],
+        generation: 0,
+        definition: Some(Definition {
+            name: "idx".into(),
+            kind: 1,
+            columns: vec!["x".into()],
+            properties: vec![("a".into(), "b".into())],
+            snapshot: IcebergSnapshot {
+                head_revision: 5,
+                snapshot_id: 6,
+                head_sha256: [0x26; 32],
+            },
+        }),
+    }
+}
+fn first(i: &Intent) -> Directory {
+    let empty = Directory {
+        target: i.target.clone(),
+        root_sha256: [0x32; 32],
+        revision: 0,
+        rows: vec![],
+    };
+    transition(empty, i, NOW, 4).expect("create")
+}
+
+#[test]
+fn index_directory_cas_prevents_lost_updates_and_reuse_after_drop() {
+    let mut i = create();
+    let d = first(&i);
+    let stale = SourceAuthorityRejection::Conflict;
+    assert_eq!(transition(d.clone(), &i, NOW, 5), Err(stale));
+    i.expected_revision = 4;
+    i.index_id = [1; 16];
+    assert_eq!(transition(d.clone(), &i, NOW, 5), Err(stale));
+    i.index_id = [0x24; 16];
+    i.generation = 2;
+    assert_eq!(transition(d.clone(), &i, NOW, 5), Err(stale));
+    i.generation = 1;
+    let rebuilt = transition(d, &i, NOW, 5).expect("rebuild");
+    i.expected_revision = 5;
+    let def = i.definition.take();
+    let dropped = transition(rebuilt, &i, NOW, 6).expect("drop");
+    i.expected_revision = 6;
+    i.definition = def;
+    i.generation = 0;
+    assert_eq!(transition(dropped.clone(), &i, NOW, 7), Err(stale));
+    i.index_id = [1; 16];
+    let recreated = transition(dropped, &i, NOW, 7).expect("recreate under new identity");
+    assert_eq!(recreated.rows[0].identity.index_id, [1; 16]);
+    assert!(recreated.rows[1].identity.dropped);
+    let cell = SourceCell::Index(Box::new(recreated));
+    assert!(cell.encode(6).is_err());
+    let bytes = cell.encode(7).expect("snapshot");
+    assert_eq!(SourceCell::decode(&bytes), Ok((7, cell)));
+}
+#[test]
+fn index_directory_binds_java_statement_and_table_identity() {
+    let mut i = create();
+    assert_eq!(
+        i.statement_sha256().expect("statement"),
+        [
+            0x43, 0x4a, 0x16, 0x29, 0x60, 0xd0, 0x5c, 0xd0, 0xc3, 0x69, 0xc6, 0x3d, 0xcb, 0x13,
+            0x2e, 0x10, 0x11, 0xef, 0x7f, 0xbc, 0xdc, 0xb6, 0x81, 0xe4, 0x1f, 0xf6, 0x2f, 0x92,
+            0xf4, 0x6d, 0x67, 0xae
+        ]
+    );
+    let body = SourceIntent::Index(Box::new(i.clone()));
+    assert_eq!(
+        SourceIntent::decode_body(54, &body.encode_body().expect("encode")),
+        Ok(body)
+    );
+    let key = indexing::key(1, &i.target).expect("key");
+    i.target.table = "orders_renamed".into();
+    assert_eq!(indexing::key(1, &i.target), Ok(key.clone()));
+    i.target.table_uuid = [1; 16];
+    assert_ne!(indexing::key(1, &i.target), Ok(key));
+}

@@ -2256,6 +2256,13 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
     );
 
     expect_mounted(
+        "SourceAuthorityService/ReadIndexDirectory",
+        source
+            .read_index_directory(wire::ReadIndexDirectoryRequest::default())
+            .await,
+    );
+
+    expect_mounted(
         "SourceAuthorityService/ReadMaterializationPublications",
         source
             .read_materialization_publications(

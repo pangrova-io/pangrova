@@ -267,20 +267,10 @@ public final class ManagedIcebergCatalogAuthorityClient {
 
     private Instant requireObservation(ReadManagedIcebergCatalogResponse response, String catalog,
             String incarnation, long catalogRevision, Instant deadline) {
-        if (!response.hasObservation()) throw invalid("Missing managed Iceberg catalog observation");
-        var value = response.getObservation();
-        if (!value.hasRoute() || !value.hasApplied() || !value.hasObservedAt()
-                || !value.hasObservationExpiresAt()) {
-            throw invalid("Incomplete managed Iceberg catalog observation");
-        }
-        if (!catalog.equals(value.getCatalog()) || !incarnation.equals(value.getCatalogIncarnation())
-                || value.getCatalogRevision() != catalogRevision) {
-            throw invalid("Managed Iceberg catalog observation identity mismatch");
-        }
-        Instant observed = ReadObservationChecks.requireReadCut(route, value.getRoute(), value.getApplied(),
-                value.getObservedAt(), deadline);
-        return ReadObservationChecks.requireExpiry(observed, value.getObservationExpiresAt(),
-                deadline, "Invalid managed Iceberg catalog observation lifetime");
+        var expires = ManagedCatalogObservation.require(route, response, catalog, incarnation,
+                catalogRevision, deadline);
+        if (response.getObservation().hasPaimonSchema()) throw invalid("Unexpected Paimon schema projection");
+        return expires;
     }
 
     private ReadManagedIcebergCatalogRequest.Builder readRequest(String tenant, String principal, String catalog,

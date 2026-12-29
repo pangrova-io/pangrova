@@ -187,4 +187,35 @@ mod tests {
             meta_protocol::state::validate_relative_record(true, &k[9..], &raw, 32768, 9).is_err()
         );
     }
+
+    #[test]
+    fn consumer_leases_cannot_overwrite_a_peer_or_reuse_an_expired_identity() {
+        let first = intent();
+        let mut second = first.clone();
+        second.owner.stream_id = [8; 16];
+        let mut rows = std::collections::BTreeMap::new();
+        for request in [&first, &second] {
+            let key = cdc::key(1, &request.owner.stream_id).unwrap();
+            assert!(!rows.contains_key(&key));
+            let row = transition(None, request, at(1)).ok().unwrap();
+            assert_eq!(row.registration, *request.registration.as_ref().unwrap());
+            assert_eq!(row.owner, request.owner);
+            let raw = SourceCell::Cdc(Box::new(row)).encode(9).unwrap();
+            assert!(rows.insert(key, raw).is_none());
+        }
+        assert_eq!(rows.len(), 2);
+        let key = cdc::key(1, &first.owner.stream_id).unwrap();
+        let (_, SourceCell::Cdc(row)) = SourceCell::decode(&rows[&key]).unwrap() else {
+            panic!("unexpected consumer cell");
+        };
+        let mut replacement = first.clone();
+        replacement.registration.as_mut().unwrap().concurrent += 1;
+        assert!(transition(Some(*row.clone()), &replacement, at(3)).is_err());
+        assert!(transition(Some(*row.clone()), &replacement, at(91)).is_err());
+        let mut missing_tenant = *row;
+        missing_tenant.owner.tenant.clear();
+        assert!(SourceCell::Cdc(Box::new(missing_tenant))
+            .encode(10)
+            .is_err());
+    }
 }

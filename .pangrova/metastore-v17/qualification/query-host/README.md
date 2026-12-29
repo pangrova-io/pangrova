@@ -12,6 +12,19 @@ Both Coordinators share a fresh peer key for this run. The check compares the ex
 
 After the reader verifies the original receipts, the parent removes only the exact SHOW terminal version from its fresh test bucket. It verifies the other three versions before and after the reader checks the original ticket again. Recovery must report HTTP 503 with `COORDINATOR-0002`, without terminal or drain evidence. Diagnostic history must still return the original query ID and `FINISHED`. The version loss step never accepts an existing bucket.
 
+## Durable lineage delivery
+
+Pass `--lineage` to the runner below to check the HTTP emitter against the Rust
+outbox in a dedicated QUERY process. A loopback receiver inspects the production
+SDK payload and controls HTTP acceptance. The test abandons a claim after HTTP
+acceptance, rejects stale acknowledgements, blocks an entered send during shutdown,
+then drains two batches of 32 retained START and terminal pairs through
+successor emitters per authority. Eight isolated authorities exercise 1,024 SDK
+deliveries cumulatively. The first pair is replayed after the final batch and
+must remain acknowledged. Each scope reserves 64 stream identities, 32 ready
+rows and six operation receipts per pair. This
+checks transport and delivery state independently of the external Marquez suite.
+
 ## Run
 
 Use JDK 17, the workspace Rust toolchain, Python 3.11 or newer and Docker. Build the client, Worker, Coordinator, S3 provider and Rust executable at the same revision. Keep the dependency classpath and all class directories unchanged until the command finishes. Run from the repository root in a shell with `JAVA_HOME` and `PATH` set for JDK 17.
@@ -76,6 +89,25 @@ baseline. The bucket must contain exactly the two original configurations
 with their canonical bytes. The history reader still verifies the original
 session, query history and receipt in its own JVM. It receives the catalog
 read location and has no catalog publication identity.
+
+### Embedding model registry
+
+Use the production Worker runtime classpath including the `pangrova-ai-worker` service provider,
+its configured OpenAI-compatible transport and the matching JNI library. Keep the QUERY classpath
+from the Native Worker check. Prepare the local Ollama fixture with `.pangrova/scripts/prepare-e2e-ai-image.py`, then pass its immutable image ID to
+the launcher. Run in a full checkout with the integration test sources present.
+
+```bash
+JAVA_TOOL_OPTIONS="-Dpangrova.e2e.ai.image-id=$IMAGE_ID" \
+  bash .pangrova/metastore-v17/qualification/query-host/run.sh --embedding
+```
+
+The launcher owns a fresh Testcontainers deployment and advertises its exact model binding
+through the production Worker. The signed roster grants `lake-owner` management and use of
+`local_all_minilm` only. HTTP submissions check authentication, tenant membership, duplicate
+creation and a stale ALTER. DROP requires a current grant even when the name is absent. Without
+a durable proof of the generated-column dependencies, authorized DROP must reject the operation.
+The second Coordinator reads the surviving model over Flight after the Rust restart.
 
 ### Native Worker process
 

@@ -794,7 +794,7 @@ public final class IndexDdlExecutor implements AutoCloseable {
         }
     }
 
-    private static IndexType parseIndexType(String typeStr) {
+    static IndexType parseIndexType(String typeStr) {
         try {
             return IndexType.valueOf(typeStr.toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
@@ -803,18 +803,18 @@ public final class IndexDdlExecutor implements AutoCloseable {
         }
     }
 
-    private static List<TypedRow> buildCreateResult(String indexId, IndexState state) {
+    static List<TypedRow> buildCreateResult(String indexId, IndexState state) {
         return List.of(TypedRow.builder()
                 .putString("index_id", indexId)
                 .putString("state", state.name())
                 .build());
     }
 
-    private static TypedRow descriptorToRow(IndexDescriptor d) {
+    static TypedRow descriptorToRow(IndexDescriptor d) {
         return descriptorRow(d).build();
     }
 
-    private static TypedRow.Builder descriptorRow(IndexDescriptor d) {
+    static TypedRow.Builder descriptorRow(IndexDescriptor d) {
         var builder = TypedRow.builder()
                 .putString("index_name", d.indexName())
                 .putString("index_type", d.indexType().name())

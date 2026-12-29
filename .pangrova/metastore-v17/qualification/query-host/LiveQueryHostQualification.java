@@ -39,6 +39,10 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             Optional<LiveQueryJournalReadback.Journal> alteration) {}
 
     public static void main(String[] args) throws Exception {
+        run(args, java.util.Map.of());
+    }
+
+    static void run(String[] args, java.util.Map<String, String> workerOptions) throws Exception {
         boolean unresolved = args.length == 2 && args[1].equals("--native-worker-unresolved");
         boolean loss = unresolved || args.length == 2 && args[1].equals("--native-worker-lost-replies");
         var fault = loss ? LostTaskWindowReplies.install(unresolved) : null;
@@ -50,13 +54,17 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         };
         if (write.enabled()) LostWriteReplies.install();
         boolean qualityWorker = write.enabled() || scheduled || args.length == 2 && args[1].equals("--quality-worker");
-        boolean remote = loss || qualityWorker || args.length == 2 && args[1].equals("--native-worker");
+        boolean remote = LiveMetaQueryHost.EMBEDDING || loss || qualityWorker || args.length == 2 && args[1].equals("--native-worker");
         boolean alter = args.length == 2 && args[1].equals("--catalog-alter");
         boolean lance = args.length == 2 && args[1].equals("--lance-quality");
         assertEquals(lance, LiveMetaQueryHost.LANCE_QUALITY);
-        boolean paimon = args.length == 2 && args[1].equals("--paimon-create");
+        boolean evolve = args.length == 2 && args[1].equals("--paimon-evolve");
+        assertEquals(evolve, LiveMetaQueryHost.PAIMON_EVOLVE);
+        boolean paimon = evolve || args.length == 2 && args[1].equals("--paimon-create");
         assertEquals(paimon, LiveMetaQueryHost.PAIMON_CREATE);
-        boolean quality = qualityWorker || lance || args.length == 2 && args[1].equals("--quality");
+        boolean index = args.length == 2 && args[1].equals("--index");
+        assertEquals(index, LiveMetaQueryHost.INDEX);
+        boolean quality = qualityWorker || index || lance || args.length == 2 && args[1].equals("--quality");
         boolean stream = args.length == 2 && args[1].equals("--stream");
         boolean semantic = stream || args.length == 2 && args[1].equals("--semantic");
         if (!remote && !alter && !semantic && !quality && !paimon && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
@@ -79,13 +87,13 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                     Optional.ofNullable(frames).map(VersionedTestBucket::location),
                     Optional.ofNullable(catalog).map(VersionedTestBucket::location), quality, write);
             var qualityTable = Optional.ofNullable(warehouse).map(LiveQualityTable::new);
-            var schedule = quality && !lance ? Optional.of(new LiveCatalogSeed.Schedule(bucket, scheduled ? Optional.empty() : Optional.ofNullable(frames))) : Optional.<LiveCatalogSeed.Schedule>empty();
+            var schedule = quality && !lance && !index ? Optional.of(new LiveCatalogSeed.Schedule(bucket, scheduled ? Optional.empty() : Optional.ofNullable(frames))) : Optional.<LiveCatalogSeed.Schedule>empty();
             Optional<LiveQueryHostScenario.CatalogSeed> seed =
                     Optional.ofNullable(catalog).map(seedBucket -> lance
                             ? new LiveLanceCatalogSeed(seedBucket) : new LiveCatalogSeed(
-                            seedBucket, alter, qualityTable, schedule, quality && !remote, write, Optional.ofNullable(nativeWarehouse)));
+                            seedBucket, alter, qualityTable, schedule, quality && !remote && !index, write, Optional.ofNullable(nativeWarehouse)));
             var worker = new LiveWorkerMembership();
-            var process = remote ? new LiveWorkerProcess(qualityWorker) : null;
+            var process = remote ? new LiveWorkerProcess(qualityWorker, workerOptions) : null;
             var scenario = new LiveQueryHostScenario<Journals>(
                     lance ? "0b".repeat(32) : routes.frames().orElse(LiveMetaQueryHost.FRAMES).revisionScopeSha256(),
                     routes.catalog().orElse(LiveMetaQueryHost.CATALOG).revisionScopeSha256(),
@@ -118,6 +126,11 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 var saved = Files.readString(Path.of(args[0]).resolve("quality-owner-binding"));
                 assertEquals(LiveLanceCatalogSeed.TABLE_ID, saved.split("/")[0]);
                 System.out.println("PASS SQL quality identity matches imported Lance native ID and generation");
+            } else if (index) {
+                var metadata = qualityTable.orElseThrow().verify();
+                assertEquals(Long.toString(metadata.currentSnapshot().snapshotId()),
+                        Files.readString(Path.of(args[0]).resolve("index-snapshot")));
+                System.out.println("PASS index declaration matches the original retained Iceberg snapshot");
             } else if (quality) {
                 var metadata = qualityTable.orElseThrow().verify();
                 var saved = Files.readString(Path.of(args[0]).resolve("quality-owner-binding"));
@@ -327,9 +340,9 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
             boolean semantic = routes.semantic();
             // SHOW and SET always publish two pairs. The third is ALTER, a Native read or the no-capacity failure.
-            int expected = LiveMetaQueryHost.PAIMON_CREATE ? 12 : 6;
+            int expected = LiveMetaQueryHost.EMBEDDING ? 20 : LiveMetaQueryHost.PAIMON_CREATE ? 12 : 6;
             int total = routes.write().enabled() ? 4 + 2 * routes.write().journalPairs()
-                    : routes.quality() ? (LiveMetaQueryHost.LANCE_QUALITY ? 18 : process == null ? 22 : scheduled ? 22 : 24) : LiveMetaQueryHost.STREAM ? 14 : semantic ? 16 : expected;
+                    : LiveMetaQueryHost.INDEX ? 14 : routes.quality() ? (LiveMetaQueryHost.LANCE_QUALITY ? 18 : process == null ? 22 : scheduled ? 22 : 24) : LiveMetaQueryHost.STREAM ? 14 : semantic ? 16 : expected;
             assertEquals(total, original.size());
             assertEquals(all.size() - 1, remaining.size());
             LiveHistoryProcess.verify(configuration(reader, routes), published, () -> {
@@ -337,12 +350,15 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 bucket.removeExact(missing);
                 assertEquals(remaining, bucket.versions());
             });
-            if (LiveMetaQueryHost.PAIMON_CREATE) {
+            if (LiveMetaQueryHost.EMBEDDING) {
                 org.assertj.core.api.Assertions.assertThat(bucket.versions())
-                        .containsAll(remaining).hasSize(remaining.size() + 4);
+                        .containsAll(remaining).hasSize(remaining.size() + 2);
+            } else if (LiveMetaQueryHost.PAIMON_CREATE) {
+                org.assertj.core.api.Assertions.assertThat(bucket.versions())
+                        .containsAll(remaining).hasSize(remaining.size() + (LiveMetaQueryHost.PAIMON_EVOLVE ? 2 : 4));
             } else if (semantic || routes.quality()) {
                 org.assertj.core.api.Assertions.assertThat(bucket.versions())
-                        .containsAll(remaining).hasSize(remaining.size() + (LiveMetaQueryHost.STREAM ? 4 : routes.write().enabled() ? 4 : routes.quality() ? 6 : 2));
+                        .containsAll(remaining).hasSize(remaining.size() + (LiveMetaQueryHost.INDEX ? 10 : LiveMetaQueryHost.STREAM ? 4 : routes.write().enabled() ? 4 : routes.quality() ? 6 : 2));
             } else {
                 assertEquals(remaining, bucket.versions());
             }

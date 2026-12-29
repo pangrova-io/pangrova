@@ -1,7 +1,12 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.enums.RoutePolicy;
+import org.pangrova.connector.api.enums.WarehouseRoute;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 
@@ -31,6 +36,28 @@ class MetaWorkerCatalogLookupTest {
             assertThat(MetaWorkerCatalogLookup.referencesOnly(descriptor(changed)))
                     .isEqualTo(key.equals("security-token"));
         }
+    }
+
+    @Test
+    void onlyEnrolledProvidersReceiveTheUnresolvedExternalDescriptor() {
+        String prefix = "native.storage.s3.";
+        var properties = new HashMap<>(Map.of("external_read_root", "s3://bucket/external",
+                "warehouse", "s3://bucket/warehouse", prefix + "endpoint", "http://localhost:9000",
+                prefix + "region", "us-east-1", prefix + "tls-enabled", "false",
+                prefix + "path-style-access", "true", prefix + "access-key", "${ENV:ACCESS}",
+                prefix + "secret-key", "${ENV:PRIVATE}"));
+        var storage = new ConnectorStorageContract("lance", 1, Map.of(
+                WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OTHER, RoutePolicy.REQUIRE_STANDARD_BINDING));
+        java.util.function.Supplier<CatalogDescriptor> target = () -> new CatalogDescriptor(
+                "lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE, properties, "", Set.of("tenant"),
+                "inc", 1, CatalogDeploymentUse.SERVING, storage);
+        assertThat(MetaWorkerCatalogLookup.externalReferences(target.get(), Set.of())).isFalse();
+        assertThat(MetaWorkerCatalogLookup.externalReferences(target.get(), Set.of(StorageType.OSS))).isFalse();
+        assertThat(MetaWorkerCatalogLookup.externalReferences(target.get(), Set.of(StorageType.S3))).isTrue();
+        properties.put(prefix + "access-key", "literal");
+        assertThat(MetaWorkerCatalogLookup.externalReferences(target.get(), Set.of(StorageType.S3))).isFalse();
     }
 
     private CatalogDescriptor descriptor(Map<String, String> properties) {

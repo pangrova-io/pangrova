@@ -42,7 +42,10 @@ final class LiveWorkerProcess {
     private Process child;
     private LiveQueryHostScenario.WorkerDeployment original;
 
-    LiveWorkerProcess(boolean qualityWorker) throws IOException {
+    private final Map<String, String> workerOptions;
+
+    LiveWorkerProcess(boolean qualityWorker, Map<String, String> workerOptions) throws IOException {
+        this.workerOptions = Map.copyOf(workerOptions);
         this.qualityWorker = qualityWorker;
         try (var coordinator = new ServerSocket(0, 1, InetAddress.getByName(HOST));
                 var worker = new ServerSocket(0, 1, InetAddress.getByName(HOST))) {
@@ -62,7 +65,10 @@ final class LiveWorkerProcess {
         Files.createDirectory(work.resolve("shuffle"));
         Path config = Files.createFile(work.resolve("worker.yml"),
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-        Files.writeString(config, JsonMapperFactory.shared().writeValueAsString(settings(deployment, work, ledger, ID, internalKey, workerPort, coordinatorPort)));
+        var configuration = new java.util.LinkedHashMap<>(
+                settings(deployment, work, ledger, ID, internalKey, workerPort, coordinatorPort));
+        configuration.putAll(workerOptions);
+        Files.writeString(config, JsonMapperFactory.shared().writeValueAsString(configuration));
         String cp = Files.readString(Path.of(System.getenv("META_WORKER_CLASSPATH_FILE"))).strip();
         assertTrue(!cp.isBlank());
         Path output = work.resolve("process.log");

@@ -128,7 +128,7 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
     }
 
     Access insertAccess(UserIdentity user, String tenant, String catalog, String schema) {
-        var access = qualityAccess(user, tenant, catalog, schema, true);
+        var access = managedTableAccess(user, tenant, catalog, schema, true);
         if (!access.evaluate(acl -> acl.canInsertAllTables(catalog, schema))) {
             throw new AuthorizationDeniedException("Missing managed INSERT permission");
         }
@@ -136,19 +136,23 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
     }
 
     Access qualityAccess(UserIdentity user, String tenant, String catalog, String schema, boolean mutation) {
+        return managedTableAccess(user, tenant, catalog, schema, mutation);
+    }
+
+    Access managedTableAccess(UserIdentity user, String tenant, String catalog, String schema, boolean mutation) {
         if (user == null || user.principal() == null || user.principal().isBlank()
                 || tenant == null || tenant.isBlank()) {
-            throw new AccessDeniedException("Quality rules require an authenticated principal and tenant");
+            throw new AccessDeniedException("Managed tables require an authenticated principal and tenant");
         }
         String claim = user.attributes().get("tenant_id");
         if (claim != null && !claim.equals(tenant)) {
-            throw new AccessDeniedException("Quality rule tenant differs from the authenticated tenant");
+            throw new AccessDeniedException("Managed table tenant differs from the authenticated tenant");
         }
         var check = new SourceCatalogAclView.Check(SourceCatalogAclView.Privilege.SELECT, catalog, schema, null);
         var access = load(Optional.of(tenant), user.principal(), tenant, Optional.of(check));
         if (!access.evaluate(acl -> acl.authorized()
                 && (!mutation || acl.canAlterAllTables(catalog, schema)))) {
-            throw new AuthorizationDeniedException("Missing quality rule metadata privileges");
+            throw new AuthorizationDeniedException("Missing managed table metadata privileges");
         }
         return access;
     }
@@ -287,6 +291,10 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         Instant deadline() { return evaluate(SourceCatalogAclView.Observation::expiresAt); }
         MetaCallDeadline workflow() { return workflow; }
         String tenant() { return evaluate(SourceCatalogAclView.Observation::tenant); }
+
+        boolean canChangeRegistration(String catalog, String schema, boolean register) {
+            return evaluate(acl -> acl.canChangeRegistration(catalog, schema, register));
+        }
 
         boolean canManage(SourceCatalogAclView.ManagedDdl action, String catalog, String schema) {
             return evaluate(acl -> acl.canManage(action, catalog, schema));

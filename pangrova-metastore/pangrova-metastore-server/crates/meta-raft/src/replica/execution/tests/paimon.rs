@@ -176,6 +176,7 @@ pub(super) async fn exercise(
         denied(Box::pin(submit(sm, f, &command(&foreground, f, &duplicate))).await);
         assert!(db.read(Family::State, &absent).unwrap().is_none());
     }
+    Box::pin(evolve(sm, f, &foreground, &intent)).await;
     Box::pin(snapshot(sm, f)).await;
     let d = intent.declaration;
     let mut rows = vec![
@@ -196,4 +197,81 @@ pub(super) async fn exercise(
             (first.applied_revision, SourceCell::Paimon(Box::new(row)))
         );
     }
+}
+
+async fn evolve(
+    sm: &mut RaftReplica,
+    f: &mut QualifiedExecutionFixture,
+    foreground: &Foreground<'_>,
+    original: &CreateIntent,
+) {
+    use meta_protocol::source::paimon::{evolution_key, AddColumnIntent, Evolution};
+    let db = foreground.db;
+    let parent = &original.declaration;
+    let evolution = Evolution {
+        declaration_sha256: parent.commitment().unwrap(),
+        uuid: parent.uuid,
+        column: "counter".into(),
+        fingerprint: [77; 32],
+        schema_sha256: Sha256::digest(b"initial-plus-column").into(),
+        schema_json: b"initial-plus-column".to_vec(),
+    };
+    let mut revision = None;
+    for serial in [43, 44, 45] {
+        let (owner, admission, acceptance_sha256) =
+            Box::pin(foreground.begin(sm, f, serial, format!("paimon-add-{serial}"))).await;
+        let add = AddColumnIntent {
+            owner,
+            acceptance_sha256,
+            actor: admission.owner.clone(),
+            table: parent.table.clone(),
+            evolution: evolution.clone(),
+            authorization_revision: original.authorization_revision + u64::from(serial == 43),
+        };
+        let mut cmd = command(foreground, f, original);
+        cmd.operation_id = add.operation_id().unwrap();
+        cmd.intent = SourceIntent::PaimonAddColumn(Box::new(add.clone()));
+        cmd.intent_sha256 = cmd.digest().unwrap();
+        Box::pin(attest(
+            db,
+            sm,
+            f,
+            foreground.route,
+            &admission,
+            foreground.issuer,
+            add.statement_sha256().unwrap(),
+        ))
+        .await;
+        Box::pin(work(db, sm, f, &add.owner)).await;
+        let result = Box::pin(submit(sm, f, &cmd)).await;
+        if serial == 44 {
+            let first = receipt(result);
+            assert_eq!(
+                first.outcome,
+                SourceOutcome::PaimonAddColumn(evolution.commitment().unwrap())
+            );
+            revision = Some(first.applied_revision);
+            assert_eq!(receipt(Box::pin(submit(sm, f, &cmd)).await), first);
+        } else {
+            denied(result);
+            if serial == 43 {
+                assert!(db
+                    .read(
+                        Family::State,
+                        &evolution_key(generation(db), parent.uuid).unwrap()
+                    )
+                    .unwrap()
+                    .is_none())
+            }
+        }
+    }
+    Box::pin(snapshot(sm, f)).await;
+    let key = evolution_key(generation(db), parent.uuid).unwrap();
+    assert_eq!(
+        SourceCell::decode(&value(db, Family::State, &key)).unwrap(),
+        (
+            revision.unwrap(),
+            SourceCell::PaimonEvolution(Box::new(evolution))
+        )
+    );
 }

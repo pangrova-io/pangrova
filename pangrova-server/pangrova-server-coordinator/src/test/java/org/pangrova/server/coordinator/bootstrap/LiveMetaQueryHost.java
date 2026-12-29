@@ -61,7 +61,11 @@ public final class LiveMetaQueryHost {
     private static final String WRITER = "dedicated-meta-host";
     public static final String READER = "dedicated-history-reader";
     private static final String PRINCIPAL = "lake-owner";
-    public static final boolean PAIMON_CREATE = "--paimon-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+    public static final boolean EMBEDDING = "--embedding".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+    public static final boolean PAIMON_EVOLVE = "--paimon-evolve".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+    public static final boolean PAIMON_CREATE = PAIMON_EVOLVE
+            || "--paimon-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+    public static final boolean INDEX = "--index".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean STREAM = "--stream".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean LANCE_QUALITY = "--lance-quality".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     static final String TENANT = LANCE_QUALITY ? "tenant" : "tenant-a";
@@ -194,17 +198,20 @@ public final class LiveMetaQueryHost {
             int added = (remote && !setup.routes().quality()) || setup.routes().membershipOnly() ? 2 : 0;
             assertThat(versions).hasSize(beforeDispatch.size() + added).containsAll(beforeDispatch);
             assertThat(versions).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
+            if (EMBEDDING) LiveEmbeddingSql.verify(issuer, port, false);
             if (PAIMON_CREATE) LivePaimonCreateSql.verify(issuer, port, false);
             if (STREAM) verifyStream(issuer, port, false);
             else if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
             boolean scheduled = remote && setup.routes().quality() && setup.identity().catalogConfigProvider().isEmpty();
-            if (setup.routes().quality()) {
+            if (INDEX) {
+                LiveIndexSql.verify(issuer, port, setup.directory(), false);
+            } else if (setup.routes().quality()) {
                 LiveQualityRuleSql.verify(issuer, port, setup.directory(), false, remote, scheduled ? host : null,
                         setup.routes().write());
             }
             var witnessed = storage.versions();
             int addedVersions = setup.routes().write().enabled() ? 2 * setup.routes().write().journalPairs()
-                    : PAIMON_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
+                    : EMBEDDING ? 14 : INDEX ? 10 : PAIMON_CREATE ? 8 : STREAM ? 10 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
             assertThat(witnessed).hasSize(versions.size() + addedVersions).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
@@ -356,8 +363,11 @@ public final class LiveMetaQueryHost {
             System.out.println("PASS SET assignment and signed receipt recovered after close and restart");
 
             removeVersion.run();
+            if (EMBEDDING) LiveEmbeddingSql.verify(issuer, host.getHttpPort(), true);
             if (PAIMON_CREATE) LivePaimonCreateSql.verify(issuer, host.getHttpPort(), true);
-            if (setup.routes().quality()) {
+            if (INDEX) {
+                LiveIndexSql.verify(issuer, host.getHttpPort(), setup.directory(), true);
+            } else if (setup.routes().quality()) {
                 LiveQualityRuleSql.verify(issuer, host.getHttpPort(), setup.directory(), true, false, null,
                         setup.routes().write());
             }
@@ -1032,7 +1042,8 @@ public final class LiveMetaQueryHost {
                 CoordinatorBootstrapConfig.DEFAULT_SHUTDOWN_TIMEOUT_MS,
                 combined ? CoordinatorDeploymentRole.COMBINED : CoordinatorDeploymentRole.QUERY, "127.0.0.1"),
                 new CoordinatorBootstrapConfig.FeatureFlags(
-                        false, true, false, true, governance, false, true, false),
+                        false, true, false, true, governance, false, true, false,
+                        false, false, false, EMBEDDING, false, org.pangrova.config.enums.ShuffleMode.NATIVE, List.of()),
                 budgets,
                 CoordinatorBootstrapConfig.TransportConfig.defaults(),
                 CoordinatorBootstrapConfig.WorkerHealthConfig.defaults(), null, security, null);

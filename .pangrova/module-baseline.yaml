@@ -3016,7 +3016,6 @@ artifacts:
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.persistence.query.postgresql.coordination
-      - org.pangrova.persistence.query.postgresql.lineage
       - org.pangrova.persistence.query.postgresql.session
       - org.pangrova.persistence.query.postgresql.shuffle
       - org.pangrova.persistence.query.postgresql.state

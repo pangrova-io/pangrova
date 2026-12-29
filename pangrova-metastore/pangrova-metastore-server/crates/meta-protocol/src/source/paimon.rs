@@ -91,11 +91,7 @@ impl PaimonDeclaration {
         })
     }
     pub fn schema_key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
-        let mut key = generation_prefix(g)?;
-        key.extend([SCHEMA_TAG, 1]);
-        framed(&mut key, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
-        key.extend(self.uuid);
-        Ok(key)
+        schema_key(g, self.uuid)
     }
     pub fn name_key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         source_head_identity_key(g, &self.table, &self.incarnation)
@@ -223,6 +219,158 @@ impl CreateIntent {
             authorization_revision: r.u64()?,
             declaration: PaimonDeclaration::read(r)?,
             schema_json: read_frame(r, MAX_INITIAL_SCHEMA)?,
+        })
+    }
+}
+
+/// A single conditional schema-zero to schema-one transition. The original
+/// row and all reservations remain immutable for receipts and recovery.
+pub const EVOLUTION_TAG: u8 = 79;
+pub fn schema_key(generation: u64, uuid: [u8; 16]) -> Result<Vec<u8>, CodecError> {
+    let mut key = generation_prefix(generation)?;
+    key.extend([SCHEMA_TAG, 1]);
+    framed(&mut key, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
+    key.extend(uuid);
+    Ok(key)
+}
+pub fn evolution_key(generation: u64, uuid: [u8; 16]) -> Result<Vec<u8>, CodecError> {
+    if uuid == [0; 16] {
+        return Err(CodecError::Inconsistent);
+    }
+    let mut key = generation_prefix(generation)?;
+    key.extend([EVOLUTION_TAG, 1]);
+    framed(&mut key, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
+    key.extend(uuid);
+    Ok(key)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Evolution {
+    pub declaration_sha256: Hash,
+    pub uuid: [u8; 16],
+    pub column: String,
+    pub fingerprint: Hash,
+    pub schema_sha256: Hash,
+    pub schema_json: Vec<u8>,
+}
+impl Evolution {
+    pub fn commitment(&self) -> Result<Hash, CodecError> {
+        let mut p = b"PANGROVA-META-PAIMON-EVOLUTION-V17\0".to_vec();
+        self.append(&mut p)?;
+        Ok(Sha256::digest(p).into())
+    }
+
+    pub fn require_parent(&self, d: &PaimonDeclaration) -> Result<(), CodecError> {
+        if d.uuid != self.uuid
+            || d.commitment()? != self.declaration_sha256
+            || d.schema_sha256 == self.schema_sha256
+            || d.fingerprint == self.fingerprint
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(())
+    }
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        require_hash(&self.declaration_sha256)?;
+        require_hash(&self.fingerprint)?;
+        require_hash(&self.schema_sha256)?;
+        if self.uuid == [0; 16]
+            || self.column.is_empty()
+            || self.column.len() > 128
+            || self.column.bytes().enumerate().any(|(i, c)| {
+                !(c == b'_' || c.is_ascii_alphabetic() || i > 0 && c.is_ascii_digit())
+            })
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        p.extend(self.declaration_sha256);
+        p.extend(self.uuid);
+        framed(p, self.column.as_bytes())?;
+        p.extend(self.fingerprint);
+        p.extend(self.schema_sha256);
+        schema(p, &self.schema_json, self.schema_sha256)
+    }
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let d = Self {
+            declaration_sha256: hash(r)?,
+            uuid: r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,
+            column: String::from_utf8(read_frame(r, 128)?).map_err(|_| CodecError::Utf8)?,
+            fingerprint: hash(r)?,
+            schema_sha256: hash(r)?,
+            schema_json: read_frame(r, MAX_INITIAL_SCHEMA)?,
+        };
+        d.append(&mut Vec::new())?;
+        Ok(d)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AddColumnIntent {
+    pub owner: DdlExecutionOwner,
+    pub acceptance_sha256: Hash,
+    pub actor: SqlOwner,
+    pub authorization_revision: u64,
+    pub table: TableIdentity,
+    pub evolution: Evolution,
+}
+impl AddColumnIntent {
+    pub fn operation_id(&self) -> Result<Vec<u8>, CodecError> {
+        let mut bytes = b"PANGROVA-META-ORIGINAL-PAIMON-ADD-OP-V17\0".to_vec();
+        let query = self.owner.execution_id.as_bytes();
+        opaque(query)?;
+        framed(&mut bytes, query)?;
+        Ok(Sha256::digest(bytes).to_vec())
+    }
+
+    pub fn statement_sha256(&self) -> Result<Hash, CodecError> {
+        let mut bytes = b"PANGROVA-META-ORIGINAL-PAIMON-ADD-DDL-V17\0".to_vec();
+        self.append(&mut bytes)?;
+        Ok(Sha256::digest(bytes).into())
+    }
+
+    pub(crate) fn transport_subject(&self) -> (RootActorRole, Hash, Option<u64>) {
+        (
+            RootActorRole::Coordinator,
+            self.owner.coordinator_certificate_sha256,
+            Some(self.owner.coordinator_enrollment_revision),
+        )
+    }
+
+    pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.owner.append(p)?;
+        require_hash(&self.acceptance_sha256)?;
+        p.extend(self.acceptance_sha256);
+        self.actor.append(p)?;
+        revision(self.authorization_revision)?;
+        p.extend(self.authorization_revision.to_be_bytes());
+        if self.table.tenant != self.actor.tenant {
+            return Err(CodecError::Inconsistent);
+        }
+        self.table.append(&mut Vec::new())?;
+        for v in [&self.table.catalog, &self.table.schema, &self.table.table] {
+            framed(p, v.as_bytes())?;
+        }
+        self.evolution.append(p)
+    }
+    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let owner = DdlExecutionOwner::read(r)?;
+        let acceptance_sha256 = hash(r)?;
+        let actor = SqlOwner::read(r)?;
+        let authorization_revision = r.u64()?;
+        let mut name = || String::from_utf8(read_frame(r, 1024)?).map_err(|_| CodecError::Utf8);
+        let table = TableIdentity {
+            tenant: actor.tenant.clone(),
+            catalog: name()?,
+            schema: name()?,
+            table: name()?,
+        };
+        Ok(Self {
+            owner,
+            acceptance_sha256,
+            actor,
+            authorization_revision,
+            table,
+            evolution: Evolution::read(r)?,
         })
     }
 }

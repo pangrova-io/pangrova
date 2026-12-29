@@ -10,6 +10,7 @@ pub(super) mod cdc;
 pub(super) mod embedding;
 mod external;
 mod file_registry;
+pub(super) mod indexing;
 mod lineage;
 mod managed;
 pub(super) mod paimon;
@@ -148,10 +149,12 @@ impl Transition<'_> {
             SourceIntent::SecurityAudit(i) => self.security_audit(selected, i),
             SourceIntent::LineageDelivery(i) => self.lineage_delivery(selected, i),
             SourceIntent::QualityResult(i) => self.quality_result(selected, i),
+            SourceIntent::Index(i) => self.index_mutation(selected, i),
             SourceIntent::Embedding(i) => self.embedding(selected, i),
             SourceIntent::Stream(i) => self.stream_mutation(selected, i),
             SourceIntent::Cdc(i) => self.cdc(selected, i),
             SourceIntent::Privilege(i) => self.privilege(selected, i),
+            SourceIntent::PaimonAddColumn(i) => self.paimon_add_column(selected, i),
             SourceIntent::PaimonCreate(i) => self.paimon_create(selected, i),
             SourceIntent::TenantMembership(i) => self.tenant_membership(selected, i),
             SourceIntent::External(i) => self.external_registration(selected, i),

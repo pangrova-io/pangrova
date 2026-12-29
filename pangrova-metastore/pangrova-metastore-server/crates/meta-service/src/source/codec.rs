@@ -283,6 +283,11 @@ pub(super) fn receipt(
             exclusive_namespace_sha256: exclusive_namespace_sha256.to_vec(),
             custody_root_sha256: custody_root_sha256.to_vec(),
         }),
+        SourceOutcome::PaimonAddColumn(d) => {
+            O::PaimonAddColumn(wire::SourcePaimonAddColumnOutcome {
+                evolution_sha256: d.to_vec(),
+            })
+        }
         SourceOutcome::PaimonCreate(d) => O::PaimonCreate(wire::SourcePaimonCreateOutcome {
             declaration_sha256: d.to_vec(),
         }),
@@ -301,6 +306,11 @@ pub(super) fn receipt(
                 claim_expires_at: o.expires_at.map(wire_time),
             })
         }
+        SourceOutcome::Index(o) => O::Index(wire::SourceIndexOutcome {
+            index_id: o.index_id.to_vec(),
+            generation: Some(o.generation),
+            dropped: Some(o.dropped),
+        }),
         SourceOutcome::Stream(o) => O::Stream(wire::SourceStreamOutcome {
             action: u32::from(o.action),
             checkpoint: o.checkpoint.to_vec(),

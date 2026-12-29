@@ -7,6 +7,7 @@ pub mod cdc;
 pub mod embedding;
 pub mod external;
 pub mod file;
+pub mod indexing;
 pub mod input;
 pub mod lineage;
 pub mod materialization;

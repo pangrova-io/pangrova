@@ -253,6 +253,13 @@ public final class MetaClient implements AutoCloseable {
                 java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
     }
 
+    /** Index authority bound to this Coordinator's source channel. */
+    IndexAuthorityClient indexAuthority(MetaRoute route) {
+        requireRoute(route);
+        return new IndexAuthorityClient(selected.channel(), route,
+                java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
+    }
+
     /** Quality rule authority bound to this Coordinator's source channel. */
     QualityRuleAuthorityClient qualityRuleAuthority(MetaRoute route) {
         requireRoute(route);

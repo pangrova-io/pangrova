@@ -97,6 +97,7 @@ use tonic::{
 };
 
 mod config;
+mod embedding;
 mod iceberg;
 mod membership;
 mod metadata;

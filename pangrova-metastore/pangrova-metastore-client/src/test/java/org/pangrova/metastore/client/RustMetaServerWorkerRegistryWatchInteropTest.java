@@ -128,6 +128,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * stands in for the Rust listener.
  */
 final class RustMetaServerWorkerRegistryWatchInteropTest {
+    static final int LINEAGE_PAGE_PAIRS = 32;
+    static final int LINEAGE_PAGE_COUNT = 2;
     private static final byte[] CLUSTER = "java-rust-interop-v17".getBytes(StandardCharsets.UTF_8);
     private static final byte[] GROUP = "root".getBytes(StandardCharsets.UTF_8);
     private static final byte[] PROCESS = "proc-0".getBytes(StandardCharsets.UTF_8);
@@ -421,8 +423,10 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             // 3. Provision and activate the source scope with real signed bootstrap/catalog qualification flows.
             // Keep all ACL rows. Only the registry scenario signs the synthetic Iceberg descriptor.
             var catalogSeed = host.flatMap(LiveQueryHostScenario::seed);
+            boolean embedding = host.isPresent() && "--embedding".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
             var sourceRows = workload == Scenario.LANCE_APPEND ? LiveLanceTaskRegistration.history()
                     : catalogSeed.isPresent() ? catalogSeed.orElseThrow().initialRows()
+                    : embedding ? LiveEmbeddingGrants.signedRows()
                     : host.isPresent() ? LiveManagedIcebergCatalog.emptyCatalogRows() : LiveManagedIcebergCatalog.rows();
             var qualityPolicy = catalogSeed.isPresent() ? catalogSeed.orElseThrow().prepareReadPolicy()
                     : Optional.<SourceBootstrapCodec.Row>empty();
@@ -439,12 +443,17 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             // Quality retains measured rules, retired sessions and schedule receipts. Allow
             // the bounded per-query lineage stream, count and ready index when HTTP is enabled.
             boolean hasHistory = sourceRows.size() > 16;
-            boolean withHistory = qualityPolicy.isPresent() || hasHistory && host.isPresent();
+            boolean withHistory = embedding || qualityPolicy.isPresent() || hasHistory && host.isPresent();
             int sourceRowsLimit = withHistory ? 96 + HOST_AUDIT_ROWS : 64;
             // Nine journaled SQL statements, each with submission and terminal audit rows plus both indexes.
             boolean stream = host.filter(LiveQueryHostScenario::semantic).isPresent()
                     && "--stream".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
             if (stream && !withHistory) sourceRowsLimit += 9 * 2 * 2;
+            boolean backlog = host.isPresent() && "--lineage".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
+            if (backlog) {
+                // Acknowledged streams retain identities. Only one page needs live ready-index rows.
+                sourceRowsLimit += LINEAGE_PAGE_PAIRS * (LINEAGE_PAGE_COUNT + 1);
+            }
             var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(sourceRowsLimit, 1_048_576, 128, 64, 262_144,
                     new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame",
                             15 | (stream ? 128 : host.filter(LiveQueryHostScenario::semantic).isPresent() ? 16 : 0)
@@ -460,9 +469,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                             summary.hash(), fill(18), summary.records(), summary.bytes(), 1, summary.maxKeyBytes(),
                             summary.maxValueBytes(), hasHistory ? 128 : 16, 65_536, 1));
             var sourceScope = scopeSpec(sourcePolicyProto(sourcePolicy), fill(21), "archive/source");
-            if (qualityPolicy.isPresent()) {
+            if (qualityPolicy.isPresent() || backlog) {
                 // Six HTTP operations per query: append, lease and acknowledge START and terminal.
-                int extraReceipts = 6 * 16;
+                int extraReceipts = 6 * (backlog ? LINEAGE_PAGE_PAIRS * LINEAGE_PAGE_COUNT : 16);
                 sourceScope = sourceScope.toBuilder().setReceipt(sourceScope.getReceipt().toBuilder()
                         .setMaxCount(sourceScope.getReceipt().getMaxCount() + extraReceipts)).build();
             }

@@ -1,0 +1,256 @@
+package org.pangrova.metastore.client;
+
+import com.google.protobuf.ByteString;
+import io.grpc.Channel;
+import io.grpc.MethodDescriptor;
+import io.grpc.Status;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+import org.pangrova.protocol.meta.v1.IndexDefinitionObservation;
+import org.pangrova.protocol.meta.v1.ReadIndexDirectoryRequest;
+import org.pangrova.protocol.meta.v1.ReadIndexDirectoryResponse;
+import org.pangrova.protocol.meta.v1.ReadRoute;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationReceipt;
+import org.pangrova.protocol.meta.v1.SourceAuthorityMutationRequest;
+import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
+import org.pangrova.protocol.meta.v1.SourceIntentKind;
+
+import java.time.Instant;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.TreeMap;
+import java.util.UUID;
+
+import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.ascii;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.encode;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.hash;
+import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
+
+/** A table-scoped directory with exact operation recovery. No build output is exposed by this API. */
+@Internal
+public final class IndexAuthorityClient {
+    private static final int MAX_STABLE_TYPE_ID = 11;
+    private static final MethodDescriptor<ReadIndexDirectoryRequest, ReadIndexDirectoryResponse> READ =
+            MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadIndexDirectoryMethod(),
+                    ReadIndexDirectoryResponse.parser(), 1024 * 1024);
+    private final Channel channel;
+    private final ReadRoute route;
+    private final String certificate;
+
+    IndexAuthorityClient(Channel channel, MetaRoute route, String certificate) {
+        this.channel = Objects.requireNonNull(channel);
+        this.route = MetaWireCodec.encodeRoute(route);
+        this.certificate = certificate;
+        if (!this.route.getScopeId().equals(ByteString.copyFromUtf8("system/security-source-publication/v1"))) {
+            throw invalid("Index declarations require the source authority");
+        }
+    }
+
+    public record Scope(String tenant, String principal, long authorizationRevision, String catalog,
+            String incarnation, long catalogRevision, String schema, String table) {
+        public Scope {
+            if (authorizationRevision <= 0 || catalogRevision <= 0) {
+                throw new IllegalArgumentException("Invalid index read revision");
+            }
+            for (String value : List.of(tenant, catalog, incarnation, schema, table)) validate(value, 256);
+            validate(principal, 1024);
+        }
+    }
+
+    public record Definition(String name, int type, List<String> columns, Map<String, String> properties,
+            IcebergInputReader.Snapshot snapshot) {
+        public Definition {
+            columns = List.copyOf(columns);
+            properties = Map.copyOf(properties);
+            if (type < 1 || type > MAX_STABLE_TYPE_ID || columns.isEmpty() || columns.size() > 32
+                    || properties.size() > 32 || new HashSet<>(columns).size() != columns.size()) {
+                throw new IllegalArgumentException("Invalid index definition");
+            }
+            validate(name, 256);
+            Objects.requireNonNull(snapshot);
+            columns.forEach(value -> validate(value, 256));
+            properties.forEach((key, value) -> {
+                validate(key, 256);
+                validate(value, 1024);
+            });
+        }
+    }
+
+    private static void validate(String value, int max) {
+        if (value.isBlank() || value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > max
+                || value.chars().anyMatch(Character::isISOControl)
+                || !java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
+            throw new IllegalArgumentException("Invalid index text");
+        }
+    }
+
+    public record Row(UUID id, int generation, Definition definition, Instant created, Instant updated) {}
+
+    public sealed interface Selection permits Directory, Refused {}
+
+    public record Directory(Scope scope, UUID tableUuid, long revision, List<Row> rows, Instant expires)
+            implements Selection {
+        public Directory {
+            rows = List.copyOf(rows);
+            if (revision < 0 || rows.size() > 64 || revision == 0 && !rows.isEmpty()
+                    || tableUuid.equals(new UUID(0, 0))) throw invalid("Invalid index directory");
+        }
+    }
+
+    public record Intent(DdlOwner owner, String acceptanceSha256, Directory directory, UUID id,
+            int generation, Optional<Definition> definition) {
+        public Intent {
+            Objects.requireNonNull(definition);
+            if (generation < 0 || id.equals(new UUID(0, 0))) {
+                throw new IllegalArgumentException("Missing index identity");
+            }
+        }
+
+        public String statementSha256() {
+            return HexFormat.of().formatHex(hash(ascii("PANGROVA-INDEX-DDL-V1\0"), body(this)));
+        }
+    }
+
+    public sealed interface Result permits Committed, Refused, Unknown {}
+
+    public record Committed(UUID indexId, long revision) implements Result {}
+
+    public record Refused(Reason reason) implements Result, Selection {}
+
+    public record Unknown() implements Result {}
+
+    /** Read one table-scoped, authorization-bound directory from a single Meta view. */
+    public Selection read(Scope scope, Instant deadline, MetaCallDeadline workflow) {
+        workflow.limit(deadline);
+        var request = ReadIndexDirectoryRequest.newBuilder().setRoute(route)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setTenant(scope.tenant())
+                .setPrincipal(scope.principal()).setAuthorizationRevision(scope.authorizationRevision())
+                .setCatalog(scope.catalog()).setCatalogIncarnation(scope.incarnation())
+                .setCatalogRevision(scope.catalogRevision()).setSchema(scope.schema()).setTable(scope.table()).build();
+        var response = MetaClient.unary(channel, READ, request, 64 * 1024, workflow);
+        if (response.hasUnavailable()) {
+            return new Refused(SourceAuthorityChecks.requireReason(response.getUnavailable()));
+        }
+        var observed = response.getObservation();
+        if (!observed.hasDirectoryRevision() || observed.getDirectoryRevision() > observed.getApplied().getIndex()
+                || !scope.equals(new Scope(observed.getTenant(), observed.getPrincipal(),
+                observed.getAuthorizationRevision(), observed.getCatalog(), observed.getCatalogIncarnation(),
+                observed.getCatalogRevision(), observed.getSchema(), observed.getTable()))) {
+            throw invalid("Mismatched index directory");
+        }
+        Instant at = ReadObservationChecks.requireReadCut(route, observed.getRoute(), observed.getApplied(),
+                observed.getObservedAt(), deadline);
+        Instant expiry = ReadObservationChecks.requireExpiry(at, observed.getObservationExpiresAt(), deadline,
+                "Invalid index directory expiry");
+        workflow.limit(expiry);
+        var ids = new HashSet<UUID>();
+        var names = new HashSet<String>();
+        var rows = observed.getRowsList().stream().map(raw -> {
+            var row = decode(raw, at);
+            if (!ids.add(row.id()) || !names.add(row.definition().name())) throw invalid("Duplicate index identity");
+            return row;
+        }).toList();
+        return new Directory(scope, uuid(observed.getTableUuid()), observed.getDirectoryRevision(), rows, expiry);
+    }
+
+    private static Row decode(IndexDefinitionObservation value, Instant at) {
+        var properties = new TreeMap<String, String>();
+        for (var item : value.getPropertiesList()) {
+            if (properties.put(item.getName(), item.getValue()) != null) throw invalid("Duplicate index property");
+        }
+        var snapshot = value.getSourceSnapshot();
+        var definition = new Definition(value.getName(), value.getIndexType(), value.getColumnsList(),
+                properties, new IcebergInputReader.Snapshot(snapshot.getHeadRevision(), snapshot.getSnapshotId(),
+                        HexFormat.of().formatHex(snapshot.getHeadSha256().toByteArray())));
+        var created = MetaWireCodec.decodeInstant(value.getCreatedAt());
+        var updated = MetaWireCodec.decodeInstant(value.getUpdatedAt());
+        if (!value.hasGeneration() || value.getGeneration() < 0 || !value.hasCreatedAt() || !value.hasUpdatedAt()
+                || created.isAfter(updated) || updated.isAfter(at)) throw invalid("Invalid index timestamps");
+        return new Row(uuid(value.getIndexId()), value.getGeneration(), definition, created, updated);
+    }
+
+    private static UUID uuid(ByteString value) {
+        if (value.size() != 16) throw invalid("Invalid index UUID");
+        var b = value.asReadOnlyByteBuffer();
+        var id = new UUID(b.getLong(), b.getLong());
+        if (id.equals(new UUID(0, 0))) throw invalid("Empty index UUID");
+        return id;
+    }
+
+    static byte[] body(Intent intent) {
+        return encode(out -> {
+            var scope = intent.directory().scope();
+            SourceCatalogIntentCodec.writeOwner(out, intent.owner());
+            out.write(digestBytes(intent.acceptanceSha256()));
+            text(out, scope.principal(), 1024);
+            out.writeLong(scope.authorizationRevision());
+            for (String field : List.of(scope.tenant(), scope.catalog(), scope.incarnation(),
+                    scope.schema(), scope.table())) {
+                text(out, field, 256);
+            }
+            out.writeLong(intent.directory().tableUuid().getMostSignificantBits());
+            out.writeLong(intent.directory().tableUuid().getLeastSignificantBits());
+            out.writeLong(scope.catalogRevision());
+            out.writeLong(intent.directory().revision());
+            out.writeLong(intent.id().getMostSignificantBits());
+            out.writeLong(intent.id().getLeastSignificantBits());
+            out.writeInt(intent.generation());
+            out.writeBoolean(intent.definition().isPresent());
+            if (intent.definition().isEmpty()) return;
+            var def = intent.definition().orElseThrow();
+            text(out, def.name(), 256);
+            out.writeByte(def.type());
+            out.writeByte(def.columns().size());
+            for (String column : def.columns()) text(out, column, 256);
+            out.writeByte(def.properties().size());
+            for (var item : new TreeMap<>(def.properties()).entrySet()) {
+                text(out, item.getKey(), 256);
+                text(out, item.getValue(), 1024);
+            }
+            out.writeLong(def.snapshot().headRevision());
+            out.writeLong(def.snapshot().snapshotId());
+            out.write(digestBytes(def.snapshot().headSha256()));
+        });
+    }
+
+    static SourceAuthorityMutationRequest original(ReadRoute route, Intent intent, Instant deadline) {
+        var operation = ByteString.copyFrom(hash(ascii("PANGROVA-INDEX-DDL-OP-V1\0"),
+                encode(out -> text(out, intent.owner().anchor().executionId(), 128))));
+        var encoded = SourcePublicationIntentCodec.command(
+                SourceIntentKind.SOURCE_INTENT_KIND_INDEX_VALUE, operation, body(intent), deadline);
+        return SourceAuthorityChecks.original(route, operation, encoded.intentSha256(), deadline)
+                .setIndex(encoded.envelope()).build();
+    }
+
+    static Committed checked(SourceAuthorityMutationRequest request, Intent intent,
+            SourceAuthorityMutationReceipt receipt) {
+        SourceAuthorityChecks.requireReceipt(request, receipt);
+        var result = receipt.getIndex();
+        if (!result.hasGeneration() || !result.hasDropped() || !uuid(result.getIndexId()).equals(intent.id())
+                || result.getGeneration() != intent.generation() || result.getDropped() != intent.definition().isEmpty()
+                || receipt.getAppliedRevision() <= intent.directory().revision()) {
+            throw invalid("Index receipt differs from its original operation");
+        }
+        return new Committed(intent.id(), receipt.getAppliedRevision());
+    }
+
+    /** Submit the original once and resolve any uncertain response using the same operation identity. */
+    public Result submit(Intent intent, Instant deadline, MetaCallDeadline workflow) {
+        if (!certificate.equals(intent.owner().coordinatorCertificate())) {
+            throw Status.PERMISSION_DENIED.asRuntimeException();
+        }
+        workflow.limit(deadline);
+        var request = original(route, intent, deadline);
+        return new SourceMutationCall<Result>(channel, request, row -> checked(request, intent, row),
+                Refused::new, new Unknown()).mutate(deadline, workflow);
+    }
+}

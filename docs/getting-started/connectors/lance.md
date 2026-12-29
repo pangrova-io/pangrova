@@ -121,6 +121,12 @@ REGISTER TABLE lake_lance.sales.events
 LOCATION 'oss://source-bucket/external/events.lance' VERSION 1;
 ```
 
+MetaServer checks the active Lance catalog and tenant for each operation.
+`REGISTER TABLE` requires `CREATE_TABLE` over the schema and `UNREGISTER TABLE`
+requires `ALTER` over the schema. A grant for a single table name cannot
+authorize a replacement registration. Reading the dataset requires separate
+`SELECT` authorization.
+
 The Coordinator requires a signed `LANCE_OSS_EXTERNAL_REGISTRATION` release
 with the `OSS` cohort. Supply its trust key, release and positive total
 observation byte grant through `--external-lance-trust-key`,

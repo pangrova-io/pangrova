@@ -1,0 +1,209 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.coordinator.indexing.ddl.ManagedIndexDeclarations;
+import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
+import org.pangrova.coordinator.query.execution.dispatch.task.ShowIndexesTask;
+import org.pangrova.indexing.api.descriptor.IndexDescriptor;
+import org.pangrova.indexing.api.enums.IndexState;
+import org.pangrova.indexing.api.enums.IndexType;
+import org.pangrova.indexing.api.exception.IndexAlreadyExistsException;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
+import org.pangrova.metadata.api.exception.CatalogBackendException;
+import org.pangrova.metastore.client.IcebergInputReader;
+import org.pangrova.metastore.client.IndexAuthorityClient;
+import org.pangrova.metastore.client.IndexAuthorityClient.Definition;
+import org.pangrova.metastore.client.IndexAuthorityClient.Directory;
+import org.pangrova.metastore.client.IndexAuthorityClient.Row;
+import org.pangrova.parser.api.ast.statement.AlterIndexStatement;
+import org.pangrova.parser.api.ast.statement.CreateIndexStatement;
+import org.pangrova.parser.api.ast.statement.DropIndexStatement;
+import org.pangrova.parser.api.ast.statement.ShowIndexesStatement;
+import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason;
+import org.pangrova.query.api.enums.StatementCategory;
+import org.pangrova.query.dispatch.StatementExecutionContext;
+import org.pangrova.query.dispatch.StatementResult;
+import org.pangrova.query.session.SessionTableNames;
+import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.security.api.secret.SecretResolver;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
+
+import java.time.Instant;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.stream.Stream;
+
+/** SQL access to the directory of declarations for one managed table incarnation. */
+record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
+        SecretResolver secrets) {
+    void register(MetadataExecutionFactory factory) {
+        factory.registerTask(CreateIndexStatement.class, this::create);
+        factory.registerTask(ShowIndexesStatement.class, this::show);
+        factory.registerTask(DropIndexStatement.class, this::drop);
+        factory.registerTask(AlterIndexStatement.class, this::rebuild);
+    }
+
+    private StatementResult create(CreateIndexStatement statement, StatementExecutionContext context) {
+        var selected = select(statement.tableName().parts(), context, true);
+        var source = source(selected);
+        var shape = ManagedIndexDeclarations.create(statement, selected.table(), source.metadata());
+        source.requireColumns(shape.columns());
+        var current = selected.find(statement.indexName());
+        if (current.isPresent()) {
+            if (statement.ifNotExists()) return selected.building(current.orElseThrow().id());
+            throw new IndexAlreadyExistsException(statement.indexName(), selected.table().toString());
+        }
+        var definition = new Definition(statement.indexName(), shape.type().getStableId(), shape.columns(),
+                shape.properties(), source.input().snapshot());
+        UUID id = UUID.randomUUID();
+        commit(context, selected, id, 0, Optional.of(definition), source.input().expiresAt());
+        return selected.building(id);
+    }
+
+    private StatementResult rebuild(AlterIndexStatement statement, StatementExecutionContext context) {
+        var selected = select(statement.tableName().parts(), context, true);
+        if (!statement.properties().isEmpty()) {
+            throw new PangrovaException(PangrovaErrorCode.METADATA_INDEX_VALIDATION_ERROR,
+                    "Format publication requires a native storage authority");
+        }
+        var row = selected.find(statement.indexName()).orElseThrow(MetaIndexDeclarations::missing);
+        var source = source(selected);
+        var previous = row.definition();
+        source.requireColumns(previous.columns());
+        ManagedIndexDeclarations.requireRebuild(selected.descriptor(row), selected.table(), source.metadata());
+        var next = new Definition(previous.name(), previous.type(), previous.columns(),
+                previous.properties(), source.input().snapshot());
+        commit(context, selected, row.id(), Math.incrementExact(row.generation()),
+                Optional.of(next), source.input().expiresAt());
+        return selected.building(row.id());
+    }
+
+    private StatementResult drop(DropIndexStatement statement, StatementExecutionContext context) {
+        var selected = select(statement.tableName().parts(), context, true);
+        var current = selected.find(statement.indexName());
+        if (current.isPresent()) {
+            var row = current.orElseThrow();
+            commit(context, selected, row.id(), row.generation(), Optional.empty(), selected.directory().expires());
+        } else if (!statement.ifExists()) {
+            throw missing();
+        }
+        return StatementResult.fromRows(List.of(), selected.table().toString(), StatementCategory.INDEX);
+    }
+
+    private StatementResult show(ShowIndexesStatement statement, StatementExecutionContext context) {
+        var selected = select(statement.tableName().parts(), context, false);
+        var rows = selected.directory().rows().stream().map(selected::descriptor)
+                .sorted(Comparator.comparing(IndexDescriptor::indexName))
+                .map(row -> ManagedIndexDeclarations.show(row, statement.withStatus())).toList();
+        selected.access().requireLive();
+        return ShowIndexesTask.result(statement, rows);
+    }
+
+    private Selection select(List<String> name, StatementExecutionContext context, boolean mutation) {
+        var session = context.session();
+        var table = SessionTableNames.resolveTableRef(name, session);
+        var access = catalogs.managedTableAccess(session.userIdentity(), session.tenantId(), table.catalog(),
+                table.schema(), mutation);
+        var catalog = access.catalog(table.catalog()).orElseThrow(MetaIndexDeclarations::denied);
+        projection.requireCurrent(session.tenantId(), List.of(catalog));
+        var client = access.runtime().indexAuthority();
+        var scope = new IndexAuthorityClient.Scope(session.tenantId(), session.userIdentity().principal(),
+                access.revision(), catalog.name(), catalog.incarnationId(), catalog.revision(),
+                table.schema(), table.table());
+        var response = client.read(scope, access.deadline(), access.workflow());
+        if (response instanceof IndexAuthorityClient.Refused refusal) throw rejected(refusal.reason());
+        access.requireLive();
+        return new Selection(access, catalog, table, client, (Directory) response);
+    }
+
+    private Source source(Selection selected) {
+        var scope = selected.directory().scope();
+        var access = selected.access();
+        var target = new IcebergInputReader.Target(scope.tenant(), scope.principal(), scope.authorizationRevision(),
+                scope.catalog(), scope.incarnation(), scope.catalogRevision(), scope.schema(), scope.table());
+        var result = access.runtime().managedIcebergCatalogAuthority().inputs().read(
+                target, Optional.of(selected.directory().tableUuid()), Optional.empty(), Optional.empty(),
+                access.deadline(), access.workflow());
+        if (!(result instanceof IcebergInputReader.Input input)
+                || !input.uuid().equals(selected.directory().tableUuid())
+                || input.rowFilter().isPresent()) throw denied();
+        var declaration = new MetaIcebergPlanningRead(projection, secrets)
+                .declaration(selected.table(), selected.catalog(), access, input);
+        return new Source(input, declaration.selection().declaration().requireExactDeclaration());
+    }
+
+    private void commit(StatementExecutionContext context, Selection selected, UUID id, int generation,
+            Optional<Definition> definition, Instant expiry) {
+        var access = selected.access();
+        var binding = CoordinatorMetaSqlSessionAdmission.requireDdl(context);
+        var until = Stream.of(access.deadline(), binding.admissionExpiry(), binding.owner().anchor().expiresAt(),
+                selected.directory().expires(), expiry).min(Instant::compareTo).orElseThrow();
+        var workflow = access.workflow();
+        workflow.limit(until);
+        var intent = new IndexAuthorityClient.Intent(binding.owner(), binding.acceptanceSha256(),
+                selected.directory(), id, generation, definition);
+        CoordinatorMetaSqlSessionAdmission.attestIndex(context.session().sqlSessionAdmission().orElseThrow(),
+                access.runtime().sourceIssuerAuthority(), intent, until, workflow);
+        projection.requireCurrent(access.tenant(), List.of(selected.catalog()));
+        access.requireLive();
+        if (!binding.equals(CoordinatorMetaSqlSessionAdmission.requireDdl(context))) throw denied();
+        var result = selected.client().submit(intent, until, workflow);
+        if (result instanceof IndexAuthorityClient.Refused refusal) throw rejected(refusal.reason());
+        if (!(result instanceof IndexAuthorityClient.Committed)) {
+            throw new CatalogBackendException("Index declaration commit is unconfirmed");
+        }
+        access.requireLive();
+    }
+
+    private record Source(IcebergInputReader.Input input, ConnectorTableMetadata metadata) {
+        void requireColumns(List<String> columns) {
+            for (String column : columns) {
+                var field = input.columns().stream().filter(c -> c.name().equals(column)).findFirst()
+                        .orElseThrow(MetaIndexDeclarations::denied);
+                var declared = metadata.typedColumns().stream().filter(c -> c.name().equals(column)).findFirst()
+                        .orElseThrow(MetaIndexDeclarations::denied);
+                if (!field.readable() || field.requiresMask()
+                        || declared.fieldId().orElseThrow(MetaIndexDeclarations::denied) != field.id()) throw denied();
+            }
+        }
+    }
+
+    private record Selection(CoordinatorMetaCatalogAuthority.Access access, CatalogSnapshot catalog,
+            QualifiedTableName table, IndexAuthorityClient client, Directory directory) {
+        Optional<Row> find(String name) {
+            return directory.rows().stream().filter(r -> r.definition().name().equals(name)).findFirst();
+        }
+
+        StatementResult building(UUID id) {
+            access.requireLive();
+            return StatementResult.fromRows(ManagedIndexDeclarations.building(id),
+                    table.toString(), StatementCategory.INDEX);
+        }
+
+        IndexDescriptor descriptor(Row row) {
+            var def = row.definition();
+            return new IndexDescriptor(row.id().toString(), def.name(), table.catalog(), table.schema(), table.table(),
+                    def.columns(), IndexType.fromStableId(def.type()), def.properties(), IndexState.BUILDING,
+                    null, row.generation(), Long.toString(def.snapshot().snapshotId()), null,
+                    row.created(), row.updated(), directory.scope().tenant());
+        }
+    }
+
+    private static RuntimeException rejected(Reason reason) {
+        if (reason == Reason.PERMISSION_DENIED) return denied();
+        return new CatalogBackendException("Index declaration unavailable: " + reason);
+    }
+
+    private static AccessDeniedException denied() {
+        return new AccessDeniedException("Index operation requires a current authorized table declaration");
+    }
+
+    private static PangrovaException missing() {
+        return new PangrovaException(PangrovaErrorCode.METADATA_INDEX_NOT_FOUND, "Index is not active on this table");
+    }
+}

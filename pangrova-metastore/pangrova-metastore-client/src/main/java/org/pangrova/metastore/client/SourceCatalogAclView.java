@@ -328,6 +328,13 @@ public final class SourceCatalogAclView {
             return schema != null && table != null && authorizedScope("CREATE_TABLE", catalog, schema, table);
         }
 
+        /** External registrations bind separate identities and require a schema-wide grant. */
+        public boolean canChangeRegistration(String catalog, String schema, boolean register) {
+            return validTarget(schema) && authorizedScope(register ? "CREATE_TABLE" : "ALTER", catalog, schema, null)
+                    && findCatalog(catalog).filter(c -> c.catalogType().equals("CONNECTOR")
+                            && c.catalogState().equals("ACTIVE") && c.provider().equals("lance")).isPresent();
+        }
+
         /** A name grant cannot follow a different table UUID into a reused name. */
         public boolean canManage(ManagedDdl action, String catalog, String schema) {
             if (action == null || !validTarget(schema) || !validTarget(catalog)
@@ -340,7 +347,8 @@ public final class SourceCatalogAclView {
             return findCatalog(catalog).filter(c -> c.catalogType().equals("CONNECTOR")
                     && c.catalogState().equals("ACTIVE")
                     && (c.provider().equals("iceberg")
-                            || action == ManagedDdl.CREATE_TABLE && c.provider().equals("paimon"))).isPresent();
+                            || c.provider().equals("paimon")
+                                    && (action == ManagedDdl.CREATE_TABLE || action == ManagedDdl.ALTER))).isPresent();
         }
 
         /** A name-only grant cannot follow replacement of an Iceberg table UUID. */

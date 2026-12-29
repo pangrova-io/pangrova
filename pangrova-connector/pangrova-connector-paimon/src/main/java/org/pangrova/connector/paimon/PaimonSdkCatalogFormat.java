@@ -202,6 +202,11 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         return declaration(schema, tableRoot);
     }
 
+    @Override
+    public ConnectorTableMetadata describeUnpublished(PaimonRetainedPublication.Root root, PaimonInitialSchema seed) {
+        return PaimonRetainedReadSelection.declaration(root, metadataSchema(root, seed, false));
+    }
+
     @Override public PaimonInitialSchema addUnpublishedBigint(PaimonRetainedPublication.Root root,
             PaimonInitialSchema current, String column) {
         var before = metadataSchema(root, current, false);

@@ -66,6 +66,9 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
 
     PaimonInitialSchema initialSchema(ConnectorTableMetadata definition, String tableRoot);
 
+    /** Decode only the exact retained declaration. No table opening, data access or snapshot selection. */
+    ConnectorTableMetadata describeUnpublished(PaimonRetainedPublication.Root root, PaimonInitialSchema seed);
+
     /** Generate a successor for an unpublished ordinary fixed primary-key declaration only. */
     PaimonInitialSchema addUnpublishedBigint(PaimonRetainedPublication.Root root, PaimonInitialSchema current,
             String column);

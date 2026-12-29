@@ -226,13 +226,17 @@ public final class ShowDescribeExecutor {
             requireStillUncontrolled(control, ref);
         }
         requireDescribeRelation(tableMeta, relation);
-        var rows = tableMeta.typedColumns().stream()
+        return checkedRows(authority, ref.catalog(), context.tenantId(), describeRows(tableMeta));
+    }
+
+    /** Render the same ordinary DESCRIBE result for any authorized exact table declaration. */
+    public static List<TypedRow> describeRows(ConnectorTableMetadata tableMeta) {
+        return tableMeta.typedColumns().stream()
                 .map(col -> TypedRow.builder()
                         .putString("column_name", col.name())
                         .putString("data_type", declaredType(col))
                         .build())
                 .toList();
-        return checkedRows(authority, ref.catalog(), context.tenantId(), rows);
     }
 
     /** Connector I/O may outlive a catalog revision, its ACL observation, or local readiness. */

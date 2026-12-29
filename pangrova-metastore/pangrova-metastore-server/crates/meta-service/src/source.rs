@@ -10,6 +10,7 @@ mod command;
 mod embedding;
 mod file;
 mod iceberg_input;
+mod indexing;
 mod materialization;
 mod quality;
 mod security_audit;
@@ -183,6 +184,13 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
     ) -> Result<Response<wire::ReadQualityResultResponse>, Status> {
         let (certificate, _permit) = self.admit(&request)?;
         quality::result::read(self, certificate, request.into_inner()).await
+    }
+    async fn read_index_directory(
+        &self,
+        request: Request<wire::ReadIndexDirectoryRequest>,
+    ) -> Result<Response<wire::ReadIndexDirectoryResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        indexing::read(self, certificate, request.into_inner()).await
     }
     async fn read_materialization_publications(
         &self,

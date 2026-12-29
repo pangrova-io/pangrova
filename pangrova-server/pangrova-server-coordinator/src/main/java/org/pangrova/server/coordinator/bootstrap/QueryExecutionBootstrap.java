@@ -149,6 +149,15 @@ final class QueryExecutionBootstrap {
         metaCatalogAuthority = Objects.requireNonNull(authority, "authority");
     }
     private WorkerManager workerManager;
+    private MetaExternalRegistrationTask.Deployment externalRegistrations;
+
+    void configureExternalRegistrations(MetaExternalRegistrationTask.Deployment deployment) {
+        if (metadataFactory != null || externalRegistrations != null) {
+            throw new IllegalStateException("External registration roles are already frozen");
+        }
+        externalRegistrations = Objects.requireNonNull(deployment);
+    }
+
     private MetadataExecutionFactory metadataFactory;
     private SqlCompiler compiler;
     private CoordinatorResultService resultService;
@@ -329,13 +338,24 @@ final class QueryExecutionBootstrap {
             var tasks = new java.util.HashMap<>(metaSessionTasks(
                     metaCatalogAuthority, metaCatalogProjection, sqlSessions));
             if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
+                if (externalRegistrations != null) {
+                    var external = new MetaExternalRegistrationTask(
+                            authority, metaCatalogProjection, metaSecrets, externalRegistrations);
+                    tasks.put(org.pangrova.parser.api.ast.statement.ExternalTableStatement.Register.class, external);
+                    tasks.put(org.pangrova.parser.api.ast.statement.ExternalTableStatement.Unregister.class, external);
+                }
                 tasks.put(ShowSchemasStatement.class, managedSchemas(authority, metaCatalogProjection));
                 tasks.put(ShowTablesStatement.class, managedTables(authority, metaCatalogProjection));
                 tasks.put(org.pangrova.parser.api.ast.statement.AlterCatalogStatement.class,
                         new MetaAlterCatalogTask(authority, metaCatalogProjection));
+                var paimon = new MetaPaimonTables(authority, metaCatalogProjection, metaSecrets,
+                        config.core().pluginDirectory());
                 tasks.put(org.pangrova.parser.api.ast.statement.CreateTableStatement.class,
-                        new MetaPaimonCreateTask(authority, metaCatalogProjection, metaSecrets,
-                                config.core().pluginDirectory()));
+                        new MetaPaimonCreateTask(paimon));
+                tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn.class,
+                        new MetaPaimonAlterTask(paimon));
+                tasks.put(org.pangrova.parser.api.ast.statement.DescribeTableStatement.class,
+                        new MetaPaimonDescribeTask(paimon));
             }
             metadataFactory = new MetadataExecutionFactory(tasks);
             registerSecurityTasks();
@@ -410,7 +430,7 @@ final class QueryExecutionBootstrap {
         this.metadataFactory = buildMetadataFactory(
                 ddlExecutor, showDescribeExecutor, maintenanceExecutor, controlledMaintenance,
                 catalog, dmlDispatch, ctas, queryDispatcherRef::get);
-        registerOptionalMetadataTasks(indexing, ctas, queryDispatcherRef);
+        registerOptionalMetadataTasks(ctas, queryDispatcherRef);
         registerBranchTasks(metadataFactory, catalog, accessControl);
         registerSecurityTasks();
         registerMetaGovernanceTasks();
@@ -543,16 +563,13 @@ final class QueryExecutionBootstrap {
         }
     }
 
-    private void registerOptionalMetadataTasks(IndexingBootstrap indexing, CtasTask ctas,
+    private void registerOptionalMetadataTasks(CtasTask ctas,
             AtomicReference<QueryDispatcher> queryDispatcherRef) {
         if (metaCatalogAuthority != null) {
             registerSemanticViewTasks(metadataFactory);
             registerStreamTasks();
         }
         registerDataCatalogTasks(queryDispatcherRef);
-        if (indexing != null && indexing.getDdlExecutor() != null) {
-            registerIndexTasks(metadataFactory, indexing.getDdlExecutor());
-        }
         if (metadataBootstrap.materializationRepository() != null && accessControl != null
                 && coordinationService != null && metadataDataSource != null) {
             registerDynamicTableTasks(metadataFactory, ctas);
@@ -647,19 +664,6 @@ final class QueryExecutionBootstrap {
                 new org.pangrova.coordinator.query.execution.dispatch.task.ShowViewsTask(catalogRegistry));
         // SHOW metadata (redirects to system table queries)
         return new org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory(tasks);
-    }
-
-    private static void registerIndexTasks(
-            org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory,
-            org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor indexExecutor) {
-        factory.registerTask(org.pangrova.parser.api.ast.statement.CreateIndexStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.CreateIndexTask(indexExecutor));
-        factory.registerTask(org.pangrova.parser.api.ast.statement.DropIndexStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.DropIndexTask(indexExecutor));
-        factory.registerTask(org.pangrova.parser.api.ast.statement.ShowIndexesStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.ShowIndexesTask(indexExecutor));
-        factory.registerTask(org.pangrova.parser.api.ast.statement.AlterIndexStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.AlterIndexTask(indexExecutor));
     }
 
     private void registerStreamTasks() {
@@ -854,6 +858,7 @@ final class QueryExecutionBootstrap {
 
     private void registerMetaGovernanceTasks() {
         if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
+            new MetaIndexDeclarations(authority, metaCatalogProjection, metaSecrets).register(metadataFactory);
             new MetaColumnTags(authority, metaCatalogProjection, metaSecrets).register(metadataFactory);
             MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection,
                     sourceObjects, manualReads, config.role().isMaintenance() && moduleBootstrap != null

@@ -125,6 +125,7 @@ service SourceAuthorityService {
   // Point read only. Returns neither samples nor any authority to execute a rule.
   rpc ReadQualityResult(ReadQualityResultRequest) returns (ReadQualityResultResponse);
   // Fail closed if one authorized directory exceeds the selected read budget.
+  rpc ReadIndexDirectory(ReadIndexDirectoryRequest) returns (ReadIndexDirectoryResponse);
   rpc ReadMaterializationPublications(ReadMaterializationPublicationsRequest)
       returns (ReadMaterializationPublicationsResponse);
   rpc ReadSemanticView(ReadSemanticViewRequest) returns (ReadSemanticViewResponse);
@@ -193,9 +194,11 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_STREAM = 56;
   SOURCE_INTENT_KIND_SECURITY_AUDIT = 52;
   SOURCE_INTENT_KIND_PAIMON_CREATE = 55;
+  SOURCE_INTENT_KIND_PAIMON_ADD_COLUMN = 59;
   SOURCE_INTENT_KIND_PRIVILEGE = 50;
   SOURCE_INTENT_KIND_EMBEDDING = 58;
   SOURCE_INTENT_KIND_CDC = 51;
+  SOURCE_INTENT_KIND_INDEX = 54;
   SOURCE_INTENT_KIND_DECLARE_SNAPSHOT = 53;
   SOURCE_INTENT_KIND_EXTERNAL = 57;
 }
@@ -230,9 +233,11 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope stream = 37;
     IntentEnvelope security_audit = 33;
     IntentEnvelope paimon_create = 36;
+    IntentEnvelope paimon_add_column = 40;
     IntentEnvelope privilege = 31;
     IntentEnvelope embedding = 39;
     IntentEnvelope cdc = 32;
+    IntentEnvelope index = 35;
     IntentEnvelope declare_snapshot = 34;
     IntentEnvelope external = 38;
   }
@@ -459,6 +464,68 @@ message SourcePrivilegeOutcome {
   AnchorInstant recorded_at = 4;
 }
 
+message SourceIndexOutcome {
+  bytes index_id = 1;
+  optional uint32 generation = 2;
+  optional bool dropped = 3;
+}
+
+message ReadIndexDirectoryRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  string tenant = 3;
+  string principal = 4;
+  uint64 authorization_revision = 5;
+  string catalog = 6;
+  string catalog_incarnation = 7;
+  uint64 catalog_revision = 8;
+  string schema = 9;
+  string table = 10;
+}
+
+message IndexDefinitionObservation {
+  bytes index_id = 1;
+  string name = 2;
+  uint32 index_type = 3;
+  repeated string columns = 4;
+  repeated IndexProperty properties = 5;
+  IcebergInputSnapshot source_snapshot = 6;
+  optional uint32 generation = 7;
+  AnchorInstant created_at = 8;
+  AnchorInstant updated_at = 9;
+}
+
+message IndexProperty {
+  string name = 1;
+  string value = 2;
+}
+
+// Only active build declarations are projected. A declaration never proves a usable index.
+message IndexDirectoryObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  string tenant = 5;
+  string principal = 6;
+  uint64 authorization_revision = 7;
+  string catalog = 8;
+  string catalog_incarnation = 9;
+  uint64 catalog_revision = 10;
+  string schema = 11;
+  string table = 12;
+  bytes table_uuid = 13;
+  optional uint64 directory_revision = 14;
+  repeated IndexDefinitionObservation rows = 15;
+}
+
+message ReadIndexDirectoryResponse {
+  oneof result {
+    IndexDirectoryObservation observation = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
 message SourceAuthorityMutationReceipt {
   bytes operation_id = 1;
   bytes intent_sha256 = 2;
@@ -494,7 +561,9 @@ message SourceAuthorityMutationReceipt {
     SourceStreamOutcome stream = 40;
     SourceSecurityAuditOutcome security_audit = 36;
     SourcePaimonCreateOutcome paimon_create = 39;
+    SourcePaimonAddColumnOutcome paimon_add_column = 43;
     SourcePrivilegeOutcome privilege = 34;
+    SourceIndexOutcome index = 38;
     SourceEmbeddingOutcome embedding = 42;
     SourceCdcOutcome cdc = 35;
   }
@@ -978,7 +1047,30 @@ message ReadManagedIcebergCatalogRequest {
     ManagedIcebergTableByIdQuery table_by_id = 10;
     ManagedIcebergVisibleNamespaces visible_namespaces = 11;
     ManagedIcebergVisibleTables visible_tables = 12;
+    ManagedPaimonSchemaQuery paimon_schema = 13;
   }
+}
+
+// Scoped projection only. No file access or publication privilege follows.
+message ManagedPaimonSchemaQuery {
+  string namespace = 1;
+  string table = 2;
+  bool for_alter = 3;
+}
+
+message ManagedPaimonSchemaObservation {
+  string namespace = 1;
+  string table = 2;
+  bytes table_uuid = 3;
+  string root = 4;
+  bytes storage_namespace_sha256 = 5;
+  bytes native_namespace = 6;
+  uint64 schema_id = 7;
+  bytes fingerprint = 8;
+  bytes schema_sha256 = 9;
+  bytes schema_json = 10;
+  bytes declaration_sha256 = 11;
+  uint64 authorization_revision = 12;
 }
 
 message ManagedIcebergTableByIdQuery { bytes table_uuid = 1; }
@@ -1045,6 +1137,7 @@ message ManagedIcebergCatalogObservation {
   repeated ManagedIcebergTableObservation tables = 10;
   ManagedIcebergNamespaceNames visible_namespaces = 11;
   ManagedIcebergTableNames visible_tables = 12;
+  ManagedPaimonSchemaObservation paimon_schema = 13;
 }
 
 message ReadManagedIcebergCatalogResponse {
@@ -1619,6 +1712,10 @@ message ReadSecurityAuditResponse {
 
 // Acknowledges the immutable SDK schema and reserved root. No physical
 // Paimon snapshot or writer permission is implied by this declaration.
+message SourcePaimonAddColumnOutcome {
+  bytes evolution_sha256 = 1;
+}
+
 message SourcePaimonCreateOutcome {
   bytes declaration_sha256 = 1;
 }

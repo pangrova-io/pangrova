@@ -40,13 +40,33 @@ final class SourceCatalogAclViewTest {
     }
 
     @Test
-    void managedPaimonOnlyAcceptsSchemaWideCreateInTheServingTenant() {
+    void externalRegistrationIsIndependentOfManagedDdl() {
+        var lake = List.of(catalog("lake", List.of("tenant-a")));
+        var create = List.of(grant(1, "CREATE_TABLE", "SCHEMA", "lake", "raw", null, null));
+        var allowed = observation(List.of(), List.of("raw"), create, lake);
+        assertTrue(allowed.canChangeRegistration("lake", "raw", true));
+        assertFalse(allowed.canChangeRegistration("lake", "raw", false));
+        assertFalse(allowed.canChangeRegistration("lake", "other", true));
+        assertFalse(allowed.canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
+        var alter = List.of(grant(1, "ALTER", "SCHEMA", "lake", "raw", null, null));
+        var removal = observation(List.of(), List.of(), alter, lake);
+        assertTrue(removal.canChangeRegistration("lake", "raw", false));
+        assertFalse(removal.canManage(ManagedDdl.ALTER, "lake", "raw"));
+        var named = List.of(grant(1, "ALL", "TABLE", "lake", "raw", "orders", null));
+        assertFalse(observation(List.of(), List.of(), named, lake).canChangeRegistration("lake", "raw", false));
+        assertFalse(observation(List.of(), List.of(), create, List.of(catalog("lake", List.of("tenant-b"))))
+                .canChangeRegistration("lake", "raw", true));
+    }
+
+    @Test
+    void managedPaimonRequiresSchemaWideCreateOrAlterInTheServingTenant() {
         var active = new Catalog("lake", "inc", 1, "aa".repeat(32), "paimon", "CONNECTOR", "ACTIVE",
                 "SERVING", List.of("tenant-a"));
         var grants = List.of(grant(1, "ALL", "CATALOG", "lake", null, null, null));
         var allowed = observation(List.of(), List.of("raw"), grants, List.of(active));
         for (var action : ManagedDdl.values()) {
-            assertEquals(action == ManagedDdl.CREATE_TABLE, allowed.canManage(action, "lake", "raw"));
+            assertEquals(action == ManagedDdl.CREATE_TABLE || action == ManagedDdl.ALTER,
+                    allowed.canManage(action, "lake", "raw"));
         }
         assertFalse(allowed.canManage(ManagedDdl.CREATE_TABLE, "lake", "other"));
         var create = List.of(grant(1, "CREATE_TABLE", "SCHEMA", "lake", "raw", null, null));
@@ -54,6 +74,16 @@ final class SourceCatalogAclViewTest {
                 .canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
         assertFalse(observation(List.of(), List.of(), List.of(), List.of(active))
                 .canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
+        var alter = List.of(grant(1, "ALTER", "SCHEMA", "lake", "raw", null, null));
+        var alterOnly = observation(List.of(), List.of(), alter, List.of(active));
+        assertTrue(alterOnly.canManage(ManagedDdl.ALTER, "lake", "raw"));
+        assertFalse(alterOnly.canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
+        assertFalse(alterOnly.canManage(ManagedDdl.ALTER, "lake", "other"));
+        assertFalse(observation(List.of(), List.of(), create, List.of(active))
+                .canManage(ManagedDdl.ALTER, "lake", "raw"));
+        var single = List.of(grant(1, "ALTER", "TABLE", "lake", "raw", "orders", null));
+        assertFalse(observation(List.of(), List.of(), single, List.of(active))
+                .canManage(ManagedDdl.ALTER, "lake", "raw"));
         var named = List.of(grant(1, "CREATE_TABLE", "TABLE", "lake", "raw", "orders", null));
         assertFalse(observation(List.of(), List.of(), named, List.of(active))
                 .canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
@@ -64,8 +94,9 @@ final class SourceCatalogAclViewTest {
                         "PRIVATE_RETAINED_METADATA", List.of()),
                 new Catalog("lake", "inc", 1, "aa".repeat(32), "paimon", "CONNECTOR", "SUSPENDED",
                         "SERVING", List.of()), catalog("lake", List.of()))) {
-            assertFalse(observation(List.of(), List.of(), grants, List.of(rejected))
-                    .canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
+            var blocked = observation(List.of(), List.of(), grants, List.of(rejected));
+            assertFalse(blocked.canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
+            assertFalse(blocked.canManage(ManagedDdl.ALTER, "lake", "raw"));
         }
     }
 

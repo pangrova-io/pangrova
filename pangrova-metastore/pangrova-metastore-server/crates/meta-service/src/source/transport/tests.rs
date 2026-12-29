@@ -140,6 +140,15 @@ impl SourceRpc for Probe {
             result: None,
         }))
     }
+    async fn read_index_directory(
+        &self,
+        _: Request<wire::ReadIndexDirectoryRequest>,
+    ) -> Result<Response<wire::ReadIndexDirectoryResponse>, Status> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(wire::ReadIndexDirectoryResponse {
+            result: None,
+        }))
+    }
     async fn read_materialization_publications(
         &self,
         _: Request<wire::ReadMaterializationPublicationsRequest>,

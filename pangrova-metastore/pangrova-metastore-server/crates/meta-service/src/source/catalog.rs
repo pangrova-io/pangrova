@@ -162,6 +162,11 @@ pub(super) async fn read_managed_iceberg(
             }
             Q::TableById { table_uuid }
         }
+        Query::PaimonSchema(v) => Q::PaimonSchema {
+            namespace: namespace(v.namespace)?,
+            table: namespace(v.table)?,
+            for_alter: v.for_alter,
+        },
         Query::Table(v) => {
             if v.namespace.is_empty()
                 || v.namespace.len() > identifier
@@ -256,6 +261,23 @@ pub(super) async fn read_managed_iceberg(
                 present: value.present,
                 visible_namespaces,
                 visible_tables,
+                paimon_schema: value.paimon_schema.as_ref().map(|schema| {
+                    let d = &schema.declaration;
+                    wire::ManagedPaimonSchemaObservation {
+                        namespace: d.table.schema.clone(),
+                        table: d.table.table.clone(),
+                        table_uuid: d.uuid.to_vec(),
+                        root: d.root.clone(),
+                        storage_namespace_sha256: d.storage_namespace_sha256.to_vec(),
+                        native_namespace: d.native_namespace.clone(),
+                        schema_id: schema.schema_id,
+                        fingerprint: schema.fingerprint.to_vec(),
+                        schema_sha256: schema.schema_sha256.to_vec(),
+                        schema_json: schema.schema_json.clone(),
+                        declaration_sha256: schema.declaration_sha256.to_vec(),
+                        authorization_revision: schema.authorization_revision,
+                    }
+                }),
                 namespaces,
                 tables,
             })),

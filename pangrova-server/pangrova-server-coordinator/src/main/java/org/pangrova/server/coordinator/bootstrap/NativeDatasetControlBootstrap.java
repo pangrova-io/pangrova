@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.metadata.NativeDatasetControlClient;
@@ -9,22 +8,8 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.common.file.StorageObjectScope;
-import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.connector.api.metadata.SourceTableKey;
-import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
-import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.persistence.catalog.postgresql.source.ExternalLanceObservation;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalLanceEvidence;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
-import org.pangrova.protocol.checksum.ProtocolChecksums;
-import org.pangrova.protocol.v2.LanceExternalManifestObservationRequest;
-import org.pangrova.protocol.v2.SecurityContext;
-import com.google.protobuf.ByteString;
-import java.io.IOException;
 
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -47,8 +32,6 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private EnrolledWorker scalarReadEnrollment;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher realtimeEvents;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer realtimeInitializer;
-    private final java.util.Map<StorageType, ExternalLanceRegistry.ReleaseAuthority> externalRegistrations =
-            new java.util.EnumMap<>(StorageType.class);
     private WorkerNativeDatasetControl.OriginalOssBlobReader originalOssBlobReader;
     private CoordinatorBlobExtentDeployment blobExtent;
     private EnrolledWorker retainedBlobEnrollment;
@@ -111,10 +94,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             throw new IllegalStateException("Native metadata control bootstrap is closed");
         }
         var source = sourceCatalog(catalog);
-        Optional<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService> external =
-                externalRegistrationFor(catalog, source);
         var control = new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
-                Optional.ofNullable(realtimeEvents), external, Optional.ofNullable(realtimeInitializer),
+                Optional.ofNullable(realtimeEvents), Optional.empty(), Optional.ofNullable(realtimeInitializer),
                 this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification);
         control.installQualifiedOssSelectedRead(this::currentOriginalOssSelectedRead);
         control.installOssScalarManifestReader(this::currentOssScalarManifestReader);
@@ -149,25 +130,6 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     /** Only the independent trusted release owner may install the qualified metadata registration role. */
-    synchronized void installExternalRegistration(StorageType storage, ExternalLanceRegistry.ReleaseAuthority release) {
-        if (closed || (storage != StorageType.S3 && storage != StorageType.OSS)
-                || externalRegistrations.putIfAbsent(storage, java.util.Objects.requireNonNull(release)) != null) {
-            throw new IllegalStateException("Original external registration release cannot be replaced");
-        }
-    }
-
-    private Optional<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService> externalRegistrationFor(
-            CatalogDescriptor catalog, JdbcManagedSourceCatalog source) {
-        if (externalRegistrations.isEmpty() || !ConnectorFormat.LANCE.connectorId().equals(catalog.provider())) {
-            return Optional.empty();
-        }
-        var storage = StorageObjectScope.remoteProvider(catalog.properties().get("external_read_root"));
-        return storage.flatMap(provider -> Optional.ofNullable(externalRegistrations.get(provider)).map(release ->
-                new ExternalLanceRegistry(catalog, source, release, this::observeExternalLance,
-                        (registration, owner) -> source.unregisterExternal(registration, owner.anchor(),
-                                owner.requireLocal()), () -> requireExternalRelease(provider, release))));
-    }
-
     private org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification paimonOssLogicalRead;
     private org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification paimonSnapshotHistory;
     private java.util.Map<String, org.pangrova.coordination.api.membership.WorkerRegistrationIdentity> historyWorkers =
@@ -725,77 +687,6 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private synchronized java.util.List<org.pangrova.coordinator.worker.WorkerInfo> currentOfficialWorkers() {
         if (closed) return java.util.List.of();
         return dependencies.workers().get();
-    }
-
-    private synchronized void requireExternalRelease(StorageType storage,
-            ExternalLanceRegistry.ReleaseAuthority expected) {
-        if (closed || externalRegistrations.get(storage) != expected) {
-            throw new IllegalStateException("Original external registration release is not current");
-        }
-    }
-
-    /**
-     * Private original host role. Its caller must establish the existing table authorization and
-     * independent same-version external registration qualification; ordinary startup never calls this method.
-     */
-    private ExternalSourceRegistration observeExternalLance(CatalogDescriptor catalog, ConnectorSession session,
-            ExternalLanceRegistration registration, ExternalLanceRegistry.OriginalOwner owner) throws IOException {
-        Runnable requireCurrent = owner.requireCurrent();
-        requireCurrent.run();
-        JdbcManagedSourceCatalog source;
-        WorkerNativeDatasetControl control;
-        synchronized (this) {
-            if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
-            source = catalogAuthority(new SourceCatalogDeployment(
-                    catalog.name(), catalog.incarnationId(), catalog.revision()));
-            control = new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets);
-        }
-        var security = SecurityContext.newBuilder()
-                .setTenantId(session.getProperties().getOrDefault("tenant_id", ""))
-                .setPrincipal(session.getUser())
-                .setPolicyContextHash(session.getProperties().getOrDefault("pangrova.policy_context_hash", "")).build();
-        if (!security.getTenantId().equals(registration.key().tenant()) || security.getPrincipal().isBlank()
-                || !session.getCatalog().equals(Optional.of(catalog.name()))
-                || (!catalog.allowedTenants().isEmpty()
-                        && !catalog.allowedTenants().contains(registration.key().tenant()))) {
-            throw new SecurityException("External registration differs from its original tenant and catalog");
-        }
-        var intent = new JdbcExternalLanceEvidence.ObservationIntent(registration.key(),
-                registration.registrationId(), registration.datasetUri(), registration.version(),
-                externalLanceRoute(catalog, registration), registration.byteBudget(), registration.deadlineEpochMs());
-        return source.externalLanceEvidence().observeAndRegister(intent, (path, bytes, version, deadline) -> {
-            requireCurrent.run();
-            var request = LanceExternalManifestObservationRequest.newBuilder()
-                    .setCatalog(CatalogExecutionBindingFactory.from(catalog)).setSecurity(security)
-                    .setVersion(version).setManifestRelativePath(path).setManifestBytes(ByteString.copyFrom(bytes))
-                    .setManifestSha256(ProtocolChecksums.sha256(bytes)).setMetadataBudgetBytes(bytes.length)
-                    .setDeadlineEpochMs(deadline).build();
-            var observed = org.pangrova.protocol.catalog.LanceExternalManifestCodec.observed(
-                    request, control.observeExternalManifest(session, request,
-                            registration.workerId(), registration.workerIdentity()));
-            requireCurrent.run();
-            return observed;
-        }, requireCurrent, new JdbcExternalLanceEvidence.OriginalRegistrationOwner(owner.anchor(),
-                owner.requireLocal()));
-    }
-
-    /** No provider route, credential or fabricated observation enters the host registration adapter. */
-    record ExternalLanceRegistration(SourceTableKey key, String registrationId, String datasetUri, long version,
-            long byteBudget, long deadlineEpochMs, String workerId,
-            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity workerIdentity) {}
-
-    private ObjectLocation externalLanceRoute(CatalogDescriptor catalog, ExternalLanceRegistration intent) {
-        var properties = catalog.properties();
-        String root = properties.get("external_read_root");
-        if (StorageObjectScope.requireRemoteProvider(root) == StorageType.OSS) {
-            StorageObjectScope.object("oss", root, intent.datasetUri());
-            return CatalogMetadataLocation.oss(properties, secrets, intent.key().tenant(),
-                    intent.datasetUri(), ExternalLanceObservation.PROFILE);
-        }
-        StorageObjectScope.object("s3", root, intent.datasetUri());
-        // PostgreSQL independently rechecks distinct roots and this exact route before provider I/O.
-        return CatalogMetadataLocation.s3(properties, secrets, intent.key().tenant(),
-                intent.datasetUri(), ExternalLanceObservation.PROFILE);
     }
 
     /** The private release owner may enroll only an independently proved running artifact and Native cohort. */

@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::*;
+use crate::source::{load_acl, publication::tests::lance_fixture, tests::source_test_db};
+use meta_common::digest::sha256;
+use meta_protocol::{
+    managed::format::ManagedNativeAuthority,
+    source::paimon::{Evolution, PaimonDeclaration},
+    storage::{PersistedLogId, PersistedMembership, PersistedStoredMembership},
+};
+use meta_storage::{AtomicBatch, CommitOutcome, Family, ReadView};
+
+fn put(batch: &mut AtomicBatch, cell: SourceCell, revision: u64) {
+    batch
+        .put(
+            Family::State,
+            &cell.key(2).unwrap(),
+            &cell.encode(revision).unwrap(),
+        )
+        .unwrap();
+}
+
+fn read(
+    view: &ReadView<'_>,
+    catalog: &CatalogDescriptor,
+    for_alter: bool,
+    records: usize,
+) -> io::Result<Option<ManagedPaimonSchemaRead>> {
+    let mut selected = Selected::at_prior(
+        view,
+        2,
+        PersistedLogId {
+            term: 1,
+            node_id: 1,
+            index: 10,
+        },
+        PersistedStoredMembership {
+            log_id: None,
+            membership: PersistedMembership {
+                configs: vec![vec![1]],
+                nodes: vec![(1, "node:1".into())],
+            },
+        },
+        crate::ApplyLimits {
+            max_anchors: 10,
+            max_receipt_bytes: 32768,
+            scan_records: records,
+            scan_bytes: 1024 * 1024,
+        },
+    );
+    let owned = load_acl(&mut selected, "tenant", "writer")?.unwrap();
+    let refs = owned.refs();
+    let acl = owned
+        .view(&refs)
+        .scope_privileges("writer", "tenant")
+        .unwrap();
+    authorized(
+        &mut selected,
+        catalog,
+        "tenant",
+        &acl,
+        "raw",
+        "events",
+        for_alter,
+    )
+}
+
+fn set_acl(batch: &mut AtomicBatch, grant: &str, revision: u64) {
+    let (_, _, cells) = lance_fixture();
+    for mut cell in cells {
+        match &mut cell {
+            AclCell::RoleGrants(role) => role.grants[0].privilege = grant.into(),
+            AclCell::AuthorizationRevision(value) => *value = revision,
+            _ => {}
+        }
+        batch
+            .put(
+                Family::State,
+                &cell.identity().key(2).unwrap(),
+                &cell.encode(revision).unwrap(),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
+    let (path, db, limits) = source_test_db("paimon-schema");
+    let (mut catalog, head, _) = lance_fixture();
+    catalog.provider = "paimon".into();
+    catalog.storage.as_mut().unwrap().provider = "paimon".into();
+    catalog.native_format_owner = Some(ManagedNativeAuthority::InternalMetaManaged {
+        namespace_id: b"owner".to_vec(),
+    });
+    let initial = br#"{"id":0}"#.to_vec();
+    let declaration = Box::new(PaimonDeclaration {
+        table: head.source.table,
+        incarnation: catalog.incarnation.clone(),
+        catalog_revision: catalog.revision,
+        uuid: [1; 16],
+        root: "s3://bucket/pg-01010101-0101-0101-0101-010101010101".into(),
+        storage_namespace_sha256: [3; 32],
+        native_namespace: b"owner".to_vec(),
+        fingerprint: [4; 32],
+        schema_sha256: sha256(&initial),
+        owner: "writer".into(),
+        execution_id: "create".into(),
+    });
+    let mut batch = AtomicBatch::new(limits);
+    set_acl(&mut batch, "SELECT", 1);
+    let mut cells = vec![
+        PaimonCell::Declaration(declaration.clone()),
+        PaimonCell::Schema(declaration.clone(), initial.clone()),
+    ];
+    cells.extend(
+        NativeNameIndex::for_head(&declaration.identity(), ManagedFormat::Paimon)
+            .unwrap()
+            .into_iter()
+            .map(PaimonCell::Reservation),
+    );
+    let root = SourceCell::Paimon(Box::new(cells.pop().unwrap()));
+    for cell in cells {
+        put(&mut batch, SourceCell::Paimon(Box::new(cell)), 2);
+    }
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    assert!(read(&db.read_view().unwrap(), &catalog, false, 11)
+        .unwrap()
+        .is_none());
+    let mut batch = AtomicBatch::new(limits);
+    put(&mut batch, root.clone(), 2);
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    let original = db.read_view().unwrap();
+    assert!(read(&original, &catalog, true, 11).unwrap().is_none());
+    let zero = read(&original, &catalog, false, 11).unwrap().unwrap();
+    assert_eq!(zero.schema_id, 0);
+    assert_eq!(zero.schema_json, initial);
+    assert_eq!(zero.authorization_revision, 1);
+    let mut wrong = catalog.clone();
+    wrong.revision += 1;
+    assert!(read(&original, &wrong, false, 11).unwrap().is_none());
+    wrong = catalog.clone();
+    wrong.native_format_owner = Some(ManagedNativeAuthority::ExternalProvider);
+    assert!(read(&original, &wrong, false, 11).unwrap().is_none());
+    let mut batch = AtomicBatch::new(limits);
+    set_acl(&mut batch, "ALTER", 3);
+    let next = br#"{"id":1}"#.to_vec();
+    let mut evolution = Evolution {
+        declaration_sha256: declaration.commitment().unwrap(),
+        uuid: declaration.uuid,
+        fingerprint: [9; 32],
+        schema_sha256: sha256(&next),
+        schema_json: next.clone(),
+        column: "amount".into(),
+    };
+    put(
+        &mut batch,
+        SourceCell::PaimonEvolution(Box::new(evolution.clone())),
+        3,
+    );
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    assert_eq!(read(&original, &catalog, false, 11).unwrap().unwrap(), zero);
+    drop(original);
+    let current = db.read_view().unwrap();
+    assert!(read(&current, &catalog, false, 11).unwrap().is_none());
+    assert!(read(&current, &catalog, true, 10).unwrap().is_none());
+    let one = read(&current, &catalog, true, 11).unwrap().unwrap();
+    assert_eq!(one.schema_id, 1);
+    assert_eq!(one.schema_json, next);
+    assert_eq!(one.authorization_revision, 3);
+    assert_eq!(one.declaration_sha256, zero.declaration_sha256);
+    let mut response = meta_protocol::managed::iceberg::ManagedIcebergCatalogRead {
+        catalog: catalog.name.clone(),
+        catalog_incarnation: catalog.incarnation.clone(),
+        catalog_revision: catalog.revision,
+        present: true,
+        visible_names: None,
+        paimon_schema: Some(one),
+        namespaces: vec![],
+        tables: vec![],
+    };
+    response.require_bounds().unwrap();
+    response.visible_names = Some(VisibleNames {
+        namespace: None,
+        authorization_revision: 3,
+        names: vec![],
+    });
+    assert!(response.require_bounds().is_err());
+    response.visible_names = None;
+    response.paimon_schema.as_mut().unwrap().schema_json.push(0);
+    assert!(response.require_bounds().is_err());
+    drop(current);
+    let mut batch = AtomicBatch::new(limits);
+    evolution.declaration_sha256 = [99; 32];
+    put(
+        &mut batch,
+        SourceCell::PaimonEvolution(Box::new(evolution)),
+        4,
+    );
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    assert!(read(&db.read_view().unwrap(), &catalog, true, 11).is_err());
+    let mut batch = AtomicBatch::new(limits);
+    put(&mut batch, root, 5);
+    batch
+        .delete(Family::State, &evolution_key(2, declaration.uuid).unwrap())
+        .unwrap();
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    assert!(read(&db.read_view().unwrap(), &catalog, true, 11).is_err());
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}

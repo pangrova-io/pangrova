@@ -624,6 +624,21 @@ impl RunningGroup {
         authority::read_quality_result(&self.raft, route, query, certificate, deadline, clock).await
     }
 
+    pub async fn read_index_directory(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::source::indexing::Query,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::source::indexing::Observation>,
+        ReadFailure,
+    > {
+        authority::read_index_directory(&self.raft, route, query, certificate, deadline, clock)
+            .await
+    }
+
     pub async fn read_materialization_publications(
         &self,
         route: MetaScopeRoute,

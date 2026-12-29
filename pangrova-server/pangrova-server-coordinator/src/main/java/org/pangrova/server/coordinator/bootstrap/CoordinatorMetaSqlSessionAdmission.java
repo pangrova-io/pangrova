@@ -133,6 +133,17 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
     }
 
+    static void attestIndex(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            org.pangrova.metastore.client.IndexAuthorityClient.Intent intent,
+            Instant expires, MetaCallDeadline workflow) {
+        if (!initialQueryEvent(selection).acceptanceSha256().equals(intent.acceptanceSha256())) {
+            throw new SecurityException("Index admission changed");
+        }
+        var scope = intent.directory().scope();
+        attestDdl(selection, client, intent.owner(), scope.tenant(), scope.principal(),
+                intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
+    }
+
     static void attestStream(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
             org.pangrova.metastore.client.StreamDefinitionClient.Intent intent,
             Instant expires, MetaCallDeadline workflow) {
@@ -140,6 +151,17 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
             throw new SecurityException("Stream admission changed");
         }
         attestDdl(selection, client, intent.owner(), intent.scope().tenant(), intent.scope().principal(),
+                intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
+    }
+
+    static void attestPaimon(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            org.pangrova.metastore.client.PaimonCatalogClient.AddColumn intent,
+            Instant expires, MetaCallDeadline workflow) {
+        if (!initialQueryEvent(selection).acceptanceSha256().equals(intent.acceptanceSha256())) {
+            throw new SecurityException("Paimon ALTER admission changed");
+        }
+        attestDdl(selection, client, intent.owner(), intent.previous().tenant(),
+                intent.previous().actor(),
                 intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
     }
 
@@ -208,6 +230,13 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         }
         attestDdl(selection, client, intent.owner(), intent.scope().tenant(), intent.scope().principal(),
                 intent.queryId(), SemanticDefinitionAuthorityClient.statementSha256(intent), expires, workflow);
+    }
+
+    static void attestExternal(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+            org.pangrova.metastore.client.ExternalRegistrationClient.Intent intent,
+            Instant expires, MetaCallDeadline workflow) {
+        attestDdl(selection, client, intent.owner(), intent.scope().tenant(), intent.scope().principal(),
+                intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
     }
 
     private static String attestDdl(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,

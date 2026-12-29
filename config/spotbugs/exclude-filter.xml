@@ -2061,11 +2061,6 @@
         <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="org.pangrova.persistence.streaming.postgresql.JdbcCdcRegistrationStore"/>
-        <Field name="dataSource" type="javax.sql.DataSource"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <Match>
         <Class name="org.pangrova.streaming.watermark.LateDataRouter"/>
         <Field name="~(sideOutputWriter|watermarkTracker)"/>
         <Bug pattern="EI_EXPOSE_REP2"/>

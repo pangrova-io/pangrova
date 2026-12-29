@@ -9,6 +9,25 @@ use meta_protocol::{
 use std::io;
 
 impl SourceSnapshotContext<'_, '_> {
+    pub(super) fn check_evolution(
+        &mut self,
+        at: u64,
+        next: &meta_protocol::source::paimon::Evolution,
+    ) -> io::Result<()> {
+        let key =
+            meta_protocol::source::paimon::schema_key(self.generation, next.uuid).map_err(err)?;
+        let row = self
+            .optional_record(key)?
+            .ok_or_else(|| err("missing Paimon predecessor"))?;
+        if row.revision < at {
+            if let SourceRelativeValue::Source(SourceCell::Paimon(peer)) = row.value {
+                if let PaimonCell::Schema(d, _) = *peer {
+                    return next.require_parent(&d).map_err(err);
+                }
+            }
+        }
+        Err(err("Paimon predecessor type or revision mismatch"))
+    }
     fn paimon_peer(&mut self, at: u64, key: Vec<u8>) -> io::Result<Box<PaimonCell>> {
         let row = self
             .optional_record(key)?

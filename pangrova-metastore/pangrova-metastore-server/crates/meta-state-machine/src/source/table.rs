@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Logical rows in one selected source generation. Domain codecs own the durable
 //! identity, scope and ordering. Only the source writer may commit a change set.
+pub(super) mod declaration;
 pub(super) mod identity;
 pub(super) mod names;
 

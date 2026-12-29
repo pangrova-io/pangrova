@@ -3,12 +3,16 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority;
-import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
+import org.pangrova.coordination.api.enums.CoordinatorRole;
+import org.pangrova.coordination.api.membership.CoordinatorSnapshot;
+import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.execution.api.ownership.ExecutionProcess;
+import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
 import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
-import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
-import org.pangrova.persistence.coordination.postgresql.membership.JdbcCoordinatorRegistry;
 
 import java.time.Duration;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -37,24 +41,42 @@ class CoordinatorLeaseBootstrapTest {
     }
 
     @Test
-    void storageRejectsStaleProcessAndLeaseReleases() throws Exception {
-        var dataSource = SharedPostgresContainer.migratedDataSource("bootstrap_lease_selection");
-        var first = new JdbcDistributedLease(dataSource);
-        var second = new JdbcDistributedLease(dataSource);
-        var registration = new JdbcCoordinatorRegistry(dataSource);
-        long now = System.currentTimeMillis();
-        registration.register(new org.pangrova.coordination.api.membership.CoordinatorSnapshot(
-                "one", "host", 8080, "LEADER", 3, now, now, -1, "process"));
-        assertThat(registration.liveLeaderRegistration("one", 3)).isPresent();
-        assertThat(registration.liveLeaderRegistration("one", 2)).isEmpty();
-        assertThat(registration.unregister("one", "previous-process")).isFalse();
-        assertThat(registration.unregister("one", "process")).isTrue();
-        var acquired = first.tryAcquire("actual-lease", "owner-one", Duration.ofSeconds(30)).orElseThrow();
-        assertThat(second.tryAcquire("actual-lease", "owner-two", Duration.ofSeconds(30))).isEmpty();
-        assertThat(first.release(acquired.leaseKey(), acquired.holderId(), acquired.epoch())).isTrue();
-        var replacement = second.tryAcquire("actual-lease", "owner-two", Duration.ofSeconds(30)).orElseThrow();
-        assertThat(replacement.epoch()).isGreaterThan(acquired.epoch());
-        assertThat(first.release(acquired.leaseKey(), acquired.holderId(), acquired.epoch())).isFalse();
-        assertThat(second.release(replacement.leaseKey(), replacement.holderId(), replacement.epoch())).isTrue();
+    void selectedRegistrationCannotOutliveItsIncarnationOrLeaderTerm() {
+        var lease = new InMemoryDistributedLease();
+        var key = "coordinator_leader";
+        var duration = Duration.ofSeconds(30);
+        var first = new ExecutionProcess("owner", "previous");
+        var next = new ExecutionProcess("owner", "current");
+        var grant = lease.tryAcquire(key, first.leaseHolderId(), duration).orElseThrow();
+        var registration = new AtomicReference<>(leader(first, grant.epoch()));
+        try (var authority = new CoordinatorExecutionAuthority(
+                    new InMemoryExecutionAnchorStore(), "observer", "process", duration);
+                var observer = HighAvailabilityCoordinationService.withExternalMembership(
+                        authority, Optional.of(lease), null)) {
+            observer.setExternalLeaderLookup(target -> Optional.of(epoch -> Optional.ofNullable(registration.get())));
+            assertThat(observer.currentLeaderRegistration()).contains(registration.get());
+            registration.set(leader(first, grant.epoch() + 1));
+            assertThat(observer.currentLeaderRegistration()).isEmpty();
+            registration.set(leader(next, grant.epoch()));
+            assertThat(observer.currentLeaderRegistration()).isEmpty();
+            assertThat(lease.tryAcquire(key, next.leaseHolderId(), duration)).isEmpty();
+            assertThat(lease.release(key, next.leaseHolderId(), grant.epoch())).isFalse();
+            assertThat(lease.release(key, first.leaseHolderId(), grant.epoch())).isTrue();
+
+            var replacement = lease.tryAcquire(key, next.leaseHolderId(), duration).orElseThrow();
+            assertThat(replacement.epoch()).isGreaterThan(grant.epoch());
+            assertThat(observer.currentLeaderRegistration()).isEmpty();
+            registration.set(leader(next, replacement.epoch()));
+            assertThat(lease.release(key, first.leaseHolderId(), grant.epoch())).isFalse();
+            assertThat(observer.currentLeaderRegistration()).contains(registration.get());
+            registration.set(null);
+            assertThat(observer.currentLeaderRegistration()).isEmpty();
+            assertThat(lease.release(key, next.leaseHolderId(), replacement.epoch())).isTrue();
+        }
+    }
+
+    private static CoordinatorSnapshot leader(ExecutionProcess process, long epoch) {
+        return new CoordinatorSnapshot(process.ownerId(), "peer.example", 8080, CoordinatorRole.LEADER.name(),
+                epoch, 2000, 1000, -1, process.incarnation());
     }
 }

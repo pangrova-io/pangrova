@@ -556,6 +556,14 @@ pub fn qualify_source_transport(
             };
             auth
         }
+        SourceIntent::Index(i) => {
+            let Some((auth, _)) =
+                apply::indexing::authorize(&mut selected, i, target, now, provider)?
+            else {
+                no!()
+            };
+            auth
+        }
         SourceIntent::Embedding(i) => {
             let Some(expires) = apply::embedding::authorize(&mut selected, i, target, now)? else {
                 no!()
@@ -575,6 +583,14 @@ pub fn qualify_source_transport(
         SourceIntent::Privilege(i) => {
             let Some((auth, _)) =
                 apply::privilege::authorize(&mut selected, i, target, now, provider)?
+            else {
+                no!()
+            };
+            auth
+        }
+        SourceIntent::PaimonAddColumn(i) => {
+            let Some((auth, _)) =
+                apply::paimon::authorize_add(&mut selected, i, target, now, provider)?
             else {
                 no!()
             };

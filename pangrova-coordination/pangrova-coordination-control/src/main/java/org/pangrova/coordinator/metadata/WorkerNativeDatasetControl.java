@@ -651,14 +651,22 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         if (!catalogBinding().equals(request.getCatalog()) || !security(session).equals(request.getSecurity())) {
             throw new SecurityException("External observation differs from its exact original catalog or principal");
         }
-        var worker = exactExternalWorker(workerId, workerIdentity);
+        return observeExternalManifest(client, dependencies.workers(), request, workerId, workerIdentity);
+    }
+
+    /** Submit only to the independently selected live process, retaining its identity across the response. */
+    public static LanceExternalManifestObservationResult observeExternalManifest(NativeDatasetControlClient client,
+            Supplier<List<WorkerInfo>> workers, LanceExternalManifestObservationRequest request,
+            String workerId, org.pangrova.protocol.execution.identity.WorkerExecutionIdentity workerIdentity) {
+        LanceExternalManifestCodec.requireRequest(request);
+        var worker = exactExternalWorker(workers, workerId, workerIdentity);
         var response = client.call(workerEndpoint(worker),
                 command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE, request),
                 request.getDeadlineEpochMs());
         try {
             var observed = response.getPayload().unpack(LanceExternalManifestObservationResult.class);
             LanceExternalManifestCodec.requireResult(request, observed);
-            var current = exactExternalWorker(workerId, workerIdentity);
+            var current = exactExternalWorker(workers, workerId, workerIdentity);
             if (!workerEndpoint(worker).equals(workerEndpoint(current))) {
                 throw new IllegalStateException("External observation Worker changed endpoint before settlement");
             }
@@ -669,13 +677,14 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     /** Only the exact registered process chosen by independent release qualification may observe the manifest. */
-    private WorkerInfo exactExternalWorker(String workerId,
+    private static WorkerInfo exactExternalWorker(
+            Supplier<List<WorkerInfo>> workers, String workerId,
             org.pangrova.protocol.execution.identity.WorkerExecutionIdentity identity) {
         Objects.requireNonNull(identity);
         if (workerId == null || workerId.isBlank()) {
             throw new IllegalArgumentException("External observation requires its original registered Worker");
         }
-        return dependencies.workers().get().stream()
+        return workers.get().stream()
                 .filter(worker -> worker.healthState() == HealthState.ACTIVE && workerId.equals(worker.workerId())
                         && identity.equals(worker.workerExecutionIdentity())).findFirst()
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);

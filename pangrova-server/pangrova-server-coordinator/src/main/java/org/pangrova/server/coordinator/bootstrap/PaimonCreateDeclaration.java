@@ -1,15 +1,10 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.connector.api.enums.ConnectorFormat;
-import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
-import org.pangrova.metastore.client.PaimonCatalogClient;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.planner.metadata.TableDeclarationCompiler;
-import org.pangrova.protocol.catalog.ConnectorServiceContracts;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.query.api.session.QuerySession;
@@ -36,26 +31,14 @@ record PaimonCreateDeclaration(UUID uuid, String root, String storageNamespace, 
             throw new IllegalArgumentException("Expected canonical Paimon schema and table names");
         }
         var definition = TableDeclarationCompiler.compile(new SchemaTableName(parts.get(1), parts.get(2)), statement);
-        var warehouse = resolved.get("warehouse");
-        if (warehouse == null || warehouse.isBlank()) throw new IllegalArgumentException("Missing Paimon warehouse");
-        String root = warehouse.replaceAll("/+$", "") + "/pg-" + uuid;
-        try (var inventory = ConnectorPluginInventory.open(PaimonCreateDeclaration.class.getClassLoader(),
-                ConnectorRole.COORDINATOR, pluginDirectory, ConnectorServiceContracts.INSTANCE);
-                var lease = inventory.acquireService(ConnectorFormat.PAIMON.connectorId(), PaimonCatalogFormat.class)
-                        .orElseThrow(() -> new IllegalStateException("Paimon catalog format is not installed"))) {
-            return lease.call(format -> declare(format, definition, uuid, root, resolved));
-        }
+        String root = PaimonSchema.root(resolved, uuid);
+        return PaimonSchema.installed(pluginDirectory, format -> declare(format, definition, uuid, root, resolved));
     }
 
     private static PaimonCreateDeclaration declare(PaimonCatalogFormat format, ConnectorTableMetadata definition,
             UUID uuid, String root, Map<String, String> resolved) {
         var seed = format.initialSchema(definition, root);
-        if (!seed.objectUri().equals(root + "/schema/schema-0")) {
-            throw new IllegalArgumentException("Paimon initial schema belongs to a different root or revision");
-        }
-        if (seed.wire().length > PaimonCatalogClient.MAX_SCHEMA_BYTES) {
-            throw new IllegalArgumentException("Meta Paimon schema exceeds 48 KiB");
-        }
+        PaimonSchema.requireVersion(seed, root, 0);
         if ("true".equals(definition.properties().get("deletion-vectors.enabled"))
                 && !"lookup".equals(definition.properties().get("changelog-producer"))) {
             throw new IllegalArgumentException("Paimon write-only MOW requires a qualified compaction deployment");

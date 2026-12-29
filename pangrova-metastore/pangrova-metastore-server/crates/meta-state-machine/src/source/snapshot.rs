@@ -429,6 +429,9 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             return Err(err("managed native authority requires qualified original SDK and external recovery proof"));
         }
         match &record.value {
+            SourceRelativeValue::Source(SourceCell::PaimonEvolution(e)) => {
+                self.check_evolution(record.revision, e)?
+            }
             SourceRelativeValue::Source(SourceCell::Paimon(cell)) => {
                 self.check_paimon(record.revision, cell)?
             }
@@ -1676,6 +1679,8 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     _ => return Err(err("source journal reservation mismatch")),
                 }
             }
+            // Directory decoding verifies ordering, active name uniqueness and the applied cut.
+            SourceRelativeValue::Source(SourceCell::Index(_)) => {}
             SourceRelativeValue::Source(SourceCell::Embedding(model)) => {
                 model.digest().map_err(err)?;
             }

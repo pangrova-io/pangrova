@@ -388,6 +388,7 @@ fn catalog_revision_never_wraps_or_exceeds_signed_long_range() {
         catalog_incarnation: "inc".into(),
         catalog_revision: max,
         present: false,
+        paimon_schema: None,
         visible_names: None,
         namespaces: Vec::new(),
         tables: Vec::new(),
@@ -664,6 +665,7 @@ fn visible_names_are_canonical_and_cannot_be_mixed_with_catalog_records() {
         catalog_incarnation: "inc".into(),
         catalog_revision: 2,
         present: true,
+        paimon_schema: None,
         visible_names: Some(VisibleNames {
             namespace: None,
             authorization_revision: 3,

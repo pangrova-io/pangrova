@@ -341,7 +341,7 @@ fn read_initial_rows(
     mut bytes_remaining: usize,
 ) -> io::Result<Vec<InitialRow>> {
     let mut rows = Vec::new();
-    for tag in SOURCE_TAGS {
+    for &tag in SOURCE_TAGS {
         let mut begin = generation_prefix(generation).map_err(err)?;
         begin.push(tag);
         let mut end = begin.clone();

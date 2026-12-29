@@ -251,6 +251,11 @@ pub enum ManagedIcebergCatalogQuery {
     TableById {
         table_uuid: [u8; 16],
     },
+    PaimonSchema {
+        namespace: String,
+        table: String,
+        for_alter: bool,
+    },
 }
 
 /// A SQL projection contains only schema or table names authorized at this exact revision.
@@ -299,6 +304,48 @@ impl VisibleNames {
     }
 }
 
+/// An unpublished Paimon declaration and its latest schema in a single
+/// authority cut. No snapshot, file reference, or data read permit is issued.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagedPaimonSchemaRead {
+    pub declaration: Box<crate::source::paimon::PaimonDeclaration>,
+    pub declaration_sha256: [u8; 32],
+    pub schema_id: u64,
+    pub fingerprint: [u8; 32],
+    pub schema_sha256: [u8; 32],
+    pub schema_json: Vec<u8>,
+    pub authorization_revision: u64,
+}
+
+impl ManagedPaimonSchemaRead {
+    fn validate(&self, read: &ManagedIcebergCatalogRead) -> Result<(), CodecError> {
+        use sha2::{Digest, Sha256};
+        revision(self.authorization_revision)?;
+        let original = &self.declaration;
+        require_name(&original.table.schema)?;
+        require_name(&original.table.table)?;
+        if original.table.catalog != read.catalog
+            || original.incarnation != read.catalog_incarnation
+            || original.catalog_revision != read.catalog_revision
+            || original.table.schema == VisibleNames::RESERVED
+            || VisibleNames::reserved_table(&original.table.table)
+            || original.commitment()? != self.declaration_sha256
+            || self.schema_id > 1
+            || self.schema_id == 0
+                && (self.fingerprint != original.fingerprint
+                    || self.schema_sha256 != original.schema_sha256)
+            || self.fingerprint == [0; 32]
+            || self.schema_json.is_empty()
+            || self.schema_json.len() > crate::source::paimon::MAX_INITIAL_SCHEMA
+            || std::str::from_utf8(&self.schema_json).is_err()
+            || <[u8; 32]>::from(Sha256::digest(&self.schema_json)) != self.schema_sha256
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(())
+    }
+}
+
 /// Complete bounded observation for one read purpose; no cross-cut cache.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedIcebergCatalogRead {
@@ -307,6 +354,7 @@ pub struct ManagedIcebergCatalogRead {
     pub catalog_revision: u64,
     pub present: bool,
     pub visible_names: Option<VisibleNames>,
+    pub paimon_schema: Option<ManagedPaimonSchemaRead>,
     pub namespaces: Vec<ManagedIcebergNamespace>,
     pub tables: Vec<ManagedIcebergTable>,
 }
@@ -316,6 +364,16 @@ impl ManagedIcebergCatalogRead {
         require_name(&self.catalog)?;
         require_name(&self.catalog_incarnation)?;
         revision(self.catalog_revision)?;
+        if let Some(schema) = &self.paimon_schema {
+            if !self.present
+                || self.visible_names.is_some()
+                || !self.namespaces.is_empty()
+                || !self.tables.is_empty()
+            {
+                return Err(CodecError::Inconsistent);
+            }
+            return schema.validate(self);
+        }
         if let Some(projection) = &self.visible_names {
             if !self.present || !self.namespaces.is_empty() || !self.tables.is_empty() {
                 return Err(CodecError::Inconsistent);

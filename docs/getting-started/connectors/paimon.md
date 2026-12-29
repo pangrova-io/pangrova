@@ -16,9 +16,12 @@ internal authority and a standard storage binding. The caller needs
 with the same name cannot authorize a new declaration.
 
 ```sql
-CREATE TABLE lake.sales.orders (id BIGINT);
+CREATE TABLE lake.sales.orders (id BIGINT, payload BIGINT);
 SHOW SCHEMAS IN lake;
 SHOW TABLES IN lake.sales;
+DESCRIBE TABLE lake.sales.orders;
+ALTER TABLE lake.sales.orders ADD COLUMN score BIGINT;
+DESCRIBE TABLE lake.sales.orders;
 ```
 
 Use a fully qualified name. The connector generates schema zero using
@@ -26,6 +29,13 @@ the Paimon SDK. The serialized schema must fit in 48 KiB. MetaServer
 records it together with the table name, UUID and reserved warehouse
 root in one operation. Reuse the original request key if the reply
 is lost. A new request for an occupied name fails.
+
+`DESCRIBE TABLE` requires `SELECT` covering the schema. Before the first
+snapshot, a user with `ALTER` on that scope can add one nullable `BIGINT`
+column without a default to schema zero. This publishes schema one in
+MetaServer, preserving the UUID and warehouse root. Concurrent changes
+check the original declaration and current authorization revision at
+commit. A stale request cannot replace a newer schema.
 
 Listing checks current visibility separately. The schema appears once
 an authorized table is present. Registration alone creates no warehouse

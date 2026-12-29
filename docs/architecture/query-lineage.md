@@ -71,7 +71,7 @@ arguments. Repeating a left-side column preserves its original lineage.
 
 Coordinator bootstrap discovers `LineageBackendFactory` providers and selects the ID
 from `pangrova.lineage.backend`. LOG is the default and uses the process-local queue.
-HTTP requires the PostgreSQL outbox and `OPENLINEAGE_URL`. It optionally authenticates
+HTTP requires the MetaServer outbox and `OPENLINEAGE_URL`. It optionally authenticates
 with `OPENLINEAGE_API_KEY` and reads `pangrova.lineage.namespace` (default `pangrova`).
 Duplicate IDs, incompatible factory versions and missing dependencies fail initialization.
 The provider owns SDK configuration, and the Server transfers its fresh transport to
@@ -83,38 +83,25 @@ query identity and START or terminal category. A receiver that performs side
 effects must persist this ID and apply its effect in the same transaction.
 The run UUID is shared by START and terminal. The delivery ID distinguishes
 these facts and stays constant when a successor resends an accepted event
-after a Coordinator stops before its PostgreSQL acknowledgement commits.
+after a Coordinator stops before its MetaServer acknowledgement commits.
 A terminal becomes eligible after the START acknowledgement commits.
 
-Operators can sample the outbox with read access to the Coordinator's
-PostgreSQL schema. Set the psql variable `namespace` to the deployed lineage
-namespace. The oldest age measures time since the original event. The rate
-counts acknowledgements committed in the trailing minute, including recovered
-facts. An outstanding lease continues to count toward the backlog.
-
-```sql
-SELECT count(*) AS pending,
-       EXTRACT(EPOCH FROM statement_timestamp()) -
-           min(created_at_ms) / 1000.0 AS oldest_event_age_seconds
-FROM query_lineage_outbox
-WHERE namespace = :'namespace' AND delivered_at IS NULL;
-
-SELECT count(*) / 60.0 AS acknowledgements_per_second
-FROM query_lineage_outbox
-WHERE namespace = :'namespace'
-  AND delivered_at >= statement_timestamp() - interval '1 minute';
-```
+The Coordinator reads the pending count from MetaServer for its configured
+namespace. An outstanding claim continues to count toward the backlog. A successor
+can claim the same frozen fact after release or expiry. An earlier claim token
+cannot acknowledge the successor's delivery. Changing the namespace does not
+move a pending delivery to the new namespace.
 
 The emitter consumer owns its HTTP transport. Actual queued sends and shutdown drain
 finish before the consumer closes the transport. A logical terminal event, a timeout,
 or a cancel request is not evidence of physical query or transport drain.
 
-Journal SQL cleanup may be attempted both by its caller and the background
-reaper. The cleanup owner rechecks completion after acquiring exclusive cleanup
-ownership, so a stale competing attempt cannot return the same SQL owner twice.
-A failed physical connection close remains owned and can be retried.
+Run the standalone QUERY host check with `--lineage` to exercise MetaServer
+claim expiry, a lost local acknowledgement after HTTP acceptance, explicit HTTP
+rejection, shutdown during a send and delivery of a retained backlog. The
+receiver in this check inspects the payload sent by the real HTTP SDK.
 
-Focused integration tests deploy the real Marquez 0.50.0 HTTP API with real PostgreSQL,
+External receiver tests deploy Marquez 0.50.0 with its own PostgreSQL database,
 send through the production OpenLineage SDK, then query the reference backend's actual
 `lineage_events` journal. They retain UUID and success/failure assertions and cover
 START/terminal cardinality, cancellation, structured dataset names, SQL/error facets,

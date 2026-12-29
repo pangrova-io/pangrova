@@ -24,6 +24,7 @@ import org.pangrova.config.MetaSqlSessionSettings;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
+import org.pangrova.coordinator.metadata.NativeDatasetControlClient;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.worker.WorkerManager;
@@ -446,7 +447,7 @@ public final class CoordinatorBootstrap {
     }
 
     private void requireDedicatedMetaQuery() {
-        if (releasePolicies.realtimeEvents().present() || !releasePolicies.externalRegistrations().isEmpty()) {
+        if (releasePolicies.realtimeEvents().present()) {
             throw new IllegalStateException("Qualified realtime event roles require the durable metadata owner");
         }
         if (releasePolicies.generatedSource().isPresent()) {
@@ -512,6 +513,12 @@ public final class CoordinatorBootstrap {
                 java.util.Optional.ofNullable(meta.sourceFrames())
                         .map(route -> new MetaSourceObjects(route, metaSourceFrameAccessor)));
         var anchors = java.util.Objects.requireNonNull(metaExecutionAnchors, "Meta execution authority");
+        if (!releasePolicies.externalRegistrations().isEmpty()) {
+            query.configureExternalRegistrations(MetaExternalRegistrationTask.Deployment.enroll(
+                    releasePolicies.externalRegistrations(), java.time.Duration.ofSeconds(config.queryTimeoutSeconds()),
+                    externalRegistrationDependencies(), () -> query.workerManager().getActiveWorkers(),
+                    () -> new NativeDatasetControlClient(config.internalAuthSecret())));
+        }
         query.configureMetaSqlSessionStore(new MetaSqlSessionMembership(
                 metaSqlSessionStore(metaRuntime, anchors::current),
                 new MetaTenantMembership(metaRuntime.sourceCatalogAuthority(), metaRuntime::requireTenantReady)));
@@ -584,7 +591,7 @@ public final class CoordinatorBootstrap {
 
     private QueryBootstrap buildQueryBootstrap() {
         releasePolicies.externalRegistrations().forEach(role ->
-                role.requireDeployment(config, hasDurableExternalRegistrationOwner()));
+                role.requireDeployment(config, metaRuntime != null && metaExecutionAnchors != null));
         releasePolicies.externalMetadata().requireDurableOwner(hasDurableExternalRegistrationOwner());
         if (releasePolicies.retainedRealtimeHistory().isPresent()) {
             config.requireAuthenticatedTenancy();
@@ -660,7 +667,9 @@ public final class CoordinatorBootstrap {
                 observability.tracingProvider(), security.authenticationManager(),
                 query.taskStatusReceiver(), query, query.workerManager(),
                 moduleBootstrap.getCdcLifecycleManager(), this,
-                new MetaWorkerCatalogLookup(metaRuntime, metaCatalogProjection));
+                new MetaWorkerCatalogLookup(metaRuntime, metaCatalogProjection,
+                        releasePolicies.externalRegistrations().stream().map(role -> role.qualification().storage())
+                                .collect(java.util.stream.Collectors.toUnmodifiableSet())));
     }
 
     org.pangrova.server.coordinator.http.endpoint.copy.CopySourceReadResource copySourceReadResource() {
@@ -775,11 +784,21 @@ public final class CoordinatorBootstrap {
     }
 
     private ExternalLanceReleaseAuthority.Dependencies externalRegistrationDependencies() {
-        var original = externalRegistrationQueryDependencies();
-        return new ExternalLanceReleaseAuthority.Dependencies(original.queries(),
-                () -> requireExternalRegistrationQuery().queryDispatcher().workerSelector(),
-                workerId -> requireExternalRegistrationQuery().workerManager().getWorker(workerId),
-                original.currentCatalog(), original.currentExecution());
+        return new ExternalLanceReleaseAuthority.Dependencies(
+                id -> query.queryManager().getStateMachine(id),
+                () -> query.queryDispatcher().workerSelector(),
+                worker -> query.workerManager().getWorker(worker),
+                (catalog, tenant) -> {
+                    if (!lifecycle.isRunning() || !metaRuntime.registeredLeaseLive()
+                            || !catalog.allowedTenants().isEmpty() && !catalog.allowedTenants().contains(tenant)
+                            || metaCatalogProjection.getCatalogDescriptor(catalog.name())
+                                    .filter(catalog::equals).isEmpty()) {
+                        throw new SecurityException("External catalog deployment is no longer current");
+                    }
+                },
+                original -> metaExecutionAnchors.current(original.executionId()).filter(
+                        actual -> MetaExecutionGrants.sameGrant(original, actual)
+                                && !actual.expiresAt().isBefore(original.expiresAt())).isPresent());
     }
 
     private void requireExternalRegistrationCatalog(org.pangrova.metadata.api.catalog.CatalogDescriptor catalog,

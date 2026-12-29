@@ -26,6 +26,13 @@ public interface TableAccessControl {
         if (mutation) checkCanAlterTable(user, catalog, schema, table);
     }
 
+    /** Registration requires CREATE_TABLE and removal requires ALTER. Neither grants a data read. */
+    default void checkExternalRegistration(UserIdentity user, String catalog, String schema,
+            String table, boolean register) {
+        if (register) checkCanCreateTable(user, catalog, schema, table);
+        else checkCanAlterTable(user, catalog, schema, table);
+    }
+
     void checkCanSelectFromTable(UserIdentity user, String catalog, String schema, String table);
 
     /**

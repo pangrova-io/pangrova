@@ -119,6 +119,10 @@ public final class SelectedMetaScope {
         return client.cdcAuthority(route);
     }
 
+    public IndexAuthorityClient indexAuthority() {
+        return client.indexAuthority(route);
+    }
+
     public PrivilegeAuthorityClient privilegeAuthority() {
         return client.privilegeAuthority(route);
     }

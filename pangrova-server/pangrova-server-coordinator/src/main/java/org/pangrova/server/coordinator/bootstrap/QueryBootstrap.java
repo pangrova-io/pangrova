@@ -160,6 +160,15 @@ final class QueryBootstrap {
     private org.pangrova.transport.client.FlightResultFetcher qualityResults;
     private org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner.Manual qualityReads;
 
+    private MetaExternalRegistrationTask.Deployment externalRegistrations;
+
+    void configureExternalRegistrations(MetaExternalRegistrationTask.Deployment deployment) {
+        if (queryManager != null || externalRegistrations != null) {
+            throw new IllegalStateException("External registration roles are already frozen");
+        }
+        externalRegistrations = java.util.Objects.requireNonNull(deployment);
+    }
+
     void configureMetaCatalogAuthority(
             org.pangrova.metadata.api.catalog.CatalogMetadataAuthority authority,
             org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection projection,
@@ -864,6 +873,9 @@ final class QueryBootstrap {
                 sqlSessions, fileServices, copySourceReads());
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (metaCatalogAuthority != null) {
+            if (externalRegistrations != null) {
+                queryExecutionBootstrap.configureExternalRegistrations(externalRegistrations);
+            }
             queryExecutionBootstrap.configureMetaCatalogAuthority(
                     metaCatalogAuthority, metaCatalogProjection, sourceObjects, () -> qualityReads, secretResolver);
         }

@@ -51,6 +51,8 @@ const WRITE_QUALITY_READ_PATH: &str =
 const QUALITY_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadQualityRules";
 pub(super) const QUALITY_RESPONSE_BYTES: usize = 1024 * 1024;
+const INDEX_READ_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadIndexDirectory";
 const MATERIALIZATION_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadMaterializationPublications";
 const SEMANTIC_READ_PATH: &str =
@@ -161,7 +163,7 @@ where
             | QUALITY_READ_PATH
             | WRITE_QUALITY_READ_PATH
             | SCHEDULED_QUALITY_READ_PATH => &mut self.quality,
-            MATERIALIZATION_READ_PATH | SEMANTIC_READ_PATH => &mut self.semantic,
+            INDEX_READ_PATH | MATERIALIZATION_READ_PATH | SEMANTIC_READ_PATH => &mut self.semantic,
             MANAGED_ICEBERG_READ_PATH => &mut self.managed_iceberg,
             REGISTER_TASK_PATH => &mut self.register,
             _ => &mut self.source,

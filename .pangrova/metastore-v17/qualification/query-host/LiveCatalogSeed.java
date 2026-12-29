@@ -339,6 +339,28 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
                 Optional.empty(), java.util.OptionalLong.empty(), end, MetaCallDeadline.start(end, LIMIT));
         assertTrue(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl, acl::toString);
         var verified = (SourceCatalogAuthorityClient.VerifiedCatalogAcl) acl;
+        if (org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.INDEX) {
+            var target = new IndexAuthorityClient.Scope("tenant-a", "lake-owner",
+                    verified.observation().authorizationRevision(), "lake", "iceberg-inc", 1, "sales", "orders");
+            verified.requireLive();
+            var index = coordinator.indexAuthority(source);
+            var result = index.read(target, end, MetaCallDeadline.start(end, LIMIT));
+            assertTrue(result instanceof IndexAuthorityClient.Directory, result::toString);
+            var directory = (IndexAuthorityClient.Directory) result;
+            assertEquals(metadata.uuid(), directory.tableUuid().toString());
+            assertEquals(1, directory.rows().size());
+            var rebuilt = directory.rows().get(0);
+            assertEquals(1, rebuilt.generation());
+            assertEquals("by_id", rebuilt.definition().name());
+            assertEquals(metadata.currentSnapshot().snapshotId(), rebuilt.definition().snapshot().snapshotId());
+            revokeReader.run();
+            end = MetaCallDeadline.absoluteAfter(LIMIT);
+            assertEquals(new IndexAuthorityClient.Refused(
+                    org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable.Reason.PERMISSION_DENIED),
+                    index.read(target, end, MetaCallDeadline.start(end, LIMIT)));
+            System.out.println("PASS index read recovered generation 1 and rejected the revoked Coordinator");
+            return;
+        }
         var scope = new QualityRuleAuthorityClient.Scope("tenant-a", "lake-owner",
                 verified.observation().authorizationRevision(), "lake", "iceberg-inc", "sales", "orders",
                 java.util.UUID.fromString(metadata.uuid()));
