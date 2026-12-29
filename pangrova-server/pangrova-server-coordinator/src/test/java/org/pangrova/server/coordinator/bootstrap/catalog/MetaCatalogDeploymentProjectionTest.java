@@ -1,14 +1,18 @@
 package org.pangrova.server.coordinator.bootstrap.catalog;
 
+import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.metadata.api.exception.CatalogBackendException;
+import org.pangrova.metastore.client.CatalogCellVerifier.NativeFormatOwner;
 import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -16,6 +20,50 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.pangrova.server.coordinator.bootstrap.catalog.CatalogInstallationFixtures.entries;
 
 final class MetaCatalogDeploymentProjectionTest {
+    @Test
+    void managedPaimonNamespaceBelongsToTheCurrentAcknowledgedDeployment() {
+        var projection = new MetaCatalogDeploymentProjection();
+        var managed = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                Map.of("type", "meta"), "", Set.of(), "inc-a", 1, CatalogDeploymentUse.SERVING);
+        var namespace = ByteString.copyFromUtf8("native-a");
+        var entry = new MetaCatalogDeploymentProjection.Entry(managed, "ab".repeat(32),
+                Optional.of(new NativeFormatOwner(true, namespace)));
+        var publication = projection.prepare(List.of(entry), 1);
+        assertThatThrownBy(() -> projection.requirePaimonNamespace(managed))
+                .isInstanceOf(CatalogBackendException.class);
+        assertThat(publication.publish()).isTrue();
+        assertThat(MetaCatalogDeploymentProjection.supportsNameListing(managed)).isTrue();
+        assertThat(projection.requirePaimonNamespace(managed)).isEqualTo(namespace);
+        var replacement = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                Map.of("type", "meta"), "", Set.of(), "inc-b", 1, CatalogDeploymentUse.SERVING);
+        var next = new MetaCatalogDeploymentProjection.Entry(replacement, "ba".repeat(32),
+                Optional.of(new NativeFormatOwner(true, ByteString.copyFromUtf8("native-b"))));
+        assertThat(projection.prepareChanges(List.of(next), 1).publish()).isTrue();
+        assertThat(projection.requirePaimonNamespace(replacement)).isEqualTo(ByteString.copyFromUtf8("native-b"));
+        assertThatThrownBy(() -> projection.requirePaimonNamespace(managed))
+                .isInstanceOf(CatalogBackendException.class);
+    }
+
+    @Test
+    void paimonRequiresVerifiedInternalOwnershipAndServingState() {
+        var managed = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                Map.of("type", "meta"), "", Set.of(), "inc", 1, CatalogDeploymentUse.SERVING);
+        for (var entry : List.of(new MetaCatalogDeploymentProjection.Entry(managed, "ab".repeat(32)),
+                new MetaCatalogDeploymentProjection.Entry(managed, "ab".repeat(32),
+                        Optional.of(new NativeFormatOwner(false, ByteString.EMPTY))))) {
+            var projection = new MetaCatalogDeploymentProjection();
+            assertThat(projection.prepare(List.of(entry), 1).publish()).isTrue();
+            assertThatThrownBy(() -> projection.requirePaimonNamespace(managed))
+                    .isInstanceOf(CatalogBackendException.class);
+        }
+        var external = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                Map.of("type", "filesystem"), "", Set.of(), "inc", 1, CatalogDeploymentUse.SERVING);
+        var retained = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                Map.of("type", "meta"), "", Set.of(), "inc", 1, CatalogDeploymentUse.PRIVATE_RETAINED_METADATA);
+        assertThat(MetaCatalogDeploymentProjection.supportsNameListing(external)).isFalse();
+        assertThat(MetaCatalogDeploymentProjection.supportsNameListing(retained)).isFalse();
+    }
+
     @Test
     void noPublishedBaselineCannotStandForAnEmptyCatalogOrAcceptDeltas() {
         var projection = new MetaCatalogDeploymentProjection();

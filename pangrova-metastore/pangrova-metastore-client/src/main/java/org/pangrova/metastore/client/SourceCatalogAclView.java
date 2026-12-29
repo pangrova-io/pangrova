@@ -337,8 +337,10 @@ public final class SourceCatalogAclView {
             if (action == ManagedDdl.CREATE_SCHEMA && !grants.covers(action.name(), catalog, null, null)) {
                 return false;
             }
-            return findCatalog(catalog).filter(c -> c.provider().equals("iceberg")
-                    && c.catalogType().equals("CONNECTOR") && c.catalogState().equals("ACTIVE")).isPresent();
+            return findCatalog(catalog).filter(c -> c.catalogType().equals("CONNECTOR")
+                    && c.catalogState().equals("ACTIVE")
+                    && (c.provider().equals("iceberg")
+                            || action == ManagedDdl.CREATE_TABLE && c.provider().equals("paimon"))).isPresent();
         }
 
         /** A name-only grant cannot follow replacement of an Iceberg table UUID. */

@@ -99,8 +99,16 @@ public final class SelectedMetaScope {
         return client.securityAudit(route);
     }
 
+    public PaimonCatalogClient paimonCatalog() {
+        return client.paimonCatalog(route);
+    }
+
     public TenantMembershipClient tenantMembership() {
         return client.tenantMembership(route);
+    }
+
+    public EmbeddingAuthorityClient embeddingAuthority() {
+        return client.embeddingAuthority(route);
     }
 
     public CdcAuthorityClient cdcAuthority() {

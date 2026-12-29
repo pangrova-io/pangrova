@@ -4,6 +4,7 @@
 mod iceberg;
 mod lineage;
 mod materialization;
+mod paimon;
 mod quality;
 mod security_audit;
 mod semantic;
@@ -427,6 +428,9 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             return Err(err("managed native authority requires qualified original SDK and external recovery proof"));
         }
         match &record.value {
+            SourceRelativeValue::Source(SourceCell::Paimon(cell)) => {
+                self.check_paimon(record.revision, cell)?
+            }
             SourceRelativeValue::Source(SourceCell::SecurityAudit(cell)) => {
                 self.check_security_audit(record.revision, cell)?
             }
@@ -1670,6 +1674,9 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                             && j.state == r.state => {}
                     _ => return Err(err("source journal reservation mismatch")),
                 }
+            }
+            SourceRelativeValue::Source(SourceCell::Embedding(model)) => {
+                model.digest().map_err(err)?;
             }
             SourceRelativeValue::Source(SourceCell::Cdc(lease)) => {
                 lease.expires().map_err(err)?;

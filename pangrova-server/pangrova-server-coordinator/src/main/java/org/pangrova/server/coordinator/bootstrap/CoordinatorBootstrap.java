@@ -456,7 +456,7 @@ public final class CoordinatorBootstrap {
             throw new IllegalStateException("A combined Meta query host requires a dedicated QualityResultProvider");
         }
         if (config.indexingEnabled() && generation().flatMap(GenerationServices::indexes).isEmpty()
-                || (config.ddlLeaderRoutingEnabled() && !config.role().isMaintenance()) || config.embeddingEnabled()) {
+                || (config.ddlLeaderRoutingEnabled() && !config.role().isMaintenance())) {
             throw new IllegalStateException(
                     "Meta query serving excludes dedicated control and storage jobs");
         }

@@ -483,6 +483,10 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                 identity.getCoordinatorId(), identity.getIncarnation());
     }
 
+    synchronized org.pangrova.metastore.client.EmbeddingAuthorityClient embeddingAuthority() {
+        return sourceRoute.on(selectedClient()).embeddingAuthority();
+    }
+
     synchronized org.pangrova.metastore.client.CdcAuthorityClient cdcAuthority() {
         return sourceRoute.on(selectedClient()).cdcAuthority();
     }
@@ -502,6 +506,11 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     synchronized org.pangrova.metastore.client.SecurityAuditClient securityAudit() {
         requireLive();
         return sourceRoute.on(client).securityAudit();
+    }
+
+    synchronized org.pangrova.metastore.client.PaimonCatalogClient paimonCatalog() {
+        requireLive();
+        return sourceRoute.on(client).paimonCatalog();
     }
 
     synchronized org.pangrova.metastore.client.TenantMembershipClient tenantMembership() {

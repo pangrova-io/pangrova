@@ -282,6 +282,12 @@ pub(super) fn receipt(
             exclusive_namespace_sha256: exclusive_namespace_sha256.to_vec(),
             custody_root_sha256: custody_root_sha256.to_vec(),
         }),
+        SourceOutcome::PaimonCreate(d) => O::PaimonCreate(wire::SourcePaimonCreateOutcome {
+            declaration_sha256: d.to_vec(),
+        }),
+        SourceOutcome::Embedding(d) => O::Embedding(wire::SourceEmbeddingOutcome {
+            model_sha256: d.to_vec(),
+        }),
         SourceOutcome::SecurityAudit(d) => O::SecurityAudit(wire::SourceSecurityAuditOutcome {
             event_sha256: d.to_vec(),
         }),

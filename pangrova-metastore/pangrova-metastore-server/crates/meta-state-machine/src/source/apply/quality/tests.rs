@@ -297,7 +297,7 @@ fn lance_owner_is_selected_from_the_current_head_and_cannot_follow_a_replacement
 fn lance_name_ranges_bound_tenant_deployment_and_schema_before_reading_rows() {
     use crate::source::{
         load_acl, publication::tests::lance_fixture, snapshot::SourceSnapshotProof,
-        table::lance::visible_names,
+        table::names::visible_names,
     };
     use meta_protocol::{
         managed::iceberg::VisibleNames,
@@ -382,6 +382,109 @@ fn lance_name_ranges_bound_tenant_deployment_and_schema_before_reading_rows() {
     copy.source.table_id = "fresh".into();
     copy.source.dataset_uri = "s3://bucket/0".into();
     assert!(check(&mut proof, SourceCell::Head(copy)).is_err());
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn paimon_names_require_the_current_owner_and_a_complete_authorized_range() {
+    use crate::source::{load_acl, publication::tests::lance_fixture, table::names::visible_names};
+    use meta_protocol::{
+        managed::{format::ManagedNativeAuthority, iceberg::VisibleNames},
+        source::{
+            acl::AclCell,
+            catalog::CatalogDescriptor,
+            paimon::{PaimonCell, PaimonDeclaration},
+            publication::SourceCell,
+        },
+    };
+
+    let (path, db, limits) = source_test_db("paimon-names");
+    let (mut catalog, head, cells) = lance_fixture();
+    catalog.provider = "paimon".into();
+    catalog.storage.as_mut().unwrap().provider = "paimon".into();
+    catalog.native_format_owner = Some(ManagedNativeAuthority::InternalMetaManaged {
+        namespace_id: b"owner".to_vec(),
+    });
+    let mut batch = AtomicBatch::new(limits);
+    for mut cell in cells {
+        if let AclCell::RoleGrants(role) = &mut cell {
+            role.grants[0].schema = None;
+        }
+        batch
+            .put(
+                Family::State,
+                &cell.identity().key(2).unwrap(),
+                &cell.encode(1).unwrap(),
+            )
+            .unwrap();
+    }
+    for (id, schema) in [(1u8, "raw"), (2, "restricted")] {
+        let mut table = head.source.table.clone();
+        table.schema = schema.into();
+        let pair = format!("{id:02x}{id:02x}");
+        let declaration = PaimonDeclaration {
+            table,
+            incarnation: catalog.incarnation.clone(),
+            catalog_revision: catalog.revision,
+            uuid: [id; 16],
+            root: format!("s3://bucket/pg-{pair}{pair}-{pair}-{pair}-{pair}-{pair}{pair}{pair}"),
+            storage_namespace_sha256: [3; 32],
+            native_namespace: b"owner".to_vec(),
+            fingerprint: [4; 32],
+            schema_sha256: [5; 32],
+            owner: "writer".into(),
+            execution_id: format!("create-{id}"),
+        };
+        let cell = SourceCell::Paimon(Box::new(PaimonCell::Declaration(Box::new(declaration))));
+        batch
+            .put(
+                Family::State,
+                &cell.key(2).unwrap(),
+                &cell.encode(2).unwrap(),
+            )
+            .unwrap();
+    }
+    assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    let read = |descriptor: &CatalogDescriptor, schema: Option<&str>, bound| {
+        let view = db.read_view().unwrap();
+        let mut selected = cut(&view, 3, bound);
+        let owned = load_acl(&mut selected, "tenant", "writer")
+            .unwrap()
+            .unwrap();
+        let refs = owned.refs();
+        let acl = owned
+            .view(&refs)
+            .scope_privileges("writer", "tenant")
+            .unwrap();
+        let mut projection = VisibleNames {
+            namespace: schema.map(str::to_owned),
+            authorization_revision: 1,
+            names: vec![],
+        };
+        let visible = visible_names(&mut selected, descriptor, "tenant", &acl, &mut projection)?;
+        Ok::<_, std::io::Error>((visible, projection.names))
+    };
+    assert_eq!(read(&catalog, None, 7).unwrap(), (true, vec!["raw".into()]));
+    assert!(read(&catalog, None, 6).is_err());
+    assert_eq!(
+        read(&catalog, Some("raw"), 6).unwrap(),
+        (true, vec!["events".into()])
+    );
+    assert_eq!(
+        read(&catalog, Some("restricted"), 5).unwrap(),
+        (false, vec![])
+    );
+    let mut other = catalog.clone();
+    other.native_format_owner = Some(ManagedNativeAuthority::ExternalProvider);
+    assert_eq!(read(&other, None, 7).unwrap(), (false, vec![]));
+    other.native_format_owner = Some(ManagedNativeAuthority::InternalMetaManaged {
+        namespace_id: b"different".to_vec(),
+    });
+    assert!(read(&other, None, 7).is_err());
+    catalog.incarnation = "replacement".into();
+    assert_eq!(read(&catalog, None, 7).unwrap(), (true, vec![]));
+    assert_eq!(read(&catalog, Some("raw"), 7).unwrap(), (false, vec![]));
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }

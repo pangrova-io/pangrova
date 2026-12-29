@@ -714,7 +714,7 @@ final class QueryBootstrap {
         SqlCompiler compiler = compilerFactory.buildSqlCompiler(source, metaCatalogProjection,
                 new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver));
         taskScheduler = QueryPlacementFactory.createShared(config.query().placementProvider());
-        embeddingModelRegistry = runtimeFactory.createEmbeddingModelRegistry();
+        embeddingModelRegistry = config.embeddingEnabled() ? new MetaEmbeddingRegistry(metaRuntime) : null;
         auditEmitter = runtimeFactory.createAuditEmitter(new MetaSecurityAudit(metaRuntime));
         stageImports = new StageImportRuntime.Dependencies(
                 publications.flatMap(PublicationServices::stage), catalog, accessControl, config,

@@ -1,0 +1,96 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.client.query.SqlSessionRevisionResponse;
+import org.pangrova.common.client.query.SubmitQueryResponse;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
+import org.pangrova.transport.client.FlightResultFetcher;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.time.Duration;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.bearer;
+import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.execute;
+import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.post;
+import static org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost.readState;
+
+/** Authenticated DDL and Flight reads against two separately enrolled Coordinators. */
+record LivePaimonCreateSql(HttpClient client, String root, String member, String outsider) {
+    private static final String CREATE = "CREATE TABLE lake.sales.orders (id BIGINT)";
+
+    static void verify(SignedOidcIssuer issuer, int port, boolean restart) throws Exception {
+        var sql = new LivePaimonCreateSql(HttpClient.newHttpClient(), "http://127.0.0.1:" + port + "/v1/",
+                issuer.token("pangrova", true, "lake-owner"), issuer.token("pangrova", true, "lake-owne"));
+        if (!restart) {
+            var sessions = URI.create(sql.root + "sql-sessions");
+            var session = JsonMapperFactory.shared().readValue(execute(sql.client,
+                    bearer(post(sessions, "paimon-session"), sql.member), 200), SqlSessionRevisionResponse.class);
+            sql.run("create", CREATE, session, null);
+            sql.run("duplicate", CREATE, session, null);
+            execute(sql.client, bearer(HttpRequest.newBuilder(URI.create(sessions + "/" + session.sessionId()))
+                    .DELETE(), sql.member), 204);
+        }
+        var suffix = restart ? "-restart" : "";
+        sql.run("schemas" + suffix, "SHOW SCHEMAS IN lake", null, "sales");
+        sql.run("tables" + suffix, "SHOW TABLES IN lake.sales", null, "orders");
+    }
+
+    private void run(String key, String statement, SqlSessionRevisionResponse session,
+            String expected) throws Exception {
+        var json = JsonMapperFactory.shared();
+        var query = root + "query/";
+        var request = HttpRequest.newBuilder(URI.create(query + "submit")).header("Idempotency-Key", "paimon-" + key)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(session == null
+                        ? Map.of("query", statement)
+                        : Map.of("query", statement, "sql_session",
+                                Map.of("session_id", session.sessionId(), "revision", session.revision())))));
+        execute(client, request.copy(), 401);
+        execute(client, bearer(request.copy(), outsider), 403);
+        var original = bearer(request, member);
+        var accepted = json.readValue(execute(client, original, 200), SubmitQueryResponse.class);
+        var path = query + accepted.queryId() + "/state";
+        var wait = path + "?afterVersion=0&waitMs=5000&until=RESULT_OR_TERMINAL";
+        var result = await().pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(250))
+                .atMost(Duration.ofSeconds(20)).until(() -> readState(client, wait, member),
+                        state -> state.resultEndpoint() != null || state.error() != null || state.drained());
+        boolean duplicate = key.equals("duplicate");
+        System.out.println("PAIMON key=" + key + " anonymous=401 outsider=403 query=" + accepted.queryId()
+                + " state=" + result.state() + " error=" + result.error());
+        if (duplicate) {
+            assertThat(result.error()).isNotNull();
+            assertEquals(org.pangrova.common.enums.PangrovaErrorCode.METADATA_METASTORE_ERROR.getCode(),
+                    result.error().errorCode());
+            assertEquals("Paimon CREATE rejected: CONFLICT", result.error().message());
+            assertThat(result.resultEndpoint()).isNull();
+        } else {
+            assertThat(result.error()).isNull();
+            if (expected != null) assertThat(result.resultEndpoint()).isNotNull();
+            if (result.resultEndpoint() != null) {
+                try (var fetcher = new FlightResultFetcher();
+                        var cursor = fetcher.open(result.resultEndpoint(), System.currentTimeMillis() + 10_000)) {
+                    if (expected != null) {
+                        assertTrue(cursor.next());
+                        assertThat(cursor.columns()).hasSize(1);
+                        assertEquals(key.startsWith("tables") ? "table_name" : "schema_name",
+                                cursor.columns().get(0).name());
+                        assertEquals(expected, cursor.value(0).toString());
+                    }
+                    assertThat(cursor.next()).isFalse();
+                }
+            }
+        }
+        var drain = path + "?afterVersion=0&waitMs=5000&until=DRAINED";
+        await().atMost(Duration.ofSeconds(20))
+                .until(() -> Boolean.TRUE.equals(readState(client, drain, member).drained()));
+        assertEquals(duplicate ? "FAILED" : "FINISHED", readState(client, path, member).state());
+        assertEquals(accepted, json.readValue(execute(client, original, 200), SubmitQueryResponse.class));
+    }
+}

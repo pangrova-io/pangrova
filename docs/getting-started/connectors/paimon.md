@@ -7,6 +7,33 @@ description: "Apache Paimon connector configuration"
 
 Configure the Paimon connector for streaming lakehouse tables.
 
+## Register an empty table through MetaServer
+
+On a QUERY Coordinator, open an authenticated SQL session for a tenant
+with access to a managed Paimon catalog. The catalog must use Pangrova’s
+internal authority and a standard storage binding. The caller needs
+`CREATE_TABLE` covering the target schema. A grant on a previous table
+with the same name cannot authorize a new declaration.
+
+```sql
+CREATE TABLE lake.sales.orders (id BIGINT);
+SHOW SCHEMAS IN lake;
+SHOW TABLES IN lake.sales;
+```
+
+Use a fully qualified name. The connector generates schema zero using
+the Paimon SDK. The serialized schema must fit in 48 KiB. MetaServer
+records it together with the table name, UUID and reserved warehouse
+root in one operation. Reuse the original request key if the reply
+is lost. A new request for an occupied name fails.
+
+Listing checks current visibility separately. The schema appears once
+an authorized table is present. Registration alone creates no warehouse
+object and grants no permission to publish a snapshot. The write and
+compaction examples below require their own publication authority.
+
+## Snapshot publication and recovery
+
 Distributed commit retries remain inside the Paimon SDK, which tracks snapshot
 commit identity. If that operation throws, the connector does not restart it
 based on words such as "conflict" in the exception message: a lost publication

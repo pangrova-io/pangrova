@@ -4549,6 +4549,14 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void dedicatedMetaEmbeddingStartsWithoutJdbc() throws Exception {
+        verifyDedicatedMetaHost(false, Map.of("embedding.enabled", "true"), owner -> {
+            assertThat(owner.isStarted()).isTrue();
+            assertThat(owner.runningQuery().queryDispatcher()).isNotNull();
+        });
+    }
+
+    @Test
     void dedicatedMetaGovernanceStartsWithoutJdbc() throws Exception {
         verifyDedicatedMetaHost(false, Map.of("governance.enabled", "true"), owner ->
                 assertThat(owner.runningQuery().lineageResource()).isNotNull());
@@ -4749,7 +4757,6 @@ final class CoordinatorMetaRuntimeTlsTest {
         try (var issuer = new SignedOidcIssuer(); var fixture = new MetaAuthorityFixture()) {
             var ledger = temporary.resolve("conflict");
             for (var conflict : List.of(Map.of("coordinator.role", "COMBINED"),
-                    Map.of("embedding.enabled", "true"),
                     Map.of("coordinator.ha.ddl-leader-routing", "true"),
                     Map.of("coordinator.role", "MAINTENANCE"),
                     Map.of("tenant.enabled", "false"))) {

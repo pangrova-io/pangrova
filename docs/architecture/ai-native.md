@@ -188,16 +188,32 @@ still produces a stable binding.
 
 ## Generated values and embeddings
 
+MetaServer owns the embedding registry. Each tenant and model name selects
+one current revision with an immutable incarnation, provider, dimension,
+endpoint, optional credential reference, text prefixes, serving limits and
+the exact Worker deployment fence. Each text field is bounded to 1,024 UTF-8
+bytes. Credential references use `scheme://key` syntax. The registry never
+resolves the credential value. A new model starts at revision zero. ALTER
+checks the previous revision digest, incarnation, provider and dimension,
+then commits the next revision and receipt together. A repeated original
+command returns its receipt without another update.
+
+Authorization is checked before revealing a name and again at commit
+using the selected tenant membership and MODEL grants. `MANAGE_MODEL`
+covers management and `USAGE_MODEL` covers lookup and invocation. An
+unrelated catalog grant cannot authorize a model with the same name.
+The Coordinator checks the Worker advertisement before publishing a model
+and the scheduler verifies the deployment fence before dispatch.
+
 Generated embedding columns use a durable artifact workflow. `ASYNC` is the only
 accepted mode until Native can compute a generated value inside the same atomic
 table-write transaction; unsupported `SYNC` DDL is rejected instead of creating
 an unwritable table.
 
 **`DROP EMBEDDING MODEL` currently fails closed with `AI-0007` for both RESTRICT and
-CASCADE.** A model row and generated-column definitions live in different transaction
-authorities, and `has_dependents` is an advisory legacy bit that `CREATE TABLE` does
-not update, so absence of dependents cannot be proven from it. Before DROP is enabled,
-the metadata PostgreSQL authority needs a `model_dependency` reservation keyed by
+CASCADE.** Model revisions and generated-column definitions have separate
+commit authorities. Before DROP can be enabled, the same MetaServer
+authority must hold a dependency reservation keyed by
 model incarnation plus table/target-column identity, with an immutable DDL operation
 ID, expected table metadata revision, definition checksum, state, fencing token,
 lease, and timestamps. `CREATE TABLE` with generated columns must lock the exact model

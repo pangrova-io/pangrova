@@ -4,6 +4,7 @@ use crate::CommittedCapacity;
 pub(crate) mod activation;
 pub(crate) mod admission;
 mod apply;
+mod embedding;
 mod file;
 mod iceberg;
 pub(crate) mod journal;
@@ -26,6 +27,7 @@ pub use admission::{
     prepare_original_task_selection, qualify_source_transport, SourceAuthorization,
 };
 pub use bootstrap::page::SourceImportView;
+pub use embedding::read_embedding_models;
 pub use file::registry::read_authorized_registry as read_file_registry;
 pub use journal::{
     list_query_terminal_audits, qualify_query_journal_start, qualify_query_journal_transport,

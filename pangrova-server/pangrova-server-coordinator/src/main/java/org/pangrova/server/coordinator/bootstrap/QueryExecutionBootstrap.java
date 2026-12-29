@@ -333,6 +333,9 @@ final class QueryExecutionBootstrap {
                 tasks.put(ShowTablesStatement.class, managedTables(authority, metaCatalogProjection));
                 tasks.put(org.pangrova.parser.api.ast.statement.AlterCatalogStatement.class,
                         new MetaAlterCatalogTask(authority, metaCatalogProjection));
+                tasks.put(org.pangrova.parser.api.ast.statement.CreateTableStatement.class,
+                        new MetaPaimonCreateTask(authority, metaCatalogProjection, metaSecrets,
+                                config.core().pluginDirectory()));
             }
             metadataFactory = new MetadataExecutionFactory(tasks);
             registerSecurityTasks();
@@ -476,6 +479,9 @@ final class QueryExecutionBootstrap {
     private StatementDispatcher statementDispatcher(CoordinatorResultService resultSvc,
             Predicate<QueryStateMachine> reserveStatement, List<StatementExecutionFactory<?>> factories,
             List<StatementCompletionListener> listeners) {
+        if (embeddingModelRegistry != null) {
+            EmbeddingModelTaskRegistrar.register(metadataFactory, embeddingModelRegistry, requireWorkerManager());
+        }
         registerStorageProfileTasks(metadataFactory, accessControl);
         registerFileSpaceTasks(metadataFactory, accessControl, auditEmitter);
         // DDL leader routing guard: only instantiated when explicitly enabled via config.
@@ -538,9 +544,6 @@ final class QueryExecutionBootstrap {
 
     private void registerOptionalMetadataTasks(IndexingBootstrap indexing, CtasTask ctas,
             AtomicReference<QueryDispatcher> queryDispatcherRef) {
-        if (embeddingModelRegistry != null) {
-            EmbeddingModelTaskRegistrar.register(metadataFactory, embeddingModelRegistry, requireWorkerManager());
-        }
         if (metaCatalogAuthority != null) {
             registerSemanticViewTasks(metadataFactory);
         }

@@ -131,6 +131,7 @@ service SourceAuthorityService {
   // Exact original task admission selection for one canonical network TaskRequest
   // and its externally uploaded immutable write/request frames. No new authority.
   rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
+  rpc ReadEmbeddingModels(ReadEmbeddingModelsRequest) returns (ReadEmbeddingModelsResponse);
   rpc ReadSecurityAudit(ReadSecurityAuditRequest) returns (ReadSecurityAuditResponse);
   rpc ReadFileRegistry(ReadFileRegistryRequest) returns (ReadFileRegistryResponse);
 }
@@ -189,7 +190,9 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_LINEAGE_DELIVERY = 48;
   SOURCE_INTENT_KIND_TENANT_MEMBERSHIP = 49;
   SOURCE_INTENT_KIND_SECURITY_AUDIT = 52;
+  SOURCE_INTENT_KIND_PAIMON_CREATE = 55;
   SOURCE_INTENT_KIND_PRIVILEGE = 50;
+  SOURCE_INTENT_KIND_EMBEDDING = 58;
   SOURCE_INTENT_KIND_CDC = 51;
   SOURCE_INTENT_KIND_DECLARE_SNAPSHOT = 53;
 }
@@ -222,7 +225,9 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope lineage_delivery = 29;
     IntentEnvelope tenant_membership = 30;
     IntentEnvelope security_audit = 33;
+    IntentEnvelope paimon_create = 36;
     IntentEnvelope privilege = 31;
+    IntentEnvelope embedding = 39;
     IntentEnvelope cdc = 32;
     IntentEnvelope declare_snapshot = 34;
   }
@@ -481,7 +486,9 @@ message SourceAuthorityMutationReceipt {
     SourceLineageDeliveryOutcome lineage_delivery = 32;
     SourceTenantMembershipOutcome tenant_membership = 33;
     SourceSecurityAuditOutcome security_audit = 36;
+    SourcePaimonCreateOutcome paimon_create = 39;
     SourcePrivilegeOutcome privilege = 34;
+    SourceEmbeddingOutcome embedding = 42;
     SourceCdcOutcome cdc = 35;
   }
 }
@@ -1487,6 +1494,50 @@ message ReadScheduledQualityRulesResponse {
 
 // Deployment-internal, append-only event inspection by a currently leased
 // Coordinator. No user-facing SQL or cross-deployment read capability.
+// Per-model authorization and mutable revision checks share the selected view.
+message SourceEmbeddingOutcome { bytes model_sha256 = 1; }
+
+message ReadEmbeddingModelsRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  string tenant = 3;
+  string principal = 4;
+  optional string name = 5;
+  bool manage = 6;
+}
+
+message EmbeddingModelRevision {
+  string tenant = 1;
+  string name = 2;
+  bytes incarnation = 3;
+  uint32 version = 4;
+  string provider = 5;
+  string endpoint = 6;
+  string credential_reference = 7;
+  uint32 dimension = 8;
+  string query_prefix = 9;
+  string document_prefix = 10;
+  uint32 max_batch = 11;
+  uint32 max_rps = 12;
+  string deployment_version = 13;
+  bytes deployment_signature = 14;
+}
+
+message EmbeddingModelsPage {
+  ReadEmbeddingModelsRequest selection = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  repeated EmbeddingModelRevision models = 5;
+}
+
+message ReadEmbeddingModelsResponse {
+  oneof result {
+    EmbeddingModelsPage page = 1;
+    SourceAuthorityUnavailable unavailable = 2;
+  }
+}
+
 message SourceSecurityAuditOutcome { bytes event_sha256 = 1; }
 
 message ReadSecurityAuditRequest {
@@ -1526,4 +1577,10 @@ message ReadSecurityAuditResponse {
     SecurityAuditPage page = 1;
     SourceAuthorityUnavailable unavailable = 2;
   }
+}
+
+// Acknowledges the immutable SDK schema and reserved root. No physical
+// Paimon snapshot or writer permission is implied by this declaration.
+message SourcePaimonCreateOutcome {
+  bytes declaration_sha256 = 1;
 }

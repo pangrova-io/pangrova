@@ -54,9 +54,11 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
         boolean alter = args.length == 2 && args[1].equals("--catalog-alter");
         boolean lance = args.length == 2 && args[1].equals("--lance-quality");
         assertEquals(lance, LiveMetaQueryHost.LANCE_QUALITY);
+        boolean paimon = args.length == 2 && args[1].equals("--paimon-create");
+        assertEquals(paimon, LiveMetaQueryHost.PAIMON_CREATE);
         boolean quality = qualityWorker || lance || args.length == 2 && args[1].equals("--quality");
         boolean semantic = args.length == 2 && args[1].equals("--semantic");
-        if (!remote && !alter && !semantic && !quality && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
+        if (!remote && !alter && !semantic && !quality && !paimon && args.length != 1) throw new IllegalArgumentException("Unexpected qualification mode");
         LiveMetaQueryHost.verifyDedicatedStoreSelection();
         ensureDockerAvailable();
         try (var bucket = VersionedTestBucket.start("query-journal");
@@ -65,7 +67,11 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                      org.pangrova.protocol.source.ExactSourceReadContract.ICEBERG_REVISION_PROFILE,
                      "private/warehouse/sales/orders",
                      System.getenv("PANGROVA_QUALITY_ACCESS"), System.getenv("PANGROVA_QUALITY_SECRET")) : null;
-             var catalog = alter || semantic || quality ? VersionedTestBucket.start("catalog-config") : null) {
+             var nativeWarehouse = paimon ? VersionedTestBucket.start(
+                     org.pangrova.protocol.source.ExactSourceReadContract.PAIMON_REVISION_PROFILE,
+                     "private/warehouse", System.getenv("PANGROVA_QUALITY_ACCESS"),
+                     System.getenv("PANGROVA_QUALITY_SECRET")) : null;
+             var catalog = alter || semantic || quality || paimon ? VersionedTestBucket.start("catalog-config") : null) {
             var location = bucket.location();
             var storage = new JournalStorage(location, bucket::versions, bucket::readExact);
             var routes = new Routes(location, bucket::newProvider, VersionedTestBucket::unusedProvider,
@@ -76,7 +82,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             Optional<LiveQueryHostScenario.CatalogSeed> seed =
                     Optional.ofNullable(catalog).map(seedBucket -> lance
                             ? new LiveLanceCatalogSeed(seedBucket) : new LiveCatalogSeed(
-                            seedBucket, alter, qualityTable, schedule, quality && !remote, write));
+                            seedBucket, alter, qualityTable, schedule, quality && !remote, write, Optional.ofNullable(nativeWarehouse)));
             var worker = new LiveWorkerMembership();
             var process = remote ? new LiveWorkerProcess(qualityWorker) : null;
             var scenario = new LiveQueryHostScenario<Journals>(
@@ -101,6 +107,11 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 LiveWriteEvidence.verify(Path.of(args[0]), frames, qualityTable.orElseThrow(), write);
                 System.out.println("PASS " + write + " exact write originals and authenticated restart");
                 return;
+            }
+            if (paimon) {
+                assertEquals(java.util.List.of(), nativeWarehouse.versions(),
+                        "Declaring a schema must not create an independent SDK table or snapshot");
+                System.out.println("PASS Paimon schema registration and independent restart without warehouse effects");
             }
             if (lance) {
                 var saved = Files.readString(Path.of(args[0]).resolve("quality-owner-binding"));
@@ -285,7 +296,8 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             published.requireClosed(source);
             var show = published.journal().verify(source, reader, provider,
                     observation.enrollment(), storage);
-            assertEquals(routes.catalog().isPresent() && !routes.semantic() && !routes.quality(), published.alteration().isPresent());
+            assertEquals(routes.catalog().isPresent() && !routes.semantic() && !routes.quality()
+                    && !LiveMetaQueryHost.PAIMON_CREATE, published.alteration().isPresent());
             if (published.alteration().isEmpty()) return new Journals(show, Optional.empty());
             var alteration = published.alteration().orElseThrow().verify(source, reader, provider,
                     observation.enrollment(), storage);
@@ -303,7 +315,7 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
             var remaining = all.stream().filter(version -> !version.equals(missing)).toList();
             boolean semantic = routes.semantic();
             // SHOW and SET always publish two pairs. The third is ALTER, a Native read or the no-capacity failure.
-            int expected = 6;
+            int expected = LiveMetaQueryHost.PAIMON_CREATE ? 12 : 6;
             int total = routes.write().enabled() ? 4 + 2 * routes.write().journalPairs()
                     : routes.quality() ? (LiveMetaQueryHost.LANCE_QUALITY ? 18 : process == null ? 22 : scheduled ? 22 : 24) : semantic ? 16 : expected;
             assertEquals(total, original.size());
@@ -313,7 +325,10 @@ public final class LiveQueryHostQualification extends ContainerTestBase {
                 bucket.removeExact(missing);
                 assertEquals(remaining, bucket.versions());
             });
-            if (semantic || routes.quality()) {
+            if (LiveMetaQueryHost.PAIMON_CREATE) {
+                org.assertj.core.api.Assertions.assertThat(bucket.versions())
+                        .containsAll(remaining).hasSize(remaining.size() + 4);
+            } else if (semantic || routes.quality()) {
                 org.assertj.core.api.Assertions.assertThat(bucket.versions())
                         .containsAll(remaining).hasSize(remaining.size() + (routes.write().enabled() ? 4 : routes.quality() ? 6 : 2));
             } else {

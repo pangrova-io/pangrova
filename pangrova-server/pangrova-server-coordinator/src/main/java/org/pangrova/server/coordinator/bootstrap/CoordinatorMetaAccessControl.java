@@ -37,6 +37,18 @@ final class CoordinatorMetaAccessControl implements AccessControl {
     }
 
     @Override
+    public void checkCanUseModel(UserIdentity user, String modelName) {
+        requireTarget(modelName);
+        catalogs.requireModel(user, modelName, false);
+    }
+
+    @Override
+    public void checkCanManageModel(UserIdentity user, String modelName) {
+        requireTarget(modelName);
+        catalogs.requireModel(user, modelName, true);
+    }
+
+    @Override
     public void checkCanAccessCatalog(UserIdentity user, String catalog) {
         requireTarget(catalog);
         require(catalogs.authorized(user, new Check(Privilege.SELECT, catalog, null, null)), "catalog SELECT");

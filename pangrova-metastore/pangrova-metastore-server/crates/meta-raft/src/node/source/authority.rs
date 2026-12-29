@@ -181,6 +181,24 @@ impl RunningGroup {
         )
         .await
     }
+    pub async fn read_embedding_models(
+        &self,
+        route: meta_protocol::command::MetaScopeRoute,
+        query: meta_protocol::source::embedding::Query,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<crate::replica::source::embedding::SelectedEmbeddingDirectory, ReadFailure> {
+        crate::replica::source::embedding::read_embedding_models(
+            &self.raft,
+            route,
+            query,
+            certificate,
+            deadline,
+            clock,
+        )
+        .await
+    }
     pub async fn read_security_audit(
         &self,
         route: meta_protocol::command::MetaScopeRoute,

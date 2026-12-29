@@ -3,6 +3,7 @@ package org.pangrova.metastore.client;
 import org.junit.jupiter.api.Test;
 import org.pangrova.metastore.client.SourceCatalogAclView.Catalog;
 import org.pangrova.metastore.client.SourceCatalogAclView.Grant;
+import org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl;
 import org.pangrova.metastore.client.SourceCatalogAclView.Observation;
 import org.pangrova.metastore.client.SourceCatalogAclView.Privilege;
 import org.pangrova.metastore.client.SourceCatalogAclView.RoleGrants;
@@ -36,6 +37,36 @@ final class SourceCatalogAclViewTest {
         return new Observation("tenant-a", "alice", 2, 9, AT, AT.plusSeconds(4), true,
                 allowedCatalogs, allowedSchemas, "member", List.of("reader"),
                 new MetadataGrants(List.of(new RoleGrants("reader", grants))), catalogs, false, false);
+    }
+
+    @Test
+    void managedPaimonOnlyAcceptsSchemaWideCreateInTheServingTenant() {
+        var active = new Catalog("lake", "inc", 1, "aa".repeat(32), "paimon", "CONNECTOR", "ACTIVE",
+                "SERVING", List.of("tenant-a"));
+        var grants = List.of(grant(1, "ALL", "CATALOG", "lake", null, null, null));
+        var allowed = observation(List.of(), List.of("raw"), grants, List.of(active));
+        for (var action : ManagedDdl.values()) {
+            assertEquals(action == ManagedDdl.CREATE_TABLE, allowed.canManage(action, "lake", "raw"));
+        }
+        assertFalse(allowed.canManage(ManagedDdl.CREATE_TABLE, "lake", "other"));
+        var create = List.of(grant(1, "CREATE_TABLE", "SCHEMA", "lake", "raw", null, null));
+        assertTrue(observation(List.of(), List.of(), create, List.of(active))
+                .canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
+        assertFalse(observation(List.of(), List.of(), List.of(), List.of(active))
+                .canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
+        var named = List.of(grant(1, "CREATE_TABLE", "TABLE", "lake", "raw", "orders", null));
+        assertFalse(observation(List.of(), List.of(), named, List.of(active))
+                .canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
+        for (var rejected : List.of(
+                new Catalog("lake", "inc", 1, "aa".repeat(32), "paimon", "CONNECTOR", "ACTIVE",
+                        "SERVING", List.of("tenant-b")),
+                new Catalog("lake", "inc", 1, "aa".repeat(32), "paimon", "CONNECTOR", "ACTIVE",
+                        "PRIVATE_RETAINED_METADATA", List.of()),
+                new Catalog("lake", "inc", 1, "aa".repeat(32), "paimon", "CONNECTOR", "SUSPENDED",
+                        "SERVING", List.of()), catalog("lake", List.of()))) {
+            assertFalse(observation(List.of(), List.of(), grants, List.of(rejected))
+                    .canManage(ManagedDdl.CREATE_TABLE, "lake", "raw"));
+        }
     }
 
     @Test

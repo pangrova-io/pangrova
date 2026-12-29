@@ -65,6 +65,16 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         return read(user, Optional.empty());
     }
 
+    void requireModel(UserIdentity user, String name, boolean manage) {
+        CoordinatorMetaRuntime runtime = selected.get();
+        if (runtime == null) throw new CatalogBackendException("Meta model authority is not initialized");
+        try {
+            new MetaEmbeddingRegistry(runtime).authorize(name, user, manage);
+        } catch (org.pangrova.ai.control.exception.EmbeddingRegistryAccessDeniedException denied) {
+            throw new AccessDeniedException("Model access requires an explicit MODEL grant");
+        }
+    }
+
     boolean authorized(UserIdentity user, SourceCatalogAclView.Check check) {
         return read(user, Optional.of(check)).evaluate(SourceCatalogAclView.Observation::authorized);
     }

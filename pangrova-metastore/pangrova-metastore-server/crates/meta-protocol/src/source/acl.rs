@@ -1037,6 +1037,23 @@ impl CurrentAcl<'_> {
         }
         Ok(())
     }
+    /// Only MODEL grants can cover a model, independently of a namespace
+    /// with the same spelling. Call once after validating the complete roster.
+    pub fn covers_model(&self, name: &str, manage: bool) -> bool {
+        let required = if manage {
+            "MANAGE_MODEL"
+        } else {
+            "USAGE_MODEL"
+        };
+        self.role_grants.iter().flat_map(|r| &r.grants).any(|g| {
+            g.implies(required)
+                && g.object_type == "MODEL"
+                && g.catalog.as_deref().is_some_and(|p| p == "*" || p == name)
+                && g.schema.is_none()
+                && g.table.is_none()
+                && g.column.is_none()
+        })
+    }
     /// Scoped catalog/schema/table DDL or read privilege using the original
     /// privilege hierarchy, tenant allowlists and wildcard scope coverage.
     pub fn require_scope_privilege(

@@ -7,6 +7,7 @@ mod bootstrap;
 mod catalog;
 mod codec;
 mod command;
+mod embedding;
 mod file;
 mod iceberg_input;
 mod materialization;
@@ -113,6 +114,13 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
     ) -> Result<Response<wire::ReadSourceCatalogAclResponse>, Status> {
         let (certificate, _permit) = self.admit(&request)?;
         acl::read(self, certificate, request.into_inner()).await
+    }
+    async fn read_embedding_models(
+        &self,
+        request: Request<wire::ReadEmbeddingModelsRequest>,
+    ) -> Result<Response<wire::ReadEmbeddingModelsResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        embedding::read(self, certificate, request.into_inner()).await
     }
     async fn read_security_audit(
         &self,

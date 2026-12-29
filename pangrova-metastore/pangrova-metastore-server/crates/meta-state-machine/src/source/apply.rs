@@ -7,9 +7,11 @@ use meta_protocol::storage::PersistedLogId;
 
 mod catalog_mutation;
 pub(super) mod cdc;
+pub(super) mod embedding;
 mod file_registry;
 mod lineage;
 mod managed;
+pub(super) mod paimon;
 pub(super) mod privilege;
 mod quality;
 mod quality_result;
@@ -144,8 +146,10 @@ impl Transition<'_> {
             SourceIntent::SecurityAudit(i) => self.security_audit(selected, i),
             SourceIntent::LineageDelivery(i) => self.lineage_delivery(selected, i),
             SourceIntent::QualityResult(i) => self.quality_result(selected, i),
+            SourceIntent::Embedding(i) => self.embedding(selected, i),
             SourceIntent::Cdc(i) => self.cdc(selected, i),
             SourceIntent::Privilege(i) => self.privilege(selected, i),
+            SourceIntent::PaimonCreate(i) => self.paimon_create(selected, i),
             SourceIntent::TenantMembership(i) => self.tenant_membership(selected, i),
             SourceIntent::Quality(i) => self.quality_mutation(selected, i),
             SourceIntent::Semantic(i) => self.semantic_mutation(selected, i),

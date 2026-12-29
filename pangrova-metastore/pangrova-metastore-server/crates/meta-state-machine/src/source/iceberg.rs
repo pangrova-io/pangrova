@@ -710,8 +710,8 @@ pub(crate) fn read(
     if descriptor.name != catalog {
         return Ok(None);
     }
-    let lance = descriptor.provider == "lance";
-    if !lance && !serving(&descriptor, tenant) {
+    let implicit_schemas = matches!(descriptor.provider.as_str(), "lance" | "paimon");
+    if !implicit_schemas && !serving(&descriptor, tenant) {
         return Ok(None);
     }
     let Some(acl) = load_acl(&mut selected, tenant, principal)? else {
@@ -764,12 +764,12 @@ pub(crate) fn read(
             names: Vec::new(),
         });
     }
-    if lance {
+    if implicit_schemas {
         // Only the names-only SQL projection is common across formats.
         let Some(names) = read.visible_names.as_mut() else {
             return Ok(None);
         };
-        if !super::table::lance::visible_names(
+        if !super::table::names::visible_names(
             &mut selected,
             &descriptor,
             tenant,

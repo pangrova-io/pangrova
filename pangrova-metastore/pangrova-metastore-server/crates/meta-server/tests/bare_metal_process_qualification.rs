@@ -2194,6 +2194,12 @@ async fn production_listener_mounts_every_meta_rpc_handler() {
             .await,
     );
     expect_mounted(
+        "SourceAuthorityService/ReadEmbeddingModels",
+        source
+            .read_embedding_models(wire::ReadEmbeddingModelsRequest::default())
+            .await,
+    );
+    expect_mounted(
         "SourceAuthorityService/ReadSecurityAudit",
         source
             .read_security_audit(wire::ReadSecurityAuditRequest::default())

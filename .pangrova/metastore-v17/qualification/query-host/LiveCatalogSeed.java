@@ -40,7 +40,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Publish a first revision with the real SDK before a separately enrolled SQL process alters it. */
 record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQualityTable> warehouse,
-        Optional<Schedule> schedule, boolean columnTags, QualityWrite write) implements LiveQueryHostScenario.CatalogSeed {
+        Optional<Schedule> schedule, boolean columnTags, QualityWrite write,
+        Optional<VersionedTestBucket> paimon) implements LiveQueryHostScenario.CatalogSeed {
     private static final long ORDERS_HEAD = 2;
     private static final String QUERY = "catalog-create";
     private static final Duration LIMIT = Duration.ofSeconds(10);
@@ -90,6 +91,21 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
     }
 
     private CatalogDescriptor descriptor(long revision) {
+        if (paimon.isPresent()) {
+            var location = paimon.orElseThrow().location();
+            var profile = location.profile();
+            var properties = Map.of("type", "meta", "metastore", "pangrova",
+                    "warehouse", "s3://" + profile.bucket() + "/" + location.baseKey(),
+                    "native.storage.s3.endpoint", profile.endpoint(),
+                    "native.storage.s3.region", profile.region(),
+                    "native.storage.s3.tls-enabled", "false",
+                    "native.storage.s3.path-style-access", profile.options().get("path-style-access"),
+                    "native.storage.s3.access-key", "${ENV:PANGROVA_QUALITY_ACCESS}",
+                    "native.storage.s3.secret-key", "${ENV:PANGROVA_QUALITY_SECRET}");
+            return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                    properties, "original", Set.of("tenant-a"), "paimon-inc", revision, CatalogDeploymentUse.SERVING,
+                    new org.pangrova.connector.paimon.PaimonConnectorFactory().storageContract());
+        }
         if (warehouse.isPresent()) {
             return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                     warehouse.orElseThrow().catalogProperties(), "original",
@@ -134,8 +150,8 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         var projection = new CatalogProjection(original.name(), original.provider(), original.incarnationId(),
                 CatalogCellVerifier.CatalogType.CONNECTOR, CatalogCellVerifier.CatalogState.ACTIVE,
                 CatalogCellVerifier.CatalogUse.SERVING, 1, List.of("tenant-a"), storage,
-                warehouse.map(ignored -> new CatalogCellVerifier.NativeFormatOwner(true,
-                        com.google.protobuf.ByteString.copyFromUtf8("managed-iceberg"))));
+                storage.map(ignored -> new CatalogCellVerifier.NativeFormatOwner(true,
+                        com.google.protobuf.ByteString.copyFromUtf8("managed-" + original.provider()))));
         var fingerprint = CatalogDeploymentFingerprint.checksum(original.sourceDeclaration()).getDigest();
         try (var access = bucket.newProvider()) {
             var accessor = access.accessor(location.profile());
@@ -145,7 +161,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             var draft = new DraftIntent(QUERY, "tenant-a", "lake-owner", owner, Optional.empty(),
                     new CatalogDraft(projection, target, HEX.formatHex(fingerprint.toByteArray())));
             var subject = LiveCatalogChange.attest(issuer.sourceIssuerAuthority(source), draft,
-                    warehouse.isPresent() ? createStatement(original)
+                    warehouse.isPresent() || paimon.isPresent() ? createStatement(original)
                             : "CREATE CATALOG lake WITH (connector = 'lance', warehouse = 's3://bucket/lake')",
                     end, workflow);
             var writer = new LiveCatalogChange.Writer(coordinator.sourceCatalogAuthority(source),

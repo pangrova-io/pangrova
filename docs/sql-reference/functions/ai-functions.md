@@ -650,9 +650,8 @@ Embedding models must be registered before use with `AI_EMBED` or auto-embedding
 
 ### CREATE EMBEDDING MODEL
 
-Set `embedding.enabled: true` on the Coordinator and keep
-`metadata.enabled: true` with a PostgreSQL metadata store. The catalog is
-disabled by default. Configure the matching deployment on each eligible
+Set `embedding.enabled: true` on an authenticated MetaServer QUERY
+Coordinator with tenant isolation. The registry is disabled by default. Configure the matching deployment on each eligible
 Worker before creating the model. For asynchronous generated columns,
 set `indexing.enabled: true`, `indexing.commit-listener.enabled: true`
 and `indexing.base-path` on the Coordinator. Use a maintenance-capable
@@ -669,7 +668,7 @@ CREATE EMBEDDING MODEL model_name (
     endpoint = 'endpoint_url',
     dimension = dimension_value
     [, authentication = 'bearer' | 'none']
-    [, api_key_secret = 'secret_ref']
+    [, api_key_secret = 'env://MODEL_TOKEN']
     [, max_batch_size = batch_size]
     [, max_requests_per_second = rate_limit]
     [, query_prefix = 'prefix']
@@ -687,7 +686,7 @@ CREATE EMBEDDING MODEL model_name (
 | `endpoint` | VARCHAR | Yes | HTTPS URL; anonymous HTTP is allowed only for a loopback endpoint |
 | `dimension` | INTEGER | Yes | Output vector dimensionality |
 | `authentication` | VARCHAR | No | `bearer` (default) or explicit `none` |
-| `api_key_secret` | VARCHAR | For bearer | Nonblank opaque secret reference; prohibited with `authentication = 'none'` |
+| `api_key_secret` | VARCHAR | For bearer | Opaque `scheme://key` secret reference, prohibited with `authentication = 'none'` |
 | `max_batch_size` | INTEGER | No | Maximum batch size for embedding requests |
 | `max_requests_per_second` | INTEGER | No | Rate limit (requests per second) |
 | `query_prefix` | VARCHAR | No | Prefix prepended to query text |
@@ -707,8 +706,8 @@ CREATE EMBEDDING MODEL bge_m3 (
 ```
 
 **Notes:**
-- Requires ADMIN privilege
-- Model names must be unique across the catalog
+- Requires `MANAGE_MODEL` on the named model
+- Model names must be unique within the active tenant
 - Credentials are stored as opaque secret references (never plaintext)
 - Bearer-authenticated endpoints must use HTTPS; explicit unauthenticated HTTP is limited to literal loopback hosts.
 
@@ -717,7 +716,7 @@ CREATE EMBEDDING MODEL bge_m3 (
 ### ALTER EMBEDDING MODEL
 
 **Availability:** Available through the Coordinator metadata statement path.
-Requires ADMIN privilege.
+Requires `MANAGE_MODEL` on the named model.
 
 **Synopsis:**
 
@@ -775,7 +774,7 @@ DROP EMBEDDING MODEL bge_m3 CASCADE;
 **Notes:**
 - Both forms fail with `AI-0007` and retain the model record until a durable
   dependency authority and safe connector metadata mutation are implemented
-- Requires ADMIN privilege
+- Requires `MANAGE_MODEL` on the named model
 
 ---
 
@@ -787,7 +786,10 @@ DROP EMBEDDING MODEL bge_m3 CASCADE;
 SHOW EMBEDDING MODELS;
 ```
 
-**Description:** Lists all registered embedding models visible to the current user.
+**Description:** Lists models in the current tenant for which the caller holds
+`USAGE_MODEL`, ordered by name. The directory reads at most 64 models
+in one snapshot. If the directory exceeds this bound or the read budget,
+the command fails without returning a partial list.
 
 **Example:**
 

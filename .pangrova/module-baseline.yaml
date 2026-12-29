@@ -4330,7 +4330,7 @@ artifacts:
       pangrova-materialization-strategies-builtin: runtime
       pangrova-metadata-api: compile
       pangrova-metadata-catalog: compile
-      pangrova-metastore-ai-postgresql: compile
+      pangrova-metastore-ai-postgresql: test
       pangrova-metastore-catalog-postgresql: compile
       pangrova-metastore-client: compile
       pangrova-metastore-coordination-api: compile
@@ -4393,6 +4393,7 @@ artifacts:
       pangrova-worker: test
     imports:
       main:
+        - pangrova-ai-api
         - pangrova-ai-control
         - pangrova-cache-api
         - pangrova-common
@@ -4416,7 +4417,6 @@ artifacts:
         - pangrova-materialization-lifecycle
         - pangrova-metadata-api
         - pangrova-metadata-catalog
-        - pangrova-metastore-ai-postgresql
         - pangrova-metastore-catalog-postgresql
         - pangrova-metastore-client
         - pangrova-metastore-coordination-api

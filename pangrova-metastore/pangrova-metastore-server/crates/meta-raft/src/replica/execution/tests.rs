@@ -45,7 +45,9 @@ use meta_storage::{BatchLimits, Family, GroupDb, GroupDirectory};
 use openraft::storage::RaftStateMachine;
 use std::{fs, path::PathBuf, sync::Arc};
 mod ddl;
+mod embedding;
 mod maintenance;
+mod paimon;
 mod parent;
 mod privilege;
 mod quality;
@@ -511,7 +513,9 @@ pub(in crate::replica) enum SourceFixture {
     Standard,
     Semantic,
     Rules(bool),
+    Paimon,
     Privilege,
+    Embedding,
     TenantAdmin,
     IncompletePage,
     FullQuota,
@@ -544,6 +548,12 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
         // evidence. Every current pending signature is freshly verified here.
         let (_, mut policy) = SourceScopePolicy::decode(&hex(source_vectors::POLICY)).unwrap();
         let mut page = SourceBootstrapImportPage::decode(&hex(source_vectors::PAGE)).unwrap();
+        if matches!(source, SourceFixture::Paimon) {
+            paimon::configure(&mut policy, &mut page);
+        }
+        if matches!(source, SourceFixture::Embedding) {
+            embedding::configure(&mut policy, &mut page);
+        }
         if matches!(source, SourceFixture::Privilege) {
             privilege::configure(&mut policy, &mut page);
         }
@@ -621,6 +631,8 @@ pub(in crate::replica) fn qualify_execution_domain_fixture<'a, 'b: 'a>(
             | SourceFixture::TenantLimits(_) => {}
             SourceFixture::FullQuota
             | SourceFixture::Semantic
+            | SourceFixture::Paimon
+            | SourceFixture::Embedding
             | SourceFixture::Privilege
             | SourceFixture::TenantAdmin
             | SourceFixture::Rules(_) => source_spec.receipt_budget.max_count = 160,
@@ -2341,7 +2353,9 @@ enum JournalScenario {
     Maintenance,
     Semantic,
     Rules(rules::Case),
+    Paimon,
     Privilege(bool),
+    Embedding,
     SecurityAudit,
     TenantAdmin,
     SharedReceiptReserve,
@@ -2639,6 +2653,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             JournalScenario::Quality(_)
             | JournalScenario::Parent
             | JournalScenario::Rules(_)
+            | JournalScenario::Paimon
             | JournalScenario::Privilege(_)
             | JournalScenario::TenantAdmin
             | JournalScenario::Semantic
@@ -2647,6 +2662,10 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         },
         if let JournalScenario::Rules(named) = scenario {
             SourceFixture::Rules(matches!(named, rules::Case::Named))
+        } else if matches!(scenario, JournalScenario::Paimon) {
+            SourceFixture::Paimon
+        } else if matches!(scenario, JournalScenario::Embedding) {
+            SourceFixture::Embedding
         } else if matches!(scenario, JournalScenario::Privilege(_)) {
             SourceFixture::Privilege
         } else if matches!(scenario, JournalScenario::TenantAdmin) {
@@ -2699,6 +2718,18 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         &state::route_key(g, SECURITY_SOURCE_PUBLICATION_SCOPE).unwrap(),
     ))
     .unwrap();
+    if matches!(scenario, JournalScenario::Embedding) {
+        Box::pin(embedding::exercise(
+            &db,
+            &mut sm,
+            &mut f,
+            &source,
+            member,
+            apply_limits,
+        ))
+        .await;
+        return;
+    }
     if matches!(scenario, JournalScenario::SecurityAudit) {
         Box::pin(security_audit::exercise(
             &db,
@@ -2838,6 +2869,8 @@ async fn run_original_query_journal(scenario: JournalScenario) {
     };
     let query = if matches!(scenario, JournalScenario::Parent) {
         "actual-quality-parent"
+    } else if matches!(scenario, JournalScenario::Paimon) {
+        "actual-paimon"
     } else if matches!(scenario, JournalScenario::Privilege(_)) {
         "actual-privilege"
     } else if matches!(scenario, JournalScenario::TenantAdmin) {
@@ -2958,6 +2991,7 @@ async fn run_original_query_journal(scenario: JournalScenario) {
             || matches!(
                 scenario,
                 JournalScenario::Rules(_)
+                    | JournalScenario::Paimon
                     | JournalScenario::Privilege(_)
                     | JournalScenario::TenantAdmin
                     | JournalScenario::Parent
@@ -3323,6 +3357,19 @@ async fn run_original_query_journal(scenario: JournalScenario) {
         .unwrap();
         assert_eq!(sm.applied_state().await.unwrap(), selected);
         parent::recover(&db, &mut sm, &mut f, standby.unwrap(), proof).await;
+        return;
+    }
+    if matches!(scenario, JournalScenario::Paimon) {
+        let foreground = ddl::Foreground {
+            db: &db,
+            route: &source,
+            issuer: &issuer,
+            journal_actor: actor,
+        };
+        Box::pin(paimon::exercise(
+            &mut sm, &mut f, foreground, owner, admission,
+        ))
+        .await;
         return;
     }
     if let JournalScenario::Privilege(profile) = scenario {

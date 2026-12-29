@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Native Lance schemas are implicit. Enumerate only the selected tenant and
-//! deployment, using the same current heads that resolve individual names.
+//! Implicit schemas use the same name bindings that resolve individual tables.
+//! Only declaration names are visible here, never a Paimon SDK snapshot.
 use super::super::{err, Selected};
 use meta_protocol::{
-    managed::iceberg::{VisibleNames, MAX_LIST_RECORDS},
+    managed::{
+        format::{ManagedFormat, ManagedNativeAuthority},
+        iceberg::{VisibleNames, MAX_LIST_RECORDS},
+    },
     source::{
         acl::ScopePrivileges,
         catalog::{CatalogDescriptor, CatalogState, CatalogType, DeploymentUse},
+        paimon::PaimonCell,
         publication::{source_head_prefix, SourceCell},
     },
 };
@@ -25,13 +29,18 @@ pub(in crate::source) fn visible_names(
             .is_ok()
     };
     if catalog.catalog_type != CatalogType::Connector
-        || catalog.provider != "lance"
+        || !matches!(catalog.provider.as_str(), "lance" | "paimon")
+        || catalog.provider == "paimon"
+            && !matches!(
+                catalog.native_format_owner,
+                Some(ManagedNativeAuthority::InternalMetaManaged { .. })
+            )
         || catalog.state != CatalogState::Active
         || catalog.deployment_use != DeploymentUse::Serving
         || catalog
             .storage
             .as_ref()
-            .is_none_or(|contract| contract.provider != "lance")
+            .is_none_or(|contract| contract.provider != catalog.provider)
         || !catalog.allowed_tenants.is_empty()
             && !catalog.allowed_tenants.iter().any(|name| name == tenant)
         || schema == Some(VisibleNames::RESERVED)
@@ -58,27 +67,37 @@ pub(in crate::source) fn visible_names(
     let mut ids = BTreeSet::new();
     let complete = selected.table_range::<SourceCell>(&prefix, MAX_LIST_RECORDS, |_, page| {
         for (_, cell) in page.rows {
-            let SourceCell::Head(head) = cell else {
-                return Err(err("unexpected native head in Lance namespace"));
+            let (name, uuid) = match (catalog.provider.as_str(), &cell) {
+                ("lance", SourceCell::Head(head)) => {
+                    let source = &head.source;
+                    catalog
+                        .require_lance_source(
+                            &source.table,
+                            &source.deployment_incarnation,
+                            source.deployment_revision,
+                            &source.dataset_uri,
+                        )
+                        .map_err(err)?;
+                    (&source.table, source.table_uuid().map_err(err)?)
+                }
+                ("paimon", SourceCell::Paimon(value)) => {
+                    let PaimonCell::Declaration(declaration) = value.as_ref() else {
+                        return Err(err("unexpected Paimon name binding"));
+                    };
+                    declaration
+                        .identity()
+                        .require_catalog_projection(ManagedFormat::Paimon, catalog)
+                        .map_err(err)?;
+                    (&declaration.table, declaration.uuid)
+                }
+                _ => return Err(err("unexpected declaration in catalog namespace")),
             };
-            let source = &head.source;
-            let name = &source.table;
             if name.tenant != tenant
-                || name.catalog != catalog.name
-                || source.deployment_incarnation != catalog.incarnation
                 || schema.is_some_and(|expected| expected != name.schema)
-                || !ids.insert(source.table_uuid().map_err(err)?)
+                || !ids.insert(uuid)
             {
-                return Err(err("misbound Lance source or duplicate stable identity"));
+                return Err(err("misbound table name or duplicate stable identity"));
             }
-            catalog
-                .require_lance_source(
-                    name,
-                    &catalog.incarnation,
-                    source.deployment_revision,
-                    &source.dataset_uri,
-                )
-                .map_err(err)?;
             if name.schema == VisibleNames::RESERVED
                 || VisibleNames::reserved_table(&name.table)
                 || !permitted(Some(&name.schema), "SELECT")
@@ -94,7 +113,7 @@ pub(in crate::source) fn visible_names(
         Ok(())
     })?;
     if !complete {
-        return Err(err("incomplete Lance namespace projection"));
+        return Err(err("incomplete namespace projection"));
     }
     if schema.is_some() && names.is_empty() {
         // A missing implicit namespace and an inaccessible one are indistinguishable.

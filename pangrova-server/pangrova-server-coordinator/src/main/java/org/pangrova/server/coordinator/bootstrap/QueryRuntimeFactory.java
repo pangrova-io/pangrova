@@ -67,17 +67,6 @@ final class QueryRuntimeFactory {
         return meta.store();
     }
 
-    org.pangrova.ai.control.embedding.EmbeddingModelRegistry createEmbeddingModelRegistry() {
-        if (!dependencies.config().embeddingEnabled()) return null;
-        if (dependencies.metadataDataSource() == null) {
-            throw new IllegalStateException("embedding model catalog requires the durable metadata DataSource");
-        }
-        var registry = new org.pangrova.persistence.ai.postgresql.embedding.JdbcEmbeddingModelRegistry(
-                dependencies.metadataDataSource());
-        registry.validateSchema();
-        return registry;
-    }
-
     AuditEventEmitter createAuditEmitter(QueryableAuditEventWriter store) {
         return new AuditEventEmitter(AuditWriterFactory.create(store));
     }

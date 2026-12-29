@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap.catalog;
 
+import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
@@ -118,7 +119,7 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
 
     /** Accept only deployments whose authoritative names can be read in one Meta view. */
     public static boolean supportsNameListing(CatalogDescriptor descriptor) {
-        if (managedIceberg(descriptor)) return true;
+        if (managedIceberg(descriptor) || managedPaimon(descriptor)) return true;
         var storage = descriptor.storageContract();
         return "lance".equals(descriptor.provider()) && descriptor.type() == CatalogType.CONNECTOR
                 && descriptor.state() == CatalogState.ACTIVE
@@ -128,11 +129,36 @@ public final class MetaCatalogDeploymentProjection implements CatalogDeploymentR
 
     /** Only an active internal Meta Iceberg deployment may use the managed authority. */
     public static boolean managedIceberg(CatalogDescriptor descriptor) {
-        return "iceberg".equals(descriptor.provider()) && descriptor.type() == CatalogType.CONNECTOR
+        return managedConnector(descriptor, "iceberg");
+    }
+
+    /** Private retained deployments and externally managed Paimon catalogs cannot serve SQL. */
+    public static boolean managedPaimon(CatalogDescriptor descriptor) {
+        return managedConnector(descriptor, "paimon");
+    }
+
+    private static boolean managedConnector(CatalogDescriptor descriptor, String provider) {
+        return provider.equals(descriptor.provider()) && descriptor.type() == CatalogType.CONNECTOR
                 && descriptor.state() == CatalogState.ACTIVE
                 && descriptor.deploymentUse() == CatalogDeploymentUse.SERVING
                 && descriptor.revision() > 0
                 && CatalogDescriptorMaterializer.selectsMetaCatalogType(descriptor.properties());
+    }
+
+    /** Resolve only the acknowledged owner of this exact deployment, never an archived namespace. */
+    public ByteString requirePaimonNamespace(CatalogDescriptor descriptor) {
+        var installed = current.get();
+        var entry = installed.entries().get(descriptor.name());
+        if (!installed.installed() || entry == null || !entry.descriptor().equals(descriptor)
+                || !managedPaimon(descriptor) || entry.nativeOwner().isEmpty()
+                || !entry.nativeOwner().get().internalMetaManaged()) {
+            throw new CatalogBackendException("Managed Paimon deployment unavailable");
+        }
+        var namespace = entry.nativeOwner().get().namespaceId();
+        if (current.get() != installed) {
+            throw new CatalogBackendException("Meta catalog baseline changed during Paimon resolution");
+        }
+        return namespace;
     }
 
     /** Validate the entire authorized listing against a single acknowledged roster, never the archive. */

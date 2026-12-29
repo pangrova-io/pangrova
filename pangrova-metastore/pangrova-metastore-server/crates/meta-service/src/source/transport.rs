@@ -24,6 +24,8 @@ const RESOLVE_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ResolveSourceAuthority";
 const SELF_ACTOR_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadCurrentSourceActor";
+const EMBEDDING_READ_PATH: &str =
+    "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadEmbeddingModels";
 const SECURITY_AUDIT_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSecurityAudit";
 const FILE_REGISTRY_READ_PATH: &str =
@@ -143,7 +145,7 @@ where
     fn call(&mut self, req: http::Request<B>) -> Self::Future {
         let service = match req.uri().path() {
             MUTATE_PATH | RESOLVE_PATH => &mut self.receipt,
-            SECURITY_AUDIT_READ_PATH => &mut self.security_audit,
+            EMBEDDING_READ_PATH | SECURITY_AUDIT_READ_PATH => &mut self.security_audit,
             FILE_REGISTRY_READ_PATH => &mut self.file_registry,
             SELF_ACTOR_PATH | SQL_SESSION_READ_PATH | QUALITY_RESULT_PATH => &mut self.ordinary,
             CATALOG_ACL_READ_PATH => &mut self.catalog_acl,

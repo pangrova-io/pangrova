@@ -614,11 +614,13 @@ pub enum SourceCell {
     IcebergUuid(Box<crate::managed::iceberg::IcebergIdentity>),
     IcebergRoot(Box<crate::managed::iceberg::IcebergIdentity>),
     NativeNameCustody(Box<crate::managed::names::NativeNameCustody>),
+    Embedding(Box<crate::source::embedding::Model>),
     Cdc(Box<crate::source::cdc::Lease>),
     FileSpace(Box<crate::source::file::FileSpaceState>),
     FileSpaceName(Box<crate::source::file::FileSpaceNameIndex>),
     StorageProfile(Box<crate::source::file::StorageProfileState>),
     SnapshotRegistration(Box<crate::source::file::declaration::SnapshotRegistration>),
+    Paimon(Box<crate::source::paimon::PaimonCell>),
     SecurityAudit(Box<crate::source::security_audit::AuditCell>),
     StorageProfileCurrent(Box<crate::source::file::StorageProfileCurrentIndex>),
 }
@@ -650,6 +652,7 @@ impl SourceCell {
             | Self::ManagedIcebergNamespace(_)
             | Self::IcebergUuid(_)
             | Self::IcebergRoot(_)
+            | Self::Paimon(_)
             | Self::ManagedIcebergTable(_) => crate::managed::format::MANAGED_SOURCE_FEATURES,
             _ => FEATURE_SOURCE_PUBLICATION,
         }
@@ -757,6 +760,10 @@ impl SourceCell {
                 p.push(21);
                 v.append(&mut p)?;
             }
+            Self::Embedding(v) => {
+                p.push(35);
+                v.append(&mut p)?;
+            }
             Self::Cdc(v) => {
                 p.push(28);
                 v.append(&mut p)?;
@@ -775,6 +782,10 @@ impl SourceCell {
             }
             Self::SnapshotRegistration(v) => {
                 p.push(30);
+                v.append(&mut p)?;
+            }
+            Self::Paimon(v) => {
+                p.push(32);
                 v.append(&mut p)?;
             }
             Self::SecurityAudit(v) => {
@@ -855,6 +866,7 @@ impl SourceCell {
             21 => Self::NativeNameCustody(read_large_native_owner(&mut r, |r| {
                 crate::managed::names::NativeNameCustody::read(r)
             })?),
+            35 => Self::Embedding(Box::new(crate::source::embedding::Model::read(&mut r)?)),
             28 => Self::Cdc(Box::new(crate::source::cdc::Lease::read(&mut r)?)),
             22 => Self::FileSpace(Box::new(crate::source::file::FileSpaceState::read(&mut r)?)),
             23 => Self::FileSpaceName(Box::new(crate::source::file::FileSpaceNameIndex::read(
@@ -869,6 +881,7 @@ impl SourceCell {
             29 => Self::SecurityAudit(Box::new(crate::source::security_audit::AuditCell::read(
                 &mut r,
             )?)),
+            32 => Self::Paimon(Box::new(crate::source::paimon::PaimonCell::read(&mut r)?)),
             25 => Self::StorageProfileCurrent(Box::new(
                 crate::source::file::StorageProfileCurrentIndex::read(&mut r)?,
             )),
@@ -1109,6 +1122,7 @@ impl SourceCell {
                 original_task_partition_key(generation, &v.execution, v.stage, v.partition)
             }
             Self::TaskFrame(v) => original_task_frame_key(generation, &v.owner.execution, &v.role),
+            Self::Embedding(v) => v.key(generation),
             Self::Cdc(v) => crate::source::cdc::key(generation, &v.owner.stream_id),
             Self::FileSpace(v) => crate::source::file::file_space_key(generation, &v.id),
             Self::FileSpaceName(v) => crate::source::file::file_space_name_key(
@@ -1120,6 +1134,7 @@ impl SourceCell {
             ),
             Self::SnapshotRegistration(v) => v.key(generation),
             Self::SecurityAudit(v) => v.key(generation),
+            Self::Paimon(v) => v.key(generation),
             Self::StorageProfile(v) => crate::source::file::storage_profile_key(
                 generation,
                 &v.definition.name,
@@ -1364,7 +1379,9 @@ pub enum SourceIntent {
     QualityAudit(Box<crate::source::quality::QualityAuditIntent>),
     TenantMembership(Box<crate::source::tenant::MembershipIntent>),
     SecurityAudit(Box<crate::source::security_audit::AuditIntent>),
+    Embedding(Box<crate::source::embedding::Intent>),
     Cdc(Box<crate::source::cdc::Intent>),
+    PaimonCreate(Box<crate::source::paimon::CreateIntent>),
     Privilege(Box<crate::source::acl::privilege::PrivilegeIntent>),
     LineageDelivery(Box<crate::source::lineage::LineageIntent>),
     Semantic(Box<crate::source::semantic::SemanticIntent>),
@@ -1413,7 +1430,9 @@ impl SourceIntent {
             | Self::QualityAudit(_)
             | Self::TenantMembership(_)
             | Self::SecurityAudit(_)
+            | Self::Embedding(_)
             | Self::Cdc(_)
+            | Self::PaimonCreate(_)
             | Self::Privilege(_)
             | Self::LineageDelivery(_)
             | Self::Semantic(_)
@@ -1442,7 +1461,9 @@ impl SourceIntent {
             SourceIntent::QualityAudit(_) => 46,
             SourceIntent::TenantMembership(_) => 49,
             SourceIntent::SecurityAudit(_) => 52,
+            SourceIntent::Embedding(_) => 58,
             SourceIntent::Cdc(_) => 51,
+            SourceIntent::PaimonCreate(_) => 55,
             SourceIntent::Privilege(_) => 50,
             SourceIntent::LineageDelivery(_) => 48,
             SourceIntent::Semantic(_) => 43,
@@ -1506,7 +1527,9 @@ impl SourceIntent {
             SourceIntent::QualityAudit(i) => i.append(p)?,
             SourceIntent::TenantMembership(i) => i.append(p)?,
             SourceIntent::SecurityAudit(i) => i.append(p)?,
+            SourceIntent::Embedding(i) => i.append(p)?,
             SourceIntent::Cdc(i) => i.append(p)?,
+            SourceIntent::PaimonCreate(i) => i.append(p)?,
             SourceIntent::Privilege(i) => i.append(p)?,
             SourceIntent::LineageDelivery(i) => i.append(p)?,
             SourceIntent::Semantic(i) => i.append(p)?,
@@ -1547,7 +1570,11 @@ impl SourceIntent {
             52 => SourceIntent::SecurityAudit(Box::new(
                 crate::source::security_audit::AuditIntent::read(r)?,
             )),
+            58 => SourceIntent::Embedding(Box::new(crate::source::embedding::Intent::read(r)?)),
             51 => SourceIntent::Cdc(Box::new(crate::source::cdc::Intent::read(r)?)),
+            55 => {
+                SourceIntent::PaimonCreate(Box::new(crate::source::paimon::CreateIntent::read(r)?))
+            }
             50 => SourceIntent::Privilege(Box::new(
                 crate::source::acl::privilege::PrivilegeIntent::read(r)?,
             )),
@@ -1740,8 +1767,12 @@ impl SourceIntent {
             (Self::QualityAudit(i), SourceOutcome::QualityAudit(o)) => i.matches_outcome(o),
             (Self::TenantMembership(i), SourceOutcome::TenantMembership(o)) => i.matches_outcome(o),
             (Self::SecurityAudit(i), SourceOutcome::SecurityAudit(d)) => i.event.digest()? == *d,
+            (Self::Embedding(i), SourceOutcome::Embedding(d)) => i.model.digest()? == *d,
             (Self::Cdc(i), SourceOutcome::Cdc(o)) => {
                 i.owner.stream_id == o.stream_id && i.registration.is_some() == o.registered
+            }
+            (Self::PaimonCreate(i), SourceOutcome::PaimonCreate(d)) => {
+                i.declaration.commitment()? == *d
             }
             (Self::Privilege(i), SourceOutcome::Privilege(o)) => i.matches_outcome(o),
             (Self::LineageDelivery(i), SourceOutcome::LineageDelivery(o)) => i.matches_outcome(o),
@@ -1885,7 +1916,9 @@ impl SourceIntent {
             Self::QualityAudit(i) => i.transport_subject(),
             Self::TenantMembership(i) => i.transport_subject(),
             Self::SecurityAudit(i) => i.transport_subject(),
+            Self::Embedding(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::Cdc(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
+            Self::PaimonCreate(i) => i.transport_subject(),
             Self::Privilege(i) => i.transport_subject(),
             Self::LineageDelivery(i) => i.transport_subject(),
             Self::Semantic(i) => i.transport_subject(),
@@ -1993,6 +2026,7 @@ impl SourceAuthorityCommand {
         opaque(operation_id)?;
         let required_operation = match intent {
             SourceIntent::Semantic(i) => Some(i.operation_id()?),
+            SourceIntent::PaimonCreate(i) => Some(i.operation_id()?),
             SourceIntent::TenantMembership(i) => Some(i.operation_id()?),
             SourceIntent::Privilege(i) => Some(i.operation_id()?),
             SourceIntent::Quality(i) => Some(i.operation_id()?),
@@ -2213,7 +2247,9 @@ pub enum SourceOutcome {
     QualityAudit(crate::source::quality::QualityAuditOutcome),
     TenantMembership(crate::source::tenant::MembershipOutcome),
     SecurityAudit(Hash),
+    Embedding(Hash),
     Cdc(crate::source::cdc::Outcome),
+    PaimonCreate(Hash),
     Privilege(crate::source::acl::privilege::PrivilegeOutcome),
     LineageDelivery(crate::source::lineage::DeliveryOutcome),
     Semantic(crate::source::semantic::SemanticOutcome),
@@ -2248,6 +2284,7 @@ impl SourceAuthorityReceipt {
             SourceOutcome::ManagedFormat { .. }
                 | SourceOutcome::NativeProofPolicyQualified { .. }
                 | SourceOutcome::ManagedIcebergCatalog(_)
+                | SourceOutcome::PaimonCreate(_)
         ) {
             crate::managed::format::MANAGED_SOURCE_FEATURES
         } else {
@@ -2477,9 +2514,19 @@ impl SourceAuthorityReceipt {
                 crate::source::session::require_hash(&d)?;
                 p.extend(d);
             }
+            SourceOutcome::Embedding(d) => {
+                p.push(35);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
             SourceOutcome::Cdc(ref o) => {
                 p.push(28);
                 o.append(&mut p)?;
+            }
+            SourceOutcome::PaimonCreate(d) => {
+                p.push(32);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
             }
             SourceOutcome::Privilege(ref outcome) => {
                 p.push(27);
@@ -2748,7 +2795,9 @@ impl SourceAuthorityReceipt {
                 &mut r,
             )?),
             29 => SourceOutcome::SecurityAudit(hash(&mut r)?),
+            35 => SourceOutcome::Embedding(hash(&mut r)?),
             28 => SourceOutcome::Cdc(crate::source::cdc::Outcome::read(&mut r)?),
+            32 => SourceOutcome::PaimonCreate(hash(&mut r)?),
             27 => SourceOutcome::Privilege(crate::source::acl::privilege::PrivilegeOutcome::read(
                 &mut r,
             )?),
@@ -2871,7 +2920,7 @@ pub struct SourceRelativeRecord {
     pub value: SourceRelativeValue,
 }
 /// Primary state families scanned at activation and decoded during recovery.
-pub const SOURCE_TAGS: [u8; 17] = [
+pub const SOURCE_TAGS: [u8; 19] = [
     30,
     31,
     32,
@@ -2887,8 +2936,10 @@ pub const SOURCE_TAGS: [u8; 17] = [
     69,
     crate::source::file::FILE_REGISTRY_TAG,
     71,
+    crate::source::paimon::SCHEMA_TAG,
     crate::source::security_audit::AUDIT_TAG,
     crate::source::file::declaration::DECLARATION_TAG,
+    crate::source::embedding::TAG,
 ];
 
 pub fn validate_source_relative_record(
@@ -2916,6 +2967,8 @@ pub fn validate_source_relative_record(
             | crate::source::file::FILE_REGISTRY_TAG
             | crate::source::file::declaration::DECLARATION_TAG
             | 71
+            | crate::source::paimon::SCHEMA_TAG
+            | crate::source::embedding::TAG
             | crate::source::security_audit::AUDIT_TAG,
         ) => {
             let (r, v) = SourceCell::decode(raw)?;

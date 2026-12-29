@@ -450,7 +450,8 @@ public final class PaimonAuthoritativeCatalogFactory {
             var state = Objects.requireNonNull(context.stateMachine(), "live statement state");
             var actor = session.userIdentity();
             var owner = state.journalGrant();
-            if (!foregroundCreate(session) || !state.isOwnedBy(actor.principal()) || !state.hasJournalOwnership()
+            if (!PaimonCreateDeclaration.foregroundCreate(session) || !state.isOwnedBy(actor.principal())
+                    || !state.hasJournalOwnership()
                     || owner == null || !context.queryId().equals(session.queryId())
                     || !context.queryId().equals(owner.executionId())
                     || !session.tenantId().equals(state.getTenantId()) || !state.hasConnectorAuthority()
@@ -461,7 +462,7 @@ public final class PaimonAuthoritativeCatalogFactory {
             try (var operation = state.connectorAuthority().enterOperation()) {
                 String sql = state.getSql();
                 if (sql == null || !(createParser.parse(sql) instanceof CreateTableStatement statement)
-                        || !ordinaryCreate(statement)) {
+                        || !PaimonCreateDeclaration.ordinaryCreate(statement)) {
                     throw new IllegalArgumentException("Expected one explicit ordinary Paimon CREATE TABLE statement");
                 }
                 var target = SessionTableNames.resolveTableRef(statement.tableName().parts(), session);
@@ -479,7 +480,8 @@ public final class PaimonAuthoritativeCatalogFactory {
             var state = Objects.requireNonNull(context.stateMachine(), "live statement state");
             var owner = state.journalGrant();
             var actor = session.userIdentity();
-            if (!foregroundCreate(session) || !state.isOwnedBy(actor.principal()) || !state.hasJournalOwnership()
+            if (!PaimonCreateDeclaration.foregroundCreate(session) || !state.isOwnedBy(actor.principal())
+                    || !state.hasJournalOwnership()
                     || owner == null || !context.queryId().equals(session.queryId())
                     || !context.queryId().equals(owner.executionId())
                     || !session.tenantId().equals(state.getTenantId()) || !state.hasConnectorAuthority()
@@ -493,7 +495,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                 if (sql == null || !(createParser.parse(sql)
                         instanceof org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn add)
                         || add.tableName().parts().size() != 3 || add.defaultValue().isPresent()
-                        || add.embeddingSpec().isPresent() || !canonicalName(add.columnName())
+                        || add.embeddingSpec().isPresent() || !PaimonCreateDeclaration.canonicalName(add.columnName())
                         || !"BIGINT".equals(add.columnTypeAsString())) {
                     throw new IllegalArgumentException("Expected a fully qualified Paimon ADD COLUMN name BIGINT");
                 }
@@ -526,34 +528,12 @@ public final class PaimonAuthoritativeCatalogFactory {
             }
         }
 
-        private static boolean foregroundCreate(org.pangrova.query.api.session.QuerySession session) {
-            return session.userIdentity() != null && session.tenantId() != null && !session.tenantId().isBlank()
-                    && !session.internalMaterializationExecution() && session.stageImportWrite().isEmpty()
-                    && session.snapshotReadFence().isEmpty() && session.sourceSnapshots().isEmpty()
-                    && session.sourceIncrementalRanges().isEmpty() && session.queryAuthority().isPresent();
-        }
-
-        private static boolean ordinaryCreate(CreateTableStatement statement) {
-            return statement.tableName().parts().size() == 3 && !statement.ifNotExists()
-                    && statement.sortColumns().isEmpty()
-                    && (statement.primaryKeyColumns().isEmpty()
-                            ? !statement.properties().containsKey("primary-key")
-                            : new java.util.HashSet<>(statement.primaryKeyColumns()).size()
-                                    == statement.primaryKeyColumns().size()
-                                && (!statement.properties().containsKey("primary-key")
-                                    || String.join(",", statement.primaryKeyColumns()).equals(
-                                            statement.properties().get("primary-key"))))
-                    && !statement.useZOrder() && statement.comment().isEmpty()
-                    && statement.columns().stream().allMatch(column ->
-                            (column.nullable() || statement.primaryKeyColumns().contains(column.name()))
-                            && column.defaultValue().isEmpty() && column.embeddingSpec().isEmpty());
-        }
-
         private Created createAdmitted(ExecutionAnchor owner, UserIdentity actor, String tenant, String sql,
                 ConnectorTableMetadata definition) {
             var descriptor = current(deployment);
             var name = definition.table();
-            if (!canonicalName(name.schema()) || !canonicalName(name.table())) {
+            if (!PaimonCreateDeclaration.canonicalName(name.schema())
+                    || !PaimonCreateDeclaration.canonicalName(name.table())) {
                 throw new IllegalArgumentException("Expected canonical private Paimon table names");
             }
             UUID table = UUID.randomUUID();
@@ -880,9 +860,5 @@ public final class PaimonAuthoritativeCatalogFactory {
         private void requireDeployment(SourceCatalogDeployment expected) {
             if (!deployment.equals(expected)) throw new SecurityException("Paimon retained deployment differs");
         }
-    }
-
-    private static boolean canonicalName(String value) {
-        return value != null && value.matches("[A-Za-z_][A-Za-z0-9_]{0,127}");
     }
 }

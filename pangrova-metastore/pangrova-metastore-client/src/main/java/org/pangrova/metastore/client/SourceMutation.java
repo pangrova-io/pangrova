@@ -18,6 +18,18 @@ import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 final class SourceMutation {
     private SourceMutation() {}
 
+    static final class Declined extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+        private final SourceAuthorityUnavailable.Reason reason;
+
+        Declined(SourceAuthorityUnavailable.Reason reason) {
+            super("Source mutation declined: " + reason);
+            this.reason = reason;
+        }
+
+        SourceAuthorityUnavailable.Reason reason() { return reason; }
+    }
+
     static SourceAuthorityMutationReceipt submit(Channel channel, SourceAuthorityMutationRequest request,
             Instant deadline, MetaCallDeadline budget, int maxFrame) {
         budget.limit(deadline);
@@ -30,7 +42,7 @@ final class SourceMutation {
             var reason = SourceAuthorityChecks.requireReason(reply.getUnavailable());
             if (reason != SourceAuthorityUnavailable.Reason.DEADLINE
                     && reason != SourceAuthorityUnavailable.Reason.UNAVAILABLE) {
-                throw new IllegalStateException("Source mutation declined: " + reason);
+                throw new Declined(reason);
             }
         } catch (StatusRuntimeException failure) {
             if (!dispatched.get() || !SourceAuthorityChecks.unknownAck(failure.getStatus().getCode())) {

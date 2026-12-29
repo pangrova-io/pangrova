@@ -556,6 +556,14 @@ pub fn qualify_source_transport(
             };
             auth
         }
+        SourceIntent::Embedding(i) => {
+            let Some(expires) = apply::embedding::authorize(&mut selected, i, target, now)? else {
+                no!()
+            };
+            SourceAuthorization {
+                expires_at: Some(expires),
+            }
+        }
         SourceIntent::Cdc(i) => {
             let Some(expires) = apply::cdc::authorize(&mut selected, i, target, now)? else {
                 no!()
@@ -567,6 +575,14 @@ pub fn qualify_source_transport(
         SourceIntent::Privilege(i) => {
             let Some((auth, _)) =
                 apply::privilege::authorize(&mut selected, i, target, now, provider)?
+            else {
+                no!()
+            };
+            auth
+        }
+        SourceIntent::PaimonCreate(i) => {
+            let Some((auth, _)) =
+                apply::paimon::authorize(&mut selected, i, target, now, provider)?
             else {
                 no!()
             };

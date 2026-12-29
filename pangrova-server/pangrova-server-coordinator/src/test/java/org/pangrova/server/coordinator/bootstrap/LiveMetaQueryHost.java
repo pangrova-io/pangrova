@@ -61,6 +61,7 @@ public final class LiveMetaQueryHost {
     private static final String WRITER = "dedicated-meta-host";
     public static final String READER = "dedicated-history-reader";
     private static final String PRINCIPAL = "lake-owner";
+    public static final boolean PAIMON_CREATE = "--paimon-create".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     public static final boolean LANCE_QUALITY = "--lance-quality".equals(System.getenv("PANGROVA_QUERY_HOST_SCENARIO"));
     static final String TENANT = LANCE_QUALITY ? "tenant" : "tenant-a";
     private static final String SESSIONS = "/v1/sql-sessions";
@@ -155,8 +156,10 @@ public final class LiveMetaQueryHost {
             if (LANCE_QUALITY) LiveLanceSnapshotDeclarations.verify(host, issuer, false);
             assertThat(storage.versions()).isEmpty();
             boolean semantic = setup.routes().semantic();
-            boolean alter = setup.identity().catalogConfigProvider().isPresent() && !semantic && !setup.routes().quality();
-            var journal = verifyShowCatalogs(issuer, port, storage, host, alter || semantic || setup.routes().quality());
+            boolean alter = setup.identity().catalogConfigProvider().isPresent() && !semantic
+                    && !setup.routes().quality() && !PAIMON_CREATE;
+            var journal = verifyShowCatalogs(issuer, port, storage, host,
+                    alter || semantic || setup.routes().quality() || PAIMON_CREATE);
             var session = verifySessions(issuer, port, alter);
             var beforeDispatch = storage.versions();
             assertThat(beforeDispatch).hasSize(alter ? 6 : 4).containsAll(journal.versions());
@@ -190,6 +193,7 @@ public final class LiveMetaQueryHost {
             int added = (remote && !setup.routes().quality()) || setup.routes().membershipOnly() ? 2 : 0;
             assertThat(versions).hasSize(beforeDispatch.size() + added).containsAll(beforeDispatch);
             assertThat(versions).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
+            if (PAIMON_CREATE) LivePaimonCreateSql.verify(issuer, port, false);
             if (semantic) verifySemantic(issuer, port, storage, host, setup.directory());
             boolean scheduled = remote && setup.routes().quality() && setup.identity().catalogConfigProvider().isEmpty();
             if (setup.routes().quality()) {
@@ -198,7 +202,7 @@ public final class LiveMetaQueryHost {
             }
             var witnessed = storage.versions();
             int addedVersions = setup.routes().write().enabled() ? 2 * setup.routes().write().journalPairs()
-                    : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
+                    : PAIMON_CREATE ? 8 : semantic ? 12 : setup.routes().quality() ? (LANCE_QUALITY ? 14 : scheduled ? 18 : remote ? 20 : 18) : 0;
             assertThat(witnessed).hasSize(versions.size() + addedVersions).containsAll(versions);
             assertThat(witnessed).extracting(ExactObjectRevision::objectKey).doesNotHaveDuplicates();
             var inventory = new LiveQueryJournalReadback(journal.grant(), journal.initial(), journal.terminal(),
@@ -350,6 +354,7 @@ public final class LiveMetaQueryHost {
             System.out.println("PASS SET assignment and signed receipt recovered after close and restart");
 
             removeVersion.run();
+            if (PAIMON_CREATE) LivePaimonCreateSql.verify(issuer, host.getHttpPort(), true);
             if (setup.routes().quality()) {
                 LiveQualityRuleSql.verify(issuer, host.getHttpPort(), setup.directory(), true, false, null,
                         setup.routes().write());
@@ -521,7 +526,7 @@ public final class LiveMetaQueryHost {
             }
             assertThat(cursor.next()).isFalse();
         }
-        await().atMost(CALL).until(() -> Boolean.TRUE.equals(readState(client, path, token).drained()));
+        awaitDrain(client, path, token);
         var terminal = readState(client, path, token);
         assertThat(terminal.error()).isNull();
         assertThat(terminal.state()).isEqualTo("FINISHED");
@@ -552,7 +557,7 @@ public final class LiveMetaQueryHost {
                 .assertAdmissionThenWorkerFailure(manager, original);
         var receipt = JsonMapperFactory.shared().readValue(original.body(), SubmitQueryResponse.class);
         String path = base + receipt.queryId() + "/state";
-        await().atMost(CALL).until(() -> Boolean.TRUE.equals(readState(client, path, token).drained()));
+        awaitDrain(client, path, token);
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(manager.getActiveQueryCount()).isZero());
         var terminal = readState(client, path, token);
         assertEquals("FAILED", terminal.state());
@@ -642,7 +647,7 @@ public final class LiveMetaQueryHost {
             assertEquals(3L, ((Number) cursor.value(0)).longValue());
             assertThat(cursor.next()).isFalse();
         }
-        await().atMost(CALL).until(() -> Boolean.TRUE.equals(readState(client, path, token).drained()));
+        awaitDrain(client, path, token);
         assertEquals("FINISHED", readState(client, path, token).state());
         var versions = storage.versions();
         assertThat(versions).hasSize(6);
@@ -841,6 +846,12 @@ public final class LiveMetaQueryHost {
         return JsonMapperFactory.shared().readValue(execute(client, request, 200), SubmitQueryResponse.class);
     }
 
+    private static void awaitDrain(HttpClient client, String path, String token) {
+        String wait = path + "?afterVersion=0&waitMs=5000&until=DRAINED";
+        await().pollDelay(Duration.ZERO).atMost(CALL)
+                .until(() -> Boolean.TRUE.equals(readState(client, wait, token).drained()));
+    }
+
     static QueryStatusResponse readState(HttpClient client, String path, String token) throws Exception {
         var request = bearer(HttpRequest.newBuilder(URI.create(path)), token)
                 .header("X-Pangrova-Query-Observer", UUID.randomUUID().toString()).GET();
@@ -884,7 +895,7 @@ public final class LiveMetaQueryHost {
             assertEquals(Long.toString(first.revision() + 1), cursor.value(1).toString());
             assertThat(cursor.next()).isFalse();
         }
-        await().atMost(CALL).until(() -> Boolean.TRUE.equals(readState(client, path, member).drained()));
+        awaitDrain(client, path, member);
         assertEquals("FINISHED", readState(client, path, member).state());
         String updated = execute(client, bearer(HttpRequest.newBuilder(selected).GET(), member), 200);
         SqlSessionRevisionResponse revision = json.readValue(updated);
@@ -926,7 +937,7 @@ public final class LiveMetaQueryHost {
                 assertThat(cursor.next()).isFalse();
             }
         }
-        await().atMost(CALL).until(() -> Boolean.TRUE.equals(readState(client, path, member).drained()));
+        awaitDrain(client, path, member);
         var terminal = readState(client, path, member);
         assertThat(terminal.state()).as(terminal.toString()).isEqualTo("FINISHED");
         assertEquals(accepted, JsonMapperFactory.shared().readValue(execute(client, original, 200),
