@@ -46,7 +46,7 @@ OUTPUT MODES:
 OPERATOR MODES:
   submit-root-emergency <https-endpoint> <tls-server-name> <leaf-sha256-hex> <ca.pem> <admin.pem> <admin.key> <canonical-intent.bin> <operator-pubkey> <challenge-signature-bin> <timeout-ms>
   resolve-root-emergency <https-endpoint> <tls-server-name> <leaf-sha256-hex> <ca.pem> <admin.pem> <admin.key> <canonical-intent.bin> <operator-pubkey> <challenge-signature-bin> <timeout-ms>
-      Offline root emergency helpers; receipt output is canonical hex.
+      Contact a running MetaServer to submit or resolve the operation; receipt output is canonical hex.
   submit-root-group <https-endpoint> <tls-server-name> <leaf-sha256-hex> <ca.pem> <admin.pem> <admin.key> <original-intent.bin> <timeout-ms>
   resolve-root-group <https-endpoint> <tls-server-name> <leaf-sha256-hex> <ca.pem> <admin.pem> <admin.key> <original-intent.bin> <timeout-ms>
   read-root-group <https-endpoint> <tls-server-name> <leaf-sha256-hex> <ca.pem> <admin.pem> <admin.key> <original-intent.bin> <timeout-ms>

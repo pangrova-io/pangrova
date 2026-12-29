@@ -17,7 +17,7 @@ startup, operator and probe modes; operators choose the mode per voter:
 | `prepare-genesis` | Offline canonical unsigned genesis / manifest-body generation |
 | `probe-ready` | Authenticated read-only root readiness probe over pinned mTLS |
 | `probe-remote-ready` | Authenticated remote-host placement readiness probe over pinned mTLS |
-| `submit-root-emergency` / `resolve-root-emergency` | Offline root emergency operation helpers |
+| `submit-root-emergency` / `resolve-root-emergency` | Submit or resolve a root emergency operation through a running MetaServer |
 | `submit-root-group` / `resolve-root-group` / `read-root-group` | Root-admin non-root group provisioning, exact receipt resolution and current group status over pinned mTLS |
 
 `meta-server --version` prints the bounded package identity used by release artifact
