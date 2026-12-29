@@ -9,7 +9,8 @@ use meta_storage::CommitOutcome;
 
 #[test]
 fn directory_observes_one_complete_cut_and_requires_every_generation_index() {
-    let (root, db, bounds) = source_test_db("materialization-directory");
+    let name = "materialization-directory";
+    let (root, db, bounds) = source_test_db(name);
     let mut batch = AtomicBatch::new(bounds);
     let namespace = |name: &str| {
         SourceCell::ManagedIcebergNamespace(Box::new(
@@ -46,6 +47,15 @@ fn directory_observes_one_complete_cut_and_requires_every_generation_index() {
         put(Cell::Head(Box::new(head)), 8);
     }
     assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+    drop(db);
+    let path = meta_storage::GroupDirectory::new(&root, std::ffi::OsStr::new("db")).unwrap();
+    let fixture = meta_storage::StorageIdentity::new(
+        format!("test-source-{name}").as_bytes(),
+        b"test-format",
+        128,
+    )
+    .unwrap();
+    let db = meta_storage::GroupDb::open_existing(&path, &fixture, bounds).unwrap();
     {
         let pinned = db.read_view().unwrap();
         let applied = PersistedLogId {
@@ -70,27 +80,32 @@ fn directory_observes_one_complete_cut_and_requires_every_generation_index() {
             authorization_revision: 7,
             minimum_publication_revision: 9,
         };
+        let run_with_budget =
+            |view: &ReadView<'_>, records, bytes, query: &PublicationQuery| -> std::io::Result<_> {
+                let mut selected = Selected::at_prior(
+                    view,
+                    2,
+                    applied,
+                    membership.clone(),
+                    crate::ApplyLimits {
+                        max_anchors: 10,
+                        max_receipt_bytes: 32768,
+                        scan_records: records,
+                        scan_bytes: bytes,
+                    },
+                );
+                let result = directory(
+                    &mut selected,
+                    query,
+                    now,
+                    now,
+                    |_, _| Ok(false),
+                    |_, head| Ok(head.id.name.table != "name_02"),
+                )?;
+                Ok((result, selected.raw.len(), selected.bytes))
+            };
         let run = |view: &ReadView<'_>, records, query: &PublicationQuery| {
-            let mut selected = Selected::at_prior(
-                view,
-                2,
-                applied,
-                membership.clone(),
-                crate::ApplyLimits {
-                    max_anchors: 10,
-                    max_receipt_bytes: 32768,
-                    scan_records: records,
-                    scan_bytes: 1048576,
-                },
-            );
-            directory(
-                &mut selected,
-                query,
-                now,
-                now,
-                |_, _| Ok(false),
-                |_, head| Ok(head.id.name.table != "name_02"),
-            )
+            run_with_budget(view, records, 1048576, query).map(|(result, _, _)| result)
         };
         let mut guard = Selected::at_prior(
             &pinned,
@@ -142,6 +157,17 @@ fn directory_observes_one_complete_cut_and_requires_every_generation_index() {
         assert_eq!(result.rows.len(), count - 1);
         assert_eq!(result.rows[0].id.name.table, "name_01");
         assert_eq!(result.rows[1].id.name.table, "name_03");
+        let (same, used, bytes) = run_with_budget(&pinned, records, 1048576, &query).unwrap();
+        assert_eq!(used, records);
+        assert_eq!(same.unwrap().rows, result.rows);
+        let (exact, used, charged) = run_with_budget(&pinned, records, bytes, &query).unwrap();
+        assert_eq!(used, records);
+        assert_eq!(charged, bytes);
+        assert_eq!(exact.unwrap().rows, result.rows);
+        assert!(run_with_budget(&pinned, records, bytes - 1, &query)
+            .unwrap()
+            .0
+            .is_none());
         assert!(run(&pinned, records - 1, &query).unwrap().is_none());
         let future = PublicationQuery {
             minimum_publication_revision: 10,

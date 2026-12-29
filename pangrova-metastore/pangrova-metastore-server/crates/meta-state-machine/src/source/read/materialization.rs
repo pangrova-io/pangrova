@@ -117,7 +117,6 @@ fn directory(
     let mut rows = Vec::new();
     let complete = selected.table_range::<Cell>(&prefix, MAX_HEADS, |selected, page| {
         let mut heads = Vec::with_capacity(page.rows.len());
-        let mut keys = Vec::with_capacity(page.rows.len());
         for (at, cell) in page.rows {
             if let Cell::Declared(row) = cell {
                 if at > revision || row.updated > now {
@@ -150,11 +149,11 @@ fn directory(
             if at > revision || head.published_at > now {
                 return Err(err("materialization head ahead of directory"));
             }
-            keys.push(head.id.generation_key(generation).map_err(err)?);
-            heads.push((at, head));
+            let key = head.id.generation_key(generation).map_err(err)?;
+            heads.push(((at, head), key));
         }
-        let Some(indexes) = selected.table_batch::<Cell>(keys)? else { return Ok(()); };
-        for ((at, head), index) in heads.into_iter().zip(indexes) {
+        let Some(indexes) = selected.table_index_batch::<Cell, _>(heads)? else { return Ok(()); };
+        for ((at, head), index) in indexes {
             if !matches!(index.as_deref(), Some((r, Cell::Generation(id))) if *r == at && id == &head.id) {
                 return Err(err("materialization generation index mismatch"));
             }
