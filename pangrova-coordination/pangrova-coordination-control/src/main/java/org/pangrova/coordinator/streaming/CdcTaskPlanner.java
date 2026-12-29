@@ -125,11 +125,9 @@ public final class CdcTaskPlanner {
             }
             batchLimit = Math.min(maxRecordsPerRange, batchLimit);
         }
-        source.requireCompleteCheckpoint(committedOffsets);
-        var admitted = selectWindow(partitions, committedOffsets, batchLimit, maxRecordsPerRange,
-                remainingRanges, window.startAfter());
-        CdcRangeAllocator allocator = new CdcRangeAllocator(admitted.starts(), admitted.ends(), maxRecordsPerRange);
-        List<List<CdcTaskRange>> grouped = allocator.tasks(rangesPerTask);
+        var admitted = planRanges(source, committedOffsets, batchLimit, maxRecordsPerRange,
+                remainingRanges, rangesPerTask, window.startAfter());
+        List<List<CdcTaskRange>> grouped = admitted.groups();
         List<TaskRequest> tasks = new ArrayList<>(grouped.size());
         for (int index = 0; index < grouped.size(); index++) {
             TaskAttemptId attempt = baseAttempt.toBuilder()
@@ -148,6 +146,35 @@ public final class CdcTaskPlanner {
         }
         return new CdcTaskPlan(stream, tasks, admitted.starts(), admitted.ends(), inventory,
                 admitted.lastSelected(), window.maintenanceTerm());
+    }
+
+    /**
+     * Ordinary bounded source data ranges; choosing a window does not advance a checkpoint,
+     * reserve execution resources or grant any right to dispatch the resulting ranges.
+     */
+    public static RangeWindow planRanges(SourceOffsets source, Map<TopicPartitionOffset, Long> committedOffsets,
+            long batchLimit, long maxRecordsPerRange, int maxRanges, int rangesPerTask,
+            Optional<TopicPartitionOffset> startAfter) {
+        Objects.requireNonNull(source, "source");
+        Objects.requireNonNull(startAfter, "startAfter");
+        if (batchLimit <= 0 || maxRecordsPerRange <= 0 || maxRanges <= 0 || rangesPerTask <= 0) {
+            throw new IllegalArgumentException("CDC batch offset and range bounds must be positive");
+        }
+        source.requireCompleteCheckpoint(committedOffsets);
+        var selected = selectWindow(source.inventory().partitions(), committedOffsets,
+                batchLimit, maxRecordsPerRange, maxRanges, startAfter);
+        CdcRangeAllocator allocator = new CdcRangeAllocator(selected.starts(), selected.ends(), maxRecordsPerRange);
+        return new RangeWindow(selected.starts(), selected.ends(), allocator.tasks(rangesPerTask),
+                selected.lastSelected());
+    }
+
+    public record RangeWindow(Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> ends,
+            List<List<CdcTaskRange>> groups, Optional<TopicPartitionOffset> lastSelected) {
+        public RangeWindow {
+            starts = Map.copyOf(starts);
+            ends = Map.copyOf(ends);
+            groups = groups.stream().map(List::copyOf).toList();
+        }
     }
 
     private record AdmittedWindow(Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> ends,

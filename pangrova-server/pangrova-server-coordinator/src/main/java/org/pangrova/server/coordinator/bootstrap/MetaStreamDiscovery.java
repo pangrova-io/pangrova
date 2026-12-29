@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.concurrency.ExecutorDrain;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner.SourceOffsets;
+import org.pangrova.coordinator.streaming.MetaCdcPartitionVector;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.StreamCheckpointClient;
 import org.pangrova.metastore.client.StreamCheckpointClient.Current;
@@ -146,20 +147,9 @@ final class MetaStreamDiscovery implements AutoCloseable {
                 || !inventory.incarnation().equals(row.getIncarnation())).isPresent()) {
             throw new IllegalStateException("CDC physical source changed");
         }
-        var starts = new HashMap<TopicPartitionOffset, Long>();
-        var offsets = new HashMap<TopicPartitionOffset, StreamInitialOffset>();
-        prior.ifPresent(value -> value.getPartitionsList().forEach(row -> {
-            var key = new TopicPartitionOffset(row.getTopic(), row.getPartition());
-            starts.put(key, row.getNext());
-            offsets.put(key, row);
-        }));
-        progress.ifPresent(value -> value.getPointsList().forEach(point -> {
-            var key = new TopicPartitionOffset(point.getTopic(), point.getPartition());
-            var initial = starts.replace(key, point.getNext());
-            if (initial == null || initial > point.getNext()) {
-                throw new IllegalStateException("Invalid CDC committed checkpoint");
-            }
-        }));
+        var vector = MetaCdcPartitionVector.from(prior, progress);
+        var starts = new HashMap<>(vector.nextOffsets());
+        var offsets = new HashMap<>(vector.initialOffsets());
         var observation = JournaledCdcRuntime.selectInitialPositions(reader, source, starts, requireCurrent);
         observation.positions().forEach((key, position) -> {
             int origin = switch (position.origin()) {
