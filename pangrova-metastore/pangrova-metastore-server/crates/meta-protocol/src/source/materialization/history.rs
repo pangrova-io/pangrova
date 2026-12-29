@@ -7,6 +7,8 @@ use super::{
     MAX_CELL, MAX_IDENTIFIER_BYTES,
 };
 
+pub mod selection;
+
 const VERSION: u8 = 1;
 
 macro_rules! tags {
