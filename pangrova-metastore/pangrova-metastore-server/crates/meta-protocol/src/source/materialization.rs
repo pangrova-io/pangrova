@@ -22,6 +22,7 @@ mod refresh;
 pub use refresh::*;
 mod declaration;
 pub use declaration::*;
+pub mod history;
 const REFRESH: u8 = 7;
 const CAPTURE: u8 = 8;
 const SEED: u8 = 9;
