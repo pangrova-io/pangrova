@@ -8,6 +8,8 @@ import org.apache.paimon.data.InternalVector;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.MultisetType;
+import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.TimestampType;
@@ -27,6 +29,7 @@ import java.util.LinkedHashMap;
 public final class PaimonRowExtractor {
 
     private static final long NANOS_PER_MILLISECOND = 1_000_000L;
+    private static final DataType MULTISET_COUNT_TYPE = new IntType(false);
 
     private PaimonRowExtractor() {}
 
@@ -51,7 +54,13 @@ public final class PaimonRowExtractor {
                     java.time.LocalTime.ofNanoOfDay(values.getInt(ordinal) * NANOS_PER_MILLISECOND));
             case ARRAY -> array(values.getArray(ordinal), (ArrayType) type);
             case VECTOR -> vector(values.getVector(ordinal), (VectorType) type);
-            case MAP -> map(values.getMap(ordinal), (MapType) type);
+            case MAP -> {
+                var mapType = (MapType) type;
+                yield map(values.getMap(ordinal), mapType.getKeyType(), mapType.getValueType());
+            }
+            // Paimon describes a multiset as element -> integer multiplicity.
+            // The canonical connector declaration is MAP(element, INTEGER).
+            case MULTISET -> map(values.getMap(ordinal), ((MultisetType) type).getElementType(), MULTISET_COUNT_TYPE);
             case ROW -> {
                 var rowType = (RowType) type;
                 yield struct(values.getRow(ordinal, rowType.getFieldCount()), rowType);
@@ -92,12 +101,12 @@ public final class PaimonRowExtractor {
         };
     }
 
-    private static ColumnValue.MapValue map(InternalMap map, MapType type) {
+    private static ColumnValue.MapValue map(InternalMap map, DataType keyType, DataType valueType) {
         var keys = map.keyArray();
         var values = map.valueArray();
         var entries = new LinkedHashMap<Object, Object>();
         for (int i = 0; i < map.size(); i++) {
-            entries.put(raw(keys, i, type.getKeyType()), raw(values, i, type.getValueType()));
+            entries.put(raw(keys, i, keyType), raw(values, i, valueType));
         }
         return new ColumnValue.MapValue(entries);
     }
