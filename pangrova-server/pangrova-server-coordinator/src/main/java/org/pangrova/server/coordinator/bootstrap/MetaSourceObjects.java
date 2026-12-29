@@ -73,6 +73,15 @@ record MetaSourceObjects(ObjectLocation location, ObjectStoreAccessorProvider pr
             Prepared prepared, I intent, SourceObjectTransfer<I, ? super Phase> writer,
             SourceObjectTransfer<I, ? super Phase> coordinator, Instant deadline, MetaCallDeadline workflow,
             Runnable requireCurrent) throws IOException {
+        var proof = transferVerified(prepared, intent, writer, deadline, workflow, requireCurrent);
+        var result = committed(coordinator.mutateOrResolve(intent, proof, deadline, workflow));
+        requireCurrent.run();
+        return result;
+    }
+
+    <I extends SourceObjectTransfer.Original> SourceObjectTransfer.Commit transferVerified(
+            Prepared prepared, I intent, SourceObjectTransfer<I, ? super Phase> writer,
+            Instant deadline, MetaCallDeadline workflow, Runnable requireCurrent) throws IOException {
         requireCurrent.run();
         var started = writer.mutate(intent, new SourceObjectTransfer.Start(), deadline, workflow);
         if (!(started instanceof SourceObjectTransfer.Entered entered)) {
@@ -96,10 +105,7 @@ record MetaSourceObjects(ObjectLocation location, ObjectStoreAccessorProvider pr
         requireCurrent.run();
         committed(writer.mutateOrResolve(intent, new SourceObjectTransfer.Verify(proof, original), deadline, workflow));
         requireCurrent.run();
-        var result = committed(coordinator.mutateOrResolve(intent, new SourceObjectTransfer.Commit(proof, original),
-                deadline, workflow));
-        requireCurrent.run();
-        return result;
+        return new SourceObjectTransfer.Commit(proof, original);
     }
 
     static SourceAuthorityMutationReceipt committed(SourceObjectTransfer.MutationResult result) throws IOException {

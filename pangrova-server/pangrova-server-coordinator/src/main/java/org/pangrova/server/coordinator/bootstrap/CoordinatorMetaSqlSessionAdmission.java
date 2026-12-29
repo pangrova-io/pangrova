@@ -192,12 +192,18 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         if (intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh) {
             workflow.limit(expires);
             admitted.materialization.freeze(intent, () -> {
-                attest.run();
+                if (!intent.statementSha256().equals(admitted.seed.get())) {
+                    throw new SecurityException("Missing original private metadata reservation");
+                }
                 var result = runtime.materializationAuthority().freeze(intent, expires, workflow);
                 workflow.requireLive();
                 return result;
             });
         } else {
+            if (intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Seed
+                    && !admitted.seed.compareAndSet(null, intent.statementSha256())) {
+                throw new SecurityException("Private metadata reservation was already attempted");
+            }
             attest.run();
         }
     }
@@ -359,6 +365,8 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         private final Instant deadline;
         private final String commitment;
 
+        private final java.util.concurrent.atomic.AtomicReference<String> seed =
+                new java.util.concurrent.atomic.AtomicReference<>();
         private final MetaRefreshAdmission materialization = new MetaRefreshAdmission();
         private final InitialQueryEvent binding;
         private final Foreground foreground;

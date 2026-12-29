@@ -29,7 +29,7 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes
 @Internal
 public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer.Original,
         A extends SourceObjectTransfer.Action> permits SemanticDefinitionAuthorityClient, QualityResultAuthorityClient,
-        MaterializationDefinitionClient, StreamDefinitionClient {
+        MaterializationDefinitionClient, MaterializationSeedClient, StreamDefinitionClient {
     private static final int MAX_FRAME = 512 * 1024;
     private final RootEnrollmentRole role;
     private final SourceAuthorityEntered.Kind kind;
@@ -161,7 +161,9 @@ public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer
             SourceAuthorityMutationReceipt receipt);
 
     private void requireChannel(I intent, A action) {
-        boolean provider = action instanceof Start || action instanceof Ack || action instanceof Verify;
+        // The private Iceberg seed is written by its admitted Coordinator in every phase.
+        boolean provider = role != RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR
+                && (action instanceof Start || action instanceof Ack || action instanceof Verify);
         String expected = provider ? intent.provider().certificate()
                 : intent.owner().coordinatorCertificate();
         if (action instanceof Reserve && intent instanceof QualityResultAuthorityClient.Intent result

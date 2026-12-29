@@ -46,10 +46,18 @@ public final class MaterializationAuthorityClient {
     private final Channel channel;
     private final ReadRoute route;
 
-    MaterializationAuthorityClient(Channel channel, MetaRoute route) {
+    private final MaterializationSeedClient seeds;
+
+    MaterializationAuthorityClient(Channel channel, MetaRoute route, String leaf) {
         this.channel = Objects.requireNonNull(channel);
         this.route = MetaWireCodec.encodeRoute(route);
         if (!SOURCE.equals(this.route.getScopeId())) throw invalid();
+        seeds = new MaterializationSeedClient(channel, route, leaf);
+    }
+
+    /** Private metadata staging on the same admitted Coordinator channel. */
+    public MaterializationSeedClient seeds() {
+        return seeds;
     }
 
     public record Scope(String tenant, String principal, long authorizationRevision, long minimumPublicationRevision) {

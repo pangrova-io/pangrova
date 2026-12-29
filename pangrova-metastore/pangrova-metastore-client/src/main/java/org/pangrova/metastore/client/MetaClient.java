@@ -200,7 +200,8 @@ public final class MetaClient implements AutoCloseable {
     /** Current tenant publication directory on the selected source channel. */
     MaterializationAuthorityClient materializationAuthority(MetaRoute route) {
         requireRoute(route);
-        return new MaterializationAuthorityClient(selected.channel(), route);
+        return new MaterializationAuthorityClient(selected.channel(), route,
+                java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
     }
 
     /** Bounded Semantic View observations on the selected source channel. */

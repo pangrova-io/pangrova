@@ -48,12 +48,13 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                 SourceAuthorityEntered.Kind.MATERIALIZATION);
     }
 
-    public sealed interface Operation permits Draft, Control, Refresh {}
+    public sealed interface Operation permits Draft, Control, Refresh, Seed {}
 
-    /** Source heads are in the same order as the original definition's stable dependencies. */
-    public record Refresh(String definitionSha256, List<Long> sourceHeads,
-            ManagedIcebergCatalogIntentCodec.CreateTable prepared, TransferObject metadata) implements Operation {
-        public Refresh {
+    /** Private metadata destination before any object version has been issued. */
+    public record Seed(String definitionSha256, List<Long> sourceHeads,
+            ManagedIcebergCatalogIntentCodec.CreateTable prepared, ExactObjectRevision.Target target,
+            String digest) implements Operation {
+        public Seed {
             if (!prepared.namespace().equals(INTERNAL_SCHEMA) || prepared.permit().isEmpty()
                     || !prepared.metadataLocation().startsWith(prepared.location().replaceFirst("/+$", "")
                             + "/metadata/")) {
@@ -61,16 +62,46 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             }
             org.pangrova.common.file.StorageObjectScope.object(
                     "s3", prepared.location(), prepared.metadataLocation());
-            if (!metadata.revision().matchesLocation(prepared.metadataLocation(), metadata.revision().sizeBytes())
-                    || metadata.revision().provider() != org.pangrova.common.enums.StorageType.S3
-                    || metadata.revision().sizeBytes() > MAX_BYTES) {
+            if (target.provider() != org.pangrova.common.enums.StorageType.S3
+                    || target.sizeBytes() <= 0 || target.sizeBytes() > MAX_BYTES
+                    || !target.matchesUri(org.pangrova.common.file.StorageObjectScope.canonical(
+                            "s3", prepared.metadataLocation()))) {
                 throw invalid(INVALID);
             }
             digestBytes(definitionSha256);
+            digestBytes(digest);
             sourceHeads = List.copyOf(sourceHeads);
             if (sourceHeads.isEmpty() || sourceHeads.stream().anyMatch(head -> head <= 0)) {
                 throw invalid(INVALID);
             }
+        }
+
+        ObjectTarget destination() {
+            return new ObjectTarget(target, digest);
+        }
+
+        void requireOriginal(TransferObject metadata) {
+            destination().requireMatches(metadata.reference(), MAX_BYTES);
+        }
+    }
+
+    /** Source heads are in the same order as the original definition's stable dependencies. */
+    public record Refresh(String definitionSha256, List<Long> sourceHeads,
+            ManagedIcebergCatalogIntentCodec.CreateTable prepared, TransferObject metadata) implements Operation {
+        public Refresh {
+            sourceHeads = seedOf(definitionSha256, sourceHeads, prepared, metadata).sourceHeads();
+        }
+
+        private static Seed seedOf(String definition, List<Long> heads,
+                ManagedIcebergCatalogIntentCodec.CreateTable table, TransferObject metadata) {
+            var revision = metadata.revision();
+            return new Seed(definition, heads, table, new ExactObjectRevision.Target(
+                    revision.provider(), revision.scopeSha256(), revision.objectKey(), revision.sizeBytes()),
+                    metadata.contentSha256());
+        }
+
+        Seed seed() {
+            return seedOf(definitionSha256, sourceHeads, prepared, metadata);
         }
     }
 
@@ -107,6 +138,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             if (sources.isEmpty() || sources.size() > MAX_SOURCES
                     || catalogRevision <= 0 || incarnation.equals(new UUID(0, 0)) || epoch < 0
                     || (operation instanceof Control && epoch == 0)
+                    || (operation instanceof Seed seed && (epoch == 0 || seed.sourceHeads().size() != sources.size()))
                     || (operation instanceof Refresh r && (epoch == 0 || r.sourceHeads().size() != sources.size()))
                     || (operation instanceof Draft d && d.actor().certificate()
                             .equals(owner.coordinatorCertificate()))) {
@@ -154,13 +186,37 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             out.writeLong(1);
         }
 
+        /** Attach the exact acknowledged version without changing any part of the admitted seed. */
+        public Intent withMetadata(TransferObject metadata) {
+            if (!(operation instanceof Seed seed)) throw invalid(INVALID);
+            seed.requireOriginal(metadata);
+            return new Intent(owner, acceptanceSha256, scope, name, catalogIncarnation, catalogRevision,
+                    incarnation, dynamicTable, sources, epoch, new Refresh(
+                            seed.definitionSha256(), seed.sourceHeads(), seed.prepared(), metadata));
+        }
+
+        private void writeBase(java.io.DataOutputStream out, Seed seed) throws java.io.IOException {
+            writeIdentity(out, this);
+            out.write(digestBytes(seed.definitionSha256()));
+            for (long head : seed.sourceHeads()) out.writeLong(head);
+            writeCandidate(out, seed.prepared());
+        }
+
+        byte[] seedBody() {
+            Seed seed;
+            if (operation instanceof Seed planned) seed = planned;
+            else if (operation instanceof Refresh refresh) seed = refresh.seed();
+            else throw invalid(INVALID);
+            return SourceCatalogIntentCodec.encode(out -> {
+                writeBase(out, seed);
+                out.write(ImmutableRootRefCodec.encodeTarget(seed.destination(), MAX_BYTES));
+            });
+        }
+
         private byte[] refreshBody() {
             if (!(operation instanceof Refresh refresh)) throw invalid(INVALID);
             return SourceCatalogIntentCodec.encode(out -> {
-                writeIdentity(out, this);
-                out.write(digestBytes(refresh.definitionSha256()));
-                for (long head : refresh.sourceHeads()) out.writeLong(head);
-                writeCandidate(out, refresh.prepared());
+                writeBase(out, refresh.seed());
                 refresh.metadata().encodeTo(out);
             });
         }
@@ -185,7 +241,9 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
 
         /** Bind all transfer phases to the original reserved target. */
         public String statementSha256() {
-            if (operation instanceof Refresh) return HexFormat.of().formatHex(refreshId().toByteArray());
+            if (operation instanceof Seed || operation instanceof Refresh) {
+                return HexFormat.of().formatHex(hash(ascii("PANGROVA-META-MATERIALIZATION-SEED-V17\0"), seedBody()));
+            }
             Action action = operation instanceof Control control ? control : new Reserve();
             return HexFormat.of().formatHex(hash(ascii("PANGROVA-META-MATERIALIZATION-DDL-V17\0"), body(this, action)));
         }
@@ -224,7 +282,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
     }
 
     private static byte[] body(Intent intent, Action action) {
-        if (intent.operation() instanceof Refresh) throw invalid(INVALID);
+        if (intent.operation() instanceof Refresh || intent.operation() instanceof Seed) throw invalid(INVALID);
         if (intent.operation() instanceof Control c ? action != c : !(action instanceof Phase)) {
             throw invalid("Mismatched materialization operation");
         }
@@ -262,6 +320,11 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
     @Override
     SourceAuthorityMutationReceipt checked(SourceAuthorityMutationRequest request, Intent intent, Action action,
                                           SourceAuthorityMutationReceipt receipt) {
+        return requireOutcome(request, intent, action, receipt);
+    }
+
+    static SourceAuthorityMutationReceipt requireOutcome(SourceAuthorityMutationRequest request, Intent intent,
+            Action action, SourceAuthorityMutationReceipt receipt) {
         SourceAuthorityChecks.requireReceipt(request, receipt);
         var row = receipt.getMaterialization();
         var proof = ByteString.EMPTY;

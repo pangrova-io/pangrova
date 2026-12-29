@@ -489,6 +489,9 @@ pub(super) fn plan(
             )? {
                 return Ok(PlanDecision::Conflict);
             }
+            if !super::apply::seed::unclaimed(selected, &record)? {
+                return Ok(PlanDecision::Conflict);
+            }
             let Some(mut changes) = selected.plan_row(None, Some(&record), revision)? else {
                 return Ok(PlanDecision::Conflict);
             };

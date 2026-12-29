@@ -791,7 +791,10 @@ pub(crate) fn stage_source_authority(
             Ok(TypedResponse::QualityResultEntered {
                 receipt: mutation.receipt,
             })
-        } else if matches!(cmd.intent, SourceIntent::Materialization(_)) {
+        } else if matches!(
+            cmd.intent,
+            SourceIntent::Materialization(_) | SourceIntent::MaterializationSeed(_)
+        ) {
             Ok(TypedResponse::MaterializationEntered {
                 receipt: mutation.receipt,
             })

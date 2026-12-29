@@ -1,5 +1,6 @@
 package org.pangrova.metastore.client;
 
+import com.google.protobuf.ByteString;
 import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.Test;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -11,6 +12,8 @@ import org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.protocol.meta.v1.ReadRoute;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
@@ -25,12 +28,71 @@ class MaterializationRefreshIntentTest {
     void nativeCommitMustReferToTheSameAdmissionAndOrderedSourceHeads() {
         var intent = refresh(1, List.of(7L));
         var request = intent.requestRefresh(ReadRoute.getDefaultInstance(), Instant.ofEpochSecond(100));
-        assertThat(HexFormat.of().formatHex(request.getOperationId().toByteArray())).isEqualTo(intent.statementSha256());
         assertThat(request.hasMaterializationRefresh()).isTrue();
-        assertThat(intent.statementSha256()).isEqualTo(
+        assertThat(HexFormat.of().formatHex(request.getOperationId().toByteArray())).isEqualTo(
                 "e604ca768e3d51ba2df19aac583a96b5ac71984d1f3993f8e4c5cc16e6ec3756");
         assertThat(refresh(2, List.of(7L)).statementSha256()).isNotEqualTo(intent.statementSha256());
         assertThat(refresh(1, List.of(8L)).statementSha256()).isNotEqualTo(intent.statementSha256());
+    }
+
+    @Test
+    void seedAndRefreshShareAStatementButOnlyRefreshCommitsTheIssuedVersion() throws Exception {
+        var original = refresh(1, List.of(7L));
+        var seed = seed(original);
+        var sha = MessageDigest.getInstance("SHA-256");
+        sha.update("PANGROVA-META-MATERIALIZATION-SEED-V17\0".getBytes(StandardCharsets.US_ASCII));
+        assertThat(seed.statementSha256()).isEqualTo(HexFormat.of().formatHex(sha.digest(seed.seedBody())))
+                .isEqualTo(original.statementSha256());
+        var planned = (MaterializationDefinitionClient.Seed) seed.operation();
+        assertThat(seed.withMetadata(metadata())).isEqualTo(original);
+        var second = seed.withMetadata(new TransferObject(planned.target().acknowledged("second"), planned.digest()));
+        var route = ReadRoute.getDefaultInstance();
+        var end = Instant.ofEpochSecond(100);
+        assertThat(second.statementSha256()).isEqualTo(seed.statementSha256());
+        assertThat(second.requestRefresh(route, end).getOperationId())
+                .isNotEqualTo(original.requestRefresh(route, end).getOperationId());
+        assertThatThrownBy(() -> seed.withMetadata(new TransferObject(metadata().revision(), "ab".repeat(32))))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> seed.requestRefresh(route, end)).isInstanceOf(StatusRuntimeException.class);
+    }
+
+    @Test
+    void privatePhasesAreDistinctAndCannotPublishOrUseAnotherTarget() throws Exception {
+        var seed = seed(refresh(1, List.of(7L)));
+        var route = ReadRoute.getDefaultInstance();
+        var end = Instant.ofEpochSecond(100);
+        var revision = metadata().revision();
+        var started = MaterializationSeedClient.request(route, seed, new SourceObjectTransfer.Start(), end);
+        var start = HexFormat.of().formatHex(started.getIntentSha256().toByteArray());
+        for (var phase : List.<SourceObjectTransfer.Phase>of(new SourceObjectTransfer.Reserve(),
+                new SourceObjectTransfer.Start(), new SourceObjectTransfer.Ack(start, revision),
+                new SourceObjectTransfer.Verify(start, revision))) {
+            var request = MaterializationSeedClient.request(route, seed, phase, end);
+            assertThat(request.hasMaterializationSeed()).isTrue();
+            assertThat(request.getMaterializationSeed().getKind()).isEqualTo(66);
+            var body = request.getMaterializationSeed().getCanonicalOriginalBody();
+            assertThat(body.startsWith(ByteString.copyFrom(seed.seedBody()))).isTrue();
+            assertThat(body.byteAt(seed.seedBody().length)).isEqualTo((byte) phase.tag());
+            var sha = MessageDigest.getInstance("SHA-256");
+            sha.update("PANGROVA-META-MATERIALIZATION-SEED-OP-V17\0".getBytes(StandardCharsets.US_ASCII));
+            sha.update(HexFormat.of().parseHex(seed.statementSha256()));
+            sha.update((byte) phase.tag());
+            assertThat(request.getOperationId()).isEqualTo(ByteString.copyFrom(sha.digest()));
+        }
+        var changed = new org.pangrova.common.file.ExactObjectRevision(revision.provider(), revision.scopeSha256(),
+                "root/gen/metadata/another.json", revision.versionId(), revision.sizeBytes());
+        assertThatThrownBy(() -> MaterializationSeedClient.request(
+                route, seed, new SourceObjectTransfer.Ack(start, changed), end))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> MaterializationSeedClient.request(
+                route, seed, new SourceObjectTransfer.Commit(start, revision), end))
+                .isInstanceOf(StatusRuntimeException.class);
+    }
+
+    private static Intent seed(Intent intent) {
+        return new Intent(intent.owner(), intent.acceptanceSha256(), intent.scope(), intent.name(),
+                intent.catalogIncarnation(), intent.catalogRevision(), intent.incarnation(), intent.dynamicTable(),
+                intent.sources(), intent.epoch(), ((Refresh) intent.operation()).seed());
     }
 
     @Test

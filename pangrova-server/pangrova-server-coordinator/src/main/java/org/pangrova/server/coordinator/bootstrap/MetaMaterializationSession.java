@@ -25,6 +25,16 @@ import org.pangrova.metastore.client.SourceObjectTransfer;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Query;
 import org.pangrova.parser.api.ast.TableRef;
+import org.pangrova.parser.api.ast.SetQuery;
+import org.pangrova.parser.api.ast.statement.RefreshMaterializedViewStatement;
+import org.pangrova.parser.api.ast.statement.dml.InsertSelectStatement;
+import org.pangrova.parser.syntax.AntlrSqlParser;
+import org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl;
+import org.pangrova.metastore.client.MaterializationDefinitionClient.Seed;
+import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.CreateTable;
+import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.CreatePermit;
+import org.pangrova.materialization.api.domain.InternalNamespace;
+import org.pangrova.protocol.catalog.MaterializationTaskContract;
 import org.pangrova.parser.api.enums.IncrementalStrategy;
 import org.pangrova.parser.api.enums.RefreshMode;
 import org.pangrova.parser.format.AstPrinter;
@@ -33,6 +43,7 @@ import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.query.session.SessionTableNames;
 import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 import org.pangrova.types.value.TypedRow;
 
 import java.io.IOException;
@@ -171,7 +182,10 @@ final class MetaMaterializationSession {
         }
     }
 
-    private Source source(Query query) {
+    private record Input(Source source, long head, MetaIcebergPlanningRead.Declaration declaration,
+                         List<String> projection) {}
+
+    private Input source(Query query) {
         if (query.from().size() != 1 || query.selectItems().isEmpty() || query.distinct() || !query.joins().isEmpty()
                 || query.where().isPresent() || !query.groupBy().isEmpty() || query.having().isPresent()
                 || query.qualify().isPresent() || !query.windowDefinitions().isEmpty() || !query.orderBy().isEmpty()
@@ -194,10 +208,54 @@ final class MetaMaterializationSession {
         var declaration = new MetaIcebergPlanningRead(config.projection(), config.secrets())
                 .declaration(table, catalog, access, input);
         var columns = declaration.selection().declaration().requireExactDeclaration().typedColumns();
-        MetaMaterializationProjection.select(query, columns, input.columns());
+        var projection = MetaMaterializationProjection.select(query, columns, input.columns());
         requireCurrent();
-        return new Source(new Name(table.catalog(), table.schema(), table.table()), catalog.incarnationId(),
+        var source = new Source(new Name(table.catalog(), table.schema(), table.table()), catalog.incarnationId(),
                 input.uuid());
+        return new Input(source, input.snapshot().headRevision(), declaration, projection);
+    }
+
+    InsertSelectStatement prepareRefresh(RefreshMaterializedViewStatement statement) {
+        var logical = name(MaterializationDeclarations.object(statement.name(), context));
+        var row = directory().declarations().stream().filter(value -> value.name().equals(logical))
+                .findFirst().orElseThrow(MetaMaterializationSession::missing);
+        if (row.suspended() || row.dynamicTable() || row.sources().size() != 1
+                || !access.canManage(ManagedDdl.CREATE_TABLE, logical.catalog(), logical.schema())
+                || !access.canManage(ManagedDdl.ALTER, logical.catalog(), logical.schema())) throw denied();
+        var definition = original(row);
+        if (!definition.groups().equals(context.session().userIdentity().groups().stream().sorted().toList())
+                || !(new AntlrSqlParser().parse(definition.sql()) instanceof Query query)) throw denied();
+        var source = source(query);
+        var catalog = access.catalog(logical.catalog()).orElseThrow(MetaMaterializationSession::denied);
+        if (!source.source().equals(row.sources().get(0)) || !logical.catalog().equals(source.source().name().catalog())
+                || !catalog.incarnationId().equals(row.catalogIncarnation()) || catalog.revision() != row.catalogRevision()
+                || !catalog.incarnationId().equals(source.source().catalogIncarnation())) throw denied();
+        config.projection().requireCurrent(scope.tenant(), List.of(catalog));
+        var descriptor = config.projection().getCatalogDescriptor(catalog.name()).filter(catalog::matches)
+                .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow(MetaMaterializationSession::denied);
+        var table = MaterializationTaskContract.candidate(context.queryId());
+        var root = MetaRefreshStorage.root(descriptor.properties(), scope.tenant(), context.queryId());
+        var input = source.declaration();
+        var draft = MetaIcebergOriginals.decoder().prepareRefresh(input.selection(), input.original(),
+                source.projection(), root);
+        var permit = new CreatePermit(binding.owner(), binding.acceptanceSha256(), scope.authorizationRevision(),
+                Optional.empty());
+        var prepared = new CreateTable(InternalNamespace.SCHEMA_NAME, table, draft.tableUuid(), root,
+                draft.metadataUri(), 2, Optional.of(permit));
+        var id = identity(row);
+        try {
+            var storage = new MetaRefreshStorage(access, config.secrets(), deadline, this::requireCurrent);
+            var intent = storage.write(descriptor.properties(), draft, object -> attest(id,
+                    Math.incrementExact(row.epoch()), new Seed(row.digest(), List.of(source.head()), prepared,
+                            object.target(), object.digest())));
+            CoordinatorMetaSqlSessionAdmission.attestMaterialization(context.session().sqlSessionAdmission().orElseThrow(),
+                    access.runtime(), intent, deadline, access.workflow());
+        } catch (IOException failed) {
+            throw failure(failed);
+        }
+        requireCurrent();
+        return new InsertSelectStatement(new Identifier(List.of(logical.catalog(), InternalNamespace.SCHEMA_NAME, table)),
+                Optional.empty(), false, new SetQuery(List.of(query)));
     }
 
     StatementResult create(MaterializationId id, boolean dynamic, Query query, Duration lag,
@@ -211,7 +269,7 @@ final class MetaMaterializationSession {
         config.projection().requireCurrent(scope.tenant(), List.of(target));
         var uuid = ByteBuffer.wrap(HexFormat.of().parseHex(Sha256Digests.sha256Hex(context.queryId())));
         var identity = new Identity(scope.tenant(), scope.principal(), name, target.incarnationId(), target.revision(),
-                new UUID(uuid.getLong(), uuid.getLong()), dynamic, List.of(source(query)));
+                new UUID(uuid.getLong(), uuid.getLong()), dynamic, List.of(source(query).source()));
         var original = new Original(1, identity, new AstPrinter().print(query),
                 context.session().userIdentity().groups().stream().sorted().toList(), lag.toMillis(),
                 mode.orElse(null), strategy.orElse(null));

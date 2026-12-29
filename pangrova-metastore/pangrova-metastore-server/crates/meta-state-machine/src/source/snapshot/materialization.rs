@@ -2,7 +2,8 @@
 //! Reject missing, renamed, reused or torn generation links before activating a snapshot.
 use super::{err, SourceRelativeValue, SourceSnapshotContext};
 use meta_protocol::source::materialization::{
-    capture_key, clock_key, refresh_key, Declaration, MaterializationCell as Cell,
+    capture_key, clock_key, refresh_key, seed_key, Declaration, MaterializationCell as Cell,
+    SeedSlot,
 };
 use std::io;
 
@@ -30,10 +31,59 @@ impl SourceSnapshotContext<'_, '_> {
         Ok(())
     }
 
+    /// An unconsumed upload has exactly two private claims and no visible native
+    /// rows. This remains true even if the query expires or its owner is revoked.
+    fn check_seed(&mut self, revision: u64, slot: &SeedSlot) -> io::Result<()> {
+        use meta_protocol::managed::iceberg::{table_root_key, table_uuid_key};
+        let g = self.generation;
+        let seed = &slot.seed;
+        let row = &seed.prepared;
+        let last = slot
+            .cuts
+            .verified_cut()
+            .or(slot.cuts.ack_cut())
+            .or(slot.cuts.start_cut())
+            .unwrap_or(slot.reserved);
+        if last.index != revision {
+            return Err(err("materialization seed cut changed"));
+        }
+        for claim in seed.claims() {
+            let key = claim.key(g).map_err(err)?;
+            if self.publication_row(key)? != (slot.reserved.index, Cell::SeedClaim(claim)) {
+                return Err(err("materialization seed claim mismatch"));
+            }
+        }
+        for key in [
+            seed.prepared_key(g),
+            table_uuid_key(g, row.table_uuid),
+            table_root_key(g, &row.location),
+            refresh_key(g, &seed.request.owner.execution_id),
+            capture_key(g, &seed.generation()),
+            seed.publication().generation_key(g),
+        ] {
+            if self.optional_record(key.map_err(err)?)?.is_some() {
+                return Err(err(
+                    "unconsumed materialization seed has a published identity",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_materialization(&mut self, revision: u64, cell: &Cell) -> io::Result<()> {
         match cell {
             Cell::Clock(tenant) => {
                 self.acl(super::AclIdentity::Tenant(tenant.clone()))?;
+            }
+            Cell::Seed(slot) => self.check_seed(revision, slot)?,
+            Cell::SeedClaim(claim) => {
+                let key = seed_key(self.generation, claim.execution_id()).map_err(err)?;
+                let (_, Cell::Seed(slot)) = self.publication_row(key)? else {
+                    return Err(err("orphaned materialization seed claim"));
+                };
+                if revision != slot.reserved.index || !slot.seed.claims().contains(claim) {
+                    return Err(err("materialization seed owner changed"));
+                }
             }
             Cell::Refresh(refresh) => {
                 let target = refresh.prepared_key(self.generation).map_err(err)?;

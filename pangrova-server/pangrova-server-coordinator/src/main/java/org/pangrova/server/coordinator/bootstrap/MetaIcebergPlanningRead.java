@@ -1,6 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataObject;
 import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection;
@@ -40,11 +40,11 @@ record MetaIcebergPlanningRead(MetaCatalogDeploymentProjection projection, Secre
         var deployment = new SourceCatalogDeployment(catalog.name(), catalog.incarnationId(), catalog.revision());
         var proof = new SelectedTableRead(access.tenant(), session.getUser(), access.revision(), deployment, table,
                 declaration.schemaIdentity().orElseThrow().tableIdentity(), input.snapshot().headRevision(),
-                input.snapshot().snapshotId(), input.snapshot().headSha256(), selectedDeclaration.receipt());
+                input.snapshot().snapshotId(), input.snapshot().headSha256(), selectedDeclaration.original().receipt());
         return Optional.of(new Selection(declaration, proof));
     }
 
-    record Declaration(ConnectorReadSelection selection, MetadataReceipt receipt) {}
+    record Declaration(ConnectorReadSelection selection, MetadataObject original) {}
 
     Declaration declaration(QualifiedTableName table, CatalogSnapshot catalog,
             CoordinatorMetaCatalogAuthority.Access access, Input input) {
@@ -56,6 +56,6 @@ record MetaIcebergPlanningRead(MetaCatalogDeploymentProjection projection, Secre
         var metadata = MetaIcebergOriginals.open(descriptor.properties(), secrets, access, input).primary();
         var declaration = MetaIcebergOriginals.decoder().bind(new SchemaTableName(table.schema(), table.table()),
                 input.uuid(), input.table().location(), input.snapshot().snapshotId(), fields, metadata);
-        return new Declaration(declaration, metadata.receipt());
+        return new Declaration(declaration, metadata);
     }
 }

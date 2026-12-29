@@ -14,12 +14,19 @@ use crate::{
     storage::{self, CodecError, Cursor, Kind},
 };
 
+mod claim;
+pub use claim::*;
+mod seed;
+pub use seed::*;
 mod refresh;
 pub use refresh::*;
 mod declaration;
 pub use declaration::*;
 const REFRESH: u8 = 7;
 const CAPTURE: u8 = 8;
+const SEED: u8 = 9;
+const SEED_ROOT: u8 = 10;
+const SEED_UUID: u8 = 11;
 const DECLARED: u8 = 4;
 const PENDING: u8 = 5;
 const RETIRED: u8 = 6;
@@ -216,6 +223,8 @@ impl MaterializationHead {
 pub enum MaterializationCell {
     Clock(String),
     Head(Box<MaterializationHead>),
+    Seed(Box<SeedSlot>),
+    SeedClaim(SeedClaim),
     Refresh(Box<Refresh>),
     Capture(Box<Capture>),
     Declared(Box<Declaration>),
@@ -229,6 +238,8 @@ impl MaterializationCell {
         match self {
             Self::Clock(tenant) => clock_key(generation, tenant),
             Self::Head(head) => head.id.head_key(generation),
+            Self::SeedClaim(claim) => claim.key(generation),
+            Self::Seed(row) => seed_key(generation, &row.seed.request.owner.execution_id),
             Self::Refresh(row) => refresh_key(generation, &row.request.owner.execution_id),
             Self::Capture(row) => row.key(generation),
             Self::Declared(row) => row.identity.key(generation),
@@ -251,6 +262,11 @@ impl MaterializationCell {
             Self::Head(head) => {
                 p.push(HEAD);
                 head.append(&mut p)?;
+            }
+            Self::SeedClaim(claim) => claim.append(&mut p)?,
+            Self::Seed(row) => {
+                p.push(SEED);
+                row.append(&mut p, revision)?;
             }
             Self::Refresh(row) => {
                 p.push(REFRESH);
@@ -296,6 +312,8 @@ impl MaterializationCell {
         let value = match r.u8()? {
             CLOCK => Self::Clock(string(&mut r)?),
             HEAD => Self::Head(Box::new(MaterializationHead::read(&mut r)?)),
+            tag @ (SEED_ROOT | SEED_UUID) => Self::SeedClaim(SeedClaim::read(tag, &mut r)?),
+            SEED => Self::Seed(Box::new(SeedSlot::read(&mut r)?)),
             REFRESH => Self::Refresh(Box::new(Refresh::read(&mut r)?)),
             CAPTURE => Self::Capture(Box::new(Capture::read(&mut r)?)),
             DECLARED => Self::Declared(Box::new(Declaration::read(&mut r)?)),

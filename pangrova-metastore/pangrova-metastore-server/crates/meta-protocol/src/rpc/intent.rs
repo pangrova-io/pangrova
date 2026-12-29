@@ -63,6 +63,7 @@ impl TryFrom<source_authority_mutation_request::Action> for SourceIntent {
             Action::Embedding(v) => (Kind::Embedding, v),
             Action::EventSlot(v) => (Kind::EventSlot, v),
             Action::StreamCheckpoint(v) => (Kind::StreamCheckpoint, v),
+            Action::MaterializationSeed(v) => (Kind::MaterializationSeed, v),
             Action::MaterializationRefresh(v) => (Kind::MaterializationRefresh, v),
             Action::Materialization(v) => (Kind::Materialization, v),
             Action::Stream(v) => (Kind::Stream, v),

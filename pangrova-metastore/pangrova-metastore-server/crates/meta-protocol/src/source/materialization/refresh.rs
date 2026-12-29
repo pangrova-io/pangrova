@@ -38,27 +38,102 @@ pub fn refresh_key(g: u64, execution: &str) -> Result<Vec<u8>, CodecError> {
     Ok(p)
 }
 
-impl Refresh {
-    pub fn generation(&self) -> [u8; 16] {
-        let h = Sha256::digest(self.request.owner.execution_id.as_bytes());
+impl Request {
+    fn generation(&self) -> [u8; 16] {
+        let h = Sha256::digest(self.owner.execution_id.as_bytes());
         let mut id = [0; 16];
         id.copy_from_slice(&h[..16]);
         id
     }
 
-    pub fn candidate(&self) -> String {
+    fn candidate(&self) -> String {
         format!(
             "{CANDIDATE_PREFIX}{:032x}",
             u128::from_be_bytes(self.generation())
         )
     }
 
-    pub fn publication(&self) -> PublicationId {
-        let id = &self.request.identity;
+    fn publication(&self) -> PublicationId {
+        let id = &self.identity;
         PublicationId {
             name: id.name.clone(),
             catalog_incarnation: id.catalog_incarnation.clone(),
             generation_id: self.generation(),
+        }
+    }
+
+    fn current(&self, definition_sha256: Hash, row: &Declaration) -> bool {
+        !row.suspended
+            && self.identity == row.identity
+            && row.epoch.checked_add(1) == Some(self.epoch)
+            && row.original.content_sha256 == definition_sha256
+    }
+}
+
+fn prepared_key(g: u64, row: &ManagedIcebergTable) -> Result<Vec<u8>, CodecError> {
+    crate::managed::iceberg::table_key(
+        g, &row.tenant, &row.catalog, &row.catalog_incarnation, &row.namespace, &row.table,
+    )
+}
+
+fn owns_metadata(row: &ManagedIcebergTable, location: &str) -> bool {
+    let prefix = format!("{}/metadata/", row.location.trim_end_matches('/'));
+    location.strip_prefix(&prefix).is_some_and(|tail| {
+        !tail.is_empty()
+            && !tail.ends_with('/')
+            && crate::managed::iceberg::table_root_key(1, location).is_ok()
+    })
+}
+
+impl Seed {
+    pub fn generation(&self) -> [u8; 16] {
+        self.request.generation()
+    }
+    pub fn candidate(&self) -> String {
+        self.request.candidate()
+    }
+    pub fn publication(&self) -> PublicationId {
+        self.request.publication()
+    }
+    pub fn current(&self, row: &Declaration) -> bool {
+        self.request.current(self.definition_sha256, row)
+    }
+    pub fn prepared_key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
+        prepared_key(g, &self.prepared)
+    }
+}
+
+impl Refresh {
+    pub fn generation(&self) -> [u8; 16] {
+        self.request.generation()
+    }
+    pub fn candidate(&self) -> String {
+        self.request.candidate()
+    }
+    pub fn publication(&self) -> PublicationId {
+        self.request.publication()
+    }
+    pub fn current(&self, row: &Declaration) -> bool {
+        self.request.current(self.definition_sha256, row)
+    }
+    pub fn prepared_key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
+        prepared_key(g, &self.prepared)
+    }
+
+    pub fn seed(&self) -> Seed {
+        let reference = &self.metadata;
+        Seed {
+            request: self.request.clone(),
+            definition_sha256: self.definition_sha256,
+            source_heads: self.source_heads.clone(),
+            prepared: self.prepared.clone(),
+            target: crate::object::ImmutableObjectTarget {
+                provider: reference.provider,
+                scope_sha256: reference.scope_sha256,
+                object_key: reference.object_key.clone(),
+                size_bytes: reference.size_bytes,
+                content_sha256: reference.content_sha256,
+            },
         }
     }
 
@@ -84,83 +159,13 @@ impl Refresh {
             && query.expected_head_revision == row.head_revision
     }
 
-    pub fn current(&self, row: &Declaration) -> bool {
-        !row.suspended
-            && self.request.identity == row.identity
-            && row.epoch.checked_add(1) == Some(self.request.epoch)
-            && row.original.content_sha256 == self.definition_sha256
-    }
-
-    pub fn prepared_key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
-        let row = &self.prepared;
-        crate::managed::iceberg::table_key(
-            g,
-            &row.tenant,
-            &row.catalog,
-            &row.catalog_incarnation,
-            &row.namespace,
-            &row.table,
-        )
-    }
-
     pub fn owns_metadata(&self, location: &str) -> bool {
-        let prefix = format!("{}/metadata/", self.prepared.location.trim_end_matches('/'));
-        location.strip_prefix(&prefix).is_some_and(|tail| {
-            !tail.is_empty()
-                && !tail.ends_with('/')
-                && crate::managed::iceberg::table_root_key(1, location).is_ok()
-        })
-    }
-
-    fn validate_candidate(&self) -> Result<(), CodecError> {
-        let row = &self.prepared;
-        let id = &self.request.identity;
-        if row.tenant != id.name.tenant
-            || row.catalog != id.name.catalog
-            || row.catalog_incarnation != id.catalog_incarnation
-            || row.catalog_revision != id.catalog_revision
-            || row.namespace != CANDIDATE_SCHEMA
-            || row.table != self.candidate()
-            || row.previous_metadata_location.is_some()
-            || row.head_revision != 1
-            || row.column_tags != Default::default()
-            || row.generated.is_some()
-            || id.sources.iter().any(|s| s.table_uuid == row.table_uuid)
-            || !self.owns_metadata(&row.metadata_location)
-        {
-            return Err(CodecError::Inconsistent);
-        }
-        Ok(())
+        owns_metadata(&self.prepared, location)
     }
 
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        self.request.append(p)?;
-        if self.request.epoch == 0
-            || self.request.identity.sources.len() != self.source_heads.len()
-            || self.generation() == [0; 16]
-        {
-            return Err(CodecError::Inconsistent);
-        }
-        require_hash(&self.definition_sha256)?;
-        p.extend(self.definition_sha256);
-        for revision in &self.source_heads {
-            if !(1..=i64::MAX as u64).contains(revision) {
-                return Err(CodecError::Bounds);
-            }
-            p.extend(revision.to_be_bytes());
-        }
-        self.validate_candidate()?;
-        self.prepared.append(p)?;
-        if self.metadata.provider != crate::object::ObjectProvider::S3
-            || !self
-                .prepared
-                .metadata_location
-                .split_once("://")
-                .and_then(|(_, path)| path.split_once('/'))
-                .is_some_and(|(_, key)| key == self.metadata.object_key)
-        {
-            return Err(CodecError::Inconsistent);
-        }
+        append_prepared(p, &self.request, &self.definition_sha256, &self.source_heads,
+            &self.prepared, self.metadata.provider, &self.metadata.object_key)?;
         self.metadata.append(p, MAX_BODY)
     }
 
@@ -190,6 +195,49 @@ impl Refresh {
         self.append(&mut body)?;
         Ok(Sha256::digest(body).to_vec())
     }
+}
+
+/// The private generation and the final refresh must commit exactly the same
+/// request, source vector and physical target, up to the assigned object version.
+pub(super) fn append_prepared(
+    p: &mut Vec<u8>, request: &Request, definition: &Hash, heads: &[u64],
+    row: &ManagedIcebergTable, provider: crate::object::ObjectProvider, key: &str,
+) -> Result<(), CodecError> {
+    request.append(p)?;
+    let id = &request.identity;
+    if request.epoch == 0
+        || id.sources.len() != heads.len()
+        || request.generation() == [0; 16]
+    {
+        return Err(CodecError::Inconsistent);
+    }
+    require_hash(definition)?;
+    p.extend(definition);
+    for revision in heads {
+        if !(1..=i64::MAX as u64).contains(revision) {
+            return Err(CodecError::Bounds);
+        }
+        p.extend(revision.to_be_bytes());
+    }
+    if row.tenant != id.name.tenant
+        || row.catalog != id.name.catalog
+        || row.catalog_incarnation != id.catalog_incarnation
+        || row.catalog_revision != id.catalog_revision
+        || row.namespace != CANDIDATE_SCHEMA
+        || row.table != request.candidate()
+        || row.previous_metadata_location.is_some()
+        || row.head_revision != 1
+        || row.column_tags != Default::default()
+        || row.generated.is_some()
+        || id.sources.iter().any(|s| s.table_uuid == row.table_uuid)
+        || !owns_metadata(row, &row.metadata_location)
+        || provider != crate::object::ObjectProvider::S3
+        || !row.metadata_location.split_once("://")
+            .and_then(|(_, path)| path.split_once('/')).is_some_and(|(_, path)| path == key)
+    {
+        return Err(CodecError::Inconsistent);
+    }
+    row.append(p)
 }
 
 /// Kept independently of the query history retention horizon.

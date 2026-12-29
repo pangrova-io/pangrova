@@ -22,6 +22,7 @@ mod quality;
 mod quality_result;
 pub(super) mod refresh;
 mod security_audit;
+pub(super) mod seed;
 mod semantic;
 mod session;
 pub(super) mod stage_import;
@@ -159,6 +160,7 @@ impl Transition<'_> {
             SourceIntent::Embedding(i) => self.embedding(selected, i),
             SourceIntent::EventSlot(i) => self.event_slot(selected, i),
             SourceIntent::StreamCheckpoint(i) => self.freeze_checkpoint(selected, i),
+            SourceIntent::MaterializationSeed(i) => self.materialization_seed(selected, i),
             SourceIntent::MaterializationRefresh(i) => self.freeze_refresh(selected, i),
             SourceIntent::Materialization(i) => self.materialization_mutation(selected, i),
             SourceIntent::Stream(i) => self.stream_mutation(selected, i),

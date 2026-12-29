@@ -1487,6 +1487,7 @@ pub enum SourceIntent {
     Embedding(Box<crate::source::embedding::Intent>),
     EventSlot(Box<crate::source::event::slot::Command>),
     StreamCheckpoint(Box<crate::source::stream::checkpoint::Freeze>),
+    MaterializationSeed(Box<crate::source::materialization::SeedIntent>),
     MaterializationRefresh(Box<crate::source::materialization::Refresh>),
     Materialization(Box<crate::source::materialization::Intent>),
     Stream(Box<crate::source::stream::Intent>),
@@ -1547,6 +1548,7 @@ impl SourceIntent {
             | Self::Embedding(_)
             | Self::EventSlot(_)
             | Self::StreamCheckpoint(_)
+            | Self::MaterializationSeed(_)
             | Self::MaterializationRefresh(_)
             | Self::Materialization(_)
             | Self::Stream(_)
@@ -1587,6 +1589,7 @@ impl SourceIntent {
             SourceIntent::Embedding(_) => 58,
             SourceIntent::EventSlot(_) => 65,
             SourceIntent::StreamCheckpoint(_) => 60,
+            SourceIntent::MaterializationSeed(_) => 66,
             SourceIntent::MaterializationRefresh(_) => 63,
             SourceIntent::Materialization(_) => 61,
             SourceIntent::Stream(_) => 56,
@@ -1662,6 +1665,7 @@ impl SourceIntent {
             SourceIntent::Embedding(i) => i.append(p)?,
             SourceIntent::EventSlot(i) => i.append(p)?,
             SourceIntent::StreamCheckpoint(i) => i.append(p)?,
+            SourceIntent::MaterializationSeed(i) => i.append(p)?,
             SourceIntent::MaterializationRefresh(i) => i.append(p)?,
             SourceIntent::Materialization(i) => i.append(p)?,
             SourceIntent::Stream(i) => i.append(p)?,
@@ -1715,6 +1719,9 @@ impl SourceIntent {
             65 => SourceIntent::EventSlot(Box::new(crate::source::event::slot::Command::read(r)?)),
             60 => SourceIntent::StreamCheckpoint(Box::new(
                 crate::source::stream::checkpoint::Freeze::read(r)?,
+            )),
+            66 => SourceIntent::MaterializationSeed(Box::new(
+                crate::source::materialization::SeedIntent::read(r)?,
             )),
             63 => SourceIntent::MaterializationRefresh(Box::new(
                 crate::source::materialization::Refresh::read(r)?,
@@ -1933,6 +1940,7 @@ impl SourceIntent {
             (Self::StreamCheckpoint(i), SourceOutcome::StreamCheckpoint(o)) => {
                 i.operation_id()? == *o
             }
+            (Self::MaterializationSeed(i), SourceOutcome::Materialization(o)) => i.matches_outcome(o),
             (Self::MaterializationRefresh(i), SourceOutcome::MaterializationRefresh(o)) => {
                 i.operation_id()? == *o
             }
@@ -2103,6 +2111,11 @@ impl SourceIntent {
             Self::Embedding(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::EventSlot(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::StreamCheckpoint(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
+            Self::MaterializationSeed(i) => (
+                Role::Coordinator,
+                i.seed.request.owner.coordinator_certificate_sha256,
+                Some(i.seed.request.owner.coordinator_enrollment_revision),
+            ),
             Self::MaterializationRefresh(i) => (
                 Role::Coordinator,
                 i.request.owner.coordinator_certificate_sha256,
@@ -2222,6 +2235,7 @@ impl SourceAuthorityCommand {
         let required_operation = match intent {
             SourceIntent::EventSlot(i) => Some(i.operation_id()?),
             SourceIntent::StreamCheckpoint(i) => Some(i.operation_id()?),
+            SourceIntent::MaterializationSeed(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationRefresh(i) => Some(i.operation_id()?),
             SourceIntent::Materialization(i) => Some(i.operation_id()?),
             SourceIntent::Stream(i) => Some(i.operation_id()?),

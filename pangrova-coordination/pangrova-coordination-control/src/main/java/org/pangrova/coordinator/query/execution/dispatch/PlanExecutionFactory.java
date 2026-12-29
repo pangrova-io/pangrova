@@ -3,6 +3,11 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.query.dispatch.StatementResult;
+import org.pangrova.materialization.api.domain.InternalNamespace;
+import org.pangrova.parser.api.ast.statement.RefreshMaterializedViewStatement;
+import org.pangrova.parser.syntax.AntlrSqlParser;
+import org.pangrova.protocol.catalog.MaterializationTaskContract;
+import org.pangrova.query.session.SessionTableNames;
 
 import org.pangrova.query.api.enums.StatementCategory;
 
@@ -58,6 +63,8 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
             org.slf4j.LoggerFactory.getLogger(PlanExecutionFactory.class);
 
     private final ManagedInsertAuthority managed;
+    private final BiFunction<RefreshMaterializedViewStatement, StatementExecutionContext, InsertSelectStatement>
+            prepareRefresh;
     private final NativeDmlCompileFunction dmlDispatch;
     private final Consumer<String> writeCompleteCallback;
     private final BiFunction<String, QuerySession, String> explainCompiler;
@@ -74,6 +81,7 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
      */
     public PlanExecutionFactory(PlanExecutionFactoryContext ctx) {
         this.managed = null;
+        this.prepareRefresh = null;
         this.dmlDispatch = checkNotNull(ctx.dmlDispatch(), "dmlDispatch");
         this.writeCompleteCallback = ctx.writeCompleteCallback();
         this.explainCompiler = checkNotNull(ctx.explainCompiler(), "explainCompiler");
@@ -85,10 +93,18 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
     /** A dedicated Meta host has exactly one write shape. Other statements remain unregistered. */
     public static PlanExecutionFactory managedInsert(
             NativeDmlCompileFunction compile, ManagedInsertAuthority authority) {
-        return new PlanExecutionFactory(compile, authority);
+        return new PlanExecutionFactory(compile, authority, null);
     }
 
-    private PlanExecutionFactory(NativeDmlCompileFunction compile, ManagedInsertAuthority authority) {
+    /** Bind preparation once at host construction. Callers cannot supply an alternate plan or proof. */
+    public static PlanExecutionFactory managedInsert(NativeDmlCompileFunction compile, ManagedInsertAuthority authority,
+            BiFunction<RefreshMaterializedViewStatement, StatementExecutionContext, InsertSelectStatement> prepare) {
+        return new PlanExecutionFactory(compile, authority, checkNotNull(prepare, "refresh preparation"));
+    }
+
+    private PlanExecutionFactory(NativeDmlCompileFunction compile, ManagedInsertAuthority authority,
+            BiFunction<RefreshMaterializedViewStatement, StatementExecutionContext, InsertSelectStatement> prepare) {
+        this.prepareRefresh = prepare;
         this.managed = checkNotNull(authority, "managed INSERT authority");
         this.dmlDispatch = checkNotNull(compile, "dmlDispatch");
         this.writeCompleteCallback = null;
@@ -142,6 +158,42 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         }
         throw new UnsupportedOperationException(
                 "Unsupported plan statement: " + statement.getClass().getSimpleName());
+    }
+
+    /** Only the original foreground REFRESH handler may request the frozen private write. */
+    public StatementResult executeRefresh(RefreshMaterializedViewStatement statement, StatementExecutionContext ctx) {
+        if (prepareRefresh == null || ctx.session() == null || ctx.stateMachine() == null) throw deniedRefresh();
+        var session = ctx.session();
+        var admission = session.sqlSessionAdmission().orElseThrow(PlanExecutionFactory::deniedRefresh);
+        var state = ctx.stateMachine();
+        var owner = state.journalGrant();
+        var original = admission.acceptedQuery().orElseThrow(PlanExecutionFactory::deniedRefresh);
+        if (!ctx.queryId().equals(admission.queryId()) || !ctx.queryId().equals(session.queryId())
+                || owner == null || !owner.executionId().equals(ctx.queryId()) || state.terminalStateReady().isDone()
+                || !session.tenantId().equals(admission.state().owner().tenantId())
+                || !admission.foregroundProof().orElseThrow(PlanExecutionFactory::deniedRefresh)
+                        .identity().equals(session.userIdentity())
+                || session.stageImportWrite().isPresent() || session.internalMaterializationExecution()
+                || state.getSql() == null || !statement.equals(new AntlrSqlParser().parse(state.getSql()))) {
+            throw deniedRefresh();
+        }
+        var logical = SessionTableNames.resolveTableRef(statement.name().parts(), session);
+        var insert = prepareRefresh.apply(statement, ctx);
+        if (admission.acceptedQuery().orElseThrow(PlanExecutionFactory::deniedRefresh) != original
+                || !owner.equals(state.journalGrant()) || state.terminalStateReady().isDone()) throw deniedRefresh();
+        requireRefreshTarget(ctx.queryId(), logical.catalog(), insert);
+        // executeDml borrows the exact confirmed seed from the original admitted statement via managed.metadata.
+        return DAGCompletionEvaluator.awaitResult(executeDml(insert, ctx), ctx.queryId(), () -> { });
+    }
+
+    static void requireRefreshTarget(String execution, String catalog, InsertSelectStatement insert) {
+        if (insert == null || insert.overwrite() || insert.columns().isPresent()
+                || !insert.tableName().parts().equals(List.of(catalog, InternalNamespace.SCHEMA_NAME,
+                        MaterializationTaskContract.candidate(execution)))) throw deniedRefresh();
+    }
+
+    private static SecurityException deniedRefresh() {
+        return new SecurityException("Missing or changed original REFRESH admission");
     }
 
     private CompletionStage<StatementResult> executeDml(Statement statement, StatementExecutionContext ctx) {

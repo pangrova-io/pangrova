@@ -10,16 +10,16 @@ use meta_protocol::{
     object::ImmutableObjectRef,
     source::materialization::{
         capture_key, clock_key, refresh_key, ActiveGeneration, Capture, Declaration,
-        MaterializationCell as Cell, Refresh, CANDIDATE_PREFIX, CANDIDATE_SCHEMA,
+        MaterializationCell as Cell, Refresh, Seed, CANDIDATE_PREFIX, CANDIDATE_SCHEMA,
     },
     storage::PersistedLogId,
 };
 use sha2::{Digest, Sha256};
 
-fn conflict() -> PlanError {
+pub(super) fn conflict() -> PlanError {
     PlanError::Rejected(SourceAuthorityRejection::Conflict)
 }
-fn put(cell: Cell, g: u64, revision: u64) -> Result<Change, PlanError> {
+pub(super) fn put(cell: Cell, g: u64, revision: u64) -> Result<Change, PlanError> {
     Ok(Change::Put(
         cell.key(g).map_err(err)?,
         cell.encode(revision)
@@ -34,6 +34,16 @@ pub(in crate::source) fn authorize(
     now: InstantValue,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
+    authorize_seed(selected, &refresh.seed(), route, now, provider)
+}
+
+pub(super) fn authorize_seed(
+    selected: &mut Selected<'_, '_>,
+    refresh: &Seed,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<SourceAuthorization>> {
     let r = &refresh.request;
     let actor = &r.identity.subject;
     let query = &r.owner.execution_id;
@@ -43,7 +53,7 @@ pub(in crate::source) fn authorize(
     if subject.principal != actor.principal
         || subject.tenant != actor.tenant
         || subject.query_operation_id != query.as_bytes()
-        || subject.statement_sha256.as_slice() != refresh.operation_id().map_err(err)?
+        || subject.statement_sha256 != refresh.statement_sha256().map_err(err)?
     {
         return Ok(None);
     }
@@ -82,9 +92,9 @@ pub(in crate::source) fn authorize(
     Ok(Some(auth))
 }
 
-fn active(
+pub(super) fn active(
     selected: &mut Selected<'_, '_>,
-    refresh: &Refresh,
+    refresh: &Seed,
     now: InstantValue,
 ) -> Result<Box<Declaration>, PlanError> {
     let g = selected.generation;
@@ -175,7 +185,7 @@ fn current_seed(
     let Some(expires) = auth.expires_at else {
         return Ok(None);
     };
-    match active(selected, refresh, now) {
+    match active(selected, &refresh.seed(), now) {
         Ok(_) => {}
         Err(PlanError::Storage(error)) => return Err(error),
         Err(_) => return Ok(None),
@@ -238,7 +248,7 @@ pub(in crate::source) fn task_authority(
 
 /// Stage the SDK's first metadata version, never an ordinary DDL target. The enclosing
 /// transition owns the SQL admission, name, physical UUID, storage root and original receipt.
-fn prepare(
+pub(super) fn prepare(
     selected: &mut Selected<'_, '_>,
     row: &meta_protocol::managed::iceberg::ManagedIcebergTable,
     revision: u64,
@@ -314,7 +324,7 @@ impl Transition<'_> {
         if let Some(replay) = self.admit_ddl(selected)? {
             return Ok(replay);
         }
-        active(selected, refresh, cmd.observed_at)?;
+        active(selected, &refresh.seed(), cmd.observed_at)?;
         let g = selected.generation;
         let entry = Cell::Refresh(Box::new(refresh.clone()));
         if selected
@@ -326,7 +336,8 @@ impl Transition<'_> {
         let applied_revision = self.applied.index;
         Ok(Mutation {
             changes: {
-                let mut changes = prepare(selected, &refresh.prepared, applied_revision)?;
+                let mut changes = super::seed::consume(selected, refresh)?;
+                changes.extend(prepare(selected, &refresh.prepared, applied_revision)?);
                 changes.push(put(entry, g, applied_revision)?);
                 changes
             },
@@ -457,7 +468,7 @@ pub(super) fn publish(
     {
         return Err(PlanError::Denied);
     }
-    let declaration = active(selected, &refresh, cmd.observed_at)?;
+    let declaration = active(selected, &refresh.seed(), cmd.observed_at)?;
     let references = plan.references()?;
     let original = |raw: &[u8]| ImmutableObjectRef::decode(raw, 1024 * 1024).map_err(err);
     let mut next = declaration.clone();

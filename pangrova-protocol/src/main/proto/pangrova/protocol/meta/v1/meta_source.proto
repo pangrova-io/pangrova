@@ -197,6 +197,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_STREAM_CHECKPOINT = 60;
   SOURCE_INTENT_KIND_MATERIALIZATION = 61;
   SOURCE_INTENT_KIND_MATERIALIZATION_REFRESH = 63;
+  SOURCE_INTENT_KIND_MATERIALIZATION_SEED = 66;
   SOURCE_INTENT_KIND_STREAM = 56;
   SOURCE_INTENT_KIND_SECURITY_AUDIT = 52;
   SOURCE_INTENT_KIND_PAIMON_CREATE = 55;
@@ -241,6 +242,9 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope stream_checkpoint = 41;
     IntentEnvelope materialization = 42;
     IntentEnvelope materialization_refresh = 44;
+    // A single original Coordinator stages private SDK metadata before freeze.
+    // Reserve, Start, Ack and Verify share one version-independent statement.
+    IntentEnvelope materialization_seed = 47;
     IntentEnvelope stream = 37;
     IntentEnvelope security_audit = 33;
     IntentEnvelope paimon_create = 36;
