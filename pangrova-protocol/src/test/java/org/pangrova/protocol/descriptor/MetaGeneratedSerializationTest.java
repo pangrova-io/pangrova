@@ -2,6 +2,7 @@ package org.pangrova.protocol.descriptor;
 
 import com.google.protobuf.Message;
 import org.junit.jupiter.api.Test;
+import org.pangrova.protocol.meta.v1.IndexDefinitionObservation;
 import org.pangrova.protocol.meta.v1.ManagedIcebergNamespaceNames;
 import org.pangrova.protocol.meta.v1.ManagedIcebergTableNames;
 import org.pangrova.protocol.meta.v1.SourceCatalogAclCatalog;
@@ -15,6 +16,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -45,6 +47,19 @@ class MetaGeneratedSerializationTest {
                 .addNames("sales").addNames("分析").build(), ManagedIcebergNamespaceNames.class);
         verifyRoundTrip(ManagedIcebergTableNames.newBuilder().setAuthorizationRevision(3)
                 .setNamespace("sales").addNames("orders").addNames("订单").build(), ManagedIcebergTableNames.class);
+    }
+
+    @Test
+    void indexDefinitionSerializesOrderedColumnsThroughProtobufPayload() throws Exception {
+        List<String> columns = List.of("vector_z", "分析", "vector_a");
+        IndexDefinitionObservation original = IndexDefinitionObservation.newBuilder()
+                .setName("index_example")
+                .addAllColumns(columns)
+                .build();
+        assertEquals(columns, original.getColumnsList());
+        IndexDefinitionObservation parsed = IndexDefinitionObservation.parseFrom(original.toByteArray());
+        assertEquals(columns, parsed.getColumnsList());
+        verifyRoundTrip(original, IndexDefinitionObservation.class);
     }
 
     @Test
