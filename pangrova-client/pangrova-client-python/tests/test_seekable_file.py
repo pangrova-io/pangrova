@@ -375,6 +375,34 @@ class SeekableFileTest(unittest.TestCase):
                             stream.read(1)
                         self.assertEqual(stream.tell(), 0)
 
+    def test_none_size_uses_default_read_and_readline_bounds_on_a_file_slice(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "lines.bin"
+            path.write_bytes(b"|a\nbcd!|")
+            fixture = SparseRangeFixture(path, self.location)
+            with fixture.worker() as worker, coordinator(fixture.coordinator(worker)) as url:
+                with Client(url, allow_insecure=True) as client:
+                    files = FileClient(client, worker_origins=[worker], allow_insecure=True)
+                    version = files.stat(self.location)
+                    with files.open_seekable(version, start=1, stop=7, window_bytes=2, max_read_bytes=3) as stream:
+                        for args in ((), (None,), (-1,), (-2,)):
+                            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "byte bound"):
+                                stream.read(*args)
+                        self.assertEqual((stream.read(0), stream.readline(0)), (b"", b""))
+                        self.assertEqual((stream.tell(), fixture.ranges), (0, []))
+                        for args in ((), (-1,), (-2,), (None,)):
+                            stream.seek(0)
+                            self.assertEqual(stream.readline(*args), b"a\n")
+                        with self.assertRaisesRegex(ValueError, "line exceeds"):
+                            stream.readline(None)
+                        self.assertEqual(stream.tell(), 2)
+                        self.assertEqual(stream.read(1), b"b")
+                        self.assertEqual(stream.read(None), b"cd!")
+                        self.assertEqual(stream.read(None), b"")
+                        self.assertEqual(stream.readline(None), b"")
+                        self.assertEqual(stream.tell(), 6)
+                    self.assertTrue(all(1 <= start < stop <= 7 for start, stop in fixture.ranges))
+
     def test_empty_file_and_out_of_range_seeks_never_request_body(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "empty.bin"
