@@ -4857,10 +4857,12 @@ artifacts:
       - org.pangrova.streaming.api.watermark
     pomDependencies:
       pangrova-common: compile
+      pangrova-metastore-api: compile
       pangrova-types: compile
     imports:
       main:
         - pangrova-common
+        - pangrova-metastore-api
         - pangrova-types
       test: []
     exportedPackages:

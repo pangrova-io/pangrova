@@ -4,6 +4,7 @@ import org.pangrova.common.enums.CdcTargetKind;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService.HistoryReceipt;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
+import org.pangrova.metastore.client.MetadataListRequest;
 import org.pangrova.metastore.client.StreamDefinitionClient.Definition;
 import org.pangrova.metastore.client.StreamDefinitionClient.Scope;
 import org.pangrova.query.api.session.QuerySession;
@@ -32,11 +33,14 @@ record MetaRetainedEventSource(CoordinatorMetaCatalogAuthority catalog, MetaSour
             throw new AccessDeniedException("Event history requires the current tenant");
         }
         var scope = new Scope(session.tenantId(), identity.principal(), access.revision());
-        var definitions = access.runtime().streamDefinitions();
+        var metadata = access.runtime().metadataReadScope();
+        var definitions = metadata.streamDefinitions();
         try {
             var result = observe(() -> {
                 access.requireLive();
-                var rows = definitions.read(scope, Optional.of(name), access.deadline(), access.workflow());
+                var rows = metadata.readList(
+                        MetadataListRequest.streamDefinitions(StreamState.READ_SCHEMA, scope, Optional.of(name)),
+                        access.deadline(), access.workflow());
                 access.requireLive();
                 return rows.stream().findFirst();
             }, row -> MetaStreamDefinitions.readOriginal(scope, row, objects, access.workflow(), access::requireLive),
@@ -63,7 +67,8 @@ record MetaRetainedEventSource(CoordinatorMetaCatalogAuthority catalog, MetaSour
             throw new AccessDeniedException("Event history requires the current tenant");
         }
         var scope = new Scope(session.tenantId(), identity.principal(), access.revision());
-        var definitions = access.runtime().streamDefinitions();
+        var metadata = access.runtime().metadataReadScope();
+        var definitions = metadata.streamDefinitions();
         try {
             access.requireLive();
             var event = definitions.readEvent(scope, executionId, access.deadline(), access.workflow());
@@ -81,7 +86,9 @@ record MetaRetainedEventSource(CoordinatorMetaCatalogAuthority catalog, MetaSour
                     || !stream.checkpointId().equals("stream:" + row.checkpoint())) return Optional.empty();
             var history = new MetaCdcHistory(scope, row, (last, before) -> original.page());
             history.committedCdcRange(Optional.of(executionId), executionId);
-            var current = definitions.read(scope, Optional.of(row.name()), access.deadline(), access.workflow());
+            var current = metadata.readList(
+                    MetadataListRequest.streamDefinitions(StreamState.READ_SCHEMA, scope, Optional.of(row.name())),
+                    access.deadline(), access.workflow());
             access.requireLive();
             if (current.isEmpty() || !sameDefinition(row, current.get(0))) return Optional.empty();
             return history.original(session, table, executionId);

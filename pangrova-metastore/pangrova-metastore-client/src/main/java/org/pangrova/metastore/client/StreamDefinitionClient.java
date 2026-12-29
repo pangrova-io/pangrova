@@ -201,7 +201,7 @@ public final class StreamDefinitionClient extends SourceObjectTransfer<StreamDef
     }
 
     /** Read one exact name or the complete bounded tenant selection visible to this principal. */
-    public List<Definition> read(Scope scope, Optional<String> name, Instant deadline, MetaCallDeadline workflow)
+    List<Definition> read(Scope scope, Optional<String> name, Instant deadline, MetaCallDeadline workflow)
             throws IOException {
         return select(scope, name, Optional.empty(), Optional.empty(), deadline, workflow).rows();
     }

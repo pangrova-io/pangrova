@@ -4,7 +4,10 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.api.MetadataReadSchema;
 
+import java.io.IOException;
 import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
 
 /**
  * A registered, typed, complete bounded metadata list. Each supported projection
@@ -13,6 +16,8 @@ import java.time.Instant;
 @Internal
 public abstract sealed class MetadataListRequest<R, E extends Exception> {
     private static final MetadataReadSchema SEMANTIC_STATUS = new MetadataReadSchema("semantic", "view-version-status", 1);
+
+    private static final MetadataReadSchema STREAM_DEFINITIONS = new MetadataReadSchema("streaming", "stream-definitions", 1);
 
     private final MetadataReadSchema schema;
 
@@ -50,6 +55,32 @@ public abstract sealed class MetadataListRequest<R, E extends Exception> {
         SemanticViewAuthorityClient.ReadResult execute(
                 MetaClient client, MetaRoute route, Instant deadline, MetaCallDeadline workflow) {
             return client.semanticViewAuthority(route).statuses(scope, limit, deadline, workflow);
+        }
+    }
+    /** Exact stream name or the original complete bounded list of stream definitions. */
+    public static MetadataListRequest<List<StreamDefinitionClient.Definition>, IOException> streamDefinitions(
+            MetadataReadSchema schema, StreamDefinitionClient.Scope scope, Optional<String> name) {
+        if (!STREAM_DEFINITIONS.equals(schema)) {
+            throw new IllegalArgumentException("Unsupported stream definitions read schema");
+        }
+        return new StreamDefinitions(schema, scope, name);
+    }
+
+    private static final class StreamDefinitions
+            extends MetadataListRequest<List<StreamDefinitionClient.Definition>, IOException> {
+        private final StreamDefinitionClient.Scope scope;
+        private final Optional<String> name;
+
+        private StreamDefinitions(MetadataReadSchema schema, StreamDefinitionClient.Scope scope, Optional<String> name) {
+            super(schema);
+            this.scope = scope;
+            this.name = name;
+        }
+
+        @Override
+        List<StreamDefinitionClient.Definition> execute(
+                MetaClient client, MetaRoute route, Instant deadline, MetaCallDeadline workflow) throws IOException {
+            return client.streamDefinitions(route).read(scope, name, deadline, workflow);
         }
     }
 }

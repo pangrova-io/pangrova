@@ -448,7 +448,7 @@ artifacts:
     moduleName: org.pangrova.streaming.api
     packageRoots: [org.pangrova.streaming.api]
     exports: [org.pangrova.streaming.api]
-    allowedImports: [pangrova-common, pangrova-types]
+    allowedImports: [pangrova-common, pangrova-types, pangrova-metastore-api]
     forbiddenImports: [pangrova-streaming-pipeline, pangrova-streaming-source-kafka, pangrova-streaming-formats-builtin, pangrova-metastore-streaming-postgresql, pangrova-coordination-control, pangrova-worker]
     providers: {}
 

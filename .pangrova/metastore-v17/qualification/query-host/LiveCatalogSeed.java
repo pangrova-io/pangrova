@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import org.pangrova.server.coordinator.bootstrap.LiveMetaQueryHost;
+import org.pangrova.streaming.api.checkpoint.StreamState;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -49,6 +50,7 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         private CoordinatorMembershipSession member;
         private ExecutionOwnerClient leaders;
         private SourceCoordinatorActor actor;
+        private SelectedMetaScope metadata;
         private StreamDefinitionClient definitions;
 
         StreamCase(org.pangrova.server.coordinator.bootstrap.LiveStreamCheckpoint source) {
@@ -56,13 +58,14 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
         }
 
         void attach(CoordinatorMembershipSession session, ExecutionOwnerClient owners,
-                SourceCatalogIntentCodec.DdlOwner owner, StreamDefinitionClient client) {
+                SourceCatalogIntentCodec.DdlOwner owner, SelectedMetaScope selected) {
             var identity = session.expectedPrivatePeerFence().getIdentity();
             actor = new SourceCoordinatorActor(HEX.parseHex(owner.coordinatorCertificate()), owner.enrollmentRevision(),
                     identity.getCoordinatorId(), identity.getIncarnation());
             member = session;
             leaders = owners;
-            definitions = client;
+            metadata = selected;
+            definitions = selected.streamDefinitions();
         }
 
         void freeze() throws Exception {
@@ -78,7 +81,8 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             assertEquals(1, page.rows().size());
             var row = page.rows().get(0);
             assertEquals("order_changes", row.name());
-            var selected = definitions.read(row.scope(), Optional.of(row.name()), page.expiresAt(), guard);
+            var selected = metadata.readList(MetadataListRequest.streamDefinitions(
+                    StreamState.READ_SCHEMA, row.scope(), Optional.of(row.name())), page.expiresAt(), guard);
             assertEquals(1, selected.size());
             var definition = selected.get(0);
             assertEquals(row.checkpoint(), definition.checkpoint());
@@ -285,7 +289,8 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             assertArrayEquals(bytes, bucket.readExact(installed.config().revision(), LIMIT));
             session.confirmCatalogConfigPolicy(interval, session.readCatalogConfigPolicy(interval));
             assertEquals(ready.getFence(), session.commitInvalidation(interval, end).getFence());
-            stream.get().attach(session, owners, owner, coordinator.streamDefinitions(source));
+            stream.get().attach(session, owners, owner,
+                    SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(source)));
         } else {
             session.beginDrain(end);
             assertEquals(CoordinatorMemberLifecycle.COORDINATOR_MEMBER_RETIRED, session.retire(end).getLifecycle());
@@ -393,7 +398,9 @@ record LiveCatalogSeed(VersionedTestBucket bucket, boolean alter, Optional<LiveQ
             }
         }
         reader.markReady(baseline, end);
-        if (stream.isPresent()) stream.get().source.verifyRestored(coordinator.streamDefinitions(source));
+        if (stream.isPresent()) {
+            stream.get().source.verifyRestored(SelectedMetaScope.bind(coordinator, MetaWireCodec.encodeRoute(source)));
+        }
         if (write.enabled()) {
             verifyPublication(coordinator.managedIcebergCatalogAuthority(source));
             reader.beginDrain(end);

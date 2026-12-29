@@ -7,6 +7,8 @@ import org.pangrova.common.exception.StaleEpochException;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.metastore.client.SourceObjectTransfer;
+import org.pangrova.metastore.client.MetadataListRequest;
+import org.pangrova.metastore.client.SelectedMetaScope;
 import org.pangrova.metastore.client.StreamDefinitionClient;
 import org.pangrova.metastore.client.StreamDefinitionClient.Control;
 import org.pangrova.metastore.client.StreamDefinitionClient.Definition;
@@ -38,6 +40,7 @@ final class MetaStreamDefinitions implements StreamStateStore {
     private final MetaQueryJournalPublisher.InitialQueryEvent binding;
     private final CoordinatorMetaCatalogAuthority.Access access;
     private final Scope scope;
+    private final SelectedMetaScope metadata;
     private final StreamDefinitionClient authority;
     private final Optional<MetaSourceObjects> objects;
     private final Instant deadline;
@@ -56,7 +59,8 @@ final class MetaStreamDefinitions implements StreamStateStore {
         if (claim != null && !claim.equals(tenant)) throw denied();
         this.access = catalog.read(tenant, identity.principal());
         this.scope = new Scope(tenant, identity.principal(), access.revision());
-        this.authority = access.runtime().streamDefinitions();
+        this.metadata = access.runtime().metadataReadScope();
+        this.authority = metadata.streamDefinitions();
         this.deadline = List.of(access.deadline(), binding.admissionExpiry(), binding.owner().anchor().expiresAt())
                 .stream().min(Instant::compareTo).orElseThrow();
         access.workflow().limit(deadline);
@@ -136,7 +140,9 @@ final class MetaStreamDefinitions implements StreamStateStore {
         try {
             requireCurrent();
             var result = new ArrayList<StreamState>();
-            var rows = authority.read(scope, name, deadline, access.workflow());
+            var rows = metadata.readList(
+                    MetadataListRequest.streamDefinitions(StreamState.READ_SCHEMA, scope, name),
+                    deadline, access.workflow());
             for (var row : rows) {
                 result.add(readOriginal(scope, row, storage(), access.workflow(), this::requireCurrent));
             }

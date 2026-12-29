@@ -21,6 +21,8 @@ import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.RaftLogId;
 import org.pangrova.protocol.meta.v1.ReadSemanticViewRequest;
 import org.pangrova.protocol.meta.v1.ReadSemanticViewResponse;
+import org.pangrova.protocol.meta.v1.ReadStreamDefinitionsRequest;
+import org.pangrova.protocol.meta.v1.ReadStreamDefinitionsResponse;
 import org.pangrova.protocol.meta.v1.SemanticAbsent;
 import org.pangrova.protocol.meta.v1.SemanticPublicationObservation;
 import org.pangrova.protocol.meta.v1.SemanticSourceTable;
@@ -32,10 +34,13 @@ import org.pangrova.protocol.meta.v1.SemanticVersionQuery;
 import org.pangrova.protocol.meta.v1.SemanticViewObservation;
 import org.pangrova.protocol.meta.v1.SourceAuthorityServiceGrpc;
 import org.pangrova.protocol.meta.v1.SourceAuthorityUnavailable;
+import org.pangrova.protocol.meta.v1.StreamDefinitionPage;
+import org.pangrova.protocol.meta.v1.StreamDefinitionRecord;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -45,6 +50,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -212,6 +218,42 @@ final class SemanticViewAuthorityClientTlsTest {
         }
     }
 
+    @Test
+    void registeredStreamListKeepsExactAndCompleteResultsAndCheckedFailure() throws Exception {
+        try (var f = new Fixture()) {
+            var selected = SelectedMetaScope.bind(f.client, MetaWireCodec.encodeRoute(ROUTE));
+            var schema = new MetadataReadSchema("streaming", "stream-definitions", 1);
+            var scope = new StreamDefinitionClient.Scope("acme", "alice", 7);
+            var deadline = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(15));
+            var all = MetadataListRequest.streamDefinitions(schema, scope, Optional.empty());
+            assertEquals(List.of(), selected.readList(all, deadline, workflow(deadline)));
+            var row = StreamDefinitionRecord.newBuilder().setName("orders-stream")
+                    .setCheckpoint(ByteString.copyFrom(java.nio.ByteBuffer.allocate(16).putLong(1).putLong(2).array()))
+                    .setEpoch(1).setCatalog("lake").setSchema("sales").setTable("orders")
+                    .setOriginal(reference(128)).setCreatedAt(MetaWireCodec.encodeInstant(CREATED))
+                    .setUpdatedAt(MetaWireCodec.encodeInstant(CREATED)).build();
+            f.service.streamRows = List.of(row);
+            var exact = MetadataListRequest.streamDefinitions(schema, scope, Optional.of(row.getName()));
+            var point = selected.readList(exact, deadline, workflow(deadline));
+            assertEquals(1, point.size());
+            assertEquals(row.getName(), point.get(0).name());
+            assertEquals("rev-1", point.get(0).original().versionId());
+            assertEquals(SHA, point.get(0).digest());
+            assertEquals(row.getName(), f.service.lastStream.getName());
+            var another = row.toBuilder().setName("returns-stream")
+                    .setCheckpoint(ByteString.copyFrom(java.nio.ByteBuffer.allocate(16).putLong(3).putLong(4).array()))
+                    .build();
+            f.service.streamRows = List.of(row, another);
+            assertEquals(List.of("orders-stream", "returns-stream"),
+                    selected.readList(all, deadline, workflow(deadline)).stream()
+                            .map(StreamDefinitionClient.Definition::name).toList());
+            assertEquals(false, f.service.lastStream.hasName());
+            f.service.streamUnavailable = true;
+            assertEquals("Stream read unavailable: UNAVAILABLE", assertThrows(IOException.class,
+                    () -> selected.readList(all, deadline, workflow(deadline))).getMessage());
+        }
+    }
+
     private static void dataLoss(Runnable action) {
         assertEquals(Status.Code.DATA_LOSS,
                 assertThrows(StatusRuntimeException.class, action::run).getStatus().getCode());
@@ -245,6 +287,28 @@ final class SemanticViewAuthorityClientTlsTest {
         volatile ReadSemanticViewRequest last;
         volatile Consumer<SemanticViewObservation.Builder> value;
         volatile SourceAuthorityUnavailable.Reason unavailable;
+        volatile ReadStreamDefinitionsRequest lastStream;
+        volatile List<StreamDefinitionRecord> streamRows = List.of();
+        volatile boolean streamUnavailable;
+
+        @Override
+        public void readStreamDefinitions(ReadStreamDefinitionsRequest request, StreamObserver<ReadStreamDefinitionsResponse> out) {
+            lastStream = request;
+            var now = Instant.now();
+            var result = ReadStreamDefinitionsResponse.newBuilder();
+            if (streamUnavailable) {
+                result.setUnavailable(SourceAuthorityUnavailable.newBuilder()
+                        .setReason(SourceAuthorityUnavailable.Reason.UNAVAILABLE));
+            } else {
+                result.setPage(StreamDefinitionPage.newBuilder().setSelection(request)
+                        .setApplied(RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(8))
+                        .setObservedAt(MetaWireCodec.encodeInstant(now.minusMillis(1)))
+                        .setObservationExpiresAt(MetaWireCodec.encodeInstant(now.plusSeconds(3)))
+                        .addAllRows(streamRows));
+            }
+            out.onNext(result.build());
+            out.onCompleted();
+        }
 
         @Override
         public void readSemanticView(ReadSemanticViewRequest request, StreamObserver<ReadSemanticViewResponse> out) {

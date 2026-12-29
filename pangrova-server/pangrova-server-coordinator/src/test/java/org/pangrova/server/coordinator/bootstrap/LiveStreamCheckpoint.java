@@ -5,10 +5,13 @@ import org.apache.kafka.clients.admin.NewTopic;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.MetadataListRequest;
+import org.pangrova.metastore.client.SelectedMetaScope;
 import org.pangrova.metastore.client.StreamCheckpointClient;
 import org.pangrova.metastore.client.StreamDefinitionClient;
 import org.pangrova.protocol.meta.v1.StreamEnrollment;
 import org.pangrova.protocol.meta.v1.StreamWatermarkPolicy;
+import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.coordinator.CdcSourceRegistry;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
@@ -66,11 +69,12 @@ public final class LiveStreamCheckpoint implements AutoCloseable {
         }
     }
 
-    public void verifyRestored(StreamDefinitionClient authority) throws IOException {
+    public void verifyRestored(SelectedMetaScope metadata) throws IOException {
         var duration = java.time.Duration.ofSeconds(5);
         var deadline = MetaCallDeadline.absoluteAfter(duration);
-        var restored = authority.read(scope, java.util.Optional.of(initial.name()), deadline,
-                MetaCallDeadline.start(deadline, duration));
+        var restored = metadata.readList(MetadataListRequest.streamDefinitions(
+                StreamState.READ_SCHEMA, scope, java.util.Optional.of(initial.name())),
+                deadline, MetaCallDeadline.start(deadline, duration));
         assertThat(restored).hasSize(1);
         var row = restored.get(0);
         assertThat(row.checkpoint()).isEqualTo(initial.checkpoint());
