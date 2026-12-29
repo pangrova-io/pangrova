@@ -122,8 +122,14 @@ public final class StageImportAuthorityClient {
         return MetaWireCodec.snapshot(original);
     }
 
+    /** Submit a registered business command on this original selected Stage driver. */
+    public MutationOutcome<Long> submit(MetadataConfirmedWriteRequest.StageSubmission request,
+            MetaCallDeadline workflow) {
+        return Objects.requireNonNull(request).submitOn(this, workflow);
+    }
+
     /** Resolve a missing acknowledgement only by its original command, with no redispatch. */
-    public MutationOutcome<Long> submit(SourceCoordinatorActor actor, ByteString original,
+    MutationOutcome<Long> submit(SourceCoordinatorActor actor, ByteString original,
             Instant deadline, MetaCallDeadline workflow) {
         return commit(actor, checked(original), 0, ByteString.EMPTY, deadline, workflow);
     }

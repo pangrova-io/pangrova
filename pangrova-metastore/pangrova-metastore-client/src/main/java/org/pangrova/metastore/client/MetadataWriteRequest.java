@@ -13,24 +13,13 @@ import java.util.Objects;
  * never constructs a different command.
  */
 @Internal
-public abstract sealed class MetadataWriteRequest<M, R, E extends Exception> {
+public abstract sealed class MetadataWriteRequest<M, R, E extends Exception>
+        extends MetadataMutationRequest<M, E> {
     private static final MetadataWriteSchema QUALITY_RULE_DEFINITION =
             new MetadataWriteSchema("quality", "rule-definition", 1);
 
-    private final MetadataWriteSchema schema;
-    private final Instant originalDeadline;
-
     private MetadataWriteRequest(MetadataWriteSchema schema, Instant originalDeadline) {
-        this.schema = schema;
-        this.originalDeadline = Objects.requireNonNull(originalDeadline, "originalDeadline");
-    }
-
-    public final MetadataWriteSchema schema() {
-        return schema;
-    }
-
-    final Instant originalDeadline() {
-        return originalDeadline;
+        super(schema, originalDeadline);
     }
 
     abstract M execute(MetaClient client, MetaRoute route, MetaCallDeadline workflow) throws E;

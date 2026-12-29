@@ -2530,6 +2530,7 @@ artifacts:
       pangrova-execution-api: compile
       pangrova-file: compile
       pangrova-filesystem-api: compile
+      pangrova-metastore-api: compile
       pangrova-security-api: compile
     imports:
       main:
@@ -2537,6 +2538,7 @@ artifacts:
         - pangrova-execution-api
         - pangrova-file
         - pangrova-filesystem-api
+        - pangrova-metastore-api
         - pangrova-security-api
       test:
         - pangrova-common

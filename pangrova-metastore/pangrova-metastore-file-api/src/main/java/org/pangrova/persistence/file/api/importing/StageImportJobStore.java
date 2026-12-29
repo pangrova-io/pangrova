@@ -13,6 +13,7 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.object.FileStat;
+import org.pangrova.metastore.api.MetadataWriteSchema;
 
 import java.time.Instant;
 import java.util.List;
@@ -205,6 +206,9 @@ public interface StageImportJobStore extends StageImportIntents {
                       String profileName, UUID profileIncarnation, long profileRevision,
                       Destination destination, String backendSha256, StagePublicationMode publicationMode,
                       StageSourceSelection selection) {
+        public static final MetadataWriteSchema WRITE_SCHEMA =
+                new MetadataWriteSchema("stage-import", "submission", 1);
+
         public Submission {
             Objects.requireNonNull(importId);
             Objects.requireNonNull(stageId);

@@ -1237,7 +1237,7 @@ artifacts:
     moduleName: org.pangrova.persistence.file.api
     packageRoots: [org.pangrova.persistence.file.api]
     exports: [org.pangrova.persistence.file.api]
-    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-file, pangrova-filesystem-api, pangrova-security-api]
+    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-file, pangrova-filesystem-api, pangrova-metastore-api, pangrova-security-api]
     forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-server-coordinator, pangrova-metadata-catalog, pangrova-metastore-generation-postgresql, pangrova-metastore-generation-api, pangrova-metastore-file-postgresql, pangrova-protocol, pangrova-security-access, pangrova-table, pangrova-metastore-workflow-api, pangrova-metastore-workflow-postgresql]
     friendExports:
       pangrova-file: [org.pangrova.file.api]

@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import com.google.protobuf.ByteString;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.exception.FileStorageException;
+import org.pangrova.metastore.client.MetadataConfirmedWriteRequest;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Head;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Owner;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Page;
@@ -38,7 +39,8 @@ final class MetaStageImportIntents implements StageImportIntents {
         var original = MetaStageImportSubmission.encode(submission);
         var outcome = MetaFileRegistryCall.invoke(runtime, "submit Stage import",
                 (client, actor, deadline, workflow) ->
-                        client.stageImports().submit(actor, original, deadline, workflow));
+                        client.stageImports().submit(MetadataConfirmedWriteRequest.stageSubmission(
+                                Submission.WRITE_SCHEMA, actor, original, deadline), workflow));
         if (outcome instanceof Refused<Long> refused) {
             if (refused.reason() == Reason.CONFLICT) {
                 // Only an already committed, byte-identical request satisfies a concurrent submission.
