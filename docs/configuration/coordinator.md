@@ -799,30 +799,23 @@ the publication until query tasks have drained.
 
 ## CDC checkpoint ordering
 
-Install PostgreSQL schema V370 before starting the Coordinator for
-[committed event reads](../sql-reference/streaming.md#read-the-latest-committed-event-batch).
-Each CDC receipt receives a commit ordinal in the transaction that marks
-it committed. Concurrent commits to the same tenant, stream and generation
-serialize at this step. A rollback can leave a gap. Replaying a terminal
-receipt preserves its ordinal. Ordinary writes and checkpoint lookups
-do not take the stream commit lock.
+Use the Meta stream incarnation and committed execution ID to identify a
+batch. The accepted source publication and the partition checkpoint must
+advance in one conditional write. A conflict leaves the original offset
+unchanged. Replaying the same command must preserve the original receipt.
+Neither wall-clock time nor offsets in different Kafka partitions establish
+the latest commit.
 
-Wall-clock timestamps remain available for diagnostics. Use the returned
-execution ID to identify a batch. Ordering by timestamp or comparing
-offsets across Kafka partitions cannot establish the latest commit.
-Receipts without a commit ordinal cannot establish a stream head. The
-schema does not reconstruct ordering from historical timestamps.
+[Retained event reads](../sql-reference/streaming.md#read-the-latest-committed-event-batch)
+require the signed history role, authenticated tenancy, protected source
+objects and the original journal and Dataset services. If these services
+are absent, the Coordinator rejects the role at startup. A history-only
+Worker cannot stage files or acknowledge ordinary writes. The private
+listener checks the live registered certificate, original task seal and
+snapshot lease for each proof.
 
-For a realtime event write, PostgreSQL checks the accepted catalog head
-again when it commits the CDC receipt. A concurrent base publication must
-finish first or wait until this transaction ends. If the original base has
-changed, the transaction fails without advancing the source offset.
-Investigate the pending publication against the original catalog generation
-before resuming ingestion.
-
-When freezing a history read, the Coordinator sends the original
-initialization transaction's object key, version, size and digest from
-PostgreSQL alongside the accepted manifest. The Worker must return that
+The initialization object's key, version, size and digest must match
+the accepted manifest. The Worker must return that
 exact transaction in its physical inventory. A newer version at the same
 key cannot replace it. Keep the original transaction under the same
 retention policy as the manifest and the event data.

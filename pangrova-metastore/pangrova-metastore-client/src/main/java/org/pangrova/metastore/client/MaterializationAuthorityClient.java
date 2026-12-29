@@ -25,6 +25,7 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 /** Current, ACL-filtered publication headers and their exact protected object identities. */
@@ -82,10 +83,12 @@ public final class MaterializationAuthorityClient {
         }
     }
 
-    /** A declaration reserves a name while waiting for the first successful refresh. */
+    public record ActiveGeneration(UUID id, long revision, Instant publishedAt) {}
+
+    /** The same declaration continues to own its name after publication. */
     public record Declaration(Name name, String catalogIncarnation, long catalogRevision, UUID incarnation,
             long epoch, boolean suspended, boolean dynamicTable, Instant created, Instant updated,
-            ExactObjectRevision original, String digest, List<Source> sources) {
+            ExactObjectRevision original, String digest, List<Source> sources, Optional<ActiveGeneration> active) {
         public Declaration {
             sources = List.copyOf(sources);
         }
@@ -124,6 +127,25 @@ public final class MaterializationAuthorityClient {
             workflow.requireLive();
             return heads;
         }
+    }
+
+    public sealed interface RefreshResult permits Frozen, Rejected, Unconfirmed {}
+
+    public record Frozen(long revision) implements RefreshResult {}
+
+    public record Rejected(SourceAuthorityUnavailable.Reason reason) implements RefreshResult {}
+
+    public record Unconfirmed() implements RefreshResult {}
+
+    /** Freeze one SQL authority and source cut. Only the separate native CAS publishes a generation. */
+    public RefreshResult freeze(MaterializationDefinitionClient.Intent selection,
+            Instant deadline, MetaCallDeadline workflow) {
+        var request = selection.requestRefresh(route, deadline);
+        return new SourceMutationCall<RefreshResult>(channel, request, receipt -> {
+            SourceAuthorityChecks.requireReceipt(request, receipt);
+            if (!request.getOperationId().equals(receipt.getMaterializationRefreshSha256())) throw invalid();
+            return new Frozen(receipt.getAppliedRevision());
+        }, Rejected::new, new Unconfirmed()).mutate(deadline, workflow);
     }
 
     /** Both visible heads and every dependency are checked under the statement's exact authorization revision. */
@@ -208,6 +230,20 @@ public final class MaterializationAuthorityClient {
         return List.copyOf(sources);
     }
 
+    private static Optional<ActiveGeneration> publication(MaterializationDirectory directory,
+            org.pangrova.protocol.meta.v1.MaterializationDeclaration row, java.util.Set<UUID> ids,
+            Instant created, Instant updated) {
+        if (!row.hasActive()) return Optional.empty();
+        var active = row.getActive();
+        if (!active.hasPublishedAt()) throw invalid();
+        var publishedAt = ReadObservationChecks.requireInstant(active.getPublishedAt(), "Invalid publication time");
+        var generation = uuid(active.getGenerationId());
+        if (row.getEpoch() == 0 || !ids.add(generation) || active.getRevision() <= 0
+                || active.getRevision() > directory.getPublicationRevision()
+                || publishedAt.isBefore(created) || publishedAt.isAfter(updated)) throw invalid();
+        return Optional.of(new ActiveGeneration(generation, active.getRevision(), publishedAt));
+    }
+
     static List<Declaration> declarations(MaterializationDirectory directory, Instant observed, List<Head> active)
             throws IOException {
         if (active.size() + directory.getDeclarationsCount() > MAX_HEADS
@@ -229,9 +265,10 @@ public final class MaterializationAuthorityClient {
             identifier(row.getCatalogIncarnation());
             var ref = ImmutableRootRefCodec.decodeObject(row.getCanonicalDefinitionRef().toByteArray(), BODY_BYTES);
             SourceCatalogIntentCodec.digestBytes(ref.contentSha256());
+            var activeGeneration = publication(directory, row, ids, created, updated);
             result.add(new Declaration(name, row.getCatalogIncarnation(), row.getCatalogRevision(), id,
                     row.getEpoch(), row.getSuspended(), row.getDynamicTable(), created, updated, ref.revision(),
-                    ref.contentSha256(), sources(row.getSourcesList())));
+                    ref.contentSha256(), sources(row.getSourcesList()), activeGeneration));
         }
         return List.copyOf(result);
     }

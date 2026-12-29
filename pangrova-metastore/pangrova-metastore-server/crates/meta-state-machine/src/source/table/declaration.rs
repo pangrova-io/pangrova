@@ -9,12 +9,53 @@ use meta_protocol::{
     },
     source::{
         acl::{AclCell, AclIdentity, ScopePrivileges, TableIdentity},
-        catalog::CatalogDescriptor,
+        catalog::{catalog_current_key, CatalogCell, CatalogDescriptor},
         paimon::{evolution_key, PaimonCell},
         publication::{source_head_identity_key, SourceCell},
     },
 };
 use std::io;
+
+/// The elected worker and final write gate must use the same authorization and
+/// the same declaration checks. No name binding alone is an append permission.
+pub(in crate::source) fn append_parent(
+    selected: &mut Selected<'_, '_>,
+    tenant: &str,
+    principal: &str,
+    catalog_name: &str,
+    incarnation: &str,
+    revision: u64,
+    namespace: &str,
+    table: &str,
+) -> io::Result<Option<ManagedPaimonSchemaRead>> {
+    let key = catalog_current_key(selected.generation, catalog_name).map_err(err)?;
+    let Some(CatalogCell::Current(catalog)) = selected.catalog(key)? else {
+        return Ok(None);
+    };
+    if catalog.name != catalog_name
+        || catalog.provider != "paimon"
+        || catalog.incarnation != incarnation
+        || catalog.revision != revision
+    {
+        return Ok(None);
+    }
+    let Some(owned) = crate::source::load_acl(selected, tenant, principal)? else {
+        return Ok(None);
+    };
+    let refs = owned.refs();
+    let Ok(privileges) = owned.view(&refs).scope_privileges(principal, tenant) else {
+        return Ok(None);
+    };
+    authorized(
+        selected,
+        &catalog,
+        tenant,
+        &privileges,
+        namespace,
+        table,
+        PaimonSchemaPurpose::Append,
+    )
+}
 
 pub(in crate::source) fn authorized(
     selected: &mut Selected<'_, '_>,
@@ -110,18 +151,31 @@ pub(in crate::source) fn resolve(
     }
     let declaration_sha256 = declaration.commitment().map_err(err)?;
     let key = evolution_key(generation, declaration.uuid).map_err(err)?;
-    let (schema_id, fingerprint, schema_sha256, schema_json) =
+    let (schema_revision, schema_id, fingerprint, schema_sha256, schema_json) =
         match selected.table_cell::<SourceCell>(key)? {
             Some((version, SourceCell::PaimonEvolution(next))) if version > created => {
                 next.require_parent(&declaration).map_err(err)?;
-                (1, next.fingerprint, next.schema_sha256, next.schema_json)
+                (
+                    version,
+                    1,
+                    next.fingerprint,
+                    next.schema_sha256,
+                    next.schema_json,
+                )
             }
             Some(_) => return Err(err("Paimon evolution belongs to a different declaration")),
             // A budget failure does not prove absence of an evolution.
             None if selected.exhausted => return Ok(None),
-            None => (0, declaration.fingerprint, declaration.schema_sha256, body),
+            None => (
+                created,
+                0,
+                declaration.fingerprint,
+                declaration.schema_sha256,
+                body,
+            ),
         };
     Ok(Some(ManagedPaimonSchemaRead {
+        schema_revision,
         declaration,
         declaration_sha256,
         reference_revision,

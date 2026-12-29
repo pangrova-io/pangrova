@@ -33,6 +33,49 @@ pub fn read_write_quality_rules(
 }
 
 impl Selected<'_, '_> {
+    pub(in crate::source) fn paimon_initial_roster(
+        &mut self,
+        scope: &QualityScope,
+        schema_revision: u64,
+        now: InstantValue,
+        valid_through: InstantValue,
+    ) -> io::Result<Option<QualityRead>> {
+        if self.exhausted || valid_through <= now {
+            return Ok(None);
+        }
+        let t = &scope.target;
+        let Some(row) = crate::source::table::declaration::append_parent(
+            self,
+            &t.tenant,
+            &scope.principal,
+            &t.catalog,
+            &t.catalog_incarnation,
+            scope.catalog_revision,
+            &t.schema,
+            &t.table,
+        )?
+        else {
+            return Ok(None);
+        };
+        if row.declaration.uuid != t.table_uuid
+            || row.schema_revision != schema_revision
+            || row.authorization_revision != scope.authorization_revision
+            || !self.has_no_quality_rules(&t.tenant, t.table_uuid)?
+        {
+            return Ok(None);
+        }
+        // Never discard a rule owned by another actor or infer an empty
+        // history from an empty active roster.
+        let rule_revision = self.quality_revision(t)?;
+        Ok((!self.exhausted).then(|| QualityRead {
+            scope: scope.clone(),
+            rule_revision,
+            rows: Vec::new(),
+            next_name: None,
+            valid_through,
+        }))
+    }
+
     pub(in crate::source) fn write_quality_rules(
         &mut self,
         target: &MetaScopeRoute,
@@ -69,7 +112,9 @@ impl Selected<'_, '_> {
         };
         let t = &scope.target;
         let Some(table) = binding(self, t, &scope.principal, true)? else {
-            return Ok(None);
+            // Unpublished Paimon declarations have no native head. They are not
+            // exposed as active tables by the general read or rule bindings.
+            return self.paimon_initial_roster(scope, query.expected_head_revision, now, expires);
         };
         if scope.catalog_revision != table.catalog_revision || table.lance.is_some() {
             return Ok(None);

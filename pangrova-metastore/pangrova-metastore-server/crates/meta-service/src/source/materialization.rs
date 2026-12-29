@@ -55,6 +55,11 @@ fn declaration(
         suspended: Some(row.suspended),
         created_at: Some(wire_time(row.created)),
         updated_at: Some(wire_time(row.updated)),
+        active: row.active.map(|active| wire::MaterializationGeneration {
+            generation_id: active.id.to_vec(),
+            revision: active.revision,
+            published_at: Some(wire_time(active.published_at)),
+        }),
         canonical_definition_ref: reference,
         dynamic_table: Some(identity.dynamic_table),
         sources: identity

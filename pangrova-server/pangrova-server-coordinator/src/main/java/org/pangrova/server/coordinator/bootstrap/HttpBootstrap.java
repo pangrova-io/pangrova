@@ -124,6 +124,7 @@ final class HttpBootstrap {
                         return OrdinaryFileDeployment.services(roster, config.transport().shuffleTls(),
                                 workerRegistry, config.workerHealth(),
                                 coordinatorBootstrap.datasetFileExchange(),
+                                coordinatorBootstrap.historyProof(),
                                 coordinatorBootstrap.originalPaimonReadExchange(),
                                 coordinatorBootstrap.originalIcebergReadExchange(),
                                 coordinatorBootstrap.generationMultipart(),

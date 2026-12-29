@@ -284,6 +284,7 @@ pub(super) async fn read_managed_iceberg(
                         declaration_sha256: schema.declaration_sha256.to_vec(),
                         authorization_revision: schema.authorization_revision,
                         reference_revision: schema.reference_revision.0.to_vec(),
+                        schema_revision: schema.schema_revision,
                     }
                 }),
                 namespaces,

@@ -14,8 +14,12 @@ use crate::{
     storage::{self, CodecError, Cursor, Kind},
 };
 
+mod refresh;
+pub use refresh::*;
 mod declaration;
 pub use declaration::*;
+const REFRESH: u8 = 7;
+const CAPTURE: u8 = 8;
 const DECLARED: u8 = 4;
 const PENDING: u8 = 5;
 const RETIRED: u8 = 6;
@@ -212,6 +216,8 @@ impl MaterializationHead {
 pub enum MaterializationCell {
     Clock(String),
     Head(Box<MaterializationHead>),
+    Refresh(Box<Refresh>),
+    Capture(Box<Capture>),
     Declared(Box<Declaration>),
     Pending(Box<Pending>),
     Retired(Box<Declaration>),
@@ -223,6 +229,8 @@ impl MaterializationCell {
         match self {
             Self::Clock(tenant) => clock_key(generation, tenant),
             Self::Head(head) => head.id.head_key(generation),
+            Self::Refresh(row) => refresh_key(generation, &row.request.owner.execution_id),
+            Self::Capture(row) => row.key(generation),
             Self::Declared(row) => row.identity.key(generation),
             Self::Pending(row) => pending_key(generation, &row.request.owner.execution_id),
             Self::Retired(row) => row.retired_key(generation),
@@ -243,6 +251,14 @@ impl MaterializationCell {
             Self::Head(head) => {
                 p.push(HEAD);
                 head.append(&mut p)?;
+            }
+            Self::Refresh(row) => {
+                p.push(REFRESH);
+                row.append(&mut p)?;
+            }
+            Self::Capture(row) => {
+                p.push(CAPTURE);
+                row.append(&mut p)?;
             }
             Self::Declared(row) => {
                 p.push(DECLARED);
@@ -280,6 +296,8 @@ impl MaterializationCell {
         let value = match r.u8()? {
             CLOCK => Self::Clock(string(&mut r)?),
             HEAD => Self::Head(Box::new(MaterializationHead::read(&mut r)?)),
+            REFRESH => Self::Refresh(Box::new(Refresh::read(&mut r)?)),
+            CAPTURE => Self::Capture(Box::new(Capture::read(&mut r)?)),
             DECLARED => Self::Declared(Box::new(Declaration::read(&mut r)?)),
             PENDING => Self::Pending(Box::new(Pending::read(&mut r)?)),
             RETIRED => Self::Retired(Box::new(Declaration::read(&mut r)?)),

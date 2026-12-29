@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A foreground refresh freezes the original SQL admission and source heads.
+//! Only the native commit transaction can turn the reservation into a generation.
+use super::*;
+use meta_protocol::{
+    command::InstantValue,
+    managed::iceberg::{
+        table_key, IcebergWritePermit, ManagedIcebergCatalogIntent, ManagedIcebergCatalogOutcome,
+    },
+    object::ImmutableObjectRef,
+    source::materialization::{
+        capture_key, clock_key, refresh_key, ActiveGeneration, Capture, Declaration,
+        MaterializationCell as Cell, Refresh, CANDIDATE_PREFIX, CANDIDATE_SCHEMA,
+    },
+    storage::PersistedLogId,
+};
+use sha2::{Digest, Sha256};
+
+fn conflict() -> PlanError {
+    PlanError::Rejected(SourceAuthorityRejection::Conflict)
+}
+fn put(cell: Cell, g: u64, revision: u64) -> Result<Change, PlanError> {
+    Ok(Change::Put(
+        cell.key(g).map_err(err)?,
+        cell.encode(revision)
+            .map_err(|_| PlanError::Rejected(SourceAuthorityRejection::Capacity))?,
+    ))
+}
+
+pub(in crate::source) fn authorize(
+    selected: &mut Selected<'_, '_>,
+    refresh: &Refresh,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<SourceAuthorization>> {
+    let r = &refresh.request;
+    let actor = &r.identity.subject;
+    let query = &r.owner.execution_id;
+    let Some(subject) = selected.subject(query.as_bytes())? else {
+        return Ok(None);
+    };
+    if subject.principal != actor.principal
+        || subject.tenant != actor.tenant
+        || subject.query_operation_id != query.as_bytes()
+        || subject.statement_sha256.as_slice() != refresh.operation_id().map_err(err)?
+    {
+        return Ok(None);
+    }
+    let Some(auth) = statement::authorize(
+        selected,
+        &r.owner,
+        r.acceptance,
+        subject,
+        r.revision,
+        route,
+        now,
+        provider,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(owned) = load_acl(selected, &actor.tenant, &actor.principal)? else {
+        return Ok(None);
+    };
+    let refs = owned.refs();
+    let Ok(acl) = owned
+        .view(&refs)
+        .scope_privileges(&actor.principal, &actor.tenant)
+    else {
+        return Ok(None);
+    };
+    if !iceberg::covers_tables(
+        &acl,
+        &r.identity.name.catalog,
+        Some(&r.identity.name.schema),
+        "CREATE_TABLE",
+    ) || !super::materialization::visible(selected, &r.identity, &acl, "ALTER")?
+    {
+        return Ok(None);
+    }
+    Ok(Some(auth))
+}
+
+fn active(
+    selected: &mut Selected<'_, '_>,
+    refresh: &Refresh,
+    now: InstantValue,
+) -> Result<Box<Declaration>, PlanError> {
+    let g = selected.generation;
+    let id = &refresh.request.identity;
+    let Some((at, Cell::Declared(row))) = selected.table_cell(id.key(g).map_err(err)?)? else {
+        return Err(conflict());
+    };
+    if !refresh.current(&row) || row.updated > now {
+        return Err(conflict());
+    }
+    let Some((clock, Cell::Clock(tenant))) =
+        selected.table_cell(clock_key(g, &id.name.tenant).map_err(err)?)?
+    else {
+        return Err(conflict());
+    };
+    if clock < at || tenant != id.name.tenant {
+        return Err(conflict());
+    }
+    for (source, expected) in id.sources.iter().zip(&refresh.source_heads) {
+        let key = table_key(
+            g,
+            &source.tenant,
+            &source.catalog,
+            &source.catalog_incarnation,
+            &source.schema,
+            &source.table,
+        )
+        .map_err(err)?;
+        let Some(SourceCell::ManagedIcebergTable(table)) = selected.source(key)? else {
+            return Err(conflict());
+        };
+        if table.table_uuid != source.table_uuid || table.head_revision != *expected {
+            return Err(conflict());
+        }
+    }
+    if let Some(active) = &row.active {
+        let key = capture_key(g, &active.id).map_err(err)?;
+        let Some((cut, Cell::Capture(capture))) = selected.table_cell(key)? else {
+            return Err(conflict());
+        };
+        if cut > at || !capture.matches(&row, cut) {
+            return Err(conflict());
+        }
+    }
+    let published = refresh.publication();
+    for key in [
+        published.generation_key(g),
+        capture_key(g, &published.generation_id),
+    ] {
+        if selected.table_cell::<Cell>(key.map_err(err)?)?.is_some() {
+            return Err(conflict());
+        }
+    }
+    Ok(row)
+}
+
+/// Stage the SDK's first metadata version, never an ordinary DDL target. The enclosing
+/// transition owns the SQL admission, name, physical UUID, storage root and original receipt.
+fn prepare(
+    selected: &mut Selected<'_, '_>,
+    row: &meta_protocol::managed::iceberg::ManagedIcebergTable,
+    revision: u64,
+) -> Result<Vec<Change>, PlanError> {
+    use meta_protocol::managed::iceberg::{namespace_key, ManagedIcebergNamespace};
+    let ns = ManagedIcebergNamespace {
+        tenant: row.tenant.clone(),
+        catalog: row.catalog.clone(),
+        catalog_revision: row.catalog_revision,
+        catalog_incarnation: row.catalog_incarnation.clone(),
+        namespace: row.namespace.clone(),
+        properties: vec![],
+        revision: 1,
+    };
+    let key = namespace_key(
+        selected.generation,
+        &row.tenant,
+        &row.catalog,
+        &row.catalog_incarnation,
+        &row.namespace,
+    )
+    .map_err(err)?;
+    let mut changes = match selected.source(key)? {
+        Some(SourceCell::ManagedIcebergNamespace(prior))
+            if prior.revision == 1
+                && prior.properties.is_empty()
+                && prior.catalog_revision <= ns.catalog_revision =>
+        {
+            vec![]
+        }
+        None => selected
+            .plan_row(None, Some(&ns), revision)?
+            .ok_or_else(conflict)?,
+        _ => return Err(conflict()),
+    };
+    if !selected.publication_name_available(
+        &row.catalog_incarnation,
+        &meta_protocol::source::acl::TableIdentity {
+            tenant: row.tenant.clone(),
+            catalog: row.catalog.clone(),
+            schema: row.namespace.clone(),
+            table: row.table.clone(),
+        },
+    )? {
+        return Err(conflict());
+    }
+    changes.extend(
+        selected
+            .plan_row(None, Some(row), revision)?
+            .ok_or_else(conflict)?,
+    );
+    Ok(changes)
+}
+
+impl Transition<'_> {
+    pub(super) fn freeze_refresh(
+        &mut self,
+        selected: &mut Selected<'_, '_>,
+        refresh: &Refresh,
+    ) -> Result<Mutation, PlanError> {
+        let cmd = self.cmd;
+        if authorize(
+            selected,
+            refresh,
+            &cmd.route,
+            cmd.observed_at,
+            self.provider,
+        )?
+        .is_none()
+        {
+            return Err(PlanError::Denied);
+        }
+        if let Some(replay) = self.admit_ddl(selected)? {
+            return Ok(replay);
+        }
+        active(selected, refresh, cmd.observed_at)?;
+        let g = selected.generation;
+        let entry = Cell::Refresh(Box::new(refresh.clone()));
+        if selected
+            .table_cell::<Cell>(entry.key(g).map_err(err)?)?
+            .is_some()
+        {
+            return Err(conflict());
+        }
+        let applied_revision = self.applied.index;
+        Ok(Mutation {
+            changes: {
+                let mut changes = prepare(selected, &refresh.prepared, applied_revision)?;
+                changes.push(put(entry, g, applied_revision)?);
+                changes
+            },
+            entered_now: false,
+            receipt: SourceAuthorityReceipt {
+                operation_id: cmd.operation_id.clone(),
+                intent_sha256: cmd.intent_sha256,
+                absolute_deadline: cmd.absolute_deadline,
+                applied_revision,
+                outcome: SourceOutcome::MaterializationRefresh(
+                    cmd.operation_id
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| err("invalid refresh commitment"))?,
+                ),
+            },
+        })
+    }
+}
+
+fn reserved(namespace: &str, table: &str) -> bool {
+    namespace.eq_ignore_ascii_case(CANDIDATE_SCHEMA)
+        || table.to_ascii_lowercase().starts_with(CANDIDATE_PREFIX)
+        || table.to_ascii_lowercase().starts_with("__pg_dt_")
+}
+
+// The public catalog must not mutate a native generation. A guarded first commit
+// still has to match the durable reservation in publish() below.
+pub(super) fn public_mutation(
+    action: &meta_protocol::managed::iceberg::ManagedIcebergCatalogAction,
+) -> bool {
+    use meta_protocol::managed::iceberg::ManagedIcebergCatalogAction::*;
+    match action {
+        CreateNamespace { namespace, .. }
+        | AlterNamespace { namespace, .. }
+        | DropNamespace { namespace, .. } => !reserved(namespace, ""),
+        RenameTable {
+            namespace,
+            table,
+            new_namespace,
+            new_table,
+            ..
+        } => !reserved(namespace, table) && !reserved(new_namespace, new_table),
+        CommitTable {
+            permit: Some(_), ..
+        } => true,
+        CreateTable {
+            namespace, table, ..
+        }
+        | DropTable {
+            namespace, table, ..
+        }
+        | CommitTable {
+            namespace, table, ..
+        }
+        | ColumnTag {
+            namespace, table, ..
+        } => !reserved(namespace, table),
+    }
+}
+
+struct Commit<'a> {
+    intent: &'a ManagedIcebergCatalogIntent,
+    permit: &'a IcebergWritePermit,
+    output: &'a ManagedIcebergCatalogOutcome,
+}
+impl Commit<'_> {
+    fn matches(&self, refresh: &Refresh) -> bool {
+        let id = &refresh.request.identity;
+        let permit = self.permit;
+        permit.stream.is_none()
+            && permit.owner == refresh.request.owner
+            && permit.acceptance_sha256 == refresh.request.acceptance
+            && permit.authorization_revision == refresh.request.revision
+            && self.intent.principal == id.subject.principal
+            && self.intent.tenant == id.subject.tenant
+            && self.intent.catalog == id.name.catalog
+            && self.intent.catalog_revision == id.catalog_revision
+            && self.intent.catalog_incarnation == id.catalog_incarnation
+            && self.output.namespace == CANDIDATE_SCHEMA
+            && self.output.table == refresh.candidate()
+            && self.output.table_uuid == refresh.prepared.table_uuid
+            && refresh.owns_metadata(&self.output.metadata_location)
+            && matches!(
+                &self.intent.action,
+                meta_protocol::managed::iceberg::ManagedIcebergCatalogAction::CommitTable {
+                    expected_head_revision: 1, expected_metadata_location,format_version,..
+                } if expected_metadata_location == &refresh.prepared.metadata_location
+                    && *format_version == refresh.prepared.format_version
+            )
+            && self.output.head_revision == 2
+    }
+}
+
+pub(super) fn publish(
+    selected: &mut Selected<'_, '_>,
+    cmd: &SourceAuthorityCommand,
+    permit: &IcebergWritePermit,
+    receipt: &SourceAuthorityReceipt,
+    plan: &journal::write::WriteCommitPlan,
+    applied: PersistedLogId,
+    provider: &rustls::crypto::CryptoProvider,
+) -> Result<Vec<Change>, PlanError> {
+    let SourceIntent::ManagedIcebergCatalog(intent) = &cmd.intent else {
+        return Err(PlanError::Denied);
+    };
+    let SourceOutcome::ManagedIcebergCatalog(output) = &receipt.outcome else {
+        return Err(PlanError::Denied);
+    };
+    let g = selected.generation;
+    let key = refresh_key(g, &permit.owner.execution_id).map_err(err)?;
+    let Some((_, Cell::Refresh(refresh))) = selected.table_cell::<Cell>(key.clone())? else {
+        return if reserved(&output.namespace, &output.table) {
+            Err(PlanError::Denied)
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let original = Commit {
+        intent,
+        permit,
+        output,
+    };
+    if !original.matches(&refresh)
+        || authorize(selected, &refresh, &cmd.route, cmd.observed_at, provider)?.is_none()
+    {
+        return Err(PlanError::Denied);
+    }
+    let declaration = active(selected, &refresh, cmd.observed_at)?;
+    let references = plan.references()?;
+    let original = |raw: &[u8]| ImmutableObjectRef::decode(raw, 1024 * 1024).map_err(err);
+    let mut next = declaration.clone();
+    next.epoch = refresh.request.epoch;
+    next.updated = cmd.observed_at;
+    next.active = Some(ActiveGeneration {
+        id: refresh.generation(),
+        revision: applied.index,
+        published_at: cmd.observed_at,
+    });
+    let capture = Capture {
+        refresh: *refresh,
+        declaration: *declaration,
+        table_uuid: output.table_uuid,
+        head_revision: output.head_revision,
+        metadata_location_sha256: Sha256::digest(output.metadata_location.as_bytes()).into(),
+        commit_fingerprint: permit.commit_fingerprint,
+        applied,
+        redo: original(&references.canonical_redo_ref)?,
+        published_at: cmd.observed_at,
+        proposal: original(&references.canonical_proposal_ref)?,
+    };
+    let revision = applied.index;
+    Ok(vec![
+        put(Cell::Clock(next.identity.name.tenant.clone()), g, revision)?,
+        put(Cell::Capture(Box::new(capture)), g, revision)?,
+        put(Cell::Declared(next), g, revision)?,
+        Change::Delete(key),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meta_protocol::managed::iceberg::ManagedIcebergCatalogAction::*;
+    #[test]
+    fn native_generation_cannot_be_replaced_through_ordinary_ddl() {
+        let rename = |schema: &str, name: &str, new_schema: &str, new_table: &str| RenameTable {
+            namespace: schema.into(),
+            table: name.into(),
+            new_namespace: new_schema.into(),
+            new_table: new_table.into(),
+            table_uuid: [1; 16],
+            expected_head_revision: 1,
+            expected_metadata_location: "s3://obj/original".into(),
+        };
+        assert!(public_mutation(&rename("sales", "x", "sales", "y")));
+        for (ns, name) in [
+            (CANDIDATE_SCHEMA, "x"),
+            ("sales", "__pg_mat_f"),
+            ("sales", "__PG_DT_F"),
+        ] {
+            assert!(!public_mutation(&rename(ns, name, "sales", "y")));
+            assert!(!public_mutation(&rename("sales", "x", ns, name)));
+            assert!(!public_mutation(&CommitTable {
+                namespace: ns.into(),
+                table: name.into(),
+                table_uuid: [1; 16],
+                expected_head_revision: 1,
+                expected_metadata_location: "s3://obj/original".into(),
+                format_version: 2,
+                next_metadata_location: "s3://obj/next".into(),
+                permit: None
+            }));
+        }
+    }
+    #[test]
+    fn prepared_generation_has_one_physical_identity_and_one_root() {
+        use crate::source::tests::source_test_db;
+        use meta_protocol::{
+            managed::iceberg::ManagedIcebergTable,
+            storage::{PersistedMembership, PersistedStoredMembership},
+        };
+        use meta_storage::{AtomicBatch, CommitOutcome, Family};
+        let (root, db, bounds) = source_test_db("materialization-candidate");
+        let table = |name: &str, uuid: u8, location: &str| ManagedIcebergTable {
+            tenant: "tenant".into(),
+            catalog: "lake".into(),
+            catalog_incarnation: "lake-1".into(),
+            catalog_revision: 2,
+            namespace: CANDIDATE_SCHEMA.into(),
+            table: format!("__pg_mat_{name}"),
+            table_uuid: [uuid; 16],
+            location: location.into(),
+            metadata_location: format!("{location}/metadata/v1.json"),
+            previous_metadata_location: None,
+            format_version: 2,
+            head_revision: 1,
+            column_tags: Default::default(),
+            generated: None,
+        };
+        let plan = |row: &ManagedIcebergTable, revision| {
+            let view = db.read_view().unwrap();
+            let mut selected = Selected::at_prior(
+                &view,
+                2,
+                PersistedLogId {
+                    term: 1,
+                    node_id: 1,
+                    index: revision - 1,
+                },
+                PersistedStoredMembership {
+                    log_id: None,
+                    membership: PersistedMembership {
+                        configs: vec![vec![1]],
+                        nodes: vec![(1, "node:1".into())],
+                    },
+                },
+                crate::ApplyLimits {
+                    max_anchors: 10,
+                    max_receipt_bytes: 32768,
+                    scan_records: 128,
+                    scan_bytes: 1048576,
+                },
+            );
+            prepare(&mut selected, row, revision)
+        };
+        let row = table("a", 1, "s3://bucket/root/one");
+        let Ok(changes) = plan(&row, 5) else {
+            panic!("valid native generation rejected")
+        };
+        // Namespace, physical name, stable UUID and root are in the same prepared batch.
+        assert_eq!(changes.len(), 4);
+        let mut batch = AtomicBatch::new(bounds);
+        for change in changes {
+            let Change::Put(key, value) = change else {
+                panic!("unexpected delete")
+            };
+            batch.put(Family::State, &key, &value).unwrap();
+        }
+        assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+        for retry in [
+            row.clone(),
+            table("b", 1, "s3://bucket/root/two"),
+            table("b", 2, "s3://bucket/root/one"),
+        ] {
+            assert!(matches!(
+                plan(&retry, 6),
+                Err(PlanError::Rejected(SourceAuthorityRejection::Conflict))
+            ));
+        }
+        assert!(
+            matches!(plan(&table("b",2,"s3://bucket/root/two"),6),Ok(changes) if changes.len()==3)
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

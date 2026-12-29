@@ -2942,6 +2942,7 @@ file {
     field { name: "tenant_membership" number: 30 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "tenantMembership" }
     field { name: "stream_checkpoint" number: 41 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "streamCheckpoint" }
     field { name: "materialization" number: 42 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "materialization" }
+    field { name: "materialization_refresh" number: 44 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "materializationRefresh" }
     field { name: "stream" number: 37 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "stream" }
     field { name: "security_audit" number: 33 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "securityAudit" }
     field { name: "paimon_create" number: 36 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonCreate" }
@@ -3294,6 +3295,7 @@ file {
     field { name: "tenant_membership" number: 33 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceTenantMembershipOutcome" oneof_index: 0 json_name: "tenantMembership" }
     field { name: "stream_checkpoint_sha256" number: 44 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "streamCheckpointSha256" }
     field { name: "materialization" number: 45 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceMaterializationOutcome" oneof_index: 0 json_name: "materialization" }
+    field { name: "materialization_refresh_sha256" number: 47 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "materializationRefreshSha256" }
     field { name: "stream" number: 40 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceStreamOutcome" oneof_index: 0 json_name: "stream" }
     field { name: "security_audit" number: 36 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSecurityAuditOutcome" oneof_index: 0 json_name: "securityAudit" }
     field { name: "paimon_create" number: 39 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourcePaimonCreateOutcome" oneof_index: 0 json_name: "paimonCreate" }
@@ -3775,6 +3777,7 @@ file {
     field { name: "declaration_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "declarationSha256" }
     field { name: "authorization_revision" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
     field { name: "reference_revision" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "referenceRevision" }
+    field { name: "schema_revision" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "schemaRevision" }
   }
   message_type {
     name: "ManagedIcebergTableByIdQuery"
@@ -4053,9 +4056,16 @@ file {
     field { name: "sources" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationSourceTable" json_name: "sources" }
     field { name: "dynamic_table" number: 12 label: LABEL_OPTIONAL type: TYPE_BOOL oneof_index: 2 json_name: "dynamicTable" proto3_optional: true }
     field { name: "catalog_revision" number: 13 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "catalogRevision" }
+    field { name: "active" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationGeneration" json_name: "active" }
     oneof_decl { name: "_epoch" }
     oneof_decl { name: "_suspended" }
     oneof_decl { name: "_dynamic_table" }
+  }
+  message_type {
+    name: "MaterializationGeneration"
+    field { name: "generation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "generationId" }
+    field { name: "revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "revision" }
+    field { name: "published_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "publishedAt" }
   }
   message_type {
     name: "SourceMaterializationOutcome"
@@ -4632,6 +4642,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_TENANT_MEMBERSHIP" number: 49 }
     value { name: "SOURCE_INTENT_KIND_STREAM_CHECKPOINT" number: 60 }
     value { name: "SOURCE_INTENT_KIND_MATERIALIZATION" number: 61 }
+    value { name: "SOURCE_INTENT_KIND_MATERIALIZATION_REFRESH" number: 63 }
     value { name: "SOURCE_INTENT_KIND_STREAM" number: 56 }
     value { name: "SOURCE_INTENT_KIND_SECURITY_AUDIT" number: 52 }
     value { name: "SOURCE_INTENT_KIND_PAIMON_CREATE" number: 55 }

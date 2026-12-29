@@ -52,29 +52,39 @@ public final class CoordinatorTaskResource {
 
     private final Optional<FileCustody> custody;
 
+    /** Only the live owner of the original entered task may attest a retained history read. */
+    @FunctionalInterface
+    public interface HistoryProof {
+        TaskFileCustodyReply prove(WorkerExecutionIdentity worker, TaskFileCustodyRequest proof);
+    }
+
     /**
      * An explicitly qualified ordinary-write deployment maps its authenticated TLS peer
      * to its registered execution identity. Shared tokens or request-supplied identities are insufficient.
      */
     public record FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
             Optional<OrdinaryFileCustodyExchange> files,
+            Optional<HistoryProof> history,
             Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
             Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
             Optional<GenerationMultipartEndpoint> multipart) {
         public FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
                 OrdinaryFileCustodyExchange exchange) {
-            this(verifiedPeers, Optional.of(exchange), Optional.empty(), Optional.empty(), Optional.empty());
+            this(verifiedPeers, Optional.of(exchange), Optional.empty(), Optional.empty(), Optional.empty(),
+                    Optional.empty());
         }
 
         public FileCustody(Function<X509Certificate, Optional<WorkerExecutionIdentity>> verifiedPeers,
                 OrdinaryFileCustodyExchange exchange,
                 Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads) {
-            this(verifiedPeers, Optional.of(exchange), paimonReads, Optional.empty(), Optional.empty());
+            this(verifiedPeers, Optional.of(exchange), Optional.empty(), paimonReads,
+                    Optional.empty(), Optional.empty());
         }
 
         public FileCustody {
             Objects.requireNonNull(verifiedPeers);
             Objects.requireNonNull(files);
+            Objects.requireNonNull(history);
             Objects.requireNonNull(paimonReads);
             Objects.requireNonNull(icebergReads);
             Objects.requireNonNull(multipart);
@@ -104,19 +114,20 @@ public final class CoordinatorTaskResource {
                 Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
                 Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
                 Optional<GenerationMultipartEndpoint> multipart) {
-            return services(enrollment, registry, maxHeartbeatAge, Optional.of(exchange), paimonReads,
-                    icebergReads, multipart);
+            return services(enrollment, registry, maxHeartbeatAge, Optional.of(exchange), Optional.empty(),
+                    paimonReads, icebergReads, multipart);
         }
 
         public static FileCustody services(java.util.Map<String,
                 org.pangrova.coordination.api.membership.WorkerRegistrationIdentity> enrollment,
                 org.pangrova.persistence.coordination.api.membership.WorkerRegistry registry,
                 java.time.Duration maxHeartbeatAge, Optional<OrdinaryFileCustodyExchange> exchange,
+                Optional<HistoryProof> history,
                 Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
                 Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
                 Optional<GenerationMultipartEndpoint> multipart) {
             return new FileCustody(new RegisteredWorkerCertificates(enrollment, registry, maxHeartbeatAge),
-                    exchange, paimonReads, icebergReads, multipart);
+                    exchange, history, paimonReads, icebergReads, multipart);
         }
 
         private OrdinaryFileCustodyExchange requireFiles() {
@@ -182,14 +193,20 @@ public final class CoordinatorTaskResource {
 
         /** The caller supplies the actual leaf from its authenticated TLS connection. */
         public TaskFileCustodyReply receive(X509Certificate peer, InputStream body) throws IOException {
-            var exchange = requireFiles();
+            if (files.isEmpty() && history.isEmpty()) throw new jakarta.ws.rs.ServiceUnavailableException();
             var worker = verifiedPeers.apply(Objects.requireNonNull(peer))
                     .orElseThrow(jakarta.ws.rs.ForbiddenException::new);
             var payload = body.readNBytes(TaskFileCustodyWire.MAX_BODY_BYTES + 1);
             if (payload.length > TaskFileCustodyWire.MAX_BODY_BYTES) {
                 throw new jakarta.ws.rs.WebApplicationException(Response.Status.REQUEST_ENTITY_TOO_LARGE);
             }
-            return exchange.apply(worker, TaskFileCustodyRequest.parseFrom(payload));
+            var request = TaskFileCustodyRequest.parseFrom(payload);
+            if (request.getRole() == TaskFileCustodyRequest.Role.HISTORY_READ) {
+                var reader = history.orElseThrow(jakarta.ws.rs.ServiceUnavailableException::new);
+                var proof = org.pangrova.protocol.rest.task.RealtimeHistoryTaskProofWire.require(request);
+                return reader.prove(worker, proof);
+            }
+            return requireFiles().apply(worker, request);
         }
 
         /** The same trusted private listener supplies the actual registered process identity. */
@@ -331,7 +348,7 @@ public final class CoordinatorTaskResource {
     public Response fileCustody(InputStream body, @Context ContainerRequestContext context,
             @Context HttpServletRequest transport) throws IOException {
         AuthenticationFilter.requireInternalServiceIdentity(context);
-        if (custody.flatMap(FileCustody::files).isEmpty()) {
+        if (custody.isEmpty()) {
             return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
         }
         var deployment = custody.orElseThrow();

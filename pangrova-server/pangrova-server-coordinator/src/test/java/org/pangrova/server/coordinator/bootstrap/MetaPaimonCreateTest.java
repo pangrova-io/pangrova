@@ -82,6 +82,15 @@ class MetaPaimonCreateTest {
     }
 
     @Test
+    void schemaIdZeroStillRequiresTheOriginalAppliedRevision() {
+        var created = fixedPrimaryKey();
+        assertThatThrownBy(() -> previous(created, created.schema(), 0, 0))
+                .isInstanceOf(io.grpc.StatusRuntimeException.class)
+                .hasMessageContaining("DATA_LOSS");
+        assertThat(previous(created, created.schema(), 0, 7).schemaRevision()).isEqualTo(7);
+    }
+
+    @Test
     void onlyTheUnpublishedFixedPrimaryKeyDeclarationCanAddOneBigint() {
         var created = fixedPrimaryKey();
         var initial = previous(created, created.schema(), 0);
@@ -134,10 +143,15 @@ class MetaPaimonCreateTest {
 
     private static PaimonCatalogClient.Schema previous(PaimonCreateDeclaration created,
             PaimonInitialSchema schema, long id) {
+        return previous(created, schema, id, 7 + id);
+    }
+
+    private static PaimonCatalogClient.Schema previous(PaimonCreateDeclaration created,
+            PaimonInitialSchema schema, long id, long revision) {
         return new PaimonCatalogClient.Schema("tenant", "user", "lake", "first", 1, "db", "events",
                 created.uuid(), created.root(), Sha256Digests.sha256Hex(created.storageNamespace()),
                 ByteString.copyFromUtf8("managed"), id, schema.fingerprint(), schema.sha256(), schema.wire(),
-                "a".repeat(64), 1, java.util.UUID.fromString("50414e47-524f-8000-8000-000000000009"));
+                "a".repeat(64), 1, java.util.UUID.fromString("50414e47-524f-8000-8000-000000000009"), revision);
     }
 
     private static AddColumn add(String column) {

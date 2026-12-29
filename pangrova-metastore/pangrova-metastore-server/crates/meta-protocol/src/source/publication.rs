@@ -1429,6 +1429,7 @@ pub enum SourceIntent {
     Index(Box<crate::source::indexing::Intent>),
     Embedding(Box<crate::source::embedding::Intent>),
     StreamCheckpoint(Box<crate::source::stream::checkpoint::Freeze>),
+    MaterializationRefresh(Box<crate::source::materialization::Refresh>),
     Materialization(Box<crate::source::materialization::Intent>),
     Stream(Box<crate::source::stream::Intent>),
     Cdc(Box<crate::source::cdc::Intent>),
@@ -1486,6 +1487,7 @@ impl SourceIntent {
             | Self::Index(_)
             | Self::Embedding(_)
             | Self::StreamCheckpoint(_)
+            | Self::MaterializationRefresh(_)
             | Self::Materialization(_)
             | Self::Stream(_)
             | Self::Cdc(_)
@@ -1523,6 +1525,7 @@ impl SourceIntent {
             SourceIntent::Index(_) => 54,
             SourceIntent::Embedding(_) => 58,
             SourceIntent::StreamCheckpoint(_) => 60,
+            SourceIntent::MaterializationRefresh(_) => 63,
             SourceIntent::Materialization(_) => 61,
             SourceIntent::Stream(_) => 56,
             SourceIntent::Cdc(_) => 51,
@@ -1595,6 +1598,7 @@ impl SourceIntent {
             SourceIntent::Index(i) => i.append(p)?,
             SourceIntent::Embedding(i) => i.append(p)?,
             SourceIntent::StreamCheckpoint(i) => i.append(p)?,
+            SourceIntent::MaterializationRefresh(i) => i.append(p)?,
             SourceIntent::Materialization(i) => i.append(p)?,
             SourceIntent::Stream(i) => i.append(p)?,
             SourceIntent::Cdc(i) => i.append(p)?,
@@ -1645,6 +1649,9 @@ impl SourceIntent {
             58 => SourceIntent::Embedding(Box::new(crate::source::embedding::Intent::read(r)?)),
             60 => SourceIntent::StreamCheckpoint(Box::new(
                 crate::source::stream::checkpoint::Freeze::read(r)?,
+            )),
+            63 => SourceIntent::MaterializationRefresh(Box::new(
+                crate::source::materialization::Refresh::read(r)?,
             )),
             61 => SourceIntent::Materialization(Box::new(
                 crate::source::materialization::Intent::read(r)?,
@@ -1856,6 +1863,9 @@ impl SourceIntent {
             (Self::StreamCheckpoint(i), SourceOutcome::StreamCheckpoint(o)) => {
                 i.operation_id()? == *o
             }
+            (Self::MaterializationRefresh(i), SourceOutcome::MaterializationRefresh(o)) => {
+                i.operation_id()? == *o
+            }
             (Self::Materialization(i), SourceOutcome::Materialization(o)) => i.matches_outcome(o),
             (Self::Stream(i), SourceOutcome::Stream(o)) => i.matches_outcome(o),
             (Self::Cdc(i), SourceOutcome::Cdc(o)) => {
@@ -2021,6 +2031,11 @@ impl SourceIntent {
             ),
             Self::Embedding(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
             Self::StreamCheckpoint(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
+            Self::MaterializationRefresh(i) => (
+                Role::Coordinator,
+                i.request.owner.coordinator_certificate_sha256,
+                Some(i.request.owner.coordinator_enrollment_revision),
+            ),
             Self::Materialization(i) => i.transport_subject(),
             Self::Stream(i) => i.transport_subject(),
             Self::Cdc(i) => (Role::Coordinator, i.certificate, Some(i.enrollment)),
@@ -2133,6 +2148,7 @@ impl SourceAuthorityCommand {
         opaque(operation_id)?;
         let required_operation = match intent {
             SourceIntent::StreamCheckpoint(i) => Some(i.operation_id()?),
+            SourceIntent::MaterializationRefresh(i) => Some(i.operation_id()?),
             SourceIntent::Materialization(i) => Some(i.operation_id()?),
             SourceIntent::Stream(i) => Some(i.operation_id()?),
             SourceIntent::Semantic(i) => Some(i.operation_id()?),
@@ -2362,6 +2378,7 @@ pub enum SourceOutcome {
     SecurityAudit(Hash),
     Index(crate::source::indexing::Outcome),
     Embedding(Hash),
+    MaterializationRefresh([u8; 32]),
     StreamCheckpoint([u8; 32]),
     Materialization(crate::source::materialization::Outcome),
     Stream(crate::source::stream::Outcome),
@@ -2645,6 +2662,11 @@ impl SourceAuthorityReceipt {
             }
             SourceOutcome::StreamCheckpoint(d) => {
                 p.push(37);
+                crate::source::session::require_hash(&d)?;
+                p.extend(d);
+            }
+            SourceOutcome::MaterializationRefresh(d) => {
+                p.push(40);
                 crate::source::session::require_hash(&d)?;
                 p.extend(d);
             }
@@ -2945,6 +2967,7 @@ impl SourceAuthorityReceipt {
             31 => SourceOutcome::Index(crate::source::indexing::Outcome::read(&mut r)?),
             35 => SourceOutcome::Embedding(hash(&mut r)?),
             37 => SourceOutcome::StreamCheckpoint(hash(&mut r)?),
+            40 => SourceOutcome::MaterializationRefresh(hash(&mut r)?),
             38 => SourceOutcome::Materialization(crate::source::materialization::Outcome::read(
                 &mut r,
             )?),

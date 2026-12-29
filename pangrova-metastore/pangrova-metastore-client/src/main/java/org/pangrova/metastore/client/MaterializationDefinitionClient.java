@@ -34,6 +34,8 @@ import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
 @Internal
 public final class MaterializationDefinitionClient extends SourceObjectTransfer<MaterializationDefinitionClient.Intent,
         SourceObjectTransfer.Action> {
+    private static final int MAX_LOCATION = 4096;
+    private static final String INTERNAL_SCHEMA = "__pangrova_materializations";
     private static final int MAX_BYTES = 1024 * 1024;
     private static final int MAX_SOURCES = 512;
     private static final int MAX_IDENTIFIER = 256;
@@ -46,7 +48,30 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                 SourceAuthorityEntered.Kind.MATERIALIZATION);
     }
 
-    public sealed interface Operation permits Draft, Control {}
+    public sealed interface Operation permits Draft, Control, Refresh {}
+
+    /** Source heads are in the same order as the original definition's stable dependencies. */
+    public record Refresh(String definitionSha256, List<Long> sourceHeads,
+            ManagedIcebergCatalogIntentCodec.CreateTable prepared) implements Operation {
+        public Refresh {
+            if (!prepared.namespace().equals(INTERNAL_SCHEMA) || prepared.permit().isEmpty()
+                    || !prepared.metadataLocation().startsWith(prepared.location().replaceFirst("/+$", "")
+                            + "/metadata/")) {
+                throw invalid(INVALID);
+            }
+            digestBytes(definitionSha256);
+            sourceHeads = List.copyOf(sourceHeads);
+            if (sourceHeads.isEmpty() || sourceHeads.stream().anyMatch(head -> head <= 0)) {
+                throw invalid(INVALID);
+            }
+        }
+    }
+
+    /** Deterministic physical identity for the single admitted foreground execution. */
+    public static String candidate(String executionId) {
+        String digest = org.pangrova.common.crypto.Sha256Digests.sha256Hex(executionId);
+        return "__pg_mat_" + digest.substring(0, ID_BYTES * 2);
+    }
 
     public record Draft(ExactObjectRevision.Target target, String digest, ProviderActor actor) implements Operation {
         public Draft {
@@ -76,10 +101,57 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             if (sources.isEmpty() || sources.size() > MAX_SOURCES
                     || catalogRevision <= 0 || incarnation.equals(new UUID(0, 0)) || epoch < 0
                     || (operation instanceof Control && epoch == 0)
+                    || (operation instanceof Refresh r && (epoch == 0 || r.sourceHeads().size() != sources.size()))
                     || (operation instanceof Draft d && d.actor().certificate()
                             .equals(owner.coordinatorCertificate()))) {
                 throw invalid(INVALID);
             }
+        }
+
+        private void writeCandidate(java.io.DataOutputStream out, ManagedIcebergCatalogIntentCodec.CreateTable row)
+                throws java.io.IOException {
+            var permit = new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, acceptanceSha256,
+                    scope.authorizationRevision(), java.util.Optional.empty());
+            if (!row.permit().orElseThrow().equals(permit)
+                    || !row.table().equals(candidate(owner.anchor().executionId()))
+                    || sources.stream().anyMatch(source -> source.tableUuid().equals(row.tableUuid()))) {
+                throw invalid(INVALID);
+            }
+            text(out, scope.tenant(), MAX_IDENTIFIER);
+            text(out, name.catalog(), MAX_IDENTIFIER);
+            text(out, catalogIncarnation, MAX_IDENTIFIER);
+            text(out, row.namespace(), MAX_IDENTIFIER);
+            text(out, row.table(), MAX_IDENTIFIER);
+            out.writeLong(catalogRevision);
+            out.write(uuid(row.tableUuid()));
+            text(out, row.location(), MAX_LOCATION);
+            text(out, row.metadataLocation(), MAX_LOCATION);
+            out.writeBoolean(false);
+            out.writeByte(row.formatVersion());
+            out.writeLong(1);
+        }
+
+        private byte[] refreshBody() {
+            if (!(operation instanceof Refresh refresh)) throw invalid(INVALID);
+            return SourceCatalogIntentCodec.encode(out -> {
+                writeIdentity(out, this);
+                out.write(digestBytes(refresh.definitionSha256()));
+                for (long head : refresh.sourceHeads()) out.writeLong(head);
+                writeCandidate(out, refresh.prepared());
+            });
+        }
+
+        private ByteString refreshId() {
+            return ByteString.copyFrom(hash(ascii("PANGROVA-META-MATERIALIZATION-REFRESH-V17\0"), refreshBody()));
+        }
+
+        SourceAuthorityMutationRequest requestRefresh(ReadRoute route, Instant deadline) {
+            var operationId = refreshId();
+            var command = SourcePublicationIntentCodec.command(
+                    SourceIntentKind.SOURCE_INTENT_KIND_MATERIALIZATION_REFRESH_VALUE,
+                    operationId, refreshBody(), deadline);
+            return SourceAuthorityChecks.original(route, operationId, command.intentSha256(), deadline)
+                    .setMaterializationRefresh(command.envelope()).build();
         }
 
         @Override public ProviderActor provider() {
@@ -89,6 +161,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
 
         /** Bind all transfer phases to the original reserved target. */
         public String statementSha256() {
+            if (operation instanceof Refresh) return HexFormat.of().formatHex(refreshId().toByteArray());
             Action action = operation instanceof Control control ? control : new Reserve();
             return HexFormat.of().formatHex(hash(ascii("PANGROVA-META-MATERIALIZATION-DDL-V17\0"), body(this, action)));
         }
@@ -99,36 +172,41 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                 .putLong(value.getLeastSignificantBits()).array();
     }
 
+    private static void writeIdentity(java.io.DataOutputStream out, Intent intent) throws java.io.IOException {
+        SourceCatalogIntentCodec.writeOwner(out, intent.owner());
+        out.write(digestBytes(intent.acceptanceSha256()));
+        var scope = intent.scope();
+        out.writeLong(scope.authorizationRevision());
+        text(out, scope.tenant(), MAX_TEXT);
+        text(out, scope.principal(), MAX_TEXT);
+        text(out, scope.tenant(), MAX_TEXT);
+        text(out, intent.name().catalog(), MAX_IDENTIFIER);
+        text(out, intent.name().schema(), MAX_IDENTIFIER);
+        text(out, intent.name().table(), MAX_IDENTIFIER);
+        text(out, intent.catalogIncarnation(), MAX_IDENTIFIER);
+        out.writeLong(intent.catalogRevision());
+        out.write(uuid(intent.incarnation()));
+        out.writeBoolean(intent.dynamicTable());
+        out.writeShort(intent.sources().size());
+        for (var source : intent.sources()) {
+            text(out, scope.tenant(), MAX_IDENTIFIER);
+            text(out, source.name().catalog(), MAX_IDENTIFIER);
+            text(out, source.catalogIncarnation(), MAX_IDENTIFIER);
+            text(out, source.name().schema(), MAX_IDENTIFIER);
+            text(out, source.name().table(), MAX_IDENTIFIER);
+            out.write(uuid(source.tableUuid()));
+        }
+        out.writeLong(intent.epoch());
+    }
+
     private static byte[] body(Intent intent, Action action) {
+        if (intent.operation() instanceof Refresh) throw invalid(INVALID);
         if (intent.operation() instanceof Control c ? action != c : !(action instanceof Phase)) {
             throw invalid("Mismatched materialization operation");
         }
         return SourceCatalogIntentCodec.encode(out -> {
             out.writeByte(action.tag());
-            SourceCatalogIntentCodec.writeOwner(out, intent.owner());
-            out.write(digestBytes(intent.acceptanceSha256()));
-            var scope = intent.scope();
-            out.writeLong(scope.authorizationRevision());
-            text(out, scope.tenant(), MAX_TEXT);
-            text(out, scope.principal(), MAX_TEXT);
-            text(out, scope.tenant(), MAX_TEXT);
-            text(out, intent.name().catalog(), MAX_IDENTIFIER);
-            text(out, intent.name().schema(), MAX_IDENTIFIER);
-            text(out, intent.name().table(), MAX_IDENTIFIER);
-            text(out, intent.catalogIncarnation(), MAX_IDENTIFIER);
-            out.writeLong(intent.catalogRevision());
-            out.write(uuid(intent.incarnation()));
-            out.writeBoolean(intent.dynamicTable());
-            out.writeShort(intent.sources().size());
-            for (var source : intent.sources()) {
-                text(out, scope.tenant(), MAX_IDENTIFIER);
-                text(out, source.name().catalog(), MAX_IDENTIFIER);
-                text(out, source.catalogIncarnation(), MAX_IDENTIFIER);
-                text(out, source.name().schema(), MAX_IDENTIFIER);
-                text(out, source.name().table(), MAX_IDENTIFIER);
-                out.write(uuid(source.tableUuid()));
-            }
-            out.writeLong(intent.epoch());
+            writeIdentity(out, intent);
             if (intent.operation() instanceof Draft draft) {
                 var target = new ObjectTarget(draft.target(), draft.digest());
                 out.write(ImmutableRootRefCodec.encodeTarget(target, MAX_BYTES));

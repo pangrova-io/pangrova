@@ -194,6 +194,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_TENANT_MEMBERSHIP = 49;
   SOURCE_INTENT_KIND_STREAM_CHECKPOINT = 60;
   SOURCE_INTENT_KIND_MATERIALIZATION = 61;
+  SOURCE_INTENT_KIND_MATERIALIZATION_REFRESH = 63;
   SOURCE_INTENT_KIND_STREAM = 56;
   SOURCE_INTENT_KIND_SECURITY_AUDIT = 52;
   SOURCE_INTENT_KIND_PAIMON_CREATE = 55;
@@ -235,6 +236,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope tenant_membership = 30;
     IntentEnvelope stream_checkpoint = 41;
     IntentEnvelope materialization = 42;
+    IntentEnvelope materialization_refresh = 44;
     IntentEnvelope stream = 37;
     IntentEnvelope security_audit = 33;
     IntentEnvelope paimon_create = 36;
@@ -565,6 +567,7 @@ message SourceAuthorityMutationReceipt {
     SourceTenantMembershipOutcome tenant_membership = 33;
     bytes stream_checkpoint_sha256 = 44;
     SourceMaterializationOutcome materialization = 45;
+    bytes materialization_refresh_sha256 = 47;
     SourceStreamOutcome stream = 40;
     SourceSecurityAuditOutcome security_audit = 36;
     SourcePaimonCreateOutcome paimon_create = 39;
@@ -1083,6 +1086,8 @@ message ManagedPaimonSchemaObservation {
   uint64 authorization_revision = 12;
   // Originating Meta allocation for this unpublished table. No SDK snapshot is implied.
   bytes reference_revision = 13;
+  // Applied DDL revision of the observed schema, including an unpublished initial schema.
+  uint64 schema_revision = 14;
 }
 
 message ManagedIcebergTableByIdQuery { bytes table_uuid = 1; }
@@ -1344,6 +1349,12 @@ message MaterializationDeclaration {
   repeated MaterializationSourceTable sources = 11;
   optional bool dynamic_table = 12;
   uint64 catalog_revision = 13;
+  MaterializationGeneration active = 14;
+}
+message MaterializationGeneration {
+  bytes generation_id = 1;
+  uint64 revision = 2;
+  AnchorInstant published_at = 3;
 }
 message SourceMaterializationOutcome {
   uint32 action = 1;

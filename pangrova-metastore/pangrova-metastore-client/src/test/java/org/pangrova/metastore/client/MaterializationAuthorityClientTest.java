@@ -69,6 +69,18 @@ final class MaterializationAuthorityClientTest {
         assertEquals(new UUID(2, 3), rows.get(0).sources().get(0).tableUuid());
         assertEquals("exact-version", rows.get(0).original().versionId());
         assertThrows(UnsupportedOperationException.class, rows::clear);
+        var active = org.pangrova.protocol.meta.v1.MaterializationGeneration.newBuilder()
+                .setGenerationId(id(11, 12)).setRevision(4).setPublishedAt(published.getPublishedAt());
+        var current = directory.toBuilder().setDeclarations(0, message.toBuilder().setActive(active)).build();
+        var generation = MaterializationAuthorityClient.declarations(current, NOW, List.of()).get(0).active();
+        assertEquals(new UUID(11, 12), generation.orElseThrow().id());
+        assertEquals(4, generation.orElseThrow().revision());
+        for (var invalid : List.of(active.clone().setRevision(6), active.clone().clearPublishedAt(),
+                active.clone().setGenerationId(message.getIncarnation()), active.clone().clearRevision())) {
+            var broken = directory.toBuilder().setDeclarations(0, message.toBuilder().setActive(invalid)).build();
+            assertThrows(IllegalArgumentException.class,
+                    () -> MaterializationAuthorityClient.declarations(broken, NOW, List.of()));
+        }
         var heads = MaterializationAuthorityClient.decode(directory(published), NOW);
         assertThrows(IllegalArgumentException.class,
                 () -> MaterializationAuthorityClient.declarations(directory, NOW, heads));

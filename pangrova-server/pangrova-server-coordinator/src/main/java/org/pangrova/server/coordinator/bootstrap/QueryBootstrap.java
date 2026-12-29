@@ -1377,14 +1377,17 @@ final class QueryBootstrap {
         return trainingDatasetReads.proveOriginalRetainedBlobResult(peer, proof, retained);
     }
 
-    org.pangrova.protocol.http.TaskFileCustodyReply proveOriginalHistoryRead(
-            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
-            org.pangrova.protocol.http.TaskFileCustodyRequest proof,
-            org.pangrova.protocol.v2.TaskRequest retained) {
-        if (trainingDatasetReads == null) {
-            throw new IllegalStateException("Original retained history query owner is not installed");
-        }
-        return trainingDatasetReads.proveOriginalHistoryRead(peer, proof, retained);
+    java.util.Optional<org.pangrova.server.coordinator.http.endpoint.CoordinatorTaskResource.HistoryProof>
+            historyProof() {
+        if (retainedEventSource == null) return java.util.Optional.empty();
+        return java.util.Optional.of((peer, proof) -> {
+            metaRuntime.requireLive();
+            var original = taskTracker.getTaskRequest(proof.getTaskId());
+            if (original == null) throw new IllegalStateException("Original history task is unavailable");
+            var result = trainingDatasetReads.proveOriginalHistoryRead(peer, proof, original.taskRequest());
+            metaRuntime.requireLive();
+            return result;
+        });
     }
 
     java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedHistoryAccess>

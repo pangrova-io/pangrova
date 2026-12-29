@@ -42,11 +42,13 @@ an authorized table is present. Registration alone creates no warehouse
 object and grants no permission to publish a snapshot. The write and
 compaction examples below require their own publication authority.
 
-For a first insert, the Coordinator asks MetaServer for the current empty
-table declaration under the caller's `INSERT` privilege. Planning binds the
-table UUID, schema and authorization revision to this statement. A changed
-schema, tenant or execution owner invalidates that selection. An authorized
-SDK writer must still accept the task before a snapshot can be published.
+For a first insert, MetaServer checks `SELECT`, `ALTER` and `INSERT` on
+the target schema. Planning binds the table UUID, the applied schema
+revision and the authorization revision to this statement. A changed
+schema, tenant or execution owner invalidates that selection. The quality
+gate rejects a first write when required rules cannot be evaluated on the
+unpublished table. Passing these checks does not publish a snapshot. The
+SDK writer must still return the original authorized commit evidence.
 
 ## Snapshot publication and recovery
 

@@ -3,8 +3,10 @@ use super::*;
 use crate::source::{load_acl, publication::tests::lance_fixture, tests::source_test_db};
 use meta_common::digest::sha256;
 use meta_protocol::{
+    command::InstantValue,
     managed::format::ManagedNativeAuthority,
     source::paimon::{Evolution, PaimonDeclaration},
+    source::quality::{QualityScope, QualityTarget},
     storage::{PersistedLogId, PersistedMembership, PersistedStoredMembership},
 };
 use meta_storage::{AtomicBatch, CommitOutcome, Family, ReadView};
@@ -20,13 +22,8 @@ fn put(batch: &mut AtomicBatch, cell: SourceCell, revision: u64) {
         .unwrap();
 }
 
-fn read(
-    view: &ReadView<'_>,
-    catalog: &CatalogDescriptor,
-    purpose: PaimonSchemaPurpose,
-    records: usize,
-) -> io::Result<Option<ManagedPaimonSchemaRead>> {
-    let mut selected = Selected::at_prior(
+fn selected<'a, 'v>(view: &'a ReadView<'v>, records: usize) -> Selected<'a, 'v> {
+    Selected::at_prior(
         view,
         2,
         PersistedLogId {
@@ -47,7 +44,16 @@ fn read(
             scan_records: records,
             scan_bytes: 1024 * 1024,
         },
-    );
+    )
+}
+
+fn read(
+    view: &ReadView<'_>,
+    catalog: &CatalogDescriptor,
+    purpose: PaimonSchemaPurpose,
+    records: usize,
+) -> io::Result<Option<ManagedPaimonSchemaRead>> {
+    let mut selected = selected(view, records);
     let owned = load_acl(&mut selected, "tenant", "writer")?.unwrap();
     let refs = owned.refs();
     let acl = owned
@@ -107,6 +113,14 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
         execution_id: "create".into(),
     });
     let mut batch = AtomicBatch::new(limits);
+    let deployed = CatalogCell::Current(catalog.clone());
+    batch
+        .put(
+            Family::State,
+            &deployed.key(2).unwrap(),
+            &deployed.encode(2).unwrap(),
+        )
+        .unwrap();
     set_acl(&mut batch, "SELECT", 1);
     let mut cells = vec![
         PaimonCell::Declaration(declaration.clone()),
@@ -139,6 +153,7 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
     let zero = read(&original, &catalog, Describe, 11).unwrap().unwrap();
     assert_eq!(zero.reference_revision.sequence().unwrap(), Some(9));
     assert_eq!(zero.schema_id, 0);
+    assert_eq!(zero.schema_revision, 2);
     assert_eq!(zero.schema_json, initial);
     assert_eq!(zero.authorization_revision, 1);
     let mut wrong = catalog.clone();
@@ -152,6 +167,46 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
     assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
     let both = db.read_view().unwrap();
     let append = read(&both, &catalog, Append, 11).unwrap().unwrap();
+    let scope = QualityScope {
+        target: QualityTarget {
+            tenant: "tenant".into(),
+            catalog: catalog.name.clone(),
+            catalog_incarnation: catalog.incarnation.clone(),
+            schema: "raw".into(),
+            table: "events".into(),
+            table_uuid: declaration.uuid,
+        },
+        principal: "writer".into(),
+        authorization_revision: 2,
+        catalog_revision: catalog.revision,
+    };
+    let gate = |view: &ReadView<'_>, scope: &QualityScope, revision, limit| {
+        selected(view, limit)
+            .paimon_initial_roster(
+                scope,
+                revision,
+                InstantValue {
+                    epoch_second: 10,
+                    nano: 0,
+                },
+                InstantValue {
+                    epoch_second: 11,
+                    nano: 0,
+                },
+            )
+            .unwrap()
+    };
+    let roster = gate(&both, &scope, 2, 32).unwrap();
+    assert!(roster.rows.is_empty());
+    assert_eq!(roster.rule_revision, 0);
+    assert!(gate(&both, &scope, 3, 32).is_none());
+    assert!(gate(&both, &scope, 2, 10).is_none());
+    let mut foreign = scope.clone();
+    foreign.target.table_uuid = [6; 16];
+    assert!(gate(&both, &foreign, 2, 32).is_none());
+    let mut stale = scope.clone();
+    stale.authorization_revision = 1;
+    assert!(gate(&both, &stale, 2, 32).is_none());
     assert_eq!(append.authorization_revision, 2);
     assert_eq!(append.declaration_sha256, zero.declaration_sha256);
     assert!(read(&both, &catalog, Append, 10).unwrap().is_none());
@@ -178,6 +233,7 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
     );
     drop(original);
     let current = db.read_view().unwrap();
+    assert!(gate(&current, &scope, 2, 32).is_none());
     assert!(read(&current, &catalog, Describe, 11).unwrap().is_none());
     assert!(read(&current, &catalog, Alter, 10).unwrap().is_none());
     assert!(read(&current, &catalog, Append, 11).unwrap().is_none());
@@ -185,6 +241,7 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
     drop(both);
     let one = read(&current, &catalog, Alter, 11).unwrap().unwrap();
     assert_eq!(one.schema_id, 1);
+    assert_eq!(one.schema_revision, 3);
     assert_eq!(one.schema_json, next);
     assert_eq!(one.authorization_revision, 3);
     assert_eq!(one.declaration_sha256, zero.declaration_sha256);

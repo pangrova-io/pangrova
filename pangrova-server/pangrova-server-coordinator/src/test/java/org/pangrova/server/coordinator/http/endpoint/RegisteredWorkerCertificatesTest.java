@@ -59,7 +59,7 @@ class RegisteredWorkerCertificatesTest {
             var initial = org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange.initial(
                     id -> null, id -> { throw new AssertionError(); }, task -> { throw new AssertionError(); });
             var custody = CoordinatorTaskResource.FileCustody.services(Map.of(pin, registry.identity), registry,
-                    Duration.ofMillis(MAX_AGE_MS), Optional.empty(), Optional.of(initial),
+                    Duration.ofMillis(MAX_AGE_MS), Optional.empty(), Optional.empty(), Optional.of(initial),
                     Optional.empty(), Optional.empty());
             assertThat(custody.files()).isEmpty();
             assertThat(custody.multipart()).isEmpty();
@@ -80,6 +80,44 @@ class RegisteredWorkerCertificatesTest {
                     .isInstanceOf(jakarta.ws.rs.ForbiddenException.class);
             // Neither an SDK proof nor an unavailable FILE route can consume the FILE-specific grant.
             assertThat(registry.verifications).isZero();
+        }
+    }
+
+    @Test
+    void historyReadsRequireTheirOwnServiceAndLiveFilePeer(@TempDir Path directory) throws Exception {
+        try (var ca = new TestTlsAuthority(directory);
+                var input = Files.newInputStream(ca.issue("reader", "localhost", false).certificateChain())) {
+            var leaf = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(input);
+            var pin = Sha256Digests.sha256Hex(leaf.getEncoded());
+            var registry = new Registry(pin);
+            var digest = com.google.protobuf.ByteString.copyFrom(new byte[32]);
+            var request = org.pangrova.protocol.http.TaskFileCustodyRequest.newBuilder()
+                    .setTaskId("issued").setOriginalSealSha256(digest)
+                    .setRole(org.pangrova.protocol.http.TaskFileCustodyRequest.Role.HISTORY_READ)
+                    .setProveHistoryRead(org.pangrova.protocol.http.RealtimeHistoryReadProofRequest.newBuilder()
+                            .setSelectionSha256(digest).setSourceManifestSha256(digest)).build();
+            var calls = new java.util.concurrent.atomic.AtomicInteger();
+            var custody = CoordinatorTaskResource.FileCustody.services(Map.of(pin, registry.identity), registry,
+                    Duration.ofMillis(MAX_AGE_MS), Optional.empty(), Optional.of((worker, proof) -> {
+                        assertThat(proof).isEqualTo(request);
+                        calls.incrementAndGet();
+                        return org.pangrova.protocol.http.TaskFileCustodyReply.getDefaultInstance();
+                    }), Optional.empty(), Optional.empty(), Optional.empty());
+            assertThat(custody.files()).isEmpty();
+            custody.receive(leaf, new java.io.ByteArrayInputStream(request.toByteArray()));
+            assertThat(registry.verifications).isOne();
+            var malformed = request.toBuilder().setFileBytes(1).build();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    custody.receive(leaf, new java.io.ByteArrayInputStream(malformed.toByteArray())))
+                    .isInstanceOf(IllegalArgumentException.class);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    custody.receive(leaf, java.io.InputStream.nullInputStream()))
+                    .isInstanceOf(jakarta.ws.rs.ServiceUnavailableException.class);
+            registry.offsetMs = -MAX_AGE_MS;
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    custody.receive(leaf, new java.io.ByteArrayInputStream(request.toByteArray())))
+                    .isInstanceOf(jakarta.ws.rs.ForbiddenException.class);
+            assertThat(calls).hasValue(1);
         }
     }
 

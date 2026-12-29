@@ -143,6 +143,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         void verify(Schema original) {
             var row = read(select(authority.authorize(admission, name)));
             if (row.authorizationRevision() != original.authorizationRevision()
+                    || row.schemaRevision() != original.schemaRevision()
                     || !row.reference().equals(original.reference())
                     || !row.uuid().equals(original.uuid()) || !row.root().equals(original.root())
                     || !row.storageNamespaceSha256().equals(original.storageNamespaceSha256())

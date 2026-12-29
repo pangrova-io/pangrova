@@ -19,6 +19,7 @@ pub(super) mod paimon;
 pub(super) mod privilege;
 mod quality;
 mod quality_result;
+pub(super) mod refresh;
 mod security_audit;
 mod semantic;
 mod session;
@@ -155,6 +156,7 @@ impl Transition<'_> {
             SourceIntent::Index(i) => self.index_mutation(selected, i),
             SourceIntent::Embedding(i) => self.embedding(selected, i),
             SourceIntent::StreamCheckpoint(i) => self.freeze_checkpoint(selected, i),
+            SourceIntent::MaterializationRefresh(i) => self.freeze_refresh(selected, i),
             SourceIntent::Materialization(i) => self.materialization_mutation(selected, i),
             SourceIntent::Stream(i) => self.stream_mutation(selected, i),
             SourceIntent::Cdc(i) => self.cdc(selected, i),

@@ -127,6 +127,19 @@ fn directory(
                     && row.identity.subject.tenant == query.tenant
                     && declaration_visible(selected, &row)?
                 {
+                    if let Some(active)=&row.active {
+                        let key=meta_protocol::source::materialization::capture_key(generation,&active.id).map_err(err)?;
+                        let Some((cut,Cell::Capture(capture)))=selected.table_cell(key)? else {
+                            return Err(err("active generation is missing"));
+                        };
+                        if cut>at || !capture.matches(&row,cut) {
+                            return Err(err("generation capture mismatch"));
+                        }
+                        let physical=capture.table_key(generation).map_err(err)?;
+                        if !matches!(selected.source(physical)?,Some(SourceCell::ManagedIcebergTable(native)) if capture.matches_table(&native)) {
+                            return Err(err("generation has no native table"));
+                        }
+                    }
                     declarations.push(*row);
                 }
                 continue;

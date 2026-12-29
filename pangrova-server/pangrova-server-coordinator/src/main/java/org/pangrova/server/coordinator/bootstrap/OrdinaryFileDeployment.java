@@ -42,26 +42,27 @@ final class OrdinaryFileDeployment {
             java.util.Optional<org.pangrova.coordinator.generation.GenerationMultipartEndpoint> multipart,
             java.util.Optional<org.pangrova.server.coordinator.http.endpoint.ExternalIcebergIssuedReadProofResource
                     .OriginalRead> externalProof) {
-        return services(roster, tls, workers, health, java.util.Optional.of(exchange), paimonReads, icebergReads,
-                multipart, externalProof);
+        return services(roster, tls, workers, health, java.util.Optional.of(exchange), java.util.Optional.empty(),
+                paimonReads, icebergReads, multipart, externalProof);
     }
 
     static CoordinatorHttpServer.FileControl services(Roster roster, ShuffleTlsConfig tls, WorkerRegistry workers,
             CoordinatorBootstrapConfig.WorkerHealthConfig health,
             java.util.Optional<OrdinaryFileCustodyExchange> exchange,
+            java.util.Optional<CoordinatorTaskResource.HistoryProof> history,
             java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange> paimonReads,
             java.util.Optional<org.pangrova.coordinator.query.task.write.IcebergOriginalReadExchange> icebergReads,
             java.util.Optional<org.pangrova.coordinator.generation.GenerationMultipartEndpoint> multipart,
             java.util.Optional<org.pangrova.server.coordinator.http.endpoint.ExternalIcebergIssuedReadProofResource
                     .OriginalRead> externalProof) {
-        if (exchange.isEmpty() && paimonReads.isEmpty() && icebergReads.isEmpty() && multipart.isEmpty()
-                && externalProof.isEmpty()) {
+        if (exchange.isEmpty() && history.isEmpty() && paimonReads.isEmpty() && icebergReads.isEmpty()
+                && multipart.isEmpty() && externalProof.isEmpty()) {
             throw new IllegalStateException("Worker enrollment has no selected private task service");
         }
         return new CoordinatorHttpServer.FileControl(roster.port(),
                 PemMutualTls.context(tls.certificateChain(), tls.privateKey(), tls.rootCa()),
                 CoordinatorTaskResource.FileCustody.services(roster.peers(), workers,
-                        Duration.ofMillis(health.suspectThresholdMs()), exchange, paimonReads,
+                        Duration.ofMillis(health.suspectThresholdMs()), exchange, history, paimonReads,
                         icebergReads, multipart), externalProof,
                 workers instanceof MetaWorkerRegistry meta ? java.util.Optional.of(meta::observeTelemetry)
                         : java.util.Optional.empty());

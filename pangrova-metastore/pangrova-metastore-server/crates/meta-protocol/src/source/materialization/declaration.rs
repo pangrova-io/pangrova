@@ -148,7 +148,14 @@ impl Decode for Request {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveGeneration {
+    pub id: [u8; 16],
+    pub revision: u64,
+    pub published_at: InstantValue,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Declaration {
+    pub active: Option<ActiveGeneration>,
     pub identity: Identity,
     pub epoch: u64,
     pub suspended: bool,
@@ -186,7 +193,24 @@ impl Declaration {
             self.cuts.verified_cut().ok_or(CodecError::Inconsistent)?,
         )?;
         self.reserved.append_payload(p);
-        self.cuts.append(OriginalTransferPhase::Verified, p)
+        self.cuts.append(OriginalTransferPhase::Verified, p)?;
+        p.push(u8::from(self.active.is_some()));
+        if let Some(active) = &self.active {
+            if active.id == [0; 16]
+                || self.epoch == 0
+                || active.revision <= self.reserved.index
+                || active.revision > i64::MAX as u64
+                || active.published_at < self.created
+                || active.published_at > self.updated
+            {
+                return Err(CodecError::Inconsistent);
+            }
+            active.published_at.validate()?;
+            p.extend(active.id);
+            p.extend(active.revision.to_be_bytes());
+            active.published_at.append(p);
+        }
+        Ok(())
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         Ok(Self {
@@ -198,6 +222,15 @@ impl Declaration {
             original: ImmutableObjectRef::read(r, MAX_BODY)?,
             reserved: PersistedLogId::read_payload(r)?,
             cuts: OriginalTransferCuts::read(OriginalTransferPhase::Verified, r)?,
+            active: if flag(r)? {
+                Some(ActiveGeneration {
+                    id: id(r)?,
+                    revision: r.u64()?,
+                    published_at: InstantValue::read(r)?,
+                })
+            } else {
+                None
+            },
         })
     }
 }

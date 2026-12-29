@@ -297,6 +297,7 @@ impl Transition<'_> {
                         }
                         room(selected, tenant)?;
                         let row = Box::new(Declaration {
+                            active: None,
                             identity: identity.clone(),
                             epoch: r.epoch,
                             suspended: false,

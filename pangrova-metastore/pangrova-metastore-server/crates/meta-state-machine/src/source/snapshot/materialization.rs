@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Reject missing, renamed, reused or torn generation links before activating a snapshot.
 use super::{err, SourceRelativeValue, SourceSnapshotContext};
-use meta_protocol::source::materialization::{clock_key, MaterializationCell as Cell};
+use meta_protocol::source::materialization::{
+    capture_key, clock_key, refresh_key, Declaration, MaterializationCell as Cell,
+};
 use std::io;
 
 impl SourceSnapshotContext<'_, '_> {
@@ -15,10 +17,79 @@ impl SourceSnapshotContext<'_, '_> {
         Ok((row.revision, value))
     }
 
+    fn check_active(&mut self, row: &Declaration, revision: u64) -> io::Result<()> {
+        if let Some(active) = &row.active {
+            let key = capture_key(self.generation, &active.id).map_err(err)?;
+            let (at, Cell::Capture(capture)) = self.publication_row(key)? else {
+                return Err(err("missing generation capture"));
+            };
+            if at > revision || !capture.matches(row, at) {
+                return Err(err("torn materialization capture"));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_materialization(&mut self, revision: u64, cell: &Cell) -> io::Result<()> {
         match cell {
             Cell::Clock(tenant) => {
                 self.acl(super::AclIdentity::Tenant(tenant.clone()))?;
+            }
+            Cell::Refresh(refresh) => {
+                let target = refresh.prepared_key(self.generation).map_err(err)?;
+                if !matches!(self.source(target)?,super::SourceCell::ManagedIcebergTable(row) if row==refresh.prepared)
+                {
+                    return Err(err("unconfirmed native metadata changed"));
+                }
+                let key = capture_key(self.generation, &refresh.generation()).map_err(err)?;
+                if self.optional_record(key)?.is_some() {
+                    return Err(err("published refresh still pending"));
+                }
+            }
+            Cell::Capture(capture) => {
+                let key = refresh_key(self.generation, &capture.refresh.request.owner.execution_id)
+                    .map_err(err)?;
+                if capture.applied.index != revision
+                    || capture.published_at > self.clock
+                    || self.optional_record(key)?.is_some()
+                {
+                    return Err(err("invalid generation cut"));
+                }
+                let physical = capture.table_key(self.generation).map_err(err)?;
+                if !matches!(self.source(physical)?,super::SourceCell::ManagedIcebergTable(row) if capture.matches_table(&row))
+                {
+                    return Err(err("materialization has no committed native target"));
+                }
+                self.check_active(&capture.declaration, revision)?;
+                let archived = capture
+                    .declaration
+                    .retired_key(self.generation)
+                    .map_err(err)?;
+                let key = if self.optional_record(archived.clone())?.is_some() {
+                    archived
+                } else {
+                    capture
+                        .declaration
+                        .identity
+                        .key(self.generation)
+                        .map_err(err)?
+                };
+                let (at, Cell::Declared(current) | Cell::Retired(current)) =
+                    self.publication_row(key)?
+                else {
+                    return Err(err("orphan generation capture"));
+                };
+                if at < revision
+                    || current.identity != capture.declaration.identity
+                    || current.original != capture.declaration.original
+                    || current
+                        .active
+                        .as_ref()
+                        .is_none_or(|active| active.revision < revision)
+                    || current.epoch < capture.refresh.request.epoch
+                {
+                    return Err(err("materialization generation lost its declaration"));
+                }
             }
             Cell::Pending(pending) => {
                 if pending.reserved.index > revision
@@ -31,6 +102,7 @@ impl SourceSnapshotContext<'_, '_> {
                 }
             }
             Cell::Retired(row) | Cell::Declared(row) => {
+                self.check_active(row, revision)?;
                 let id = &row.identity;
                 let (at, clock) = self
                     .publication_row(clock_key(self.generation, &id.name.tenant).map_err(err)?)?;

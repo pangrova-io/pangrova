@@ -54,6 +54,12 @@ pub(super) async fn exercise(
 ) {
     let db = foreground.db;
     let tenant = &admission.owner.tenant;
+    let issued = || {
+        use meta_protocol::source::budget::{source_domain_budget_key, SourceDomainBudget};
+        let key = source_domain_budget_key(generation(db)).unwrap();
+        let (_, budget) = SourceDomainBudget::decode(&value(db, Family::State, &key)).unwrap();
+        budget.native_identity_highwater
+    };
     let revision = || {
         let key = AclIdentity::AuthorizationRevision
             .key(generation(db))
@@ -114,7 +120,9 @@ pub(super) async fn exercise(
     let mut altered = intent.clone();
     altered.declaration.table.table = "changed".into();
     denied(Box::pin(submit(sm, f, &command(&foreground, f, &altered))).await);
+    assert_eq!(issued(), 0);
     let first = receipt(Box::pin(submit(sm, f, &create)).await);
+    assert_eq!(issued(), 1);
     assert_eq!(
         first.required_features(),
         meta_protocol::managed::format::MANAGED_SOURCE_FEATURES
@@ -158,6 +166,8 @@ pub(super) async fn exercise(
     }
     Box::pin(evolve(sm, f, &foreground, &intent)).await;
     Box::pin(snapshot(sm, f)).await;
+    // Rejection, replay, conflicts and schema-only changes cannot consume another reference.
+    assert_eq!(issued(), 1);
     let d = intent.declaration;
     let mut rows = vec![
         PaimonCell::Declaration(Box::new(d.clone())),

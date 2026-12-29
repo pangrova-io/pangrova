@@ -5,12 +5,20 @@
 use super::*;
 
 pub(in crate::source) struct WriteCommitPlan {
+    max: u64,
     primary: (Vec<u8>, Vec<u8>),
     index: (Vec<u8>, Vec<u8>),
     budget: (Vec<u8>, Vec<u8>),
 }
 
 impl WriteCommitPlan {
+    pub(in crate::source) fn references(&self) -> io::Result<journal::WriteReferences> {
+        let (_, record) = QueryJournalRecord::decode(&self.primary.1, self.max).map_err(err)?;
+        record
+            .write_references(self.max)
+            .map_err(err)?
+            .ok_or_else(|| err("missing original commit proof"))
+    }
     pub(in crate::source) fn stage(self, batch: &mut AtomicBatch) -> io::Result<()> {
         for (family, (key, value)) in [
             (Family::State, self.primary),
@@ -67,6 +75,7 @@ pub(in crate::source) fn plan_commit(
         return Ok(None);
     };
     Ok(Some(WriteCommitPlan {
+        max,
         primary: (
             journal::query_acceptance_key(g, execution).map_err(err)?,
             next.encode(revision, max).map_err(err)?,

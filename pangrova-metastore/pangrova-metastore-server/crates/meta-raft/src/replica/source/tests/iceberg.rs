@@ -2099,6 +2099,60 @@ async fn actual_managed_iceberg_identity_is_exclusive_across_restart_and_recreat
     );
 }
 
+// Reserved names are owned by materialization. Seed the committed internal
+// rows and both indexes separately from the public DDL rejection checks.
+fn install_internal_names(db: &GroupDb, fixture: &Fixture) {
+    use meta_protocol::{
+        managed::iceberg::{ManagedIcebergNamespace, ManagedIcebergTable, VisibleNames},
+        source::publication::SourceCell,
+    };
+    let mut cells = vec![SourceCell::ManagedIcebergNamespace(Box::new(
+        ManagedIcebergNamespace {
+            tenant: "tenant-a".into(),
+            catalog: "lake".into(),
+            catalog_incarnation: "iceberg-inc".into(),
+            catalog_revision: 1,
+            namespace: VisibleNames::RESERVED.into(),
+            properties: vec![],
+            revision: 1,
+        },
+    ))];
+    for (name, uuid) in [("__PG_MAT_hidden", 5), ("__pg_dt_hidden", 6)] {
+        let location = format!("/warehouse/lake/raw/{name}");
+        let table = ManagedIcebergTable {
+            tenant: "tenant-a".into(),
+            catalog: "lake".into(),
+            catalog_incarnation: "iceberg-inc".into(),
+            catalog_revision: 1,
+            namespace: "raw".into(),
+            table: name.into(),
+            table_uuid: [uuid; 16],
+            metadata_location: format!("{location}/metadata/1.json"),
+            location,
+            previous_metadata_location: None,
+            format_version: 2,
+            head_revision: 1,
+            column_tags: Default::default(),
+            generated: None,
+        };
+        cells.push(SourceCell::IcebergUuid(Box::new(table.identity())));
+        cells.push(SourceCell::IcebergRoot(Box::new(table.identity())));
+        cells.push(SourceCell::ManagedIcebergTable(Box::new(table)));
+    }
+    let revision = PersistedLogId::decode(&value(db, Family::HardState, state::LAST_APPLIED_KEY))
+        .unwrap()
+        .index;
+    let rows = cells
+        .iter()
+        .map(|cell| {
+            let key = cell.key(generation(db)).unwrap();
+            assert!(db.read(Family::State, &key).unwrap().is_none());
+            (key, cell.encode(revision).unwrap(), false)
+        })
+        .collect::<Vec<_>>();
+    write_source_cells(db, fixture, &rows);
+}
+
 #[tokio::test]
 async fn visible_namespaces_pin_acl_and_project_only_selectable_names_after_reopen() {
     let fixture = Fixture::new();
@@ -2134,10 +2188,23 @@ async fn visible_namespaces_pin_acl_and_project_only_selectable_names_after_reop
             4,
         )
         .await;
-        assert!(
-            matches!(reply, TypedResponse::SourceAuthority(_)),
-            "{reply:?}"
-        );
+        if name == "__pangrova_materializations" {
+            assert!(
+                matches!(
+                    reply,
+                    TypedResponse::SourceAuthorityRejected {
+                        reason: SourceAuthorityRejection::PermissionDenied,
+                        ..
+                    }
+                ),
+                "{reply:?}"
+            );
+        } else {
+            assert!(
+                matches!(reply, TypedResponse::SourceAuthority(_)),
+                "{reply:?}"
+            );
+        }
     }
     for (table, uuid) in [
         ("orders", 4),
@@ -2169,11 +2236,25 @@ async fn visible_namespaces_pin_acl_and_project_only_selectable_names_after_reop
             4,
         )
         .await;
-        assert!(
-            matches!(reply, TypedResponse::SourceAuthority(_)),
-            "{reply:?}"
-        );
+        if uuid == 5 || uuid == 6 {
+            assert!(
+                matches!(
+                    reply,
+                    TypedResponse::SourceAuthorityRejected {
+                        reason: SourceAuthorityRejection::PermissionDenied,
+                        ..
+                    }
+                ),
+                "{reply:?}"
+            );
+        } else {
+            assert!(
+                matches!(reply, TypedResponse::SourceAuthority(_)),
+                "{reply:?}"
+            );
+        }
     }
+    install_internal_names(&db, &fixture);
     install_schema_scope(&db, &fixture, &["raw"]);
     drop((sm, db));
     let (db, _reopened) = fixture.reopen().await.unwrap();

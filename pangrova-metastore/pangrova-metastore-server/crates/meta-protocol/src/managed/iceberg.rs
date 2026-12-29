@@ -342,6 +342,7 @@ impl VisibleNames {
 /// authority cut. No snapshot, file reference, or data read permit is issued.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedPaimonSchemaRead {
+    pub schema_revision: u64,
     pub reference_revision: crate::managed::format::PaimonReferenceRevision,
     pub declaration: Box<crate::source::paimon::PaimonDeclaration>,
     pub declaration_sha256: [u8; 32],
@@ -356,6 +357,7 @@ impl ManagedPaimonSchemaRead {
     fn validate(&self, read: &ManagedIcebergCatalogRead) -> Result<(), CodecError> {
         use sha2::{Digest, Sha256};
         revision(self.authorization_revision)?;
+        revision(self.schema_revision)?;
         let original = &self.declaration;
         require_name(&original.table.schema)?;
         require_name(&original.table.table)?;

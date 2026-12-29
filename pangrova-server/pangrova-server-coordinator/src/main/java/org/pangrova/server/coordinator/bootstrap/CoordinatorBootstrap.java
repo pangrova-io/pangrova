@@ -598,7 +598,8 @@ public final class CoordinatorBootstrap {
         releasePolicies.externalMetadata().requireDurableOwner(hasDurableExternalRegistrationOwner());
         if (releasePolicies.retainedRealtimeHistory().isPresent()) {
             config.requireAuthenticatedTenancy();
-            if (metadataDataSource == null || ha.haService() == null
+            if (metaRuntime == null || metaExecutionAnchors == null || metaSourceFrameLocation == null
+                    || metaSourceFrameAccessor == null || ha.haService() == null
                     || config.transport().fileCustodyPeerRoster().isEmpty()) {
                 throw new IllegalStateException("Retained event history requires its durable original mTLS read owner");
             }
@@ -1717,6 +1718,11 @@ public final class CoordinatorBootstrap {
         return generation().map(ignored -> query.generationMultipart());
     }
 
+    java.util.Optional<org.pangrova.server.coordinator.http.endpoint.CoordinatorTaskResource.HistoryProof>
+            historyProof() {
+        return query.historyProof();
+    }
+
     java.util.Optional<org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange> datasetFileExchange() {
         return java.util.Optional.ofNullable(nativeDatasetControl).map(ignored -> ordinaryFileExchange());
     }
@@ -1746,7 +1752,6 @@ public final class CoordinatorBootstrap {
                         config.realtimeEventIoBudget().enabled()
                                 ? nativeDatasetControl::requireRealtimeEventProof : null,
                         new org.pangrova.coordinator.query.task.write.OrdinaryFileCustodyExchange.IndependentReadProofs(
-                                query::proveOriginalHistoryRead,
                                 blobReads.flight() == null && blobReads.ossFlight() == null
                                         ? null : query::proveOriginalRetainedBlobResult,
                                 snapshotGeneratedInputWitnessRole() == null ? null : query::proveGeneratedInputWitness),

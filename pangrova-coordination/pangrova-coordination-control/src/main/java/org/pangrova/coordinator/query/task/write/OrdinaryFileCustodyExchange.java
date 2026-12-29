@@ -55,7 +55,6 @@ public final class OrdinaryFileCustodyExchange {
     private final Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention;
     private final RealtimeEventCustodyExchange eventExchange;
     private final RealtimeEventProof eventProof;
-    private final RealtimeHistoryReadProof historyReadProof;
     private final RetainedBlobReadProof retainedBlobReadProof;
     private final GeneratedInputWitnessReadProof generatedInputWitnessReadProof;
     private final java.util.function.Consumer<LanceOfficialIndexCommandProof> jointOfficialIndexProof;
@@ -100,41 +99,11 @@ public final class OrdinaryFileCustodyExchange {
             Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
             Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
             RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof) {
-        this(tasks, writes, authorities, completion, acknowledgementRetention, eventExchange, eventProof, null);
-    }
-
-    /** The original authenticated transport can independently confirm an already entered history read. */
-    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
-            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
-            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
-            RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof,
-            RealtimeHistoryReadProof historyReadProof) {
         this(tasks, writes, authorities, completion, acknowledgementRetention, eventExchange, eventProof,
-                historyReadProof, null);
+                new IndependentReadProofs(null, null), null);
     }
 
-    /** Install the independently enrolled Blob proof on the existing authenticated read-only path. */
-    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
-            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
-            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
-            RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof,
-            RealtimeHistoryReadProof historyReadProof, RetainedBlobReadProof retainedBlobReadProof) {
-        this(tasks, writes, authorities, completion, acknowledgementRetention, eventExchange, eventProof,
-                historyReadProof, retainedBlobReadProof, null);
-    }
-
-    /** Add the already enrolled joint role check to the original private receipt exchange. */
-    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
-            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
-            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
-            RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof,
-            RealtimeHistoryReadProof historyReadProof, RetainedBlobReadProof retainedBlobReadProof,
-            java.util.function.Consumer<LanceOfficialIndexCommandProof> jointOfficialIndexProof) {
-        this(tasks, writes, authorities, completion, acknowledgementRetention, eventExchange, eventProof,
-                new IndependentReadProofs(historyReadProof, retainedBlobReadProof, null), jointOfficialIndexProof);
-    }
-
-    /** Separate independently enrolled generated input witness proof on the existing transport. */
+    /** Bind independent task proofs without granting access to the history service. */
     public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
             Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
             Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
@@ -144,7 +113,6 @@ public final class OrdinaryFileCustodyExchange {
         this.generatedInputWitnessReadProof = readProofs.generatedInputWitness();
         this.jointOfficialIndexProof = jointOfficialIndexProof;
         this.eventProof = eventProof;
-        this.historyReadProof = readProofs.history();
         this.retainedBlobReadProof = readProofs.retainedBlob();
         this.tasks = Objects.requireNonNull(tasks);
         this.originalFileForTask = Objects.requireNonNull(writes)::originalOrdinaryFile;
@@ -155,19 +123,13 @@ public final class OrdinaryFileCustodyExchange {
     }
 
     @FunctionalInterface
-    public interface RealtimeHistoryReadProof {
-        TaskFileCustodyReply require(WorkerExecutionIdentity peer, TaskFileCustodyRequest proof,
-                org.pangrova.protocol.v2.TaskRequest retained);
-    }
-
-    @FunctionalInterface
     public interface RetainedBlobReadProof {
         TaskFileCustodyReply require(WorkerExecutionIdentity peer, TaskFileCustodyRequest proof,
                 TaskRequest retained);
     }
 
     /** Explicit, independent read-only role ports; no role can stand in for another. */
-    public record IndependentReadProofs(RealtimeHistoryReadProof history, RetainedBlobReadProof retainedBlob,
+    public record IndependentReadProofs(RetainedBlobReadProof retainedBlob,
             GeneratedInputWitnessReadProof generatedInputWitness) {}
 
     @FunctionalInterface
@@ -246,12 +208,8 @@ public final class OrdinaryFileCustodyExchange {
     /** Resolve the retained original task and transact its one existing slot for this authenticated Worker. */
     public TaskFileCustodyReply apply(WorkerExecutionIdentity authenticatedWorker, TaskFileCustodyRequest request) {
         Objects.requireNonNull(authenticatedWorker);
-        if (request.getRole() == TaskFileCustodyRequest.Role.HISTORY_READ) {
-            var original = tasks.apply(request.getTaskId());
-            if (historyReadProof == null || original == null) {
-                throw new IllegalStateException("Original retained history read is not enrolled");
-            }
-            return historyReadProof.require(authenticatedWorker, request, original.taskRequest());
+        if (request.getRole() == TaskFileCustodyRequest.Role.HISTORY_READ || request.hasProveHistoryRead()) {
+            throw new IllegalArgumentException("History proof requires its independently enrolled reader");
         }
         if (request.getRole() == TaskFileCustodyRequest.Role.GENERATED_INPUT_WITNESS_READ) {
             return applyGeneratedInputWitness(authenticatedWorker, request);

@@ -160,6 +160,8 @@ final class MetaMaterializationSession {
                     access.workflow(), this::requireCurrent);
             var original = JsonMapperFactory.shared().readValue(bytes, Original.class);
             if (original.version() != 1 || !identity(row).equals(original.identity())) throw denied();
+            // A published generation must never be reported as an unrefreshed declaration.
+            if (row.active().isPresent()) throw unavailable();
             return original.pending().status(row.epoch(), row.suspended(), row.created(), row.updated());
         } catch (IOException failed) {
             throw failure(failed);

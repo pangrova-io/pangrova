@@ -1733,6 +1733,33 @@ subject to the selected read budget and a 4 MiB response limit. This API
 provides discovery only. Publishing a generation and pinning it for an
 execution require separate authorization.
 
+A declaration keeps its name and incarnation across refreshes. A refresh
+reservation binds the original SQL owner, acceptance, definition digest,
+next declaration epoch, ordered source UUIDs and head revisions, and
+the SDK's initial Iceberg metadata. In the same batch it reserves the
+physical name, table UUID and storage root, creating the private namespace
+if necessary. The first commit must advance that exact metadata version
+inside the same root. A reservation alone does not publish a result. Replaying the same operation
+can confirm that reservation, but cannot make it a generation.
+
+The native commit checks the original authorization and source cut again.
+Its single apply batch includes the guarded table compare-and-set, the
+journal pair, the declaration's active generation, the tenant publication
+clock and the generation capture. The capture retains the exact redo and
+proposal references and the physical table UUID independently of query
+history. The generation UUID is the first 16 bytes of SHA-256 over the
+execution ID in UTF-8. A name such as
+`__pangrova_materializations.__pg_mat_<32 lowercase hexadecimal digits>`
+is reserved for that generation. Ordinary DDL cannot replace it. Directory
+reads and snapshot validation reject a generation with missing or mismatched
+physical metadata or an inconsistent capture. The directory reports only
+the generation ID, publication revision and time alongside the protected
+definition reference.
+
+This storage contract does not enable SQL refresh on hosts that lack
+managed CTAS execution and retained source snapshots. Such hosts reject
+refresh and do not present a published generation as pending or readable.
+
 ### Semantic View version records
 
 The Meta source group is the sole authority for Semantic View definitions,
@@ -2331,9 +2358,10 @@ codec, generation/persistence authority and security-codec dependencies used by
 shared metadata test fixtures are test-scoped; the schema migration bundle remains
 a runtime resource. Governance Runtime still owns its Query contract dependencies;
 Metadata Catalog declares no direct production Query persistence dependency.
-The Server process composes the actual `PostgresGenerationStores`; its `builds()`
-returns `PostgresGenerationJobStore` from the Workflow PostgreSQL factory. This
-classpath separation does not change transaction ownership, publication or recovery.
+The Coordinator resolves generated column declarations through the planner and
+binds them to the authorized model revision. The Workflow runtime no longer
+loads a PostgreSQL Generation store. Accepting a declaration does not establish
+that a generation job has published its output.
 Dynamic Table/Materialized View lifecycle ownership stays in `pangrova-materialization`.
 
 ## 1. Design Background and Goals

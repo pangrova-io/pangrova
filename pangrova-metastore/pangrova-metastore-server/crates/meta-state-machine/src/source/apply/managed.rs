@@ -13,7 +13,9 @@ impl Transition<'_> {
         let revision = self.applied.index;
         let clock = self.cmd.observed_at;
         Ok({
-            if iceberg::authorize(selected, i, route, clock, self.provider)?.is_none() {
+            if !super::refresh::public_mutation(&i.action)
+                || iceberg::authorize(selected, i, route, clock, self.provider)?.is_none()
+            {
                 return Err(PlanError::Denied);
             }
             // The signed CREATE reads the SQL freeze receipt during authorization.
@@ -89,6 +91,15 @@ impl Transition<'_> {
                                     selected, cmd, i, permit, commit, revision,
                                 )?);
                             }
+                            changes.extend(super::refresh::publish(
+                                selected,
+                                cmd,
+                                permit,
+                                &receipt,
+                                &plan,
+                                self.applied,
+                                self.provider,
+                            )?);
                             self.write_commit = Some(plan);
                         }
                         Mutation {

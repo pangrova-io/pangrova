@@ -53,7 +53,8 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
 
     @Override
     public boolean managed(CatalogDescriptor descriptor) {
-        return MetaCatalogDeploymentProjection.managedIceberg(descriptor);
+        return MetaCatalogDeploymentProjection.managedIceberg(descriptor)
+                || MetaCatalogDeploymentProjection.managedPaimon(descriptor);
     }
 
     @Override
@@ -68,20 +69,39 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         var catalog = access.catalog(intent.catalogName()).orElseThrow();
         projection.requireCurrent(intent.tenantId(), List.of(catalog));
         var runtime = access.runtime();
-        var response = runtime.managedIcebergCatalogAuthority().read(intent.tenantId(), intent.principal(),
-                intent.catalogName(), catalog.incarnationId(), catalog.revision(),
-                new ManagedIcebergCatalogAuthorityClient.LoadTable(table.schema(), table.table()),
-                access.deadline(), access.workflow());
-        if (!(response instanceof ManagedIcebergCatalogAuthorityClient.Observation observed)
-                || !observed.value().present() || observed.value().tables().size() != 1) {
-            throw new SecurityException("Cannot pin managed write quality table");
+        UUID uuid;
+        long revision;
+        if (approval instanceof MetaPaimonInsert.Selected selected) {
+            var parent = selected.requireCurrent().parent();
+            if (selected.admission() != session || !parent.actor().equals(intent.principal())
+                    || !parent.tenant().equals(intent.tenantId()) || !parent.catalog().equals(intent.catalogName())
+                    || !parent.incarnation().equals(catalog.incarnationId())
+                    || parent.catalogRevision() != catalog.revision()
+                    || parent.authorizationRevision() != access.revision()
+                    || !parent.schema().equals(table.schema()) || !parent.table().equals(table.table())
+                    || !parent.uuid().toString().equals(selected.tableUuid())) {
+                throw new SecurityException("Write gate differs from the elected Paimon schema");
+            }
+            uuid = parent.uuid();
+            revision = parent.schemaRevision();
+        } else {
+            var response = runtime.managedIcebergCatalogAuthority().read(intent.tenantId(), intent.principal(),
+                    intent.catalogName(), catalog.incarnationId(), catalog.revision(),
+                    new ManagedIcebergCatalogAuthorityClient.LoadTable(table.schema(), table.table()),
+                    access.deadline(), access.workflow());
+            if (!(response instanceof ManagedIcebergCatalogAuthorityClient.Observation observed)
+                    || !observed.value().present() || observed.value().tables().size() != 1) {
+                throw new SecurityException("Cannot pin managed write quality table");
+            }
+            access.workflow().limit(observed.expiresAt());
+            var head = observed.value().tables().get(0);
+            uuid = UUID.fromString(head.tableUuid());
+            revision = head.headRevision();
         }
-        access.workflow().limit(observed.expiresAt());
-        var head = observed.value().tables().get(0);
         var scope = new Scope(intent.tenantId(), intent.principal(), access.revision(), intent.catalogName(),
-                catalog.incarnationId(), table.schema(), table.table(), UUID.fromString(head.tableUuid()));
+                catalog.incarnationId(), table.schema(), table.table(), uuid);
         var original = new Original(binding.owner(), binding.acceptanceSha256(), scope, catalog.revision(),
-                head.headRevision(), intent.commitFingerprint());
+                revision, intent.commitFingerprint());
         var issuer = CoordinatorMetaSqlSessionAdmission.attestWriteQuality(session, runtime,
                 original, access.deadline(), access.workflow());
         var roster = read(original, access);
@@ -99,6 +119,9 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         };
         Optional<WriteQualityRules.Proof> proof = Optional.empty();
         if (!roster.rules().isEmpty()) {
+            if (approval instanceof MetaPaimonInsert.Selected) {
+                throw new SecurityException("Initial Paimon INSERT cannot cross an active quality rule");
+            }
             var measured = new MetaWriteQualityResults(original, roster, objects.orElseThrow(), current);
             try {
                 if (intent.fragments().size() != 1) throw new SecurityException("Missing elected INSERT receipt");
