@@ -4535,6 +4535,20 @@ final class CoordinatorMetaRuntimeTlsTest {
     }
 
     @Test
+    void dedicatedMetaStreamingRegistersAuthenticatedRoutesWithoutJdbc() throws Exception {
+        verifyDedicatedMetaHost(false, Map.of("streaming.enabled", "true"), owner -> {
+            var endpoint = URI.create("http://127.0.0.1:" + owner.getHttpPort() + "/v1/streaming/cdc/register");
+            var request = HttpRequest.newBuilder(endpoint)
+                    .header("Content-Type", "application/json")
+                    .header("Idempotency-Key", UUID.randomUUID().toString())
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"consumer_id\":\"test\"}"))
+                    .build();
+            assertThat(HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.discarding())
+                    .statusCode()).isEqualTo(401);
+        });
+    }
+
+    @Test
     void dedicatedMetaGovernanceStartsWithoutJdbc() throws Exception {
         verifyDedicatedMetaHost(false, Map.of("governance.enabled", "true"), owner ->
                 assertThat(owner.runningQuery().lineageResource()).isNotNull());
@@ -4662,7 +4676,7 @@ final class CoordinatorMetaRuntimeTlsTest {
     void dedicatedMetaPreflightFailurePreservesCauseAndClosesIndependentRoutes() throws Exception {
         try (var issuer = new SignedOidcIssuer(); var fixture = new MetaAuthorityFixture()) {
             var ledger = temporary.resolve("owner-failure");
-            var config = dedicatedQueryConfig(issuer, Map.of("streaming.enabled", "true"));
+            var config = dedicatedQueryConfig(issuer, Map.of("coordinator.ha.ddl-leader-routing", "true"));
             var bootstrap = new CoordinatorBootstrap(config, ledger);
             bootstrap.configureMetaDeployment(fixture.selected);
             bootstrap.configureMetaSqlSession(fixture.sqlSessionSettings);
@@ -4735,7 +4749,7 @@ final class CoordinatorMetaRuntimeTlsTest {
         try (var issuer = new SignedOidcIssuer(); var fixture = new MetaAuthorityFixture()) {
             var ledger = temporary.resolve("conflict");
             for (var conflict : List.of(Map.of("coordinator.role", "COMBINED"),
-                    Map.of("embedding.enabled", "true"), Map.of("streaming.enabled", "true"),
+                    Map.of("embedding.enabled", "true"),
                     Map.of("coordinator.ha.ddl-leader-routing", "true"),
                     Map.of("coordinator.role", "MAINTENANCE"),
                     Map.of("tenant.enabled", "false"))) {

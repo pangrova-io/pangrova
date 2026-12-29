@@ -140,6 +140,9 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
     private static final String PROVIDER_LOGICAL = "backup-provider";
     private static final String PROVIDER_PROCESS = "00000000-0000-0000-0000-0000000000b0";
     private static final long FEATURES = 4079L;
+    // The longest quality run has 12 journaled statements plus three restart reads.
+    // Each statement persists submission and terminal audit events, each with a time index.
+    private static final int HOST_AUDIT_ROWS = (12 + 3) * 2 * 2;
     private static final int MAX_PAGE_BYTES = 512 * 1024;
     private static final Duration WAIT = Duration.ofSeconds(60);
 
@@ -436,7 +439,8 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             // Quality retains measured rules, retired sessions and schedule receipts. Allow
             // the bounded per-query lineage stream, count and ready index when HTTP is enabled.
             boolean hasHistory = sourceRows.size() > 16;
-            int sourceRowsLimit = qualityPolicy.isPresent() || hasHistory && host.isPresent() ? 96 : 64;
+            boolean withHistory = qualityPolicy.isPresent() || hasHistory && host.isPresent();
+            int sourceRowsLimit = withHistory ? 96 + HOST_AUDIT_ROWS : 64;
             var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(sourceRowsLimit, 1_048_576, 128, 64, 262_144,
                     new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame",
                             15 | (host.filter(LiveQueryHostScenario::semantic).isPresent() ? 16 : 0)

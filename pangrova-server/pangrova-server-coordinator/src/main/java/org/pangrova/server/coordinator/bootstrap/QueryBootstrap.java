@@ -670,7 +670,7 @@ final class QueryBootstrap {
     void start(org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity processIdentity) {
         var dependencies = new QueryRuntimeFactory.Dependencies(
                 config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
-                queryAuditServices.auditService(), queryAuditServices.operatorStatsRegistry(),
+                queryAuditServices.operatorStatsRegistry(),
                 java.util.Optional.ofNullable(metaSqlSessionMembership),
                 java.util.Optional.ofNullable(metaWorkerRegistry),
                 java.util.Optional.ofNullable(metaQueryJournal));

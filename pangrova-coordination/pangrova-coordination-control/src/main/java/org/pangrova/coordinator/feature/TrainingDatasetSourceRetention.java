@@ -14,6 +14,9 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.feature.TrainingDatasetDefinitionValidator.SourceSelector;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
@@ -184,8 +187,7 @@ final class TrainingDatasetSourceRetention {
             org.pangrova.protocol.catalog.LanceOssTensorReadQualification release) {
         return declarePublicOssEnrollment(context, owner, (publication, worker) ->
                 release.requireDeclaredWorker(publication,
-                        org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(
-                                context.deployment().descriptor()), worker));
+                        CatalogExecutionBindingFactory.from(context.deployment().descriptor()), worker));
     }
 
     static boolean lanceOssContext(SourceContext context) {
@@ -913,6 +915,20 @@ final class TrainingDatasetSourceRetention {
                 || !name.schema().equals(session.getSchema().orElse(null))) {
             throw new IllegalStateException("Training Dataset connector scope differs from its source");
         }
+    }
+
+    /** Physical reads must match the tenant's current deployment, serving handle and original source hold. */
+    static Optional<CatalogDescriptor> physicalDeployment(CatalogRegistry catalogs, Version version,
+            Source source, String expected) {
+        String catalog = name(source).catalog();
+        var current = catalogs.requireVisibleDescriptor(catalog, version.definition().key().id().tenantId());
+        var handle = catalogs.getCatalog(catalog);
+        if (current.state() != CatalogState.ACTIVE || handle.getState() != CatalogState.ACTIVE
+                || !current.equals(handle.getDescriptor())
+                || !Sha256Digests.matchesSha256(CatalogExecutionBindingFactory.from(current).toByteArray(), expected)) {
+            return Optional.empty();
+        }
+        return Optional.of(current);
     }
 
     RetainedCatalogDeployment requireDeployment(QualifiedTableName name, String tenant, String expected) {

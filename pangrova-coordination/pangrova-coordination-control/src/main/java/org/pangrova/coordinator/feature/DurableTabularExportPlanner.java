@@ -146,9 +146,9 @@ final class DurableTabularExportPlanner {
 
     boolean generatedExportsConfigured() { return generatedExports.isPresent(); }
 
-    /** Validate configured storage scope before creating a durable connector hold. */
-    void validateTrainingStorage(QualifiedTableName source, ConnectorSession session) {
-        TrainingDatasetStorageAuthority.bind(catalogs, source, session, baseArtifactUri + "/v2");
+    /** Revalidate the deployment captured by the durable hold before compiling the export. */
+    void validateTrainingStorage(TrainingDatasetSourceRetention.SourceContext source) {
+        TrainingDatasetStorageAuthority.validateSource(source, baseArtifactUri + "/v2");
     }
 
     void validateMaterializedDestination(String catalog, String tenant) {

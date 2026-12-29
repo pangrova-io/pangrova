@@ -152,6 +152,7 @@ public final class LiveMetaQueryHost {
             var worker = members.get(0);
             if (coordinatorPort == 0) checkWorker.accept(worker);
             int port = host.getHttpPort();
+            if (LANCE_QUALITY) LiveLanceSnapshotDeclarations.verify(host, issuer, false);
             assertThat(storage.versions()).isEmpty();
             boolean semantic = setup.routes().semantic();
             boolean alter = setup.identity().catalogConfigProvider().isPresent() && !semantic && !setup.routes().quality();
@@ -220,6 +221,7 @@ public final class LiveMetaQueryHost {
     public static void verifyHistory(Configuration setup, LiveReceiptRecovery receipts,
             String id, QueryOwnerEndpoint original, Assignment assignment, Runnable removeVersion) throws Exception {
         withHost(READER, setup, receipts, 0, UUID.randomUUID().toString(), List.of("worker-alpha"), (host, identity, issuer) -> {
+            if (LANCE_QUALITY) LiveLanceSnapshotDeclarations.verify(host, issuer, true);
             assertThat(identity.getCoordinatorId()).isNotEqualTo(original.coordinatorId());
             assertThat(identity.getIncarnation()).isNotEqualTo(original.incarnation());
             assertThat(host.getQueryManager().getStateMachine(id)).isNull();

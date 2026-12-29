@@ -2967,7 +2967,6 @@ artifacts:
   pangrova-metastore-query-postgresql:
     path: pangrova-metastore/pangrova-metastore-query-postgresql
     mainPackages:
-      - org.pangrova.persistence.query.postgresql.audit
       - org.pangrova.persistence.query.postgresql.coordination
       - org.pangrova.persistence.query.postgresql.exception
       - org.pangrova.persistence.query.postgresql.journal
@@ -3016,7 +3015,6 @@ artifacts:
         - pangrova-security-codec
         - pangrova-testing-kit
     exportedPackages:
-      - org.pangrova.persistence.query.postgresql.audit
       - org.pangrova.persistence.query.postgresql.coordination
       - org.pangrova.persistence.query.postgresql.lineage
       - org.pangrova.persistence.query.postgresql.session

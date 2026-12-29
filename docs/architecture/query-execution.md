@@ -120,10 +120,15 @@ The SDK retains a recovered outcome on its query handle and does not resubmit
 the SQL.
 
 Query planning, scheduling, running and finishing states live in the owning
-Coordinator's status projection. The query journal commits admission and the
-terminal outcome, including its lineage when configured. The JDBC journal
-commits each owned lineage fact in the query event transaction. The observer
-publishes lineage for an in-memory journal through its configured emitter.
+Coordinator's status projection. The MetaServer query journal retains
+admission and terminal evidence. A profile reads the exact terminal record
+under the submitting principal and current tenant membership. The Coordinator
+does not publish a second query audit record to a separate database.
+Dataset lineage uses that same owner and terminal evidence, checks dataset
+roles before applying the page limit, and rejects requests outside 1–100
+results. The optional external lineage backend receives frozen events through
+the MetaServer delivery queue.
+
 An explicit historical
 lookup can show `QUEUED` until the outcome commits. Active status, result
 readiness and operator progress come from the live owner.

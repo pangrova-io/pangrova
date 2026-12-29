@@ -1,8 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.persistence.query.memory.audit.InMemoryQueryAuditStore;
 import org.pangrova.observability.noop.NoOpTracingProvider;
-import org.pangrova.server.coordinator.bootstrap.query.audit.QueryAuditServices;
 import org.pangrova.security.api.audit.AuditEvent;
 import org.pangrova.security.api.enums.AuditEventType;
 import org.pangrova.persistence.security.api.audit.QueryableAuditEventWriter;
@@ -35,11 +33,10 @@ class QueryAuditSinkSelectionTest {
                 return rows.stream().filter(row -> row.principal().equals(filter.principal())).toList();
             }
         };
-        var auditServices = new QueryAuditServices(new InMemoryQueryAuditStore());
         var wiring = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
                 CoordinatorBootstrapConfig.withDefaults("audit-test", 0), new NoOpTracingProvider(),
-                null, new ModuleIntegrationBootstrap(), null, auditServices.auditService(),
-                auditServices.operatorStatsRegistry()));
+                null, new ModuleIntegrationBootstrap(), null,
+                new org.pangrova.coordinator.query.task.QueryOperatorStatsRegistry()));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> wiring.createAuditEmitter(null))
                 .isInstanceOf(NullPointerException.class);
         var emitter = wiring.createAuditEmitter(store);

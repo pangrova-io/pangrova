@@ -52,6 +52,7 @@ impl TryFrom<source_authority_mutation_request::Action> for SourceIntent {
             Action::ManagedFormat(v) => (Kind::ManagedFormat, v),
             Action::FileSpace(v) => (Kind::FileSpace, v),
             Action::StorageProfile(v) => (Kind::StorageProfile, v),
+            Action::DeclareSnapshot(v) => (Kind::DeclareSnapshot, v),
             Action::ManagedIceberg(v) => (Kind::ManagedIceberg, v),
             Action::QualityResult(v) => (Kind::QualityResult, v),
             Action::QualityAudit(v) => (Kind::QualityAudit, v),

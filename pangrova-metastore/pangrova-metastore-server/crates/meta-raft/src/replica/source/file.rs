@@ -35,13 +35,14 @@ pub(crate) async fn read_file_registry(
                 selected.generation,
                 applied,
                 &query,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
             )
             .inspect_err(|failure| {
                 if failure.kind() == io::ErrorKind::InvalidData {
                     inner.db.quarantine();
                 }
             })
-            .map(Some)
         },
     )
     .await

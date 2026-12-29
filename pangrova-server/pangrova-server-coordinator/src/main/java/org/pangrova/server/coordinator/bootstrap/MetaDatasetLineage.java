@@ -6,6 +6,7 @@ import org.pangrova.persistence.query.api.lineage.LineageQueryRepository.Scope;
 
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 import java.util.PriorityQueue;
 
 /** Reduce an unordered audit traversal to the caller's newest matching facts in bounded space. */
@@ -21,10 +22,20 @@ final class MetaDatasetLineage {
     private final PriorityQueue<OwnedFact> matches = new PriorityQueue<>(ORDER);
 
     MetaDatasetLineage(Scope caller, String dataset, int limit, boolean source) {
-        this.caller = caller;
+        if (dataset == null || dataset.isBlank() || dataset.indexOf(0) >= 0 || limit < 1 || limit > 100) {
+            throw new IllegalArgumentException("Lineage requires a dataset and a limit from 1 to 100");
+        }
+        this.caller = Objects.requireNonNull(caller);
         this.dataset = dataset;
         this.limit = limit;
         this.source = source;
+    }
+
+    void requireAccess(org.pangrova.query.lifecycle.TenantAdmissionPort.QueryAccess access) {
+        access.requireCurrent();
+        if (access.tenant().isEmpty() || !access.permits(caller.principal(), caller.tenantId())) {
+            throw new SecurityException("Lineage caller differs from active tenant membership");
+        }
     }
 
     void add(OwnedFact row) {

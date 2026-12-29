@@ -424,8 +424,8 @@ final class MetaQueryJournalPublisher {
 
     /** Keep one authorization revision, read horizon and absolute budget across all pages. */
     List<OwnedFact> datasetLineage(Scope caller, QueryAccess access, String dataset, int limit, boolean source) {
-        access.requireCurrent();
         var matches = new MetaDatasetLineage(caller, dataset, limit, source);
+        matches.requireAccess(access);
         var selected = authorities.tenants().resolve(caller.principal(), caller.tenantId(), callTimeout);
         var workflow = selected.workflow();
         var deadline = selected.active().expiresAt();

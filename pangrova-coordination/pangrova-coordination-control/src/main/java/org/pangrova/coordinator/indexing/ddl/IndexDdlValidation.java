@@ -5,11 +5,10 @@ import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.indexing.api.descriptor.IndexTypeCompatibility;
-import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.index.NativeIndexCapability;
-import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -20,6 +19,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalLong;
 
 /**
  * Validates preconditions for index DDL operations: table existence,
@@ -31,34 +31,43 @@ final class IndexDdlValidation {
 
     private IndexDdlValidation() {}
 
-    static ConnectorTableMetadata resolveTable(
-            QualifiedTableName ref, CatalogRegistry catalogRegistry, ConnectorSession session) {
-        CatalogHandle handle = catalogRegistry.getCatalog(ref.catalog());
-        if (handle == null) {
-            throw new PangrovaException(PangrovaErrorCode.METADATA_TABLE_NOT_FOUND,
-                    "Catalog not found: " + ref.catalog());
-        }
-        ConnectorMetadata metadata = handle.getMetadata(session);
-        ConnectorTableHandle tableHandle = metadata.getTableHandle(
-                session, new SchemaTableName(ref.schema(), ref.table()));
-        if (tableHandle == null) {
-            throw new PangrovaException(PangrovaErrorCode.METADATA_TABLE_NOT_FOUND,
-                    "Table not found: " + ref);
-        }
-        return metadata.getTableMetadata(session, tableHandle);
+    record Source(ConnectorTableMetadata table, RetainedCatalogDeployment deployment) {}
+
+    static Source resolveTable(QualifiedTableName ref, CatalogRegistry catalogs, ConnectorSession session) {
+        return resolve(ref, catalogs, session, OptionalLong.empty());
     }
 
-    static ConnectorTableMetadata resolveScalarTable(QualifiedTableName ref, CatalogRegistry catalogs,
+    static Source resolveScalarTable(QualifiedTableName ref, CatalogRegistry catalogs,
             ConnectorSession session, long version) {
-        var catalog = catalogs.getCatalog(ref.catalog());
-        if (catalog == null) throw new IllegalArgumentException("Missing scalar index catalog");
-        var metadata = catalog.getMetadata(session);
-        if (!(metadata instanceof org.pangrova.connector.api.metadata.ScalarIndexPublicationMetadata scalar)) {
-            throw new UnsupportedOperationException("Catalog cannot publish a format B-tree");
+        return resolve(ref, catalogs, session, OptionalLong.of(version));
+    }
+
+    private static Source resolve(QualifiedTableName ref, CatalogRegistry catalogs,
+            ConnectorSession session, OptionalLong scalarVersion) {
+        if (!ref.catalog().equals(session.getCatalog().orElse(null))
+                || !ref.schema().equals(session.getSchema().orElse(null))) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException("Index source outside connector scope");
         }
-        var table = scalar.scalarIndexTable(session, new SchemaTableName(ref.schema(), ref.table()), version);
-        if (table == null) throw new IllegalArgumentException("Missing scalar index table");
-        return metadata.getTableMetadata(session, table);
+        var deployment = RetainedCatalogDeployment.open(catalogs, ref.catalog(),
+                session.getProperties().get("tenant_id"));
+        var metadata = deployment.queryCatalog(session).metadata();
+        var name = new SchemaTableName(ref.schema(), ref.table());
+        ConnectorTableHandle table;
+        if (scalarVersion.isPresent()) {
+            if (!(metadata instanceof org.pangrova.connector.api.metadata.ScalarIndexPublicationMetadata scalar)) {
+                throw new UnsupportedOperationException("Catalog cannot publish a format B-tree");
+            }
+            table = scalar.scalarIndexTable(session, name, scalarVersion.getAsLong());
+            if (table == null) throw new IllegalArgumentException("Missing scalar index table");
+        } else {
+            table = metadata.getTableHandle(session, name);
+            if (table == null) {
+                throw new PangrovaException(PangrovaErrorCode.METADATA_TABLE_NOT_FOUND, "Table not found: " + ref);
+            }
+        }
+        var result = metadata.getTableMetadata(session, table);
+        deployment.verifyCurrent();
+        return new Source(result, deployment);
     }
 
     static List<String> validateColumns(QualifiedTableName ref, List<String> columns,

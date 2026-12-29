@@ -377,10 +377,10 @@ final class MetaSqlSessionEndToEndTlsTest {
             var journal = new InMemoryQueryStateJournal();
             assertThat(factory.createSqlSessionStore(true)).isSameAs(fixture.store);
             var config = fixture.queryConfig(issuer, UUID.randomUUID().toString());
-            var databaseOnly = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(config, null,
-                    null, null, new org.postgresql.ds.PGSimpleDataSource(), null, null, Optional.empty(),
+            var missingMembership = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(config, null,
+                    null, null, null, null, Optional.empty(),
                     Optional.empty(), Optional.empty()));
-            assertThatThrownBy(() -> databaseOnly.createSqlSessionStore(true))
+            assertThatThrownBy(() -> missingMembership.createSqlSessionStore(true))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
             assertThatThrownBy(() -> factory.createSqlSessionStore(false))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("durable statement");
@@ -2149,7 +2149,7 @@ final class MetaSqlSessionEndToEndTlsTest {
         QueryRuntimeFactory queryRuntime(SignedOidcIssuer issuer, String peerKey) {
             var config = queryConfig(issuer, peerKey);
             return new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
-                    config, null, null, null, null, null, null, Optional.of(sessionMembership()),
+                    config, null, null, null, null, null, Optional.of(sessionMembership()),
                     Optional.of(new InMemoryWorkerRegistry()), Optional.of(journalAuthority())));
         }
 

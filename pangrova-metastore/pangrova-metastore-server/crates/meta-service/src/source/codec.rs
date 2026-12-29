@@ -71,6 +71,19 @@ pub(super) fn wire_property(p: SqlProperty) -> wire::SourceSqlProperty {
         }),
     }
 }
+pub(super) fn wire_registration(
+    v: &meta_protocol::source::file::declaration::SnapshotRegistration,
+) -> wire::FileRegistrySnapshotRegistration {
+    wire::FileRegistrySnapshotRegistration {
+        tenant: v.snapshot.tenant.clone(),
+        dataset_uri: v.snapshot.dataset_uri.clone(),
+        version: v.snapshot.version,
+        manifest_path: v.snapshot.manifest_path.clone(),
+        manifest_sha256: v.snapshot.manifest_sha256.to_vec(),
+        schema_sha256: v.snapshot.schema_sha256.to_vec(),
+        registered_at: Some(wire_time(v.registered_at)),
+    }
+}
 pub(super) fn wire_file_space(v: &FileSpaceState) -> wire::FileRegistryFileSpace {
     wire::FileRegistryFileSpace {
         file_space_id: v.id.to_vec(),
@@ -245,6 +258,12 @@ pub(super) fn receipt(
             space: space.as_deref().map(wire_file_space),
             changed,
         }),
+        SourceOutcome::SnapshotRegistration(v, created) => {
+            O::SnapshotRegistration(wire::SourceSnapshotRegistrationOutcome {
+                registration: Some(wire_registration(&v)),
+                created,
+            })
+        }
         SourceOutcome::StorageProfile {
             action,
             profile,

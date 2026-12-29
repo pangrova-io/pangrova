@@ -1674,6 +1674,9 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             SourceRelativeValue::Source(SourceCell::Cdc(lease)) => {
                 lease.expires().map_err(err)?;
             }
+            // A producer declaration has no foreign keys. The source decoder has
+            // already checked the row, digest-bound URI, version and applied cut.
+            SourceRelativeValue::Source(SourceCell::SnapshotRegistration(_)) => {}
             SourceRelativeValue::Source(SourceCell::FileSpace(v)) => {
                 v.validate().map_err(err)?;
                 let key = meta_protocol::source::file::file_space_name_key(

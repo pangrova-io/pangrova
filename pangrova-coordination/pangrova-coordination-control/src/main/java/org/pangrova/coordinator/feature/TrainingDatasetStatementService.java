@@ -2508,7 +2508,7 @@ public final class TrainingDatasetStatementService {
                 requireTypedDefinitionInventory(candidate.definitionJson(), sources(stored),
                         version.definition().key());
             } else {
-                planner.validateTrainingStorage(definition.primary().name(), contexts.get(0).connector());
+                planner.validateTrainingStorage(contexts.get(0));
             }
         }
         checkOwner.run();
@@ -2700,13 +2700,10 @@ public final class TrainingDatasetStatementService {
         var hold = member.hold();
         var source = hold.source();
         var name = TrainingDatasetSourceRetention.name(source);
-        var catalog = catalogs.getCatalog(name.catalog());
-        var descriptor = catalog.getDescriptor();
-        if (catalog.getState() != org.pangrova.metadata.api.enums.CatalogState.ACTIVE
-                || !Sha256Digests.matchesSha256(org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory
-                        .from(descriptor).toByteArray(), hold.catalogSha256())) {
-            return Optional.empty();
-        }
+        var selected = TrainingDatasetSourceRetention.physicalDeployment(
+                catalogs, version, source, hold.catalogSha256());
+        if (selected.isEmpty()) return Optional.empty();
+        var descriptor = selected.orElseThrow();
         try {
             var route = DatasetVectorPhysicalManifest.route(descriptor, source);
             var intent = version.intent().orElseThrow();

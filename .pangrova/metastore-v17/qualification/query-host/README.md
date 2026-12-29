@@ -185,6 +185,12 @@ Both processes must also list only the authorized schema and table. This
 mode covers rule management, catalog discovery and receipt recovery. It
 does not execute Lance row checks, schedule a scan or publish a write.
 
+It also exercises external snapshot registration through a separate
+authenticated tenant administrator. The ordinary catalog owner cannot
+declare or list snapshots. Registration checks include ordered versions,
+exact replay, rejection of each conflicting field, independent datasets
+and point reads before and after a Meta and Coordinator restart.
+
 Run with `--quality` to exercise caller-owned rule definitions without a JDBC
 data source. The test publishes a managed Iceberg catalog using the source
 authority, writes actual Iceberg table metadata to a separate versioned MinIO

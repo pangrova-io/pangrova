@@ -422,6 +422,34 @@ pub(super) fn plan_new(
             let FileSpaceIntent { action, .. } = &**i;
             plan_file_space(selected, generation, operation_id, now, action)
         }
+        SourceIntent::DeclareSnapshot(i) => {
+            use meta_protocol::source::file::declaration::SnapshotRegistration;
+            let declared = Box::new(SnapshotRegistration {
+                snapshot: i.snapshot.clone(),
+                registered_at: now,
+            });
+            let key = declared.key(generation).map_err(err)?;
+            let (cells, saved) = match selected.source(key)? {
+                None => (
+                    vec![SourceCell::SnapshotRegistration(declared.clone())],
+                    declared,
+                ),
+                Some(SourceCell::SnapshotRegistration(saved))
+                    if saved.snapshot == declared.snapshot =>
+                {
+                    (Vec::new(), saved)
+                }
+                Some(SourceCell::SnapshotRegistration(_)) => {
+                    return Ok(Err(SourceAuthorityRejection::Conflict))
+                }
+                Some(_) => return Err(err("snapshot key has wrong cell kind")),
+            };
+            Ok(Ok(FileRegistryPlan {
+                outcome: SourceOutcome::SnapshotRegistration(saved, !cells.is_empty()),
+                cells,
+                deletes: Vec::new(),
+            }))
+        }
         SourceIntent::StorageProfile(i) => {
             let StorageProfileIntent { action, .. } = &**i;
             plan_storage_profile(selected, generation, operation_id, action)
@@ -432,6 +460,16 @@ pub(super) fn plan_new(
     }
 }
 
+fn producer(selected: &mut Selected<'_, '_>, tenant: &str, principal: &str) -> io::Result<bool> {
+    use crate::source::read::{membership_lookup, MembershipLookup};
+    use meta_protocol::source::acl::{AclCell, AclIdentity};
+    Ok(
+        matches!(membership_lookup(selected, principal)?, MembershipLookup::Unique(m)
+        if m.tenant == tenant && matches!(m.role.as_str(), "OWNER" | "ADMIN"))
+            && matches!(selected.acl(AclIdentity::Tenant(tenant.to_owned()))?, Some(AclCell::Tenant(t)) if t.active),
+    )
+}
+
 pub(super) fn require_authority(
     selected: &mut Selected<'_, '_>,
     route: &meta_protocol::command::MetaScopeRoute,
@@ -440,6 +478,17 @@ pub(super) fn require_authority(
 ) -> io::Result<Option<InstantValue>> {
     let (certificate, revision, coordinator_id, incarnation) = match intent {
         SourceIntent::FileSpace(i) => (
+            i.coordinator_certificate_sha256,
+            i.coordinator_enrollment_revision,
+            i.coordinator_id.as_str(),
+            i.coordinator_incarnation.as_str(),
+        ),
+        SourceIntent::DeclareSnapshot(i)
+            if !producer(selected, &i.snapshot.tenant, &i.principal)? =>
+        {
+            return Ok(None)
+        }
+        SourceIntent::DeclareSnapshot(i) => (
             i.coordinator_certificate_sha256,
             i.coordinator_enrollment_revision,
             i.coordinator_id.as_str(),

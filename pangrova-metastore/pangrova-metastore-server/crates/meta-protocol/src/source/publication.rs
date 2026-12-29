@@ -618,6 +618,7 @@ pub enum SourceCell {
     FileSpace(Box<crate::source::file::FileSpaceState>),
     FileSpaceName(Box<crate::source::file::FileSpaceNameIndex>),
     StorageProfile(Box<crate::source::file::StorageProfileState>),
+    SnapshotRegistration(Box<crate::source::file::declaration::SnapshotRegistration>),
     SecurityAudit(Box<crate::source::security_audit::AuditCell>),
     StorageProfileCurrent(Box<crate::source::file::StorageProfileCurrentIndex>),
 }
@@ -772,6 +773,10 @@ impl SourceCell {
                 p.push(24);
                 v.append(&mut p)?;
             }
+            Self::SnapshotRegistration(v) => {
+                p.push(30);
+                v.append(&mut p)?;
+            }
             Self::SecurityAudit(v) => {
                 p.push(29);
                 v.append(&mut p)?;
@@ -858,6 +863,9 @@ impl SourceCell {
             24 => Self::StorageProfile(Box::new(crate::source::file::StorageProfileState::read(
                 &mut r,
             )?)),
+            30 => Self::SnapshotRegistration(Box::new(
+                crate::source::file::declaration::SnapshotRegistration::read(&mut r)?,
+            )),
             29 => Self::SecurityAudit(Box::new(crate::source::security_audit::AuditCell::read(
                 &mut r,
             )?)),
@@ -1110,6 +1118,7 @@ impl SourceCell {
                 &v.schema,
                 &v.name,
             ),
+            Self::SnapshotRegistration(v) => v.key(generation),
             Self::SecurityAudit(v) => v.key(generation),
             Self::StorageProfile(v) => crate::source::file::storage_profile_key(
                 generation,
@@ -1361,6 +1370,7 @@ pub enum SourceIntent {
     Semantic(Box<crate::source::semantic::SemanticIntent>),
     ManagedIcebergCatalog(crate::managed::iceberg::ManagedIcebergCatalogIntent),
     FileSpace(Box<crate::source::file::FileSpaceIntent>),
+    DeclareSnapshot(Box<crate::source::file::declaration::DeclareSnapshotIntent>),
     StorageProfile(Box<crate::source::file::StorageProfileIntent>),
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1407,6 +1417,7 @@ impl SourceIntent {
             | Self::Privilege(_)
             | Self::LineageDelivery(_)
             | Self::Semantic(_)
+            | Self::DeclareSnapshot(_)
             | Self::StorageProfile(_) => Ok(()),
         }
     }
@@ -1439,6 +1450,7 @@ impl SourceIntent {
                 crate::managed::iceberg::MANAGED_ICEBERG_INTENT_TAG
             }
             SourceIntent::FileSpace(_) => crate::source::file::FILE_SPACE_INTENT_TAG,
+            SourceIntent::DeclareSnapshot(_) => 53,
             SourceIntent::StorageProfile(_) => crate::source::file::STORAGE_PROFILE_INTENT_TAG,
         }
     }
@@ -1502,6 +1514,7 @@ impl SourceIntent {
             SourceIntent::FileSpace(i) => {
                 i.append(p)?;
             }
+            SourceIntent::DeclareSnapshot(i) => i.append(p)?,
             SourceIntent::StorageProfile(i) => {
                 i.append(p)?;
             }
@@ -1550,6 +1563,9 @@ impl SourceIntent {
             43 => {
                 SourceIntent::Semantic(Box::new(crate::source::semantic::SemanticIntent::read(r)?))
             }
+            53 => SourceIntent::DeclareSnapshot(Box::new(
+                crate::source::file::declaration::DeclareSnapshotIntent::read(r)?,
+            )),
             42 => SourceIntent::StorageProfile(Box::new(
                 crate::source::file::StorageProfileIntent::read(r)?,
             )),
@@ -1702,6 +1718,9 @@ impl SourceIntent {
                 *changed,
             )
             .is_ok(),
+            (Self::DeclareSnapshot(i), SourceOutcome::SnapshotRegistration(v, _)) => {
+                i.snapshot == v.snapshot
+            }
             (
                 Self::StorageProfile(i),
                 SourceOutcome::StorageProfile {
@@ -1847,6 +1866,11 @@ impl SourceIntent {
                 Some(i.administrator_enrollment_revision),
             ),
             Self::FileSpace(i) => (
+                Role::Coordinator,
+                i.coordinator_certificate_sha256,
+                Some(i.coordinator_enrollment_revision),
+            ),
+            Self::DeclareSnapshot(i) => (
                 Role::Coordinator,
                 i.coordinator_certificate_sha256,
                 Some(i.coordinator_enrollment_revision),
@@ -2199,6 +2223,10 @@ pub enum SourceOutcome {
         space: Option<Box<crate::source::file::FileSpaceState>>,
         changed: bool,
     },
+    SnapshotRegistration(
+        Box<crate::source::file::declaration::SnapshotRegistration>,
+        bool,
+    ),
     StorageProfile {
         action: u8,
         profile: Option<Box<crate::source::file::StorageProfileState>>,
@@ -2522,6 +2550,10 @@ impl SourceAuthorityReceipt {
                     }
                 }
             }
+            SourceOutcome::SnapshotRegistration(ref v, created) => {
+                p.extend([30, u8::from(created)]);
+                v.append(&mut p)?;
+            }
             SourceOutcome::StorageProfile {
                 action,
                 changed,
@@ -2726,6 +2758,17 @@ impl SourceAuthorityReceipt {
             23 => SourceOutcome::QualityAudit(crate::source::quality::QualityAuditOutcome::read(
                 &mut r,
             )?),
+            30 => {
+                let created = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(CodecError::NonCanonical),
+                };
+                SourceOutcome::SnapshotRegistration(
+                    Box::new(crate::source::file::declaration::SnapshotRegistration::read(&mut r)?),
+                    created,
+                )
+            }
             22 => SourceOutcome::QualityResult(crate::source::quality::QualityResultOutcome::read(
                 &mut r,
             )?),
@@ -2828,7 +2871,7 @@ pub struct SourceRelativeRecord {
     pub value: SourceRelativeValue,
 }
 /// Primary state families scanned at activation and decoded during recovery.
-pub const SOURCE_TAGS: [u8; 16] = [
+pub const SOURCE_TAGS: [u8; 17] = [
     30,
     31,
     32,
@@ -2845,6 +2888,7 @@ pub const SOURCE_TAGS: [u8; 16] = [
     crate::source::file::FILE_REGISTRY_TAG,
     71,
     crate::source::security_audit::AUDIT_TAG,
+    crate::source::file::declaration::DECLARATION_TAG,
 ];
 
 pub fn validate_source_relative_record(
@@ -2870,6 +2914,7 @@ pub fn validate_source_relative_record(
         Some(
             31..=33
             | crate::source::file::FILE_REGISTRY_TAG
+            | crate::source::file::declaration::DECLARATION_TAG
             | 71
             | crate::source::security_audit::AUDIT_TAG,
         ) => {

@@ -602,7 +602,9 @@ pub fn qualify_source_transport(
                 expires_at: Some(expires),
             }
         }
-        SourceIntent::FileSpace(_) | SourceIntent::StorageProfile(_) => {
+        SourceIntent::FileSpace(_)
+        | SourceIntent::StorageProfile(_)
+        | SourceIntent::DeclareSnapshot(_) => {
             let Some(expires) = file::require_authority(&mut selected, target, now, intent)? else {
                 no!()
             };

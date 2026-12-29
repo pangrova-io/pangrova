@@ -13,6 +13,7 @@ import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Alter;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Create;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.CreateIfAbsent;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Drop;
+import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.ExternalSnapshot;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.FileSpaceAction;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Rename;
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.SpaceType;
@@ -21,6 +22,8 @@ import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.StorageProfil
 import org.pangrova.metastore.client.SourceFileRegistryIntentCodec.Unregister;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.FileRegistryCut;
+import org.pangrova.protocol.meta.v1.FileRegistryExternalSnapshots;
+import org.pangrova.protocol.meta.v1.FileRegistrySnapshotRegistration;
 import org.pangrova.protocol.meta.v1.FileRegistryFileSpace;
 import org.pangrova.protocol.meta.v1.FileRegistryFileSpaceById;
 import org.pangrova.protocol.meta.v1.FileRegistryFileSpaceByName;
@@ -66,6 +69,7 @@ import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
 public final class FileRegistryAuthorityClient {
     private static final ByteString SOURCE_SCOPE =
             ByteString.copyFromUtf8("system/security-source-publication/v1");
+    private static final int MAX_SNAPSHOT_REGISTRATIONS = 512;
     private static final int MAX_REQUEST = 64 * 1024;
     // The exact original can occupy the entire request limit. Allow framing and the status timestamp.
     private static final int MAX_RESOLVE_REQUEST = MAX_REQUEST + 32;
@@ -221,6 +225,70 @@ public final class FileRegistryAuthorityClient {
         // A name hit returns the existing definition. Only a new revision must match every proposed field.
         if (!changed) return profile.name().equals(create.profile().name());
         return profile.revision() == 1 && profile.matchesDefinition(create.profile());
+    }
+
+    /** Meta's receipt for a tenant-scoped declaration. It is not evidence of a managed head. */
+    public record Registration(ExternalSnapshot snapshot, Instant registeredAt) {
+        private static Registration from(FileRegistrySnapshotRegistration wire) {
+            if (!wire.hasRegisteredAt()) throw invalid("Missing registration timestamp");
+            return new Registration(new ExternalSnapshot(wire.getTenant(), wire.getDatasetUri(), wire.getVersion(),
+                    wire.getManifestPath(), wire.getManifestSha256(), wire.getSchemaSha256()),
+                    MetaWireCodec.decodeInstant(wire.getRegisteredAt()));
+        }
+    }
+
+    /** Resolve a lost acknowledgement using the same authenticated command and operation. */
+    public MutationOutcome<Registration> declareSnapshot(SourceCoordinatorActor actor, String principal,
+            ExternalSnapshot snapshot, ByteString operation, Instant deadline, MetaCallDeadline workflow) {
+        var encoded = SourceFileRegistryIntentCodec.declareSnapshot(actor, principal, snapshot, operation, deadline);
+        var request = SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(),
+                encoded.originalDeadline()).setDeclareSnapshot(encoded.envelope()).build();
+        return mutate(request, workflow, receipt -> {
+            if (!receipt.hasSnapshotRegistration() || !receipt.getSnapshotRegistration().hasRegistration()) {
+                throw invalid("Missing original snapshot declaration");
+            }
+            var outcome = receipt.getSnapshotRegistration();
+            var saved = Registration.from(outcome.getRegistration());
+            if (!snapshot.equals(saved.snapshot())) throw invalid("Snapshot declaration differs from original");
+            return new Applied<>(saved, outcome.getCreated());
+        });
+    }
+
+    /** Read one exact version or the bounded, ordered history of one exact tenant and dataset. */
+    public ReadResult<List<Registration>> externalSnapshots(String tenant, String principal, String dataset,
+            java.util.OptionalLong version, Instant deadline, MetaCallDeadline workflow) {
+        var selector = FileRegistryExternalSnapshots.newBuilder()
+                .setTenant(tenant).setPrincipal(principal).setDatasetUri(dataset);
+        version.ifPresent(selector::setVersion);
+        var query = ReadFileRegistryRequest.newBuilder()
+                .setRoute(route).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
+                .setExternalSnapshots(selector).build();
+        var response = read(query, deadline, workflow);
+        return switch (response.getResultCase()) {
+            case EXTERNAL_SNAPSHOTS -> {
+                var observation = response.getExternalSnapshots();
+                requireCut(observation.getCut(), deadline);
+                if (observation.getRegistrationsCount() > MAX_SNAPSHOT_REGISTRATIONS) {
+                    throw invalid("Too many snapshot registrations");
+                }
+                List<Registration> values = new ArrayList<>();
+                long previous = 0;
+                for (var entry : observation.getRegistrationsList()) {
+                    var registered = Registration.from(entry);
+                    var snapshot = registered.snapshot();
+                    if (!tenant.equals(snapshot.tenant()) || !dataset.equals(snapshot.datasetUri())
+                            || snapshot.version() <= previous
+                            || version.isPresent() && snapshot.version() != version.getAsLong()) {
+                        throw invalid("Snapshot declaration outside its exact selection");
+                    }
+                    previous = snapshot.version();
+                    values.add(registered);
+                }
+                yield new Found<>(List.copyOf(values));
+            }
+            case UNAVAILABLE -> new Rejected<>(SourceAuthorityChecks.requireReason(response.getUnavailable()));
+            default -> throw invalid("Wrong original snapshot list result");
+        };
     }
 
     private <T> MutationOutcome<T> mutate(SourceAuthorityMutationRequest original, MetaCallDeadline workflow,

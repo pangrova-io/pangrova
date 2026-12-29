@@ -26,7 +26,7 @@ pub use admission::{
     prepare_original_task_selection, qualify_source_transport, SourceAuthorization,
 };
 pub use bootstrap::page::SourceImportView;
-pub use file::registry::read_file_registry;
+pub use file::registry::read_authorized_registry as read_file_registry;
 pub use journal::{
     list_query_terminal_audits, qualify_query_journal_start, qualify_query_journal_transport,
     read_accepted_task_authority, read_current_query_journal_provider_actor,

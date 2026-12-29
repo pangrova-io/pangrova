@@ -42,9 +42,24 @@ pub(crate) fn scan(
     view: &ReadView<'_>,
     generation: u64,
     applied: u64,
+    visit: impl FnMut(SourceCell) -> io::Result<()>,
+) -> io::Result<Result<(), SourceAuthorityRejection>> {
+    scan_prefix(
+        view,
+        generation,
+        applied,
+        file_registry_prefix(generation).map_err(error)?,
+        visit,
+    )
+}
+
+fn scan_prefix(
+    view: &ReadView<'_>,
+    generation: u64,
+    applied: u64,
+    prefix: Vec<u8>,
     mut visit: impl FnMut(SourceCell) -> io::Result<()>,
 ) -> io::Result<Result<(), SourceAuthorityRejection>> {
-    let prefix = file_registry_prefix(generation).map_err(error)?;
     let end = meta_protocol::state::prefix_upper_bound(&prefix).map_err(error)?;
     let mut cursor = view
         .state_cursor(
@@ -297,7 +312,27 @@ fn list_profiles(
 
 /// The caller owns authorization and the snapshot lifetime. InvalidData
 /// identifies inconsistent persisted rows, distinct from capacity exhaustion.
-pub fn read_file_registry(
+pub fn read_authorized_registry(
+    view: &ReadView<'_>,
+    generation: u64,
+    applied: PersistedLogId,
+    query: &FileRegistryQuery,
+    membership: meta_protocol::storage::PersistedStoredMembership,
+    limits: crate::ApplyLimits,
+) -> io::Result<Option<FileRegistryObservation>> {
+    if let FileRegistryQuery::ExternalSnapshots {
+        tenant, principal, ..
+    } = query
+    {
+        let mut selected = super::Selected::at_prior(view, generation, applied, membership, limits);
+        if !super::producer(&mut selected, tenant, principal)? {
+            return Ok(None);
+        }
+    }
+    read_file_registry(view, generation, applied, query).map(Some)
+}
+
+fn read_file_registry(
     view: &ReadView<'_>,
     generation: u64,
     applied: PersistedLogId,
@@ -353,6 +388,46 @@ pub fn read_file_registry(
             *revision,
             get,
         )?),
+        Query::ExternalSnapshots {
+            tenant,
+            dataset,
+            version,
+            ..
+        } => {
+            use meta_protocol::source::file::declaration::{declaration_key, declaration_prefix};
+            let mut result = Vec::new();
+            let mut bytes = 0usize;
+            let mut collect = |cell| {
+                let SourceCell::SnapshotRegistration(saved) = cell else {
+                    return Err(corrupt("snapshot key has wrong cell kind"));
+                };
+                if saved.snapshot.tenant != *tenant || saved.snapshot.dataset_uri != *dataset {
+                    return Err(corrupt("snapshot URI differs from exact dataset"));
+                }
+                bytes = bytes.saturating_add(
+                    tenant.len() + dataset.len() + saved.snapshot.manifest_path.len() + 128,
+                );
+                if bytes > MAX_FILE_REGISTRY_READ_BYTES
+                    || result.len() >= MAX_FILE_REGISTRY_READ_RECORDS
+                {
+                    return Err(error("snapshot list exceeds bounded read capacity"));
+                }
+                result.push(*saved);
+                Ok(())
+            };
+            if let Some(v) = version {
+                if let Some(cell) =
+                    get(declaration_key(generation, tenant, dataset, *v).map_err(error)?)?
+                {
+                    collect(cell)?;
+                }
+            } else {
+                let prefix = declaration_prefix(generation, tenant, dataset).map_err(error)?;
+                scan_prefix(view, generation, applied.index, prefix, collect)?
+                    .map_err(|_| error("snapshot list exceeds bounded read capacity"))?;
+            }
+            FileRegistryObservation::ExternalSnapshots(result)
+        }
         Query::ListStorageProfiles => FileRegistryObservation::StorageProfiles(list_profiles(
             view,
             generation,

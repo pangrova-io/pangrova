@@ -3,6 +3,7 @@
 //! namespace IDs, names, bindings, profile definitions and revisions. File
 //! bytes, provider versions, directory pages and per-object facts remain in
 //! object storage and the existing derived projections.
+pub mod declaration;
 use crate::{
     command::{framed, read_frame, InstantValue},
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
@@ -1118,6 +1119,12 @@ pub enum FileRegistryQuery {
         revision: u64,
     },
     ListStorageProfiles,
+    ExternalSnapshots {
+        tenant: String,
+        principal: String,
+        dataset: String,
+        version: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1126,6 +1133,7 @@ pub enum FileRegistryObservation {
     FileSpaces(Vec<FileSpaceState>),
     StorageProfile(Option<StorageProfileState>),
     StorageProfiles(Vec<StorageProfileState>),
+    ExternalSnapshots(Vec<declaration::SnapshotRegistration>),
 }
 
 pub fn validate_file_space_outcome(
@@ -1540,6 +1548,23 @@ mod tests {
         for intent in [
             crate::source::publication::SourceIntent::FileSpace(Box::new(file)),
             crate::source::publication::SourceIntent::StorageProfile(Box::new(profile)),
+            crate::source::publication::SourceIntent::DeclareSnapshot(Box::new(
+                declaration::DeclareSnapshotIntent {
+                    coordinator_certificate_sha256: [3; 32],
+                    coordinator_enrollment_revision: 2,
+                    coordinator_id: "coord".into(),
+                    coordinator_incarnation: "inc".into(),
+                    principal: "producer".into(),
+                    snapshot: declaration::ExternalSnapshot {
+                        tenant: "t".into(),
+                        dataset_uri: "s3://bucket/dataset".into(),
+                        version: 1,
+                        manifest_path: "manifest".into(),
+                        manifest_sha256: [2; 32],
+                        schema_sha256: [3; 32],
+                    },
+                },
+            )),
         ] {
             let mut command = crate::source::publication::SourceAuthorityCommand {
                 transport_actor: actor.clone(),

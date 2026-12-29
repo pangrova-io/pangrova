@@ -600,9 +600,15 @@ URI and version with different manifest or schema digests returns `409` and leav
 stored registration unchanged. A missing `dataset` parameter or an invalid declaration returns
 `400`. Both rejections use the flat `error_code`/`error_type`/`message` body described above
 (`REST_BAD_REQUEST`, `REST_CONFLICT`), so a client classifies them like any other route.
-Registration is a deployment-scoped producer operation:
-it requires a trusted authenticated producer and is not yet bound to a governed table
-identity or tenant allowlist, so do not expose it to untrusted tenants.
+Both endpoints require an authenticated producer with the `OWNER` or `ADMIN`
+role in the active tenant. A catalog or table grant alone is insufficient.
+MetaServer checks membership at the time of each operation. The dataset URI
+and positive version identify one immutable declaration within that tenant.
+Changing the manifest path also returns `409`. The registration timestamp
+comes from MetaServer and is unchanged on replay. The list operation returns
+complete results in ascending version order, with limits of 512 declarations
+and a 4 MiB read budget. Requests that exceed these limits fail without
+returning a partial history.
 
 ### Cancel a Query
 

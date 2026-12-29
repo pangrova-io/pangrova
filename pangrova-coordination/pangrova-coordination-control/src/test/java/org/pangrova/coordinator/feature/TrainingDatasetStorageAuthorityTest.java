@@ -198,6 +198,62 @@ class TrainingDatasetStorageAuthorityTest {
     }
 
     @Test
+    void singletonStorageRejectsAReplacedCatalogEvenWhileItsServingHandleIsCached() {
+        var store = new TestDeployments();
+        var catalogs = new org.pangrova.metadata.catalog.registry.CatalogRegistry(
+                org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores(), store,
+                TestHandle::new, null, null);
+        String warehouse = "s3://source-bucket/warehouse";
+        try {
+            catalogs.register(s3Catalog("source", warehouse, 1));
+            var source = new org.pangrova.connector.api.metadata.table.QualifiedTableName("source", "raw", "docs");
+            var session = new org.pangrova.connector.api.session.ConnectorSession() {
+                @Override public String getUser() { return "builder"; }
+                @Override public Optional<String> getCatalog() { return Optional.of("source"); }
+                @Override public Optional<String> getSchema() { return Optional.of("raw"); }
+                @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant"); }
+                @Override public Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority>
+                        getQueryAuthority() { return Optional.empty(); }
+            };
+            var selected = new TrainingDatasetSourceRetention.SourceContext(
+                    new TrainingDatasetDefinitionValidator.SourceSelector(source, "7"), session,
+                    org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(catalogs, "source", "tenant"),
+                    Optional.empty(), false);
+            var planner = new DurableTabularExportPlanner(
+                    new org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner(catalogs),
+                    warehouse + "/exports", catalogs);
+            planner.validateTrainingStorage(selected);
+            var bound = TrainingDatasetStorageAuthority.bindDeployment(
+                    selected.deployment(), warehouse + "/exports/v2/generation", false);
+            var version = typedVersion(bound);
+            var member = version.definition().source();
+            String expected = selected.deployment().fingerprint();
+            assertThat(TrainingDatasetSourceRetention.physicalDeployment(catalogs, version, member, expected))
+                    .contains(selected.deployment().descriptor());
+            assertThat(TrainingDatasetSourceRetention.physicalDeployment(catalogs, version, member, "a".repeat(64)))
+                    .isEmpty();
+            store.saveCatalogDescriptor(s3Catalog("source", warehouse, 2));
+            assertThat(TrainingDatasetSourceRetention.physicalDeployment(catalogs, version, member, expected))
+                    .isEmpty();
+            assertThat(catalogs.getCatalog("source").getDescriptor().revision()).isEqualTo(1);
+            assertThatThrownBy(() -> planner.validateTrainingStorage(selected))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("deployment changed");
+            var original = catalogs.getCatalog("source").getDescriptor();
+            store.saveCatalogDescriptor(new CatalogDescriptor("source", CatalogType.CONNECTOR, "iceberg",
+                    CatalogState.ACTIVE, original.properties(), "", Set.of("tenant"), "new-instance", 1));
+            assertThat(TrainingDatasetSourceRetention.physicalDeployment(catalogs, version, member, expected))
+                    .isEmpty();
+            store.saveCatalogDescriptor(new CatalogDescriptor("source", CatalogType.CONNECTOR, "iceberg",
+                    CatalogState.ACTIVE, original.properties(), "", Set.of("another"), "new-instance", 2));
+            assertThatThrownBy(() -> TrainingDatasetSourceRetention.physicalDeployment(
+                    catalogs, version, member, expected))
+                    .isInstanceOf(org.pangrova.metadata.api.exception.CatalogAccessDeniedException.class);
+        } finally {
+            catalogs.shutdown();
+        }
+    }
+
+    @Test
     void independentTypedS3TargetReopensOnlyItsFrozenDeployment() {
         var source = s3Catalog("source", "s3://source-bucket/warehouse", 1);
         var target = s3Catalog("target", "s3://target-bucket/warehouse", 1);

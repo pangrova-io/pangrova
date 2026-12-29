@@ -23,8 +23,7 @@ import java.util.Objects;
 import java.util.UUID;
 
 /**
- * Canonical original FILE/Stage namespace and immutable storage-profile intent
- * encoding for SourceAuthority command41/42. It carries no provider
+ * Original FILE/Stage, storage profile and external snapshot declaration intents. It carries no provider
  * credentials, file bytes, observed server time or accepted transport actor.
  */
 @Internal
@@ -40,6 +39,10 @@ public final class SourceFileRegistryIntentCodec {
     private static final int MAX_OPTIONS = 64;
     private static final int MAX_OPTION_KEY = 256;
     private static final int MAX_OPTION_VALUE = 2048;
+    private static final int MAX_DATASET_URI_BYTES = 8192;
+    private static final int MAX_MANIFEST_PATH_BYTES = 4096;
+    private static final int MAX_PRODUCER_BYTES = 1024;
+    private static final int SHA256_BYTES = 32;
     private static final int MAX_BODY = 512 * 1024;
 
     private SourceFileRegistryIntentCodec() {}
@@ -210,6 +213,37 @@ public final class SourceFileRegistryIntentCodec {
         });
         return SourcePublicationIntentCodec.command(
                 SourceIntentKind.SOURCE_INTENT_KIND_STORAGE_PROFILE_VALUE, operation, body, deadline);
+    }
+
+    /** Immutable producer content, independent of the authority registration clock. */
+    public record ExternalSnapshot(String tenant, String datasetUri, long version, String manifestPath,
+            ByteString manifestSha256, ByteString schemaSha256) {
+        public ExternalSnapshot {
+            text(tenant, MAX_PRODUCER_BYTES, false);
+            text(datasetUri, MAX_DATASET_URI_BYTES, false);
+            text(manifestPath, MAX_MANIFEST_PATH_BYTES, false);
+            if (version <= 0 || !tenant.strip().equals(tenant) || !datasetUri.strip().equals(datasetUri)
+                    || !manifestPath.strip().equals(manifestPath)
+                    || manifestSha256.size() != SHA256_BYTES || schemaSha256.size() != SHA256_BYTES) throw invalid();
+        }
+    }
+
+    /** Encode the authenticated producer and declared content, never a client-supplied receipt timestamp. */
+    public static EncodedIntent declareSnapshot(SourceCoordinatorActor actor, String principal,
+            ExternalSnapshot snapshot, ByteString operation, Instant deadline) {
+        text(principal, MAX_PRODUCER_BYTES, false);
+        byte[] body = encode(out -> {
+            actor.write(out);
+            writeText(out, principal, MAX_PRODUCER_BYTES, false);
+            writeText(out, snapshot.tenant(), MAX_PRODUCER_BYTES, false);
+            writeText(out, snapshot.datasetUri(), MAX_DATASET_URI_BYTES, false);
+            out.writeLong(snapshot.version());
+            writeText(out, snapshot.manifestPath(), MAX_MANIFEST_PATH_BYTES, false);
+            snapshot.manifestSha256().writeTo(out);
+            snapshot.schemaSha256().writeTo(out);
+        });
+        return SourcePublicationIntentCodec.command(
+                SourceIntentKind.SOURCE_INTENT_KIND_DECLARE_SNAPSHOT_VALUE, operation, body, deadline);
     }
 
     /** Stable UUID bytes for one new original request; tests may supply an exact replay value. */

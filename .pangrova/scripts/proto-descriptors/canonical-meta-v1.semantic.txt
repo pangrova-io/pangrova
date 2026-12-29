@@ -2934,6 +2934,7 @@ file {
     field { name: "security_audit" number: 33 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "securityAudit" }
     field { name: "privilege" number: 31 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "privilege" }
     field { name: "cdc" number: 32 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "cdc" }
+    field { name: "declare_snapshot" number: 34 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "declareSnapshot" }
     oneof_decl { name: "action" }
     reserved_range { start: 5 end: 10 }
   }
@@ -3201,6 +3202,7 @@ file {
     field { name: "native_proof_policy_qualified" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.NativeProofPolicyQualifiedOutcome" oneof_index: 0 json_name: "nativeProofPolicyQualified" }
     field { name: "file_space" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceFileSpaceOutcome" oneof_index: 0 json_name: "fileSpace" }
     field { name: "storage_profile" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceStorageProfileOutcome" oneof_index: 0 json_name: "storageProfile" }
+    field { name: "snapshot_registration" number: 37 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSnapshotRegistrationOutcome" oneof_index: 0 json_name: "snapshotRegistration" }
     field { name: "managed_iceberg_catalog" number: 26 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergCatalogOutcome" oneof_index: 0 json_name: "managedIcebergCatalog" }
     field { name: "semantic" number: 27 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSemanticOutcome" oneof_index: 0 json_name: "semantic" }
     field { name: "quality_rule" number: 28 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceQualityRuleOutcome" oneof_index: 0 json_name: "qualityRule" }
@@ -3755,8 +3757,37 @@ file {
     field { name: "storage_profile_current" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistryStorageProfileCurrent" oneof_index: 0 json_name: "storageProfileCurrent" }
     field { name: "storage_profile_revision" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistryStorageProfileRevision" oneof_index: 0 json_name: "storageProfileRevision" }
     field { name: "list_storage_profiles" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistryListStorageProfiles" oneof_index: 0 json_name: "listStorageProfiles" }
+    field { name: "external_snapshots" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistryExternalSnapshots" oneof_index: 0 json_name: "externalSnapshots" }
     oneof_decl { name: "query" }
     reserved_range { start: 3 end: 10 }
+  }
+  message_type {
+    name: "FileRegistryExternalSnapshots"
+    field { name: "dataset_uri" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "datasetUri" }
+    field { name: "version" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "version" proto3_optional: true }
+    field { name: "tenant" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "principal" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "principal" }
+    oneof_decl { name: "_version" }
+  }
+  message_type {
+    name: "SourceSnapshotRegistrationOutcome"
+    field { name: "registration" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistrySnapshotRegistration" json_name: "registration" }
+    field { name: "created" number: 2 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "created" }
+  }
+  message_type {
+    name: "FileRegistrySnapshotRegistration"
+    field { name: "dataset_uri" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "datasetUri" }
+    field { name: "version" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+    field { name: "manifest_path" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "manifestPath" }
+    field { name: "manifest_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "manifestSha256" }
+    field { name: "schema_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "schemaSha256" }
+    field { name: "registered_at" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "registeredAt" }
+    field { name: "tenant" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+  }
+  message_type {
+    name: "FileRegistrySnapshotListObservation"
+    field { name: "registrations" number: 1 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistrySnapshotRegistration" json_name: "registrations" }
+    field { name: "cut" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistryCut" json_name: "cut" }
   }
   message_type {
     name: "FileRegistryFileSpaceById"
@@ -3799,6 +3830,7 @@ file {
     field { name: "file_spaces" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistryFileSpaceListObservation" oneof_index: 0 json_name: "fileSpaces" }
     field { name: "storage_profile" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistryStorageProfileObservation" oneof_index: 0 json_name: "storageProfile" }
     field { name: "storage_profiles" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistryStorageProfileListObservation" oneof_index: 0 json_name: "storageProfiles" }
+    field { name: "external_snapshots" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistrySnapshotListObservation" oneof_index: 0 json_name: "externalSnapshots" }
     field { name: "missing" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.FileRegistryMissing" oneof_index: 0 json_name: "missing" }
     field { name: "unavailable" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
     field { name: "route" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
@@ -4252,6 +4284,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_SECURITY_AUDIT" number: 52 }
     value { name: "SOURCE_INTENT_KIND_PRIVILEGE" number: 50 }
     value { name: "SOURCE_INTENT_KIND_CDC" number: 51 }
+    value { name: "SOURCE_INTENT_KIND_DECLARE_SNAPSHOT" number: 53 }
   }
   enum_type {
     name: "CatalogConfigTransferReadPurpose"

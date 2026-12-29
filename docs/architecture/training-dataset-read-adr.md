@@ -56,6 +56,12 @@ confirmed retention owner, the protected dispatch, and the exact output schema.
 Range reads resume within the immutable output objects. The Coordinator
 rechecks every retained input and its current authorization before binding
 the protected export, at scheduler restart and during publication recovery.
+A single-source export binds its destination through the deployment retained
+with that source. Physical manifest discovery and split planning check each
+source against the tenant-visible MetaServer catalog projection, the active
+connector handle and the original deployment fingerprint. A stale handle
+cannot keep a replaced catalog eligible for a read. Authority failures
+propagate to the caller.
 
 For a materialized vector of two to sixteen sources, the connector must
 authorize the selected snapshot for `MATERIALIZATION_INPUT`. An ordinary

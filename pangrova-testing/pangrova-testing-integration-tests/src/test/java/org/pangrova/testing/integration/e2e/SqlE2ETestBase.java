@@ -964,21 +964,18 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
             store.addUserToTenant(E2E_TENANT_ID, E2E_SECOND_USER_PRINCIPAL,
                     org.pangrova.security.api.enums.TenantRole.OWNER);
         }
-        // The isolated SQL fixture owns its test audit tables. Production obtains
-        // its durable security audit store from the authenticated Meta runtime.
+        // This isolated SQL harness observes query profiles directly from the terminal owner.
+        // Cross-process history belongs to the authenticated Meta host qualification.
         org.pangrova.security.audit.AuditEventEmitter auditEmitter = null;
-        org.pangrova.query.api.audit.QueryAuditSink queryAudit = null;
         if (metadataDataSourcePool != null) {
             auditEmitter = new org.pangrova.security.audit.AuditEventEmitter(
                     org.pangrova.server.coordinator.assembly.security.audit.AuditWriterFactory.create(
                             new org.pangrova.persistence.security.postgresql.audit.JdbcAuditEventWriter(
                                     metadataDataSourcePool)));
-            queryAudit = new org.pangrova.query.audit.QueryAuditService(
-                    new org.pangrova.persistence.query.postgresql.audit.JdbcQueryAuditStore(
-                            metadataDataSourcePool));
         }
         var audit = org.pangrova.coordinator.query.QueryManagerCollaborators.audit(
-                auditEmitter, queryAudit, scenarioLineageEmitter, dispatcher, null);
+                auditEmitter, null, scenarioLineageEmitter, dispatcher,
+                org.pangrova.query.event.QueryEventDispatcher.of(), false, OPERATOR_STATS);
         return new QueryManagerContext(
                 dispatcher,
                 TRACING_PROVIDER,
@@ -1192,16 +1189,14 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         return OPERATOR_STATS;
     }
 
-    /** Profile service over the same durable audit store and telemetry the production wiring uses. */
+    /** Read only the exact resident execution measured by this fixture's task receiver. */
     protected static org.pangrova.query.profiling.QueryProfileService queryProfileService() {
-        DataSource source = metadataDataSource();
-        if (source == null) {
-            throw new IllegalStateException("Query profile requires the metadata DataSource");
-        }
-        return new org.pangrova.query.profiling.QueryProfileService(
-                new org.pangrova.query.audit.QueryAuditService(
-                        new org.pangrova.persistence.query.postgresql.audit.JdbcQueryAuditStore(source)),
-                OPERATOR_STATS);
+        var manager = java.util.Objects.requireNonNull(queryManager, "Query manager is not running");
+        return new org.pangrova.query.profiling.QueryProfileService((id, access) -> {
+            var owner = manager.getStateMachine(id);
+            if (!access.permits(owner)) return java.util.Optional.empty();
+            return owner.terminalAudit();
+        }, OPERATOR_STATS);
     }
 
     protected static DataSource metadataDataSource() {

@@ -266,3 +266,124 @@ fn profile_current_requires_the_exact_selected_revision() {
         );
     });
 }
+
+#[test]
+fn declaration_cut_is_tenant_scoped_ordered_and_requires_current_administration() {
+    use meta_protocol::{
+        source::{
+            acl::{AclCell, TenantAuthority, TenantMembership, TenantQueryLimits},
+            file::declaration::{ExternalSnapshot, SnapshotRegistration},
+        },
+        storage::{PersistedMembership, PersistedStoredMembership},
+    };
+    with_registry("producer", |db, limits| {
+        let dataset = "s3://warehouse/lake";
+        let registration = |tenant: &str, version| SnapshotRegistration {
+            snapshot: ExternalSnapshot {
+                tenant: tenant.to_owned(),
+                dataset_uri: dataset.to_owned(),
+                manifest_path: format!("manifests/{version}"),
+                version,
+                manifest_sha256: [2; 32],
+                schema_sha256: [3; 32],
+            },
+            registered_at: InstantValue {
+                epoch_second: 10,
+                nano: 0,
+            },
+        };
+        put(
+            db,
+            limits,
+            &[
+                SourceCell::SnapshotRegistration(Box::new(registration("a", 256))),
+                SourceCell::SnapshotRegistration(Box::new(registration("a", 3))),
+                SourceCell::SnapshotRegistration(Box::new(registration("b", 12))),
+            ],
+        );
+        let write = |active, role: &str| {
+            let mut batch = AtomicBatch::new(limits);
+            for acl in [
+                AclCell::Tenant(TenantAuthority {
+                    tenant: "a".into(),
+                    active,
+                    allowed_catalogs: vec![],
+                    allowed_schemas: vec![],
+                    query_limits: TenantQueryLimits {
+                        max_concurrent_queries: 5,
+                        max_queued_queries: 10,
+                        max_daily_query_count: 60,
+                        max_daily_scan_bytes: 500,
+                    },
+                }),
+                AclCell::Membership(TenantMembership {
+                    tenant: "a".into(),
+                    principal: "producer".to_owned(),
+                    role: role.to_owned(),
+                }),
+            ] {
+                batch
+                    .put(
+                        Family::State,
+                        &acl.identity().key(GENERATION).unwrap(),
+                        &acl.encode(5).unwrap(),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(db.commit(batch).unwrap(), CommitOutcome::Applied);
+        };
+        let read = |tenant: &str, version| {
+            read_authorized_registry(
+                &db.read_view().unwrap(),
+                GENERATION,
+                APPLIED,
+                &FileRegistryQuery::ExternalSnapshots {
+                    tenant: tenant.into(),
+                    principal: "producer".into(),
+                    dataset: dataset.into(),
+                    version,
+                },
+                PersistedStoredMembership {
+                    log_id: None,
+                    membership: PersistedMembership {
+                        configs: vec![vec![1]],
+                        nodes: vec![(1, "node:1".into())],
+                    },
+                },
+                crate::ApplyLimits {
+                    max_anchors: 1,
+                    max_receipt_bytes: 32768,
+                    scan_records: 64,
+                    scan_bytes: 1024 * 1024,
+                },
+            )
+            .unwrap()
+        };
+        assert!(read("a", None).is_none());
+        write(true, "ADMIN");
+        assert_eq!(
+            read("a", None),
+            Some(FileRegistryObservation::ExternalSnapshots(vec![
+                registration("a", 3),
+                registration("a", 256)
+            ]))
+        );
+        assert_eq!(
+            read("a", Some(3)),
+            Some(FileRegistryObservation::ExternalSnapshots(vec![
+                registration("a", 3)
+            ]))
+        );
+        assert_eq!(
+            read("a", Some(12)),
+            Some(FileRegistryObservation::ExternalSnapshots(vec![]))
+        );
+        assert!(read("b", Some(12)).is_none());
+        write(false, "OWNER");
+        assert!(read("a", None).is_none());
+        write(true, "MEMBER");
+        assert!(read("a", Some(3)).is_none());
+        write(true, "OWNER");
+        assert!(read("a", Some(3)).is_some());
+    });
+}

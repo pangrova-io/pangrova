@@ -334,6 +334,11 @@ fn lance_sql_fixture_preserves_the_original_writer_and_grants_a_separate_namespa
             parent: 3,
             children: vec![],
         }),
+        AclCell::Membership(TenantMembership {
+            tenant: "tenant".into(),
+            principal: "lake-producer".into(),
+            role: "ADMIN".into(),
+        }),
     ] {
         let (key, value) = SourceBootstrapCell::Acl(cell)
             .encode_selected(1, 1)

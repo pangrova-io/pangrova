@@ -15,7 +15,6 @@ import org.pangrova.query.lifecycle.TenantAdmissionPort;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
-import org.pangrova.query.audit.QueryAuditService;
 import org.pangrova.query.profiling.OperatorStatsSource;
 import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.persistence.security.api.audit.QueryableAuditEventWriter;
@@ -108,7 +107,7 @@ final class QueryRuntimeFactory {
                     new org.pangrova.planner.throttle.QueryThrottlingService(
                             1000, 100.0, DEFAULT_THROTTLE_BURST));
             var audit = org.pangrova.coordinator.query.QueryManagerCollaborators.audit(
-                    auditEmitter, dependencies.queryAuditService(),
+                    auditEmitter, null,
                     dependencies.moduleBootstrap().getLineageEmitter(),
                     queryDispatcher, org.pangrova.query.event.QueryEventDispatcher.of(),
                     stateJournal.commitsLineageFacts(),
@@ -154,7 +153,6 @@ final class QueryRuntimeFactory {
             MetricsProvider metricsProvider,
             ModuleIntegrationBootstrap moduleBootstrap,
             DataSource metadataDataSource,
-            QueryAuditService queryAuditService,
             OperatorStatsSource operatorStats,
             java.util.Optional<MetaSqlSessionMembership> metaSqlSessionMembership,
             java.util.Optional<WorkerRegistry> metaWorkerRegistry,
@@ -179,10 +177,9 @@ final class QueryRuntimeFactory {
                 MetricsProvider metricsProvider,
                 ModuleIntegrationBootstrap moduleBootstrap,
                 DataSource metadataDataSource,
-                QueryAuditService queryAuditService,
                 OperatorStatsSource operatorStats) {
             this(config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
-                    queryAuditService, operatorStats, java.util.Optional.empty(), java.util.Optional.empty(),
+                    operatorStats, java.util.Optional.empty(), java.util.Optional.empty(),
                     java.util.Optional.empty());
         }
     }

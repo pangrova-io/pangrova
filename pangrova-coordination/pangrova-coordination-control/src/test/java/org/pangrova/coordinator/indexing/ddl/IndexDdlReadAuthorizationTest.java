@@ -50,7 +50,8 @@ class IndexDdlReadAuthorizationTest {
     private static final Identifier TABLE = Identifier.of("cat", "sch", "tbl");
     private static final UserIdentity USER = new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH);
     private static final QuerySession SESSION =
-            new QuerySession("q-index", Map.of(), USER, "tenant-a", java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
+            new QuerySession("q-index", Map.of(), USER, "tenant-a", java.util.Optional.empty(),
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture(),
                     new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                     java.util.Map.of(), false, java.util.OptionalLong.empty(),
                     java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
@@ -65,6 +66,37 @@ class IndexDdlReadAuthorizationTest {
         }
         if (builder != null) {
             builder.close();
+        }
+    }
+
+    @Test
+    void tableResolutionRejectsAReplacementDuringConnectorRead() {
+        var current = new AtomicReference<CatalogDescriptor>();
+        var catalogs = catalogRegistry(table("col1"), current, "getTableMetadata");
+        var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName("cat", "sch", "tbl");
+        var session = org.pangrova.coordinator.query.session.SessionContextConverter
+                .toConnectorSession(SESSION, "cat", "sch");
+        try {
+            assertThatThrownBy(() -> IndexDdlValidation.resolveTable(table, catalogs, session))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("deployment changed");
+            assertThatThrownBy(() -> IndexDdlValidation.resolveScalarTable(table, catalogs, session, 1))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("deployment changed");
+        } finally {
+            catalogs.shutdown();
+        }
+    }
+
+    @Test
+    void replacementAfterColumnValidationCannotRegisterABuild() {
+        var current = new AtomicReference<CatalogDescriptor>();
+        var catalogs = catalogRegistry(table("col1"), current, "getScopedIndexSupport");
+        try {
+            executor = executor(accessControl(new AtomicReference<>(), false, false, false), metadataStore(null),
+                    catalogs);
+            assertThatThrownBy(() -> executor.executeCreateIndex(create(), SESSION))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("deployment changed");
+        } finally {
+            catalogs.shutdown();
         }
     }
 
@@ -305,10 +337,13 @@ class IndexDdlReadAuthorizationTest {
 
     private IndexDdlExecutor executor(AccessControl accessControl, IndexMetadataStore store,
                                       ConnectorTableMetadata table) {
+        return executor(accessControl, store, catalogRegistry(table));
+    }
+
+    private IndexDdlExecutor executor(AccessControl accessControl, IndexMetadataStore store, CatalogRegistry registry) {
         builder = new IndexBuildCoordinator(new IndexBuildContext(
                 new IndexingConfig("index-ddl-authorization", false, null, null),
                 null, null, null), null);
-        var registry = catalogRegistry(table);
         var dependencies = new IndexDdlContext(store, new IndexBuildServices(builder, null),
                 registry, new ConnectorAccessorResolver(registry));
         return new IndexDdlExecutor(dependencies, accessControl);
@@ -374,39 +409,31 @@ class IndexDdlReadAuthorizationTest {
     }
 
     private static CatalogRegistry catalogRegistry(ConnectorTableMetadata table) {
+        return catalogRegistry(table, new AtomicReference<>(), "");
+    }
+
+    private static CatalogRegistry catalogRegistry(ConnectorTableMetadata table,
+            AtomicReference<CatalogDescriptor> current, String replaceDuring) {
         ConnectorTableHandle tableHandle = new ConnectorTableHandle() {};
         var metadata = (ConnectorMetadata) Proxy.newProxyInstance(
                 ConnectorMetadata.class.getClassLoader(), new Class<?>[] {ConnectorMetadata.class},
-                (proxy, method, arguments) -> switch (method.getName()) {
-                    case "getTableHandle" -> tableHandle;
-                    case "getTableMetadata" -> table;
-                    case "getIndexSupport" -> java.util.Optional.empty();
-                    case "nativeIndexCapabilities" -> List.of();
-                    case "getSnapshotAwareMetadata" -> java.util.Optional.of(
-                            new org.pangrova.connector.api.index.SnapshotAwareMetadata() {
-                                @Override public boolean snapshotAppliesDeletes(String snapshotId) {
-                                    return true;
-                                }
-
-                                @Override public java.util.Optional<String> currentSnapshotId() {
-                                    return java.util.Optional.of("snap-1");
-                                }
-                                @Override public java.util.Optional<CurrentSnapshotFiles> currentSnapshotFiles() {
-                                    return java.util.Optional.empty();
-                                }
-                                @Override public List<org.pangrova.connector.api.index.SnapshotDataFile>
-                                        listFilesAtSnapshot(String snapshotId) { return List.of(); }
-                                @Override public org.pangrova.connector.api.enums.SnapshotRelation relation(
-                                        String left, String right) {
-                                    return org.pangrova.connector.api.enums.SnapshotRelation.SAME;
-                                }
-                                @Override public SnapshotAdvance observeAdvance(String from, String to) {
-                                    return SnapshotAdvance.noAdvance(org.pangrova.connector.api.enums.SnapshotRelation.SAME);
-                                }
-                                @Override public org.pangrova.connector.api.index.SnapshotFileDelta diffFiles(
-                                        String from, String to) { return new org.pangrova.connector.api.index.SnapshotFileDelta(List.of(), List.of()); }
-                            });
-                    default -> throw new AssertionError("Unexpected connector metadata access: " + method.getName());
+                (proxy, method, arguments) -> {
+                    if (method.getName().equals(replaceDuring)) {
+                        current.set(new CatalogDescriptor("cat", CatalogType.CONNECTOR, "test-provider",
+                                CatalogState.ACTIVE, Map.of(), "", Set.of()));
+                    }
+                    return switch (method.getName()) {
+                        case "getTableHandle" -> tableHandle;
+                        case "getTableMetadata" -> table;
+                        case "getScopedIndexSupport" -> {
+                            var session = (org.pangrova.connector.api.session.ConnectorSession) arguments[0];
+                            assertThat(session.getProperties()).containsEntry("tenant_id", "tenant-a");
+                            assertThat(session.getCatalog()).contains("cat");
+                            assertThat(session.getSchema()).contains("sch");
+                            yield java.util.Optional.of(indexSupport());
+                        }
+                        default -> throw new AssertionError("Unexpected metadata access: " + method.getName());
+                    };
                 });
         var connector = (Connector) Proxy.newProxyInstance(
                 Connector.class.getClassLoader(), new Class<?>[] {Connector.class},
@@ -419,11 +446,59 @@ class IndexDdlReadAuthorizationTest {
         var descriptor = new CatalogDescriptor("cat", CatalogType.CONNECTOR, "test-provider",
                 CatalogState.ACTIVE, Map.of(), "", Set.of());
         CatalogHandle handle = new ConnectorCatalogHandle(descriptor, connector);
+        current.set(descriptor);
         return new CatalogRegistry(memoryTableStores(), null) {
+            @Override
+            public CatalogDescriptor requireVisibleDescriptor(String name, String tenant) {
+                assertThat(name).isEqualTo("cat");
+                assertThat(tenant).isEqualTo("tenant-a");
+                return current.get();
+            }
+
             @Override
             public CatalogHandle getCatalog(String name) {
                 assertThat(name).isEqualTo("cat");
                 return handle;
+            }
+        };
+    }
+
+    private static org.pangrova.connector.api.metadata.ConnectorIndexCapabilities indexSupport() {
+        return new org.pangrova.connector.api.metadata.ConnectorIndexCapabilities() {
+            @Override
+            public java.util.Optional<org.pangrova.connector.api.index.SnapshotAwareMetadata>
+                    getSnapshotAwareMetadata(String schema, String table) {
+                assertThat(schema).isEqualTo("sch");
+                assertThat(table).isEqualTo("tbl");
+                return java.util.Optional.of(snapshot());
+            }
+        };
+    }
+
+    private static org.pangrova.connector.api.index.SnapshotAwareMetadata snapshot() {
+        return new org.pangrova.connector.api.index.SnapshotAwareMetadata() {
+            @Override public boolean snapshotAppliesDeletes(String snapshotId) {
+                return true;
+            }
+
+            @Override public java.util.Optional<String> currentSnapshotId() {
+                return java.util.Optional.of("snap-1");
+            }
+            @Override public java.util.Optional<CurrentSnapshotFiles> currentSnapshotFiles() {
+                return java.util.Optional.empty();
+            }
+            @Override public List<org.pangrova.connector.api.index.SnapshotDataFile>
+                    listFilesAtSnapshot(String snapshotId) { return List.of(); }
+            @Override public org.pangrova.connector.api.enums.SnapshotRelation relation(
+                    String left, String right) {
+                return org.pangrova.connector.api.enums.SnapshotRelation.SAME;
+            }
+            @Override public SnapshotAdvance observeAdvance(String from, String to) {
+                return SnapshotAdvance.noAdvance(org.pangrova.connector.api.enums.SnapshotRelation.SAME);
+            }
+            @Override public org.pangrova.connector.api.index.SnapshotFileDelta diffFiles(
+                    String from, String to) {
+                return new org.pangrova.connector.api.index.SnapshotFileDelta(List.of(), List.of());
             }
         };
     }

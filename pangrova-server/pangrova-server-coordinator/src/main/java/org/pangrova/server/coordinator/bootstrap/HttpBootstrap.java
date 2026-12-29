@@ -7,7 +7,6 @@ import org.pangrova.server.coordinator.http.CoordinatorHttpServerContext;
 import org.pangrova.server.coordinator.http.endpoint.QueryPeerRouting;
 import org.pangrova.server.coordinator.http.endpoint.SqlSessionResource;
 import org.pangrova.common.lifecycle.ResourceCloser;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcLanceSnapshotRegistry;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.worker.WorkerManager;
@@ -86,11 +85,9 @@ final class HttpBootstrap {
         this.accessControl = queryBootstrap.accessControl();
         this.governance = new CoordinatorHttpServerContext.GovernanceRoutes(
                 queryBootstrap.lineageResource(), queryBootstrap.qualityMeasurementResource());
-        var snapshotDataSource = coordinatorBootstrap.metadataDataSource();
-        this.lanceSnapshotResource = snapshotDataSource != null
-                ? new org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource(
-                        new JdbcLanceSnapshotRegistry(snapshotDataSource))
-                : null;
+        this.lanceSnapshotResource = new org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource(
+                user -> new MetaLanceSnapshotRegistry(coordinatorBootstrap.metaRuntime(),
+                        tenantResolver.requireActiveTenant(user), user.principal()));
     }
 
     int bind() {

@@ -173,16 +173,17 @@ public final class IndexDdlExecutor implements AutoCloseable {
         var session = SessionContextConverter.toConnectorSession(context, tableRef.catalog(), tableRef.schema());
         var accessors = deps.accessorResolver().forSession(session);
         IndexType indexType = parseIndexType(stmt.indexType());
-        var tableMetadata = stmt.properties().containsKey("storage") && indexType == IndexType.BTREE
+        var source = stmt.properties().containsKey("storage") && indexType == IndexType.BTREE
                 ? IndexDdlValidation.resolveScalarTable(tableRef, deps.catalogRegistry(), session,
                         formatSnapshot(stmt, indexType, stmt.columnNames()))
                 : IndexDdlValidation.resolveTable(tableRef, deps.catalogRegistry(), session);
         List<String> columns = IndexDdlValidation.validateColumns(
-                tableRef, stmt.columnNames(), indexType, tableMetadata);
+                tableRef, stmt.columnNames(), indexType, source.table());
         checkRawBuildRead(tableRef, user, columns);
         IndexDdlValidation.validateMultiColumnConstraints(indexType, columns);
         if (stmt.properties().containsKey("storage")) {
             long snapshot = formatSnapshot(stmt, indexType, columns);
+            source.deployment().verifyCurrent();
             var publication = new OfficialIndexPublicationExecutor(deps.catalogRegistry(), accessControl)
                     .publishFormat(context, tableRef, snapshot, columns.get(0), stmt.indexName(), indexType);
             return formatResult(stmt.indexName(), snapshot, publication.reference().version());
@@ -192,8 +193,9 @@ public final class IndexDdlExecutor implements AutoCloseable {
 
         boolean nativeArtifact = requiresNativeArtifact(indexType);
         IndexBuildInput buildInput = resolveBuildInput(tableRef, !nativeArtifact, context);
+        source.deployment().verifyCurrent();
         String schemaFingerprint = org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint.of(
-                columns, tableMetadata.typedColumns());
+                columns, source.table().typedColumns());
         IndexDescriptor descriptor = buildDescriptor(
                 stmt.indexName(), tableRef, columns, indexType,
                 IndexBuildProperties.canonicalize(indexType, stmt.properties()),
@@ -407,11 +409,11 @@ public final class IndexDdlExecutor implements AutoCloseable {
         IndexDescriptor target = findRebuildableIndex(
                 tableRef, stmt.indexName(), tenantId);
         var session = SessionContextConverter.toConnectorSession(context, tableRef.catalog(), tableRef.schema());
-        var tableMetadata = IndexDdlValidation.resolveTable(tableRef, deps.catalogRegistry(), session);
+        var source = IndexDdlValidation.resolveTable(tableRef, deps.catalogRegistry(), session);
         List<String> columns = IndexDdlValidation.validateExistingColumns(
-                tableRef, target.columnNames(), target.indexType(), tableMetadata);
+                tableRef, target.columnNames(), target.indexType(), source.table());
         String schemaFingerprint = org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint.of(
-                columns, tableMetadata.typedColumns());
+                columns, source.table().typedColumns());
         if (target.state() != IndexState.STALE && target.sourceSchemaFingerprint() != null
                 && !schemaFingerprint.equals(target.sourceSchemaFingerprint())) {
             throw new PangrovaException(PangrovaErrorCode.METADATA_INDEX_VALIDATION_ERROR,
@@ -421,6 +423,7 @@ public final class IndexDdlExecutor implements AutoCloseable {
 
         boolean nativeArtifact = requiresNativeArtifact(target.indexType());
         IndexBuildInput buildInput = resolveBuildInput(tableRef, !nativeArtifact, context);
+        source.deployment().verifyCurrent();
         requireNativeBuildSupport(target);
         BuildAdmission admission = prepareRebuild(target, buildInput.sourceSnapshot(), schemaFingerprint);
         IndexDescriptor rebuilt = admission.descriptor();

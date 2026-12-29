@@ -131,9 +131,9 @@ impl Transition<'_> {
             SourceIntent::Accept(i) => self.accept(selected, i),
             SourceIntent::Prepare(i) => self.prepare(selected, i),
             SourceIntent::Stage(i) => self.stage(selected, i),
-            SourceIntent::FileSpace(_) | SourceIntent::StorageProfile(_) => {
-                self.file_space(selected)
-            }
+            SourceIntent::FileSpace(_)
+            | SourceIntent::StorageProfile(_)
+            | SourceIntent::DeclareSnapshot(_) => self.file_space(selected),
             SourceIntent::Task(i) => self.task(selected, i),
             SourceIntent::TaskFrame(i) => self.task_frame(selected, i),
             SourceIntent::RevokeInsertRestrict(i) => self.revoke_insert_restrict(selected, i),

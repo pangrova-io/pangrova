@@ -80,7 +80,7 @@ record LiveLanceCatalogSeed(VersionedTestBucket bucket) implements LiveQueryHost
         try (var stream = LiveLanceCatalogSeed.class.getResourceAsStream("/bootstrap/lance-owners.hex")) {
             assertNotNull(stream);
             var rows = new String(stream.readAllBytes(), StandardCharsets.US_ASCII).lines().toList();
-            assertEquals(4, rows.size());
+            assertEquals(5, rows.size());
             for (var row : rows) {
                 var parts = row.split(" ");
                 assertEquals(4, parts.length);

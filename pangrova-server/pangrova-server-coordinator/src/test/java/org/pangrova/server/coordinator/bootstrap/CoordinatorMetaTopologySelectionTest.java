@@ -56,7 +56,7 @@ final class CoordinatorMetaTopologySelectionTest {
         var metaRegistry = new InMemoryWorkerRegistry();
         var config = CoordinatorBootstrapConfig.withDefaults("coordinator-meta", 0);
         var factory = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
-                config, null, null, null, null, null, null,
+                config, null, null, null, null, null,
                 Optional.empty(), Optional.of(metaRegistry), Optional.empty()));
         assertThat(factory.createWorkerRegistry()).isSameAs(metaRegistry);
         org.assertj.core.api.Assertions.assertThatThrownBy(factory::tenantAdmission)
@@ -67,7 +67,7 @@ final class CoordinatorMetaTopologySelectionTest {
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("Meta SQL session membership");
 
         var missing = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
-                config, null, null, null, null, null, null));
+                config, null, null, null, null, null));
         org.assertj.core.api.Assertions.assertThatThrownBy(missing::createWorkerRegistry)
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("requires MetaServer");
         org.assertj.core.api.Assertions.assertThatThrownBy(missing::tenantAdmission)

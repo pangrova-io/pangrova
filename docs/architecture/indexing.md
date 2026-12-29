@@ -214,6 +214,14 @@ names are rejected before dispatch.
 
 ## Durable build flow
 
+For CREATE INDEX and ordinary rebuilds, the Coordinator resolves the
+tenant-visible catalog deployment and borrows the query's connector handle.
+It checks the deployment again after reading the table schema and collecting
+snapshot inputs. A catalog replacement during either read invalidates the
+selection, even when the name is unchanged. Format B-tree metadata reads
+also require the original deployment. Publication still checks the execution
+owner and source identity at commit.
+
 The indexing service subscribes to connector commits through the catalog
 registry. The registry installs the same durable sink on existing serving
 handles and on each new or reloaded connector before exposing it to queries.

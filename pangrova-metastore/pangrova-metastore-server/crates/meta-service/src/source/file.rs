@@ -65,6 +65,27 @@ fn decode_file_query(
                 schema: v.schema,
             }
         }
+        Q::ExternalSnapshots(v) => {
+            if v.principal.trim().is_empty()
+                || v.principal.len() > 1024
+                || v.principal.contains('\0')
+            {
+                return Err(invalid("invalid snapshot producer"));
+            }
+            meta_protocol::source::file::declaration::declaration_key(
+                1,
+                &v.tenant,
+                &v.dataset_uri,
+                v.version.unwrap_or(1),
+            )
+            .map_err(|_| invalid("exact dataset and positive snapshot version"))?;
+            FileRegistryQuery::ExternalSnapshots {
+                tenant: v.tenant,
+                principal: v.principal,
+                dataset: v.dataset_uri,
+                version: v.version,
+            }
+        }
         Q::StorageProfileCurrent(v) => {
             meta_protocol::source::file::storage_profile_current_key(1, &v.name)
                 .map_err(|_| invalid("exact storage profile name"))?;
@@ -133,6 +154,12 @@ pub(super) async fn read(
             }
             FileRegistryObservation::StorageProfile(None) => {
                 R::Missing(wire::FileRegistryMissing { cut: Some(cut) })
+            }
+            FileRegistryObservation::ExternalSnapshots(values) => {
+                R::ExternalSnapshots(wire::FileRegistrySnapshotListObservation {
+                    registrations: values.iter().map(super::codec::wire_registration).collect(),
+                    cut: Some(cut),
+                })
             }
             FileRegistryObservation::StorageProfiles(profiles) => {
                 R::StorageProfiles(wire::FileRegistryStorageProfileListObservation {

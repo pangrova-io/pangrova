@@ -125,7 +125,7 @@ macro_rules! typed_tag_pattern {
         $lit
     };
     (dynamic) => {
-        22..=31 | 37 | 40..=46 | 48..=52
+        22..=31 | 37 | 40..=46 | 48..=53
     };
 }
 
@@ -921,7 +921,7 @@ mod tests {
             ),
             Err(CodecError::Feature)
         );
-        for tag in 49u16..=52 {
+        for tag in 49u16..=53 {
             assert_eq!(
                 TypedCommand::decode_payload(
                     &tag.to_be_bytes(),

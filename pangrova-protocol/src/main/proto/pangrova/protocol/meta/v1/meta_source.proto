@@ -191,6 +191,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_SECURITY_AUDIT = 52;
   SOURCE_INTENT_KIND_PRIVILEGE = 50;
   SOURCE_INTENT_KIND_CDC = 51;
+  SOURCE_INTENT_KIND_DECLARE_SNAPSHOT = 53;
 }
 
 message SourceAuthorityMutationRequest {
@@ -223,6 +224,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope security_audit = 33;
     IntentEnvelope privilege = 31;
     IntentEnvelope cdc = 32;
+    IntentEnvelope declare_snapshot = 34;
   }
 }
 
@@ -470,6 +472,7 @@ message SourceAuthorityMutationReceipt {
     NativeProofPolicyQualifiedOutcome native_proof_policy_qualified = 23;
     SourceFileSpaceOutcome file_space = 24;
     SourceStorageProfileOutcome storage_profile = 25;
+    SourceSnapshotRegistrationOutcome snapshot_registration = 37;
     ManagedIcebergCatalogOutcome managed_iceberg_catalog = 26;
     SourceSemanticOutcome semantic = 27;
     SourceQualityRuleOutcome quality_rule = 28;
@@ -1047,7 +1050,36 @@ message ReadFileRegistryRequest {
     FileRegistryStorageProfileCurrent storage_profile_current = 13;
     FileRegistryStorageProfileRevision storage_profile_revision = 14;
     FileRegistryListStorageProfiles list_storage_profiles = 15;
+    FileRegistryExternalSnapshots external_snapshots = 16;
   }
+}
+
+// Tenant-scoped producer declarations. These establish no table, head or read grant.
+message FileRegistryExternalSnapshots {
+  string dataset_uri = 1;
+  optional uint64 version = 2;
+  string tenant = 3;
+  string principal = 4;
+}
+
+message SourceSnapshotRegistrationOutcome {
+  FileRegistrySnapshotRegistration registration = 1;
+  bool created = 2;
+}
+
+message FileRegistrySnapshotRegistration {
+  string dataset_uri = 1;
+  uint64 version = 2;
+  string manifest_path = 3;
+  bytes manifest_sha256 = 4;
+  bytes schema_sha256 = 5;
+  AnchorInstant registered_at = 6;
+  string tenant = 7;
+}
+
+message FileRegistrySnapshotListObservation {
+  repeated FileRegistrySnapshotRegistration registrations = 1;
+  FileRegistryCut cut = 2;
 }
 
 message FileRegistryFileSpaceById { bytes file_space_id = 1; }
@@ -1086,6 +1118,7 @@ message ReadFileRegistryResponse {
     FileRegistryFileSpaceListObservation file_spaces = 2;
     FileRegistryStorageProfileObservation storage_profile = 3;
     FileRegistryStorageProfileListObservation storage_profiles = 4;
+    FileRegistrySnapshotListObservation external_snapshots = 8;
     FileRegistryMissing missing = 5;
     SourceAuthorityUnavailable unavailable = 6;
   }
