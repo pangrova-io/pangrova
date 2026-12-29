@@ -159,7 +159,7 @@ public final class SemanticViewAuthorityClient {
     }
 
     /** Read the entire bounded status set. An overflow is distinct from an empty schema. */
-    public ReadResult statuses(Scope scope, int limit, Instant deadline, MetaCallDeadline workflow) {
+    ReadResult statuses(Scope scope, int limit, Instant deadline, MetaCallDeadline workflow) {
         if (limit <= 0 || limit > MAX_ROWS) throw invalid("status limit");
         return read(request(scope, deadline).setStatuses(SemanticStatusQuery.newBuilder()
                 .setLimit(limit)).build(), deadline, workflow);

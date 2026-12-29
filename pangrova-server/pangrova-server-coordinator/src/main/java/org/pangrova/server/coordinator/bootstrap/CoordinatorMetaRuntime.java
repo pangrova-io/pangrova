@@ -593,9 +593,9 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
                 .map(writer -> sourceRoute.on(writer).qualityResultAuthority());
     }
 
-    synchronized org.pangrova.metastore.client.SemanticViewAuthorityClient semanticViewAuthority() {
+    synchronized SelectedMetaScope metadataReadScope() {
         requireLive();
-        return sourceRoute.on(client).semanticViewAuthority();
+        return sourceRoute.on(client);
     }
 
     /** Original selected source publication/task client on the same authenticated channel. */

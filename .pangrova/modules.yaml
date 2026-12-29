@@ -265,7 +265,7 @@ artifacts:
     moduleName: org.pangrova.semantic
     packageRoots: [org.pangrova.semantic.api, org.pangrova.semantic.validation, org.pangrova.semantic.version]
     exports: [org.pangrova.semantic.api, org.pangrova.semantic.validation, org.pangrova.semantic.version]
-    allowedImports: [pangrova-common, pangrova-connector-api, pangrova-security-api]
+    allowedImports: [pangrova-common, pangrova-connector-api, pangrova-security-api, pangrova-metastore-api]
     forbiddenImports: [pangrova-query, pangrova-parser, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metadata-catalog]
     providers: {}
 

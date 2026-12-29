@@ -4201,11 +4201,13 @@ artifacts:
     pomDependencies:
       pangrova-common: compile
       pangrova-connector-api: compile
+      pangrova-metastore-api: compile
       pangrova-security-api: compile
     imports:
       main:
         - pangrova-common
         - pangrova-connector-api
+        - pangrova-metastore-api
         - pangrova-security-api
       test:
         - pangrova-common

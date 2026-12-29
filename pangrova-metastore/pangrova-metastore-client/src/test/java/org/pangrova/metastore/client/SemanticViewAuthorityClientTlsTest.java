@@ -14,6 +14,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
 import org.pangrova.metastore.api.MetaRoute;
+import org.pangrova.metastore.api.MetadataReadSchema;
 import org.pangrova.metastore.client.SemanticViewAuthorityClient.Observation;
 import org.pangrova.metastore.client.SemanticViewAuthorityClient.Scope;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
@@ -56,6 +57,7 @@ final class SemanticViewAuthorityClientTlsTest {
     private static final MetaRoute ROUTE = new MetaRoute(new byte[]{1}, new byte[]{2},
             ByteString.copyFromUtf8("system/security-source-publication/v1").toByteArray(), 1, 1, 1);
     private static final Scope SCOPE = new Scope("acme", "alice", "lake", "sales", 7);
+    private static final MetadataReadSchema STATUS_SCHEMA = new MetadataReadSchema("semantic", "view-version-status", 1);
     private static final String SHA = "25".repeat(32);
     private static final Instant CREATED = Instant.now().minusSeconds(1).truncatedTo(ChronoUnit.MICROS);
 
@@ -152,12 +154,27 @@ final class SemanticViewAuthorityClientTlsTest {
     }
 
     @Test
+    void listRequestRequiresExactVersionedSchemaIdentity() {
+        var request = MetadataListRequest.semanticViewStatuses(STATUS_SCHEMA, SCOPE, 3);
+        assertEquals(STATUS_SCHEMA, request.schema());
+        assertThrows(IllegalArgumentException.class, () -> MetadataListRequest.semanticViewStatuses(
+                new MetadataReadSchema("semantic", "view-version-status", 2), SCOPE, 3));
+        assertThrows(IllegalArgumentException.class, () -> MetadataListRequest.semanticViewStatuses(
+                new MetadataReadSchema("semantic", "view-summary", 1), SCOPE, 3));
+    }
+
+    private static SemanticViewAuthorityClient.ReadResult readStatuses(MetaClient client, int limit, Instant deadline) {
+        return client.readList(ROUTE, MetadataListRequest.semanticViewStatuses(STATUS_SCHEMA, SCOPE, limit),
+                deadline, workflow(deadline));
+    }
+
+    @Test
     void statusOrderUsesUtf8AndPublicationMustResolveToAnIncludedValidatedVersion() throws Exception {
         try (var f = new Fixture()) {
             var api = f.client.semanticViewAuthority(ROUTE);
             var deadline = MetaCallDeadline.absoluteAfter(Duration.ofSeconds(15));
             var service = f.service;
-            assertThrows(IllegalArgumentException.class, () -> api.statuses(SCOPE, 10001, deadline, workflow(deadline)));
+            assertThrows(IllegalArgumentException.class, () -> readStatuses(f.client, 10001, deadline));
             assertThrows(IllegalArgumentException.class, () -> api.version(SCOPE, "*", 1,
                     SemanticVersionQuery.Purpose.CREATE, deadline, workflow(deadline)));
             assertThrows(IllegalArgumentException.class, () -> api.publication(SCOPE, "😀".repeat(128),
@@ -170,10 +187,10 @@ final class SemanticViewAuthorityClientTlsTest {
             var all = SemanticStatuses.newBuilder().addRows(first).addRows(second).addRows(last).build();
             service.value = builder -> builder.setStatuses(all);
             var rows = assertInstanceOf(SemanticViewAuthorityClient.Statuses.class,
-                    assertInstanceOf(Observation.class, api.statuses(SCOPE, 10000, deadline, workflow(deadline))).value());
+                    assertInstanceOf(Observation.class, readStatuses(f.client, 10000, deadline)).value());
             assertEquals(3, rows.rows().size());
             assertEquals(8, rows.rows().get(0).activeVersion().orElseThrow());
-            dataLoss(() -> api.statuses(SCOPE, 2, deadline, workflow(deadline)));
+            dataLoss(() -> readStatuses(f.client, 2, deadline));
             for (var bad : List.of(all.toBuilder().removeRows(1), all.toBuilder().setRows(1, first),
                     all.toBuilder().setRows(1, second.toBuilder().setValidated(false)),
                     all.toBuilder().setRows(0, first.toBuilder().setPublicationEpoch(3)),
@@ -181,13 +198,17 @@ final class SemanticViewAuthorityClientTlsTest {
                     all.toBuilder().setRows(2, last.toBuilder().setPublicationEpoch(3)),
                     all.toBuilder().addRows(first))) {
                 service.value = builder -> builder.setStatuses(bad);
-                dataLoss(() -> api.statuses(SCOPE, 4, deadline, workflow(deadline)));
+                dataLoss(() -> readStatuses(f.client, 4, deadline));
             }
+            service.value = builder -> builder.setStatuses(SemanticStatuses.getDefaultInstance());
+            var empty = assertInstanceOf(SemanticViewAuthorityClient.Statuses.class,
+                    assertInstanceOf(Observation.class, readStatuses(f.client, 3, deadline)).value());
+            assertEquals(0, empty.rows().size());
             service.value = builder -> builder.setTooMany(SemanticTooMany.getDefaultInstance());
             assertInstanceOf(SemanticViewAuthorityClient.TooMany.class, assertInstanceOf(Observation.class,
-                    api.statuses(SCOPE, 3, deadline, workflow(deadline))).value());
+                    readStatuses(f.client, 3, deadline)).value());
             service.value = builder -> builder.setAbsent(SemanticAbsent.getDefaultInstance());
-            dataLoss(() -> api.statuses(SCOPE, 3, deadline, workflow(deadline)));
+            dataLoss(() -> readStatuses(f.client, 3, deadline));
         }
     }
 

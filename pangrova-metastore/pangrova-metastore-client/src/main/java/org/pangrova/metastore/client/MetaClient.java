@@ -204,6 +204,11 @@ public final class MetaClient implements AutoCloseable {
                 java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
     }
 
+    <R, E extends Exception> R readList(
+            MetaRoute route, MetadataListRequest<R, E> request, Instant deadline, MetaCallDeadline workflow) throws E {
+        return Objects.requireNonNull(request).execute(this, route, deadline, workflow);
+    }
+
     /** Bounded Semantic View observations on the selected source channel. */
     SemanticViewAuthorityClient semanticViewAuthority(MetaRoute route) {
         requireRoute(route);

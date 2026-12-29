@@ -86,6 +86,12 @@ public final class SelectedMetaScope {
         return client.materializationAuthority(route);
     }
 
+    /** Read one registered, complete bounded metadata projection on this selected scope. */
+    public <R, E extends Exception> R readList(
+            MetadataListRequest<R, E> request, Instant deadline, MetaCallDeadline workflow) throws E {
+        return client.readList(route, request, deadline, workflow);
+    }
+
     public SemanticViewAuthorityClient semanticViewAuthority() {
         return client.semanticViewAuthority(route);
     }

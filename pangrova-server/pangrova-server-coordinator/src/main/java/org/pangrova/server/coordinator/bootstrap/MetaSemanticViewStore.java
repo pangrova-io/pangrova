@@ -4,6 +4,8 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.metastore.client.MetadataListRequest;
+import org.pangrova.metastore.client.SelectedMetaScope;
 import org.pangrova.metastore.client.SemanticViewAuthorityClient;
 import org.pangrova.metastore.client.SemanticViewAuthorityClient.Scope;
 import org.pangrova.metastore.client.SemanticViewAuthorityClient.Source;
@@ -34,6 +36,7 @@ final class MetaSemanticViewStore implements SemanticViewStore {
     private final SemanticStatement selected;
     private final Optional<SemanticDefinitionObjects> definitions;
     private final StatementExecutionContext context;
+    private final SelectedMetaScope metadata;
     private final SemanticViewAuthorityClient client;
 
     MetaSemanticViewStore(SemanticStatement selected, Optional<SemanticDefinitionObjects> definitions,
@@ -46,7 +49,8 @@ final class MetaSemanticViewStore implements SemanticViewStore {
         if (context.queryId().isBlank() || !context.queryId().equals(session.queryId())) {
             throw new AccessDeniedException("Semantic View statement differs from the selected query");
         }
-        client = selected.access().runtime().semanticViewAuthority();
+        metadata = selected.access().runtime().metadataReadScope();
+        client = metadata.semanticViewAuthority();
     }
 
     @Override
@@ -84,7 +88,8 @@ final class MetaSemanticViewStore implements SemanticViewStore {
             String tenantId, String catalogName, String schemaName, int limit) {
         Scope scope = scope(tenantId, catalogName, schemaName);
         // The domain probes for one extra row. Meta signals overflow explicitly without returning a partial page.
-        var result = read(() -> client.statuses(scope, Math.min(limit, MAX_ROWS),
+        var result = read(() -> metadata.readList(
+                MetadataListRequest.semanticViewStatuses(SemanticViewVersionStatus.READ_SCHEMA, scope, Math.min(limit, MAX_ROWS)),
                 selected.deadline(), selected.workflow()));
         if (result instanceof SemanticViewAuthorityClient.TooMany) {
             throw new PangrovaException(PangrovaErrorCode.COORDINATOR_MEMORY_EXCEEDED,
