@@ -22,8 +22,6 @@ import org.pangrova.metastore.client.MaterializationDefinitionClient.Draft;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Intent;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Operation;
 import org.pangrova.metastore.client.SourceObjectTransfer;
-import org.pangrova.parser.api.ast.AllColumns;
-import org.pangrova.parser.api.ast.ExpressionItem;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Query;
 import org.pangrova.parser.api.ast.TableRef;
@@ -196,25 +194,8 @@ final class MetaMaterializationSession {
         var declaration = new MetaIcebergPlanningRead(config.projection(), config.secrets())
                 .declaration(table, catalog, access, input);
         var columns = declaration.selection().declaration().requireExactDeclaration().typedColumns();
-        var names = new java.util.HashSet<String>();
-        for (var item : query.selectItems()) {
-            if (item instanceof AllColumns && query.selectItems().size() == 1) {
-                columns.forEach(column -> names.add(column.name()));
-            } else if (!(item instanceof ExpressionItem expression) || expression.alias().isPresent()
-                    || !(expression.expression() instanceof Identifier id) || id.parts().size() != 1
-                    || !names.add(id.parts().get(0))) {
-                throw unavailable();
-            }
-        }
-        if (names.isEmpty()) throw denied();
-        for (var name : names) {
-            var field = input.columns().stream().filter(c -> c.name().equals(name)).findFirst()
-                    .orElseThrow(MetaMaterializationSession::denied);
-            var column = columns.stream().filter(c -> c.name().equals(name)).findFirst()
-                    .orElseThrow(MetaMaterializationSession::denied);
-            if (!field.readable() || field.requiresMask()
-                    || column.fieldId().orElseThrow(MetaMaterializationSession::denied) != field.id()) throw denied();
-        }
+        MetaMaterializationProjection.select(query, columns, input.columns());
+        requireCurrent();
         return new Source(new Name(table.catalog(), table.schema(), table.table()), catalog.incarnationId(),
                 input.uuid());
     }

@@ -1816,6 +1816,12 @@ the private seed blocks publication. The native CAS must bind the elected
 commit fingerprint to the original journal entries. Ordinary writes still
 require their own signed quality statement.
 
+The declaration checks the entire field ID and name roster against the
+selected SDK schema in one pass. An explicit projection keeps SQL order
+and must contain only readable, unmasked fields. A star expands in SDK
+schema order and requires access to every field. Ambiguous or missing
+field identities invalidate the selection.
+
 The Iceberg SDK can prepare an empty v2 metadata draft in memory before
 the private namespace exists. It checks the selected snapshot and exact
 source metadata version and projects the requested top-level fields in
