@@ -8,42 +8,93 @@ description: "Docker Compose single-node and cluster deployment, image builds, h
 Run Pangrova with Docker Compose for development and testing, and build container images from source.
 
 
+## Required deployment inputs
+
+The Compose entry points use the Rust MetaServer as the only internal metadata
+service. There is no bundled PostgreSQL, legacy JDBC registry or NOOP client
+authentication profile. They require real inputs prepared for your deployment:
+
+- verified MetaServer and Pangrova images built from the same release source and
+  available in your registry by immutable digest. Build the Meta image from the
+  verified [MetaServer release archive](meta-server-release.md), using
+  `deploy/docker/Dockerfile.meta`. The Java/Native image uses the Buildx/Bake
+  process below. Do not substitute a placeholder, mutable tag or other release;
+- one independent Meta root voter bundle per process, using the existing
+  [bare-metal operator contract](meta-server-bare-metal.md). Its `root/` directory
+  is mounted at `/etc/pangrova-meta/root` and its persistent `state/` at
+  `/var/lib/pangrova-meta/root`. Supply the issued `meta-server.env`,
+  `probe-ready.env`, operator configuration and required inputs. Configure
+  container-reachable peer/user endpoints, and a probe that reaches the local
+  user listener. Both directories must already exist, with appropriate owner-only
+  input access and writable state for the Meta image user (UID/GID 10001);
+- one independent role bundle for each Coordinator and Worker. Supply the full
+  `<role>.yml` using the actual [Coordinator](../configuration/coordinator.md)
+  or [Worker](../configuration/worker.md) Meta settings, with separate identity
+  material and role-specific runtime settings. The bundle also contains
+  `runtime.env`, `input/`, `enrollment/`, `data/`, and `logs/`. The container mounts
+  `input/` and `enrollment/` read-only at `/pangrova-role-input` and
+  `/pangrova-role-enrollment`; configure the existing Meta client input and
+  enrollment directories accordingly. Keep the process admission state under
+  its persistent `/opt/pangrova/data`, never shared with another role;
+- the actual object-storage/provider routes, tenant roster, role enrollment,
+  catalog baseline and data-plane prerequisites of the selected product mode.
+  Provision and activate these through the ordinary Meta operator workflow.
+  Compose does not issue credentials, approve a role or generate enrollment
+  records. Configure the private `runtime.env` files and YAML with the authorized
+  endpoints and settings; do not commit those files.
+
+The bind mounts refuse to create missing host paths. The Meta process uses its
+ordinary startup mode from the issued environment; initialize a new voter using
+its approved bootstrap inputs and retain its state when restarting in `serve`
+mode. Do not reuse the same state or role identity for another process.
+
 ## Docker — Single Node (Development)
+
+This profile starts **one MetaServer, one Coordinator and one Worker**. A single
+voter is not highly available. Prepare the verified deployment inputs, then set
+both image repository/digest pairs and the three bundle directories in `.env`:
 
 ```bash
 cd deploy/docker
 cp .env.example .env
-# Set PANGROVA_DB_PASSWORD and a random >=32-byte PANGROVA_INTERNAL_AUTH_SECRET in .env.
+# Fill the image and bundle references for the prepared deployment.
+docker compose config --quiet
 docker compose up -d
 docker compose ps
 ```
 
-Compose starts PostgreSQL, one Coordinator, and one Worker with a small development
-configuration mounted read-only from `deploy/docker/config/`. The Coordinator is
-available at `http://localhost:8080`; the Worker registers after Coordinator
-HTTP startup. The password and internal secret must be supplied in `.env` and
-must not be committed. This profile explicitly uses `security.auth.type: NOOP`,
-which accepts unauthenticated clients; keep it isolated from untrusted networks.
-SQL readiness remains 503 until a catalog is created.
+The Meta service uses its authenticated readiness probe; both application
+roles wait for it independently. Enroll each actual process through the
+existing operator workflow. Coordinator SQL readiness also requires a live
+Worker and published catalog. Do not wait on Coordinator SQL readiness before
+starting the Worker. The published management ports bind to loopback by default.
 
-To stop:
-
-```bash
-docker compose down
-```
+Stop with `docker compose down`. Persistent state stays in the operator's bind
+mounts; deleting a container does not retire or erase a voter.
 
 ## Docker — Distributed Cluster
 
+Set the same verified image references and distinct `_BUNDLE` variables for
+`PANGROVA_META_1_BUNDLE` through `_3_BUNDLE`, the two Coordinator bundles and the
+three Worker bundles as listed in `.env.example`.
+
 ```bash
 cd deploy/docker
+docker compose -f docker-compose-cluster.yml config --quiet
 docker compose -f docker-compose-cluster.yml up -d
 docker compose -f docker-compose-cluster.yml ps
 ```
 
-This starts PostgreSQL, two Coordinators (8080, 8082) and three Workers (8081, 8083, 8084). The Workers have their specified initial registration targets. The Coordinators share the configured PostgreSQL authority and JDBC registry/control election; the development profile does not by itself qualify failover or automatic replay.
-Each Coordinator has a separate admission directory on the persistent
-`coordinator-data` volume so a container replacement can prove the former
-process exited.
+This uses three actual MetaServer voters configured as one approved group, two
+Coordinators and three Workers. Peer addresses must resolve to `meta-1`, `meta-2`
+and `meta-3` as issued in the corresponding operator configurations. Coordinator
+and Worker configuration must select a real Meta endpoint from that group and
+include all required roles and routes. Each process has its own bundle and
+persistent state. No PostgreSQL service is used. Initial readiness waits for all
+three voters. This same-host deployment candidate does not establish physical
+host fault isolation, production endpoint failover, or any production release
+qualification. To qualify it, exercise the actual same-source images through
+startup, normal SQL, drain, restart, and the separate multi-host acceptance.
 
 ## Docker — Build Image from Source
 
@@ -147,48 +198,32 @@ the image until the dependency is rebuilt correctly.
 
 ---
 
-## Configuration
+## Configuration and health checks
 
-All services read configuration from `/opt/pangrova/config/` inside the container. Override via:
+The Coordinator and Worker read their mounted `/opt/pangrova/config/<role>.yml`
+configuration and the operator's separate `runtime.env`. See the [configuration
+reference](../configuration/reference.md). The MetaServer uses its own issued
+operator config and actual authenticated readiness probe, not an HTTP liveness
+placeholder.
 
-- Environment variables used by YAML placeholders (`PANGROVA_COORDINATOR_URL`,
-  `PANGROVA_ADVERTISED_HOST`, `PANGROVA_INTERNAL_AUTH_SECRET`, etc.)
-- Helm `values.yaml` — `config.coordinator` and `config.worker` embed full YAML content
-- Kubernetes ConfigMap — mounted as `coordinator.yml` / `worker.yml`
-
-See the [Configuration Reference](../configuration/reference.md) for the complete configuration reference.
-
-## Health Checks
-
-All services expose `GET /v1/health` for readiness and `GET /v1/health/live`
-for liveness. Coordinator readiness requires its HTTP server, a registered
-Worker, and a catalog; it can return 503 while its live endpoint returns 200.
-Compose and the image healthcheck use liveness so Workers can start and register.
-After registration, each Worker sends its initialized resource heartbeat immediately;
-the scheduler admits tasks only after receiving enough reported free memory.
-Coordinator readiness confirms a registered Worker, while task admission also
-checks its current resource report.
-The image detects the running node role and probes its default management port
-(8080 for Coordinator, 8081 for Worker). If a mounted configuration changes
-that port, set `PANGROVA_HEALTH_PORT` to the same value. Both health routes are
-accessible without authentication, including when a client IP is locked out.
-Workers must have an existing writable `worker.shuffle.service.spill-directory`
-with capacity for their configured spill quota and headroom. The Compose
-configuration points it at the Worker data volume. The production
-`etc/worker.yml` defaults to the explicitly provisioned `/mnt/spill/pangrova`
-mount, with `PANGROVA_SHUFFLE_SERVICE_SPILL_DIRECTORY` for override.
+The Compose health checks for the application roles use `GET /v1/health`.
+`GET /v1/health/live` is available for diagnostics for those two roles. The
+Coordinator can be live while SQL readiness remains 503; a ready Worker and an
+active catalog must actually be present. Admission also checks its resource
+report. Both app roles depend on Meta readiness only, avoiding a Worker startup
+dependency on Coordinator SQL readiness.
 
 | Component   | Default Port | Readiness | Liveness |
-|-------------|-------------|-----------|----------|
-| Coordinator | 8080 | `/v1/health` | `/v1/health/live` |
-| Worker | 8081 | `/v1/health` | `/v1/health/live` |
+|-------------|--------------|-----------|----------|
+| MetaServer  | 9403         | Authenticated application probe | Local process |
+| Coordinator | 8080        | `/v1/health` | `/v1/health/live` |
+| Worker      | 8081        | `/v1/health` | `/v1/health/live` |
 
 ## Image Versioning
 
-Docker Compose files use `${PANGROVA_VERSION:-latest}`. Override via:
-
-```bash
-PANGROVA_VERSION=0.1.0 docker compose up -d
-```
-
-Helm chart uses `image.tag` in `values.yaml`.
+Set `PANGROVA_META_IMAGE_REPOSITORY` / `PANGROVA_META_IMAGE_SHA256` and
+`PANGROVA_IMAGE_REPOSITORY` / `PANGROVA_IMAGE_SHA256` to independently verified,
+same-source images. Compose refers to exact digests, not a `latest` tag. A
+successful `docker compose config` is topology validation only; a release still
+requires the actual image builds, process startup and production data-plane
+qualification.

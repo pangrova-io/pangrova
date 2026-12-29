@@ -343,57 +343,29 @@ DROP CATALOG local_iceberg;
 
 ## Docker Quick Start
 
-The Docker Compose profile is for isolated development only: it publishes
-service ports and uses a development authentication mode that accepts
-unauthenticated clients. Do not expose it to untrusted networks. For the local
-warehouse SQL example above, use standalone mode.
-
-Follow [Docker deployment](../deployment/docker.md) to prepare the image and
-required database password/internal secret before starting Compose. From the
-repository root, prepare a local environment file:
+The one-voter Docker Compose profile is for isolated development only. Follow
+[Docker deployment](../deployment/docker.md) to build or obtain the same-source
+verified MetaServer and Pangrova image digests, and prepare the per-process
+operator configuration, credentials, persistent state, and real Meta enrollment.
+The deployment does not start a PostgreSQL metadata service or use a NOOP client
+authentication fallback. It requires explicit approved deployment inputs.
 
 ```bash
 cd deploy/docker
-if [ ! -e .env ]; then
-  cp .env.example .env
-fi
-```
-
-Set a unique `PANGROVA_DB_PASSWORD` and a random
-`PANGROVA_INTERNAL_AUTH_SECRET` of at least 32 bytes in `.env` (for example,
-generate the secret with `openssl rand -base64 48`). Do not commit the populated
-file.
-
-Before starting Compose, confirm you have a locally built or pullable Pangrova
-image for your platform, matching `pangrova/pangrova:$PANGROVA_VERSION`. Set
-`PANGROVA_VERSION` in `.env` to that exact tag; do not assume `latest` is
-available. To build and load a local image, follow the Buildx/Bake instructions
-in the [Docker deployment guide](../deployment/docker.md), using the same tag
-for `IMAGE`. If a compatible image is not available, use the standalone build
-above.
-
-```bash
+if [ ! -e .env ]; then cp .env.example .env; fi
+# Fill the prepared image and bundle references in .env.
 docker compose config --quiet
 docker compose up -d
 docker compose ps
-```
-
-Check Coordinator liveness (replace `8080` if you changed `COORDINATOR_PORT`):
-
-```bash
 curl -f http://localhost:8080/v1/health/live
+curl -f http://localhost:8080/v1/health
 ```
 
-Liveness confirms the process responds. SQL readiness is checked separately at
-`/v1/health` and can return HTTP 503 until a catalog is configured. See the
-[Docker deployment guide](../deployment/docker.md) for configuration and
-troubleshooting.
+The live endpoint confirms only that the Coordinator responds. Readiness needs
+valid Meta enrollment, an active Worker and a serving catalog. A configuration
+render or live PID is not SQL or distributed-production qualification.
 
-Stop:
-
-```bash
-docker compose down
-```
+Stop with `docker compose down`; preserve the operator's persistent directories.
 
 ---
 

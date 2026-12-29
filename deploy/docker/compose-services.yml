@@ -1,0 +1,57 @@
+# Shared runtime definitions for the two Compose entry points. The entry points
+# provide one independent, operator-issued input/state bundle per process.
+services:
+  meta:
+    image: "${PANGROVA_META_IMAGE_REPOSITORY:?Set verified MetaServer image repository}@sha256:${PANGROVA_META_IMAGE_SHA256:?Set verified MetaServer image digest}"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        set -f
+        case "$$META_MODE" in
+          serve|fresh-root|resume-root|root-recover) ;;
+          *) echo 'MetaServer root startup needs an issued root mode' >&2; exit 2 ;;
+        esac
+        exec /usr/local/bin/meta-server "$$META_MODE" "$$META_CONFIG" "$$META_GROUP_HEX" "$$META_PROCESS_HEX" $$META_EXTRA_ARGS
+    healthcheck:
+      # Real application readiness uses the operator-issued read-only probe.
+      test: ["CMD", "/usr/local/bin/pangrova-meta-probe-ready.sh", "root"]
+      interval: 10s
+      timeout: 12s
+      retries: 5
+      start_period: 10m
+    stop_grace_period: 180s
+    restart: unless-stopped
+
+  coordinator:
+    image: "${PANGROVA_IMAGE_REPOSITORY:?Set verified Pangrova image repository}@sha256:${PANGROVA_IMAGE_SHA256:?Set verified Pangrova image digest}"
+    command: ["start", "coordinator"]
+    environment:
+      PANGROVA_HOME: /opt/pangrova
+      PANGROVA_CONF_DIR: /opt/pangrova/config
+      PANGROVA_LOG_DIR: /opt/pangrova/logs
+      PANGROVA_JAVA_OPTS: "${COORDINATOR_JAVA_OPTS:--Xms128m -Xmx512m}"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/v1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 12m
+    stop_grace_period: 180s
+    restart: unless-stopped
+
+  worker:
+    image: "${PANGROVA_IMAGE_REPOSITORY:?Set verified Pangrova image repository}@sha256:${PANGROVA_IMAGE_SHA256:?Set verified Pangrova image digest}"
+    command: ["start", "worker"]
+    environment:
+      PANGROVA_HOME: /opt/pangrova
+      PANGROVA_CONF_DIR: /opt/pangrova/config
+      PANGROVA_LOG_DIR: /opt/pangrova/logs
+      PANGROVA_JAVA_OPTS: "${WORKER_JAVA_OPTS:--Xms128m -Xmx384m -XX:MaxDirectMemorySize=128m}"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/v1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 12m
+    stop_grace_period: 180s
+    restart: unless-stopped

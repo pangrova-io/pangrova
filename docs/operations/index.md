@@ -97,8 +97,8 @@ bin/pangrova-worker.sh --config /etc/pangrova/worker.yml --daemon
 # Stop all
 bin/pangrova-stop.sh --all
 
-# Docker
-cd deploy/docker && docker compose up -d
+# Docker (after preparing verified images and issued bundles; see Docker deployment)
+cd deploy/docker && docker compose config --quiet && docker compose up -d
 
 # Kubernetes
 helm install pangrova deploy/helm/pangrova \
