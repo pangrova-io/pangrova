@@ -387,7 +387,10 @@ class Client:
         target = transport or self._rest
         if target not in self._transports:
             raise ValueError("Unapproved Coordinator origin")
-        return target.get_bytes(path, self.timeout, headers, "image/svg+xml")
+        svg = target.get_bytes(path, self.timeout, headers, "image/svg+xml")
+        if not svg:
+            raise ProtocolError("Coordinator returned an empty query profile SVG")
+        return svg
 
     def query_profile_svg(self, query_id: str) -> bytes:
         """Bounded raw SVG from the authorized live profile endpoint; no rendering."""

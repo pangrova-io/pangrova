@@ -257,7 +257,8 @@ Use `client.query_status(query_id)`, `client.cancel_query(query_id)`,
 configured ingress. Historical state has no result ticket or drain proof.
 Use the original signed receipt with `resume_query()` for owner-aware
 routing/recovery. SVG is bounded raw bytes from the live endpoint, not
-rendered HTML or retained historical telemetry.
+rendered HTML or retained historical telemetry. A successful HTTP response
+with an empty SVG body is a protocol error.
 
 The default is one Coordinator origin. For an HA deployment, configure
 explicit approved alternate origins of the same HTTP(S) scheme:
