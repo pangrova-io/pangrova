@@ -165,7 +165,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
 
         private void writeCandidate(java.io.DataOutputStream out, ManagedIcebergCatalogIntentCodec.CreateTable row)
                 throws java.io.IOException {
-            var permit = new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, acceptanceSha256,
+            var permit = new ManagedIcebergCatalogIntentCodec.DdlPermit(owner, acceptanceSha256,
                     scope.authorizationRevision(), java.util.Optional.empty());
             if (!row.permit().orElseThrow().equals(permit)
                     || !row.table().equals(candidate(owner.anchor().executionId()))

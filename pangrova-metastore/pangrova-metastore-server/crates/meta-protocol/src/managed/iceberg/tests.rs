@@ -184,6 +184,7 @@ fn catalog_case(tag: u8) -> (ManagedIcebergCatalogIntent, ManagedIcebergCatalogO
     let table_uuid = [7; 16];
     let action = match tag {
         1 => CreateNamespace {
+            permit: None,
             namespace,
             properties: properties(),
         },
@@ -217,6 +218,7 @@ fn catalog_case(tag: u8) -> (ManagedIcebergCatalogIntent, ManagedIcebergCatalogO
             permit: None,
         },
         6 => RenameTable {
+            permit: None,
             namespace,
             table,
             table_uuid,
@@ -226,6 +228,7 @@ fn catalog_case(tag: u8) -> (ManagedIcebergCatalogIntent, ManagedIcebergCatalogO
             new_table: "clicks".into(),
         },
         7 => DropTable {
+            permit: None,
             namespace,
             table,
             table_uuid,
@@ -280,6 +283,7 @@ fn digest(intent: SourceIntent) -> [u8; 32] {
 #[test]
 fn unicode_namespace_matches_java_intent_digest() {
     let action = ManagedIcebergCatalogAction::CreateNamespace {
+        permit: None,
         namespace: "雪🌱".into(),
         properties: vec![("owner".into(), "数据".into())],
     };
@@ -452,6 +456,7 @@ fn namespace_budgets_apply_to_utf8_content_and_canonical_sets() {
         record
     );
     let create = |record: &ManagedIcebergNamespace| ManagedIcebergCatalogAction::CreateNamespace {
+        permit: None,
         namespace: record.namespace.clone(),
         properties: record.properties.clone(),
     };
@@ -885,11 +890,11 @@ fn iceberg_column_tags_follow_uuid_and_field_across_replay_and_clear() {
 fn original_iceberg_create_binds_the_statement_and_the_exact_sdk_pointer() {
     use crate::source::publication::DdlExecutionOwner;
     let (mut intent, outcome) = catalog_case(4);
-    assert!(intent.create_statement_sha256().is_err());
+    assert!(intent.ddl_statement_sha256().is_err());
     let ManagedIcebergCatalogAction::CreateTable { permit, .. } = &mut intent.action else {
         unreachable!()
     };
-    *permit = Some(Box::new(IcebergCreatePermit {
+    *permit = Some(Box::new(IcebergDdlPermit {
         generated: None,
         owner: DdlExecutionOwner {
             execution_id: "run".into(),
@@ -902,7 +907,7 @@ fn original_iceberg_create_binds_the_statement_and_the_exact_sdk_pointer() {
         acceptance_sha256: [4; 32],
         authorization_revision: 5,
     }));
-    let expected = intent.create_statement_sha256().unwrap();
+    let expected = intent.ddl_statement_sha256().unwrap();
     assert!(intent.matches_outcome(&outcome));
     let request = SourceIntent::ManagedIcebergCatalog(intent.clone());
     let mut bytes = request.encode_body().unwrap();
@@ -919,9 +924,9 @@ fn original_iceberg_create_binds_the_statement_and_the_exact_sdk_pointer() {
         unreachable!()
     };
     metadata_location.push('x');
-    assert_ne!(intent.create_statement_sha256().unwrap(), expected);
+    assert_ne!(intent.ddl_statement_sha256().unwrap(), expected);
     intent.coordinator_certificate_sha256 = [4; 32];
-    assert!(intent.create_statement_sha256().is_err());
+    assert!(intent.ddl_statement_sha256().is_err());
     assert_eq!(
         meta_common::hex::encode_lower(&expected),
         "cfe48ef47d587a1d828e63ca8ff932e1dc8dbfe30805901d363f5b055c98f395"
@@ -942,7 +947,7 @@ fn generated_create_binds_the_declaration_model_incarnation_and_revision() {
     };
     outcome.metadata_location = "s3://bucket/table/metadata/v1".into();
     *metadata_location = outcome.metadata_location.clone();
-    *permit = Some(Box::new(IcebergCreatePermit {
+    *permit = Some(Box::new(IcebergDdlPermit {
         generated: Some(Box::new(GeneratedColumns {
             metadata: crate::object::ImmutableObjectRef {
                 provider: crate::object::ObjectProvider::S3,
@@ -973,7 +978,7 @@ fn generated_create_binds_the_declaration_model_incarnation_and_revision() {
         acceptance_sha256: [4; 32],
         authorization_revision: 5,
     }));
-    let original = intent.create_statement_sha256().unwrap();
+    let original = intent.ddl_statement_sha256().unwrap();
     assert_eq!(
         meta_common::hex::encode_lower(&original),
         "b9e5318847105b7549808170773f20066b240b622385d358584361662bc4d160"
@@ -998,11 +1003,87 @@ fn generated_create_binds_the_declaration_model_incarnation_and_revision() {
     };
     let mut altered = intent.clone();
     change(&mut altered, |g| g.metadata.version_id = "version-2".into());
-    assert_ne!(altered.create_statement_sha256().unwrap(), original);
+    assert_ne!(altered.ddl_statement_sha256().unwrap(), original);
     change(&mut altered, |g| g.snapshot = Some((1, 1)));
-    assert!(altered.create_statement_sha256().is_err());
+    assert!(altered.ddl_statement_sha256().is_err());
     change(&mut intent, |g| g.models[0].incarnation = [5; 16]);
-    assert_ne!(intent.create_statement_sha256().unwrap(), original);
+    assert_ne!(intent.ddl_statement_sha256().unwrap(), original);
     change(&mut intent, |g| g.models.push(g.models[0].clone()));
-    assert!(intent.create_statement_sha256().is_err());
+    assert!(intent.ddl_statement_sha256().is_err());
+}
+
+#[test]
+fn original_lifecycle_requires_exact_owner_and_head_and_preserves_receipt_kind() {
+    use crate::source::publication::DdlExecutionOwner;
+    for (tag, expected) in [
+        (
+            1,
+            "d860d184db598fd6dacdb0f4948cd0c68bde348110a72a98afcb5cec54bf3417",
+        ),
+        (
+            6,
+            "5b79fde67ed74d142dded87a985ed615c685d55829c55900b920b0f02b72e49e",
+        ),
+        (
+            7,
+            "244bb6bb6475ef89d75eda450a7a284ba7b164db2180103abe5a17562371a2c6",
+        ),
+    ] {
+        let (mut intent, outcome) = catalog_case(tag);
+        assert!(intent.ddl_statement_sha256().is_err());
+        let permit = match &mut intent.action {
+            ManagedIcebergCatalogAction::CreateNamespace { permit, .. }
+            | ManagedIcebergCatalogAction::RenameTable { permit, .. }
+            | ManagedIcebergCatalogAction::DropTable { permit, .. } => permit,
+            _ => unreachable!(),
+        };
+        *permit = Some(Box::new(IcebergDdlPermit {
+            generated: None,
+            owner: DdlExecutionOwner {
+                execution_id: "run".into(),
+                owner_id: "coordinator".into(),
+                owner_incarnation: "process".into(),
+                fence: 3,
+                coordinator_certificate_sha256: [3; 32],
+                coordinator_enrollment_revision: 1,
+            },
+            acceptance_sha256: [4; 32],
+            authorization_revision: 5,
+        }));
+
+        let signed = intent.ddl_statement_sha256().unwrap();
+        assert_eq!(
+            signed
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            expected
+        );
+        assert!(intent.matches_outcome(&outcome));
+        let request = SourceIntent::ManagedIcebergCatalog(intent.clone());
+        let wire = request.encode_body().unwrap();
+        assert_eq!(
+            SourceIntent::decode_body(request.discriminator(), &wire).unwrap(),
+            request
+        );
+        assert!(
+            SourceIntent::decode_body(request.discriminator(), &wire[..wire.len() - 1]).is_err()
+        );
+        match &mut intent.action {
+            ManagedIcebergCatalogAction::CreateNamespace { properties, .. } => {
+                properties[0].1 = "changed".into()
+            }
+            ManagedIcebergCatalogAction::RenameTable { new_table, .. } => {
+                *new_table = "other".into()
+            }
+            ManagedIcebergCatalogAction::DropTable {
+                expected_head_revision,
+                ..
+            } => *expected_head_revision += 1,
+            _ => unreachable!(),
+        }
+        assert_ne!(intent.ddl_statement_sha256().unwrap(), signed);
+        intent.coordinator_certificate_sha256 = [8; 32];
+        assert!(intent.ddl_statement_sha256().is_err());
+    }
 }

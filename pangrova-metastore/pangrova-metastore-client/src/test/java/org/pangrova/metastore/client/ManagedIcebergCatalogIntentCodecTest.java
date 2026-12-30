@@ -119,8 +119,8 @@ final class ManagedIcebergCatalogIntentCodecTest {
         var committed = ManagedIcebergCatalogIntentCodec.original(original, operation, deadline);
         for (var other : List.of(admittedCreate("foreign", "process", 3),
                 admittedCreate("query", "replacement", 3), admittedCreate("query", "process", 4))) {
-            assertNotEquals(ManagedIcebergCatalogIntentCodec.createStatementSha256(original),
-                    ManagedIcebergCatalogIntentCodec.createStatementSha256(other));
+            assertNotEquals(ManagedIcebergCatalogIntentCodec.ddlStatementSha256(original),
+                    ManagedIcebergCatalogIntentCodec.ddlStatementSha256(other));
             assertNotEquals(committed.intentSha256(),
                     ManagedIcebergCatalogIntentCodec.original(other, operation, deadline).intentSha256());
         }
@@ -130,7 +130,7 @@ final class ManagedIcebergCatalogIntentCodecTest {
         var certificate = "03".repeat(32);
         var owner = new DdlOwner(new ExecutionAnchor(query, "coordinator", process, fence,
                 Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), certificate, 1);
-        var permit = new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, "04".repeat(32), 5, Optional.empty());
+        var permit = new ManagedIcebergCatalogIntentCodec.DdlPermit(owner, "04".repeat(32), 5, Optional.empty());
         var table = new ManagedIcebergCatalogIntentCodec.CreateTable("raw", "events",
                 UUID.fromString("07070707-0707-0707-0707-070707070707"), "s3://bucket/table",
                 "s3://bucket/table/metadata/initial.metadata.json", 2, Optional.of(permit));
@@ -142,17 +142,17 @@ final class ManagedIcebergCatalogIntentCodecTest {
         var uuid = UUID.fromString("07070707-0707-0707-0707-070707070707");
         var owner = new DdlOwner(new ExecutionAnchor("run", "coordinator", "process", 3,
                 Instant.ofEpochSecond(1), Instant.ofEpochSecond(200)), "03".repeat(32), 1);
-        var permit = new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, "04".repeat(32), 5, Optional.empty());
+        var permit = new ManagedIcebergCatalogIntentCodec.DdlPermit(owner, "04".repeat(32), 5, Optional.empty());
         var action = new ManagedIcebergCatalogIntentCodec.CreateTable("raw", "events", uuid, "s3://bucket/table",
                 "s3://bucket/v1", 2, Optional.of(permit));
         var intent = new ManagedIcebergCatalogIntentCodec.Intent("03".repeat(32), "tenant-a", "alice",
                 "lake", "inc", 2, action);
         assertEquals("cfe48ef47d587a1d828e63ca8ff932e1dc8dbfe30805901d363f5b055c98f395",
-                ManagedIcebergCatalogIntentCodec.createStatementSha256(intent));
+                ManagedIcebergCatalogIntentCodec.ddlStatementSha256(intent));
         assertThrows(IllegalArgumentException.class, () -> new ManagedIcebergCatalogIntentCodec.Intent(
                 "06".repeat(32), "tenant-a", "alice", "lake", "inc", 2, action));
         assertThrows(IllegalArgumentException.class, () ->
-                new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, "04".repeat(32), 0, Optional.empty()));
+                new ManagedIcebergCatalogIntentCodec.DdlPermit(owner, "04".repeat(32), 0, Optional.empty()));
     }
 
     @Test
@@ -196,7 +196,7 @@ final class ManagedIcebergCatalogIntentCodecTest {
         var model = new ManagedIcebergCatalogIntentCodec.PinnedModelRevision("vec",
                 UUID.fromString("06060606-0606-0606-0606-060606060606"), 4, 384, "09".repeat(32));
         var generated = new ManagedIcebergCatalogIntentCodec.GeneratedColumns("08".repeat(32), List.of(model));
-        var permit = new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, "04".repeat(32), 5,
+        var permit = new ManagedIcebergCatalogIntentCodec.DdlPermit(owner, "04".repeat(32), 5,
                 Optional.of(new ManagedIcebergCatalogIntentCodec.GeneratedHead(generated,
                         new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
                                 "12".repeat(32), "table/metadata/v1", "version-1", 79),
@@ -207,8 +207,34 @@ final class ManagedIcebergCatalogIntentCodecTest {
         var intent = new ManagedIcebergCatalogIntentCodec.Intent("03".repeat(32), "tenant-a", "alice",
                 "lake", "inc", 2, action);
         assertEquals("b9e5318847105b7549808170773f20066b240b622385d358584361662bc4d160",
-                ManagedIcebergCatalogIntentCodec.createStatementSha256(intent));
+                ManagedIcebergCatalogIntentCodec.ddlStatementSha256(intent));
         assertThrows(IllegalArgumentException.class, () ->
                 new ManagedIcebergCatalogIntentCodec.GeneratedColumns("08".repeat(32), List.of(model, model)));
+    }
+
+    @Test
+    void lifecycleIntentsMatchRustAndSeparateOwnerlessOperations() {
+        var admitted = admittedCreate("run", "process", 3);
+        var proof = Optional.of(ManagedIcebergCatalogIntentCodec.ddlPermit(admitted));
+        var uuid = UUID.fromString("07070707-0707-0707-0707-070707070707");
+        var schema = new CreateNamespace("raw", Map.of("owner", "data"), proof);
+        assertEquals("d860d184db598fd6dacdb0f4948cd0c68bde348110a72a98afcb5cec54bf3417", lifecycleHash(schema));
+        assertThrows(IllegalArgumentException.class, () -> lifecycleHash(new CreateNamespace("raw", Map.of())));
+        var rename = new ManagedIcebergCatalogIntentCodec.RenameTable("raw", "events", uuid,
+                7, "s3://bucket/v1", "clean", "clicks", proof);
+        var drop = new ManagedIcebergCatalogIntentCodec.DropTable("raw", "events", uuid,
+                7, "s3://bucket/v1", proof);
+        var direct = new ManagedIcebergCatalogIntentCodec.DropTable("raw", "events", uuid,
+                7, "s3://bucket/v1");
+        assertEquals("5b79fde67ed74d142dded87a985ed615c685d55829c55900b920b0f02b72e49e", lifecycleHash(rename));
+        assertEquals("244bb6bb6475ef89d75eda450a7a284ba7b164db2180103abe5a17562371a2c6", lifecycleHash(drop));
+        assertThrows(IllegalArgumentException.class, () -> lifecycleHash(direct));
+        assertThrows(IllegalArgumentException.class, () -> new ManagedIcebergCatalogIntentCodec.Intent(
+                "08".repeat(32), "tenant-a", "alice", "lake", "inc", 2, rename));
+    }
+
+    private static String lifecycleHash(ManagedIcebergCatalogIntentCodec.Action action) {
+        return ManagedIcebergCatalogIntentCodec.ddlStatementSha256(new ManagedIcebergCatalogIntentCodec.Intent(
+                "03".repeat(32), "tenant-a", "alice", "lake", "inc", 2, action));
     }
 }

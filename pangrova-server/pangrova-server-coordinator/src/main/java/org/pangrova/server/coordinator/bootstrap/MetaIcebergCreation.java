@@ -5,7 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Actor;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec;
-import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.CreatePermit;
+import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.DdlPermit;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.server.coordinator.bootstrap.MetaQueryJournalPublisher.InitialQueryEvent;
@@ -62,7 +62,7 @@ final class MetaIcebergCreation {
             return new GeneratedHead(columns, bytes.receipt().revision(),
                     bytes.receipt().sha256(), publication.snapshot(), publication.sequence());
         });
-        var permit = new CreatePermit(binding.owner(), binding.acceptanceSha256(), access.revision(), head);
+        var permit = new DdlPermit(binding.owner(), binding.acceptanceSha256(), access.revision(), head);
         var action = new CreateTable(schema, table, uuid, root, uri, format, Optional.of(permit));
         if (!issued.compareAndSet(null, action)) throw new SecurityException("Iceberg CREATE was already prepared");
         return action;
@@ -86,7 +86,7 @@ final class MetaIcebergCreation {
         var end = binding.admissionExpiry().isBefore(deadline) ? binding.admissionExpiry() : deadline;
         if (binding.owner().anchor().expiresAt().isBefore(end)) end = binding.owner().anchor().expiresAt();
         workflow.limit(end);
-        CoordinatorMetaSqlSessionAdmission.attestIcebergCreate(context.session().sqlSessionAdmission().orElseThrow(),
+        CoordinatorMetaSqlSessionAdmission.attestIcebergDdl(context.session().sqlSessionAdmission().orElseThrow(),
                 access.runtime().sourceIssuerAuthority(), intent, end, workflow);
         requireOriginal();
         return ByteString.copyFrom(HexFormat.of().parseHex(Sha256Digests.sha256Hex(

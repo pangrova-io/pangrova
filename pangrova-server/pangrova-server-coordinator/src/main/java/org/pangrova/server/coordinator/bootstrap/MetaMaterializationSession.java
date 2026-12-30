@@ -33,7 +33,7 @@ import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.metastore.client.SourceCatalogAclView.ManagedDdl;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Seed;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.CreateTable;
-import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.CreatePermit;
+import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.DdlPermit;
 import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.protocol.catalog.MaterializationTaskContract;
 import org.pangrova.parser.api.enums.IncrementalStrategy;
@@ -247,7 +247,7 @@ final class MetaMaterializationSession {
         var input = source.declaration();
         var draft = MetaIcebergOriginals.decoder().prepareRefresh(input.selection(), input.original(),
                 source.projection(), root);
-        var permit = new CreatePermit(binding.owner(), binding.acceptanceSha256(), scope.authorizationRevision(),
+        var permit = new DdlPermit(binding.owner(), binding.acceptanceSha256(), scope.authorizationRevision(),
                 Optional.empty());
         var prepared = new CreateTable(InternalNamespace.SCHEMA_NAME, table, draft.tableUuid(), root,
                 draft.metadataUri(), 2, Optional.of(permit));

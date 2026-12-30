@@ -530,6 +530,7 @@ mod tests {
     #[test]
     fn native_generation_cannot_be_replaced_through_ordinary_ddl() {
         let rename = |schema: &str, name: &str, new_schema: &str, new_table: &str| RenameTable {
+            permit: None,
             namespace: schema.into(),
             table: name.into(),
             new_namespace: new_schema.into(),

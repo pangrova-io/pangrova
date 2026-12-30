@@ -174,6 +174,7 @@ fn last_revision_can_be_reached_and_dropped_but_never_advanced() {
                     permit: None,
                 },
                 RenameTable {
+                    permit: None,
                     namespace: "raw".into(),
                     table: "events".into(),
                     table_uuid: [7; 16],
@@ -200,6 +201,7 @@ fn last_revision_can_be_reached_and_dropped_but_never_advanced() {
             }
         }
         let drop = DropTable {
+            permit: None,
             namespace: "raw".into(),
             table: "events".into(),
             table_uuid: [7; 16],
@@ -268,6 +270,7 @@ fn missing_wrong_or_stale_reverse_index_cannot_authorize_a_rename() {
     with_db("damaged-index", |db, limits| {
         put(db, limits, namespace(1, vec![]));
         let rename = RenameTable {
+            permit: None,
             namespace: "raw".into(),
             table: "events".into(),
             table_uuid: [7; 16],
@@ -414,6 +417,7 @@ fn materialization_occupies_original_namespace_and_prevents_table_shadowing() {
         ));
         put(db, limits, table(1));
         let rename = RenameTable {
+            permit: None,
             namespace: "raw".into(),
             table: "events".into(),
             table_uuid: [7; 16],
@@ -481,6 +485,7 @@ fn generated_model_index_follows_uuid_and_is_removed_only_with_the_live_binding(
             PlanDecision::Conflict
         ));
         let rename = RenameTable {
+            permit: None,
             namespace: "raw".into(),
             table: "events".into(),
             table_uuid: [7; 16],
@@ -494,6 +499,7 @@ fn generated_model_index_follows_uuid_and_is_removed_only_with_the_live_binding(
         };
         assert!(changes.iter().any(|change|matches!(change,Change::Put(k,raw) if k==&index && SourceCell::decode(raw).unwrap()==(11,SourceCell::ModelReference(Box::new(reverse.clone()))))));
         let drop = DropTable {
+            permit: None,
             namespace: "raw".into(),
             table: "events".into(),
             table_uuid: [7; 16],

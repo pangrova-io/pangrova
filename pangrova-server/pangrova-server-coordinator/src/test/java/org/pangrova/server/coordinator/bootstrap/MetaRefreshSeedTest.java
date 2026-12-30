@@ -159,7 +159,7 @@ class MetaRefreshSeedTest {
     }
 
     private static ManagedIcebergCatalogIntentCodec.CreateTable candidate(DdlOwner owner, UUID physical) {
-        var permit = new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, "21".repeat(32), 1, Optional.empty());
+        var permit = new ManagedIcebergCatalogIntentCodec.DdlPermit(owner, "21".repeat(32), 1, Optional.empty());
         return new ManagedIcebergCatalogIntentCodec.CreateTable("__pangrova_materializations",
                 MaterializationDefinitionClient.candidate(owner.anchor().executionId()), physical,
                 "s3://bucket/root/gen", "s3://bucket/root/gen/metadata/v1.json", 2, Optional.of(permit));

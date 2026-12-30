@@ -131,18 +131,14 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
     }
 
-    static void attestIcebergCreate(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
+    static void attestIcebergDdl(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
             ManagedIcebergCatalogIntentCodec.Intent intent,
             Instant expires, MetaCallDeadline workflow) {
-        if (!(intent.action() instanceof ManagedIcebergCatalogIntentCodec.CreateTable create)
-                || create.permit().isEmpty()) {
-            throw new SecurityException("Missing Iceberg CREATE admission");
-        }
-        var permit = create.permit().orElseThrow();
+        var permit = ManagedIcebergCatalogIntentCodec.ddlPermit(intent);
         if (!initialQueryEvent(selection).acceptanceSha256().equals(permit.acceptanceSha256())) {
-            throw new SecurityException("Iceberg CREATE admission changed");
+            throw new SecurityException("Iceberg DDL admission changed");
         }
-        var statement = ManagedIcebergCatalogIntentCodec.createStatementSha256(intent);
+        var statement = ManagedIcebergCatalogIntentCodec.ddlStatementSha256(intent);
         attestDdl(selection, client, permit.owner(), intent.tenant(), intent.principal(),
                 permit.owner().anchor().executionId(), statement, expires, workflow);
     }

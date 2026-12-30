@@ -116,7 +116,7 @@ final class ManagedIcebergCatalogAuthorityClientTlsTest {
             var owner = new SourceCatalogIntentCodec.DdlOwner(new ExecutionAnchor("original-create",
                     "coordinator", "process", 3, Instant.now().minusSeconds(1), deadline.plusSeconds(10)),
                     intent(client).coordinatorCertificate(), 1);
-            var permit = new ManagedIcebergCatalogIntentCodec.CreatePermit(owner, "04".repeat(32), 5,
+            var permit = new ManagedIcebergCatalogIntentCodec.DdlPermit(owner, "04".repeat(32), 5,
                     java.util.Optional.empty());
             var action = new ManagedIcebergCatalogIntentCodec.CreateTable("raw", "events", TABLE_ID,
                     root, metadata, 2, java.util.Optional.of(permit));

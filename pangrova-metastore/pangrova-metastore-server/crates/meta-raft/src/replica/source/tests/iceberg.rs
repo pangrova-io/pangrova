@@ -644,6 +644,7 @@ async fn actual_managed_iceberg_lists_follow_utf8_name_order() {
         let location = format!("/warehouse/lake/raw/{name}");
         let actions = [
             ManagedIcebergCatalogAction::CreateNamespace {
+                permit: None,
                 namespace: name.into(),
                 properties: vec![],
             },
@@ -858,6 +859,7 @@ async fn actual_managed_iceberg_apply_rechecks_coordinator_before_writing() {
             intent(
                 &f,
                 ManagedIcebergCatalogAction::CreateNamespace {
+                    permit: None,
                     namespace: "raw".into(),
                     properties: vec![],
                 },
@@ -1027,6 +1029,7 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     let outside = intent(
         &f,
         ManagedIcebergCatalogAction::CreateNamespace {
+            permit: None,
             namespace: "private".into(),
             properties: vec![],
         },
@@ -1056,6 +1059,7 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     let create_namespace = intent(
         &f,
         ManagedIcebergCatalogAction::CreateNamespace {
+            permit: None,
             namespace: "raw".into(),
             properties: vec![("owner".into(), "data".into())],
         },
@@ -1113,7 +1117,7 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
         unreachable!()
     };
     *permit = Some(Box::new(
-        meta_protocol::managed::iceberg::IcebergCreatePermit {
+        meta_protocol::managed::iceberg::IcebergDdlPermit {
             generated: None,
             owner: meta_protocol::source::publication::DdlExecutionOwner {
                 execution_id: "unadmitted-query".into(),
@@ -1285,6 +1289,7 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     assert_eq!(loaded.tables[0].head_revision, 2);
 
     let rename = ManagedIcebergCatalogAction::RenameTable {
+        permit: None,
         namespace: "raw".into(),
         table: "events".into(),
         table_uuid: [7; 16],
@@ -1412,6 +1417,7 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     );
 
     let drop_table = ManagedIcebergCatalogAction::DropTable {
+        permit: None,
         namespace: "raw".into(),
         table: "events_v2".into(),
         table_uuid: [7; 16],
@@ -1577,6 +1583,7 @@ async fn actual_managed_iceberg_namespace_table_pointer_cas_and_read_bound() {
     let create_namespace = intent(
         &f,
         ManagedIcebergCatalogAction::CreateNamespace {
+            permit: None,
             namespace: "raw".into(),
             properties: vec![],
         },
@@ -1665,6 +1672,7 @@ async fn actual_managed_iceberg_pointer_replicates_and_survives_restart() {
         intent(
             &f,
             ManagedIcebergCatalogAction::CreateNamespace {
+                permit: None,
                 namespace: "raw".into(),
                 properties: vec![("owner".into(), "data".into())],
             },
@@ -1877,6 +1885,7 @@ async fn actual_managed_iceberg_identity_is_exclusive_across_restart_and_recreat
         )
     };
     let remove = ManagedIcebergCatalogAction::DropTable {
+        permit: None,
         namespace: "raw".into(),
         table: "events".into(),
         table_uuid: [7; 16],
@@ -1887,6 +1896,7 @@ async fn actual_managed_iceberg_identity_is_exclusive_across_restart_and_recreat
         (
             "identity-ns",
             ManagedIcebergCatalogAction::CreateNamespace {
+                permit: None,
                 namespace: "raw".into(),
                 properties: vec![],
             },
@@ -2039,6 +2049,7 @@ async fn actual_managed_iceberg_identity_is_exclusive_across_restart_and_recreat
     let drop_new = intent(
         &f,
         ManagedIcebergCatalogAction::DropTable {
+            permit: None,
             namespace: "raw".into(),
             table: "events".into(),
             table_uuid: [8; 16],
@@ -2173,6 +2184,7 @@ async fn visible_namespaces_pin_acl_and_project_only_selectable_names_after_reop
         let create = intent(
             &f,
             ManagedIcebergCatalogAction::CreateNamespace {
+                permit: None,
                 namespace: name.into(),
                 properties: vec![("owner".into(), "sensitive".into())],
             },

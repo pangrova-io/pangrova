@@ -193,6 +193,7 @@ pub(super) async fn create_bindings(
         .into_iter()
         .rev()
         .map(|name| Action::CreateNamespace {
+            permit: None,
             namespace: name.into(),
             properties: vec![],
         });

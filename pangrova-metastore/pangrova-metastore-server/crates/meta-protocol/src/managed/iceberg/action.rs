@@ -3,7 +3,7 @@ use super::{
     catalog::{append_name, read_name, revision},
     namespace::{append_properties, append_removals, read_properties, read_removals},
     table::{append_location, checked_format, read_location, require_advance, uuid_bytes},
-    IcebergCreatePermit, IcebergWritePermit,
+    IcebergDdlPermit, IcebergWritePermit,
 };
 use crate::storage::{CodecError, Cursor};
 
@@ -12,6 +12,7 @@ use crate::storage::{CodecError, Cursor};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagedIcebergCatalogAction {
     CreateNamespace {
+        permit: Option<Box<IcebergDdlPermit>>,
         namespace: String,
         properties: Vec<(String, String)>,
     },
@@ -32,7 +33,7 @@ pub enum ManagedIcebergCatalogAction {
         location: String,
         metadata_location: String,
         format_version: u8,
-        permit: Option<Box<IcebergCreatePermit>>,
+        permit: Option<Box<IcebergDdlPermit>>,
     },
     CommitTable {
         namespace: String,
@@ -45,6 +46,7 @@ pub enum ManagedIcebergCatalogAction {
         permit: Option<Box<IcebergWritePermit>>,
     },
     RenameTable {
+        permit: Option<Box<IcebergDdlPermit>>,
         namespace: String,
         table: String,
         table_uuid: [u8; 16],
@@ -62,6 +64,7 @@ pub enum ManagedIcebergCatalogAction {
         change: super::ColumnTagChange,
     },
     DropTable {
+        permit: Option<Box<IcebergDdlPermit>>,
         namespace: String,
         table: String,
         table_uuid: [u8; 16],
@@ -104,15 +107,31 @@ impl ManagedIcebergCatalogAction {
             Self::CreateTable {
                 permit: Some(_), ..
             } => 10,
+            Self::RenameTable {
+                permit: Some(_), ..
+            } => 14,
+            Self::DropTable {
+                permit: Some(_), ..
+            } => 15,
+            Self::CreateNamespace {
+                permit: Some(_), ..
+            } => 16,
             _ => self.tag(),
         });
         match self {
             Self::CreateNamespace {
+                permit,
                 namespace,
                 properties: entries,
             } => {
                 append_name(out, namespace)?;
                 append_properties(out, entries)?;
+                if let Some(evidence) = permit {
+                    if evidence.generated.is_some() {
+                        return Err(CodecError::Inconsistent);
+                    }
+                    evidence.append(out)?;
+                }
             }
             Self::AlterNamespace {
                 namespace,
@@ -181,6 +200,7 @@ impl ManagedIcebergCatalogAction {
                 }
             }
             Self::RenameTable {
+                permit,
                 namespace,
                 table,
                 table_uuid,
@@ -199,6 +219,12 @@ impl ManagedIcebergCatalogAction {
                 if new_namespace == namespace && new_table == table {
                     return Err(CodecError::Inconsistent);
                 }
+                if let Some(evidence) = permit {
+                    if evidence.generated.is_some() {
+                        return Err(CodecError::Inconsistent);
+                    }
+                    evidence.append(out)?;
+                }
             }
             Self::ColumnTag {
                 namespace,
@@ -216,6 +242,7 @@ impl ManagedIcebergCatalogAction {
                 change.append(out)?;
             }
             Self::DropTable {
+                permit,
                 namespace,
                 table,
                 table_uuid,
@@ -227,6 +254,12 @@ impl ManagedIcebergCatalogAction {
                 out.extend(uuid_bytes(*table_uuid)?);
                 out.extend(revision(*expected_head_revision)?.to_be_bytes());
                 append_location(out, expected_metadata_location)?;
+                if let Some(evidence) = permit {
+                    if evidence.generated.is_some() {
+                        return Err(CodecError::Inconsistent);
+                    }
+                    evidence.append(out)?;
+                }
             }
         }
         Ok(())
@@ -234,9 +267,14 @@ impl ManagedIcebergCatalogAction {
 
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let action = match r.u8()? {
-            1 => Self::CreateNamespace {
+            tag @ (1 | 16) => Self::CreateNamespace {
                 namespace: read_name(r)?,
                 properties: read_properties(r)?,
+                permit: if tag == 16 {
+                    Some(Box::new(IcebergDdlPermit::read(r, false)?))
+                } else {
+                    None
+                },
             },
             2 => {
                 let namespace = read_name(r)?;
@@ -270,7 +308,7 @@ impl ManagedIcebergCatalogAction {
                     metadata_location,
                     format_version,
                     permit: if tag != 4 {
-                        Some(Box::new(IcebergCreatePermit::read(r, tag == 12)?))
+                        Some(Box::new(IcebergDdlPermit::read(r, tag == 12)?))
                     } else {
                         None
                     },
@@ -300,7 +338,7 @@ impl ManagedIcebergCatalogAction {
                     },
                 }
             }
-            6 => Self::RenameTable {
+            tag @ (6 | 14) => Self::RenameTable {
                 namespace: read_name(r)?,
                 table: read_name(r)?,
                 table_uuid: r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,
@@ -308,6 +346,11 @@ impl ManagedIcebergCatalogAction {
                 expected_metadata_location: read_location(r)?,
                 new_namespace: read_name(r)?,
                 new_table: read_name(r)?,
+                permit: if tag == 14 {
+                    Some(Box::new(IcebergDdlPermit::read(r, false)?))
+                } else {
+                    None
+                },
             },
             9 => Self::ColumnTag {
                 namespace: read_name(r)?,
@@ -317,12 +360,17 @@ impl ManagedIcebergCatalogAction {
                 expected_metadata_location: read_location(r)?,
                 change: super::ColumnTagChange::read(r)?,
             },
-            7 => Self::DropTable {
+            tag @ (7 | 15) => Self::DropTable {
                 namespace: read_name(r)?,
                 table: read_name(r)?,
                 table_uuid: r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,
                 expected_head_revision: r.u64()?,
                 expected_metadata_location: read_location(r)?,
+                permit: if tag == 15 {
+                    Some(Box::new(IcebergDdlPermit::read(r, false)?))
+                } else {
+                    None
+                },
             },
             _ => return Err(CodecError::Kind),
         };

@@ -50,8 +50,14 @@ public final class ManagedIcebergCatalogIntentCodec {
         String namespace();
     }
 
-    public record CreateNamespace(String namespace, Map<String, String> properties) implements Action {
+    public record CreateNamespace(String namespace, Map<String, String> properties,
+            Optional<DdlPermit> permit) implements Action {
+        public CreateNamespace(String namespace, Map<String, String> properties) {
+            this(namespace, properties, Optional.empty());
+        }
+
         public CreateNamespace {
+            if (permit.flatMap(DdlPermit::generated).isPresent()) throw invalid("Unexpected generated head");
             identifier(namespace, "namespace");
             if (properties.size() > MAX_PROPERTIES) throw invalid("property count");
             properties = Map.copyOf(properties);
@@ -151,19 +157,26 @@ public final class ManagedIcebergCatalogIntentCodec {
     }
 
     /** Original foreground owner and the exact accepted SQL event. */
-    public record CreatePermit(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256,
+    public record DdlPermit(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256,
                                long authorizationRevision, Optional<GeneratedHead> generated) {
-        public CreatePermit {
+        public DdlPermit {
             Objects.requireNonNull(generated);
             Objects.requireNonNull(owner);
             SourceCatalogIntentCodec.digestBytes(acceptanceSha256);
-            if (authorizationRevision <= 0) throw invalid("CREATE authorization revision");
+            if (authorizationRevision <= 0) throw invalid("DDL authorization revision");
+        }
+
+        private void write(DataOutputStream out) throws IOException {
+            SourceCatalogIntentCodec.writeOwner(out, owner);
+            out.write(SourceCatalogIntentCodec.digestBytes(acceptanceSha256));
+            out.writeLong(authorizationRevision);
+            if (generated.isPresent()) generated.orElseThrow().write(out);
         }
     }
 
     public record CreateTable(String namespace, String table, UUID tableUuid, String location,
                               String metadataLocation, int formatVersion,
-                              Optional<CreatePermit> permit) implements Action {
+                              Optional<DdlPermit> permit) implements Action {
         public CreateTable {
             Objects.requireNonNull(permit);
             identifier(namespace, "namespace");
@@ -171,7 +184,7 @@ public final class ManagedIcebergCatalogIntentCodec {
             nonZero(tableUuid);
             checkLocation(location, "location");
             checkLocation(metadataLocation, "metadata location");
-            permit.flatMap(CreatePermit::generated).ifPresent(head -> {
+            permit.flatMap(DdlPermit::generated).ifPresent(head -> {
                 if (head.snapshot().isPresent() || formatVersion != 2) throw invalid("generated initial head");
                 StorageObjectScope.object("s3", location + "/metadata", metadataLocation);
                 head.requireLocation(metadataLocation);
@@ -254,8 +267,16 @@ public final class ManagedIcebergCatalogIntentCodec {
 
     public record RenameTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
                               String expectedMetadataLocation, String newNamespace,
-                              String newTable) implements Action {
+                              String newTable, Optional<DdlPermit> permit) implements Action {
+        public RenameTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
+                            String expectedMetadataLocation, String newNamespace,
+                            String newTable) {
+            this(namespace, table, tableUuid, expectedHeadRevision, expectedMetadataLocation,
+                    newNamespace, newTable, Optional.empty());
+        }
+
         public RenameTable {
+            if (permit.flatMap(DdlPermit::generated).isPresent()) throw invalid("Unexpected generated head");
             identifier(namespace, "namespace");
             identifier(table, "table");
             nonZero(tableUuid);
@@ -271,8 +292,14 @@ public final class ManagedIcebergCatalogIntentCodec {
     }
 
     public record DropTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
-                            String expectedMetadataLocation) implements Action {
+                            String expectedMetadataLocation, Optional<DdlPermit> permit) implements Action {
+        public DropTable(String namespace, String table, UUID tableUuid, long expectedHeadRevision,
+                          String expectedMetadataLocation) {
+            this(namespace, table, tableUuid, expectedHeadRevision, expectedMetadataLocation, Optional.empty());
+        }
+
         public DropTable {
+            if (permit.flatMap(DdlPermit::generated).isPresent()) throw invalid("Unexpected generated head");
             identifier(namespace, "namespace");
             identifier(table, "table");
             nonZero(tableUuid);
@@ -311,9 +338,9 @@ public final class ManagedIcebergCatalogIntentCodec {
             identifier(catalogIncarnation, "catalog incarnation");
             if (catalogRevision <= 0) throw invalid("catalog revision");
             Objects.requireNonNull(action, "action");
-            if (action instanceof CreateTable create && create.permit().isPresent()
-                    && !coordinatorCertificate.equals(create.permit().orElseThrow().owner().coordinatorCertificate())) {
-                throw invalid("CREATE owner belongs to another issuer");
+            if (proof(action).filter(p -> !coordinatorCertificate.equals(p.owner().coordinatorCertificate()))
+                    .isPresent()) {
+                throw invalid("DDL owner belongs to another issuer");
             }
             requireCommitTarget(action, coordinatorCertificate, tenant, principal,
                     catalog, catalogIncarnation, catalogRevision);
@@ -337,12 +364,24 @@ public final class ManagedIcebergCatalogIntentCodec {
         }
     }
 
-    /** Sign exactly what the authority will apply, including the final SDK metadata pointer. */
-    public static String createStatementSha256(Intent intent) {
-        if (!(intent.action() instanceof CreateTable create) || create.permit().isEmpty()) {
-            throw invalid("Missing CREATE statement");
-        }
-        byte[] domain = "PANGROVA-META-ORIGINAL-ICEBERG-CREATE-DDL-V17\0".getBytes(StandardCharsets.US_ASCII);
+    private static Optional<DdlPermit> proof(Action action) {
+        if (action instanceof CreateNamespace schema) return schema.permit();
+        if (action instanceof CreateTable create) return create.permit();
+        if (action instanceof RenameTable rename) return rename.permit();
+        if (action instanceof DropTable drop) return drop.permit();
+        return Optional.empty();
+    }
+
+    public static DdlPermit ddlPermit(Intent intent) {
+        return proof(intent.action()).orElseThrow(() -> invalid("Missing DDL statement"));
+    }
+
+    /** Bind the actual SDK pointer or the exact source head and destination to the accepted query. */
+    public static String ddlStatementSha256(Intent intent) {
+        ddlPermit(intent);
+        byte[] domain = (intent.action() instanceof CreateTable
+                ? "PANGROVA-META-ORIGINAL-ICEBERG-CREATE-DDL-V17\0"
+                : "PANGROVA-META-ORIGINAL-ICEBERG-LIFECYCLE-DDL-V17\0").getBytes(StandardCharsets.US_ASCII);
         byte[] body = SourceCatalogIntentCodec.encode(out -> write(out, intent));
         return java.util.HexFormat.of().formatHex(SourceCatalogIntentCodec.hash(domain, body));
     }
@@ -402,6 +441,12 @@ public final class ManagedIcebergCatalogIntentCodec {
     private static void writeAction(DataOutputStream out, Action action) throws IOException {
         if (action instanceof CreateTable create && create.permit().isPresent()) {
             out.writeByte(create.permit().orElseThrow().generated().isPresent() ? GENERATED_CREATE : 10);
+        } else if (action instanceof CreateNamespace schema && schema.permit().isPresent()) {
+            out.writeByte(16);
+        } else if (action instanceof RenameTable rename && rename.permit().isPresent()) {
+            out.writeByte(14);
+        } else if (action instanceof DropTable drop && drop.permit().isPresent()) {
+            out.writeByte(15);
         } else if (action instanceof CommitTable commit && commit.stream().isPresent()) {
             out.writeByte(CDC_PUBLICATION);
         } else if (action instanceof CommitTable commit && commit.generated().isPresent()) {
@@ -410,6 +455,8 @@ public final class ManagedIcebergCatalogIntentCodec {
             out.writeByte(action instanceof CommitTable c && c.permit().isPresent() ? 8 : action.tag());
         }
         writeBody(out, action);
+        var evidence = proof(action);
+        if (evidence.isPresent()) evidence.orElseThrow().write(out);
     }
 
     private static void writeBody(DataOutputStream out, Action action) throws IOException {
@@ -436,13 +483,6 @@ public final class ManagedIcebergCatalogIntentCodec {
             writeLocation(out, a.location());
             writeLocation(out, a.metadataLocation());
             out.writeByte(a.formatVersion());
-            if (a.permit().isPresent()) {
-                var evidence = a.permit().orElseThrow();
-                SourceCatalogIntentCodec.writeOwner(out, evidence.owner());
-                out.write(SourceCatalogIntentCodec.digestBytes(evidence.acceptanceSha256()));
-                out.writeLong(evidence.authorizationRevision());
-                if (evidence.generated().isPresent()) evidence.generated().orElseThrow().write(out);
-            }
         } else if (action instanceof CommitTable a) {
             writeCommit(out, a);
         } else if (action instanceof RenameTable a) {

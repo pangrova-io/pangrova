@@ -3,7 +3,7 @@
 use super::{ddl::*, *};
 use meta_protocol::{
     managed::iceberg::{
-        table_key, table_root_key, table_uuid_key, IcebergCreatePermit,
+        table_key, table_root_key, table_uuid_key, IcebergDdlPermit,
         ManagedIcebergCatalogAction, ManagedIcebergCatalogIntent,
     },
     source::{
@@ -99,6 +99,7 @@ pub(super) async fn exercise(
         catalog_incarnation: catalog.incarnation,
         catalog_revision: catalog.revision,
         action: ManagedIcebergCatalogAction::CreateNamespace {
+            permit: None,
             namespace: "raw".into(),
             properties: vec![],
         },
@@ -156,7 +157,7 @@ pub(super) async fn exercise(
         location: "s3://bucket/root".into(),
         metadata_location: "s3://bucket/root/metadata/a.metadata.json".into(),
         format_version: 2,
-        permit: Some(Box::new(IcebergCreatePermit {
+        permit: Some(Box::new(IcebergDdlPermit {
             generated: declaration.clone(),
             owner: owner.clone(),
             acceptance_sha256: [29; 32],
@@ -172,7 +173,7 @@ pub(super) async fn exercise(
         foreground.route,
         &admission,
         foreground.issuer,
-        intent.create_statement_sha256().unwrap(),
+        intent.ddl_statement_sha256().unwrap(),
     ))
     .await;
     denied(Box::pin(submit(sm, f, &create)).await);

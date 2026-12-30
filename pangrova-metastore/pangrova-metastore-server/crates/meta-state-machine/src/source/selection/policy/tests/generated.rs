@@ -6,7 +6,7 @@ use crate::source::{
 };
 use meta_protocol::{
     managed::iceberg::{
-        GeneratedAppend, GeneratedColumns, IcebergCreatePermit, IcebergSnapshot,
+        GeneratedAppend, GeneratedColumns, IcebergDdlPermit, IcebergSnapshot,
         ManagedIcebergCatalogAction as Action, ManagedIcebergCatalogIntent as Intent,
         ManagedIcebergNamespace, PinnedModelRevision,
     },
@@ -184,7 +184,7 @@ fn one_future_name_is_claimed_once_and_requires_the_original_write_scope() {
             location: current.location.clone(),
             metadata_location: current.metadata_location.clone(),
             format_version: 2,
-            permit: Some(Box::new(IcebergCreatePermit {
+            permit: Some(Box::new(IcebergDdlPermit {
                 generated: current.generated.clone(),
                 owner: DdlExecutionOwner {
                     execution_id: "run".into(),

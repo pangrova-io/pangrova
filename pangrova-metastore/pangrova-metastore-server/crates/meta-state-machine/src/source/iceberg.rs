@@ -180,8 +180,8 @@ pub(super) fn authorize(
     if !clock_floor(selected, now)? {
         return Ok(None);
     }
-    // All mutations require a current non-draining Coordinator. SQL table creation
-    // also requires its original query owner and the signed SDK result below.
+    // All mutations require a current non-draining Coordinator. SQL table DDL
+    // also requires its original query owner and the signed statement below.
     let Some(expires) = selected.coordinator_lease(
         intent.coordinator_certificate_sha256,
         None,
@@ -240,11 +240,7 @@ pub(super) fn authorize(
     if !allowed {
         return Ok(None);
     }
-    if let ManagedIcebergCatalogAction::CreateTable {
-        permit: Some(permit),
-        ..
-    } = &intent.action
-    {
+    if let Some(permit) = intent.ddl_permit() {
         if let Some(generated) = &permit.generated {
             for binding in &generated.models {
                 if !view.covers_model(&binding.name, false) {
@@ -271,7 +267,7 @@ pub(super) fn authorize(
         if subject.query_operation_id != query
             || subject.tenant != intent.tenant
             || subject.principal != intent.principal
-            || intent.create_statement_sha256().ok() != Some(subject.statement_sha256)
+            || intent.ddl_statement_sha256().ok() != Some(subject.statement_sha256)
         {
             return Ok(None);
         }
@@ -304,6 +300,7 @@ pub(super) fn plan(
             tags::plan(selected, intent, revision, change)
         }
         ManagedIcebergCatalogAction::CreateNamespace {
+            permit: _,
             namespace,
             properties,
         } => {
@@ -651,6 +648,7 @@ pub(super) fn plan(
             })
         }
         ManagedIcebergCatalogAction::RenameTable {
+            permit: _,
             namespace,
             table,
             table_uuid,
@@ -737,6 +735,7 @@ pub(super) fn plan(
             Ok(PlanDecision::Applied { changes, outcome })
         }
         ManagedIcebergCatalogAction::DropTable {
+            permit: _,
             namespace,
             table,
             table_uuid,

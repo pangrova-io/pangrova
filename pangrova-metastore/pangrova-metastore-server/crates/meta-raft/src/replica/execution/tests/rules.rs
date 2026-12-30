@@ -305,6 +305,7 @@ pub(super) async fn exercise(
         managed(
             f,
             Action::CreateNamespace {
+                permit: None,
                 namespace: "raw".into(),
                 properties: vec![],
             },
@@ -424,6 +425,7 @@ pub(super) async fn exercise(
         let rename = managed(
             f,
             Action::RenameTable {
+                permit: None,
                 namespace: target.schema.clone(),
                 table: target.table.clone(),
                 table_uuid: target.table_uuid,
@@ -584,6 +586,7 @@ pub(super) async fn exercise(
     let erase = managed(
         f,
         Action::DropTable {
+            permit: None,
             namespace: "raw".into(),
             table: "events".into(),
             table_uuid: [17; 16],

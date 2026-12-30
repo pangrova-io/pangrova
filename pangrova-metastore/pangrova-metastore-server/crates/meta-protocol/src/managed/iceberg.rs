@@ -12,7 +12,7 @@ mod input;
 pub use input::*;
 mod namespace;
 mod permit;
-pub use permit::{GeneratedAppend, IcebergCreatePermit, IcebergWritePermit};
+pub use permit::{GeneratedAppend, IcebergDdlPermit, IcebergWritePermit};
 mod table;
 mod work;
 pub use work::{GeneratedWork, GENERATED_WORK_TAG};
@@ -65,27 +65,34 @@ pub struct ManagedIcebergCatalogIntent {
 }
 
 impl ManagedIcebergCatalogIntent {
-    pub fn create_statement_sha256(&self) -> Result<[u8; 32], CodecError> {
-        use sha2::{Digest, Sha256};
-        if !matches!(
-            &self.action,
-            ManagedIcebergCatalogAction::CreateTable {
-                permit: Some(_),
-                ..
-            }
-        ) {
-            return Err(CodecError::Kind);
+    pub fn ddl_permit(&self) -> Option<&IcebergDdlPermit> {
+        use ManagedIcebergCatalogAction::*;
+        match &self.action {
+            CreateNamespace { permit, .. }
+            | CreateTable { permit, .. }
+            | RenameTable { permit, .. }
+            | DropTable { permit, .. } => permit.as_deref(),
+            _ => None,
         }
-        let mut bytes = b"PANGROVA-META-ORIGINAL-ICEBERG-CREATE-DDL-V17\0".to_vec();
+    }
+
+    pub fn ddl_statement_sha256(&self) -> Result<[u8; 32], CodecError> {
+        use sha2::{Digest, Sha256};
+        self.ddl_permit().ok_or(CodecError::Kind)?;
+        let mut bytes = if matches!(
+            &self.action,
+            ManagedIcebergCatalogAction::CreateTable { .. }
+        ) {
+            b"PANGROVA-META-ORIGINAL-ICEBERG-CREATE-DDL-V17\0".to_vec()
+        } else {
+            b"PANGROVA-META-ORIGINAL-ICEBERG-LIFECYCLE-DDL-V17\0".to_vec()
+        };
         self.append(&mut bytes)?;
         Ok(Sha256::digest(bytes).into())
     }
 
     fn validate_catalog(&self) -> Result<(), CodecError> {
-        if let ManagedIcebergCatalogAction::CreateTable {
-            permit: Some(p), ..
-        } = &self.action
-        {
+        if let Some(p) = self.ddl_permit() {
             if p.owner.coordinator_certificate_sha256 != self.coordinator_certificate_sha256 {
                 return Err(CodecError::Inconsistent);
             }
@@ -219,6 +226,7 @@ impl ManagedIcebergCatalogIntent {
                     && outcome.metadata_location == *expected_metadata_location
             }
             RenameTable {
+                permit: _,
                 table_uuid,
                 namespace,
                 table,
@@ -238,6 +246,7 @@ impl ManagedIcebergCatalogIntent {
                     && !new_table.is_empty()
             }
             DropTable {
+                permit: _,
                 table_uuid,
                 namespace,
                 table,

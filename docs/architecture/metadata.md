@@ -1615,6 +1615,19 @@ requires its signed inventory and the SDK-verified closure. A changed route,
 recreated catalog, another tenant or a replaced registration invalidates the
 selection. Credential material stays in the host's object access configuration.
 
+### Managed Iceberg DDL receipts
+
+For SQL requests, the Coordinator binds namespace creation, table creation,
+rename and drop to the authenticated statement and its original execution
+owner. MetaServer checks the current authorization revision and the accepted
+statement digest when applying the change. A namespace request covers its
+properties. Rename and drop identify the table by UUID, head revision and
+metadata location. Rename also covers the destination namespace and name.
+
+After an uncertain response, resolve the original operation before issuing
+another change. A name alone cannot identify the original table after a drop
+and recreation.
+
 ### Managed Iceberg read declarations
 
 A dedicated Meta QUERY host resolves a named table through the current

@@ -176,16 +176,16 @@ fn hash(r: &mut Cursor<'_>) -> Result<Hash, CodecError> {
     r.take(32)?.try_into().map_err(|_| CodecError::Truncated)
 }
 
-/// Proof for an SQL CREATE, signed over the final SDK pointer as well as the original execution.
+/// Statement owner and acceptance bound to the exact catalog action. Only CREATE carries generated columns.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct IcebergCreatePermit {
+pub struct IcebergDdlPermit {
     pub generated: Option<Box<super::GeneratedColumns>>,
     pub owner: DdlExecutionOwner,
     pub acceptance_sha256: Hash,
     pub authorization_revision: u64,
 }
 
-impl IcebergCreatePermit {
+impl IcebergDdlPermit {
     pub(super) fn append(&self, out: &mut Vec<u8>) -> Result<(), CodecError> {
         self.owner.append(out)?;
         digest(out, self.acceptance_sha256)?;
