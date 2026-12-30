@@ -3,8 +3,8 @@
 //! This is separate from native format membership and from execution authority.
 use super::{CodecError, Cursor, IcebergReadPolicy, MAX_ACL_CELL_BYTES};
 use crate::{
-    managed::format::MAX_NATIVE_METADATA_BYTES,
-    object::{ImmutableObjectRef, ObjectProvider},
+    managed::format::{canonical_root, MAX_NATIVE_METADATA_BYTES},
+    object::ImmutableObjectRef,
 };
 use sha2::{Digest, Sha256};
 
@@ -43,12 +43,18 @@ impl IcebergReadPolicy {
         if self.members.is_empty() {
             return Ok(());
         }
-        let (root, _) = self
-            .metadata
-            .object_key
+        // A roster has no independent provider/bucket. Bind its primary and
+        // every member to the one signed metadata location and immutable scope.
+        let (provider, _, primary) = canonical_root(&self.metadata_location)?;
+        let (root, _) = primary
             .rsplit_once("/metadata/")
             .ok_or(CodecError::Inconsistent)?;
-        if self.metadata.provider != ObjectProvider::S3 || root.is_empty() {
+        if provider != self.metadata.provider
+            || primary != self.metadata.object_key
+            || self.metadata.scope_sha256 == [0; 32]
+            || self.metadata.content_sha256 == [0; 32]
+            || root.is_empty()
+        {
             return Err(CodecError::Inconsistent);
         }
         let mut previous = "";
@@ -120,5 +126,85 @@ impl IcebergReadPolicy {
         self.metadata.append(&mut body, MAX_NATIVE_METADATA_BYTES)?;
         self.append_members(&mut body)?;
         Ok(Sha256::digest(body).into())
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+    use crate::{
+        object::ObjectProvider,
+        source::acl::{AclCell, ReadColumn, TableIdentity},
+    };
+
+    #[test]
+    fn signed_oss_roster_keeps_original_provider_scope_and_table() {
+        let primary = ImmutableObjectRef {
+            provider: ObjectProvider::Oss,
+            scope_sha256: [8; 32],
+            object_key: "db/t/metadata/v2.json".into(),
+            version_id: "v2".into(),
+            size_bytes: 512,
+            content_sha256: [9; 32],
+        };
+        let members = [
+            ("db/t/data/file.parquet", IcebergReadRole::Data),
+            ("db/t/metadata/list.avro", IcebergReadRole::ManifestList),
+            ("db/t/metadata/m.avro", IcebergReadRole::Manifest),
+        ]
+        .into_iter()
+        .map(|(key, role)| IcebergReadMember {
+            role,
+            revision: ImmutableObjectRef {
+                object_key: key.into(),
+                ..primary.clone()
+            },
+        })
+        .collect();
+        let policy = IcebergReadPolicy {
+            table: TableIdentity {
+                tenant: "a".into(),
+                catalog: "cat".into(),
+                schema: "db".into(),
+                table: "t".into(),
+            },
+            catalog_incarnation: "deployment".into(),
+            table_uuid: [1; 16],
+            principal: "reader".into(),
+            authorization_revision: 4,
+            direct_roles: vec!["role".into()],
+            head_revision: 2,
+            metadata_location: "oss://bucket/db/t/metadata/v2.json".into(),
+            snapshot_id: 37,
+            metadata: primary,
+            members,
+            row_filter: None,
+            columns: vec![ReadColumn {
+                field_id: 1,
+                name: "i".into(),
+                readable: true,
+                mask: None,
+            }],
+        };
+        let cell = AclCell::IcebergRead(Box::new(policy.clone()));
+        let wire = cell.encode(1).unwrap();
+        assert_eq!(AclCell::decode(&wire).unwrap(), (1, cell));
+        let commitment = policy.roster_sha256().unwrap();
+        let mut changed = policy.clone();
+        changed.members[0].revision.version_id = "v3".into();
+        assert_ne!(changed.roster_sha256().unwrap(), commitment);
+        for change in [
+            (|p: &mut IcebergReadPolicy| p.members[0].revision.provider = ObjectProvider::S3)
+                as fn(&mut IcebergReadPolicy),
+            |p| p.members[0].revision.scope_sha256 = [4; 32],
+            |p| p.members[0].revision.object_key = "db/t-other/data/file.parquet".into(),
+            |p| p.metadata_location = "s3://bucket/db/t/metadata/v2.json".into(),
+            |p| p.metadata_location = "oss://bucket/db/t/metadata/v1.json".into(),
+        ] {
+            let mut changed = policy.clone();
+            change(&mut changed);
+            assert!(changed.roster_sha256().is_err());
+            assert!(AclCell::IcebergRead(Box::new(changed)).encode(1).is_err());
+        }
     }
 }

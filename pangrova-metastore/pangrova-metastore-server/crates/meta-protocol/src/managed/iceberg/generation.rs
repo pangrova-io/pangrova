@@ -9,7 +9,8 @@ use super::{
 use crate::{
     command::framed,
     index::Hash,
-    object::{ImmutableObjectRef, ObjectProvider},
+    managed::format::canonical_root,
+    object::ImmutableObjectRef,
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
     source::embedding::Model,
     state::generation_prefix,
@@ -58,14 +59,19 @@ impl GeneratedColumns {
         uri: &str,
         version: u8,
     ) -> Result<(), CodecError> {
+        let (table_provider, bucket, prefix) = canonical_root(root)?;
+        let (provider, metadata_bucket, key) = canonical_root(uri)?;
+        self.metadata.validate(MAX_METADATA_BYTES)?;
         if version != 2
-            || self.metadata.provider != ObjectProvider::S3
-            || !uri.starts_with(&format!("{root}/metadata/"))
-            || uri
-                .strip_prefix("s3://")
-                .and_then(|v| v.split_once('/'))
-                .map(|(_, key)| key)
-                != Some(self.metadata.object_key.as_str())
+            || table_provider != provider
+            || provider != self.metadata.provider
+            || bucket != metadata_bucket
+            || key != self.metadata.object_key
+            || key
+                .strip_prefix(prefix)
+                .is_none_or(|suffix| !suffix.starts_with("/metadata/"))
+            || self.metadata.scope_sha256 == [0; 32]
+            || self.metadata.content_sha256 == [0; 32]
         {
             return Err(CodecError::Inconsistent);
         }
@@ -190,5 +196,53 @@ impl ModelReference {
             table_uuid: bytes(r)?,
             declaration: bytes(r)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+    use crate::object::ObjectProvider;
+
+    #[test]
+    fn generated_metadata_binds_original_provider_bucket_root_key_and_version() {
+        for (scheme, provider) in [("s3", ObjectProvider::S3), ("oss", ObjectProvider::Oss)] {
+            let key = "db/table/metadata/v1.metadata.json";
+            let uri = format!("{scheme}://warehouse/{key}");
+            let root = format!("{scheme}://warehouse/db/table");
+            let mut head = GeneratedColumns {
+                metadata: ImmutableObjectRef {
+                    provider,
+                    scope_sha256: [1; 32],
+                    object_key: key.into(),
+                    version_id: "original-version".into(),
+                    size_bytes: 100,
+                    content_sha256: [2; 32],
+                },
+                snapshot: None,
+                declaration: [3; 32],
+                models: Vec::new(),
+            };
+            assert!(head.require_location(&root, &uri, 2).is_ok());
+            for alternate in [
+                uri.replace("warehouse/", "other/"),
+                uri.replace("/table/", "/table2/"),
+                uri.replace("v1.metadata", "v2.metadata"),
+                uri.replace("/metadata/", "/metadata/../"),
+                uri.replace("warehouse/", "actor@warehouse/"),
+            ] {
+                assert!(head.require_location(&root, &alternate, 2).is_err());
+            }
+            assert!(head.require_location(&root, &uri, 1).is_err());
+            head.metadata.provider = if provider == ObjectProvider::S3 {
+                ObjectProvider::Oss
+            } else {
+                ObjectProvider::S3
+            };
+            assert!(head.require_location(&root, &uri, 2).is_err());
+            head.metadata.provider = provider;
+            head.metadata.version_id = "null".into();
+            assert!(head.require_location(&root, &uri, 2).is_err());
+        }
     }
 }
