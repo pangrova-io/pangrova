@@ -200,6 +200,29 @@ public final class OrdinaryPublicationStorage {
                 reservation.exactRevisionScopeSha256(), secrets);
     }
 
+    /** Read only the already selected protected SQL manifest. This does not accept arbitrary object names,
+     * authorize an individual fragment or install a generic provider on the Worker. */
+    public byte[] protectedSqlManifest(CatalogDescriptor catalog,
+            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment, String tenant, String datasetUri,
+            String scope, String membership, ExactReceipt manifest, Runnable current) throws IOException {
+        if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(membership)
+                || !manifest.uri().equals(datasetUri + "/_pangrova/prepared/" + membership + ".manifest")
+                || manifest.revision().sizeBytes() < 1 || manifest.revision().sizeBytes() > (8L << 20)
+                || !scope.equals(manifest.revision().scopeSha256())) {
+            throw new SecurityException("Protected request differs from the original immutable manifest");
+        }
+        current.run();
+        var location = exactManagedLocation(catalog, deployment, tenant, datasetUri, scope, secrets);
+        try (var provider = Objects.requireNonNull(providers.apply(location.profile().type()))) {
+            if (provider.storageType() != manifest.revision().provider()
+                    || provider.storageType() != location.profile().type()) {
+                throw new SecurityException("Protected metadata provider differs from original catalog");
+            }
+            return ExactObjectRangeTransfer.readVerified(provider.accessor(location.profile()), location,
+                    manifest.revision(), manifest.sha256(), 8L << 20, current);
+        }
+    }
+
     /** Resolve an already admitted original exact metadata route for the same provider authority. */
     static ObjectLocation exactManagedLocation(CatalogDescriptor catalog,
             org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment, String tenant, String datasetUri,

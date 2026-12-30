@@ -769,6 +769,7 @@ impl RunningGroup {
         &self,
         route: MetaScopeRoute,
         query: meta_protocol::source::lance::Query,
+        worker: Option<meta_protocol::source::lance::preplan::Worker>,
         certificate: [u8; 32],
         deadline: ReadDeadline,
         clock: Arc<dyn TrustedReadClock>,
@@ -776,7 +777,7 @@ impl RunningGroup {
         authority::CoordinatorMetadataRead<meta_protocol::source::lance::Observation>,
         ReadFailure,
     > {
-        authority::read_lance_declaration(&self.raft, route, query, certificate, deadline, clock)
+        authority::read_lance_declaration(&self.raft, route, query, worker, certificate, deadline, clock)
             .await
     }
 

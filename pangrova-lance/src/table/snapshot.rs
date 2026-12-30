@@ -1800,6 +1800,17 @@ impl PartitionReader {
         Ok(())
     }
 
+    /// Reopen the actual protected source, including the official field IDs; a same-looking Arrow display schema is insufficient.
+    pub(crate) fn require_protected_original_fields(&self, expected:&[(String,i32)], blob:bool)->Result<()>{
+        let m=&self.session.manifest;
+        if m.branch.is_some() || !m.base_paths.is_empty() || m.has_managed_blobs()!=blob
+            || !m.uses_stable_row_ids() || !(1..=256).contains(&expected.len()) || expected.len()!=m.schema.fields.len()
+            || m.schema.fields.iter().any(|f| !expected.iter().any(|(name,id)| *id==f.id && *name==f.name)) {
+            return Err(invalid("Protected task differs from the real Lance stable field/row identity"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_projection(&mut self, columns: &[&str]) -> Result<()> {
         if !self.progress.projection_mutable() || !self.children.is_empty()
             || columns.is_empty() || columns.len() > MAX_FIELDS {

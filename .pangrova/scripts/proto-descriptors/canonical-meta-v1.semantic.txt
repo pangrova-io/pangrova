@@ -2850,6 +2850,7 @@ file {
 file {
   name: "pangrova/protocol/meta/v1/meta_source.proto"
   package: "pangrova.protocol.meta.v1"
+  dependency: "pangrova/protocol/meta/v1/meta_worker.proto"
   dependency: "pangrova/protocol/meta/v1/meta_types.proto"
   dependency: "pangrova/protocol/meta/v1/meta_root.proto"
   dependency: "pangrova/protocol/meta/v1/meta_rpc_common.proto"
@@ -5853,6 +5854,14 @@ file {
     field { name: "query_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "queryId" }
     field { name: "original_acceptance_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalAcceptanceSha256" }
     field { name: "source_version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sourceVersion" }
+    field { name: "worker_preplan" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceProtectedPreplanWorker" json_name: "workerPreplan" }
+  }
+  message_type {
+    name: "LanceProtectedPreplanWorker"
+    field { name: "selected_worker" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessFence" json_name: "selectedWorker" }
+    field { name: "original_policy_pin" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalPolicyPin" }
+    field { name: "unsigned_command_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "unsignedCommandSha256" }
+    field { name: "coordinator_approval" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "coordinatorApproval" }
   }
   message_type {
     name: "LanceDatasetOriginal"

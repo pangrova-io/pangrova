@@ -1,0 +1,109 @@
+package org.pangrova.protocol.catalog;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.FileSplitDetail;
+import org.pangrova.protocol.v2.ScanPartitionDetail;
+import org.pangrova.protocol.v2.TaskRequest;
+import java.nio.ByteBuffer;
+import java.util.HexFormat;
+
+/** A query-scoped planning split, never a Native file partition and never a raw data grant. */
+@Internal
+public final class ProtectedLanceTaskContract {
+    public static final ByteString MARKER=ByteString.copyFrom(new byte[]{(byte)0xff,'L','P','R'});
+    private static final int SIZE=4+1+3*Long.BYTES+3*32;
+    private ProtectedLanceTaskContract() {}
+    public record Pin(int mode,long revision,long version,long headRevision,String policy,String fingerprint,String manifest){
+        public Pin {
+            if(mode!=1 && mode!=2 || revision<=0 || version<=0 || headRevision<=version)throw invalid();
+            for(var h:new String[]{policy,fingerprint,manifest}) {
+                if(!Sha256Digests.isSha256Hex(h) || h.equals("0".repeat(64)))throw invalid();
+            }
+        }
+        public ByteString bytes(){
+            var b=ByteBuffer.allocate(SIZE).putInt(0x4c504e31).put((byte)mode).putLong(revision).putLong(version).putLong(headRevision);
+            for(var h:new String[]{policy,fingerprint,manifest})b.put(HexFormat.of().parseHex(h));return ByteString.copyFrom(b.array());
+        }
+        public static Pin decode(ByteString raw){
+            if(raw.size()!=SIZE)throw invalid();var b=raw.asReadOnlyByteBuffer();if(b.getInt()!=0x4c504e31)throw invalid();
+            return new Pin(Byte.toUnsignedInt(b.get()),b.getLong(),b.getLong(),b.getLong(),sha(b),sha(b),sha(b));
+        }
+    }
+    public static DataSplit split(CatalogExecutionBinding catalog,String source,String physicalId,String uri,ScanPartitionDetail fragment) {
+        var pin=Pin.decode(fragment.getProtectedLanceSqlPin());
+        if (!catalog.getConnectorProvider().equals("lance") || catalog.getCatalogRevision()<=0 || catalog.getCatalogIncarnationId().isEmpty()
+                || !source.startsWith(catalog.getCatalogName()+".") || source.split("\\.",-1).length!=3
+                || !java.util.UUID.fromString(physicalId).toString().equals(physicalId)
+                || !(uri.startsWith("s3://") || pin.mode()==2 && uri.startsWith("oss://")) || !uri.endsWith("/"+physicalId+".lance")
+                || fragment.hasProtectedLanceScalarRead() || fragment.hasAcceptedSnapshot() || fragment.hasExactReadReceipts() || fragment.hasExternalLance()
+                || !fragment.getUnknownFields().asMap().isEmpty() || fragment.getPartitionId()<0 || fragment.getPartitionId()>=0xffff_ffffL
+                || fragment.getPhysicalRows()<0 || fragment.hasVisibleRows() && (fragment.getVisibleRows()<0 || fragment.getVisibleRows()>fragment.getPhysicalRows())
+                || fragment.getManifestSha256().getAlgorithm()!=org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256
+                || !java.util.HexFormat.of().formatHex(fragment.getManifestSha256().getDigest().toByteArray()).equals(pin.manifest())
+                || fragment.getPhysicalSchemaSha256().getAlgorithm()!=org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256
+                || fragment.getPhysicalSchemaSha256().getDigest().size()!=32)throw invalid();
+        var split=DataSplit.newBuilder().setConnectorId("lance").setSourceId(source).setDataObjectId(physicalId)
+                .setCatalog(catalog).setOpaqueLocation(uri).setSourceSnapshot(Long.toString(pin.version()))
+                .setFileDetail(FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_LANCE).setScanPartition(fragment));
+        var digest=Sha256Digests.sha256();
+        digest.update("pangrova.lance.protected-fragment.v1\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        return split.setSplitId(HexFormat.of().formatHex(digest.digest(split.build().toByteArray()))).build();
+    }
+    public static String requireSplitId(DataSplit s) {
+        var expected=split(s.getCatalog(),s.getSourceId(),s.getDataObjectId(),s.getOpaqueLocation(),s.getFileDetail().getScanPartition());
+        if(!expected.equals(s))throw invalid();return s.getSplitId();
+    }
+    public static boolean candidate(TaskRequest task){
+        return task.getSplitsList().stream().anyMatch(s->!s.getFileDetail().getScanPartition().getProtectedLanceSqlPin().isEmpty());
+    }
+    public static java.util.List<DataSplit> requireRoster(TaskRequest task){
+        var all=ManagedReadPlan.requireEnvelope(task,256);var first=all.get(0);var initial=first.getFileDetail().getScanPartition();
+        long previous=-1;
+        for(var s:all){
+            requireSplitId(s);var f=s.getFileDetail().getScanPartition();
+            if(!first.getCatalog().equals(s.getCatalog()) || !first.getSourceId().equals(s.getSourceId()) || !first.getDataObjectId().equals(s.getDataObjectId())
+                    || !first.getOpaqueLocation().equals(s.getOpaqueLocation()) || !initial.getProtectedLanceSqlPin().equals(f.getProtectedLanceSqlPin())
+                    || !initial.getPhysicalSchemaSha256().equals(f.getPhysicalSchemaSha256()) || f.getPartitionId()<=previous)throw invalid();
+            previous=f.getPartitionId();
+        }
+        return all;
+    }
+    public static String rosterDigest(TaskRequest task){
+        var digest=Sha256Digests.sha256();digest.update("pangrova.lance.protected-roster.v1\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        for(var split:requireRoster(task)){
+            var bytes=split.toByteArray();digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array());digest.update(bytes);
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+    public static DataSplit requireShape(TaskRequest task){return requireRoster(task).get(0);}
+    /** Rebind all private PLT1 fields, including the exact original retained plan and split. */
+    public static ByteString require(TaskRequest task,ByteString approval){
+        var split=requireShape(task);var p=Pin.decode(split.getFileDetail().getScanPartition().getProtectedLanceSqlPin());
+        if(!approval.startsWith(MARKER) || approval.size()<6 || approval.size()>3072)throw invalid();
+        var all=approval.asReadOnlyByteBuffer();all.position(4);int n=Short.toUnsignedInt(all.getShort());
+        if(n<1 || n>1800 || n>all.remaining())throw invalid();
+        var raw=approval.substring(6,6+n);var b=raw.asReadOnlyByteBuffer();
+        if(b.remaining()<5 || b.getInt()!=0x504c5431 || Byte.toUnsignedInt(b.get())!=p.mode())throw invalid();
+        String tenant=text(b),catalog=text(b),schema=text(b),table=text(b),id=text(b),uri=text(b),inc=text(b);
+        if(!tenant.equals(task.getSecurity().getTenantId()) || !(catalog+"."+schema+"."+table).equals(split.getSourceId())
+                || !id.equals(split.getDataObjectId()) || !uri.equals(split.getOpaqueLocation()) || !inc.equals(split.getCatalog().getCatalogIncarnationId())
+                || b.remaining()!=5*Long.BYTES+6*32 || b.getLong()<=0 || b.getLong()!=split.getCatalog().getCatalogRevision()
+                || sha(b).equals("0".repeat(64)) || b.getLong()!=p.revision() || b.getLong()!=p.version() || b.getLong()!=p.headRevision()
+                || !sha(b).equals(p.policy()) || !sha(b).equals(p.fingerprint()) || !sha(b).equals(p.manifest())
+                || !sha(b).equals(Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray()))
+                || !sha(b).equals(rosterDigest(task)) || b.hasRemaining())throw invalid();
+        return raw;
+    }
+    private static String text(ByteBuffer b){
+        if(b.remaining()<2)throw invalid();int n=Short.toUnsignedInt(b.getShort());if(n==0 || n>b.remaining())throw invalid();
+        var v=new byte[n];b.get(v);var s=ByteString.copyFrom(v);if(!s.isValidUtf8())throw invalid();return s.toStringUtf8();
+    }
+    private static String sha(ByteBuffer b){if(b.remaining()<32)throw invalid();var h=new byte[32];b.get(h);return HexFormat.of().formatHex(h);}
+    private static IllegalArgumentException invalid(){return new IllegalArgumentException("Different original protected Lance SQL task");}
+}

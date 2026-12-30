@@ -1284,6 +1284,11 @@ bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request,
     std::string_view originalAdmissionDigest, bool paimonOssLogicalRead, bool icebergEqualityRead,
     bool managedOssParquetRead, bool materializationRead) {
+  if (split.file_detail().has_scan_partition() &&
+      (!split.file_detail().scan_partition().protected_lance_sql_pin().empty() ||
+          split.file_detail().scan_partition().has_protected_lance_scalar_read())) {
+    throw std::invalid_argument("Protected Lance SQL requires the separately verified original scalar reader");
+  }
   // Fixed-PK MOR and MOW are logical READs, not retained physical export/compute qualification.
   if ((pangrova::split::hasPaimonExactMembers(split) || pangrova::split::hasPaimonExactDeletionVector(split)
           || pangrova::split::requiresPaimonExactMorReader(split)

@@ -19,6 +19,7 @@ pub mod namespace;
 pub mod retention;
 pub mod reader;
 pub mod protected_task;
+pub mod preplan;
 
 pub const TAG: u8 = 102;
 const MAX_DECLARATION: usize = 48 * 1024;

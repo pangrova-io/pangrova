@@ -372,6 +372,9 @@ final class QueryExecutionBootstrap {
                             new MetaLanceCreation(metaCatalogProjection, config.core().pluginDirectory(),
                                     requireWorkerManager()::getActiveWorkers,
                                     () -> new NativeDatasetControlClient(config.internalAuthSecret()))));
+            authority.protectedLance().ifPresent(role -> role.bindManifestControl(
+                    new org.pangrova.coordinator.metadata.OrdinaryPublicationStorage(metaSecrets),
+                    () -> new NativeDatasetControlClient(config.internalAuthSecret())));
             var lifecycle = new MetaTableLifecycle(authority, metaCatalogProjection);
             tasks.put(org.pangrova.parser.api.ast.statement.CreateSchemaStatement.class, lifecycle);
             tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.RenameTable.class, lifecycle);

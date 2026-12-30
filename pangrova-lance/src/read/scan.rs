@@ -45,6 +45,9 @@ fn require_checksum(value: Option<&CanonicalChecksum>, expected: &[u8]) -> Resul
 pub(crate) async fn enumerate(storage: &StorageContext, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let request =
         Request::decode(bytes).map_err(|_| "Malformed canonical dataset partition request")?;
+    if request.protected_manifest_input.is_some() {
+        return Err("Protected manifest observation cannot borrow a storage authority".into());
+    }
     if request.original_oss_blob_owner.is_some() || request.original_oss_selected_owner.is_some() {
         return Err("Original OSS held-media metadata requires its separate joined owner".into());
     }
@@ -135,7 +138,7 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
         .filter(|bytes| *bytes >= reference.size_bytes)
         .ok_or("Joined retained manifest read did not account for its complete original bytes")?;
     let manifest = Some(checksum(&page.manifest_sha256));
-    let partitions = page.partitions.into_iter().map(|entry| Partition {
+    let partitions = page.partitions.into_iter().map(|entry| Partition { protected_lance_scalar_read: None, protected_lance_sql_pin: Vec::new(),
         partition_id: entry.partition_id, physical_rows: entry.physical_rows,
         manifest_sha256: manifest.clone(), physical_schema_sha256: reference.physical_schema_sha256.clone(),
         accepted_snapshot: Some(reference.clone()), exact_read_receipts: None, external_lance: None,
@@ -227,7 +230,7 @@ async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Ve
     let partitions: Result<Vec<_>, String> = selected
         .iter()
         .map(|fragment| {
-            Ok(Partition {
+            Ok(Partition { protected_lance_scalar_read: None, protected_lance_sql_pin: Vec::new(),
                 partition_id: fragment.id,
                 physical_rows: fragment
                     .physical_rows

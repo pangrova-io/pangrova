@@ -32,6 +32,7 @@ public final class SubmitTaskRequest {
     /** A reserved prefix outside the length range of a framed table-free tenant. */
     public static final ByteString PAIMON_READ_PREFIX =
             ByteString.copyFrom(new byte[] {(byte) 0xff, 'P', 'R', 'D'});
+    public static final ByteString PROTECTED_LANCE_READ_PREFIX=org.pangrova.protocol.catalog.ProtectedLanceTaskContract.MARKER;
     public static final ByteString EXTERNAL_LANCE_READ_PREFIX =
             ByteString.copyFrom(new byte[] {(byte) 0xff, 'L', 'X', 'R'});
     public static final ByteString PROJECTION_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'P', 'R'});
@@ -78,6 +79,9 @@ public final class SubmitTaskRequest {
             CopySourceReadHttp.RedeemRequest copySourceRead, ByteString approval) {
         this.taskApproval = approval;
         this.taskRequest = Objects.requireNonNull(taskRequest, "taskRequest must not be null");
+        if (taskRequest.getSplitsList().stream().anyMatch(s -> s.getFileDetail().getScanPartition().hasProtectedLanceScalarRead())) {
+            throw new SecurityException("Protected Lance physical sources are private to the selected Worker");
+        }
         if (taskRequest.getSerializedSize() == 0) {
             throw new IllegalArgumentException("Canonical TaskRequest must not be empty");
         }
@@ -101,7 +105,7 @@ public final class SubmitTaskRequest {
             throw new IllegalArgumentException("Unexpected fields in task submission");
         }
         var approval = envelope.getTableFreeApproval();
-        if (approval.startsWith(LANCE_ORDINARY_PREFIX) || approval.startsWith(REMOTE_SHUFFLE_PREFIX)
+        if (approval.startsWith(PROTECTED_LANCE_READ_PREFIX) || approval.startsWith(LANCE_ORDINARY_PREFIX) || approval.startsWith(REMOTE_SHUFFLE_PREFIX)
                 || approval.startsWith(ICEBERG_CDC_PREFIX)
                 || org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval) || approval.startsWith(MATERIALIZATION_READER_PREFIX)
                 || approval.startsWith(REALTIME_EVENT_PREFIX)
@@ -129,6 +133,9 @@ public final class SubmitTaskRequest {
         approval = exclusive(approval, envelope.getRealtimeEventApproval(), REALTIME_EVENT_PREFIX);
         approval = exclusive(approval, envelope.getPaimonReadApproval(), PAIMON_READ_PREFIX);
         approval = exclusive(approval, envelope.getPaimonWriteApproval(), PAIMON_WRITE_PREFIX);
+        approval = exclusive(approval, envelope.getProtectedLanceReadApproval(), PROTECTED_LANCE_READ_PREFIX);
+        if(envelope.hasTask() && org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(envelope.getTask())
+                && !approval.startsWith(PROTECTED_LANCE_READ_PREFIX))throw new IllegalArgumentException("Original protected SQL approval is required");
         approval = exclusive(approval, envelope.getExternalLanceReadApproval(), EXTERNAL_LANCE_READ_PREFIX);
         approval = exclusive(approval, envelope.getEmbeddingApproval(), EMBEDDING_PREFIX);
         if (!approval.isEmpty()) {
@@ -210,6 +217,11 @@ public final class SubmitTaskRequest {
     }
 
     private static void requireApprovalPurpose(TaskRequest task, ByteString approval) {
+        if(approval.startsWith(PROTECTED_LANCE_READ_PREFIX)!=org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(task))
+            throw new IllegalArgumentException("Protected Lance purpose mismatch");
+        if(approval.startsWith(PROTECTED_LANCE_READ_PREFIX)){
+            org.pangrova.protocol.catalog.ProtectedLanceTaskContract.require(task,approval);return;
+        }
         if (approval.startsWith(MATERIALIZATION_READER_PREFIX)
                 != org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(task)) {
             throw new IllegalArgumentException("Private published generation requires its original reader pin");
@@ -272,6 +284,8 @@ public final class SubmitTaskRequest {
             requireApprovalPurpose(taskRequest, approval);
             if (approval.startsWith(ICEBERG_WRITE_PREFIX)) {
                 envelope.setIcebergWriteApproval(approval);
+            } else if (approval.startsWith(PROTECTED_LANCE_READ_PREFIX)) {
+                envelope.setProtectedLanceReadApproval(approval);
             } else if (approval.startsWith(MATERIALIZATION_READER_PREFIX)) {
                 envelope.setMaterializationReaderApproval(approval);
             } else if (org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval)) {

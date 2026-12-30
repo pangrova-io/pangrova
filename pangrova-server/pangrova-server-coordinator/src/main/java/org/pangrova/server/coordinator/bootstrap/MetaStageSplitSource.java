@@ -176,6 +176,21 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 return admitted.state().selection();
             });
             var manual = MetaQualityRead.current(state, states);
+            var protectedLance=catalogs.protectedLance().filter(role->role.owns(selected));
+            if(protectedLance.isPresent()) {
+                String key=PlanningSnapshotSelectors.tableKey(selected.name().catalog(),selected.name().schema(),selected.name().table());
+                if(manual.isPresent() || !session.sourceSnapshots().isEmpty() && !session.sourceSnapshots().equals(Map.of(key,selected.snapshot())))
+                    throw new SecurityException("Protected SQL source differs from the original session selection");
+                var access=catalogs.read(selected.tenant(),selected.principal());
+                var candidates=protectedLance.orElseThrow().splits(access,selected);
+                // Weight is a scheduling estimate, not a fabricated physical partition/row count.
+                return new SelectedSplit(candidates.stream().map(f->new QuerySplit(f,List.of())).toList(),raw->{
+                    if(states.apply(session.queryId())!=state || owner.isClosed() || raw.length==0)
+                        throw new SecurityException("Protected Lance plan lost the original query");
+                    state.bindSelectedReadPlan(owner,new MetaProtectedLanceEvidence(catalogs,selected,candidates,
+                            Sha256Digests.sha256Hex(raw),revision));
+                });
+            }
             var counted = requireSelection(session.sourceSnapshots(), selected.name(), selected.snapshot(),
                     manual.map(plan -> plan.request()));
             if (selected.queryPin().orElse(null) instanceof MetaMaterializationNativeRead.Context context) {

@@ -76,6 +76,7 @@ public final class WorkerExecutionAuthorityClient {
         private final MetaCallDeadline originalProof;
         private final IcebergWriteTaskContract.Head writeHead;
         private final MaterializationReaderEvidence materializationReader;
+        private final ByteString protectedLance;
         private final ByteString materializationEmptyDeclaration;
         private final ByteString materializationNativeInput;
 
@@ -86,7 +87,8 @@ public final class WorkerExecutionAuthorityClient {
                 Instant expiresAt,
                 MetaCallDeadline originalProof,
                 IcebergWriteTaskContract.Head writeHead, MaterializationReaderEvidence materializationReader, ByteString originalFramePolicy,
-                ByteString materializationEmptyDeclaration,ByteString materializationNativeInput) {
+                ByteString materializationEmptyDeclaration,ByteString materializationNativeInput,ByteString protectedLance) {
+            this.protectedLance=protectedLance;
             this.originalFramePolicy=originalFramePolicy;
             this.sourceRoute = sourceRoute;
             this.executionRoute = executionRoute;
@@ -101,6 +103,10 @@ public final class WorkerExecutionAuthorityClient {
 
         public java.util.Optional<IcebergWriteTaskContract.Head> writeHead() {
             return java.util.Optional.ofNullable(writeHead);
+        }
+
+        public java.util.Optional<ByteString> protectedLanceInput(){
+            return protectedLance.isEmpty()?java.util.Optional.empty():java.util.Optional.of(protectedLance);
         }
 
         public java.util.Optional<MaterializationReaderEvidence> materializationReader() {
@@ -170,6 +176,7 @@ public final class WorkerExecutionAuthorityClient {
             throw denied();
         }
         approval = MetaWireCodec.snapshot(approval);
+        boolean protectedLance = approval.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX);
         boolean external = approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX);
         boolean iceberg = SubmitTaskRequest.isIcebergRead(approval);
         boolean write = approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX);
@@ -189,7 +196,7 @@ public final class WorkerExecutionAuthorityClient {
         boolean quality = approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX);
         boolean reader = approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX);
         boolean literal = !(paimonRead || iceberg || quality || write || paimon || external || embedding
-                || refresh || reader || event || ordinary || remote || cdc);
+                || refresh || reader || protectedLance || event || ordinary || remote || cdc);
         var approvalDigest = approval.isEmpty() ? ByteString.EMPTY
                 : ByteString.copyFrom(Sha256Digests.sha256().digest(approval.toByteArray()));
         if (!localLease.hasFence() || !localLease.hasRegistrationRevision()
@@ -243,6 +250,7 @@ public final class WorkerExecutionAuthorityClient {
                         .setAdmissionSealSha256(sealSha)
                         .setTableFreeApproval(literal ? approval : ByteString.EMPTY)
                         .setExternalLanceReadApproval(external ? approval : ByteString.EMPTY)
+                        .setProtectedLanceReadApproval(protectedLance ? approval : ByteString.EMPTY)
                         .setIcebergReadApproval(iceberg ? approval : ByteString.EMPTY)
                         .setMaterializationApproval(refresh ? approval : ByteString.EMPTY)
                         .setMaterializationReaderApproval(reader ? approval : ByteString.EMPTY)
@@ -263,7 +271,7 @@ public final class WorkerExecutionAuthorityClient {
         var response =
                 ClientCalls.blockingUnaryCall(
                         channel,
-                        reader || empty || nativeInput ? READ_MRD : READ,
+                        reader || empty || nativeInput || protectedLance ? READ_MRD : READ,
                         CallOptions.DEFAULT.withDeadlineAfter(
                                 workflow.remainingNanos(), TimeUnit.NANOSECONDS),
                         original);
@@ -311,6 +319,7 @@ public final class WorkerExecutionAuthorityClient {
                 || !v.getAdmissionSealSha256().equals(sealSha)
                 || !v.getTableFreeApprovalSha256().equals(
                         literal ? approvalDigest : ByteString.EMPTY)
+                || !v.getProtectedLanceReadApprovalSha256().equals(protectedLance ? approvalDigest : ByteString.EMPTY)
                 || !v.getExternalLanceReadApprovalSha256().equals(external ? approvalDigest : ByteString.EMPTY)
                 || !v.getEmbeddingApprovalSha256().equals(embedding ? approvalDigest : ByteString.EMPTY)
                 || !v.getQualityReadApprovalSha256().equals(quality ? approvalDigest : ByteString.EMPTY)
@@ -354,6 +363,8 @@ public final class WorkerExecutionAuthorityClient {
                 throw denied();
             }
         }
+        var protectedInput=v.getProtectedLanceInput();
+        if(protectedLance!=!protectedInput.isEmpty() || protectedInput.size()>96*1024)throw denied();
         var membership = v.getMaterializationReaderOriginalMembership();
         var generation = v.getMaterializationReaderGeneration();
         if (reader && (membership.isEmpty() || generation.isEmpty())
@@ -367,7 +378,7 @@ public final class WorkerExecutionAuthorityClient {
         var nativeEvidence=v.getMaterializationNativeInput();
         if(nativeInput!=!nativeEvidence.isEmpty()||nativeEvidence.size()>64*1024)throw denied();
         return new SelectedTask(source, execution, attempt.getControlEpoch(), expiry, workflow, head,
-                materializationReader, policy,emptyDeclaration,nativeEvidence);
+                materializationReader, policy,emptyDeclaration,nativeEvidence,protectedInput);
     }
 
     private MetaRoute selected(ReadRoute actual, ByteString scope) {

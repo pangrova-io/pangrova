@@ -4,6 +4,7 @@ package pangrova.protocol.meta.v1;
 option java_package = "org.pangrova.protocol.meta.v1";
 option java_multiple_files = true;
 
+import "pangrova/protocol/meta/v1/meta_worker.proto";
 import "pangrova/protocol/meta/v1/meta_types.proto";
 import "pangrova/protocol/meta/v1/meta_root.proto";
 import "pangrova/protocol/meta/v1/meta_rpc_common.proto";
@@ -3059,6 +3060,13 @@ message LanceProtectedSelection {
   string query_id = 1;
   bytes original_acceptance_sha256 = 2;
   uint64 source_version = 3;
+  LanceProtectedPreplanWorker worker_preplan = 4; // Exact selected enrolled metadata-only Worker.
+}
+message LanceProtectedPreplanWorker {
+  WorkerProcessFence selected_worker = 1;
+  bytes original_policy_pin = 2;
+  bytes unsigned_command_sha256 = 3;
+  bytes coordinator_approval = 4;
 }
 message LanceDatasetOriginal {
   string dataset_catalog = 1;

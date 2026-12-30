@@ -72,6 +72,16 @@ public final class WorkerMetaSession implements AutoCloseable {
         return membership.sampleLease();
     }
 
+    /** The existing Worker mTLS session, not a coordinator or component-wide reader. */
+    public java.util.Map<String,Integer> verifyProtectedManifest(org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
+        var before=membership.currentReadyLease().getFence();
+        var deadline=Instant.ofEpochMilli(request.getDeadlineEpochMs());
+        var cut=org.pangrova.metastore.client.MetaCallDeadline.start(deadline,Duration.ofSeconds(5));
+        var fields=org.pangrova.metastore.client.LanceProtectedPreplan.verify(deployment.client(),deployment.route(),before,request,cut);
+        if(!before.equals(membership.currentReadyLease().getFence()))throw new SecurityException("Protected manifest Worker changed");
+        return fields;
+    }
+
     /** Return the current Ready lease or reject admission. */
     public WorkerLease currentReadyLease() {
         return membership.currentReadyLease();
@@ -82,30 +92,31 @@ public final class WorkerMetaSession implements AutoCloseable {
         return membership.reportSoftTelemetry(expected, sample);
     }
 
-    /** An exact metadata head accompanies only the independently authorized write task. */
+    /** Only the evidence belonging to the verified task purpose crosses into the execution runtime.
+     * Routes, the client and the mutable workflow budget stay in the membership service. */
     public static final class TaskSelection {
-        private final long originalControlEpoch;
-        private final Instant expiresAt;
+        private final WorkerExecutionAuthorityClient.SelectedTask selected;
 
-        private final java.util.Optional<Head> writeHead;
-
-        private TaskSelection(long originalControlEpoch, Instant expiresAt, java.util.Optional<Head> writeHead) {
-            this.writeHead = writeHead;
-            this.originalControlEpoch = originalControlEpoch;
-            this.expiresAt = expiresAt;
+        private TaskSelection(WorkerExecutionAuthorityClient.SelectedTask selected) {
+            this.selected = Objects.requireNonNull(selected);
         }
 
-        public long originalControlEpoch() { return originalControlEpoch; }
-
-        public Instant expiresAt() { return expiresAt; }
-
-        public java.util.Optional<Head> writeHead() { return writeHead; }
+        public long originalControlEpoch() { return selected.originalControlEpoch(); }
+        public Instant expiresAt() { return selected.expiresAt(); }
+        public Optional<Head> writeHead() { return selected.writeHead(); }
+        public Optional<WorkerExecutionAuthorityClient.MaterializationReaderEvidence> materializationReader() {
+            return selected.materializationReader();
+        }
+        public Optional<ByteString> materializationEmptyDeclaration() {
+            return selected.materializationEmptyDeclaration();
+        }
+        public Optional<ByteString> materializationNativeInput() { return selected.materializationNativeInput(); }
+        public Optional<ByteString> protectedLanceInput() { return selected.protectedLanceInput(); }
     }
 
     /** Require the same Ready membership around the exact original task selection. */
     public TaskSelection readSelection(TaskAdmissionSealRequest seal, ByteString approval) {
-        var selected = membership.readSelection(executionAuthority, seal, approval);
-        return new TaskSelection(selected.originalControlEpoch(), selected.expiresAt(), selected.writeHead());
+        return new TaskSelection(membership.readSelection(executionAuthority, seal, approval));
     }
 
     public WorkerExecutionAuthorityClient.SelectedTask selectOriginalTerminal(TaskAdmissionSealRequest seal) {

@@ -1899,7 +1899,7 @@ async fn extent_manifest_observation(source:&impl BlobReadSource,request:&LanceB
         mode.stable_row_id.map(|row|(row,mode.max_fragments as usize)),mode.has_cursor.then_some(mode.after_partition_id),
         mode.page_size as usize,8*1024*1024).await.map_err(|e|e.to_string())?;
     let observed=Some(Checksum{algorithm:Algorithm::Sha256 as i32,digest:page.manifest_sha256.to_vec()});
-    let partitions=page.partitions.into_iter().map(|entry|ScanPartitionDetail{
+    let partitions=page.partitions.into_iter().map(|entry|ScanPartitionDetail{ protected_lance_scalar_read: None, protected_lance_sql_pin: Vec::new(),
         partition_id:entry.partition_id,physical_rows:entry.physical_rows,manifest_sha256:observed.clone(),
         physical_schema_sha256:accepted.physical_schema_sha256.clone(),accepted_snapshot:Some(accepted.clone()),
         exact_read_receipts:None,external_lance:None,visible_rows:entry.visible_rows,
@@ -2310,7 +2310,7 @@ unsafe fn scan_original_oss_manifest_from_joined(
                     ).await.map_err(|error| error.to_string())?, None)
                 };
                 let observed = Some(Checksum { algorithm: Algorithm::Sha256 as i32, digest: page.manifest_sha256.to_vec() });
-                let partitions = page.partitions.into_iter().map(|entry| ScanPartitionDetail {
+                let partitions = page.partitions.into_iter().map(|entry| ScanPartitionDetail { protected_lance_scalar_read: None, protected_lance_sql_pin: Vec::new(),
                     partition_id: entry.partition_id, physical_rows: entry.physical_rows,
                     manifest_sha256: observed.clone(), physical_schema_sha256: accepted.physical_schema_sha256.clone(),
                     accepted_snapshot: Some(accepted.clone()), exact_read_receipts: None, external_lance: None, visible_rows: entry.visible_rows,

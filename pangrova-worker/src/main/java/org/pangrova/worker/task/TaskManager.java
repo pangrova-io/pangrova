@@ -395,6 +395,9 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                     "Remote Shuffle requires its own partition approval");
         }
         TaskAdmissionProof proof;
+        boolean protectedLance=org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(task);
+        if(protectedLance!=approval.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Protected Lance requires its original signed query window");
         if (PaimonReadTaskContract.isCandidate(task) != approval.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Paimon reads need their exclusive Meta approval");
@@ -436,6 +439,14 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = authority.verify(seal);
+        } else if(protectedLance){
+            if(!(authority instanceof TaskAdmissionAuthority.ProtectedLance scoped) || request.copySourceRead()!=null)
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing protected Lance authority");
+            org.pangrova.protocol.catalog.ProtectedLanceTaskContract.require(task,approval);
+            var seal=CanonicalTaskAdmissionSeals.create(task);
+            verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof=scoped.verifyProtectedLance(seal,approval);
+            if(proof==null || proof.protectedLance().isEmpty())throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"No original protected worker input");
         } else if (approval.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)) {
             if (!(authority instanceof TaskAdmissionAuthority.RemoteShuffle exchange)
                     || request.copySourceRead() != null) {
@@ -581,6 +592,8 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = reads.verifyTableFree(seal, approval);
         }
+        if(proof!=null && proof.protectedLance().isPresent()!=protectedLance)
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Protected Lance proof mixed with another task");
         if (proof != null && proof.materializationReader().isPresent()
                 != approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
@@ -607,6 +620,8 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
     }
 
     private static void requireUnsignedAllowed(TaskRequest task) {
+        if(org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(task))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"No unsigned protected Lance task");
         if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Remote Shuffle needs an original, signed partition approval");
@@ -1040,6 +1055,15 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         }catch(java.io.IOException failure){
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Cannot prove original Native input member",failure);
         }
+    }
+
+    /** Re-select the real source at JNI handoff; an earlier network admission is not a physical permit. */
+    public org.pangrova.worker.task.admission.ProtectedLanceOriginal requireOriginalProtectedLance(SubmitTaskRequest request){
+        if(!(metaTaskAdmissionAuthority instanceof TaskAdmissionAuthority.ProtectedLance selected))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing protected Lance source authority");
+        var task=request.taskRequest();org.pangrova.protocol.catalog.ProtectedLanceTaskContract.require(task,request.taskApproval());
+        verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
+        var original=selected.originalProtectedLance(request);original.requireCurrent().run();return original;
     }
 
     public void requireOriginalMaterializationRead(SubmitTaskRequest request) {

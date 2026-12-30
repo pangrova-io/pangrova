@@ -366,6 +366,9 @@ public final class WorkerHttpBootstrap {
     private static NativeDatasetControlService installExtentRead(NativeDatasetControlService control,
             WorkerComponentRefs refs) {
         refs.retainedBlobExtentEnrollment().ifPresent(control::installQualifiedExtentRead);
+        if (refs.metaMembership() != null) {
+            control.installProtectedManifestVerifier(refs.metaMembership()::verifyProtectedManifest);
+        }
         return control;
     }
 

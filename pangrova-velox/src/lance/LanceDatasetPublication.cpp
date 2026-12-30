@@ -680,6 +680,57 @@ proto::DatasetPlanPartitionReadResult LanceDatasetPublication::planPartitionRead
   return result;
 }
 
+// The only caller verified the enrolled Coordinator proof. This function has no
+// storage parameter. The SDK sees only these immutable, receipt-selected bytes.
+proto::DatasetScanPartitionsResult LanceDatasetPublication::scanProtectedManifest(
+    const proto::DatasetScanPartitionsRequest& request) {
+  validateKnownFields(request);
+  validateCatalog(request.catalog());
+  validateSecurity(request.security());
+  validateDeadline(request.deadline_epoch_ms());
+  const auto& in = request.protected_manifest_input();
+  require(request.has_protected_manifest_input() && !request.has_accepted_snapshot() &&
+              request.has_retained_manifest() && request.has_physical_schema_sha256() &&
+              !request.has_delete_selection() && !request.include_original_fields() &&
+              !request.has_original_oss_blob_owner() && !request.has_original_oss_blob_location() &&
+              !request.has_original_oss_selected_owner() && request.original_schema_authorization_scope().empty() &&
+              in.original_policy_pin().size() == 125 && in.coordinator_approval().size() <= 3072 &&
+              in.original_acceptance_sha256().size() == 32 && !in.manifest_document().empty() &&
+              in.manifest_document().size() <= 8U * 1024 * 1024 &&
+              request.metadata_budget_bytes() == in.manifest_document().size() &&
+              request.retained_manifest().revision().has_size_bytes() &&
+              request.retained_manifest().revision().size_bytes() == request.metadata_budget_bytes() &&
+              checksum(request.retained_manifest().content_sha256()) &&
+              equal(sha256(in.manifest_document()), request.retained_manifest().content_sha256().digest()),
+          "Invalid original protected SQL manifest document");
+  ensureRuntime();
+  auto bytes = canonical(request);
+  LanceCBuffer page{};
+  if (lance_ffi_scan_partitions(nullptr, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &page) != 0) {
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(std::string("Protected manifest observation failed: ") +
+                             (error ? error : "no FFI diagnostic"));
+  }
+  proto::DatasetScanPartitionsResult result;
+  bool parsed = page.len <= 128U * 1024 && result.ParseFromArray(page.data, page.len);
+  lance_ffi_buffer_free(page);
+  require(parsed && result.version() == request.version() &&
+              result.partitions_size() <= static_cast<int>(request.page_size()) &&
+              canonical(result.manifest_sha256()) == canonical(request.retained_manifest().content_sha256()) &&
+              canonical(result.physical_schema_sha256()) == canonical(request.physical_schema_sha256()) &&
+              !result.has_accepted_snapshot() && !result.has_retained_manifest() &&
+              !result.has_retained_metadata_read_bytes() && !result.has_selected_rows() &&
+              !result.has_original_oss_blob_location() && result.original_fields_size() > 0,
+          "Invalid protected manifest SDK observation");
+  for (const auto& partition : result.partitions()) {
+    require(partition.protected_lance_sql_pin() == in.original_policy_pin() &&
+                !partition.has_exact_read_receipts() && !partition.has_accepted_snapshot() &&
+                !partition.has_external_lance(), "Protected fragment page cannot issue an object read");
+  }
+  validateKnownFields(result);
+  return result;
+}
+
 proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
     const proto::DatasetScanPartitionsRequest& request, const std::string& storageBinding) {
   validateKnownFields(request);
@@ -689,6 +740,7 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
   require(text(request.dataset_uri(), 8192) && request.version() > 0 &&
       request.page_size() > 0 && request.page_size() <= 256 && checksum(request.physical_schema_sha256()),
       "Dataset scan requires a bounded immutable manifest partition request");
+  require(!request.has_protected_manifest_input(), "Protected metadata cannot borrow a storage binding");
   const auto& accepted = request.accepted_snapshot();
   require(pangrova::lance::closure_profile::legacy(accepted), "Extent-pack snapshot requires a qualified original reader");
   require(request.has_accepted_snapshot() && canonical(accepted.catalog()) == canonical(request.catalog()) &&

@@ -30,6 +30,15 @@ public interface TaskAdmissionAuthority {
     }
 
     /** Original external Lance read under an active independently qualified registration. */
+    interface ProtectedLance extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyProtectedLance(TaskAdmissionSealRequest seal,ByteString approval);
+        /** Worker-private physical source. An authority without its own observer/provider cannot issue one. */
+        default ProtectedLanceOriginal originalProtectedLance(org.pangrova.protocol.rest.task.SubmitTaskRequest request) {
+            throw new SecurityException("Missing enrolled protected Lance physical source");
+        }
+    }
+
+    /** External registration uses a different purpose and may never receive the private SQL proof. */
     interface ExternalLance extends TaskAdmissionAuthority {
         /** Verify the current registration and the committed dispatch for this exact Worker. */
         TaskAdmissionProof verifyExternalLance(TaskAdmissionSealRequest seal, ByteString approval);

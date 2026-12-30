@@ -65,6 +65,8 @@ class LanceDatasetPublication final {
       const protocol::v2::PrepareDistributedWriteRequest& request, const std::string& storageBinding);
   static protocol::v2::CleanupSourceObjectsResult cleanupObjects(
       const protocol::v2::CleanupSourceObjectsRequest& request, const std::string& storageBinding);
+  static protocol::v2::DatasetScanPartitionsResult scanProtectedManifest(
+      const protocol::v2::DatasetScanPartitionsRequest& request);
   static protocol::v2::DatasetScanPartitionsResult scanPartitions(
       const protocol::v2::DatasetScanPartitionsRequest& request, const std::string& storageBinding);
   static protocol::v2::DatasetPlanPartitionReadResult planPartitionRead(

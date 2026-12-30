@@ -87,6 +87,12 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private final NativeScalarIndexReadControl scalarRead;
     private final NativeRealtimeEventControl realtimeEvents;
     private final NativeRealtimeHistoryControl realtimeHistory;
+    private volatile java.util.function.Function<org.pangrova.protocol.v2.DatasetScanPartitionsRequest,java.util.Map<String,Integer>> protectedManifestVerifier;
+    /** This is an original mTLS Meta verifier installed at Worker startup. It grants no catalog storage binding. */
+    public synchronized void installProtectedManifestVerifier(java.util.function.Function<org.pangrova.protocol.v2.DatasetScanPartitionsRequest,java.util.Map<String,Integer>> verifier) {
+        if(protectedManifestVerifier!=null)throw new IllegalStateException("Protected manifest verifier already installed");
+        protectedManifestVerifier=Objects.requireNonNull(verifier);
+    }
     private volatile Optional<ExtentEnrollment> localExtentRole = Optional.empty();
 
     /** Creates the synchronous control service with the production catalog authority. */
@@ -320,6 +326,13 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         "Native dataset control body exceeds metadata limits");
             }
             RuntimeCommand command = parse(bytes);
+            if (command.getCommandType()==RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS) {
+                var scan=command.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsRequest.class);
+                if(scan.hasProtectedManifestInput()){
+                    requireMetadataEnvelope(command);
+                    return protectedManifest(command,scan);
+                }
+            }
             // Both ordinary and dedicated OSS paths must prove the local signed exact source before provider access.
             requireLocalExtentRole(command, localExtentRole);
             if (NativeLanceOssSelectedPlanningControl.isOriginal(command)) {
@@ -612,6 +625,33 @@ public final class NativeDatasetControlService implements AutoCloseable {
         } finally {
             if (granted > 0 && release) nativeAllocationListener.unreserve(granted);
             if (!release) nativeDrainUnconfirmed.set(true);
+        }
+    }
+
+    private byte[] protectedManifest(RuntimeCommand command,org.pangrova.protocol.v2.DatasetScanPartitionsRequest q)
+            throws InvalidProtocolBufferException {
+        var verifier=protectedManifestVerifier;
+        org.pangrova.protocol.catalog.ProtectedLanceManifestContract.require(q,true);
+        if(verifier==null || nativeAllocationListener==null || nativeDrainUnconfirmed.get())
+            throw new SecurityException("Protected metadata requires the enrolled Worker and original Native memory owner");
+        var fields=verifier.apply(q);
+        long requested=Math.addExact(Math.multiplyExact(4L,q.getMetadataBudgetBytes()),1024L*1024L);
+        long granted=nativeAllocationListener.reserve(requested);boolean release=true;
+        try{
+            if(granted!=requested)throw new org.pangrova.worker.exception.ControlAdmissionRejectedException();
+            requireDeadline(q.getDeadlineEpochMs());release=false;
+            byte[] raw=NativeRuntime.nativeCommand(0,command.toByteArray());
+            var response=RuntimeCommandResponse.parseFrom(raw);
+            release=response.getSuccess() || rejectedBeforeEntry(response);
+            if(!response.getSuccess() || !response.getPayload().is(org.pangrova.protocol.v2.DatasetScanPartitionsResult.class))
+                throw new IllegalStateException("Original protected metadata parser refused this source");
+            var page=response.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsResult.class);
+            org.pangrova.protocol.catalog.ProtectedLanceManifestContract.page(q,page,fields);
+            if(!fields.equals(verifier.apply(q)))throw new SecurityException("Protected source changed before Worker settlement");
+            return raw;
+        }finally{
+            if(release && granted>0)nativeAllocationListener.unreserve(granted);
+            if(!release)nativeDrainUnconfirmed.set(true);
         }
     }
 

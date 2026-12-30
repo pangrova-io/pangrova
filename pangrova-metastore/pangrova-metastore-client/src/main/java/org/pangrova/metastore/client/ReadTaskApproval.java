@@ -553,7 +553,7 @@ public final class ReadTaskApproval {
         }
     }
 
-    private static void appendSignature(DataOutputStream fields, byte[] message, PrivateKey key)
+    static void appendSignature(DataOutputStream fields, byte[] message, PrivateKey key)
             throws GeneralSecurityException, IOException {
         int scheme = switch (key.getAlgorithm()) {
             case "RSA" -> RSA_PSS_SHA256;
@@ -579,6 +579,7 @@ public final class ReadTaskApproval {
     }
 
     private static String domain(ByteString selection) {
+        if(selection.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX))return "pangrova.protected-lance-read-task.v1";
         if (selection.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)) {
             return "pangrova.external-lance-read-task.v1";
         }

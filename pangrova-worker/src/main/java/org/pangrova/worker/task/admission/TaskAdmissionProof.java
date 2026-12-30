@@ -13,7 +13,14 @@ import java.util.Objects;
 public record TaskAdmissionProof(long originalControlEpoch, Instant expiresAt, java.util.Optional<Head> writeHead,
         java.util.Optional<MaterializationReaderEvidence> materializationReader,
         java.util.Optional<com.google.protobuf.ByteString> materializationEmptyDeclaration,
-        java.util.Optional<com.google.protobuf.ByteString> materializationNativeInput) {
+        java.util.Optional<com.google.protobuf.ByteString> materializationNativeInput,
+        java.util.Optional<com.google.protobuf.ByteString> protectedLance) {
+    public TaskAdmissionProof(long originalControlEpoch,Instant expiresAt,java.util.Optional<Head> writeHead,
+            java.util.Optional<MaterializationReaderEvidence> materializationReader,
+            java.util.Optional<com.google.protobuf.ByteString> materializationEmptyDeclaration,
+            java.util.Optional<com.google.protobuf.ByteString> materializationNativeInput){
+        this(originalControlEpoch,expiresAt,writeHead,materializationReader,materializationEmptyDeclaration,materializationNativeInput,java.util.Optional.empty());
+    }
     public TaskAdmissionProof(long originalControlEpoch,Instant expiresAt,java.util.Optional<Head> writeHead,
             java.util.Optional<MaterializationReaderEvidence> materializationReader,
             java.util.Optional<com.google.protobuf.ByteString> materializationEmptyDeclaration){
@@ -43,6 +50,11 @@ public record TaskAdmissionProof(long originalControlEpoch, Instant expiresAt, j
     }
 
     public TaskAdmissionProof {
+        Objects.requireNonNull(protectedLance,"protectedLance");
+        if(protectedLance.filter(v->v.isEmpty()||v.size()>96*1024).isPresent()
+                || protectedLance.isPresent() && (writeHead.isPresent()||materializationReader.isPresent()||
+                        materializationEmptyDeclaration.isPresent()||materializationNativeInput.isPresent()))
+            throw new IllegalArgumentException("Protected Lance read cannot share a purpose");
         Objects.requireNonNull(writeHead, "writeHead");
         Objects.requireNonNull(materializationReader, "materializationReader");
         Objects.requireNonNull(materializationEmptyDeclaration,"materializationEmptyDeclaration");

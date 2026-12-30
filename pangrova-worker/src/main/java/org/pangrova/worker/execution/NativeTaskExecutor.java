@@ -88,6 +88,12 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         materializationReadAdmission = java.util.Objects.requireNonNull(verifier);
     }
 
+    private volatile java.util.function.Function<SubmitTaskRequest,org.pangrova.worker.task.admission.ProtectedLanceOriginal> protectedLanceRead;
+    public synchronized void installProtectedLanceRead(java.util.function.Function<SubmitTaskRequest,org.pangrova.worker.task.admission.ProtectedLanceOriginal> selected) {
+        if(protectedLanceRead!=null)throw new IllegalStateException("Protected Lance reader already installed");
+        protectedLanceRead=java.util.Objects.requireNonNull(selected);
+    }
+
     private volatile org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner managedReadOwner;
 
     /** Borrow the same live execution fences as the task manager that admits this Worker. */
@@ -365,6 +371,16 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private TaskRequest prepareOriginalLocalStorage(ValidatedTaskSubmission admission) {
         var request = admission.submission().taskRequest();
         var approval = admission.submission().taskApproval();
+        // An authenticated PLT1 is a metadata/planning pin, not a normal Lance DATA grant.
+        // There is deliberately no fallback to generic catalog runtime storage.
+        if (org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(request)
+                || approval.startsWith(org.pangrova.protocol.catalog.ProtectedLanceTaskContract.MARKER)) {
+            org.pangrova.protocol.catalog.ProtectedLanceTaskContract.require(request, approval);
+            var selected=protectedLanceRead;
+            if(selected==null)throw new SecurityException("Protected Lance SQL requires its original Worker-bound physical reader");
+            return org.pangrova.worker.catalog.WorkerProtectedLanceRead.prepare(admission.submission(),catalogRuntime,
+                    managedReadOwner,selected.apply(admission.submission()));
+        }
         if (org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(request)
                 != approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
             throw new SecurityException("Private materialization split lacks its original independent reader approval");

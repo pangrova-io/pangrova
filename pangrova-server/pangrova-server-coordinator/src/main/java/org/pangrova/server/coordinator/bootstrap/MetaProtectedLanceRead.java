@@ -44,6 +44,13 @@ final class MetaProtectedLanceRead {
     private final MetaCatalogDeploymentProjection projection;
     private final Optional<Path> plugins;
     private volatile Function<String,QueryStateMachine> states;
+    private record Control(OrdinaryPublicationStorage store,java.util.function.Supplier<org.pangrova.coordinator.metadata.NativeDatasetControlClient> clients){}
+    private volatile Control control;
+    synchronized void bindManifestControl(OrdinaryPublicationStorage store,java.util.function.Supplier<org.pangrova.coordinator.metadata.NativeDatasetControlClient> clients) {
+        if(control!=null)throw new IllegalStateException("Protected manifest control already installed");
+        control=new Control(java.util.Objects.requireNonNull(store),java.util.Objects.requireNonNull(clients));
+    }
+
     MetaProtectedLanceRead(MetaCatalogDeploymentProjection projection,Optional<Path> plugins){
         this.projection=java.util.Objects.requireNonNull(projection);this.plugins=plugins;
     }
@@ -103,6 +110,57 @@ final class MetaProtectedLanceRead {
         // Name was restricted to an ASCII SQL identifier; explicitly quote it. The constant is a checked signed BIGINT.
         var row="\""+policy.equals().name()+"\" = "+Long.toString(policy.equals().constant());
         access.requireLive();return new Rules(selected,names,row,policy.mask());
+    }
+    List<org.pangrova.protocol.v2.DataSplit> splits(Access a,SelectedTableRead selected) {
+        var role=control;if(role==null)throw denied();require(a,selected);
+        var pin=(Pin)selected.queryPin().orElseThrow();var original=pin.original();var policy=original.policy().policy();
+        var source=policy.source();var descriptor=projection.requireLancePublication(selected.deployment(),a.tenant());
+        var catalog=org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor);
+        var current=(Runnable)()->require(a,selected);var runtime=a.runtime();
+        var workers=runtime.workerRegistry();var worker=workers.activeWorkerInfos().stream()
+                .filter(w->w.workerExecutionIdentity()!=null).sorted(java.util.Comparator.comparing(w->w.workerId())).findFirst().orElseThrow(MetaProtectedLanceRead::denied);
+        var fence=workers.protectedManifestFence(worker);
+        var selectedPin=org.pangrova.metastore.client.LanceProtectedTask.pin(original,a.revision());
+        var fields=policy.fields().stream().collect(Collectors.toUnmodifiableMap(LanceProtectedRead.Field::name,LanceProtectedRead.Field::id));
+        var name=new LanceDeclarationClient.Name(a.tenant(),a.principal(),a.revision(),source.catalog(),source.deploymentIncarnation(),
+                source.deploymentRevision(),source.schema(),source.table());
+        var deadline=java.time.Instant.ofEpochMilli(a.deadline().toEpochMilli());
+        var query=runtime.sourcePublicationAuthority().lanceDeclarations().protectedPreplanRequest(runtime.sourceActor(deadline),name,
+                pin.owner().queryId(),pin.acceptance(),original,deadline);
+        var enrollment=runtime.readCoordinatorEnrollment(deadline);var settings=runtime.settings();
+        try(var cert=java.nio.file.Files.newInputStream(settings.certificateChain());var client=role.clients().get()){
+            var leaf=(java.security.cert.X509Certificate)java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(cert);
+            if(!com.google.protobuf.ByteString.copyFrom(Sha256Digests.sha256().digest(leaf.getEncoded())).equals(enrollment.getCertificateSha256()))throw denied();
+            var key=org.pangrova.transport.http.tls.PemMutualTls.privateKey(settings.privateKey());
+            var body=com.google.protobuf.ByteString.copyFrom(role.store().protectedSqlManifest(descriptor,selected.deployment(),a.tenant(),
+                    source.datasetUri(),source.exactStorageScopeSha256(),original.fingerprint(),original.manifest(),current));
+            var origin=org.pangrova.protocol.v2.LanceProtectedManifestInput.newBuilder().setOriginalQueryId(pin.owner().queryId())
+                    .setOriginalAcceptanceSha256(query.getProtectedSelection().getOriginalAcceptanceSha256()).setOriginalPolicyPin(selectedPin.bytes()).setManifestDocument(body);
+            var checksum=org.pangrova.protocol.v2.Checksum.newBuilder().setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256);
+            var q=org.pangrova.protocol.v2.DatasetScanPartitionsRequest.newBuilder().setCatalog(catalog)
+                    .setSecurity(org.pangrova.protocol.v2.SecurityContext.newBuilder().setTenantId(a.tenant()).setPrincipal(a.principal()))
+                    .setDatasetUri(source.datasetUri()).setVersion(original.version()).setDeadlineEpochMs(deadline.toEpochMilli())
+                    .setPageSize(256).setMetadataBudgetBytes(body.size()).setPhysicalSchemaSha256(checksum.setDigest(
+                            com.google.protobuf.ByteString.copyFrom(HexFormat.of().parseHex(policy.schemaSha256()))))
+                    .setRetainedManifest(org.pangrova.protocol.v2.LanceReadObjectReceipt.newBuilder().setRelativePath("_pangrova/prepared/"+original.fingerprint()+".manifest")
+                            .setRevision(org.pangrova.protocol.storage.ObjectRevisionCodec.encode(original.manifest().revision()))
+                            .setContentSha256(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(body))).setProtectedManifestInput(origin);
+            var unsigned=q.build();
+            var signed=org.pangrova.metastore.client.LanceProtectedPreplan.sign(query,fence,unsigned,enrollment.getEnrollmentRevision(),leaf,key);
+            var exact=q.setProtectedManifestInput(origin.setCoordinatorApproval(signed)).build();
+            var result=org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.protectedManifestPage(client,worker,exact);
+            var fragments=org.pangrova.protocol.catalog.ProtectedLanceManifestContract.page(exact,result,fields);
+            // A stage admits at most its actual 256 splits. A partial roster is not a permit.
+            if(result.getHasMore() || fragments.size()!=result.getTotalPartitions() || fragments.isEmpty()
+                    || !workers.protectedManifestFence(worker).equals(fence))throw denied();
+            current.run();
+            return fragments.stream().map(f->org.pangrova.protocol.catalog.ProtectedLanceTaskContract.split(catalog,
+                    source.catalog()+"."+source.schema()+"."+source.table(),source.tableId(),source.datasetUri(),f)).toList();
+        }catch(java.io.IOException|java.security.GeneralSecurityException e){throw new IllegalStateException("Cannot observe original protected Lance partitions",e);}
+    }
+    com.google.protobuf.ByteString approval(Access a,SelectedTableRead selected,org.pangrova.protocol.v2.TaskRequest task){
+        require(a,selected);var pin=(Pin)selected.queryPin().orElseThrow();
+        return org.pangrova.metastore.client.LanceProtectedTask.approval(pin.original(),a.revision(),task);
     }
     private LanceProtectedRead.Selection read(Access access,QualifiedTableName name,long version,CatalogSnapshot catalog,
             ConnectorQueryAuthority owner,String acceptance){

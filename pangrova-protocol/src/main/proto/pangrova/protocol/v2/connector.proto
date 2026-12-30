@@ -311,6 +311,25 @@ message ScanPartitionDetail {
   // Mutually exclusive with accepted_snapshot. Never grants managed ownership.
   ExternalLanceReadRegistration external_lance = 8;
   bytes protected_lance_sql_pin = 9; // Only the verified protected SQL task may consume this private pin.
+  // Worker-local enrichment only. All network task/control admissions reject this field.
+  ProtectedLanceScalarRead protected_lance_scalar_read = 10;
+}
+
+// Scalar physical projection for this exact authorized SQL task and enrolled Worker.
+// A field-9 pin alone never supplies these immutable receipts; there is no media/extent read role.
+message ProtectedLanceScalarRead {
+  string dataset_uri = 1;
+  string physical_id = 2;
+  uint64 generation = 3;
+  uint64 version = 4;
+  bytes exact_revision_scope_sha256 = 5;
+  LanceReadObjectReceipt original_manifest = 6;
+  repeated LanceReadObjectReceipt original_data = 7;
+  repeated string physical_projection = 8;
+  bytes issued_task_sha256 = 9;
+  bytes worker_evidence_sha256 = 10;
+  message Field { string name = 1; optional int32 id = 2; }
+  repeated Field source_fields = 11;
 }
 
 message ExternalLanceReadRegistration {

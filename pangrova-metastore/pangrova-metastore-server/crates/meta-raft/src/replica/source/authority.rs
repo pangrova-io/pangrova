@@ -4,6 +4,7 @@
 mod caller;
 mod mutation;
 pub(crate) mod worker;
+mod protected_preplan;
 use crate::replica::archive::admission::transport_actor_cut;
 use crate::replica::ReadPublication;
 use crate::replica::{
@@ -1635,10 +1636,14 @@ pub(crate) async fn read_lance_declaration(
     root: &ActualRaft,
     route: MetaScopeRoute,
     query: meta_protocol::source::lance::Query,
+    worker: Option<meta_protocol::source::lance::preplan::Worker>,
     certificate: [u8; 32],
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,
-) -> Result<CoordinatorMetadataRead<meta_protocol::source::lance::Observation>, ReadFailure> {
+ ) -> Result<CoordinatorMetadataRead<meta_protocol::source::lance::Observation>, ReadFailure> {
+    if let Some(authorized)=worker {
+        return protected_preplan::read(root,route,query,authorized,certificate,deadline,clock).await;
+    }
     let mut result = with_coordinator_metadata(
         root,
         route,

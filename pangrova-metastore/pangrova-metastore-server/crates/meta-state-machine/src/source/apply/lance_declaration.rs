@@ -6,6 +6,8 @@ pub(in crate::source) mod append;
 mod dataset_export;
 pub(in crate::source) use dataset_export::grant as dataset_export_grant;
 pub(in crate::source) mod positive_blob;
+mod protected_preplan;
+pub use protected_preplan::read_lance_preplan;
 use super::*;
 use meta_protocol::{
     command::InstantValue,

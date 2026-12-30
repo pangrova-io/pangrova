@@ -223,6 +223,7 @@ pub(super) async fn namespace(
         4 => Purpose::CreateTable,
         _ => return Err(invalid("unknown Lance namespace purpose")),
     };
+    if original.protected_selection.is_some() { return Err(invalid("protected SQL is not a namespace authority")); }
     let (target, absolute, selected) = selection(original, None, change != Purpose::DropTable)?;
     if !selected.by_name() { return Err(invalid("expected a Lance name lookup")); }
     let result = async {
@@ -260,6 +261,7 @@ pub(super) async fn accepted(
     use meta_protocol::source::lance::{BlobOriginal, BlobQuery};
 
     let selected = request.selection.as_ref().ok_or_else(|| invalid("missing Lance selection"))?;
+    if selected.protected_selection.is_some() { return Err(invalid("protected SQL is not a Blob acceptance authority")); }
     let (target, absolute, query) = selection(selected, None, false)?;
     if query.append.is_some() || !query.by_name() || (request.version == 0) != matches!(request.original, Some(Original::AcceptedCurrent(true))) || request.version > i64::MAX as u64 {
         return Err(invalid("invalid Lance Blob acceptance selection"));
@@ -327,6 +329,31 @@ pub(super) async fn accepted(
     Ok(Response::new(wire::ReadLanceBlobAcceptanceResponse { result: Some(result) }))
 }
 
+fn worker_preplan(request: &wire::ReadLanceDeclarationRequest)
+    -> Result<Option<meta_protocol::source::lance::preplan::Worker>, Status> {
+    use prost::Message;
+    use meta_protocol::worker::{WorkerFence,WorkerIdentity};
+    let Some(protected)=&request.protected_selection else {return Ok(None);};
+    let Some(proof)=&protected.worker_preplan else {return Ok(None);};
+    if protected.source_version==0 || selection_id(request)?==[0;16] || request.original_blob_reader.is_some()
+        || request.original_append.is_some() || request.dataset_original.is_some() || request.original_version!=0
+        || !request.original_fingerprint.is_empty() {
+        return Err(invalid("Worker preplan requires one positive physical protected SQL source"));
+    }
+    let fence=proof.selected_worker.as_ref().ok_or_else(||invalid("missing exact Worker fence"))?;
+    let id=fence.identity.as_ref().ok_or_else(||invalid("missing exact Worker process"))?;
+    let worker=WorkerFence{identity:WorkerIdentity{worker_id:id.worker_id.clone(),admission_domain_id:id.admission_domain_id.clone(),
+        incarnation_id:id.incarnation_id.clone()},generation:required(fence.generation,"Worker generation")?,
+        token:required(fence.fencing_token,"Worker fence")?};
+    let mut base=request.clone();
+    base.protected_selection.as_mut().unwrap().worker_preplan=None;
+    let authorized=meta_protocol::source::lance::preplan::Worker{fence:worker,wire_query:base.encode_to_vec(),wire_fence:fence.encode_to_vec(),
+        pin:proof.original_policy_pin.clone(),command:proof.unsigned_command_sha256.as_slice().try_into()
+          .map_err(|_|invalid("Missing protected metadata command digest"))?,approval:proof.coordinator_approval.clone()};
+    if !authorized.valid(){return Err(invalid("Invalid original protected metadata authorization"));}
+    Ok(Some(authorized))
+}
+
 pub(super) async fn read(
     service: &SourceAuthorityService,
     certificate: [u8; 32],
@@ -335,11 +362,13 @@ pub(super) async fn read(
 ) -> Result<Response<wire::ReadLanceDeclarationResponse>, Status> {
     use wire::read_lance_declaration_response::Result as R;
     let (target, absolute, query) = selection(&request, maintenance.as_ref(), false)?;
+    let worker=worker_preplan(&request)?;
+    if worker.is_some() && maintenance.is_some(){return Err(invalid("No maintenance authority in protected preplan"));}
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
         let v = service
             .root
-            .read_lance_declaration(target, query, certificate, d, service.clock.clone())
+            .read_lance_declaration(target, query, worker, certificate, d, service.clock.clone())
             .await?;
         let source = v.value.head.source;
         let protected=v.value.protected_policy.is_some();

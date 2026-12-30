@@ -217,6 +217,24 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority, WorkerManage
         }
     }
 
+    /** Point on the same current registry cut used for actual protected manifest dispatch.
+     * No cached HTTP endpoint or placement hint can establish this physical fence. */
+    synchronized org.pangrova.protocol.meta.v1.WorkerProcessFence protectedManifestFence(WorkerInfo selected) {
+        var now=Instant.now();
+        var present=activeWorkerInfos(now).stream().filter(w->w.workerId().equals(selected.workerId())
+                && w.workerExecutionIdentity().equals(selected.workerExecutionIdentity())
+                && w.host().equals(selected.host()) && w.httpPort()==selected.httpPort()).findFirst().orElseThrow();
+        var view=discovery.selected().orElseThrow();
+        var member=view.members().get(present.workerId());
+        if(view!=activeView || !view.cut().expiresAt().isAfter(now) || member==null || member.transportFenced()
+                || member.lease().lifecycle()!=Lifecycle.READY || !member.lease().expiresAt().isAfter(now))throw new SecurityException("Worker is not Ready");
+        var fence=member.lease().fence().wireFence();var identity=fence.getIdentity();
+        if(!identity.getWorkerId().equals(present.workerId()) || !identity.getAdmissionDomainId().equals(present.workerExecutionIdentity().admissionDomainId())
+                || !identity.getIncarnationId().equals(present.workerExecutionIdentity().incarnationId()) || !fence.hasFencingToken() || fence.getFencingToken()<=0)
+            throw new SecurityException("Different original metadata Worker");
+        return fence;
+    }
+
     /** Current live authoritative ready Workers for placement. */
     @Override
     public List<WorkerInfo> activeWorkerInfos() {

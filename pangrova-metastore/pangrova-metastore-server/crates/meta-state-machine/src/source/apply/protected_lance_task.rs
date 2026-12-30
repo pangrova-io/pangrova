@@ -52,20 +52,30 @@ pub(in crate::source) fn select(s:&mut Selected<'_, '_>,t:&protected_task::Selec
         t.worker_input(&p,&root.manifest,&files)
     } else if t.mode==2 && head.version==t.version && head.head_revision==t.head_revision && head.ordinary.is_none() {
         let Some(root)=&head.accepted else{return Ok(None);};
-        let Some(current)=super::lance_declaration::positive_blob::select(s,&head,now)? else{return Ok(None);};
-        if root.membership_id!=t.fingerprint || root.manifest.content_sha256!=t.manifest {return Ok(None);}
-        let Some(SourceCell::Stage(st))=s.source(published::original_stage_key(g,&t.fingerprint).map_err(err)?)? else{return Ok(None);};
-        let Some(SourceCell::ObservedStage(seal))=s.source(published::original_stage_seal_key(g,&t.fingerprint).map_err(err)?)? else{return Ok(None);};
-        let Some(obs)=st.observer.as_ref() else{return Ok(None);};
-        let Some(frame)=obs.selection_frame.as_deref() else{return Ok(None);};
-        let Some(source_policy)=s.source_policy()? else{return Ok(None);};
-        let target=meta_protocol::object::ImmutableObjectTarget{provider:frame.provider,scope_sha256:frame.scope_sha256,
-            object_key:frame.object_key.clone(),size_bytes:frame.size_bytes,content_sha256:frame.content_sha256};
-        if st.phase()!=6 || st.fingerprint!=t.fingerprint || seal.candidate!=*root || seal.source!=*src
-            || seal.execution_id!=current.execution || st.observed_seal_sha256!=Some(seal.commitment().map_err(err)?)
-            || frame.content_sha256!=obs.selection_sha256 || frame.validate(400*1024).is_err()
-            || source_policy.frame_provider.require_target(&t.fingerprint,&target).is_err() {return Ok(None);}
-        t.blob_input(&p,&root.manifest,frame)
+        if !(1..=64).contains(&t.version) || root.membership_id!=t.fingerprint || root.manifest.content_sha256!=t.manifest {return Ok(None);}
+        let Some(policy)=s.source_policy()? else{return Ok(None);};
+        let mut chain=Vec::new();let mut prior=None;let mut pack=None;
+        for version in 1..=t.version {
+            let Some(h)=super::lance_blob_reader::accepted(s,&head,version)? else{return Ok(None);};
+            let Some(origin)=super::lance_declaration::positive_blob::select(s,&h,now)? else{return Ok(None);};
+            let Some(original)=h.accepted.as_ref() else{return Ok(None);};
+            let fp=original.membership_id;
+            if h.source!=*src || original.version!=version || original.parent_pack_sha256!=pack
+                || origin.origin.parent_fingerprint!=prior {return Ok(None);}
+            let Some(SourceCell::Stage(st))=s.source(published::original_stage_key(g,&fp).map_err(err)?)? else{return Ok(None);};
+            let Some(SourceCell::ObservedStage(seal))=s.source(published::original_stage_seal_key(g,&fp).map_err(err)?)? else{return Ok(None);};
+            let Some(obs)=st.observer.as_ref() else{return Ok(None);};
+            let Some(frame)=obs.selection_frame.as_deref() else{return Ok(None);};
+            let target=meta_protocol::object::ImmutableObjectTarget{provider:frame.provider,scope_sha256:frame.scope_sha256,
+                object_key:frame.object_key.clone(),size_bytes:frame.size_bytes,content_sha256:frame.content_sha256};
+            if st.phase()!=6 || st.fingerprint!=fp || seal.candidate!=*original || seal.source!=*src
+                || seal.execution_id!=origin.execution || st.observed_seal_sha256!=Some(seal.commitment().map_err(err)?)
+                || frame.content_sha256!=obs.selection_sha256 || frame.validate(400*1024).is_err()
+                || policy.frame_provider.require_target(&fp,&target).is_err() || s.exhausted {return Ok(None);}
+            prior=Some(fp);pack=Some(original.extent_pack.content_sha256);
+            chain.push((fp,original.manifest.content_sha256,frame.clone()));
+        }
+        t.blob_input(&p,&root.manifest,&chain)
     }else{return Ok(None);};
     Ok(result.ok().filter(|_|!s.exhausted))
 }

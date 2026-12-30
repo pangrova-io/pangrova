@@ -144,6 +144,20 @@ public final class LanceDeclarationClient {
         var original=request(actor,name,deadline).setProtectedSelection(
                 org.pangrova.protocol.meta.v1.LanceProtectedSelection.newBuilder().setQueryId(originalQuery)
                         .setOriginalAcceptanceSha256(ByteString.copyFrom(digestBytes(originalAcceptance))).setSourceVersion(version)).build();
+        return protectedObservation(name,original,version,deadline,workflow);
+    }
+
+    /** One original physical selection for the metadata-only Worker role. */
+    public ReadLanceDeclarationRequest protectedPreplanRequest(SourceCoordinatorActor actor, Name name,
+            String query, String accepted,LanceProtectedRead.Selection selected,Instant deadline) {
+        var source=selected.policy().policy().source();
+        return request(actor,name,deadline).setTableUuid(id(selected.uuid())).setPhysicalId(source.tableId()).setDatasetUri(source.datasetUri())
+                .setProtectedSelection(org.pangrova.protocol.meta.v1.LanceProtectedSelection.newBuilder().setQueryId(query)
+                        .setOriginalAcceptanceSha256(ByteString.copyFrom(digestBytes(accepted))).setSourceVersion(selected.version())).build();
+    }
+
+    LanceProtectedRead.Selection protectedObservation(Name name,ReadLanceDeclarationRequest original,long version,
+            Instant deadline,MetaCallDeadline workflow) {
         var method=MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceDeclarationMethod(),ReadLanceDeclarationResponse.parser(),MAX_FRAME);
         workflow.limit(deadline);var response=MetaClient.unary(channel,method,original,MAX_FRAME,workflow);
         if(response.hasUnavailable())throw new IllegalStateException("Protected Lance selection refused "+SourceAuthorityChecks.requireReason(response.getUnavailable()));

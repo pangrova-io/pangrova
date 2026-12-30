@@ -5245,6 +5245,17 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
     }
 
+    /** Calls only this enrolled process and the existing metadata control RPC; no storage binding is attached. */
+    public static org.pangrova.protocol.v2.DatasetScanPartitionsResult protectedManifestPage(NativeDatasetControlClient client,
+            WorkerInfo worker,org.pangrova.protocol.v2.DatasetScanPartitionsRequest request) {
+        org.pangrova.protocol.catalog.ProtectedLanceManifestContract.require(request,true);
+        var response=client.call(workerEndpoint(worker),command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS,request),
+                request.getDeadlineEpochMs());
+        if(!response.getSuccess())throw new IllegalStateException("Protected metadata Worker rejected the exact request");
+        try {return response.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsResult.class);}
+        catch(com.google.protobuf.InvalidProtocolBufferException invalid){throw new IllegalStateException("Invalid protected SDK observation",invalid);}
+    }
+
     static URI workerEndpoint(WorkerInfo worker) {
         try {
             return new URI("http", null, worker.host(), worker.httpPort(), "/v1/native-dataset/control", null, null);

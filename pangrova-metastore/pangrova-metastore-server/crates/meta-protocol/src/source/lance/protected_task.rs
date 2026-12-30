@@ -58,15 +58,24 @@ impl Selection{
     /// For scalar projection of a protected Blob, only the original observer
     /// response may identify the ordinary Lance DATA. The extent pack is not
     /// an input of this permission. A Worker may not turn it into a range read.
-    pub fn blob_input(&self,p:&LanceProtectedPolicy,m:&ImmutableObjectRef,observer:&ImmutableObjectRef)->Result<Vec<u8>,CodecError>{
+    pub fn blob_input(&self,p:&LanceProtectedPolicy,m:&ImmutableObjectRef,history:&[(Hash,Hash,ImmutableObjectRef)])->Result<Vec<u8>,CodecError>{
         if self.mode!=2 || !p.original_is_blob || p.source!=self.source || p.digest()?!=self.policy
             || self.revision<=p.expected_authorization_revision || m.provider!=self.source.provider()
             || m.scope_sha256!=self.source.exact_storage_scope_sha256 || m.content_sha256!=self.manifest
             || m.object_key!=self.source.source_object_key(&format!("_pangrova/prepared/{}.manifest",crate::source::publication::hex(&self.fingerprint)))?
-            || observer.content_sha256==[0;32] || observer.scope_sha256==[0;32] || observer==m
+            || history.is_empty() || history.len()>64 || history.len() as u64!=self.version
+            || !history.last().is_some_and(|(fp,sha,_)| *fp==self.fingerprint && *sha==self.manifest)
         {return Err(CodecError::Inconsistent);}
-        let mut out=b"PLW1".to_vec();framed(&mut out,&self.canonical()?)?;framed(&mut out,&p.canonical()?)?;
-        m.append(&mut out,64*1024*1024)?;observer.append(&mut out,400*1024)?;
-        if out.len()>MAX_EVIDENCE{return Err(CodecError::Bounds);}Ok(out)
+        let mut out=b"PLW2".to_vec();framed(&mut out,&self.canonical()?)?;framed(&mut out,&p.canonical()?)?;
+        m.append(&mut out,8*1024*1024)?;out.extend((history.len() as u16).to_be_bytes());
+        let mut keys=std::collections::BTreeSet::new();let mut bytes=0u64;
+        for (fp,sha,frame) in history {
+            require_hash(fp)?;require_hash(sha)?;
+            if frame==m || !keys.insert(*fp) {return Err(CodecError::Inconsistent);}
+            out.extend(fp);out.extend(sha);frame.append(&mut out,400*1024)?;
+            bytes=bytes.checked_add(frame.size_bytes as u64).ok_or(CodecError::Bounds)?;
+            if out.len()>MAX_EVIDENCE || bytes>8*1024*1024 {return Err(CodecError::Bounds);}
+        }
+        Ok(out)
     }
 }
