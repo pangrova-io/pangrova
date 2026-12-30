@@ -63,7 +63,8 @@ record LiveRemoteRTree(MetaClient client, MetaRoute source) {
         if (!(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl current)
                 || !current.observation().authorized())
             throw new IOException("Unconfirmed index ACL");
-        if((commitDriven || hash) && !current.observation().canAlterAllTables(catalog,schema))
+        if(commitDriven && !current.observation().canAlterAllTables(catalog,schema)
+                || hash && !current.observation().canAlterTable(catalog,schema,table))
             throw new IOException("Original index observer lacks its table management authorization");
         var deployment = current.observation().findCatalog(catalog).orElseThrow();
         if (!deployment.incarnation().equals(incarnation)

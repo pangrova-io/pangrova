@@ -423,6 +423,27 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
         }
     }
 
+    @Override
+    public org.pangrova.connector.api.metadata.ManagedScalarInput.NativeSelection selectNativeScalarFiles(
+            SourceCatalogDeclaration catalog, SelectedTableRead selected, ConnectorReadSelection declaration,
+            MetadataObject primary, NativeReadMembers members) throws IOException {
+        if (members.memberCount() < 4 || members.memberCount() > MAX_ORIGINAL_MEMBERS) {
+            throw new IllegalArgumentException("Scalar input requires one bounded, positive native data closure");
+        }
+        var identity = selected.identity();
+        var nativeMetadata = original(UUID.fromString(identity.formatTableUuid()), identity.location(), primary);
+        requireSelected(catalog, selected, primary, nativeMetadata);
+        var closure = discoverNative(nativeMetadata, selected.snapshot(), primary, members);
+        var files = selectScalarFiles(catalog, selected, declaration, primary,
+                closure.manifestList(), closure.manifests(), closure.dataFiles());
+        var metadata = new java.util.ArrayList<MetadataReceipt>();
+        metadata.add(primary.receipt());
+        metadata.add(closure.manifestList().receipt());
+        closure.manifests().forEach(m -> metadata.add(m.receipt()));
+        return new org.pangrova.connector.api.metadata.ManagedScalarInput.NativeSelection(
+                metadata, closure.dataFiles(), files);
+    }
+
     /** Scalar inventory and query split must be traversals of the identical SDK closure. */
     @Override
     public org.pangrova.connector.api.metadata.ManagedScalarInput.Selected selectScalar(

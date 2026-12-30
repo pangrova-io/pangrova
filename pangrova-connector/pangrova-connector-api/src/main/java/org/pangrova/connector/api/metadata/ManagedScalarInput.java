@@ -39,6 +39,24 @@ public interface ManagedScalarInput {
             List<MetadataReceipt> data)
             throws IOException;
 
+    /** The metadata and file versions traversed from one exact, complete, positively authorized native archive. */
+    record NativeSelection(List<MetadataReceipt> metadata, List<MetadataReceipt> data, List<Selected> files) {
+        public NativeSelection {
+            metadata = List.copyOf(metadata);
+            data = List.copyOf(data);
+            files = List.copyOf(files);
+            if (metadata.size() < 3 || data.isEmpty() || data.size() != files.size()
+                    || metadata.size() + data.size() > MAX_ORIGINAL_MEMBERS) {
+                throw new IllegalArgumentException("Incomplete native scalar source");
+            }
+        }
+    }
+
+    /** Caller supplies only exact receipts looked up from a separately authorized membership archive. */
+    NativeSelection selectNativeScalarFiles(SourceCatalogDeclaration catalog, SelectedTableRead selected,
+            ConnectorReadSelection declaration, MetadataObject primary, ManagedIcebergDeclaration.NativeReadMembers members)
+            throws IOException;
+
     interface Selected {
         SnapshotDataFile file();
 

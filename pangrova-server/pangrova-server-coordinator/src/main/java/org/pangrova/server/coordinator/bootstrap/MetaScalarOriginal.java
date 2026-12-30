@@ -158,6 +158,12 @@ record MetaScalarOriginal(
                                 Optional.empty(),
                                 access.deadline(),
                                 access.workflow());
+        if (input.nativeEvidence().isPresent()) {
+            if (!(result instanceof IcebergInputReader.Input current)) throw new SecurityException("Missing original native scalar source");
+            MetaIcebergNativeMembership.requireSameCut(input, current, access.workflow());
+            access.requireLive();
+            return;
+        }
         if (!(result instanceof IcebergInputReader.Input current)
                 || !current.uuid().equals(input.uuid())
                 || !current.table().equals(input.table())

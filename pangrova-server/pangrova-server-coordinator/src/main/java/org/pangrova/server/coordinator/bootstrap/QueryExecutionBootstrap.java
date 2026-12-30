@@ -785,7 +785,7 @@ final class QueryExecutionBootstrap {
             var indexDeclarations = new MetaIndexDeclarations(authority, metaCatalogProjection, metaSecrets,
                     () -> config.role().isMaintenance() ? Optional.ofNullable(moduleBootstrap)
                             .map(ModuleIntegrationBootstrap::getMetaScalar) : Optional.empty(),
-                    nativeIndexOutput);
+                    nativeIndexOutput, nativeProofReader);
             indexDeclarations.register(metadataFactory);
             if (config.role().isMaintenance() && config.indexingEnabled() && moduleBootstrap != null
                     && moduleBootstrap.getMetaScalar() != null) {

@@ -361,6 +361,33 @@ class IcebergManagedDeclarationTest {
                             list,
                             manifests,
                             List.of(second.receipt(), first.receipt()));
+            var bodies = new java.util.HashMap<String, MetadataObject>();
+            var all = new java.util.ArrayList<>(List.of(metadata, list, first, second));
+            all.addAll(manifests);
+            for (var body : all) assertThat(bodies.put(body.receipt().uri(), body)).isNull();
+            var nativeOriginal = new org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.NativeReadMembers() {
+                public long memberCount() {return bodies.size();}
+                public org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt member(String uri) throws java.io.IOException {
+                    var body = bodies.get(uri);
+                    if (body == null) throw new java.io.IOException("No exact original");
+                    return body.receipt();
+                }
+                public MetadataObject metadata(org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt r,
+                        long remaining) throws java.io.IOException {
+                    var body = bodies.get(r.uri());
+                    if (body == null || !body.receipt().equals(r) || r.revision().sizeBytes() > remaining)
+                        throw new java.io.IOException("Wrong original metadata");
+                    return body;
+                }
+            };
+            var fromNative = sdk.selectNativeScalarFiles(CATALOG,selected,binding,metadata,nativeOriginal);
+            assertThat(fromNative.files().stream().map(f -> f.file().path()))
+                    .containsExactlyInAnyOrder(a.location(),b.location());
+            assertThat(fromNative.data()).containsExactlyInAnyOrder(first.receipt(),second.receipt());
+            assertThat(fromNative.metadata()).hasSize(manifests.size()+2);
+            bodies.remove(second.receipt().uri());
+            assertThatThrownBy(() -> sdk.selectNativeScalarFiles(CATALOG,selected,binding,metadata,nativeOriginal))
+                    .isInstanceOfAny(java.io.IOException.class,IllegalArgumentException.class);
             assertThat(files).hasSize(2);
             assertThat(files.stream().map(f -> f.file().path()).toList())
                     .containsExactlyInAnyOrder(a.location(), b.location());

@@ -43,10 +43,10 @@ import java.util.stream.Stream;
 /** SQL access to the directory of declarations for one managed table incarnation. */
 record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
         SecretResolver secrets, java.util.function.Supplier<Optional<MetaScalarBuildService>> builders,
-        Optional<CoordinatorNativeIndexOutputDeployment> nativeOutput) {
+        Optional<CoordinatorNativeIndexOutputDeployment> nativeOutput, Optional<MetaIcebergNativeMembership> nativeProofReader) {
     MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection, SecretResolver secrets,
             java.util.function.Supplier<Optional<MetaScalarBuildService>> builders) {
-        this(catalogs,projection,secrets,builders,Optional.empty());
+        this(catalogs,projection,secrets,builders,Optional.empty(),Optional.empty());
     }
     void register(MetadataExecutionFactory factory) {
         factory.registerTask(CreateIndexStatement.class, this::create);
@@ -131,14 +131,14 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
                                             .filter(selected.catalog()::matches)
                                             .filter(MetaCatalogDeploymentProjection::managedIceberg)
                                             .orElseThrow(MetaIndexDeclarations::denied);
-                            return MetaScalarOriginal.select(
-                                            selected.access(),
-                                            selected.directory(),
-                                            catalog,
-                                            selected.table(),
-                                            secrets,
-                                            source.selection(),
-                                            source.input())
+                            var sourceFiles = source.input().membershipSha256().isPresent()
+                                    && source.input().metadata().provider() == org.pangrova.common.enums.StorageType.OSS
+                                    && IndexType.fromStableId(definition.type()) == IndexType.HASH
+                                    ? MetaNativeScalarOriginal.select(selected.access(),selected.directory(),catalog,selected.table(),
+                                            secrets,source.selection(),source.input(),nativeProofReader)
+                                    : MetaScalarOriginal.select(selected.access(),selected.directory(),catalog,selected.table(),
+                                            secrets,source.selection(),source.input());
+                            return sourceFiles
                                     .flatMap(
                                             original ->
                                                     MetaScalarObjectWrite.select(

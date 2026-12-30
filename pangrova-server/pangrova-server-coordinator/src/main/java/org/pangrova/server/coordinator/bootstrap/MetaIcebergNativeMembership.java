@@ -33,7 +33,7 @@ record MetaIcebergNativeMembership(IcebergMembershipArchiveReader archive) {
                 workflow);
     }
 
-    private static void requireSameCut(Input original, Input current, MetaCallDeadline workflow) {
+    static void requireSameCut(Input original, Input current, MetaCallDeadline workflow) {
         workflow.limit(original.expiresAt());
         workflow.limit(current.expiresAt());
         if (!original.uuid().equals(current.uuid())
