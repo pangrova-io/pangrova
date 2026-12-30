@@ -33,6 +33,29 @@ final class IndexAuthorityClientTest {
     private static final Definition DEF = new Definition("idx", 1, List.of("x"), Map.of("a", "b"), HEAD);
 
     @Test
+    void rollbackHistoryCannotMasqueradeAsTheCurrentGenerationEvenOnTheSameSnapshot() {
+        var old = new IndexPublication.Content(INDEX, 1, "11".repeat(32), "22".repeat(32), HEAD, 1,
+                "33".repeat(32), List.of());
+        var bytes = ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
+            old.identity(out);
+            old.append(out);
+        }));
+        var at = Instant.ofEpochSecond(7);
+        var observed = org.pangrova.protocol.meta.v1.IndexPublicationObservation.newBuilder()
+                .setPublicationBody(bytes).setRevision(16)
+                .setPublishedAt(org.pangrova.metastore.client.codec.MetaWireCodec.encodeInstant(at));
+        var requested = new IndexAuthorityClient.Generation(INDEX, 1);
+        var row = new IndexAuthorityClient.Row(INDEX, 2, DEF, Instant.EPOCH, at, Optional.of(17L));
+        assertEquals(old, IndexAuthorityClient.publication(List.of(row), requested,
+                observed.setActive(false).build(), 19, at).content());
+        var mismatched = new IndexAuthorityClient.Row(INDEX, 2, DEF, Instant.EPOCH, at, Optional.of(16L));
+        assertThrows(StatusRuntimeException.class, () -> IndexAuthorityClient.publication(List.of(mismatched),
+                requested, observed.setActive(true).build(), 19, at));
+        var same = new IndexAuthorityClient.Row(INDEX, 1, DEF, Instant.EPOCH, at, Optional.of(16L));
+        assertEquals(old, IndexAuthorityClient.publication(List.of(same), requested, observed.build(), 19, at).content());
+    }
+
+    @Test
     void scalarMappingsRetainOnlyOneOrderedPhysicalResult() {
         var file = new IndexPublication.Mapping("data/a", "index/a", 3, 16, "aa".repeat(32), "25", 1);
         var value = new IndexPublication.Content(INDEX, 2, "11".repeat(32), "22".repeat(32), HEAD, 1,

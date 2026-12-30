@@ -9,6 +9,7 @@ import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
 import org.pangrova.protocol.meta.v1.IndexDefinitionObservation;
+import org.pangrova.protocol.meta.v1.IndexPublicationObservation;
 import org.pangrova.protocol.meta.v1.ReadIndexDirectoryRequest;
 import org.pangrova.protocol.meta.v1.ReadIndexDirectoryResponse;
 import org.pangrova.protocol.meta.v1.ReadRoute;
@@ -182,21 +183,29 @@ public final class IndexAuthorityClient {
         Optional<IndexPublication> selected = Optional.empty();
         if (observed.hasPublication()) {
             var expected = detail.orElseThrow(() -> invalid("Unrequested publication"));
-            var proof = observed.getPublication();
-            var content = IndexPublication.decode(proof.getPublicationBody());
-            var published = MetaWireCodec.decodeInstant(proof.getPublishedAt());
-            var row = rows.stream().filter(r -> r.id().equals(content.id())).findFirst().orElseThrow();
-            if (!content.id().equals(expected.index()) || content.generation() != expected.generation()
-                    || content.generation() > row.generation() || content.kind() != row.definition().type()
-                    || proof.getRevision() <= 0 || proof.getRevision() > observed.getApplied().getIndex()
-                    || !proof.hasPublishedAt() || published.isAfter(at) || published.isBefore(row.created())
-                    || proof.getActive() != row.activeRevision().filter(v -> v == proof.getRevision()).isPresent()
-                    || proof.getActive() && !row.definition().snapshot().equals(content.snapshot())) {
-                throw invalid("Wrong publication identity or read cut");
-            }
-            selected = Optional.of(new IndexPublication(content, proof.getRevision(), published, proof.getActive()));
+            selected = Optional.of(publication(rows, expected, observed.getPublication(),
+                    observed.getApplied().getIndex(), at));
         }
         return new Directory(scope, uuid(observed.getTableUuid()), observed.getDirectoryRevision(), rows, expiry, selected);
+    }
+
+    /** An authorized historical generation is readable for rollback but cannot be the current READY generation. */
+    static IndexPublication publication(List<Row> rows, Generation expected, IndexPublicationObservation proof,
+            long applied, Instant at) {
+        var content = IndexPublication.decode(proof.getPublicationBody());
+        var published = MetaWireCodec.decodeInstant(proof.getPublishedAt());
+        var row = rows.stream().filter(r -> r.id().equals(content.id())).findFirst()
+                .orElseThrow(() -> invalid("Missing publication declaration"));
+        if (!content.id().equals(expected.index()) || content.generation() != expected.generation()
+                || content.generation() > row.generation() || content.kind() != row.definition().type()
+                || proof.getRevision() <= 0 || proof.getRevision() > applied
+                || !proof.hasPublishedAt() || published.isAfter(at) || published.isBefore(row.created())
+                || proof.getActive() != row.activeRevision().filter(v -> v == proof.getRevision()).isPresent()
+                || proof.getActive() && (row.generation() != content.generation()
+                        || !row.definition().snapshot().equals(content.snapshot()) || published.isBefore(row.updated()))) {
+            throw invalid("Wrong publication identity or read cut");
+        }
+        return new IndexPublication(content, proof.getRevision(), published, proof.getActive());
     }
 
     private static Row decode(IndexDefinitionObservation value, Instant at) {
