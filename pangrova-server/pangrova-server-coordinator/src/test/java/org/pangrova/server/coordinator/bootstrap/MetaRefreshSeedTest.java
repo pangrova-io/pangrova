@@ -22,7 +22,15 @@ import org.pangrova.metastore.client.SourceCatalogIntentCodec.DdlOwner;
 import org.pangrova.metastore.client.TransferObject;
 
 import java.time.Instant;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.types.enums.PangrovaType;
+
 import java.util.List;
+import java.util.Map;
+import java.util.OptionalInt;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -45,6 +53,27 @@ class MetaRefreshSeedTest {
                 List.of(parent.metadata()).iterator());
         assertEquals(membership.digest(scope), parent.identity().membershipDigest());
         assertEquals("34".repeat(32), parent.metadata().sha256());
+    }
+
+    @Test
+    void planningUsesThePrivateUuidRootAndExactSdkFieldIds() {
+        var seed = MetaRefreshSeed.select(refresh(1, List.of(7L)), target("tenant", "alice", 1, TABLE));
+        var head = seed.head();
+        var target = new SchemaTableName(head.namespace(), head.table());
+        var identity = new TableIdentity("ICEBERG", head.tableUuid(), head.location(), "schema");
+        var column = new Column("id", PangrovaType.BIGINT, OptionalInt.of(1));
+        var declaration = new ConnectorTableMetadata(target, List.of("id"), List.of(column), Map.of(),
+                Optional.of(identity));
+        var fields = Map.of(1, "id");
+        seed.requireDeclaration(declaration, fields);
+        assertThrows(SecurityException.class, () -> seed.requireDeclaration(declaration, Map.of(2, "id")));
+        assertThrows(SecurityException.class, () -> seed.requireDeclaration(declaration, Map.of(1, "another")));
+        for (var other : List.of(new TableIdentity("ICEBERG", "other", head.location(), "schema"),
+                new TableIdentity("ICEBERG", head.tableUuid(), head.location() + "/other", "schema"))) {
+            var replacement = new ConnectorTableMetadata(target, declaration.columns(), declaration.typedColumns(),
+                    Map.of(), Optional.of(other));
+            assertThrows(SecurityException.class, () -> seed.requireDeclaration(replacement, fields));
+        }
     }
 
     @Test

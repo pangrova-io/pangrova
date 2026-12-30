@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
+import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -97,23 +98,37 @@ final class MetaPlanningCatalog implements PlanningCatalog {
     public List<String> schemas(String catalog) {
         return authorized(access -> access.canShowSchemas(catalog)
                 ? current(access, catalog).map(snapshot -> access.visibleNames(snapshot, Optional.empty()).stream()
-                        .filter(schema -> access.canAccessSchema(catalog, schema)).toList()).orElse(List.of())
+                        .filter(schema -> !InternalNamespace.SCHEMA_NAME.equalsIgnoreCase(schema)
+                                && access.canAccessSchema(catalog, schema)).toList()).orElse(List.of())
                 : List.of());
     }
 
     @Override
     public boolean hasSchema(String catalog, String schema) {
-        return !"__pangrova_materializations".equalsIgnoreCase(schema)
-                && authorized(access -> access.canAccessSchema(catalog, schema)
-                        && current(access, catalog).isPresent());
+        if (InternalNamespace.SCHEMA_NAME.equalsIgnoreCase(schema)) {
+            return InternalNamespace.isReservedSchema(schema) && refresh(catalog).map(lease ->
+                    authorized(access -> {
+                        lease.requirePlanning(session, current(access, catalog).orElseThrow(), access);
+                        return true;
+                    })).orElse(false);
+        }
+        return authorized(access -> access.canAccessSchema(catalog, schema) && current(access, catalog).isPresent());
     }
 
     @Override
     public List<String> tables(String catalog, String schema) {
+        if (InternalNamespace.SCHEMA_NAME.equalsIgnoreCase(schema)) return List.of();
         return authorized(access -> access.canAccessSchema(catalog, schema) && access.canShowTables(catalog, schema)
                 ? current(access, catalog).map(snapshot -> access.visibleNames(snapshot, Optional.of(schema)))
                         .orElse(List.of())
                 : List.of());
+    }
+
+    private Optional<MetaManagedInsert.RefreshLease> refresh(String catalog) {
+        return session.getQueryAuthority().filter(ConnectorMetadataScope.class::isInstance)
+                .map(ConnectorMetadataScope.class::cast)
+                .flatMap(owner -> owner.begunMetadata(catalog)).filter(MetaManagedInsert.RefreshLease.class::isInstance)
+                .map(MetaManagedInsert.RefreshLease.class::cast);
     }
 
     private Optional<MetaPaimonInsert> insert(String catalog) {
@@ -125,6 +140,10 @@ final class MetaPlanningCatalog implements PlanningCatalog {
 
     @Override
     public Optional<ConnectorTableMetadata> unpublishedInsert(QualifiedTableName table) {
+        if (InternalNamespace.SCHEMA_NAME.equalsIgnoreCase(table.schema())) {
+            return refresh(table.catalog()).map(lease -> authorized(access -> lease.declaration(session, table,
+                    current(access, table.catalog()).orElseThrow(), access)));
+        }
         return insert(table.catalog()).map(lease -> authorized(access -> {
             var catalog = current(access, table.catalog()).orElseThrow(() ->
                     new AccessDeniedException("Missing unpublished INSERT catalog"));
@@ -139,7 +158,7 @@ final class MetaPlanningCatalog implements PlanningCatalog {
                 throw new AccessDeniedException("Unpublished INSERT cannot authorize a physical read");
             }
             // Name-only grants cannot follow a drop and recreation under a different physical UUID.
-            if ("__pangrova_materializations".equalsIgnoreCase(key.schema())
+            if (InternalNamespace.SCHEMA_NAME.equalsIgnoreCase(key.schema())
                     || !access.canAccessSchema(key.catalog(), key.schema())
                     || !access.canSelectTable(key.catalog(), key.schema(), key.table())) {
                 throw new AccessDeniedException("Missing managed table SELECT privilege");

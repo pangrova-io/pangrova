@@ -6,6 +6,9 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorMetadataLease;
 import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.coordinator.query.execution.WritePolicyObservation;
@@ -126,7 +129,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         var lease = borrow(session, connector, target);
         if (lease instanceof RefreshLease refresh) {
             return refresh.select(ManagedInsertAuthority.authorizeRefresh(target, refresh.seed.source(),
-                    refresh.fields, observation));
+                    java.util.Set.copyOf(refresh.fields.values()), observation));
         }
         if (lease instanceof Lease iceberg && iceberg.generated.isPresent()) {
             var selected = iceberg.generated.orElseThrow();
@@ -205,7 +208,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             var seed = MetaRefreshSeed.select(refresh.orElseThrow(), target);
             var fields = seed.fields(descriptor.properties(), secrets, access);
             return openConnector(access, descriptor, (handle, factory) -> new RefreshLease(admission, name, seed,
-                    fields, handle, handle.getMetadata(connector), factory));
+                    fields, connector, handle, handle.getMetadata(connector), factory));
         }
         var data = access.runtime().managedIcebergCatalogAuthority().inputs().writeParent(target, Optional.empty(),
                 Optional.empty(), access.deadline(), access.workflow());
@@ -392,16 +395,42 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         }
     }
 
-    private final class RefreshLease extends Writer {
+    /** Only the exact original lease can expose a declaration to the INSERT planner. */
+    final class RefreshLease extends Writer {
         private final MetaRefreshSeed seed;
-        private final java.util.Set<String> fields;
+        private final java.util.Map<Integer, String> fields;
+        private final ConnectorSession connector;
 
-        RefreshLease(SqlSessionAdmission admission, QualifiedTableName name, MetaRefreshSeed seed,
-                java.util.Set<String> fields, ConnectorCatalogHandle handle, ConnectorMetadata metadata,
-                PluginConnectorHandleFactory factory) {
+        private RefreshLease(SqlSessionAdmission admission, QualifiedTableName name, MetaRefreshSeed seed,
+                java.util.Map<Integer, String> fields, ConnectorSession connector, ConnectorCatalogHandle handle,
+                ConnectorMetadata metadata, PluginConnectorHandleFactory factory) {
             super(admission, name, seed.target(), handle, metadata, factory);
             this.seed = seed;
             this.fields = fields;
+            this.connector = connector;
+        }
+
+        void requirePlanning(ConnectorSession session, CatalogSnapshot catalog,
+                CoordinatorMetaCatalogAuthority.Access access) {
+            var owner = connector.getQueryAuthority().orElseThrow();
+            if (session.getQueryAuthority().orElseThrow() != owner || owner.isClosed()
+                    || !owner.queryId().equals(admission.queryId())
+                    || !target.principal().equals(session.getUser()) || !target.tenant().equals(access.tenant())
+                    || target.authorizationRevision() != access.revision()
+                    || !catalog.matches(handle.getDescriptor())) {
+                throw new SecurityException("Refresh planning authority changed");
+            }
+            seed.requireCurrent(access);
+        }
+
+        ConnectorTableMetadata declaration(ConnectorSession session, QualifiedTableName table,
+                CatalogSnapshot catalog, CoordinatorMetaCatalogAuthority.Access access) {
+            if (!name.equals(table)) throw new SecurityException("Refresh target changed");
+            requirePlanning(session, catalog, access);
+            var result = metadata.describeNamedTable(connector, new SchemaTableName(name.schema(), name.table()))
+                    .orElseThrow(() -> new SecurityException("Missing private refresh declaration"));
+            seed.requireDeclaration(result, fields);
+            return result;
         }
 
         @Override void revalidate() {

@@ -15,7 +15,7 @@ Stream syntax and dynamic-table syntax have different maturity boundaries.
 | CDC ingestion | Saving a stream definition does not yet activate end-to-end ingestion through MetaServer |
 | Continuous-query refresh | On MetaServer, an accepted declaration records the target lag. It does not start a scheduled refresh. |
 | Dynamic tables and materialized views | MetaServer supports declarations, status, suspend/resume and non-cascading drop. A successful new declaration is pending its first refresh, not a published result. |
-| Manual materialized-view refresh | `REFRESH MATERIALIZED VIEW` is unavailable on MetaServer; it does not reserve an attempt. |
+| Manual materialized-view refresh | A QUERY host with a managed writer accepts manual full refreshes for [eligible Iceberg views](#refresh-materialized-view). |
 | Materialization observability | `SHOW MATERIALIZATIONS` reads declaration status. Refresh history, dependencies and GC history are not available in MetaServer SQL. See [Materialization observability](#materialization-observability). |
 
 Catalog publication and source offsets are not committed atomically. Do not infer
@@ -995,9 +995,10 @@ DESCRIBE DYNAMIC TABLE prod.analytics.daily_revenue_summary;
 
 ## Materialized View
 
-**MetaServer:** Declaring a view does not publish a generation, enable rewrite
-for that declaration, or make manual refresh available. The lifecycle below
-describes the kernel contract. A materialized view is a kernel
+On MetaServer, declaring a view records its protected definition. It does
+not publish a generation or enable query rewrite. The dedicated manual
+refresh path is described under [REFRESH MATERIALIZED VIEW](#refresh-materialized-view).
+The lifecycle below describes the kernel contract. A materialized view is a kernel
 object with the same durable guarantees as a dynamic table: reserved attempts,
 immutable published generations, reader pins, and fenced GC. The difference is
 the optimization contract, not the storage path: a published view is eligible
@@ -1083,8 +1084,19 @@ REPLACE`, which records a new revision and publishes it atomically.
 REFRESH MATERIALIZED VIEW prod.analytics.daily_revenue_mv;
 ```
 
-The kernel contract is equivalent to `ALTER ... REFRESH`. Neither spelling
-reserves an attempt on MetaServer; both return `MATERIALIZATION-0007`.
+On a MetaServer QUERY host with a managed writer, use the standalone
+`REFRESH MATERIALIZED VIEW` statement for a manual full refresh. The
+supported input is an unfiltered identity projection over one managed
+Iceberg table in the same catalog, with a single eligible Parquet split.
+Use the original authenticated SQL session owner and groups. The host
+checks the source identity, permissions and current definition before
+reserving private metadata for the Worker. A suspended view cannot refresh.
+
+The reserved table is private to that execution. It cannot be listed or
+queried directly. Only a successful native commit publishes the generation.
+Check the generation and publication time with `SHOW MATERIALIZATIONS`.
+A host without a managed writer returns `MATERIALIZATION-0007`.
+`ALTER MATERIALIZED VIEW ... REFRESH` remains unavailable on MetaServer.
 
 ### DROP MATERIALIZED VIEW
 

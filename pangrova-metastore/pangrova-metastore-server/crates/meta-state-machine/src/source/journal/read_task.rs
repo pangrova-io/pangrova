@@ -181,20 +181,33 @@ fn ready_worker(
     Ok(Some((member, worker_sha256)))
 }
 
-/// Local execution and source writes cannot coexist with this read.
+/// A refresh is the Worker phase of the same foreground statement. It must still
+/// own the original Coordinator reservation and subject. iceberg::authorized
+/// rechecks that subject against the exact frozen reservation and both heads.
+/// Every other purpose remains exclusive of all local work and source writes.
 fn no_other_work(
     selected: &mut Selected<'_, '_>,
     anchor: &AnchorState,
     intent: &WorkerExecutionProofIntent,
-    borrowed: bool,
+    issued: &window::Issued,
 ) -> io::Result<bool> {
     let g = selected.generation;
     let query = &intent.execution;
+    let refresh = matches!(issued, window::Issued::Materialization(_));
+    let local = match &anchor.coordinator_work {
+        Some(work) => {
+            refresh
+                && !work.exited
+                && work.token == intent.fencing_token
+                && work.incarnation_id == intent.owner_incarnation
+        }
+        None => !refresh,
+    };
     if anchor.retired
         || anchor.recovery_drain_state != 0
-        || anchor.coordinator_work.is_some()
-        || anchor.quality_parent.is_some() != borrowed
-        || selected.subject(query.as_bytes())?.is_some()
+        || !local
+        || anchor.quality_parent.is_some() != matches!(issued, window::Issued::Quality(..))
+        || selected.subject(query.as_bytes())?.is_some() != refresh
         || selected
             .get(published::original_journal_key(g, query).map_err(err)?)?
             .is_some()
@@ -327,8 +340,9 @@ pub fn read_accepted_task_authority(
         None
     };
     let task_anchor = borrowed.as_ref().unwrap_or(&owner.anchor);
+    let issued = window::Issued::new(revision, approval);
     if task_anchor.query_tenant.as_deref() != Some(&accepted.subject.tenant)
-        || !no_other_work(&mut selected, task_anchor, intent, borrowed.is_some())?
+        || !no_other_work(&mut selected, task_anchor, intent, &issued)?
     {
         return Ok(None);
     }
@@ -341,7 +355,7 @@ pub fn read_accepted_task_authority(
             worker_sha256,
             &meta_protocol::worker::WorkerEndpoint::from(&worker.registration),
         ),
-        window::Issued::new(revision, approval),
+        issued,
         now,
     )?
     else {

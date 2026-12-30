@@ -4,6 +4,10 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.coordinator.materialization.MaterializationDeclarations;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
+import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
+import org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction;
+import org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory;
+import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
 import org.pangrova.parser.api.ast.CreateContinuousQueryStatement;
 import org.pangrova.parser.api.ast.CreateDynamicTableStatement;
 import org.pangrova.parser.api.ast.CreateMaterializedViewStatement;
@@ -35,7 +39,12 @@ import static org.pangrova.metastore.client.MaterializationDefinitionClient.Cont
 /** One authority for both SQL spellings and the shared materialization directory. */
 record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
         SecretResolver secrets, Optional<MetaSourceObjects> storage) {
-    void register(MetadataExecutionFactory factory) {
+    PlanExecutionFactory plans(NativeDmlCompileFunction dispatch, ManagedInsertAuthority writer) {
+        return PlanExecutionFactory.managedInsert(dispatch, writer, (statement, context) ->
+                select(context).prepareRefresh(statement));
+    }
+
+    void register(MetadataExecutionFactory factory, Optional<PlanExecutionFactory> plans) {
         factory.registerTask(CreateDynamicTableStatement.class, this::dynamic);
         factory.registerTask(CreateContinuousQueryStatement.class, (s, c) -> dynamic(s.asDynamicTable(), c));
         factory.registerTask(CreateMaterializedViewStatement.class, this::view);
@@ -54,10 +63,25 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         factory.registerTask(DropDynamicTableStatement.class, (s, c) -> drop(c, s.name(), true, s.cascade(), false));
         factory.registerTask(DropMaterializedViewStatement.class,
                 (s, c) -> drop(c, s.name(), false, s.cascade(), s.ifExists()));
-        factory.registerTask(RefreshMaterializedViewStatement.class, (s, c) -> { throw unavailable(); });
+        factory.registerTask(RefreshMaterializedViewStatement.class, new RefreshTask(plans));
         factory.registerTask(ShowMaterializationRefreshHistoryStatement.class, (s, c) -> { throw unavailable(); });
         factory.registerTask(ShowMaterializationDependenciesStatement.class, (s, c) -> { throw unavailable(); });
         factory.registerTask(ShowMaterializationGcHistoryStatement.class, (s, c) -> { throw unavailable(); });
+    }
+
+    /** The original Coordinator reservation covers preparation and remains live until Native completion. */
+    private record RefreshTask(Optional<PlanExecutionFactory> plans)
+            implements MetadataTask<RefreshMaterializedViewStatement> {
+        @Override
+        public StatementResult execute(RefreshMaterializedViewStatement statement, StatementExecutionContext context) {
+            return plans.orElseThrow(MetaMaterializations::unavailable).executeRefresh(statement, context);
+        }
+
+        @Override
+        public java.util.concurrent.CompletionStage<StatementResult> start(
+                RefreshMaterializedViewStatement statement, StatementExecutionContext context) {
+            return plans.orElseThrow(MetaMaterializations::unavailable).startRefresh(statement, context);
+        }
     }
 
     private MetaMaterializationSession select(StatementExecutionContext context) {

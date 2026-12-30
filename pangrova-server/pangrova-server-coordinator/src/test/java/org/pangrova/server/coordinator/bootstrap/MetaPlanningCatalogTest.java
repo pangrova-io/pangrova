@@ -9,6 +9,10 @@ import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.materialization.api.domain.InternalNamespace;
+import org.pangrova.protocol.catalog.MaterializationTaskContract;
+
 import java.util.Map;
 import java.util.Optional;
 
@@ -59,6 +63,17 @@ class MetaPlanningCatalogTest {
                 .hasMessage("ACL unavailable");
         assertThat(owner.operations).isOne();
         assertThat(owner.permits).isZero();
+    }
+
+    @Test
+    void aMatchingNameAndQueryIdCannotExposeAnUnleasedRefreshTarget() {
+        var planning = catalog(session(properties(), Optional.of(owner)));
+        var name = new QualifiedTableName("lake", InternalNamespace.SCHEMA_NAME,
+                MaterializationTaskContract.candidate(owner.queryId()));
+        assertThat(planning.hasSchema(name.catalog(), name.schema())).isFalse();
+        assertThat(planning.tables(name.catalog(), name.schema())).isEmpty();
+        assertThat(planning.unpublishedInsert(name)).isEmpty();
+        assertThat(owner.operations).isZero();
     }
 
     private MetaPlanningCatalog catalog(ConnectorSession session) {

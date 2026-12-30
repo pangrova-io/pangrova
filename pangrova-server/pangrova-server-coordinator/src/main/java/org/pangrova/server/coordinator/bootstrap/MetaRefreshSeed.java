@@ -2,6 +2,8 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.metastore.client.IcebergInputReader.Target;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.LoadTable;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Observation;
@@ -68,7 +70,7 @@ record MetaRefreshSeed(Target target, QualifiedTableName source, Table head, Met
         return MetaIcebergOriginals.open(properties, secrets, access, head.location(), metadata);
     }
 
-    Set<String> fields(Map<String, String> properties, SecretResolver secrets,
+    Map<Integer, String> fields(Map<String, String> properties, SecretResolver secrets,
             CoordinatorMetaCatalogAuthority.Access access) {
         requireCurrent(access);
         var object = originals(properties, secrets, access).primary();
@@ -78,7 +80,22 @@ record MetaRefreshSeed(Target target, QualifiedTableName source, Table head, Met
         if (publication.snapshot().isPresent() || columns.size() != publication.fields().size()) {
             throw new SecurityException("Invalid refresh CREATE fields");
         }
-        return columns;
+        return publication.fields();
+    }
+
+    void requireDeclaration(ConnectorTableMetadata declaration, Map<Integer, String> fields) {
+        var identity = declaration.identity().orElseThrow(() -> new SecurityException("Missing refresh identity"));
+        if (!"ICEBERG".equals(identity.format()) || !head.tableUuid().equals(identity.formatTableUuid())
+                || !head.location().equals(identity.location())
+                || !new SchemaTableName(head.namespace(), head.table()).equals(declaration.table())
+                || fields.size() != declaration.columns().size()
+                || Set.copyOf(declaration.columns()).size() != fields.size()
+                || declaration.typedColumns().stream().anyMatch(column -> column.fieldId().isEmpty()
+                        || !column.name().equals(fields.get(column.fieldId().getAsInt())))
+                || !declaration.columns().equals(declaration.typedColumns().stream()
+                        .map(ConnectorTableMetadata.Column::name).toList())) {
+            throw new SecurityException("Changed private refresh declaration");
+        }
     }
 
     IcebergOriginalWriteParent parent() {

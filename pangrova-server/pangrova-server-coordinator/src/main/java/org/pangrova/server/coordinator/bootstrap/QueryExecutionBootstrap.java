@@ -43,6 +43,7 @@ import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.semantic.api.version.SemanticViewOperations;
 import org.pangrova.semantic.version.SemanticViewService;
 import org.pangrova.query.dispatch.StatementExecutionFactory;
+import org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority;
 import org.pangrova.parser.api.ast.Statement;
@@ -354,10 +355,17 @@ final class QueryExecutionBootstrap {
             registerSemanticViewTasks(metadataFactory);
             registerStreamTasks();
             registerDataCatalogTasks(queryDispatcherRef);
-            if (writeCommitTracker != null && writeCommitTracker.managedInserts().isPresent()) {
-                var inserts = org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory.managedInsert(
-                        nativeDmlDispatch(queryDispatcherRef), writeCommitTracker.managedInserts().orElseThrow());
-                return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory, inserts), List.of());
+            var materializations = metaMaterializations();
+            var writers = Optional.ofNullable(writeCommitTracker).flatMap(tracker -> tracker.managedInserts());
+            var plans = writers.map(writer -> {
+                var dispatch = nativeDmlDispatch(queryDispatcherRef);
+                return materializations.map(tasksForViews -> tasksForViews.plans(dispatch, writer))
+                        .orElseGet(() -> PlanExecutionFactory.managedInsert(dispatch, writer));
+            });
+            materializations.ifPresent(tasksForViews -> tasksForViews.register(metadataFactory, plans));
+            if (plans.isPresent()) {
+                return statementDispatcher(resultSvc, reserveStatement,
+                        List.of(metadataFactory, plans.orElseThrow()), List.of());
             }
             return statementDispatcher(resultSvc, reserveStatement, List.of(metadataFactory), List.of());
         }
@@ -425,6 +433,7 @@ final class QueryExecutionBootstrap {
         registerBranchTasks(metadataFactory, catalog, accessControl);
         registerSecurityTasks();
         registerMetaGovernanceTasks();
+        metaMaterializations().ifPresent(tasks -> tasks.register(metadataFactory, Optional.empty()));
 
         var planFactory = new org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactory(
                 new org.pangrova.coordinator.query.execution.dispatch.PlanExecutionFactoryContext(
@@ -803,10 +812,13 @@ final class QueryExecutionBootstrap {
                         ? Optional.of(authority.tenantAdministration()) : Optional.empty());
     }
 
+    private Optional<MetaMaterializations> metaMaterializations() {
+        if (!(metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority)) return Optional.empty();
+        return Optional.of(new MetaMaterializations(authority, metaCatalogProjection, metaSecrets, sourceObjects));
+    }
+
     private void registerMetaGovernanceTasks() {
         if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
-            new MetaMaterializations(authority, metaCatalogProjection, metaSecrets, sourceObjects)
-                    .register(metadataFactory);
             new MetaIndexDeclarations(authority, metaCatalogProjection, metaSecrets).register(metadataFactory);
             new MetaColumnTags(authority, metaCatalogProjection, metaSecrets).register(metadataFactory);
             MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection,

@@ -228,6 +228,8 @@ final class MetaMaterializationSession {
                 || !access.canManage(ManagedDdl.CREATE_TABLE, logical.catalog(), logical.schema())
                 || !access.canManage(ManagedDdl.ALTER, logical.catalog(), logical.schema())) throw denied();
         var definition = original(row);
+        if (definition.mode() != null && definition.mode() != RefreshMode.FULL
+                && definition.mode() != RefreshMode.SNAPSHOT) throw unavailable();
         if (!definition.groups().equals(context.session().userIdentity().groups().stream().sorted().toList())
                 || !(new AntlrSqlParser().parse(definition.sql()) instanceof Query query)) throw denied();
         var source = source(query);

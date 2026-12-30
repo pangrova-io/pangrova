@@ -162,6 +162,12 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
 
     /** Only the original foreground REFRESH handler may request the frozen private write. */
     public StatementResult executeRefresh(RefreshMaterializedViewStatement statement, StatementExecutionContext ctx) {
+        return DAGCompletionEvaluator.awaitResult(startRefresh(statement, ctx), ctx.queryId(), () -> { });
+    }
+
+    /** Keep the original metadata task open through the dispatch without blocking its execution thread. */
+    public CompletionStage<StatementResult> startRefresh(
+            RefreshMaterializedViewStatement statement, StatementExecutionContext ctx) {
         if (prepareRefresh == null || ctx.session() == null || ctx.stateMachine() == null) throw deniedRefresh();
         var session = ctx.session();
         var admission = session.sqlSessionAdmission().orElseThrow(PlanExecutionFactory::deniedRefresh);
@@ -169,7 +175,7 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         var owner = state.journalGrant();
         var original = admission.acceptedQuery().orElseThrow(PlanExecutionFactory::deniedRefresh);
         if (!ctx.queryId().equals(admission.queryId()) || !ctx.queryId().equals(session.queryId())
-                || owner == null || !owner.executionId().equals(ctx.queryId()) || state.terminalStateReady().isDone()
+                || owner == null || !owner.executionId().equals(ctx.queryId()) || state.isTerminal()
                 || !session.tenantId().equals(admission.state().owner().tenantId())
                 || !admission.foregroundProof().orElseThrow(PlanExecutionFactory::deniedRefresh)
                         .identity().equals(session.userIdentity())
@@ -180,12 +186,13 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         var logical = SessionTableNames.resolveTableRef(statement.name().parts(), session);
         var insert = prepareRefresh.apply(statement, ctx);
         if (admission.acceptedQuery().orElseThrow(PlanExecutionFactory::deniedRefresh) != original
-                || !owner.equals(state.journalGrant()) || state.terminalStateReady().isDone()) {
+                || !owner.equals(state.journalGrant()) || state.isTerminal()) {
             throw deniedRefresh();
         }
         requireRefreshTarget(ctx.queryId(), logical.catalog(), insert);
         // executeDml borrows the exact confirmed seed from the original admitted statement via managed.metadata.
-        return DAGCompletionEvaluator.awaitResult(executeDml(insert, ctx), ctx.queryId(), () -> { });
+        return executeDml(insert, ctx).thenApply(ignored -> new StatementResult(List.of(), List.of(),
+                logical.toString(), StatementCategory.DYNAMIC_TABLE));
     }
 
     static void requireRefreshTarget(String execution, String catalog, InsertSelectStatement insert) {

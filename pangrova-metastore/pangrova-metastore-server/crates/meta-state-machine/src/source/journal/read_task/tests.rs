@@ -237,7 +237,7 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
                 scan_bytes: 1024 * 1024,
             },
         );
-        if !no_other_work(&mut selected, anchor, &task, false).unwrap() {
+        if !no_other_work(&mut selected, anchor, &task, &issued).unwrap() {
             return false;
         }
         let dispatch = window::select(
@@ -382,8 +382,16 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
     write.sink = TaskWindowSinkContract::PureIdempotent;
     install(&output, &write);
     assert!(!paimon(&db.read_view().unwrap()));
-    let mat =
-        |view: &ReadView<'_>| check_issued(view, &anchor, 64, window::Issued::Materialization(3));
+    let mut foreground = anchor.clone();
+    foreground.coordinator_work = Some(owner::CoordinatorWork {
+        token: task.fencing_token,
+        domain_id: worker().admission_domain_id,
+        incarnation_id: task.owner_incarnation.clone(),
+        exited: false,
+    });
+    let mat = |view: &ReadView<'_>| {
+        check_issued(view, &foreground, 64, window::Issued::Materialization(3))
+    };
     assert!(!mat(&db.read_view().unwrap()));
     let mut remove = AtomicBatch::new(limits);
     for key in [
@@ -399,7 +407,69 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
     assert!(!mat(&db.read_view().unwrap()));
     write.sink = TaskWindowSinkContract::ExternalWrites;
     install(&output, &write);
-    assert!(mat(&db.read_view().unwrap()));
+    // A correctly shaped output cannot borrow a standalone query or an unsigned statement.
+    assert!(!mat(&db.read_view().unwrap()));
+    let subject = SourceSubjectAttestation {
+        issuer_certificate_sha256: [19; 32],
+        issuer_enrollment_revision: 1,
+        query_operation_id: task.execution.as_bytes().to_vec(),
+        tenant: "tenant".into(),
+        principal: "reader".into(),
+        session_id: [20; 16],
+        session_revision: 0,
+        original_query_admission_sha256: [21; 32],
+        authenticated_at: at(1),
+        admitted_at: at(2),
+        expires_at: at(100),
+        statement_sha256: [31; 32],
+    };
+    let key = subject::source_subject_key(1, task.execution.as_bytes()).unwrap();
+    let mut put = AtomicBatch::new(limits);
+    put.put(Family::State, &key, &subject.encode(4).unwrap())
+        .unwrap();
+    assert_eq!(db.commit(put).unwrap(), CommitOutcome::Applied);
+    let refresh = db.read_view().unwrap();
+    assert!(mat(&refresh));
+    assert!(!check_issued(
+        &refresh,
+        &anchor,
+        64,
+        window::Issued::Materialization(3)
+    ));
+    assert!(!check_issued(
+        &refresh,
+        &foreground,
+        64,
+        window::Issued::Insert(3)
+    ));
+    for mutate in [
+        (|a: &mut AnchorState| a.coordinator_work.as_mut().unwrap().exited = true)
+            as fn(&mut AnchorState),
+        |a| a.coordinator_work.as_mut().unwrap().token += 1,
+        |a| {
+            a.coordinator_work
+                .as_mut()
+                .unwrap()
+                .incarnation_id
+                .push('x')
+        },
+        |a| a.retired = true,
+        |a| a.recovery_drain_state = 1,
+    ] {
+        let mut changed = foreground.clone();
+        mutate(&mut changed);
+        assert!(!check_issued(
+            &refresh,
+            &changed,
+            64,
+            window::Issued::Materialization(3)
+        ));
+    }
+    write.sink = TaskWindowSinkContract::PureIdempotent;
+    install(&output, &write);
+    assert!(!mat(&db.read_view().unwrap()));
+    assert!(mat(&refresh));
+    drop(refresh);
     assert!(!insert(&db.read_view().unwrap()));
     assert!(!paimon(&db.read_view().unwrap()));
     assert!(!check(&db.read_view().unwrap(), &anchor, 64));
