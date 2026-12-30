@@ -1142,7 +1142,7 @@ pub enum FileRegistryObservation {
     CopySource(Box<import::CopyRow>, [u8;32], InstantValue),
     StageDiscovery(u64, Box<import::Job>),
     StageExact(u64, u16, Vec<u8>),
-    StageOwned(u64, Box<import::Job>, Vec<import::CopyEntry>, Option<import::Child>,Vec<u8>, bool, u64),
+    StageOwned(u64, Box<import::Job>, Vec<import::CopyEntry>, Option<import::Child>, Vec<u8>, bool, u64, Option<[u8; 32]>),
     StageProgress(u64, Box<import::Job>, Vec<(u16, Option<[u8; 32]>)>),
     Preparation(u64, Box<import::Job>, Vec<u8>, Vec<u8>),
     StageCandidate(u64,Option<u16>),

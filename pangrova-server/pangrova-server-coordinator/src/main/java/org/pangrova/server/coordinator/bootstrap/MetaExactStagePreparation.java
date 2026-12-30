@@ -196,21 +196,29 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
         var binding = MetaStageChildCommits.binding(row);
         if (body.isEmpty() && binding.isEmpty()) return Optional.empty();
         var b = binding.orElseThrow(MetaStageReservation::changed);
+        var frozen = new FrozenExactIntent(b, frozenRows(row.job().manifest().orElseThrow(),
+                row.stored().publication().child(), body));
+        var copies = joined(row, anchor);
+        validate(row, frozen, copies);
+        return Optional.of(new Replayed(frozen, copies));
+    }
+
+    static StageImportRows.FrozenExactRows frozenRows(StageImportManifest manifest,
+            org.pangrova.protocol.meta.v1.StageImportChild child, ByteString body) {
+        if (body.isEmpty() || body.size() > 48 * 1024) throw changed();
         try (var in = new DataInputStream(body.newInput())) {
-            if (!id(in).equals(row.job().submission().importId()) || !text(in).equals(b.childExecutionId())
-                    || in.readLong() != b.baseVersion() || !readHash(in).equals(b.rowManifestSha256())
-                    || !readHash(in).equals(b.sqlSha256())) throw changed();
+            if (!id(in).equals(manifest.importId()) || !text(in).equals(child.getExecutionId())
+                    || in.readLong() != child.getBaseVersion()
+                    || !readHash(in).equals(MetaStageChildCommits.hex(child.getRowsSha256()))
+                    || !readHash(in).equals(MetaStageChildCommits.hex(child.getSqlSha256()))) throw changed();
             var generation = id(in);
-            if (row.job().discovered().size() != in.readUnsignedShort()) throw changed();
+            if (manifest.sources().size() != in.readUnsignedShort()) throw changed();
             var locators = new ArrayList<StageImportRows.ExactLocator>();
-            for (var source : row.job().discovered()) {
+            for (var source : manifest.sources()) {
                 locators.add(new StageImportRows.ExactLocator(source.sha256(), text(in)));
             }
             if (in.read() != -1) throw changed();
-            var frozen = new FrozenExactIntent(b, new StageImportRows.FrozenExactRows(generation, locators));
-            var copies = joined(row, anchor);
-            validate(row, frozen, copies);
-            return Optional.of(new Replayed(frozen, copies));
+            return new StageImportRows.FrozenExactRows(generation, locators);
         } catch (IOException malformed) {
             throw new IllegalStateException("Invalid frozen Stage reference", malformed);
         }

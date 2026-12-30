@@ -25,15 +25,21 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
     private final Map<String, MetaClientConfig> coordinators = new HashMap<>();
     private final Map<String, WorkerProcessIdentity> workers = new HashMap<>();
     private final Map<String, CoordinatorProcessIdentity> coordinatorIds = new HashMap<>();
+    private Optional<LivePaimonFirstOccupant> paimonFirst = Optional.empty();
     private MetaRoute registry;
     private MetaRoute source;
     private MetaRoute execution;
     private final Map<String, LiveQueryHostScenario.Deployment> deployments = new HashMap<>();
 
-    private LiveProcessAuthority() {}
+    private final boolean provisionPaimon;
+
+    private LiveProcessAuthority(boolean provisionPaimon) { this.provisionPaimon = provisionPaimon; }
 
     public static void main(String[] args) throws Exception {
-        var authority = new LiveProcessAuthority();
+        if (args.length != 5 && (args.length != 6 || !"paimon-first-read".equals(args[5]))) {
+            throw new IllegalArgumentException("Unexpected authority fixture arguments");
+        }
+        var authority = new LiveProcessAuthority(args.length == 6);
         System.setOut(System.err);
         var scenario = new LiveQueryHostScenario<>(args[1], args[2], args[3], args[4],
                 false, true, false, Optional.of(authority), new LiveQueryHostScenario.Fleet<Void>(authority));
@@ -82,13 +88,21 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 LiveFileAuthority.addRole(rows, secondTenant, requests.readUTF(), index == 0, "spec_peer_" + index, peer);
             }
         }
+        if (provisionPaimon) {
+            var seed = LivePaimonFirstOccupant.read(requests, tenant, user);
+            if (!catalogs.contains(seed.catalog())) throw new IOException("Paimon first source outside tenant");
+            rows.add(seed.policy());
+            paimonFirst = Optional.of(seed);
+        }
         return List.copyOf(rows);
     }
 
     @Override public Optional<Row> prepareReadPolicy() { return Optional.empty(); }
 
     @Override public void create(CoordinatorMembershipSession session, MetaRoute source, MetaRoute execution,
-            MetaClient coordinator, MetaClient issuer, MetaClient provider) {
+            MetaClient coordinator, MetaClient issuer, MetaClient provider) throws IOException {
+        if (paimonFirst.isPresent()) paimonFirst.orElseThrow().install(session, source, execution, coordinator,
+                issuer, provider, requests, replies);
         this.source = source;
         this.execution = execution;
     }
@@ -112,6 +126,13 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 1, 2 -> enrollment.issue(requests.readUTF(), ++sequence, command == 2);
                 case 3 -> usage();
                 case 4 -> worker();
+                case 65 -> {
+                    var enrolled = coordinators.get(requests.readUTF());
+                    if (enrolled == null) throw new IOException("Missing original index observer");
+                    try (var client = new MetaClient(enrolled)) {
+                        new LiveRemoteRTree(client, source).observe(requests, replies);
+                    }
+                }
                 case 60 -> paimon();
                 case 61 -> {
                     var enrolled = coordinators.get(requests.readUTF());
@@ -129,14 +150,30 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 64 -> new LiveGeneratedAppend(registry, source, execution, coordinators, coordinatorIds)
                         .observe(requests, replies);
                 case 44 -> datasetEvidence();
+                case 66 -> {
+                    var enrolled = coordinators.get(requests.readUTF());
+                    if (enrolled == null) throw new IOException("Missing derived Dataset observer");
+                    try (var client = new MetaClient(enrolled)) {
+                        new LiveDerivedStageMedia(client, source, execution).observe(requests, replies);
+                    }
+                }
                 case 30, 33 -> history(command == 33);
                 case 31 -> securityEvents();
                 case 32 -> shuffle();
-                case 20, 21, 22, 23, 24, 25, 26, 27, 62 -> files(command);
+                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63 -> files(command);
                 default -> throw new IOException("Unexpected process command");
             }
             replies.flush();
         }
+    }
+
+    private void exact(org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt receipt) throws IOException {
+        var revision = receipt.revision();
+        replies.writeUTF(receipt.uri());
+        replies.writeUTF(revision.objectKey());
+        replies.writeUTF(revision.versionId());
+        replies.writeLong(revision.sizeBytes());
+        replies.writeUTF(receipt.sha256());
     }
 
     private void icebergObject(TransferObject member) throws IOException {
@@ -345,6 +382,26 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 var target = new LanceDeclarationClient.Name(tenant, principal, current.observation().authorizationRevision(),
                         catalogName, catalog.incarnation(), catalog.revision(), schema, table);
                 var declarations = client.sourcePublicationAuthority(source).lanceDeclarations();
+                if (command == 63) {
+                    long version = requests.readLong();
+                    String execution = requests.readUTF();
+                    String fingerprint = requests.readUTF();
+                    var accepted = declarations.acceptedBlob(actor, target, version, Optional.of(execution),
+                            Optional.empty(), end, workflow);
+                    if (!accepted.commitFingerprint().equals(fingerprint)) throw new IOException("Foreign Blob original");
+                    current.requireLive();
+                    workflow.requireLive();
+                    replies.writeUTF(accepted.queryId());
+                    replies.writeUTF(accepted.commitFingerprint());
+                    replies.writeLong(accepted.version());
+                    replies.writeLong(accepted.rows());
+                    replies.writeInt(accepted.fieldId());
+                    replies.writeUTF(accepted.uri());
+                    replies.writeUTF(accepted.storageScope());
+                    replies.writeBoolean(accepted.currentHead());
+                    exact(accepted.manifest());
+                    return;
+                }
                 var head = declarations.read(actor, target, end, workflow);
                 var snapshot = command == 23 ? declarations.originalMembers(actor, target, head, end, workflow) : null;
                 current.requireLive();

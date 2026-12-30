@@ -539,7 +539,8 @@ pub fn read_stage_work(
                 }));
             }
             let entries = publication::roster(&mut selected, &job)?;
-            let child = publication::child(&mut selected, &job, now)?;
+            let mut observed_projection = None;
+            let child = publication::child_evidence(&mut selected, &job, now, &mut observed_projection)?;
             let frozen = exact::frozen(&mut selected, &job)?;
             let live = if let Some(read) = &job.progress.frozen_read {
                 let issue = &read.issue;
@@ -565,6 +566,7 @@ pub fn read_stage_work(
                     frozen,
                     live,
                     table_version,
+                    observed_projection,
                 )),
             )
         }

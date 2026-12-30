@@ -5,7 +5,6 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 
-import javax.sql.DataSource;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.HashMap;
@@ -52,7 +51,7 @@ final class RemoteRTreeQualification {
             ScalarIndexReadAssertions.requireCounts(processes, baseline, 0, 0);
             sql.execute("CREATE INDEX " + INDEX + " ON " + TABLE + " (x,y) USING R_TREE FORCE");
             var artifacts = await("complete R-tree publication").atMost(Duration.ofSeconds(60)).until(
-                    () -> artifacts(processes.metadataDataSource(), head.snapshot(), provider), values -> values.size() == 2);
+                    () -> artifacts(processes, head, provider), values -> values.size() == 2);
             assertThat(artifacts).hasSize(2);
             assertThat(artifacts.keySet()).isEqualTo(data.keySet());
             // A latest-version fallback would now fail artifact SHA and lose the measurable original prune.
@@ -109,40 +108,23 @@ final class RemoteRTreeQualification {
         return Map.copyOf(data);
     }
 
-    private static Map<String, ExactObjectRevision> artifacts(DataSource db, long snapshot, StorageType provider)
-            throws Exception {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT m.data_file_path, r.provider, r.scope_sha256, r.object_key, r.version_id, r.size_bytes,
-                       g.object_count,g.row_count AS total_rows,m.row_count
-                  FROM index_descriptors d JOIN index_generation_manifests g USING(index_id,generation)
-                  JOIN index_file_mappings m USING(index_id,generation)
-                  JOIN index_scalar_snapshot_pins p USING(index_id,generation)
-                  JOIN scalar_index_object_revisions r ON r.index_id=d.index_id AND r.artifact_path=m.index_file_path
-                    AND r.tenant_id=d.tenant_id AND r.catalog_name=d.catalog_name AND r.schema_name=d.schema_name
-                    AND r.table_name=d.table_name AND r.released_at IS NULL AND r.generation=d.generation
-                    AND r.data_file_path=m.data_file_path AND r.attempt_owner=p.attempt_owner
-                 WHERE d.tenant_id=? AND d.catalog_name='lake' AND d.schema_name='db' AND d.table_name='docs'
-                   AND d.index_name=? AND d.index_type='R_TREE' AND d.state='READY' AND g.state='ACTIVE'
-                   AND g.source_snapshot=? AND p.source_snapshot=g.source_snapshot AND p.tenant_id=d.tenant_id
-                """)) {
-            query.setString(1, ProcessSecurityAuthority.TENANT);
-            query.setString(2, INDEX);
-            query.setString(3, Long.toString(snapshot));
-            var result = new HashMap<String, ExactObjectRevision>();
-            try (var rows = query.executeQuery()) {
-                long coverage = 0;
-                while (rows.next()) {
-                    assertThat(rows.getLong("object_count")).isEqualTo(2);
-                    assertThat(rows.getLong("total_rows")).isEqualTo(18);
-                    coverage = Math.addExact(coverage, rows.getLong("row_count"));
-                    assertThat(rows.getString("provider")).isEqualTo(provider.name());
-                    assertThat(result.put(rows.getString("data_file_path"), new ExactObjectRevision(provider,
-                            rows.getString("scope_sha256"), rows.getString("object_key"),
-                            rows.getString("version_id"), rows.getLong("size_bytes")))).isNull();
-                }
-                if (!result.isEmpty()) assertThat(coverage).isEqualTo(18);
-            }
-            return Map.copyOf(result);
+    private static Map<String, ExactObjectRevision> artifacts(IndependentLocalProcesses processes,
+            ProcessMetaAuthority.IcebergHead head, StorageType provider) throws Exception {
+        var authority = processes.stageAuthority();
+        var view = authority.meta().remoteRTree(authority.coordinator(), INDEX, head);
+        if (view.isEmpty()) return Map.of();
+        var publication = view.orElseThrow();
+        assertThat(publication.epoch()).isPositive();
+        assertThat(publication.files()).hasSize(2);
+        var result = new HashMap<String, ExactObjectRevision>();
+        long total = 0;
+        for (var mapping : publication.files()) {
+            assertThat(mapping.original().provider()).isEqualTo(provider);
+            assertThat(mapping.original().matchesLocation(mapping.artifact(), mapping.original().sizeBytes())).isTrue();
+            assertThat(result.put(mapping.data(), mapping.original())).isNull();
+            total = Math.addExact(total, mapping.rows());
         }
+        assertThat(total).isEqualTo(18);
+        return Map.copyOf(result);
     }
 }

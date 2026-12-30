@@ -498,9 +498,12 @@ final class SourcePublicationAuthorityClientTlsTest {
                     deadline, workflow(deadline));
             assertEquals(0, receipt.fieldId());
             assertEquals(2, receipt.rows());
+            assertEquals("original-v2", receipt.manifest().revision().versionId());
+            assertEquals(321, receipt.manifest().revision().sizeBytes());
+            assertEquals(receipt.manifestSha256(), receipt.manifest().sha256());
             assertEquals(receipt, api.acceptedBlob(actor, name, 2, java.util.Optional.empty(),
                     java.util.Optional.of(receipt.commitFingerprint()), deadline, workflow(deadline)));
-            for (int mode = 1; mode <= 4; mode++) {
+            for (int mode = 1; mode <= 8; mode++) {
                 f.service.mode = mode;
                 assertEquals(Status.Code.DATA_LOSS, assertThrows(StatusRuntimeException.class, () ->
                         api.acceptedBlob(actor, name, 2, java.util.Optional.of("query"), java.util.Optional.empty(),
@@ -711,6 +714,12 @@ final class SourcePublicationAuthorityClientTlsTest {
                     .setObservedAt(MetaWireCodec.encodeInstant(now))
                     .setObservationExpiresAt(MetaWireCodec.encodeInstant(now.plusSeconds(4)))
                     .setApplied(RaftLogId.newBuilder().setTerm(1).setNodeId(1).setIndex(7));
+            row.getManifestBuilder().setObjectKey("data/table.lance/_pangrova/prepared/" + "66".repeat(32) + ".manifest")
+                    .setVersionId("original-v2").setSizeBytes(321).setSha256(row.getManifestSha256());
+            if (mode == 5) row.clearManifest();
+            if (mode == 6) row.getManifestBuilder().setSha256(ByteString.copyFromUtf8("x".repeat(32)));
+            if (mode == 7) row.getManifestBuilder().setObjectKey("foreign/table/v2");
+            if (mode == 8) row.getManifestBuilder().setVersionId("null");
             if (mode == 1) row.clearBlobFieldId();
             if (mode == 2) row.setExecutionId("other");
             if (mode == 3) row.getOriginalBuilder().setVersion(3);

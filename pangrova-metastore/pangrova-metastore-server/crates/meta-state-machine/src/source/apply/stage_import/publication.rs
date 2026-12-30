@@ -8,6 +8,16 @@ pub(super) fn child(
     job: &Job,
     now: InstantValue,
 ) -> io::Result<Option<Child>> {
+    child_evidence(selected, job, now, &mut None)
+}
+
+pub(super) fn child_evidence(
+    selected: &mut Selected<'_, '_>,
+    job: &Job,
+    now: InstantValue,
+    observed_native_projection: &mut Option<[u8; 32]>,
+) -> io::Result<Option<Child>> {
+    *observed_native_projection = None;
     let life = &job.progress.lifecycle;
     let Some(binding) = &life.binding else {
         return Ok(None);
@@ -60,6 +70,10 @@ pub(super) fn child(
                 return Err(err(
                     "Stage ordinary publication differs from its original native claim",
                 ));
+            }
+            if row.published {
+                // This is the native response recorded by ordinary publication, not the expected Stage projection.
+                *observed_native_projection = Some(observed);
             }
         } else if row.original.stage_projection.is_some() {
             return Err(err("unexpected frozen FILE result"));

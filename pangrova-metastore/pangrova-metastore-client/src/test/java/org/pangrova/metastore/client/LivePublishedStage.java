@@ -75,6 +75,7 @@ record LivePublishedStage(MetaClient client, MetaRoute route, ExecutionOwnerClie
             out.writeLong(row.sealedAt().getEpochSecond()); out.writeInt(row.sealedAt().getNano());
             out.writeUTF(head.version()); out.writeUTF(head.etag()); out.writeLong(head.size());
             bytes(out, child.toByteString()); bytes(out, exact.value());
+            bytes(out, row.publication().frozen()); bytes(out, row.publication().originalFrozenRead());
             out.flush();
             if (!in.readBoolean()) throw new IOException("Stage lease handoff interrupted");
             var fresh = Instant.now().plusSeconds(5);

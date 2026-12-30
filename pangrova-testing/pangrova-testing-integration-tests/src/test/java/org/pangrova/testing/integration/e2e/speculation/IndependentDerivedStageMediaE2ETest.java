@@ -17,7 +17,6 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.integration.e2e.ai.SharedAiProvider;
-import org.pangrova.testing.integration.e2e.ai.GeneratedSqlPublicationAssertions;
 import org.pangrova.planner.substrait.NativeDatasetSchemaCompiler;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.types.enums.PangrovaType;
@@ -341,27 +340,14 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
 
     static void requireBoundReadRow(IndependentLocalProcesses processes, String readId, String subject,
             String expectedState) throws Exception {
-        try (var c = processes.metadataDataSource().getConnection(); var q = c.prepareStatement("""
-                SELECT r.state,r.derived_subject_sha256,r.derived_authorization_revision,
-                    r.derived_authorization_generation,r.owner_fence,l.derived_media_authority_revision,
-                    l.derived_media_authority_generation,EXISTS(SELECT 1 FROM execution_anchor a
-                        WHERE a.execution_id=r.read_id) AS anchor_live
-                FROM training_dataset_read_leases r JOIN training_dataset_lifecycle l
-                USING(tenant_id,catalog_name,schema_name,dataset_name,version)
-                WHERE r.read_id=? AND r.read_purpose='PUBLIC'
-                """)) {
-            q.setString(1, readId);
-            try (var rows = q.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo(expectedState);
-                assertThat(rows.getString(2)).isEqualTo(subject);
-                assertThat(rows.getLong(3)).isPositive().isEqualTo(rows.getLong(6));
-                assertThat(rows.getLong(4)).isPositive().isEqualTo(rows.getLong(7));
-                assertThat(rows.getLong(5)).isPositive();
-                if ("DRAINED".equals(expectedState)) assertThat(rows.getBoolean(8)).isFalse();
-                assertThat(rows.next()).isFalse();
-            }
-        }
+        var scope = processes.stageAuthority();
+        var row = scope.meta().derivedRead(scope.coordinator(), readId);
+        assertThat(row.state()).isEqualTo(expectedState);
+        assertThat(row.subject()).isEqualTo(subject);
+        assertThat(row.revision()).isPositive().isEqualTo(row.witnessRevision());
+        assertThat(row.generation()).isPositive().isEqualTo(row.witnessGeneration());
+        assertThat(row.fence()).isPositive();
+        if ("DRAINED".equals(expectedState)) assertThat(row.anchorLive()).isFalse();
     }
 
     /** Real external text input, original generated-column owner and independent provider oracle.
@@ -414,7 +400,6 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                     rawSnapshot = rows.getLong(1);
                     assertThat(rows.next()).isFalse();
                 }
-                var db = processes.metadataDataSource();
                 var files = processes.stageAuthority();
                 var profile = files.profile(storage.sourceProfile(), "spec_process_operator");
                 processes.command("CREATE EXTERNAL STAGE spec_catalog.default.landing URL = '"
@@ -442,7 +427,7 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                         + dimension + ") GENERATED ALWAYS AS (AI_EMBED('" + SharedAiProvider.EMBEDDING_LOGICAL_MODEL
                         + "', content)) EMBEDDING MODE ASYNC)", FLIGHT);
                 var receipts = new ArrayList<ModelInput>();
-                GeneratedSqlPublicationAssertions.PublicationReceipt published = null;
+                var originals = new java.util.ArrayList<IndependentGeneratedAppend>();
                 for (int index = 0; index < original.size(); index++) {
                     int id = index + 1;
                     var member = original.get(index);
@@ -454,21 +439,21 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                     float[] independent = provider.directEmbedding(SharedAiProvider.DOCUMENT_PREFIX + text);
                     receipts.add(new ModelInput(id, member.memberId(), digest, independent));
                     long before = provider.requestCount("/v1/embeddings");
-                    processes.command("INSERT INTO " + table + " (id, source_manifest, source_root, member_id,"
+                    var append = processes.command("INSERT INTO " + table + " (id, source_manifest, source_root, member_id,"
                             + " slice_sha, model_sha, content) VALUES (" + id + ", '" + manifest + "', '" + root + "', '"
                             + member.memberId() + "', '" + digest + "', '" + model + "', '"
                             + text.replace("'", "''") + "')", FLIGHT);
-                    Awaitility.await("actual generated Stage row " + id).atMost(Duration.ofMinutes(2))
-                            .pollInterval(Duration.ofMillis(250)).untilAsserted(() -> {
-                                var observed = GeneratedSqlPublicationAssertions.requireColumnPublished(
-                                        db, "spec_catalog", name, "embedding", id);
-                                assertThat(observed.workerIncarnations()).isNotEmpty();
-                                assertThat(provider.requestCount("/v1/embeddings")).isGreaterThan(before);
-                            });
-                    published = GeneratedSqlPublicationAssertions.requireColumnPublished(
-                            db, "spec_catalog", name, "embedding", id);
+                    var originalGeneration = Awaitility.await("original Stage INSERT " + append.queryId())
+                            .atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(250))
+                            .ignoreException(AssertionError.class).until(() -> IndependentGeneratedAppend.observe(processes,
+                                    append.queryId(), "spec_catalog", "default", name, "embedding", id),
+                                    java.util.Objects::nonNull);
+                    assertThat(originalGeneration.receipt().workerIncarnations()).isNotEmpty();
+                    assertThat(provider.requestCount("/v1/embeddings")).isGreaterThan(before);
+                    originals.add(originalGeneration);
                 }
-                assertThat(published).isNotNull();
+                var produced = originals.get(originals.size() - 1);
+                var published = produced.receipt();
                 if (!remote) processes.startSecondWorker();
                 long beforeRead = provider.requestCount("/v1/embeddings");
                 var outputs = new ArrayList<DatasetExternalMediaManifest.DeclaredMember>();
@@ -498,8 +483,8 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                     }
                     assertThat(rows.next()).isFalse();
                 }
-                requireExactInputWitnesses(db, processes.warehouse().resolve("dataset-artifacts"),
-                        name, published.manifestDigest(), dimension, rowWitness, remote ? storage : null, oss);
+                requireExactInputWitnesses(produced, processes.warehouse().resolve("dataset-artifacts"),
+                        dimension, rowWitness, remote ? storage : null, oss);
                 if (oss != null) oss.clearRequestsAfterReplacement();
                 // These exact rows came from the published generation, not a new provider call.
                 assertThat(provider.requestCount("/v1/embeddings")).isEqualTo(beforeRead);
@@ -526,8 +511,7 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                         .put("programSha256", Sha256Digests.sha256Hex("retained-text-vector-v1:exact-source-generated-row"))
                         .put("parametersSha256", receiptSha).put("modelSha256", model)
                         .putNull("supersedes").put("outputSchemaSha256", schema);
-                var originalReceipt = GeneratedSqlPublicationAssertions.requireNativeReceipt(
-                        db, "spec_catalog", name, "embedding", published.manifestDigest());
+                var originalReceipt = produced.nativeReceipt(SharedAiProvider.EMBEDDING_LOGICAL_MODEL);
                 assertThat(originalReceipt.sourceSnapshot()).isEqualTo(published.snapshot());
                 assertThat(originalReceipt.sourceId()).isEqualTo(table);
                 recipe.set("nativeGeneratedValue", JsonMapperFactory.create().valueToTree(originalReceipt));
@@ -596,26 +580,19 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                 String derivedManifest = api.get(path).required("manifestSha256").asText();
                 String derivedRoot = api.get(path + "/external-media?manifestSha256=" + derivedManifest)
                         .required("mediaRootSha256").asText();
-                requireOriginalModelReceipt(db, derivedRoot, recipe, receiptSha, model);
-                assertThat(recipe.has("nativeGeneratedValue")).isTrue();
-                // Protect the exact original Native recipe itself, not only its external FILE root.
-                try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                        SELECT definition_json->'external_media_derivation'->'nativeGeneratedValue'->>'generation'
-                        FROM training_dataset_versions
-                        WHERE catalog_name='spec_catalog' AND schema_name='default'
-                          AND dataset_name='model_vectors' AND version=1
-                        """); var rows = statement.executeQuery()) {
-                    assertThat(rows.next()).isTrue();
-                    assertThat(rows.getString(1)).isEqualTo(originalReceipt.generation());
-                    assertThat(rows.next()).isFalse();
-                }
+                var proof = files.meta().derivedRecipe(files.coordinator(), "spec_catalog", "default", "model_vectors",
+                        1, derivedManifest, derivedRoot);
+                assertThat(proof.parameters()).isEqualTo(receiptSha);
+                assertThat(proof.model()).isEqualTo(model);
+                assertThat(proof.recipe()).isEqualTo(DatasetDefinitionJson.fragmentSha256(recipe));
+                assertThat(proof.generation()).isEqualTo(originalReceipt.generation());
                 // Advance the live generated table. The exact Dataset must still
                 // read only its original two physical rows and original generation.
-                processes.command("INSERT INTO " + table + " (id, content) VALUES (3, 'later unrelated row')", FLIGHT);
+                var later = processes.command("INSERT INTO " + table + " (id, content) VALUES (3, 'later unrelated row')", FLIGHT);
                 String originalSnapshot = published.snapshot();
                 Awaitility.await("later generated generation").atMost(Duration.ofMinutes(2)).untilAsserted(() ->
-                        assertThat(GeneratedSqlPublicationAssertions.requireColumnPublished(
-                                db, "spec_catalog", name, "embedding", 3).snapshot()).isNotEqualTo(originalSnapshot));
+                        assertThat(IndependentGeneratedAppend.observe(processes, later.queryId(), "spec_catalog", "default",
+                                name, "embedding", 3).receipt().snapshot()).isNotEqualTo(originalSnapshot));
                 long beforeReopen = provider.requestCount("/v1/embeddings");
                 processes.verifyInstalledModelVector(derivedManifest, derivedRoot, witness.toString());
                 processes.verifyInstalledModelVector(derivedManifest, derivedRoot, witness.toString());
@@ -648,47 +625,47 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
      * pair them by the original source object and row locator, and compare their
      * input witness to the observed Stage window and published output vector bytes.
      */
-    private static void requireExactInputWitnesses(javax.sql.DataSource db, java.nio.file.Path artifactRoot,
-            String table, String manifest, int dimension, com.fasterxml.jackson.databind.node.ArrayNode expected,
+    private static void requireExactInputWitnesses(IndependentGeneratedAppend produced, java.nio.file.Path artifactRoot,
+            int dimension, com.fasterxml.jackson.databind.node.ArrayNode expected,
             IndependentStageStorage remote, GeneratedValuesOssObjects oss) throws Exception {
         var pairs = new java.util.HashMap<String, java.util.Map<String, byte[]>>();
-        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT o.source_object_id,o.object_role,o.opaque_uri,o.size_bytes,o.checksum_sha256,o.row_count,
-                       o.exact_revision_provider,o.exact_revision_key,o.exact_revision_version
-                FROM generated_value_artifacts g
-                JOIN generated_value_generation_manifests m ON m.tenant_id=g.tenant_id
-                  AND m.artifact_id=g.artifact_id AND m.generation=g.active_generation
-                  AND m.source_snapshot=g.active_source_snapshot
-                JOIN artifact_build_jobs j ON j.tenant_id=m.tenant_id AND j.artifact_id=m.artifact_id
-                  AND j.staging_generation=m.generation AND j.source_snapshot=m.source_snapshot
-                JOIN artifact_build_outputs o ON o.tenant_id=j.tenant_id AND o.job_id=j.job_id
-                WHERE g.catalog_name='spec_catalog' AND g.schema_name='default' AND g.table_name=?
-                  AND g.target_column='embedding' AND m.manifest_sha256=? AND m.state='ACTIVE'
-                  AND m.format_major=3 AND j.state='PUBLISHED'
-                """)) {
-            statement.setString(1, table);
-            statement.setString(2, manifest);
-            try (var rows = statement.executeQuery()) {
-                while (rows.next()) {
-                    assertThat(pairs.size()).isLessThanOrEqualTo(expected.size());
-                    assertThat(rows.getLong(6)).as("One admitted source row per physical object in fixture")
-                            .isEqualTo(1);
-                    var pair = pairs.computeIfAbsent(rows.getString(1), ignored -> new java.util.HashMap<>());
-                    assertThat(pair).doesNotContainKey(rows.getString(2));
-                    byte[] content;
-                    if (remote == null) {
-                        assertThat(rows.getString(7)).isNull();
-                        content = readExactArtifact(artifactRoot, rows.getString(3), rows.getLong(4), rows.getString(5));
-                    } else if (oss != null) {
-                        content = oss.readOriginalThenReplaceLatest(rows.getString(3), rows.getLong(4),
-                                rows.getString(5), rows.getString(7), rows.getString(8), rows.getString(9));
-                    } else {
-                        content = GeneratedValuesVersionedFixture.readOriginalThenReplaceLatest(remote, rows.getString(3),
-                                rows.getLong(4), rows.getString(5), rows.getString(7), rows.getString(8), rows.getString(9));
-                    }
-                    pair.put(rows.getString(2), content);
-                }
+        assertThat(produced.formatMajor()).isEqualTo(3);
+        assertThat(produced.objects()).hasSize(expected.size() * 2);
+        for (var object : produced.objects()) {
+            assertThat(object.getRowCount()).as("One admitted source row per physical object in fixture").isOne();
+            var pair = pairs.computeIfAbsent(object.getSourceObjectId(), ignored -> new java.util.HashMap<>());
+            assertThat(pair).doesNotContainKey(object.getObjectRole());
+            String uri = object.getOpaqueUri(), digest = java.util.HexFormat.of().formatHex(
+                    object.getChecksum().getDigest().toByteArray());
+            long size = object.getSizeBytes();
+
+            byte[] content;
+            if (remote == null) {
+                assertThat(object.hasExactRevision()).isFalse();
+                assertThat(object.getS3VersionId()).isEmpty();
+                content = readExactArtifact(artifactRoot, uri, size, digest);
+            } else {
+                assertThat(object.hasExactRevision()).isTrue();
+                var original = org.pangrova.protocol.storage.ObjectRevisionCodec.decode(object.getExactRevision());
+                assertThat(original.matchesArtifact(java.net.URI.create(uri), size, object.getS3VersionId())).isTrue();
+                var provider = original.provider().name();
+                var key = original.objectKey();
+                var version = original.versionId();
+                var storageRoot = oss == null ? "s3://" + remote.sourceBucket() + "/" + GeneratedValuesVersionedFixture.PREFIX
+                        : oss.root();
+                var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                        org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.REVISION_PROFILE,
+                        original.provider(), storageRoot, oss == null ? remote.directEndpoint().toString() : oss.endpoint(),
+                        oss == null ? "us-east-1" : "cn-hangzhou", java.util.Map.of(),
+                        java.util.Map.of("path-style-access", "true"));
+                String prefix = GeneratedValuesVersionedFixture.PREFIX + "/";
+                assertThat(key).startsWith(prefix);
+                assertThat(location.exactRevision(key.substring(prefix.length()), version, size)).isEqualTo(original);
+                content = oss == null
+                        ? GeneratedValuesVersionedFixture.readOriginalThenReplaceLatest(remote, uri, size, digest, provider, key, version)
+                        : oss.readOriginalThenReplaceLatest(uri, size, digest, provider, key, version);
             }
+            pair.put(object.getObjectRole(), content);
         }
         assertThat(pairs).hasSize(expected.size());
         var unmatched = new java.util.HashMap<String, com.fasterxml.jackson.databind.node.ObjectNode>();
@@ -750,28 +727,6 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
         byte[] bytes = new byte[8];
         buffer.get(bytes);
         assertThat(new String(bytes, StandardCharsets.US_ASCII)).isEqualTo(expected);
-    }
-
-    private static void requireOriginalModelReceipt(javax.sql.DataSource db, String root, JsonNode recipe,
-            String receipt, String model) throws Exception {
-        try (var c = db.getConnection(); var statement = c.prepareStatement("""
-                SELECT v.definition_json->'external_media_derivation'->>'parametersSha256',
-                    v.definition_json->'external_media_derivation'->>'modelSha256',
-                    r.derivation_recipe_sha256
-                FROM training_dataset_versions v
-                JOIN training_dataset_external_media_roots r USING
-                    (tenant_id,catalog_name,schema_name,dataset_name,version)
-                WHERE r.root_sha256=?
-                """)) {
-            statement.setString(1, root);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo(receipt);
-                assertThat(rows.getString(2)).isEqualTo(model);
-                assertThat(rows.getString(3)).isEqualTo(DatasetDefinitionJson.fragmentSha256(recipe));
-                assertThat(rows.next()).isFalse();
-            }
-        }
     }
 
     private record ModelInput(int id, String member, String sha256, float[] independent) {}

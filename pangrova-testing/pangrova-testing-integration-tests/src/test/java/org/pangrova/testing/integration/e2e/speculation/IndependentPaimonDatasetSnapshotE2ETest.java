@@ -485,6 +485,11 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
     }
 
 
+    private static String datasetTableSql(String catalog) {
+        return "CREATE TABLE " + catalog + ".db.docs (id BIGINT) WITH ('file.format'='parquet',"
+                + "'manifest.merge-min-count'='1000')";
+    }
+
     record Published(ProcessPaimonCatalog host, org.pangrova.protocol.catalog.PaimonRetainedPublication publication,
             String key) {
         org.apache.paimon.Snapshot acceptedSdkSnapshot() {
@@ -501,8 +506,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         var report = IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, reports, catalog);
         processes.enrollPaimonCompaction(catalog, report);
         String name = catalog + ".db.docs";
-        processes.command("CREATE TABLE " + name + " (id BIGINT) WITH ('file.format'='parquet',"
-                + "'manifest.merge-min-count'='1000')", FLIGHT);
+        processes.command(datasetTableSql(catalog), FLIGHT);
         var host = processes.paimon(catalog);
         var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
         var result = new ArrayList<Published>();
@@ -565,12 +569,13 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
             var endpoint = startVersionedMinio(minio);
             try {
                 processes.allowCatalog("lake", "db");
-                processes.enablePaimonMinio();
+                processes.provisionPaimonFirstRead(PaimonQualificationCatalog.minio("lake", "warehouse", endpoint),
+                        datasetTableSql("lake"));
                 processes.enableOrdinaryWriteReceipts();
                 if (!mixed) processes.enablePhysicalDatasetQualification();
                 processes.startCoordinatorAndFirstWorker();
                 processes.createSourceCatalog();
-                declarePaimonCatalog(processes, endpoint);
+                processes.verifyProvisionedPaimon();
                 processes.startSecondWorker();
                 var publications = publishForSql(processes, "lake");
                 var old = publications.get(0);

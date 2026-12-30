@@ -305,6 +305,16 @@ final class IndependentStageStorage implements AutoCloseable {
     String sourceBucket() { return source; }
     String managedBucket() { return managed; }
 
+    org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring retainedStageKeys(
+            org.pangrova.file.api.FileCapabilityKeys deployment) {
+        return org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring.resolve(
+                deployment.activeGeneration(), deployment.generations(), reference -> {
+                    var installed = org.pangrova.security.api.secret.SecretReference.of("ENV", "PANGROVA_E2E_FILE_CAPABILITY_KEY");
+                    if (!installed.equals(reference)) throw new IllegalArgumentException("Foreign Stage key reference");
+                    return key;
+                });
+    }
+
     org.pangrova.filesystem.api.object.ObjectLocation managedLocation() {
         var config = new org.pangrova.config.file.FileStorageConfig(workerProperties(directory));
         return org.pangrova.filesystem.api.blob.BlobStorageFactory.requireExactManagedLocation(config.providerProperties(),

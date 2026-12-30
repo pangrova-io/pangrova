@@ -7,6 +7,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.meta.v1.LanceClosedDataFile;
 import org.pangrova.protocol.meta.v1.LanceDeclarationObservation;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Destination;
 import org.pangrova.metastore.client.codec.MetaWireCodec;
@@ -142,12 +143,21 @@ public final class LanceDeclarationClient {
         var closed = row.getManifest();
         var fingerprint = HexFormat.of().formatHex(SourceAuthorityChecks.copyDigest(
                 row.getCommitFingerprint().toByteArray(), "Lance original publication"));
-        var uri = row.getDatasetUri() + "/_pangrova/prepared/" + fingerprint + ".manifest";
-        var revision = new ExactObjectRevision(StorageObjectScope.remoteProvider(uri).orElseThrow(), scope,
-                closed.getObjectKey(), closed.getVersionId(), closed.getSizeBytes());
-        if (!revision.matchesLocation(uri, closed.getSizeBytes())) throw invalid(ERROR);
+        return Optional.of(new Parent(fingerprint, manifest(row.getDatasetUri(), fingerprint, scope, closed)));
+    }
+
+    private static ExactReceipt manifest(String dataset, String fingerprint, String scope, LanceClosedDataFile closed) {
+        // This is the canonical NativeAcceptedRoot path, never a lookup of the current provider object.
+        var uri = dataset + "/_pangrova/prepared/" + fingerprint + ".manifest";
         var digest = SourceAuthorityChecks.copyDigest(closed.getSha256().toByteArray(), "Lance manifest");
-        return Optional.of(new Parent(fingerprint, new ExactReceipt(uri, revision, HexFormat.of().formatHex(digest))));
+        try {
+            var revision = new ExactObjectRevision(StorageObjectScope.requireRemoteProvider(uri), scope,
+                    closed.getObjectKey(), closed.getVersionId(), closed.getSizeBytes());
+            if (!revision.matchesLocation(uri, closed.getSizeBytes())) throw invalid(ERROR);
+            return new ExactReceipt(uri, revision, HexFormat.of().formatHex(digest));
+        } catch (IllegalArgumentException invalidObject) {
+            throw invalid(ERROR);
+        }
     }
 
     /** A Stage permit already identifies the exact table. Never resolve a replacement under its old name. */
@@ -177,7 +187,8 @@ public final class LanceDeclarationClient {
     }
 
     public record BlobAcceptance(String queryId, String commitFingerprint, long version, long rows, int fieldId,
-                                 String uri, String storageScope, String manifestSha256, boolean currentHead) {}
+                                 String uri, String storageScope, String manifestSha256, boolean currentHead,
+                                 ExactReceipt manifest) {}
 
     /** Resolve a single accepted original in its current catalog generation, without disclosing other publications. */
     public BlobAcceptance acceptedBlob(SourceCoordinatorActor actor, Name name, long version,
@@ -208,12 +219,16 @@ public final class LanceDeclarationClient {
                 row.getApplied(), row.getObservedAt(), deadline);
         workflow.limit(ReadObservationChecks.requireExpiry(observed, row.getObservationExpiresAt(), deadline, ERROR));
         var hex = HexFormat.of();
-        return new BlobAcceptance(row.getExecutionId(), hex.formatHex(SourceAuthorityChecks.copyDigest(
-                row.getFingerprint().toByteArray(), "Lance original fingerprint")), version, row.getRows(),
-                row.getBlobFieldId(), row.getDatasetUri(), hex.formatHex(SourceAuthorityChecks.copyDigest(
-                row.getStorageScopeSha256().toByteArray(), "Lance original storage")),
-                hex.formatHex(SourceAuthorityChecks.copyDigest(row.getManifestSha256().toByteArray(),
-                        "Lance original manifest")), row.getCurrentHead());
+        var originalFingerprint = hex.formatHex(SourceAuthorityChecks.copyDigest(
+                row.getFingerprint().toByteArray(), "Lance original fingerprint"));
+        var scope = hex.formatHex(SourceAuthorityChecks.copyDigest(row.getStorageScopeSha256().toByteArray(),
+                "Lance original storage"));
+        if (!row.hasManifest() || row.getManifest().getSizeBytes() <= 0
+                || row.getManifest().getSizeBytes() > 256L * 1024 * 1024
+                || !row.getManifest().getSha256().equals(row.getManifestSha256())) throw invalid(ERROR);
+        var closed = manifest(row.getDatasetUri(), originalFingerprint, scope, row.getManifest());
+        return new BlobAcceptance(row.getExecutionId(), originalFingerprint, version, row.getRows(),
+                row.getBlobFieldId(), row.getDatasetUri(), scope, closed.sha256(), row.getCurrentHead(), closed);
     }
 
     /** Only the admitted table, task owner, current ACL and original run may borrow physical members. */

@@ -164,6 +164,15 @@ pub fn read_index_directory(
         {
             return Err(err("incorrect generation in publication history"));
         }
+        // A remote active generation is usable only while its original enrolled writer's
+        // sealed object slots and source pin still agree at this same cut. Never infer
+        // custody from paths in a historical manifest or HEAD the provider afresh.
+        if active.iter().any(|h| &h.id == id)
+            && record.intent.files.iter().any(|m| m.original.is_some())
+            && !active_remote_originals(&mut selected, generation, &record.intent)?
+        {
+            return Ok(None);
+        }
         publication = Some(*record);
     }
     Ok((!selected.exhausted).then_some(Observation {
@@ -174,4 +183,49 @@ pub fn read_index_directory(
         rows,
         valid_through: until,
     }))
+}
+
+fn active_remote_originals(
+    selected: &mut Selected<'_, '_>,
+    generation: u64,
+    intent: &publication::Intent,
+) -> io::Result<bool> {
+    use indexing::{custody, pin};
+    let key = pin::key(generation, &intent.id, &intent.owner).map_err(err)?;
+    let Some(SourceCell::IndexPin(held)) = selected.source(key)? else {
+        return Ok(false);
+    };
+    if held.id != intent.id
+        || held.owner != intent.owner
+        || held.phase != pin::Phase::Drained
+        || held.source.directory_revision != intent.directory_revision
+        || held.source.authorization_revision != intent.authorization_revision
+        || held.source.catalog_revision != intent.catalog_revision
+        || held.source.physical != intent.physical
+        || held
+            .source
+            .logical
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            != intent.source
+    {
+        return Ok(false);
+    }
+    for m in &intent.files {
+        let key = custody::key(generation, &intent.id, &intent.owner, m.sequence).map_err(err)?;
+        let Some(SourceCell::IndexArtifact(slot)) = selected.source(key)? else {
+            return Ok(false);
+        };
+        if selected.exhausted
+            || slot.id != intent.id
+            || slot.owner != intent.owner
+            || slot.sealed.as_ref() != Some(m)
+            || m.original.is_none()
+            || slot.started.as_ref().and_then(|x| x.original.as_ref()) != m.original.as_ref()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(!selected.exhausted)
 }

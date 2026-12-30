@@ -17,7 +17,10 @@ import java.util.UUID;
 /** Reuses the production manifest and versioned reservation decoders on a single original held parent cut. */
 public record MetaPublishedStageMember(long parentFence, UUID candidate, UUID winner,
         ExactObjectRevision candidateVersion, ExactObjectRevision winnerVersion, String sourceSha256,
-        String fingerprint, String snapshotSha256) {
+        String fingerprint, String snapshotSha256,
+        StageImportManifest manifest, StageImportRows.Target target, long version, String sqlSha256,
+        org.pangrova.persistence.file.api.importing.StageImportStore.FrozenNativeClaim claim,
+        StageImportRows.FrozenExactRows locators, StageImportManifest.JoinedExactCopy joined) {
     public static MetaPublishedStageMember read(DataInputStream in, UUID id, String manifestHash, String tenant,
             String principal, ObjectLocation destination) throws IOException {
         long fence = in.readLong();
@@ -42,9 +45,28 @@ public record MetaPublishedStageMember(long parentFence, UUID candidate, UUID wi
         var slot = MetaStageReservation.read(frame(in, 64 * 1024), manifest, 0, destination).orElseThrow();
         var winner = slot.selected().orElseThrow();
         var completed = slot.completed().orElseThrow();
+        var locators = MetaExactStagePreparation.frozenRows(manifest, child, frame(in, 48 * 1024));
+        var read = MetaStageFrozenReadJournal.decode(manifest, child, frame(in, 72 * 1024)).orElseThrow();
+        var issuance = read.issue();
+        var seal = org.pangrova.protocol.v2.TaskAdmissionSealRequest.parseFrom(issuance.original().admissionSeal());
+        var sourceOwner = seal.getAttempt().getExecutionOwner();
+        if (read.phase() != MetaStageFrozenReadJournal.JOINED || !issuance.workerId().equals(claim.workerId())
+                || !issuance.original().eventId().equals(claim.readIssuanceId()) || read.bytes() != source.sizeBytes()
+                || !read.rows().equals(claim.rowManifestSha256()) || sourceOwner.getOwnerId().isBlank()
+                || sourceOwner.getOwnerIncarnation().isBlank()
+                || sourceOwner.getFencingToken() != seal.getAttempt().getFencingToken() || seal.getAttempt().getFencingToken() <= 0
+                || !claim.physicalProjectionSha256().equals(MetaStageChildCommits.hex(
+                        child.getObservedNativeProjectionSha256())) || !child.getNativeDispatchAuthorized()) {
+            throw new IOException("Missing joined original read or Native projection");
+        }
+        var content = slot.original().content();
+        var copy = new StageImportManifest.JoinedExactCopy(content, new org.pangrova.filesystem.api.blob.ManagedFileRevision(
+                winner.publicationId(), winner.object(), content.mimeType(), winner.revision()));
         return new MetaPublishedStageMember(fence, slot.original().publicationId(), winner.publicationId(),
                 completed, winner.revision(), source.sha256(), MetaStageChildCommits.hex(child.getCommitFingerprint()),
-                MetaStageChildCommits.hex(child.getSnapshotManifestSha256()));
+                MetaStageChildCommits.hex(child.getSnapshotManifestSha256()),
+                manifest, original.destination().target(), Math.addExact(child.getBaseVersion(), 1),
+                MetaStageChildCommits.hex(child.getSqlSha256()), claim, locators, copy);
     }
 
     private static ByteString frame(DataInputStream in, int bound) throws IOException {

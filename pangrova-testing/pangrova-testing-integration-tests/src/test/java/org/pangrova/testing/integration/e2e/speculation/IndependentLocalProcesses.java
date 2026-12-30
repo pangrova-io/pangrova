@@ -1422,7 +1422,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             fixtures.add(fixture);
             fixtures.addAll(coordinatorQualification.supportingFixtures());
             classpath = ProcessFixtureClasspath.append(classpath, fixtures);
-            if (!canonicalFrozenStageCoordinator) main = fixture.getName();
+            main = canonicalFrozenStageCoordinator ? FrozenStageTerminalFixtureMain.class.getName() : fixture.getName();
         }
         coordinator = launch("coordinator", classpath, main,
                 artifacts.coordinatorPlugins(), coordinatorYaml(cdcKafkaBootstrap != null || indexing ? "COMBINED" : "QUERY"),
@@ -2482,6 +2482,21 @@ final class IndependentLocalProcesses implements AutoCloseable {
     void enablePaimonMinio() {
         if (coordinator != null) throw new IllegalStateException("Install fixture credentials before role startup");
         paimonMinio = true;
+    }
+
+    void provisionPaimonFirstRead(PaimonQualificationCatalog input, String firstTableSql) {
+        enablePaimonMinio();
+        security.provisionPaimon(PaimonFirstReadProvisioning.forStatement(input, firstTableSql));
+    }
+
+    /** Contains no CREATE of its own: the bootstrap operator must already have committed this exact revision. */
+    void verifyProvisionedPaimon() throws IOException {
+        var seed = security.paimonFirstRead().orElseThrow();
+        var current = security.meta().catalog(coordinatorId(), seed.catalog().name());
+        var expected = seed.input().expected(current);
+        if (!seed.catalog().sourceDeclaration().equals(expected) || paimonInputs.putIfAbsent(seed.catalog().name(), expected) != null) {
+            throw new IOException("Original operator-provisioned Paimon declaration changed");
+        }
     }
 
     void declarePaimonFixture(PaimonQualificationCatalog catalog) throws Exception {

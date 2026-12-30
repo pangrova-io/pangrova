@@ -103,8 +103,13 @@ record MetaStageFrozenReadJournal(MetaStageImportIntents requests, MetaStageImpo
         var publication = row.stored().publication();
         var original = row.job().manifest().orElseThrow();
         if (publication.frozen().isEmpty() || publication.child() == null) throw changed();
-        var body = publication.originalFrozenRead();
+        return decode(original, publication.child(), publication.originalFrozenRead());
+    }
+
+    static Optional<Retained> decode(org.pangrova.file.api.importing.StageImportManifest original,
+            org.pangrova.protocol.meta.v1.StageImportChild child, ByteString body) {
         if (body.isEmpty()) return Optional.empty();
+        if (body.size() > MAX_BYTES) throw changed();
         try (var in = new DataInputStream(body.newInput())) {
             if (in.readUnsignedByte() != 1) throw changed();
             int phase = in.readUnsignedByte();
@@ -117,7 +122,7 @@ record MetaStageFrozenReadJournal(MetaStageImportIntents requests, MetaStageImpo
                 UUID event = id(r);
                 if (!hash(r).equals(original.sha256())) throw changed();
                 String rows = hash(r);
-                if (!rows.equals(MetaStageChildCommits.hex(publication.child().getRowsSha256()))
+                if (!rows.equals(MetaStageChildCommits.hex(child.getRowsSha256()))
                         || !event.equals(FrozenReadIdentity.issue(original.importId(), original.sha256(), rows))) {
                     throw changed();
                 }

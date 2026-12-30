@@ -21,7 +21,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Original INSERT, immutable published source manifest and the complete original pair from each fenced Native attempt. */
 record IndependentGeneratedAppend(PublicationReceipt receipt, String stagingUri, int formatMajor,
-        List<ArtifactObject> objects) {
+        List<ArtifactObject> objects, String artifact, String generation, String source, String target,
+        java.util.Map<String,String> modelSignatures) {
+    org.pangrova.testing.integration.e2e.ai.GeneratedSqlPublicationAssertions.NativeReceipt nativeReceipt(String logicalModel) {
+        var signature = java.util.Objects.requireNonNull(modelSignatures.get(logicalModel), "Model not in original dispatch");
+        return new org.pangrova.testing.integration.e2e.ai.GeneratedSqlPublicationAssertions.NativeReceipt(artifact,
+                generation, source, receipt.snapshot(), receipt.manifestDigest(), target, signature);
+    }
+
     static IndependentGeneratedAppend observe(IndependentLocalProcesses p, String query, String catalog, String schema,
             String table, String column, int rows) throws Exception {
         var a = p.stageAuthority();
@@ -37,7 +44,17 @@ record IndependentGeneratedAppend(PublicationReceipt receipt, String stagingUri,
                 observedScope = in.readUTF(), key = in.readUTF(), version = in.readUTF();
         long size = in.readLong();
         String job = in.readUTF(), canonical = in.readUTF(), manifest = in.readUTF(), reports = in.readUTF(),
-                generation = in.readUTF(), staging = in.readUTF(), source = in.readUTF();
+                generation = in.readUTF(), artifact = in.readUTF();
+        int modelCount = in.readInt();
+        if (modelCount <= 0 || modelCount > 256) throw new IOException("Invalid original model roster");
+        var models = new java.util.HashMap<String,String>();
+        for (int i=0; i<modelCount; i++) {
+            String name = in.readUTF(), signature = in.readUTF();
+            if (models.putIfAbsent(name, signature) != null || !Sha256Digests.isSha256Hex(signature)) {
+                throw new IOException("Invalid original dispatch model");
+            }
+        }
+        String staging = in.readUTF(), source = in.readUTF();
         int major = in.readInt(), pages = in.readInt();
         if (pages <= 0 || pages > 4096) throw new IOException("Invalid Native receipt count");
         var completions = new ArrayList<ProcessMetaAuthority.NativeCompletion>();
@@ -141,7 +158,8 @@ record IndependentGeneratedAppend(PublicationReceipt receipt, String stagingUri,
         assertThat(HexFormat.of().formatHex(reportsDigest.digest())).isEqualTo(reports);
         assertThat(outputs).hasSize(2 * expectedRows);
         return new IndependentGeneratedAppend(new PublicationReceipt(Long.toString(snapshot), fingerprint, total,
-                manifest, java.util.Set.copyOf(workers)), staging, major, List.copyOf(outputs));
+                manifest, java.util.Set.copyOf(workers)), staging, major, List.copyOf(outputs), artifact, generation, source,
+                target, java.util.Map.copyOf(models));
     }
 
     private static String text(DataInputStream in) throws IOException {

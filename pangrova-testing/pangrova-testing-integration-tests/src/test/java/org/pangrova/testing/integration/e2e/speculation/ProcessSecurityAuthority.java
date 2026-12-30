@@ -39,6 +39,7 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     private boolean secondTenant;
     static final String PASSWORD = "spéc:process-password";
     static final String TENANT = "spec-process-tenant";
+    private PaimonFirstReadProvisioning paimonFirst;
     private ProcessMetaAuthority authority;
     private String externalCatalog;
     private final String queryPeerKey = newQueryPeerKey();
@@ -165,6 +166,15 @@ final class ProcessSecurityAuthority implements AutoCloseable {
             externalCatalog = url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema;
         }
         return externalCatalog;
+    }
+
+    void provisionPaimon(PaimonFirstReadProvisioning seed) {
+        if (storageCreated || paimonFirst != null) throw new IllegalStateException("Paimon seed must precede startup");
+        paimonFirst = java.util.Objects.requireNonNull(seed);
+    }
+
+    java.util.Optional<PaimonFirstReadProvisioning> paimonFirstRead() {
+        return java.util.Optional.ofNullable(paimonFirst);
     }
 
     void writeRoster(DataOutputStream writer) throws IOException {

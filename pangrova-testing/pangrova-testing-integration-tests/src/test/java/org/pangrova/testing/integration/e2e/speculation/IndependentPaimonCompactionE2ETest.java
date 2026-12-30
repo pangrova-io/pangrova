@@ -105,6 +105,15 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
 
     private static void withVersionedCatalog(Path reports, boolean scalar, boolean sequence, CatalogScenario scenario)
             throws Exception {
+        withVersionedCatalog(reports, scalar, sequence, null, scenario);
+    }
+
+    static void withFirstReadCatalog(Path reports, String originalTableSql, CatalogScenario scenario) throws Exception {
+        withVersionedCatalog(reports, false, false, java.util.Objects.requireNonNull(originalTableSql), scenario);
+    }
+
+    private static void withVersionedCatalog(Path reports, boolean scalar, boolean sequence, String firstReadSql,
+            CatalogScenario scenario) throws Exception {
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
@@ -112,11 +121,14 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                     .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
                             AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
                 processes.allowCatalog("lake", "db");
-                processes.enablePaimonMinio();
+                if (firstReadSql == null) processes.enablePaimonMinio();
+                else processes.provisionPaimonFirstRead(PaimonQualificationCatalog.minio("lake", "warehouse", endpoint),
+                        firstReadSql);
                 processes.enableOrdinaryWriteReceipts();
                 if (scalar) processes.configureScalarArtifacts(INDEX_ROOT);
                 processes.startCoordinatorAndFirstWorker();
-                IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
+                if (firstReadSql == null) IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
+                else processes.verifyProvisionedPaimon();
                 var signedInput = unqualifiedCreate(processes, reports, "lake");
                 if (sequence) processes.enrollPaimonSequence("lake", signedInput);
                 else processes.enrollPaimonCompaction("lake", signedInput);

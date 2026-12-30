@@ -238,7 +238,7 @@ pub fn read_lance_blob_acceptance(
         blob_field_id: root.blob_field_id,
         dataset_uri: s.dataset_uri.clone(),
         storage_scope_sha256: s.exact_storage_scope_sha256,
-        manifest_sha256: root.manifest.content_sha256,
+        manifest: root.manifest.clone(),
         current_head: root.version == head.version,
     }))
 }

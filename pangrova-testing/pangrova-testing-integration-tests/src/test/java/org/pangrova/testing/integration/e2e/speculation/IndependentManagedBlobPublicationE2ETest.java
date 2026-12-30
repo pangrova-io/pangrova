@@ -125,7 +125,9 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 + definition.replace("'", "''") + "'", ResultProtocol.GRPC_TLS);
         processes.query("ALTER TRAINING DATASET " + dataset + " PUBLISH VERSION 1", ResultProtocol.GRPC_TLS);
 
-        String historicalSource = acceptedManifestSha256(processes.metadataDataSource(), initial.fingerprint(), 1);
+        var original = processes.stageAuthority().acceptedBlob(CATALOG, TABLE, 1, initial.executionId(), initial.fingerprint());
+        assertThat(original.manifest().revision().provider()).isEqualTo(org.pangrova.common.enums.StorageType.S3);
+        String historicalSource = original.manifest().sha256();
         var id = new DatasetVersionId("spec_catalog", "default", "historical_blob", 1);
         var pageReport = reports.resolve("published-singleton-fixture.json");
         String originalManifest;
@@ -396,23 +398,6 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         }
     }
 
-    private static String acceptedManifestSha256(DataSource db, String fingerprint, long version) throws Exception {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT manifest_sha256 FROM managed_source_publications
-                WHERE fingerprint=? AND published_version=? AND state='ACCEPTED'
-                """)) {
-            query.setString(1, fingerprint);
-            query.setLong(2, version);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                byte[] sha = rows.getBytes(1);
-                assertThat(sha).hasSize(32);
-                assertThat(rows.next()).isFalse();
-                return HexFormat.of().formatHex(sha);
-            }
-        }
-    }
-
     private static void verifyGenerations(IndependentLocalProcesses processes, DataSource db, ManagedBlobQualificationMain.Generations generations,
             S3Client s3, Map<String, WorkerExecutionIdentity> workers) throws Exception {
         var initial = generations.initial();
@@ -454,6 +439,9 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         assertThat(entry.committedHead()).isEqualTo(version + 1L);
         assertThat(admission.base()).isEqualTo(version - 1L);
         assertThat(entry.table()).isEqualTo(processes.lance(CATALOG, "default", TABLE).table());
+        var exact = processes.stageAuthority().acceptedBlob(CATALOG, TABLE, version, receipt.executionId(), receipt.fingerprint());
+        assertThat(exact.rows()).isEqualTo(version);
+        assertThat(exact.currentHead()).isEqualTo(version == 3);
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT h.visible_version,h.row_count AS current_rows,p.state,p.published_version,p.row_count,
                        p.inherited_membership,b.member_count,b.candidate_observation_bytes,

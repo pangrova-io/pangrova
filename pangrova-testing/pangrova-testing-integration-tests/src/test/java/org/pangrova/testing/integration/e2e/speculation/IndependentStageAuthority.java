@@ -34,6 +34,11 @@ record IndependentStageAuthority(IndependentLocalProcesses processes, ProcessMet
         return meta.originalWriteReceipt(coordinator, executionId);
     }
 
+    ProcessMetaAuthority.AcceptedBlob acceptedBlob(String catalog, String table, long version,
+            String execution, String fingerprint) throws IOException {
+        return meta.acceptedBlob(coordinator, catalog, "default", table, version, execution, fingerprint);
+    }
+
     void reviewerCatalog() throws SQLException {
         grant("ALL", "CATALOG spec_catalog", "spec_target_insert");
     }

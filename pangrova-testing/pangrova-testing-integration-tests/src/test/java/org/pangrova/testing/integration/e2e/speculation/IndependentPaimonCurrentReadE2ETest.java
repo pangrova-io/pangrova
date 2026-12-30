@@ -24,11 +24,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 class IndependentPaimonCurrentReadE2ETest extends ContainerTestBase {
     @Test
     void selectedForegroundRowsUseTheOriginalSdkVersionAfterRestart(@TempDir Path reports) throws Exception {
-        IndependentPaimonCompactionE2ETest.withVersionedCatalog(reports, (processes, objects) -> {
-            String table = "lake.db.docs";
+        String table = "lake.db.docs";
+        String create = "CREATE TABLE " + table + " (id BIGINT) WITH ('file.format'='parquet',"
+                + "'manifest.merge-min-count'='1000')";
+        IndependentPaimonCompactionE2ETest.withFirstReadCatalog(reports, create, (processes, objects) -> {
             var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
-            processes.command("CREATE TABLE " + table + " (id BIGINT) WITH ('file.format'='parquet',"
-                    + "'manifest.merge-min-count'='1000')", ResultProtocol.GRPC_TLS);
+            processes.command(create, ResultProtocol.GRPC_TLS);
             assertThat(rows(processes, table)).isEmpty();
             try (var connection = processes.openJdbc(); var sql = connection.createStatement();
                     var count = sql.executeQuery("SELECT COUNT(*) FROM " + table)) {

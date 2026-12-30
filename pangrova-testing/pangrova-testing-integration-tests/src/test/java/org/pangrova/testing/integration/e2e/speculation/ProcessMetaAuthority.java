@@ -54,6 +54,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
         ownsObjects = storage == null;
         objects = ownsObjects ? new IndependentStageStorage() : storage;
         Process started = null;
+        ObjectLocation config;
         try {
             try (var trust = objects.trustSdkInIsolatedJvm();
                     var sts = StsClient.builder().endpointOverride(objects.directEndpoint()).region(Region.US_EAST_1)
@@ -61,16 +62,22 @@ final class ProcessMetaAuthority implements AutoCloseable {
                 var frame = route(sts, "source-frame");
                 frameScope = frame.revisionScopeSha256();
                 var catalog = route(sts, "catalog-config");
+                config = catalog;
                 var journal = route(sts, "query-journal");
                 queryJournal = journal;
-                started = MetaFixtureProcess.start(work, MAIN, frame.revisionScopeSha256(),
-                        catalog.revisionScopeSha256(), journal.revisionScopeSha256(), journal.baseKey());
+                var args = new java.util.ArrayList<>(List.of(frame.revisionScopeSha256(), catalog.revisionScopeSha256(),
+                        journal.revisionScopeSha256(), journal.baseKey()));
+                if (principals.paimonFirstRead().isPresent()) args.add("paimon-first-read");
+                started = MetaFixtureProcess.start(work, MAIN, args.toArray(String[]::new));
             }
             process = started;
             replies = new DataInputStream(process.getInputStream());
             commands = new DataOutputStream(process.getOutputStream());
             principals.writeRoster(commands);
             commands.flush();
+            if (principals.paimonFirstRead().isPresent()) {
+                principals.paimonFirstRead().orElseThrow().install(config, objects, replies, commands, process);
+            }
         } catch (Exception | Error failure) {
             if (started != null) started.destroyForcibly();
             if (ownsObjects) {
@@ -334,6 +341,21 @@ final class ProcessMetaAuthority implements AutoCloseable {
             java.util.UUID table, long snapshot, long revision, String digest, String root,
             ExactReceipt metadata, List<ExactReceipt> members) {}
 
+    /** Actual enrolled read, on the same deployment, table UUID, snapshot, original head and publication. */
+    synchronized java.util.Optional<RemoteRTreeEvidence> remoteRTree(String coordinator, String index, IcebergHead head)
+            throws IOException {
+        commands.write(65);
+        for (String part : List.of(coordinator, ProcessSecurityAuthority.USER, ProcessSecurityAuthority.TENANT,
+                head.deployment().catalog(), "db", "docs", index, head.deployment().incarnation(),
+                head.table().toString(), head.digest())) commands.writeUTF(part);
+        commands.writeLong(head.deployment().revision());
+        commands.writeLong(head.revision());
+        commands.writeLong(head.snapshot());
+        commands.flush();
+        response();
+        return RemoteRTreeEvidence.read(replies);
+    }
+
     synchronized IcebergHead iceberg(String coordinator, String catalog, String schema, String table)
             throws IOException {
         commands.write(26);
@@ -555,6 +577,40 @@ final class ProcessMetaAuthority implements AutoCloseable {
             org.pangrova.protocol.meta.v1.SourceIntentKind sourceKind, java.util.UUID table,
             long expectedHead, long committedHead) {}
 
+    record AcceptedBlob(String execution, String fingerprint, long version, long rows, int fieldId, String datasetUri,
+                        boolean currentHead, ExactReceipt manifest) {}
+
+    synchronized AcceptedBlob acceptedBlob(String coordinator, String catalog, String schema, String table,
+            long version, String execution, String fingerprint) throws IOException {
+        commands.write(63);
+        commands.writeUTF(coordinator);
+        commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT);
+        commands.writeUTF(catalog);
+        commands.writeUTF(schema);
+        commands.writeUTF(table);
+        commands.writeLong(version);
+        commands.writeUTF(execution);
+        commands.writeUTF(fingerprint);
+        commands.flush();
+        response();
+        var owner = replies.readUTF();
+        var membership = replies.readUTF();
+        long selected = replies.readLong();
+        long rows = replies.readLong();
+        int fieldId = replies.readInt();
+        var uri = replies.readUTF();
+        var scope = replies.readUTF();
+        boolean current = replies.readBoolean();
+        var manifest = exact(org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(uri), scope);
+        if (!owner.equals(execution) || !membership.equals(fingerprint) || selected != version || selected <= 0
+                || rows <= 0 || fieldId < 0 || manifest.revision().sizeBytes() <= 0
+                || !manifest.uri().equals(uri + "/_pangrova/prepared/" + fingerprint + ".manifest")) {
+            throw new IOException("Invalid exact original Blob receipt");
+        }
+        return new AcceptedBlob(owner, membership, selected, rows, fieldId, uri, current, manifest);
+    }
+
     synchronized java.util.Optional<OriginalWriteReceipt> originalWriteReceipt(String coordinator, String id)
             throws IOException {
         return historicalWrite(coordinator, id).map(OriginalBlobAdmissionEvidence::receipt);
@@ -743,6 +799,55 @@ final class ProcessMetaAuthority implements AutoCloseable {
                 if (process.isAlive()) process.destroyForcibly();
             }
         }
+    }
+
+    record DerivedRead(String state, String subject, long revision, long generation, long fence,
+            long witnessRevision, long witnessGeneration, boolean anchorLive) {}
+
+    record DerivedRecipe(String parameters, String model, String recipe, String generation) {}
+
+    private void derivedSelector(String coordinator, int kind) throws IOException {
+        commands.write(66);
+        commands.writeUTF(coordinator);
+        commands.writeByte(kind);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT);
+        commands.writeUTF(ProcessSecurityAuthority.USER);
+    }
+
+    private void derivedResponse() throws IOException {
+        commands.flush();
+        response();
+        int code = replies.readUnsignedByte();
+        if (code == 0) throw new IOException("Original derived Dataset selection absent");
+        if (code != 1) throw new IOException("Original derived Dataset evidence unavailable or denied");
+    }
+
+    synchronized DerivedRead derivedRead(String coordinator, String read) throws IOException {
+        derivedSelector(coordinator, 1);
+        commands.writeUTF(read);
+        derivedResponse();
+        var state = switch (replies.readUnsignedByte()) {
+            case 0 -> "PREPARING";
+            case 1 -> "ACTIVE";
+            case 2 -> "CLOSING";
+            case 3 -> "DRAINED";
+            default -> throw new IOException("Invalid lease state");
+        };
+        return new DerivedRead(state, replies.readUTF(), replies.readLong(), replies.readLong(), replies.readLong(),
+                replies.readLong(), replies.readLong(), replies.readBoolean());
+    }
+
+    synchronized DerivedRecipe derivedRecipe(String coordinator, String catalog, String schema,
+            String dataset, long version, String manifest, String root) throws IOException {
+        derivedSelector(coordinator, 2);
+        commands.writeUTF(catalog);
+        commands.writeUTF(schema);
+        commands.writeUTF(dataset);
+        commands.writeLong(version);
+        commands.writeUTF(manifest);
+        commands.writeUTF(root);
+        derivedResponse();
+        return new DerivedRecipe(replies.readUTF(), replies.readUTF(), replies.readUTF(), replies.readUTF());
     }
 
     record DatasetPin(String owner, java.util.UUID table, long snapshot, java.util.UUID reference,

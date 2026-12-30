@@ -93,7 +93,7 @@ final class IndependentFrozenStageNativePublication {
         var db = processes.metadataDataSource();
         FrozenStageTerminalGate.Snapshot beforeTerminal;
         OutputObjects outputBeforeTerminal;
-        try (var gate = FrozenStageTerminalGate.install(db, request.importId())) {
+        try (var gate = FrozenStageTerminalGate.install(root, processes, request, CATALOG, TABLE)) {
             var pending = root.resolve("request.pending");
             JsonMapperFactory.shared().writeValue(pending.toFile(), request);
             Files.move(pending, root.resolve("request.json"), StandardCopyOption.ATOMIC_MOVE);
@@ -105,7 +105,7 @@ final class IndependentFrozenStageNativePublication {
             }
             beforeTerminal = gate.awaitCommittedBeforeTerminal(TIMEOUT);
             outputBeforeTerminal = observeOutputObjects(storage);
-            // Kill, rather than drain, the Coordinator while only its terminal UPDATE is blocked.
+            // Kill, rather than drain, the Coordinator while only its original terminal Meta mutation is held.
             long crashedCoordinator = processes.coordinatorPid();
             processes.restartWithFrozenStageQualification(root, gate::release);
             assertThat(processes.coordinatorPid()).isNotEqualTo(crashedCoordinator);
@@ -132,8 +132,7 @@ final class IndependentFrozenStageNativePublication {
                 assertThat(row.sizeBytes()).isEqualTo((long) input.length);
             });
         }
-        var first = FrozenStagePublicationAssertions.observePublished(db, request.importId(),
-                ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
+        var first = FrozenStagePublishedReader.read(processes, storage, enrollment.keys(), request);
         assertThat(first.sourceManifestSha256()).isEqualTo(observed.manifestSha256());
         assertThat(first.version()).isEqualTo(beforeTerminal.version());
         assertThat(first.manifestSha256()).isEqualTo(beforeTerminal.manifestSha256());
@@ -173,8 +172,7 @@ final class IndependentFrozenStageNativePublication {
         var registeredAfterReplay = processes.stageWorkerRegistration();
         assertThat(registeredAfterReplay.workerId()).isEqualTo(worker.workerId());
         assertThat(registeredAfterReplay.workerExecutionIdentity()).isEqualTo(worker.workerExecutionIdentity());
-        var replay = FrozenStagePublicationAssertions.observePublished(db, request.importId(),
-                ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
+        var replay = FrozenStagePublishedReader.read(processes, storage, enrollment.keys(), request);
         assertThat(replay).isEqualTo(first);
         // The landing key now has a different head. All public clients must identify the original version.
         var cli = processes.cliReceipt(List.of("--stage-import-action", "status",
@@ -193,8 +191,7 @@ final class IndependentFrozenStageNativePublication {
         }
         processes.verifyInstalledStagePublication(request.importId(), first.sourceManifestSha256(), key,
                 source.sha256(), Sha256Digests.sha256Hex(input), input.length);
-        assertThat(FrozenStagePublicationAssertions.observePublished(db, request.importId(),
-                ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER)).isEqualTo(first);
+        assertThat(FrozenStagePublishedReader.read(processes, storage, enrollment.keys(), request)).isEqualTo(first);
         requireExactBytes(storage, scope, input, replay);
         var reference = PublishedLanceSchemaOracle.verifyStageFile(db, CATALOG, TABLE, COLUMN, storage,
                 root.resolve("reopened-stage-snapshot"), replay);
@@ -210,7 +207,7 @@ final class IndependentFrozenStageNativePublication {
         copyRetainedFile(root, storage, processes, replay, reference, input, updatedInput);
     }
 
-    private record FrozenStageEnrollment(String scope,
+    private record FrozenStageEnrollment(String scope, FileCapabilityKeys keys,
             org.pangrova.protocol.rest.worker.WorkerRegistrationRequest worker) {}
 
     private static FrozenStageEnrollment enrollFrozenStage(Path root, IndependentStageStorage storage,
@@ -236,7 +233,7 @@ final class IndependentFrozenStageNativePublication {
         // also needs an independent process to verify its published members.
         if (!secondWorkerStarted) processes.startSecondWorker();
         processes.enrollOrdinaryWorkers();
-        return new FrozenStageEnrollment(scope, worker);
+        return new FrozenStageEnrollment(scope, keys, worker);
     }
 
     /** Actual ordinary Stage FILE -> already accepted typed target, with independently signed original roles. */
@@ -293,8 +290,7 @@ final class IndependentFrozenStageNativePublication {
                 assertThat(row.contentSha256()).isEqualTo(Sha256Digests.sha256Hex(input));
             });
         }
-        var source = FrozenStagePublicationAssertions.observePublished(db, request.importId(),
-                ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
+        var source = FrozenStagePublishedReader.read(processes, storage, enrollment.keys(), request);
         requireExactBytes(storage, enrollment.scope(), input, source);
         var reference = PublishedLanceSchemaOracle.verifyStageFile(db, CATALOG, TABLE, COLUMN, storage,
                 root.resolve("original-file-snapshot"), source);

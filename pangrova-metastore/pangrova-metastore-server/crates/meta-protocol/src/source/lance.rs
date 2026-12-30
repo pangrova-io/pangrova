@@ -175,7 +175,7 @@ pub struct BlobAcceptance {
     pub blob_field_id: u32,
     pub dataset_uri: String,
     pub storage_scope_sha256: Hash,
-    pub manifest_sha256: Hash,
+    pub manifest: crate::object::ImmutableObjectRef,
     pub current_head: bool,
 }
 

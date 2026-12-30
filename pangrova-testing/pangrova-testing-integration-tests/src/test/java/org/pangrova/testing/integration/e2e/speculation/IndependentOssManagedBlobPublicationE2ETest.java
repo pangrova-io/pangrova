@@ -94,16 +94,16 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                 // Exercise the original head before any append, then read the same version after publication.
                 Files.writeString(directory.resolve("extent-read-only"), "read only");
                 processes.enrollExtentOssReadFixture(extentReadEvidence(workspace, first, 1));
-                requireOssExtentRead(processes, wire, first.fingerprint(), 1, 0);
+                requireOssExtentRead(processes, wire, first, 1, 0);
                 prepareExtentContinuation(directory, first.fingerprint(), 1);
                 Files.delete(directory.resolve("extent-read-only"));
                 processes.enrollOrdinaryWorkers();
                 var second = readExtentContinuationReceipt(processes, directory);
-                requireOssExtentRead(processes, wire, first.fingerprint(), 1, 0);
+                requireOssExtentRead(processes, wire, first, 1, 0);
                 verifyOriginal(processes, processes.metadataDataSource(), second, wire, 2);
                 requireOssExtentProfile(processes.metadataDataSource(), second.fingerprint(), first.fingerprint());
-                requireOssExtentRead(processes, wire, second.fingerprint(), 2, 0);
-                requireOssExtentRead(processes, wire, second.fingerprint(), 2, 1);
+                requireOssExtentRead(processes, wire, second, 2, 0);
+                requireOssExtentRead(processes, wire, second, 2, 1);
                 prepareExtentContinuation(directory, second.fingerprint(), 2, true);
                 processes.enrollOrdinaryWorkers();
                 var third = readExtentContinuationReceipt(processes, directory);
@@ -115,7 +115,7 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                         Math.toIntExact(ManagedBlobQualificationMain.HELD_OSS_OFFSET),
                         Math.toIntExact(ManagedBlobQualificationMain.HELD_OSS_OFFSET
                                 + ManagedBlobQualificationMain.HELD_OSS_BYTES));
-                requireOssExtentRead(processes, wire, third.fingerprint(), 3, 2, copied);
+                requireOssExtentRead(processes, wire, third, 3, 2, copied);
                 if (publicDataset) {
                     verifyPublicWindows(processes, workspace, third, wire);
                     verifyHistoricalWindows(processes, Files.createDirectory(workspace.resolve("retained")),
@@ -214,30 +214,14 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
     }
 
     private static void requireOssExtentRead(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
-            String fingerprint, long version, int rowId) throws Exception {
-        requireOssExtentRead(processes, wire, fingerprint, version, rowId,
+            ManagedBlobQualificationMain.InitialOss original, long version, int rowId) throws Exception {
+        requireOssExtentRead(processes, wire, original, version, rowId,
                 ManagedBlobQualificationMain.mediaBytes(rowId));
     }
 
     private static void requireOssExtentRead(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
-            String fingerprint, long version, int rowId, byte[] expected) throws Exception {
-        String path;
-        String providerVersion;
-        try (var c = processes.metadataDataSource().getConnection(); var query = c.prepareStatement("""
-                SELECT r.object_key,r.version_id FROM managed_source_publications p
-                JOIN managed_source_exact_closure_receipts r
-                  ON r.fingerprint=p.fingerprint AND r.relative_path=p.manifest_relative_path
-                WHERE p.fingerprint=? AND p.published_version=? AND p.state='ACCEPTED' AND r.provider='OSS'
-                """)) {
-            query.setString(1, fingerprint);
-            query.setLong(2, version);
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                path = "/" + BUCKET + "/" + row.getString(1);
-                providerVersion = row.getString(2);
-                assertThat(row.next()).isFalse();
-            }
-        }
+            ManagedBlobQualificationMain.InitialOss original, long version, int rowId, byte[] expected) throws Exception {
+        var physical = historicalObject(processes, original, version);
         int from = wire.requests().size();
         String call = "CALL " + CATALOG + ".read_blob('default." + ManagedBlobQualificationMain.TABLE
                 + "', 'payload', " + version + ", " + rowId + ", 65529, 47)";
@@ -248,7 +232,7 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                     .containsExactly(java.util.Arrays.copyOfRange(expected, 65529, 65576));
             assertThat(row.next()).isFalse();
         }
-        assertThat(manifestReads(wire, from, path, providerVersion).gets()).isPositive();
+        assertThat(manifestReads(wire, from, physical.path(), physical.version()).gets()).isPositive();
     }
 
     private static ManagedBlobQualificationMain.InitialOss readExtentContinuationReceipt(
@@ -347,29 +331,21 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
 
     private record HistoricalObject(String manifest, String path, String version) {}
 
-    private static HistoricalObject historicalObject(DataSource db, String fingerprint) throws Exception {
-        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
-                SELECT encode(p.manifest_sha256, 'hex'), r.object_key, r.version_id
-                FROM managed_source_publications p
-                JOIN managed_source_exact_closure_receipts r
-                    ON r.fingerprint=p.fingerprint AND r.relative_path=p.manifest_relative_path
-                WHERE p.fingerprint=? AND p.state='ACCEPTED' AND p.published_version=2 AND r.provider='OSS'
-                """)) {
-            statement.setString(1, fingerprint);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                var physical = new HistoricalObject(rows.getString(1), "/" + BUCKET + "/" + rows.getString(2),
-                        rows.getString(3));
-                assertThat(rows.next()).isFalse();
-                return physical;
-            }
-        }
+    private static HistoricalObject historicalObject(IndependentLocalProcesses processes,
+            ManagedBlobQualificationMain.InitialOss original, long version) throws Exception {
+        var exact = processes.stageAuthority().acceptedBlob(CATALOG, ManagedBlobQualificationMain.TABLE, version,
+                original.executionId(), original.fingerprint());
+        var receipt = exact.manifest();
+        var revision = receipt.revision();
+        assertThat(revision.provider()).isEqualTo(org.pangrova.common.enums.StorageType.OSS);
+        assertThat(java.net.URI.create(receipt.uri()).getHost()).isEqualTo(BUCKET);
+        return new HistoricalObject(receipt.sha256(), "/" + BUCKET + "/" + revision.objectKey(), revision.versionId());
     }
 
     private static Path observeHistoricalWindow(IndependentLocalProcesses processes,
             ManagedBlobQualificationMain.InitialOss original, Path directory, OssVersionedObjectFixture wire)
             throws Exception {
-        var physical = historicalObject(processes.metadataDataSource(), original.fingerprint());
+        var physical = historicalObject(processes, original, 2);
         int start = wire.requests().size();
         try (var client = processes.coordinatorClientBuilder().build()) {
             var media = client.mediaRef(CATALOG, "default", ManagedBlobQualificationMain.TABLE,
@@ -401,7 +377,7 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
         processes.query("CREATE TRAINING DATASET " + dataset + " VERSION 1 AS '"
                 + definition.replace("'", "''") + "'", ResultProtocol.GRPC_TLS);
         processes.query("ALTER TRAINING DATASET " + dataset + " PUBLISH VERSION 1", ResultProtocol.GRPC_TLS);
-        var physical = historicalObject(processes.metadataDataSource(), original.fingerprint());
+        var physical = historicalObject(processes, original, 2);
         var id = new org.pangrova.common.client.dataset.DatasetVersionId("spec_catalog", "default",
                 "oss_historical_blob", 1);
         var window = new org.pangrova.common.client.dataset.DatasetBlobWindow("payload", 0, 11, 32);
@@ -477,26 +453,10 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
 
     private static void verifyPublicWindows(IndependentLocalProcesses processes, Path workspace,
             ManagedBlobQualificationMain.InitialOss latest, OssVersionedObjectFixture wire) throws Exception {
-        String manifest;
-        String manifestPath;
-        String manifestVersion;
-        try (var db = processes.metadataDataSource().getConnection();
-             var lookup = db.prepareStatement("""
-                     SELECT p.manifest_sha256, r.object_key, r.version_id
-                       FROM managed_source_publications p
-                       JOIN managed_source_exact_closure_receipts r
-                         ON r.fingerprint=p.fingerprint AND r.relative_path=p.manifest_relative_path
-                      WHERE p.fingerprint=? AND p.state='ACCEPTED' AND p.published_version=3 AND r.provider='OSS'
-                     """)) {
-            lookup.setString(1, latest.fingerprint());
-            try (var rows = lookup.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                manifest = java.util.HexFormat.of().formatHex(rows.getBytes(1));
-                manifestPath = "/" + BUCKET + "/" + rows.getString(2);
-                manifestVersion = rows.getString(3);
-                assertThat(rows.next()).isFalse();
-            }
-        }
+        var physical = historicalObject(processes, latest, 3);
+        var manifest = physical.manifest();
+        var manifestPath = physical.path();
+        var manifestVersion = physical.version();
         var expected = ManagedBlobQualificationMain.mediaBytes(0);
         try (var client = processes.coordinatorClientBuilder().build()) {
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.mediaRef(CATALOG, "default",
@@ -625,6 +585,9 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
         assertThat(committed.expectedHead()).isEqualTo(version);
         assertThat(committed.committedHead()).isEqualTo(version + 1);
         assertThat(original.base()).isEqualTo(version - 1);
+        var exact = processes.stageAuthority().acceptedBlob(CATALOG, ManagedBlobQualificationMain.TABLE, version,
+                initial.executionId(), initial.fingerprint());
+        assertThat(exact.rows()).isEqualTo(version);
         assertThat(committed.table()).isEqualTo(processes.lance(CATALOG, "default", ManagedBlobQualificationMain.TABLE).table());
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT p.state,p.published_version,p.row_count,b.member_count,b.candidate_observation_bytes,
