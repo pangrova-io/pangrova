@@ -6,6 +6,18 @@ pub(in crate::source) fn select(
     head: &published::SourceHead,
     now: meta_protocol::command::InstantValue,
 ) -> io::Result<Option<lance::PositiveBlobHead>> {
+    select_version(s, head, now, true)
+}
+
+/// Immutable membership ancestry/audit. This never authorizes a new pin, an SDK read, or an object deletion.
+pub(in crate::source) fn original_membership(
+    s: &mut Selected<'_, '_>, head: &published::SourceHead, now: meta_protocol::command::InstantValue,
+) -> io::Result<Option<lance::PositiveBlobHead>> {
+    select_version(s, head, now, false)
+}
+
+fn select_version(s: &mut Selected<'_, '_>, head: &published::SourceHead, now: meta_protocol::command::InstantValue,
+    require_readable: bool) -> io::Result<Option<lance::PositiveBlobHead>> {
     let g = s.generation;
     let Some(root) = &head.accepted else {
         return Ok(None);
@@ -40,6 +52,13 @@ pub(in crate::source) fn select(
     else {
         return Ok(None);
     };
+    if require_readable {
+        // The admission, APPEND parent and Dataset/SQL reader all select the same original LIVE receipt.
+        // A historical commit alone must not grant a new reader after retirement has begun.
+        let Some((at,SourceCell::BlobRetentionLive(live)))=s.table_cell::<SourceCell>(
+            lance::retention::Live::key_for(g,id,root.version).map_err(err)?)? else{return Ok(None)};
+        if at!=revision||!live.matches(&origin,&r).map_err(err)? {return Ok(None)}
+    }
     let Some(SourceCell::Journal(j)) =
         s.source(published::original_journal_key(g, &r.execution_id).map_err(err)?)?
     else {

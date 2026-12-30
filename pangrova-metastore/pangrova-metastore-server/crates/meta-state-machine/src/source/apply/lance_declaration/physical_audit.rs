@@ -16,7 +16,7 @@ pub(super) fn select(s:&mut Selected<'_, '_>, head:&published::SourceHead, decla
     let (mut parent, mut pack, mut retained)=(None,None,0u64);
     for version in 1..=expected {
         let Some(h)=super::super::lance_blob_reader::accepted(s,head,version)? else {return Ok(None);};
-        let Some(owner)=positive_blob::select(s,&h,now)? else {return Ok(None);};
+        let Some(owner)=positive_blob::original_membership(s,&h,now)? else {return Ok(None);};
         let Some(root)=h.accepted.as_ref() else {return Ok(None);};
         let fp=root.membership_id;
         if h.source!=head.source || h.version!=version || owner.origin.parent_fingerprint!=parent
@@ -63,7 +63,7 @@ pub(super) fn select(s:&mut Selected<'_, '_>, head:&published::SourceHead, decla
         if let Some(required)=request.release.as_ref().filter(|r|r.parent.checked_add(1)==Some(version)) {
             if owner.execution!=required.execution {return Ok(None);}
             let Some(parent_head)=super::super::lance_blob_reader::accepted(s,head,required.parent)? else {return Ok(None);};
-            let Some(parent_origin)=positive_blob::select(s,&parent_head,now)? else {return Ok(None);};
+            let Some(parent_origin)=positive_blob::original_membership(s,&parent_head,now)? else {return Ok(None);};
             if Some(parent_origin.origin.fingerprint)!=parent || parent_origin.origin.accepted_revision>=owner.origin.accepted_revision {
                 return Ok(None);
             }

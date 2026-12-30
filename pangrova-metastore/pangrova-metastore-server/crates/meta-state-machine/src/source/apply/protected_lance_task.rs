@@ -57,7 +57,9 @@ pub(in crate::source) fn select(s:&mut Selected<'_, '_>,t:&protected_task::Selec
         let mut chain=Vec::new();let mut prior=None;let mut pack=None;
         for version in 1..=t.version {
             let Some(h)=super::lance_blob_reader::accepted(s,&head,version)? else{return Ok(None);};
-            let Some(origin)=super::lance_declaration::positive_blob::select(s,&h,now)? else{return Ok(None);};
+            let origin=if version==t.version{super::lance_declaration::positive_blob::select(s,&h,now)?}
+                else{super::lance_declaration::positive_blob::original_membership(s,&h,now)?};
+            let Some(origin)=origin else{return Ok(None);};
             let Some(original)=h.accepted.as_ref() else{return Ok(None);};
             let fp=original.membership_id;
             if h.source!=*src || original.version!=version || original.parent_pack_sha256!=pack
