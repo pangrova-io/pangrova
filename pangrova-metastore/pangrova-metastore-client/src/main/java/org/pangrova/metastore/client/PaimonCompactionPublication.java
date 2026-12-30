@@ -94,6 +94,11 @@ public record PaimonCompactionPublication(CompactionPageClient client, Compactio
         });
     }
 
+    public void retireUnsubmitted() {
+        if (successor.isEmpty()) throw invalid("Original writer cannot retire its own unsubmitted metadata");
+        commit(7, out -> {});
+    }
+
     public void publish(Optional<String> proof) {
         commit(proof.isPresent() ? PUBLISH : SKIP, out -> {
             if (proof.isPresent()) out.write(digestBytes(proof.orElseThrow()));

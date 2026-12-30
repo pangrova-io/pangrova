@@ -126,6 +126,7 @@ record MetaPaimonCompactionAuthority(Admission admission, MetaPaimonParent paren
 
     @Override public CompletedStages completedStages(Recorded owner) {
         verify(owner);
+        pages.requireAllPaimonDrains(admission.run());
         return new CompletedStages() {
             private CompletedPage current;
 
@@ -165,11 +166,23 @@ record MetaPaimonCompactionAuthority(Admission admission, MetaPaimonParent paren
         }
         var run = new MetaTableMaintenanceStore(session.runtime()).findRun(admission.run().runId()).orElseThrow();
         if (run.state() == MaintenanceRunState.RUNNING) return Optional.empty();
-        if (!run.tableId().equals(admission.run().tableId()) || run.state() != expected
+        if (!run.tableId().equals(admission.run().tableId()) || !run.runId().equals(admission.run().runId())
                 || !run.versionBefore().equals(admission.run().versionBefore())
                 || !admission.fingerprint().equals(run.details().get("paimon_compaction_fingerprint"))) {
             throw new SecurityException("Paimon terminal decision differs from its admission");
         }
+        if (run.state()==MaintenanceRunState.FAILED && "RETIRED_BEFORE_METADATA_SUBMISSION".equals(run.details().get("compaction_recovery"))) {
+            if (!run.versionAfter().isEmpty() || run.details().containsKey("paimon_reference") || run.details().containsKey("paimon_snapshot_id")) {
+                throw new SecurityException("Unsubmitted Paimon retirement cannot publish a version");
+            }
+            return Optional.empty();
+        }
+        if (run.state() == MaintenanceRunState.SKIPPED) {
+            if (!run.versionBefore().equals(run.versionAfter()) || run.details().containsKey("paimon_reference")
+                    || run.details().containsKey("paimon_snapshot_id")) throw new SecurityException("Changed Paimon no-rewrite");
+            return expected == MaintenanceRunState.SKIPPED ? Optional.of(run) : Optional.empty();
+        }
+        if (run.state() != expected) throw new SecurityException("Paimon terminal decision differs from its admission");
         return Optional.of(run);
     }
 

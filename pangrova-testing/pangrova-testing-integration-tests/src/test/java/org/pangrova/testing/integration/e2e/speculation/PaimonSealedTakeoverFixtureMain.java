@@ -14,6 +14,9 @@ import org.pangrova.protocol.meta.v1.SourceAuthorityMutationResponse;
 import org.pangrova.protocol.meta.v1.SourceIntentKind;
 import org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain;
 
+import org.pangrova.server.coordinator.bootstrap.PaimonPreparedRecoveryProcess;
+import org.pangrova.server.coordinator.bootstrap.PaimonPreparedRecoveryProcess.Cut;
+
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -33,24 +36,9 @@ public final class PaimonSealedTakeoverFixtureMain {
 
     public static void main(String[] args) throws IOException {
         var root = Path.of(System.getProperty(DIRECTORY)).toRealPath();
-        ProcessMutationFaults.install(new Boundary(root), new PaimonConfirmedPageReplay(root));
+        ProcessMutationFaults.install(new Boundary(root), new PaimonConfirmedPageReplay(root), new PaimonLostSkipReply(root), new PaimonUnsubmittedBoundary(root),new PaimonOriginalCompactionReplies(root),
+                PaimonPreparedRecoveryProcess.observeMetaTermination(root));
         PangrovaCoordinatorMain.main(args);
-    }
-
-    record Cut(UUID table, UUID run, long originalEpoch, String originalFingerprint, long snapshot, String preparedProof,
-            String incarnation, long executionFence, long successorEpoch, UUID successorAttempt, long pid) {
-        private List<String> lines() {
-            return List.of(table.toString(), run.toString(), Long.toString(originalEpoch), originalFingerprint,
-                    Long.toString(snapshot), preparedProof, incarnation, Long.toString(executionFence),
-                    Long.toString(successorEpoch), successorAttempt.toString(), Long.toString(pid));
-        }
-        static Cut read(Path marker) throws IOException {
-            var s = Files.readAllLines(marker);
-            if (s.size() != 11) throw new IOException("Incomplete Paimon cut");
-            return new Cut(UUID.fromString(s.get(0)), UUID.fromString(s.get(1)), Long.parseLong(s.get(2)), s.get(3),
-                    Long.parseLong(s.get(4)), s.get(5), s.get(6), Long.parseLong(s.get(7)), Long.parseLong(s.get(8)),
-                    UUID.fromString(s.get(9)), Long.parseLong(s.get(10)));
-        }
     }
 
     private record Boundary(Path directory) implements ClientInterceptor {
@@ -155,15 +143,15 @@ public final class PaimonSealedTakeoverFixtureMain {
                     nextEpoch, attempt, ProcessHandle.current().pid());
         }
     }
-    private static UUID uuid(DataInputStream in) throws IOException { return new UUID(in.readLong(),in.readLong()); }
-    private static String text(DataInputStream in) throws IOException {
+    static UUID uuid(DataInputStream in) throws IOException { return new UUID(in.readLong(),in.readLong()); }
+    static String text(DataInputStream in) throws IOException {
         int bytes = in.readUnsignedShort();
         if (bytes < 1 || bytes > 4096) throw new IOException("Invalid Paimon owner field");
         byte[] data = new byte[bytes];
         in.readFully(data);
         return new String(data, StandardCharsets.UTF_8);
     }
-    private static String digest(DataInputStream in) throws IOException {
+    static String digest(DataInputStream in) throws IOException {
         byte[] hash = new byte[32];
         in.readFully(hash);
         if (java.util.Arrays.equals(hash, new byte[32])) throw new IOException("Empty Paimon fingerprint");

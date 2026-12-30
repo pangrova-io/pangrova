@@ -21,7 +21,7 @@ impl SourceSnapshotContext<'_, '_> {
             Cell::Worker(id, proof) => {
                 let run = self.maintenance_row(id)?;
                 if !run.worker || run.run != *id ||
-                    run.terminal.as_ref().is_some_and(crate::source::maintenance::unissued) != proof.is_some() {
+                    run.terminal.as_ref().is_some_and(|t|crate::source::maintenance::unissued(t)||crate::source::maintenance::paimon_abandoned(t)) != proof.is_some() {
                     return Err(err("inconsistent maintenance recovery receipt"));
                 }
                 let Some(token) = proof else { return Ok(()); };
@@ -40,6 +40,18 @@ impl SourceSnapshotContext<'_, '_> {
                 let page = meta_protocol::source::compaction::PageId { table: run.table, run: *id,
                     epoch: run.epoch, ordinal: 0 };
                 let key = page.key(self.generation, None).map_err(err)?;
+                if crate::source::maintenance::paimon_abandoned(done) {
+                    use meta_protocol::source::compaction::{Cell as C,paimon::{Evidence,retirement_key,ABANDONED}};
+                    let mut details=run.details.clone();details.insert("compaction_recovery".into(),ABANDONED.into());
+                    let row=self.source(retirement_key(self.generation,&page).map_err(err)?)?;
+                    let SourceCell::CompactionPage(r)=row else{return Err(err("absent Paimon retirement"));};
+                    let C::Paimon(record)=r.as_ref() else{return Err(err("foreign Paimon retirement"));};
+                    details.insert("paimon_compaction_fingerprint".into(),meta_common::hex::encode_lower(&record.fingerprint));
+                    if done.details!=details || record.id!=page || !matches!(record.value,Evidence::Retired(fence,_) if fence==*token){
+                        return Err(err("missing exact retired Paimon successor"));
+                    }
+                    return Ok(());
+                }
                 let has_plan = self.optional_raw(&key)?.is_some();
                 let expected = if has_plan { "RETIRED_BEFORE_FIRST_WORKER" } else { "RETIRED_BEFORE_FIRST_PAGE" };
                 if done.details.get("compaction_recovery").map(String::as_str) != Some(expected)

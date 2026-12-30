@@ -30,7 +30,7 @@ final class PaimonConfirmedPageReplay implements ClientInterceptor {
     private final java.util.Set<String> covered = ConcurrentHashMap.newKeySet();
     PaimonConfirmedPageReplay(Path directory) { this.directory = directory; }
 
-    private record Page(UUID table, UUID run, long epoch, long ordinal, int action) {}
+    private record Page(UUID table, UUID run, long epoch, long ordinal, int action, List<String> original) {}
 
     @Override public <Q,S> ClientCall<Q,S> interceptCall(MethodDescriptor<Q,S> method,
             CallOptions options, Channel channel) {
@@ -64,6 +64,12 @@ final class PaimonConfirmedPageReplay implements ClientInterceptor {
                                     && receipt.getOriginalDeadline().equals(request.getAbsoluteDeadline())) {
                                 String name = "confirmed-" + id.run() + "-" + id.ordinal() + "-" + id.action();
                                 if (covered.add(name)) {
+                                    var sum=org.pangrova.common.crypto.Sha256Digests.sha256();
+                                    sum.update("PANGROVA-META-COMPACTION-PAGE-V17\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                                    sum.update(request.getCompactionPage().getCanonicalOriginalBody().asReadOnlyByteBuffer());
+                                    if(!com.google.protobuf.ByteString.copyFrom(sum.digest()).equals(receipt.getCompactionPageSha256())){
+                                        throw new AssertionError("Foreign original page action digest");
+                                    }
                                     // Replay exactly once on the same authenticated channel and original absolute deadline.
                                     // Start on a separate thread, never from the callback dispatcher that must receive its ACK.
                                     Thread worker = new Thread(() -> {
@@ -74,9 +80,10 @@ final class PaimonConfirmedPageReplay implements ClientInterceptor {
                                         }
                                         try {
                                             Path temp = Files.createTempFile(directory, "page-replay-", ".part");
-                                            Files.write(temp, List.of(id.table().toString(), Long.toString(id.epoch()),
+                                            var lines=new java.util.ArrayList<>(List.of(id.table().toString(), Long.toString(id.epoch()),
                                                     Long.toString(receipt.getAppliedRevision()),
                                                     HexFormat.of().formatHex(receipt.getCompactionPageSha256().toByteArray())));
+                                            lines.addAll(id.original());Files.write(temp,lines);
                                             Files.move(temp, directory.resolve(name), StandardCopyOption.ATOMIC_MOVE);
                                         } catch (IOException failed) { throw new UncheckedIOException(failed); }
                                     }, "original-paimon-page-replay");
@@ -100,12 +107,26 @@ final class PaimonConfirmedPageReplay implements ClientInterceptor {
             for (int i=0;i<3;i++) in.skipNBytes(in.readUnsignedShort());
             in.skipNBytes(8+32+8);
             int action=in.readUnsignedByte();
-            if (action != 1 && action != 3) return null;
+            if (action != 1 && action != 3 && action != 10) return null;
             var table = new UUID(in.readLong(),in.readLong());
             var run = new UUID(in.readLong(),in.readLong());
             long epoch=in.readLong(), ordinal=in.readLong();
             if (epoch<=0 || ordinal<0) throw new IOException("Invalid committed page identity");
-            return new Page(table,run,epoch,ordinal,action);
+            var frame=new java.util.ArrayList<String>();
+            if(action==1||action==10){
+                frame.add(PaimonSealedTakeoverFixtureMain.digest(in));frame.add(PaimonSealedTakeoverFixtureMain.digest(in));
+                frame.add(in.readBoolean()?PaimonSealedTakeoverFixtureMain.digest(in):"-");
+                int n=in.readUnsignedShort();if(n>256)throw new IOException("Invalid prepared inventory");
+                if(action==1)in.skipNBytes(16L*n);
+                var groups=new java.util.ArrayList<String>();
+                for(int i=0;i<n;i++)groups.add(PaimonSealedTakeoverFixtureMain.digest(in));
+                frame.add(String.join(",",groups));
+                int provider=in.readUnsignedByte();frame.add(Integer.toString(provider));frame.add(PaimonSealedTakeoverFixtureMain.digest(in));
+                frame.add(PaimonSealedTakeoverFixtureMain.text(in));frame.add(PaimonSealedTakeoverFixtureMain.text(in));
+                frame.add(Long.toString(in.readLong()));frame.add(PaimonSealedTakeoverFixtureMain.digest(in));
+                if(action==1 && in.readBoolean() || in.read()!=-1)throw new IOException("Foreign original page frame");
+            }
+            return new Page(table,run,epoch,ordinal,action,List.copyOf(frame));
         }
     }
 }

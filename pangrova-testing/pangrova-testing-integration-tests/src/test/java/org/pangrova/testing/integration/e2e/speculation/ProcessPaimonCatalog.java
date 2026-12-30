@@ -127,19 +127,48 @@ record ProcessPaimonCatalog(ProcessMetaAuthority meta, Supplier<String> coordina
             throw new IOException("Different or unsuccessful Paimon maintenance run");
         }
         long epoch = Long.parseLong(admission.details().get("lease_epoch"));
-        return settledPages(table, run, epoch);
+        var pages=settledPages(table,run,epoch);
+        long inputs=0,outputs=0;
+        for(var page:pages)for(int i=0;i<page.groups().size();i++){
+            inputs=Math.addExact(inputs,page.plan().groups().get(i).inputFiles());
+            outputs=Math.addExact(outputs,page.groups().get(i).receipt().outputFiles());
+        }
+        var metrics=org.pangrova.connector.api.compaction.CompactionPublicationMetrics.fromDetails(admission.details()).orElseThrow();
+        if(metrics.inputFilesReplaced()!=inputs || metrics.outputFilesPublished()!=outputs)
+            throw new IOException("Paimon maintenance counts differ from original elected Worker receipts");
+        return pages;
     }
 
     List<ProcessCompactionPage> settledBeforePublication(PaimonRetainedPublication before, UUID run,
             long epoch) throws IOException {
         var table = before.root().tableUuid();
-        var admission = MetaMaintenanceObservation.compact(meta.maintenance(coordinator.get(), run, false), table, run);
+        var admission = MetaMaintenanceObservation.runningCompact(meta.maintenance(coordinator.get(), run, false), table, run);
         if (!admission.isWorkerCompaction() || !admission.state().name().equals("RUNNING")
                 || Long.parseLong(admission.details().get("lease_epoch")) != epoch
                 || !admission.versionBefore().equals(org.pangrova.protocol.catalog.PaimonCompactionAuthority.version(before).token())) {
             throw new IOException("No original in-flight Paimon compaction at this cut");
         }
         return settledPages(table, run, epoch);
+    }
+
+    org.pangrova.table.api.maintenance.TableMaintenanceRun failedUnsubmitted(PaimonRetainedPublication before,UUID run)throws IOException{
+        var terminal=MetaMaintenanceObservation.compact(meta.maintenance(coordinator.get(),run,false),before.root().tableUuid(),run);
+        if(!terminal.isWorkerCompaction() || terminal.state()!=org.pangrova.table.api.enums.MaintenanceRunState.FAILED
+                || !terminal.versionBefore().equals(org.pangrova.protocol.catalog.PaimonCompactionAuthority.version(before).token())
+                || !terminal.versionAfter().isEmpty() || !"RETIRED_BEFORE_METADATA_SUBMISSION".equals(terminal.details().get("compaction_recovery"))){
+            throw new IOException("No original unsubmitted Paimon failed terminal");
+        }
+        return terminal;
+    }
+
+    List<ProcessCompactionPage> skipped(PaimonRetainedPublication before, UUID run) throws IOException {
+        var table = before.root().tableUuid();
+        var record = MetaMaintenanceObservation.compact(meta.maintenance(coordinator.get(), run, false), table, run);
+        if (!"SKIPPED".equals(record.state().name()) || !record.isWorkerCompaction()
+                || !org.pangrova.protocol.catalog.PaimonCompactionAuthority.version(before).token().equals(record.versionBefore())
+                || !record.versionBefore().equals(record.versionAfter()) || record.details().containsKey("paimon_reference")
+                || record.details().containsKey("paimon_snapshot_id")) throw new IOException("Invalid skipped original compaction");
+        return settledPages(table, run, Long.parseLong(record.details().get("lease_epoch")));
     }
 
     private List<ProcessCompactionPage> settledPages(UUID table, UUID run, long epoch) throws IOException {

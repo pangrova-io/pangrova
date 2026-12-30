@@ -22,9 +22,13 @@ import java.util.Optional;
 
 /** Replays only the original already sealed metadata. It has no SQL, Worker, staging or provider-write entry. */
 record MetaPaimonSealedRecovery(MetaPaimonCompactions factory, DistributedLease leases, Duration ttl) {
-    boolean publish(TableMaintenanceRun row, ExecutionAnchor claim, Runnable claimLive) {
+    enum Outcome { NONE, PUBLISHED, RETIRED_UNSUBMITTED }
+
+    Outcome finish(TableMaintenanceRun row, ExecutionAnchor claim, Runnable claimLive) {
         var policy = factory.deployment().preparedRecovery();
-        if (policy.isEmpty() || row.state() != MaintenanceRunState.RUNNING || !row.isWorkerCompaction()) return false;
+        boolean alreadyRetired = row.state() == MaintenanceRunState.FAILED
+                && "RETIRED_BEFORE_METADATA_SUBMISSION".equals(row.details().get("compaction_recovery"));
+        if (policy.isEmpty() || (!alreadyRetired && row.state() != MaintenanceRunState.RUNNING) || !row.isWorkerCompaction()) return Outcome.NONE;
         if (!WorkerCompactionRecoveryRuntime.successor(claim, row)) throw denied();
         claimLive.run();
         var recorded = WorkerCompactionRunAdmission.reopen(row);
@@ -32,7 +36,7 @@ record MetaPaimonSealedRecovery(MetaPaimonCompactions factory, DistributedLease 
                 Long.parseLong(row.details().get("lease_epoch")), row.versionBefore());
         var pages = factory.pages();
         var first = pages.firstSettled(run).orElse(null);
-        if (first == null || !"PAIMON".equals(first.page().cursor().plan().table().format())) return false;
+        if (first == null || !"PAIMON".equals(first.page().cursor().plan().table().format())) return Outcome.NONE;
         var plan = first.page().cursor().plan();
         var attempt = first.attempts().get(0);
         var group = new CompactionWindow(run.tableId(), run.runId(), run.epoch(), 0, attempt.group().ordinal());
@@ -48,13 +52,16 @@ record MetaPaimonSealedRecovery(MetaPaimonCompactions factory, DistributedLease 
                 || !recorded.securitySha256().equals(request.securitySha256())
                 || !recorded.catalogSha256().equals(request.catalogSha256())
                 || !recorded.tableSha256().equals(request.tableSha256())) throw denied();
-        if (!policy.orElseThrow().qualifies(request.catalog(), request.tenant())) return false;
+        if (!policy.orElseThrow().qualifies(request.catalog(), request.tenant())) return Outcome.NONE;
         // This is an independent current Meta ACL, original source head and immutable deployment check.
         // A settled page alone is NOT permission to prepare metadata on a successor.
         var candidate = factory.sealedSource(request, Optional.empty());
         var ledger = candidate.session().read();
-        if (ledger.isEmpty() || ledger.orElseThrow().ledger().phase() != Phase.SEALED) return false;
-        String seal = ledger.orElseThrow().ledger().proof().orElseThrow();
+        if (ledger.isEmpty()) return Outcome.NONE;
+        var observed = ledger.orElseThrow().ledger();
+        boolean abandon = observed.phase() == Phase.WRITING && observed.slots().isEmpty();
+        if (abandon && !policy.orElseThrow().qualifiesUnsubmittedRetirement(request.catalog(),request.tenant())
+                || !abandon && (alreadyRetired || observed.phase() != Phase.SEALED)) return Outcome.NONE;
         var lease = leases.tryAcquire("table-maintenance:" + row.tableId(),
                 claim.ownerId() + ":" + WorkerCompactionSuccessor.tableAttempt(claim), ttl).orElse(null);
         if (lease == null) throw new IllegalStateException("Original Paimon table lease is still held");
@@ -68,7 +75,17 @@ record MetaPaimonSealedRecovery(MetaPaimonCompactions factory, DistributedLease 
             var authority = factory.sealedSource(request, Optional.of(new MetaCompactionObjectSession.Recovery(claim, lease, live)));
             var session = authority.session();
             var retained = session.ledger();
-            if (retained.phase() != Phase.SEALED || retained.proof().filter(seal::equals).isEmpty()) throw denied();
+            if (!retained.equals(observed)) throw denied();
+            if (abandon) {
+                var call=session.call();
+                var client=new PaimonCompactionPublication(session.runtime().compactionPage(),session.header(),
+                        call.owner(),call.successor(),call.deadline(),call.workflow());
+                // Meta atomically verifies ALL original settled pages, slots, proposal parts and this successor.
+                // No SDK call, object access, publication or cleanup is possible from this branch.
+                client.retireUnsubmitted();
+                return Outcome.RETIRED_UNSUBMITTED;
+            }
+            String seal=retained.proof().orElseThrow();
             var owner = authority.reopenRecorded(request.key(), request.principal(), run);
             bound.requireOriginal(owner, request.deployment());
             var completed = authority.completedStages(owner);
@@ -102,7 +119,7 @@ record MetaPaimonSealedRecovery(MetaPaimonCompactions factory, DistributedLease 
                     || !proposal.membershipDigest().equals(published.membershipSha256())
                     || !authority.plan().root().equals(published.root())
                     || published.snapshot() != Math.addExact(authority.plan().parentSnapshot(), 1L)) throw denied();
-            return true;
+            return Outcome.PUBLISHED;
         } finally {
             leases.release(lease.leaseKey(), lease.holderId(), lease.epoch());
         }

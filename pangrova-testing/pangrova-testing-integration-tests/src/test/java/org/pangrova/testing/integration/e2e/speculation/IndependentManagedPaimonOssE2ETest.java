@@ -124,6 +124,40 @@ public class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
         }
     }
 
+    /** Original F20 OSS S3-equivalent partition matrix, with actual official SDK and exact version reads. */
+    public static void originalPartitionCompaction(Path root,boolean two)throws Exception{
+        try(var ca=new TestTlsAuthority(root);var wire=OssVersionedObjectFixture.nativeOrdinary(TestHttpsEndpoint.serverContext(
+                ca.root(),ca.issue("partition-paimon","localhost",false)),bytes->{var crc=new CRC64();crc.update(bytes,0,bytes.length);return crc.getValue();},
+                Md5Utils::md5AsBase64);var stores=new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("fixture","fixture"),
+                TestHttpsEndpoint.trustContext(ca.root()));var p=IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)){
+            var trust=root.resolve("paimon-partition-oss.jks");TestHttpsEndpoint.writeTrustStore(trust,ca.root(),"test-fixture".toCharArray());
+            p.configureOrdinaryOssCompactionTls(ca.root(),trust);p.allowCatalog("lake","db");p.enableOrdinaryWriteReceipts();
+            ProcessPaimonPartitionCompaction.configure(p);
+            p.provisionPaimonFirstRead(PaimonQualificationCatalog.oss("lake",WAREHOUSE,wire.endpoint(),false),ProcessPaimonPartitionCompaction.CREATE);
+            p.startCoordinatorAndFirstWorker();p.verifyProvisionedPaimon();
+            var report=IndependentPaimonCompactionE2ETest.unqualifiedCreate(p,root,"lake");p.enrollPaimonCompaction("lake",report);
+            var source=p.paimon("lake");
+            var location=ObjectLocation.forRoot("paimon-warehouse",StorageType.OSS,WAREHOUSE,wire.endpoint(),"cn-hangzhou",
+                    Map.of("access-key-id","fixture","secret-access-key","fixture"),Map.of("path-style-access","true"));
+            ProcessPaimonPartitionCompaction.run(p,two,new ProcessPaimonPartitionCompaction.Native(){
+                public void read(PaimonRetainedPublication cut,Snapshot.CommitKind kind,List<String> expected,int groups)throws Exception{
+                    verifyOriginal(source,wire,stores,root,location,cut,kind,
+                            loaded->ProcessPaimonPartitionCompaction.verify(loaded,cut,kind,expected,groups));
+                }
+                public void replace(List<PaimonRetainedPublication> cuts)throws Exception{
+                    var replaced=new java.util.HashSet<String>();
+                    for(var cut:cuts)for(var item:source.original(cut).members()){
+                        if(!replaced.add(item.uri()))continue;
+                        var path=item.uri().substring(WAREHOUSE.length()+1);
+                        var ack=stores.accessor(location.profile()).put(location,path,new ByteArrayInputStream(new byte[]{9}),1,null);
+                        assertThat(ack.immutableVersionId()).isNotBlank().isNotEqualTo(item.version());
+                    }
+                    assertThat(replaced).isNotEmpty();
+                }
+            });
+        }
+    }
+
     private static ObjectLocation declareCatalog(IndependentLocalProcesses processes, String endpoint, boolean scalar)
             throws Exception {
         processes.declarePaimonFixture(PaimonQualificationCatalog.oss("lake", WAREHOUSE, endpoint, scalar));

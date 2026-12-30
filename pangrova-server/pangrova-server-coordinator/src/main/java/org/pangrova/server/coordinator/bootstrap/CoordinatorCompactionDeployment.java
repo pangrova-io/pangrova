@@ -114,6 +114,11 @@ public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy pol
     public interface PreparedRecoveryPolicy {
         boolean qualifies(org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String tenant);
 
+        /** A separate signed scope for FAILED retirement; this grants no SDK metadata replay or publication. */
+        default boolean qualifiesUnsubmittedRetirement(org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String tenant) {
+            return false;
+        }
+
         /** Independent same-release proof for actual metadata-only re-preparation, never implied by sealed CAS. */
         default boolean qualifiesMetadataPreparation(org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
                 String tenant) {

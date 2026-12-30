@@ -70,7 +70,22 @@ final class IndependentSpeculationProcesses implements AutoCloseable {
         }
     }
 
-    void allowCatalog(String catalog) { local.allowCatalog(catalog); }
+    void allowCatalog(String catalog, String... schemas) { local.allowCatalog(catalog, schemas); }
+
+    void provisionOriginalPaimonWriter(PaimonQualificationCatalog catalog, String create) throws IOException {
+        local.provisionPaimonFirstRead(catalog, create);
+        local.enableOrdinaryWriteReceipts();
+    }
+
+    void enrollOriginalPaimonWriter(String catalog, java.nio.file.Path reports) throws Exception {
+        local.verifyProvisionedPaimon();
+        local.enrollPaimonCompaction(catalog,
+                IndependentPaimonCompactionE2ETest.unqualifiedCreate(local, reports, catalog));
+    }
+
+    ProcessPaimonCatalog originalPaimon(String catalog) throws Exception {
+        return local.paimon(catalog);
+    }
 
     void enableOriginalLanceWriters() throws IOException { local.enableOrdinaryWriteReceipts(); }
     void enrollOriginalLanceWriters() throws Exception { local.enrollOrdinaryWorkers(); }

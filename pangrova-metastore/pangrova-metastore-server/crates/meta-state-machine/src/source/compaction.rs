@@ -84,11 +84,19 @@ impl Selected<'_, '_> {
         let Some(MaintenanceCell::Run(run)) = self.maintenance_cell(key)? else {
             return Ok(None);
         };
+        Ok((run.worker && run.run == id.run && run.table == id.table && run.epoch == id.epoch
+            && run.terminal.is_none()).then_some(run))
+    }
+
+    pub(super) fn paimon_retirable_run(&mut self,id:&PageId)->io::Result<Option<Box<Run>>>{
+        let Some(MaintenanceCell::Run(run))=self.maintenance_cell(run_key(self.generation,&id.run).map_err(err)?)?
+            else{return Ok(None);};
         if !run.worker
             || run.run != id.run
             || run.table != id.table
             || run.epoch != id.epoch
-            || run.terminal.is_some()
+            || !run.before.starts_with("paimon-publication-v1:")
+            || run.terminal.as_ref().is_some_and(|t| !crate::source::maintenance::paimon_abandoned(t))
         {
             return Ok(None);
         }
@@ -192,7 +200,10 @@ impl Selected<'_, '_> {
         };
         if let Some(lease) = claim {
             let id = intent.id();
-            let Some(run) = self.open_compaction(id)? else {
+            let candidate=if matches!(&intent.action,Action::Paimon(v) if matches!(v.record.value,meta_protocol::source::compaction::paimon::Evidence::Abandon)){
+                self.paimon_retirable_run(id)?
+            }else{self.open_compaction(id)?};
+            let Some(run)=candidate else{
                 return Ok(None);
             };
             let owner = &intent.owner;
@@ -295,7 +306,11 @@ pub fn read_compaction_page(
     limits: crate::ApplyLimits,
 ) -> io::Result<Option<Option<Vec<u8>>>> {
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
-    let key = if let Some(part) = query.paimon_part {
+    let key = if query.preparation_kind != 0 {
+        if query.preparation_kind > 2 || query.group.is_some() || query.objects || query.paimon_part.is_some()
+                || query.preparation_kind == 1 && query.id.ordinal != 0 { return Ok(None); }
+        meta_protocol::source::compaction::preparation::key(generation,&query.id,query.preparation_kind==1)
+    } else if let Some(part) = query.paimon_part {
         if query.objects || query.group.is_some() {
             return Ok(None);
         }

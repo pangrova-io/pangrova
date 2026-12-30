@@ -145,13 +145,16 @@ pub(super) fn authorize_paimon(
     selected: &mut Selected<'_, '_>,
     row: &Ledger,
 ) -> Result<meta_protocol::managed::iceberg::ManagedPaimonSchemaRead, PlanError> {
+    let run=selected.open_compaction(&row.id)?.ok_or(PlanError::Denied)?;
+    authorize_original_paimon(selected,row,&run)
+}
+
+pub(super) fn authorize_original_paimon(selected:&mut Selected<'_,'_>,row:&Ledger,run:&meta_protocol::source::maintenance::Run)
+    ->Result<meta_protocol::managed::iceberg::ManagedPaimonSchemaRead,PlanError>{
     use meta_protocol::{
         managed::iceberg::PaimonSchemaPurpose,
         source::catalog::{catalog_current_key, CatalogCell},
     };
-    let run = selected
-        .open_compaction(&row.id)?
-        .ok_or(PlanError::Denied)?;
     let q = &row.input;
     if row.phase == Phase::Iceberg || q.tenant != run.tenant || q.principal != run.actor {
         return Err(PlanError::Denied);

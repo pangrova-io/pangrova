@@ -81,6 +81,40 @@ public final class CompactionPageClient {
         }
     }
 
+    public record Prepared(Key key, String plan, String cursor, Optional<String> next, List<String> inventories,
+            ObjectRef original) {
+        public Prepared {
+            Objects.requireNonNull(key);
+            digestBytes(plan); digestBytes(cursor); next.ifPresent(SourceCatalogIntentCodec::digestBytes);
+            inventories = List.copyOf(inventories); inventories.forEach(SourceCatalogIntentCodec::digestBytes);
+            if (inventories.size() > 256 || new HashSet<>(inventories).size() != inventories.size()
+                    || inventories.isEmpty() && (key.ordinal() != 0 || next.isPresent()) || next.equals(Optional.of(cursor))
+                    || key.ordinal() > Long.MAX_VALUE - inventories.size()) throw invalid("Invalid prepared Paimon page");
+            original.requireLimit(16 * 1024 * 1024);
+        }
+    }
+
+    public record Prefix(Key first, String plan, long count, long lastOrdinal, long nextOrdinal, Optional<String> next, long issued) {
+        public Prefix {
+            digestBytes(plan); next.ifPresent(SourceCatalogIntentCodec::digestBytes);
+            if (first.ordinal() != 0 || count <= 0 || lastOrdinal < 0 || nextOrdinal < lastOrdinal || nextOrdinal - lastOrdinal > 256
+                    || (count == 1) != (lastOrdinal == 0) || count - 1 > lastOrdinal || issued < 0 || issued > count
+                    || next.isPresent() && (issued != 0 || nextOrdinal == 0)) throw invalid("Invalid original Paimon prefix");
+        }
+    }
+
+    public Optional<Prefix> prefix(Key first, Instant deadline, MetaCallDeadline workflow) {
+        return read(first, null, false, null, 1, deadline, workflow).map(raw -> CompactionPageCodec.prefix(raw,first));
+    }
+
+    public Optional<Prepared> prepared(Key key, Instant deadline, MetaCallDeadline workflow) {
+        return read(key, null, false, null, 2, deadline, workflow).map(raw -> CompactionPageCodec.prepared(raw,key));
+    }
+
+    public void prepare(DdlOwner owner, Prepared page, Instant deadline, MetaCallDeadline workflow) {
+        commit(owner,page.key(),encode(out -> { out.writeByte(10); CompactionPageCodec.prepared(out,page); }),deadline,workflow);
+    }
+
     public record Stage(long group, UUID attempt, long sequence, long timestampMs, ObjectRef original) {
         public Stage {
             original.requireLimit(16 * 1024 * 1024);
@@ -104,7 +138,12 @@ public final class CompactionPageClient {
 
     Optional<ByteString> read(Key key, Long group, boolean objects, Integer part, Instant deadline,
             MetaCallDeadline workflow) {
-        var builder = ReadCompactionPageRequest.newBuilder().setRoute(route).setObjectLedger(objects)
+        return read(key,group,objects,part,0,deadline,workflow);
+    }
+
+    private Optional<ByteString> read(Key key, Long group, boolean objects, Integer part, int preparation,
+            Instant deadline, MetaCallDeadline workflow) {
+        var builder = ReadCompactionPageRequest.newBuilder().setRoute(route).setObjectLedger(objects).setPreparationKind(preparation)
                 .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
                 .setTableId(CompactionPageCodec.id(key.table())).setRunId(CompactionPageCodec.id(key.run()))
                 .setEpoch(key.epoch()).setPageOrdinal(key.ordinal());
@@ -134,6 +173,18 @@ public final class CompactionPageClient {
             out.writeByte(1);
             CompactionPageCodec.writePage(out, page);
         }), deadline, workflow);
+    }
+
+    /** Original Paimon task inventory and verified Worker output count are part of the same Stage transaction. */
+    public void reportPaimon(DdlOwner owner,Key key,Stage stage,String inputInventory,int inputs,int outputs,
+            Instant deadline,MetaCallDeadline workflow){
+        if(inputs<=0 || outputs<0)throw invalid("Invalid Paimon stage counts");
+        commit(owner,key,encode(out->{
+            out.writeByte(11);CompactionPageCodec.writeStage(out,key,stage);
+            CompactionPageCodec.writeKey(out,key);out.writeLong(stage.group());CompactionPageCodec.id(stage.attempt()).writeTo(out);
+            out.write(digestBytes(inputInventory));out.write(digestBytes(stage.original().contentSha256()));
+            out.writeInt(inputs);out.writeInt(outputs);
+        }),deadline,workflow);
     }
 
     /** Records one exact stage result while its original Worker still owns the dispatch. */

@@ -8,6 +8,7 @@ use meta_protocol::{
     task::window::*,
 };
 mod membership;
+mod preparation;
 mod objects;
 pub(in crate::source) mod paimon;
 mod publish;
@@ -191,6 +192,7 @@ impl Transition<'_> {
         let current = selected.compaction_cell(key)?;
         let mut changes = Vec::new();
         if let Action::Issue(page) = &intent.action {
+            changes.extend(preparation::issue(selected, page, matches!(&current, Some(Cell::Page { .. })), revision)?);
             for digest in &page.inventories {
                 let index = Cell::Inventory {
                     page: page.id.clone(),
@@ -207,8 +209,9 @@ impl Transition<'_> {
             }
         }
         match (&intent.action, current) {
+            (Action::Prepare(page), _) => changes.extend(preparation::append(selected,page,revision)?),
             (Action::Paimon(v), Some(Cell::Page { value, .. })) => {
-                changes.extend(self.paimon_compaction(selected, v, &value)?)
+                changes.extend(self.paimon_compaction(selected, &intent.owner, v, &value)?)
             }
             (Action::Publish(v), Some(Cell::Page { value, .. })) => changes.extend(
                 self.publish_iceberg_compaction(selected, &intent.owner, v, &value, until)?,
@@ -288,7 +291,27 @@ impl Transition<'_> {
                             return Err(conflict());
                         }
                     }
-                    Action::Report(stage) if stage.matches(&value) => {
+                    Action::Report(stage)|Action::ReportPaimon(stage,_) if stage.matches(&value) => {
+                        if matches!(action,Action::Report(_)) && selected.compaction_run(&value.id,&owner)?
+                                .is_some_and(|run|run.before.starts_with("paimon-publication-v1:")){return Err(conflict());}
+                        if let Action::ReportPaimon(_,m)=action{
+                            let run=selected.compaction_run(&value.id,&owner)?.ok_or_else(conflict)?;
+                            let Some(Cell::Objects(physical,_))=selected.compaction_cell(value.id.objects_key(g,Some(stage.group)).map_err(err)?)?
+                                else{return Err(conflict());};
+                            let index=(stage.group-stage.id.ordinal) as usize;
+                            if !matches!(physical.phase,meta_protocol::source::compaction::objects::Phase::Sealed(_))
+                                || !physical.group.as_ref().is_some_and(|group|group.number==stage.group && group.attempt==stage.attempt)
+                                || value.inventories.get(index)!=Some(&m.inventory) || !m.binds(stage)
+                                || run.detail("compaction_input_files").parse::<u32>().ok().is_none_or(|max|m.input>max)
+                                || run.detail("compaction_output_files").parse::<u32>().ok().is_none_or(|max|m.output>max)
+                                || m.output as usize>physical.slots.len() {return Err(conflict());}
+                            let original=Cell::Counts(m.clone());
+                            match selected.compaction_cell(original.key(g).map_err(err)?)?{
+                                Some(saved) if saved==original=>(),
+                                None if value.settled.is_none()=>changes.push(put(g,revision,original)?),
+                                _=>return Err(conflict()),
+                            }
+                        }
                         let key = stage.id.key(g, Some(stage.group)).map_err(err)?;
                         match selected.compaction_cell(key)? {
                             Some(Cell::Stage(original)) if &original == stage => (),

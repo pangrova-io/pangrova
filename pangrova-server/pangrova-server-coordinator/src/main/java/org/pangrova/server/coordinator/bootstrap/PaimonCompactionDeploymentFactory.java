@@ -47,13 +47,19 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
             StaticCompactionAdmission admission, Manifest manifest) {
         var sealed = admission.qualifiedSubset(manifest.preparedRecoveryCatalogs());
         var preparation = admission.qualifiedSubset(manifest.metadataPreparationRecoveryCatalogs());
-        if (!manifest.preparedRecoveryCatalogs().containsAll(manifest.metadataPreparationRecoveryCatalogs())) {
+        var abandoned = admission.qualifiedSubset(manifest.abandonedPreparationCatalogs());
+        if (!manifest.preparedRecoveryCatalogs().containsAll(manifest.abandonedPreparationCatalogs())
+                || !manifest.preparedRecoveryCatalogs().containsAll(manifest.metadataPreparationRecoveryCatalogs())) {
             throw new IllegalArgumentException("Metadata recovery requires the exact qualified sealed catalog scope");
         }
         return sealed.map(scope -> new CoordinatorCompactionDeployment.PreparedRecoveryPolicy() {
             @Override public boolean qualifies(org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
                     String tenant) {
                 return scope.test(catalog, tenant);
+            }
+
+            @Override public boolean qualifiesUnsubmittedRetirement(org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String tenant) {
+                return scope.test(catalog, tenant) && abandoned.filter(value -> value.test(catalog, tenant)).isPresent();
             }
 
             @Override public boolean qualifiesMetadataPreparation(
@@ -76,8 +82,18 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
             List<StaticCompactionAdmission.PeerResources> workers,
             List<StaticCompactionAdmission.CatalogScope> preparedRecoveryCatalogs,
             List<StaticCompactionAdmission.CatalogScope> metadataPreparationRecoveryCatalogs,
-            List<DynamicSource> dynamicSources, List<LookupSource> lookupSources, List<MowCatalog> mowCatalogs) {
+            List<DynamicSource> dynamicSources, List<LookupSource> lookupSources, List<MowCatalog> mowCatalogs,
+            List<StaticCompactionAdmission.CatalogScope> abandonedPreparationCatalogs) {
+        Manifest(int version, StaticCompactionTransport.Listener listener, StaticCompactionTransport.Run run,
+                List<StaticCompactionAdmission.CatalogScope> catalogs,List<StaticCompactionAdmission.PeerResources> workers,
+                List<StaticCompactionAdmission.CatalogScope> preparedRecoveryCatalogs,
+                List<StaticCompactionAdmission.CatalogScope> metadataPreparationRecoveryCatalogs,
+                List<DynamicSource> dynamicSources,List<LookupSource> lookupSources,List<MowCatalog> mowCatalogs) {
+            this(version,listener,run,catalogs,workers,preparedRecoveryCatalogs,metadataPreparationRecoveryCatalogs,
+                    dynamicSources,lookupSources,mowCatalogs,List.of());
+        }
         Manifest {
+            abandonedPreparationCatalogs=abandonedPreparationCatalogs==null?List.of():List.copyOf(abandonedPreparationCatalogs);
             java.util.Objects.requireNonNull(listener);
             java.util.Objects.requireNonNull(run);
             catalogs = List.copyOf(catalogs);

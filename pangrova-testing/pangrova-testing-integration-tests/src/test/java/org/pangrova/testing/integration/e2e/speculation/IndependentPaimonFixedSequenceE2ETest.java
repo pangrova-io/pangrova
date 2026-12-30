@@ -39,11 +39,43 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
     private static final SourceTableKey KEY = new SourceTableKey(ProcessSecurityAuthority.TENANT,
             new SchemaTableName("db", "docs"));
 
+    static final String CREATE_SEQUENCE="CREATE TABLE " + TABLE + " (id BIGINT, batch BIGINT) WITH "
+            + "('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')";
+
+    @Test
+    void emptyCompactionResolvesItsLostOriginalReplyWithoutCreatingAnSdkSnapshot(@TempDir Path directory) throws Exception {
+        IndependentPaimonCompactionE2ETest.withSealedSequenceCatalog(directory, (processes, store, gate, workers) -> {
+            processes.command(CREATE_SEQUENCE, ResultProtocol.GRPC_TLS);
+            processes.command("INSERT INTO " + TABLE + " VALUES (7,1)", ResultProtocol.GRPC_TLS);
+            var catalog = processes.paimon("lake");
+            var before = head(catalog);
+            var nativeBefore = contents(directory, store, catalog, before);
+            assertThat(nativeBefore.files()).hasSize(1);
+            java.nio.file.Files.write(gate.resolve("skip-target"),
+                    List.of(before.root().tableUuid().toString(), Long.toString(before.snapshot())));
+            UUID run;
+            try (var connection = processes.openJdbc(); var sql = connection.createStatement();
+                  var result = sql.executeQuery("COMPACT " + TABLE)) {
+                assertThat(result.next()).isTrue();
+                run = UUID.fromString(result.getString("task_id"));
+                assertThat(result.getLong("files_compacted")).isZero();
+                assertThat(result.next()).isFalse();
+            }
+            var pages = catalog.skipped(before, run);
+            assertThat(pages).allMatch(page -> page.groups().isEmpty());
+            org.pangrova.testing.integration.catalog.PaimonRetainedCompactionStageProbe.requireNoRewrite(gate,
+                    before.root().tableUuid(), run, before.snapshot(), processes.coordinatorPid(),
+                    pages.stream().map(ProcessCompactionPage::plan).toList(), compactionSubmissions(workers, run).size());
+            assertThat(head(catalog)).isEqualTo(before);
+            assertThat(contents(directory, store, catalog, head(catalog))).isEqualTo(nativeBefore);
+            for (var worker : workers) assertThat(worker.forwardingFailures()).isEmpty();
+        });
+    }
+
     @Test
     void twoSettledPagesSurviveRestartWithoutRestaging(@TempDir Path directory) throws Exception {
-        IndependentPaimonCompactionE2ETest.withSequenceCatalog(directory, (processes, store) -> {
-            processes.command("CREATE TABLE " + TABLE + " (id BIGINT, batch BIGINT) WITH "
-                    + "('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')",
+        IndependentPaimonCompactionE2ETest.withSealedSequenceCatalog(directory, (processes, store, gate, peers) -> {
+            processes.command(CREATE_SEQUENCE,
                     ResultProtocol.GRPC_TLS);
             var catalog = processes.paimon("lake");
             for (int i = 0; i < 5; i++) append(processes, i);
@@ -51,6 +83,7 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
             var old = contents(directory, store, catalog, before);
             assertThat(old.files()).hasSize(10);
             assertThat(old.rowCount()).isEqualTo(320);
+            java.nio.file.Files.write(gate.resolve("lost-positive-target"), List.of(before.root().tableUuid().toString(),Long.toString(before.snapshot())));
             UUID run;
             try (var connection = processes.openJdbc(); var sql = connection.createStatement();
                     var result = sql.executeQuery("COMPACT " + TABLE)) {
@@ -89,6 +122,11 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
                 }
             }
             assertThat(buckets).containsExactlyInAnyOrder(0, 1);
+            var originals=catalog.original(before).members().stream().map(m->m.uri()).collect(java.util.stream.Collectors.toSet());
+            int newObjects=Math.toIntExact(catalog.original(after).members().stream()
+                    .filter(m->!originals.contains(m.uri()) && (m.uri().endsWith(".parquet")
+                        || m.uri().endsWith(org.apache.paimon.io.DataFilePathFactory.INDEX_PATH_SUFFIX))).count());
+            org.pangrova.testing.integration.catalog.PaimonRetainedCompactionStageProbe.requireKnownReplies(gate,run,4,newObjects);
             var originalVersions = versions(store, before);
             var pid = processes.coordinatorPid();
             processes.restartStageCoordinatorKeepingWorkers(() -> {});
@@ -118,9 +156,8 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
 
     /** Executed by the original F15 test entry, not registered as a second copy of the same expensive scenario. */
     public static void successorPublishesTwoSealedNonemptyPagesWithoutRestaging(Path directory) throws Exception {
-        IndependentPaimonCompactionE2ETest.withSealedSequenceCatalog(directory, (processes, store, gate) -> {
-            processes.command("CREATE TABLE " + TABLE + " (id BIGINT, batch BIGINT) WITH "
-                    + "('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')",
+        IndependentPaimonCompactionE2ETest.withSealedSequenceCatalog(directory, (processes, store, gate, workers) -> {
+            processes.command(CREATE_SEQUENCE,
                     ResultProtocol.GRPC_TLS);
             var catalog = processes.paimon("lake");
             for (int i = 0; i < 5; i++) append(processes, i);
@@ -144,7 +181,7 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
                         .atMost(java.time.Duration.ofSeconds(180))
                         .until(() -> submitted.isDone() || java.nio.file.Files.isRegularFile(gate.resolve("held")));
                 if (submitted.isDone()) throw new AssertionError("Predecessor finished before handoff: " + submitted.get());
-                var original = PaimonSealedTakeoverFixtureMain.Cut.read(gate.resolve("held"));
+                var original = org.pangrova.server.coordinator.bootstrap.PaimonPreparedRecoveryProcess.Cut.read(gate.resolve("held"));
                 assertThat(original.pid()).isEqualTo(predecessor);
                 assertThat(original.table()).isEqualTo(before.root().tableUuid());
                 assertThat(original.snapshot()).isEqualTo(before.snapshot());
@@ -163,39 +200,25 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
                         assertThat(completed.receipt().outputFiles()).isEqualTo(1);
                     }
                 }
-                for (var page : prepared) {
-                    long ordinal = page.plan().cursor().ordinal();
-                    for (int action : List.of(1, 3)) {
-                        var proof = gate.resolve("confirmed-" + original.run() + "-" + ordinal + "-" + action);
-                        org.awaitility.Awaitility.await("identical receipt for original, already confirmed page")
-                                .atMost(java.time.Duration.ofSeconds(15)).until(() -> java.nio.file.Files.isRegularFile(proof));
-                        var pair = java.nio.file.Files.readAllLines(proof);
-                        assertThat(pair).hasSize(4);
-                        assertThat(pair.get(0)).isEqualTo(original.table().toString());
-                        assertThat(Long.parseLong(pair.get(1))).isEqualTo(original.originalEpoch());
-                        assertThat(Long.parseLong(pair.get(2))).isPositive();
-                        assertThat(pair.get(3)).matches("[a-f0-9]{64}");
-                    }
+                org.pangrova.testing.integration.catalog.PaimonRetainedCompactionStageProbe.requireOriginalPrefix(gate,original,
+                        prepared.stream().map(ProcessCompactionPage::plan).toList());
+                var beforeWire = compactionSubmissions(workers, original.run());
+                assertThat(beforeWire).hasSize(4);
+                var onWire = new HashSet<String>();
+                for (var transfer : beforeWire) {
+                    var task = transfer.submittedTask().taskRequest();
+                    assertThat(onWire.add(task.getAttempt().getTaskId())).isTrue();
                 }
+                assertThat(onWire).isEqualTo(tasks);
                 var physical = versions(store, before);
-                processes.restartStageCoordinatorKeepingWorkers(() -> java.nio.file.Files.delete(gate.resolve("armed")));
-                assertThat(processes.coordinatorPid()).isNotEqualTo(predecessor);
-                org.assertj.core.api.Assertions.assertThatThrownBy(() -> submitted.get(30, java.util.concurrent.TimeUnit.SECONDS))
-                        .isInstanceOf(java.util.concurrent.ExecutionException.class).hasCauseInstanceOf(java.sql.SQLException.class);
-                org.awaitility.Awaitility.await("replacement Coordinator publishes the original positive seal")
-                        .atMost(java.time.Duration.ofSeconds(180))
-                        .until(() -> java.nio.file.Files.isRegularFile(gate.resolve("published")));
-                var successor = PaimonSealedTakeoverFixtureMain.Cut.read(gate.resolve("published"));
-                assertThat(successor.pid()).isEqualTo(processes.coordinatorPid());
-                assertThat(successor.incarnation()).isNotEqualTo(original.incarnation());
-                assertThat(successor.executionFence()).isGreaterThan(original.executionFence());
-                assertThat(successor.successorEpoch()).isGreaterThan(original.originalEpoch());
-                assertThat(successor.table()).isEqualTo(original.table());
-                assertThat(successor.run()).isEqualTo(original.run());
-                assertThat(successor.originalEpoch()).isEqualTo(original.originalEpoch());
-                assertThat(successor.originalFingerprint()).isEqualTo(original.originalFingerprint());
-                assertThat(successor.snapshot()).isEqualTo(original.snapshot());
-                assertThat(successor.preparedProof()).isEqualTo(original.preparedProof());
+                org.pangrova.testing.integration.catalog.PaimonRetainedCompactionStageProbe.handoff(gate,
+                        original, () -> {
+                            processes.restartStageCoordinatorKeepingWorkers(() -> java.nio.file.Files.delete(gate.resolve("armed")));
+                            org.assertj.core.api.Assertions.assertThatThrownBy(() -> submitted.get(30, java.util.concurrent.TimeUnit.SECONDS))
+                                    .isInstanceOf(java.util.concurrent.ExecutionException.class)
+                                    .hasCauseInstanceOf(java.sql.SQLException.class);
+                            return processes.coordinatorPid();
+                        });
                 var after = head(catalog);
                 assertThat(after.snapshot()).isEqualTo(before.snapshot()+1);
                 assertThat(catalog.latestCompact(after)).isEqualTo(original.run());
@@ -209,6 +232,10 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
                                 assertThat(reopened.get(i).groups()).isEqualTo(prepared.get(i).groups());
                             }
                         });
+                // Actual accepted network, not inferred from contents or repeated journal reads.
+                // Any extra submission of the same attempt also increases this count.
+                assertThat(compactionSubmissions(workers, original.run())).containsExactlyElementsOf(beforeWire);
+                for (var worker : workers) assertThat(worker.forwardingFailures()).isEmpty();
                 var actual = contents(directory, store, catalog, after);
                 assertThat(actual.rows()).isEqualTo(old.rows());
                 assertThat(actual.files()).hasSize(6);
@@ -230,6 +257,73 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
                 client.shutdownNow();
             }
         });
+    }
+
+    /** F20: the real SDK writer began, no metadata object was issued, and both original Worker pages are already settled. */
+    public static void retireUnsubmitted(Path directory,boolean replace) throws Exception {
+        IndependentPaimonCompactionE2ETest.withSealedSequenceCatalog(directory,true,(processes,store,gate,workers)->{
+            processes.command(CREATE_SEQUENCE,ResultProtocol.GRPC_TLS);
+            for(int batch=0;batch<5;batch++)append(processes,batch);
+            var catalog=processes.paimon("lake");var parent=head(catalog);var old=contents(directory,store,catalog,parent);
+            var target=List.of(parent.root().tableUuid().toString(),Long.toString(parent.snapshot()));
+            java.nio.file.Files.write(gate.resolve("fail-target"),target);
+            java.nio.file.Files.write(gate.resolve("target"),target);
+            java.nio.file.Files.createFile(gate.resolve("armed"));
+            java.nio.file.Files.createFile(gate.resolve("hold-begin"));
+            if(replace)java.nio.file.Files.createFile(gate.resolve("hold-first-retire"));
+            var sqlClient=java.util.concurrent.Executors.newSingleThreadExecutor();
+            var submitted=sqlClient.submit(()->{
+                try(var connection=processes.openJdbc();var sql=connection.createStatement();var rs=sql.executeQuery("COMPACT "+TABLE)){
+                    return rs.next();
+                }
+            });
+            try{
+                waitMarker(gate,"begin-held");
+                var original=org.pangrova.server.coordinator.bootstrap.PaimonPreparedRecoveryProcess.Cut.read(gate.resolve("begin-held"));
+                assertThat(original.pid()).isEqualTo(processes.coordinatorPid());
+                assertThat(original.table()).isEqualTo(parent.root().tableUuid());assertThat(original.snapshot()).isEqualTo(parent.snapshot());
+                var pages=catalog.settledBeforePublication(parent,original.run(),original.originalEpoch());
+                assertThat(pages).hasSize(2);assertThat(pages).allSatisfy(p->assertThat(p.groups()).hasSize(2));
+                org.pangrova.testing.integration.catalog.PaimonRetainedCompactionStageProbe.requireOriginalPrefix(gate,original,
+                        pages.stream().map(ProcessCompactionPage::plan).toList());
+                var originalIo=compactionSubmissions(workers,original.run());assertThat(originalIo).hasSize(4);
+                var objects=versions(store,parent);assertThat(head(catalog)).isEqualTo(parent);
+                processes.restartStageCoordinatorKeepingWorkers(()->{
+                    java.nio.file.Files.delete(gate.resolve("hold-begin"));java.nio.file.Files.delete(gate.resolve("armed"));
+                });
+                org.assertj.core.api.Assertions.assertThatThrownBy(()->submitted.get(30,java.util.concurrent.TimeUnit.SECONDS))
+                        .isInstanceOf(java.util.concurrent.ExecutionException.class).hasCauseInstanceOf(java.sql.SQLException.class);
+                waitMarker(gate,"failed-cut");
+                var first=org.pangrova.server.coordinator.bootstrap.PaimonPreparedRecoveryProcess.Cut.read(gate.resolve("failed-cut"));
+                assertThat(first.pid()).isEqualTo(processes.coordinatorPid());
+                var claims=new ArrayList<org.pangrova.server.coordinator.bootstrap.PaimonPreparedRecoveryProcess.Cut>();claims.add(first);
+                var terminal=catalog.failedUnsubmitted(parent,original.run());
+                if(replace){
+                    waitMarker(gate,"first-retire-held");waitMarker(gate,"lease-released-"+first.executionFence());
+                    assertThat(java.nio.file.Files.exists(gate.resolve("retired-"+first.executionFence()))).isFalse();
+                    processes.restartStageCoordinatorKeepingWorkers(()->java.nio.file.Files.delete(gate.resolve("hold-first-retire")));
+                    org.awaitility.Awaitility.await("independent next successor confirms the *same* failed terminal")
+                            .atMost(java.time.Duration.ofMinutes(3)).until(()->org.pangrova.server.coordinator.bootstrap.PaimonPreparedRecoveryProcess.Cut.read(
+                                    gate.resolve("failed-cut")).pid()==processes.coordinatorPid());
+                    claims.add(org.pangrova.server.coordinator.bootstrap.PaimonPreparedRecoveryProcess.Cut.read(gate.resolve("failed-cut")));
+                    assertThat(catalog.failedUnsubmitted(parent,original.run())).isEqualTo(terminal);
+                }
+                org.pangrova.testing.integration.catalog.PaimonRetainedCompactionStageProbe.requireUnsubmitted(original,claims,terminal,gate);
+                assertThat(compactionSubmissions(workers,original.run())).containsExactlyElementsOf(originalIo);
+                for(var worker:workers)assertThat(worker.forwardingFailures()).isEmpty();
+                assertThat(versions(store,parent)).isEqualTo(objects);
+                assertThat(head(catalog)).isEqualTo(parent);assertThat(contents(directory,store,catalog,parent)).isEqualTo(old);
+            }finally{
+                java.nio.file.Files.deleteIfExists(gate.resolve("hold-begin"));
+                java.nio.file.Files.deleteIfExists(gate.resolve("hold-first-retire"));
+                sqlClient.shutdownNow();
+            }
+        });
+    }
+
+    private static void waitMarker(Path gate,String marker){
+        org.awaitility.Awaitility.await("original Paimon "+marker).atMost(java.time.Duration.ofMinutes(3))
+                .until(()->java.nio.file.Files.isRegularFile(gate.resolve(marker)));
     }
 
     private static void append(IndependentLocalProcesses processes, int batch) throws Exception {
@@ -275,6 +369,19 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
             }
             return new Contents(files, ordered);
         }
+    }
+
+    private static List<ProcessWorkerHttpRelay.Transfer> compactionSubmissions(List<ProcessWorkerHttpRelay> workers,
+            UUID originalRun) throws java.io.IOException {
+        var issued = new ArrayList<ProcessWorkerHttpRelay.Transfer>();
+        for (var worker : workers) for (var transfer : worker.transfers()) {
+            if (!transfer.isTaskSubmission()) continue;
+            var request = transfer.submittedTask().taskRequest();
+            if (request.hasCompactionStage() && request.getAttempt().getQueryOrJobId().equals(originalRun.toString())) {
+                issued.add(transfer);
+            }
+        }
+        return List.copyOf(issued);
     }
 
     private static Set<String> versions(S3Client store, PaimonRetainedPublication publication) {

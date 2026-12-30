@@ -48,6 +48,36 @@ final class CompactionPageCodec {
         optional(out, page.settlement());
     }
 
+    static void prepared(DataOutputStream out, CompactionPageClient.Prepared page) throws IOException {
+        writeKey(out,page.key());out.write(digestBytes(page.plan()));out.write(digestBytes(page.cursor()));
+        optional(out,page.next());out.writeShort(page.inventories().size());
+        for(var original:page.inventories()) out.write(digestBytes(original));
+        ImmutableRootRefCodec.writeObject(out,page.original());
+    }
+
+    static CompactionPageClient.Prepared prepared(ByteString raw, Key key) {
+        try(var in=new DataInputStream(raw.newInput())) {
+            requireKey(in,9,key);
+            var plan=digest(in);var cursor=digest(in);var next=optional(in);
+            int count=in.readUnsignedShort();
+            if(count>256) throw invalid(INVALID);
+            var inputs=new ArrayList<String>(count);
+            for(int i=0;i<count;i++) inputs.add(digest(in));
+            var row=new CompactionPageClient.Prepared(key,plan,cursor,next,inputs,ImmutableRootRefCodec.readObject(in));
+            if(in.read()!=-1) throw invalid(INVALID);
+            return row;
+        }catch(IOException failure){throw invalid(INVALID);}
+    }
+
+    static CompactionPageClient.Prefix prefix(ByteString raw, Key key) {
+        try(var in=new DataInputStream(raw.newInput())) {
+            requireKey(in,10,key);
+            var value=new CompactionPageClient.Prefix(key,digest(in),in.readLong(),in.readLong(),in.readLong(),optional(in),in.readLong());
+            if(in.read()!=-1) throw invalid(INVALID);
+            return value;
+        }catch(IOException failure){throw invalid(INVALID);}
+    }
+
     static void writeStage(DataOutputStream out, Key key, Stage stage) throws IOException {
         writeKey(out, key);
         out.writeLong(stage.group());

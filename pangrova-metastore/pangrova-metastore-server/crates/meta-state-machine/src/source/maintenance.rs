@@ -295,7 +295,7 @@ pub(crate) fn permits_retirement(
     }
     if !row.worker { return Ok(true); }
     let Some(done) = &row.terminal else { return Ok(false); };
-    if !unissued(done) { return Ok(true); }
+    if !unissued(done) && !paimon_abandoned(done) { return Ok(true); }
     // A fresh successor must reprove the inert original. Reading a predecessor's
     // terminal receipt alone cannot clear this generation's tenant charge.
     let key = Cell::Worker(run, None).key(g).map_err(err)?;
@@ -315,6 +315,10 @@ pub(crate) fn permits_retirement(
     prior(revision, before)?;
     Ok(actual == run && grant.anchor.execution_id == id && grant.anchor.fencing_token == token
         && token > row.fence() && grant.recovery_drain_state == 1)
+}
+
+pub(super) fn paimon_abandoned(done:&model::Terminal)->bool{
+    done.state==2 && done.after.is_empty() && done.details.get("compaction_recovery").map(String::as_str)==Some(meta_protocol::source::compaction::paimon::ABANDONED)
 }
 
 pub(super) fn unissued(done: &model::Terminal) -> bool {

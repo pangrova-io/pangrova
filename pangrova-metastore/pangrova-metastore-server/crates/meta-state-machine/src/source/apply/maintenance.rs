@@ -199,6 +199,10 @@ impl Transition<'_> {
                 else {
                     return Err(conflict());
                 };
+                // Only the Paimon original owner/slot cut can produce this terminal and its fenced proof.
+                if terminal.details.get("compaction_recovery").is_some_and(|s|s==meta_protocol::source::compaction::paimon::ABANDONED){
+                    return Err(conflict());
+                }
                 if old.worker && terminal.state != 2 {
                     let id = PageId {
                         run: old.run,

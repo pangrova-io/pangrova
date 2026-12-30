@@ -231,7 +231,7 @@ record MetaCompactionStages(CoordinatorMetaRuntime runtime, TaskWindowObjects wi
             var saved = windows.put(call.custody(group, "stage"), request.getSecurity().getTenantId(), event.queryId(),
                     TaskWindowObjects.Purpose.STAGE, report, call.workflow, call::existing);
             pages.recordStage(group, attempt, event.reportSequence(), event.context().timestampMs(),
-                    saved.revision(), saved.sha256());
+                    saved.revision(), saved.sha256(),work.attempt(),output.outputFiles());
         } catch (IOException failure) {
             throw new IllegalStateException("Cannot preserve the original compaction stage report", failure);
         }

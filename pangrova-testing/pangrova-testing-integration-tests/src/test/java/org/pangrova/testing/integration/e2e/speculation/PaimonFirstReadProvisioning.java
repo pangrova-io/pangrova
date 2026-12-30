@@ -80,7 +80,7 @@ record PaimonFirstReadProvisioning(PaimonQualificationCatalog input, CatalogDesc
         var name = new SchemaTableName(create.tableName().parts().get(1), create.tableName().parts().get(2));
         var definition = TableDeclarationCompiler.compile(name, create);
         String root = input.properties().get("warehouse");
-        if (privateCreate == null ? !root.startsWith("s3://") : !root.startsWith("oss://")) {
+        if (!(root.startsWith("s3://") || root.startsWith("oss://")) || privateCreate != null && !root.startsWith("oss://")) {
             throw new IllegalArgumentException("The physical provider differs from the explicitly provisioned Paimon source");
         }
         var fingerprint = new PaimonSdkCatalogFormat().initialSchema(definition, root + "/"

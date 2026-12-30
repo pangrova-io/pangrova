@@ -225,10 +225,32 @@ pub(in crate::source) fn closure(
     Ok(Some(fresh))
 }
 
+pub(in crate::source) fn stage_totals(g:u64,first:&meta_protocol::source::compaction::PageId,
+        mut load:impl FnMut(Vec<u8>)->io::Result<Option<Cell>>)->io::Result<Option<(u64,u64)>>{
+    use meta_protocol::source::compaction::stage_counts;
+    let mut id=first.clone();let(mut input,mut output)=(0u64,0u64);
+    loop{
+        let Some(Cell::Page{value,..})=load(id.key(g,None).map_err(err)?)? else{return Ok(None);};
+        if value.id!=id || value.attempts.is_empty() || value.settled.is_none(){return Ok(None);}
+        for (i,attempt) in value.attempts.iter().enumerate(){
+            let group=id.ordinal+i as u64;
+            let Some(Cell::Counts(m))=load(stage_counts::key(g,&id,group).map_err(err)?)? else{return Ok(None);};
+            let Some(Cell::Stage(stage))=load(id.key(g,Some(group)).map_err(err)?)? else{return Ok(None);};
+            if !m.binds(&stage)||m.id!=id||m.group!=group||m.attempt!=*attempt||m.inventory!=value.inventories[i]{return Ok(None);}
+            input=input.checked_add(u64::from(m.input)).ok_or_else(||err("Paimon input count overflow"))?;
+            output=output.checked_add(u64::from(m.output)).ok_or_else(||err("Paimon output count overflow"))?;
+        }
+        let Some(next)=value.continuation()else{break;};if next.id.ordinal<=id.ordinal{return Ok(None);}id=next.id;
+    }
+    Ok((input>0 && output>0).then_some((input,output)))
+}
+
+mod retirement;
 impl Transition<'_> {
     pub(super) fn paimon_compaction(
         &mut self,
         selected: &mut Selected<'_, '_>,
+        owner: &DdlExecutionOwner,
         command: &Command,
         first: &Page,
     ) -> Result<Vec<Change>, PlanError> {
@@ -236,6 +258,7 @@ impl Transition<'_> {
         let g = selected.generation;
         let revision = self.applied.index;
         let mut changes = Vec::new();
+        if matches!(record.value,Evidence::Abandon){return self.abandon_paimon(selected,owner,command,first);}
         let run = selected.open_compaction(&record.id)?.ok_or_else(conflict)?;
         let Some(Cell::Objects(mut parent, admitted)) =
             selected.compaction_cell(record.id.objects_key(g, None).map_err(err)?)?
@@ -312,6 +335,10 @@ impl Transition<'_> {
                 if commit.parent != current.current_reference() {
                     return Err(conflict());
                 }
+                let (inputs,outputs)=stage_totals(g,&record.id,|key|selected.compaction_cell(key))?.ok_or_else(conflict)?;
+                details.insert("compaction_publication_metrics_version".into(),"1".into());
+                details.insert("compaction_publication_input_files".into(),inputs.to_string());
+                details.insert("compaction_publication_output_files".into(),outputs.to_string());
                 let membership = hex(&commit.membership.ok_or_else(conflict)?);
                 let request = hex(&commit.request_sha256);
                 let count = commit.slots.len().to_string();

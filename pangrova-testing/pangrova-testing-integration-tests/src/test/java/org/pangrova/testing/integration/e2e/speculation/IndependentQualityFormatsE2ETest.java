@@ -1,10 +1,5 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
-import org.apache.paimon.catalog.CatalogContext;
-import org.apache.paimon.catalog.CatalogFactory;
-import org.apache.paimon.catalog.Identifier;
-import org.apache.paimon.options.Options;
-import org.apache.paimon.table.FileStoreTable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -33,6 +28,7 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
     Path oracle;
 
     private static final String TABLE = "spec_catalog.default.quality_scores";
+    private static final String CREATE = "CREATE TABLE " + TABLE + " (id BIGINT, score BIGINT, payload BIGINT)";
     private static final Map<Long, Long> SCORES = Map.of(1L, 15L, 2L, -10L);
 
     @ParameterizedTest
@@ -47,6 +43,7 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
                 processes.enableOrdinaryWriteReceipts();
                 try {
                     processes.startCoordinatorAndFirstWorker();
+                    processes.startSecondWorker();
                     processes.enrollOrdinaryWorkers();
                     processes.command("CREATE CATALOG spec_catalog WITH ('connector'='lance',"
                             + "'warehouse'='s3://fixture-bucket/warehouse',"
@@ -55,7 +52,6 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
                             + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')",
                             ResultProtocol.GRPC_TLS);
                     processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", ResultProtocol.GRPC_TLS);
-                    processes.startSecondWorker();
                     verifyQuality(processes, format, endpoint);
                 } catch (Exception | Error failure) {
                     failure.addSuppressed(new IllegalStateException("Quality diagnostics: " + processes.retainDiagnostics()));
@@ -64,14 +60,20 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
             }
             return;
         }
-        try (var processes = new IndependentLocalProcesses()) {
+        // A managed Paimon declaration must use the real original signed schema and native versioned objects.
+        try (var objects = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
+                var processes = new IndependentLocalProcesses()) {
             try {
+                var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(objects);
+                processes.allowCatalog("spec_catalog", "default", "db");
+                processes.provisionPaimonFirstRead(PaimonQualificationCatalog.minio("spec_catalog", "warehouse", endpoint), CREATE);
+                processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
-                processes.command("CREATE CATALOG spec_catalog WITH ('connector'='" + format + "', 'warehouse'='"
-                        + processes.warehouse().toString().replace("'", "''") + "')", ResultProtocol.GRPC_TLS);
-                processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", ResultProtocol.GRPC_TLS);
-                processes.startSecondWorker();
-                verifyQuality(processes, format, null);
+                processes.verifyProvisionedPaimon();
+                var reports = Files.createDirectory(oracle.resolve("paimon-enrollment"));
+                processes.enrollPaimonCompaction("spec_catalog",
+                        IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, reports, "spec_catalog"));
+                verifyQuality(processes, format, endpoint);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Quality diagnostics: " + processes.retainDiagnostics()));
                 throw failure;
@@ -80,8 +82,7 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
     }
 
     private void verifyQuality(IndependentLocalProcesses processes, String format, URI endpoint) throws Exception {
-        processes.command("CREATE TABLE " + TABLE + " (id BIGINT, score BIGINT, payload BIGINT)",
-                ResultProtocol.GRPC_TLS);
+        processes.command(CREATE, ResultProtocol.GRPC_TLS);
         var seed = processes.command("INSERT INTO " + TABLE + " VALUES (1, 15, 100), (2, -10, 100)",
                 ResultProtocol.GRPC_TLS);
         long ruleId;
@@ -115,7 +116,7 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
             assertThat(measured.failedRows()).isOne();
             assertThat(measured.passed()).isFalse();
         }
-        var snapshot = format.equals("paimon") ? paimon(processes) : lance(processes, endpoint, seed.queryId(), tableId);
+        var snapshot = format.equals("paimon") ? paimon(processes, seed.queryId(), tableId) : lance(processes, endpoint, seed.queryId(), tableId);
         LoggerFactory.getLogger(IndependentQualityFormatsE2ETest.class).info(
                 "event=quality_format_verified format={} seed={} manual={} tableId={} ruleId={} snapshot={} sha256={}",
                 format, seed.queryId(), manual, tableId, ruleId, snapshot.version(), snapshot.digest());
@@ -123,26 +124,30 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
 
     private record Snapshot(long version, String digest) {}
 
-    private static Snapshot paimon(IndependentLocalProcesses processes) throws Exception {
-        var options = new Options();
-        options.setString("warehouse", processes.warehouse().toUri().toString());
-        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
-            var table = (FileStoreTable) catalog.getTable(Identifier.create("default", "quality_scores"));
-            long version = table.latestSnapshot().orElseThrow().id();
-            var builder = table.newReadBuilder();
-            var scores = new HashMap<Long, Long>();
-            try (var rows = builder.newRead().createReader(builder.newScan().plan()).toCloseableIterator()) {
-                while (rows.hasNext()) {
-                    var row = rows.next();
-                    assertThat(row.getLong(2)).isEqualTo(100L);
-                    assertThat(scores.put(row.getLong(0), row.getLong(1))).isNull();
-                }
-            }
-            assertThat(scores).isEqualTo(SCORES);
-            try (var input = table.fileIO().newInputStream(table.snapshotManager().snapshotPath(version))) {
-                return new Snapshot(version, Sha256Digests.sha256Hex(input.readAllBytes()));
-            }
+    private static Snapshot paimon(IndependentLocalProcesses processes, String seedQuery, UUID tableId) throws Exception {
+        var catalog = processes.paimon("spec_catalog");
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(ProcessSecurityAuthority.TENANT,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("default", "quality_scores"));
+        var selected = catalog.select(key, java.util.OptionalLong.empty()).orElseThrow().publication();
+        var receipt = processes.stageAuthority().originalWriteReceipt(seedQuery).orElseThrow();
+        assertThat(receipt.sourceKind()).isEqualTo(org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_PAIMON_PUBLICATION);
+        assertThat(selected.root().tableUuid()).isEqualTo(tableId).isEqualTo(receipt.table());
+        assertThat(receipt.fingerprint()).isEqualTo(selected.fingerprint());
+        assertThat(selected.snapshot()).isPositive();
+        var original = catalog.original(selected);
+        assertThat(catalog.snapshot(selected).id()).isEqualTo(selected.snapshot());
+        var scores = new HashMap<Long, Long>();
+        // The official SDK uses only original immutable object versions, not a live catalog pointer.
+        for (var row : catalog.rows(selected)) {
+            assertThat(row.getLong("payload")).isEqualTo(100L);
+            assertThat(scores.put(row.getLong("id"), row.getLong("score"))).isNull();
         }
+        assertThat(scores).isEqualTo(SCORES);
+        assertThat(catalog.original(selected)).isEqualTo(original);
+        assertThat(catalog.select(key, java.util.OptionalLong.empty()).orElseThrow().publication()).isEqualTo(selected);
+        var digest = Sha256Digests.sha256Hex(original.request().original().requestWire());
+        assertThat(digest).isEqualTo(selected.requestSha256());
+        return new Snapshot(selected.snapshot(), digest);
     }
 
     private Snapshot lance(IndependentLocalProcesses processes, URI endpoint, String seedQuery, UUID tableId)

@@ -10,6 +10,14 @@ use crate::{
 
 type Result<T> = std::result::Result<T, CodecError>;
 
+pub const ABANDONED: &str = "RETIRED_BEFORE_METADATA_SUBMISSION";
+
+pub fn retirement_key(g:u64,id:&PageId)->Result<Vec<u8>>{
+    if id.ordinal!=0{return Err(CodecError::Bounds);}
+    let mut p=generation_prefix(g)?;
+    p.extend([TAG,1]);framed(&mut p,SECURITY_SOURCE_PUBLICATION_SCOPE)?;p.push(12);id.append(&mut p)?;Ok(p)
+}
+
 /// Request parts are addressed only through the original table run. Part zero
 /// is the sealed membership, and parts 1..=86 hold the exact SDK bytes.
 pub fn part_key(g: u64, id: &PageId, part: u32) -> Result<Vec<u8>> {
@@ -31,6 +39,8 @@ pub enum Evidence {
     Seal(Commit),
     Publish(Hash),
     Skip,
+    Abandon,
+    Retired(i64, Claim),
     Object(ImmutableObjectRef),
     Accepted(Commit, PaimonReferenceRevision),
 }
@@ -48,6 +58,7 @@ impl Record {
         match &self.value {
             Evidence::Chunk(n, _) => part_key(g, &self.id, *n),
             Evidence::Seal(_) => part_key(g, &self.id, 0),
+            Evidence::Retired(..) => retirement_key(g,&self.id),
             Evidence::Object(o) => {
                 model::slot_key(g, &model::slot_id(o.scope_sha256, &o.object_key))
             }
@@ -109,6 +120,11 @@ impl Record {
                 p.extend(digest);
             }
             Evidence::Skip => p.push(4),
+            Evidence::Abandon => p.push(7),
+            Evidence::Retired(fence,claim) => {
+                if *fence<=0 {return Err(CodecError::Bounds);}
+                p.push(8);p.extend(fence.to_be_bytes());Claim::append(p,Some(*claim),&self.id)?;
+            }
             Evidence::Object(o) => {
                 p.push(5);
                 o.append(p, i64::MAX as u64)?;
@@ -129,6 +145,8 @@ impl Record {
             2 => Evidence::Seal(Commit::read(r, false, parent_snapshot)?),
             3 => Evidence::Publish(hash(r)?),
             4 => Evidence::Skip,
+            7 => Evidence::Abandon,
+            8 => Evidence::Retired(r.u64()? as i64,Claim::read(r)?.ok_or(CodecError::Kind)?),
             5 => Evidence::Object(ImmutableObjectRef::read(r, i64::MAX as u64)?),
             6 => {
                 let reference = PaimonReferenceRevision(
@@ -156,10 +174,11 @@ impl Intent {
     pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
         if matches!(
             self.record.value,
-            Evidence::Object(_) | Evidence::Accepted(..)
+            Evidence::Object(_) | Evidence::Accepted(..) | Evidence::Retired(..)
         ) {
             return Err(CodecError::Kind);
         }
+        if matches!(self.record.value,Evidence::Abandon) && self.claim.is_none(){return Err(CodecError::Kind);}
         self.record.append(p)?;
         Claim::append(p, self.claim, &self.record.id)
     }

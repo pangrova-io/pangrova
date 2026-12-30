@@ -110,13 +110,15 @@ final class WorkerCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
         if (publishing.contains(claim.executionId())) return CompactionVisit.DEFERRED;
         var original = observed.orElseThrow();
         if (!successor(claim, original)) return CompactionVisit.RETRY;
-        if (original.state() == MaintenanceRunState.RUNNING || MetaTableMaintenanceStore.metadataOnly(original)) {
+        boolean failedPaimon=original.state()==MaintenanceRunState.FAILED
+                && "RETIRED_BEFORE_METADATA_SUBMISSION".equals(original.details().get("compaction_recovery"));
+        if (original.state() == MaintenanceRunState.RUNNING || failedPaimon || MetaTableMaintenanceStore.metadataOnly(original)) {
             // A successor must obtain its own fenced confirmation, even after the
             // original metadata-only terminal was published by a previous successor.
             var closed = store.recoverUnissued(original, claim);
             if (closed.isEmpty()) {
                 String tenant = original.details().get("maintenance_tenant");
-                if (original.state() != MaintenanceRunState.RUNNING
+                if ((!failedPaimon && original.state() != MaintenanceRunState.RUNNING)
                         || !history.hasWorkerCompactionPage(original.tableId(), tenant, original.runId())) {
                     return CompactionVisit.RETRY;
                 }
@@ -124,14 +126,18 @@ final class WorkerCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
                 if (resolver == null) return CompactionVisit.COLLECT_DRAINS;
                 if (!publishing.add(claim.executionId())) return CompactionVisit.DEFERRED;
                 try {
-                    if (!resolver.publish(original, claim, () -> {
+                    var disposition=resolver.finish(original, claim, () -> {
                         if (!serving || !claim.expiresAt().isAfter(java.time.Instant.now())
                                 || !coordination.validateDurableExecutionToken(claim.executionId(), claim.fencingToken())) {
                             throw new IllegalStateException("Paimon recovery no longer owns its execution");
                         }
-                    })) return CompactionVisit.COLLECT_DRAINS;
-                    var terminal = history.confirmedTerminal(original).orElseThrow();
-                    if (terminal.state() != MaintenanceRunState.SUCCEEDED || !successor(claim, terminal)) {
+                    });
+                    if (disposition==MetaPaimonSealedRecovery.Outcome.NONE) return CompactionVisit.COLLECT_DRAINS;
+                    var terminal = history.findWorkerCompactionExecution(original.runId().toString()).orElseThrow();
+                    var expected=disposition==MetaPaimonSealedRecovery.Outcome.PUBLISHED?MaintenanceRunState.SUCCEEDED:MaintenanceRunState.FAILED;
+                    if (terminal.state() != expected || !successor(claim, terminal)
+                            || expected==MaintenanceRunState.FAILED && (!terminal.versionAfter().isEmpty()
+                                || !"RETIRED_BEFORE_METADATA_SUBMISSION".equals(terminal.details().get("compaction_recovery")))) {
                         throw new IllegalStateException("Sealed Paimon publication lacks its exact terminal run");
                     }
                 } finally {

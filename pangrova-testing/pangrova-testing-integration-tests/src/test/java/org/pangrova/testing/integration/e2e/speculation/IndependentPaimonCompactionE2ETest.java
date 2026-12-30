@@ -100,12 +100,17 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
     }
 
     static void withSequenceCatalog(Path reports, CatalogScenario scenario) throws Exception {
-        withVersionedCatalog(reports, false, true, scenario);
+        withVersionedCatalog(reports,false,true,IndependentPaimonFixedSequenceE2ETest.CREATE_SEQUENCE,scenario);
     }
 
     private static void withVersionedCatalog(Path reports, boolean scalar, boolean sequence, CatalogScenario scenario)
             throws Exception {
         withVersionedCatalog(reports, scalar, sequence, null, scenario);
+    }
+
+    static void withOriginalPartitionCatalog(Path reports,String sql,java.util.function.Consumer<IndependentLocalProcesses> setup,
+            CatalogScenario scenario)throws Exception{
+        withVersionedCatalog(reports,false,false,sql,null,setup,scenario);
     }
 
     static void withFirstReadCatalog(Path reports, String originalTableSql, CatalogScenario scenario) throws Exception {
@@ -119,23 +124,48 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
 
     @FunctionalInterface
     interface TakeoverScenario {
-        void run(IndependentLocalProcesses processes, S3Client objects, Path barrier) throws Exception;
+        void run(IndependentLocalProcesses processes, S3Client objects, Path barrier, List<ProcessWorkerHttpRelay> workers) throws Exception;
     }
 
     static void withSealedSequenceCatalog(Path reports, TakeoverScenario scenario) throws Exception {
+        withSealedSequenceCatalog(reports,false,scenario);
+    }
+
+    static void withSealedSequenceCatalog(Path reports,boolean failedRetirement,TakeoverScenario scenario) throws Exception {
         var barrier = new java.util.concurrent.atomic.AtomicReference<Path>();
-        withVersionedCatalog(reports, false, true, null, barrier::set,
-                (processes, objects) -> scenario.run(processes, objects, java.util.Objects.requireNonNull(barrier.get())));
+        var targets = List.of(new java.util.concurrent.atomic.AtomicReference<URI>(), new java.util.concurrent.atomic.AtomicReference<URI>());
+        try (var first = new ProcessWorkerHttpRelay(targets.get(0)::get);
+             var second = new ProcessWorkerHttpRelay(targets.get(1)::get)) {
+            var workers = List.of(first, second);
+            withVersionedCatalog(reports,false,true,IndependentPaimonFixedSequenceE2ETest.CREATE_SEQUENCE,barrier::set, processes -> {
+                    if(failedRetirement) processes.qualifyUnsubmittedPaimon();
+                    processes.reports().mapWorkerHttpPorts(worker -> {
+                        int number = switch (worker.workerId()) {
+                            case "local-worker-1" -> 0;
+                            case "local-worker-2" -> 1;
+                            default -> throw new IllegalStateException("Unexpected Paimon qualification Worker");
+                        };
+                        targets.get(number).set(URI.create("http://" + worker.httpHost() + ":" + worker.httpPort()));
+                        return workers.get(number).port();
+                    }); }, (processes, objects) -> scenario.run(processes, objects,
+                            java.util.Objects.requireNonNull(barrier.get()), workers));
+        }
     }
 
     private static void withVersionedCatalog(Path reports, boolean scalar, boolean sequence, String firstReadSql,
             java.util.function.Consumer<Path> barrier, CatalogScenario scenario) throws Exception {
+        withVersionedCatalog(reports, scalar, sequence, firstReadSql, barrier, processes -> {}, scenario);
+    }
+
+    private static void withVersionedCatalog(Path reports, boolean scalar, boolean sequence, String firstReadSql,
+            java.util.function.Consumer<Path> barrier, java.util.function.Consumer<IndependentLocalProcesses> install, CatalogScenario scenario) throws Exception {
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
             try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
                     .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
                             AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
+                install.accept(processes);
                 processes.allowCatalog("lake", "db");
                 if (firstReadSql == null) processes.enablePaimonMinio();
                 else processes.provisionPaimonFirstRead(PaimonQualificationCatalog.minio("lake", "warehouse", endpoint),
@@ -144,7 +174,7 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 if (scalar) processes.configureScalarArtifacts(INDEX_ROOT);
                 if (barrier != null) barrier.accept(processes.enableCoordinatorQualification(
                         PaimonSealedTakeoverFixtureMain.class, PaimonSealedTakeoverFixtureMain.DIRECTORY,
-                        "paimon-sealed-takeover", ProcessMutationFaults.class, PaimonConfirmedPageReplay.class));
+                        "paimon-sealed-takeover", ProcessMutationFaults.class, PaimonConfirmedPageReplay.class, PaimonLostSkipReply.class, PaimonUnsubmittedBoundary.class,PaimonOriginalCompactionReplies.class));
                 processes.startCoordinatorAndFirstWorker();
                 if (firstReadSql == null) IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
                 else processes.verifyProvisionedPaimon();

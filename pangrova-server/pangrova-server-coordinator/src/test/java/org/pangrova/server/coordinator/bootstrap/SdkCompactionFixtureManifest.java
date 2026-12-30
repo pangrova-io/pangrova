@@ -36,10 +36,10 @@ public enum SdkCompactionFixtureManifest {
     public String workerRole() { return role; }
 
     public record Peer(String workerId, WorkerExecutionIdentity identity, Path token) {
-        private StaticCompactionAdmission.PeerResources resources(String tenant) {
+        private StaticCompactionAdmission.PeerResources resources(String tenant,long actualHeap) {
             return new StaticCompactionAdmission.PeerResources(workerId, identity.admissionDomainId(),
                     identity.incarnationId(), token.toString(), Set.of(tenant), 1,
-                    WORKING_SET, 64 * MIB, 64 * MIB, 64 * MIB);
+                    actualHeap, 64 * MIB, 64 * MIB, 64 * MIB);
         }
     }
 
@@ -69,6 +69,24 @@ public enum SdkCompactionFixtureManifest {
             List<Peer> workers, boolean fixedMow,
             org.pangrova.protocol.catalog.PaimonRetainedPublication.Root lookup,
             boolean paimonSequence, boolean sealedOnly) throws IOException {
+        return write(root,port,coordinator,ca,tenant,bindings,workers,fixedMow,lookup,paimonSequence,sealedOnly,false);
+    }
+
+    public static Path write(Path root,int port,TestTlsAuthority.Identity coordinator,Path ca,String tenant,
+            Map<SdkCompactionFixtureManifest,CatalogExecutionBinding> bindings,List<Peer> workers,boolean fixedMow,
+            org.pangrova.protocol.catalog.PaimonRetainedPublication.Root lookup,boolean paimonSequence,
+            boolean sealedOnly,boolean enableFailedRetirement) throws IOException {
+        return write(root,port,coordinator,ca,tenant,bindings,workers,fixedMow,lookup,paimonSequence,sealedOnly,enableFailedRetirement,0,0);
+    }
+    public static Path write(Path root,int port,TestTlsAuthority.Identity coordinator,Path ca,String tenant,
+            Map<SdkCompactionFixtureManifest,CatalogExecutionBinding> bindings,List<Peer> workers,boolean fixedMow,
+            org.pangrova.protocol.catalog.PaimonRetainedPublication.Root lookup,boolean paimonSequence,
+            boolean sealedOnly,boolean enableFailedRetirement,int originalSdkMinimum,long originalWorkingBytes) throws IOException {
+        boolean partitions=originalSdkMinimum!=0;
+        if(partitions && (originalSdkMinimum<2 || originalSdkMinimum>16 || originalWorkingBytes<16*MIB || originalWorkingBytes>4096*MIB
+                || bindings.size()!=1 || !bindings.containsKey(PAIMON) || fixedMow || lookup!=null || paimonSequence))
+            throw new IllegalArgumentException("Invalid original SDK unbucketed Paimon fixture capacity");
+        if(enableFailedRetirement&&!sealedOnly) throw new IllegalArgumentException("Unsubmitted retirement requires exact Paimon sequence scope");
         if (sealedOnly && !paimonSequence) throw new IllegalArgumentException("Sealed-only recovery requires the two-page scenario");
         if (paimonSequence && (bindings.size() != 1 || !bindings.containsKey(PAIMON) || fixedMow || lookup != null)) {
             throw new IllegalArgumentException("Two-page sequence qualification requires one ordinary Paimon deployment");
@@ -78,12 +96,13 @@ public enum SdkCompactionFixtureManifest {
                 16, 4, 16, 2000);
         // The single Iceberg fleet must yield between groups, even on a tiny real table.
         boolean paged = bindings.size() == 1 && bindings.containsKey(ICEBERG);
-        int files = bindings.containsKey(ICEBERG) ? 8 : 2;
-        var budget = new CompactionPlan.Budget(paged ? 1 : paimonSequence ? 2 : 8, 65536, paged ? 5 : files,
-                16 * MIB, WORKING_SET, 8, 16 * MIB);
+        int files = partitions ? originalSdkMinimum : bindings.containsKey(ICEBERG) ? 8 : 2;
+        long heap=partitions?originalWorkingBytes:WORKING_SET;
+        var budget = new CompactionPlan.Budget((partitions || paged) ? 1 : paimonSequence ? 2 : 8, 65536, paged ? 5 : files,
+                16 * MIB, heap, 8, 16 * MIB);
         var run = new StaticCompactionTransport.Run(bindings.size(), 120_000, budget,
                 90_000, paged ? 1 : 4, 8, 10_000, 50);
-        var peers = workers.stream().map(peer -> peer.resources(tenant)).toList();
+        var peers = workers.stream().map(peer -> peer.resources(tenant,heap)).toList();
         var iceberg = bindings.containsKey(ICEBERG) ? new IcebergCompactionDeploymentFactory.Manifest(
                 1, listener, run, new IcebergCompactionDeploymentFactory.Metadata(
                         Files.createDirectory(root.resolve("metadata")).toString(), 8 * MIB, 32 * MIB, 65536, 4),
@@ -105,7 +124,7 @@ public enum SdkCompactionFixtureManifest {
         var paimon = bindings.containsKey(PAIMON) ? new PaimonCompactionDeploymentFactory.Manifest(
                 1, listener, run, List.of(scope(bindings.get(PAIMON), tenant)), peers,
                 sealedOnly ? List.of(scope(bindings.get(PAIMON), tenant)) : recovery,
-                recovery, List.of(), reads, mow) : null;
+                recovery, List.of(), reads, mow, enableFailedRetirement ? List.of(scope(bindings.get(PAIMON),tenant)) : List.of()) : null;
         Object manifest;
         if (iceberg != null && paimon != null) {
             manifest = new MixedCompactionDeploymentFactory.Manifest(1, iceberg, paimon);

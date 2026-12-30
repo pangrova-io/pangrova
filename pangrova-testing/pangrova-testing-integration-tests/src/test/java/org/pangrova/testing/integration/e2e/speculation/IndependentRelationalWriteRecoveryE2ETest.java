@@ -1,10 +1,5 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
-import org.apache.paimon.catalog.CatalogContext;
-import org.apache.paimon.catalog.CatalogFactory;
-import org.apache.paimon.catalog.Identifier;
-import org.apache.paimon.options.Options;
-import org.apache.paimon.table.FileStoreTable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -73,16 +68,21 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
 
     @ParameterizedTest
     @EnumSource(Target.class)
-    void survivingAttemptPublishesAfterOriginalWorkerExits(Target target) throws Exception {
+    void survivingAttemptPublishesAfterOriginalWorkerExits(Target target,
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path reports) throws Exception {
         try (var objects = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
                 var processes = new IndependentSpeculationProcesses()) {
             try {
-                var endpoint = target == Target.LANCE
+                var endpoint = target != Target.ICEBERG
                         ? IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(objects) : null;
-                processes.allowCatalog(target.catalog());
+                processes.allowCatalog(target.catalog(), "default", "db");
                 if (target == Target.LANCE) processes.enableOriginalLanceWriters();
+                if (target == Target.PAIMON) processes.provisionOriginalPaimonWriter(
+                        PaimonQualificationCatalog.minio(target.catalog(), "warehouse", endpoint),
+                        "CREATE TABLE " + target.catalog() + ".default.recovered_output (id BIGINT, payload VARCHAR)");
                 processes.start();
                 if (target == Target.LANCE) processes.enrollOriginalLanceWriters();
+                if (target == Target.PAIMON) processes.enrollOriginalPaimonWriter(target.catalog(), reports);
                 verifyWriteRecovery(processes, target, endpoint);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
@@ -134,7 +134,7 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
                 "CREATE TABLE " + second + " (id BIGINT)");
         configureManagedRecoveryTarget(processes, target, endpoint, reports, declarations);
         for (String create : declarations) processes.command(create, ResultProtocol.GRPC_TLS);
-        processes.startSecondWorker();
+        // The signed managed enrollment already installed both actual Worker identities.
 
         var shared = runWritePair(processes, new Write(first, 11), new Write(first, 12));
         assertThat(shared).isNotEmpty();
@@ -240,6 +240,14 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
             assertThat(published.phase()).isEqualTo(
                     org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.SOURCE_COMMITTED);
             assertThat(published.fingerprint()).isNotBlank();
+            assertThat(processes.reports().deliveries().stream()
+                    .map(ProcessStatusReportRelay.Delivery::report)
+                    .filter(report -> original.equals(report.queryId()) && "FINISHED".equals(report.state())))
+                    .anySatisfy(report -> {
+                        assertThat(report.canonicalTaskReport()).isNotNull();
+                        assertThat(report.writeResult()).isNotNull();
+                        assertThat(report.writeResult().commitMetadata()).isNotEmpty();
+                    });
             // V17 has no split catalog-pointer/PG-journal commit: the source CAS and original
             // write receipt have already committed together; only query terminal delivery is held.
             requireRows(processes, table, true);
@@ -258,7 +266,7 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
                         assertThat(recovered.phase()).isEqualTo(
                                 org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.SOURCE_COMMITTED);
                         assertThat(recovered.fingerprint()).isEqualTo(published.fingerprint());
-                        assertThat(recovered.terminalState()).isIn("FINISHED", "FAILED");
+                        assertThat(recovered.terminalState()).isEqualTo("FINISHED");
                         assertThat(recovered.retired()).contains(true);
                         assertThat(processes.stageAuthority().originalWriteReceipt(original))
                                 .hasValueSatisfying(receipt -> assertThat(receipt.fingerprint())
@@ -303,6 +311,7 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
                         IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, reports, "lake"));
             }
             case LANCE -> {
+                processes.startSecondWorker();
                 processes.enrollOrdinaryWorkers();
                 processes.command("CREATE CATALOG lake WITH ('connector'='lance',"
                         + "'warehouse'='s3://fixture-bucket/warehouse',"
@@ -339,8 +348,9 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
                         + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
                         + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
                         + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')");
-            } else execute(processes, target.createCatalog(processes.warehouse()));
-            execute(processes, "CREATE SCHEMA IF NOT EXISTS " + catalog + ".default");
+                execute(processes, "CREATE SCHEMA IF NOT EXISTS " + catalog + ".default");
+            }
+            // Paimon was provisioned and enrolled before the actual original query.
         }
         String destination = catalog + ".default." + table;
         execute(processes, "CREATE TABLE " + destination + " (id BIGINT, payload VARCHAR)");
@@ -403,16 +413,17 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
     }
 
     private static long paimonRows(IndependentSpeculationProcesses processes, String name) throws Exception {
-        var options = new Options();
-        options.setString("warehouse", processes.warehouse().resolve("paimon").toUri().toString());
-        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
-            var table = (FileStoreTable) catalog.getTable(Identifier.create("default", name));
-            var snapshot = table.latestSnapshot();
-            if (snapshot.isEmpty()) return 0;
-            var published = snapshot.orElseThrow();
-            assertThat(published.id()).isEqualTo(1L);
-            return published.totalRecordCount();
-        }
+        var catalog = processes.originalPaimon(Target.PAIMON.catalog());
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(ProcessSecurityAuthority.TENANT,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("default", name));
+        var selected = catalog.select(key, java.util.OptionalLong.empty());
+        if (selected.isEmpty()) return 0;
+        var published = selected.orElseThrow().publication();
+        assertThat(published.snapshot()).isEqualTo(1L);
+        var sdk = catalog.snapshot(published);
+        assertThat(sdk.id()).isEqualTo(published.snapshot());
+        assertThat(catalog.rows(published)).hasSize(Math.toIntExact(sdk.totalRecordCount()));
+        return sdk.totalRecordCount();
     }
 
     private static long lanceRows(IndependentSpeculationProcesses processes, String table)
@@ -429,10 +440,5 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
 
         String catalog() { return this == ICEBERG ? "spec_catalog" : "recovery_" + connector(); }
 
-        String createCatalog(java.nio.file.Path root) {
-            String warehouse = root.resolve(connector()).toString().replace("'", "''");
-            return "CREATE CATALOG " + catalog() + " USING " + connector()
-                    + " WITH ('warehouse'='" + warehouse + "')";
-        }
     }
 }

@@ -18,6 +18,8 @@ use meta_common::digest::sha256;
 use std::collections::BTreeSet;
 
 pub mod membership;
+pub mod preparation;
+pub mod stage_counts;
 pub mod objects;
 pub mod paimon;
 use crate::command::InstantValue;
@@ -333,6 +335,9 @@ impl Page {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Cell {
+    Prepared(Box<preparation::Prepared>),
+    Counts(Box<stage_counts::Counts>),
+    Prefix(preparation::Prefix),
     Paimon(Box<paimon::Record>),
     Published(Box<membership::Closure>),
     Objects(Box<Ledger>, InstantValue),
@@ -356,6 +361,9 @@ pub enum Cell {
 impl Cell {
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         match self {
+            Self::Prepared(page) => preparation::key(g,&page.id,false),
+            Self::Prefix(prefix) => preparation::key(g,&prefix.first,true),
+            Self::Counts(m) => m.key(g),
             Self::Page { value, .. } => value.id.key(g, None),
             Self::Published(v) => v.key(g),
             Self::Paimon(v) => v.key(g),
@@ -386,6 +394,9 @@ impl Cell {
     }
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         match self {
+            Self::Prepared(page) => { p.push(9); page.append(p) }
+            Self::Prefix(prefix) => { p.push(10); prefix.append(p) }
+            Self::Counts(m) => {p.push(11);m.append(p)}
             Self::Page {
                 value,
                 previous,
@@ -463,6 +474,9 @@ impl Cell {
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let v = match r.u8()? {
+            9 => Self::Prepared(Box::new(preparation::Prepared::read(r)?)),
+            10 => Self::Prefix(preparation::Prefix::read(r)?),
+            11 => Self::Counts(Box::new(stage_counts::Counts::read(r)?)),
             1 => {
                 let value = Page::read(r)?;
                 let previous = if value.id.ordinal > 0 {
@@ -504,6 +518,7 @@ impl Cell {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
+    Prepare(Box<preparation::Prepared>),
     Paimon(Box<paimon::Intent>),
     Objects(Box<Ledger>, bool, Option<Claim>),
     Publish(Box<Publication>),
@@ -511,6 +526,7 @@ pub enum Action {
     SettleTail(PageId, Claim, Hash),
     Issue(Page),
     Report(Stage),
+    ReportPaimon(Stage,Box<stage_counts::Counts>),
     Settle(PageId, Hash),
     Confirm(PageId, u8),
 }
@@ -526,8 +542,9 @@ impl Intent {
             Action::Publish(v) => &v.page,
             Action::Paimon(v) => &v.record.id,
             Action::ConfirmTail(id, ..) | Action::SettleTail(id, ..) => id,
+            Action::Prepare(v) => &v.id,
             Action::Issue(v) => &v.id,
-            Action::Report(s) => &s.id,
+            Action::Report(s) | Action::ReportPaimon(s,_) => &s.id,
             Action::Settle(id, _) | Action::Confirm(id, _) => id,
         }
     }
@@ -581,6 +598,7 @@ impl Intent {
                 Claim::append(p, *claim, &row.id)?;
                 row.append(p)
             }
+            Action::Prepare(v) => { p.push(10); v.append(p) }
             Action::Issue(v) => {
                 if v.settled.is_some() {
                     return Err(CodecError::Inconsistent);
@@ -588,6 +606,7 @@ impl Intent {
                 p.push(1);
                 v.append(p)
             }
+            Action::ReportPaimon(s,m) => {if !m.binds(s){return Err(CodecError::Inconsistent);}p.push(11);s.append(p)?;m.append(p)}
             Action::Report(s) => {
                 p.push(2);
                 s.append(p)
@@ -631,10 +650,12 @@ impl Intent {
                     Claim::read(r)?.ok_or(CodecError::Inconsistent)?,
                     hash(r)?,
                 ),
+                10 => Action::Prepare(Box::new(preparation::Prepared::read(r)?)),
                 9 => Action::Paimon(Box::new(paimon::Intent::read(r)?)),
                 6 => Action::Publish(Box::new(Publication::read(r)?)),
                 1 => Action::Issue(Page::read(r)?),
                 2 => Action::Report(Stage::read(r)?),
+            11 => Action::ReportPaimon(Stage::read(r)?,Box::new(stage_counts::Counts::read(r)?)),
                 3 => Action::Settle(PageId::read(r)?, hash(r)?),
                 4 => Action::Confirm(PageId::read(r)?, r.u8()?),
                 _ => return Err(CodecError::Kind),
@@ -650,6 +671,7 @@ pub struct Query {
     pub group: Option<u64>,
     pub objects: bool,
     pub paimon_part: Option<u32>,
+    pub preparation_kind:u32,
 }
 
 #[cfg(test)]

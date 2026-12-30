@@ -834,6 +834,16 @@ final class IndependentLocalProcesses implements AutoCloseable {
         enrollSdkCompaction(Map.of(SdkCompactionFixtureManifest.PAIMON, new SdkCatalog(catalog, report)));
     }
 
+    private int partitionSdkFiles;
+    private long partitionSdkHeap;
+    void qualifyOriginalPartitionCompaction(int minimum,long bytes) {
+        if(minimum<2 || minimum>16 || bytes<16L<<20 || bytes>4096L<<20)throw new IllegalArgumentException("Invalid native SDK budget");
+        partitionSdkFiles=minimum;partitionSdkHeap=bytes;
+    }
+    private long sdkHeapMiB() {return Math.max(768,128+((partitionSdkHeap+((1L<<20)-1))>>20));}
+    private boolean unsubmittedPaimon;
+    void qualifyUnsubmittedPaimon() { unsubmittedPaimon=true; }
+
     void enrollPaimonSequence(String catalog, Path report, boolean sealedOnly) throws Exception {
         enrollSdkCompaction(Map.of(SdkCompactionFixtureManifest.PAIMON, new SdkCatalog(catalog, report)),
                 false, null, List.of(), true, sealedOnly);
@@ -926,7 +936,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             peers.add(new SdkCompactionFixtureManifest.Peer(id, live.workerExecutionIdentity(), token));
         }
         var manifest = SdkCompactionFixtureManifest.write(root, port, coordinatorIdentity,
-                tls.root(), ProcessSecurityAuthority.TENANT, declarations, peers, fixedMow, lookup, paimonSequence, sealedOnly);
+                tls.root(), ProcessSecurityAuthority.TENANT, declarations, peers, fixedMow, lookup, paimonSequence, sealedOnly, unsubmittedPaimon, partitionSdkFiles, partitionSdkHeap);
         enrollOrdinaryWorkers(() -> {
             coordinatorArgs.addAll(coordinatorExtra);
             coordinatorReleaseArguments = List.copyOf(coordinatorArgs);
@@ -2339,7 +2349,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         }
         OwnedProcess process = launch(id, classpath, mainClass,
                 artifacts.workerPlugins(), workerYaml(id, spill, shuffleSpill), "-Xms128m",
-                originalSdkWrites ? "-Xmx768m" : "-Xmx384m",
+                originalSdkWrites ? "-Xmx"+sdkHeapMiB()+"m" : "-Xmx384m",
                 "-XX:MaxDirectMemorySize=128m", "-Dio.netty.maxDirectMemory=0");
         workers.put(id, process);
         afterLaunch.run(process);
@@ -2580,6 +2590,16 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     java.util.Optional<ProcessPublication> publication(String name) throws IOException {
         return security.meta().publication(coordinatorId(), name);
+    }
+
+    org.pangrova.metastore.client.MaterializationAuthorityClient.Physical materializationPhysical(
+            String name,java.util.UUID expected)throws IOException{
+        return security.meta().materializationPhysical(coordinatorId(),name,expected);
+    }
+
+    byte[] readMaterializationObject(String uri,org.pangrova.common.file.ExactObjectRevision original,
+            String digest)throws IOException{
+        return security.meta().readMaterializationObject(uri,original,digest);
     }
 
     org.pangrova.protocol.meta.v1.RealtimeEventPublicationObservation eventHead(String name) throws IOException {
@@ -3379,7 +3399,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 reports.workerUrl(), internalSecret, identity.certificateChain(), identity.privateKey(), tls.root(),
                 advertisedAddress.getHostAddress(),
                 artifactRoot == null
-                        ? (originalSdkWrites || cdcKafkaBootstrap != null ? 768L : ordinaryWorkerBudgetMiB) << 20
+                        ? (originalSdkWrites ? sdkHeapMiB() : cdcKafkaBootstrap != null ? 768L : ordinaryWorkerBudgetMiB) << 20
                         : 1280L << 20,
                 artifactRoot == null ? 1024L << 20 : 1280L << 20,
                 spill, shuffleMode, shuffleSpill, indexing,

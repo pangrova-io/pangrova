@@ -25,6 +25,17 @@ public final class MetaMaintenanceObservation {
         return record;
     }
 
+    /** The pre-publication cut must be active and have no synthesized finish time or terminal version. */
+    public static TableMaintenanceRun runningCompact(byte[] encoded, UUID table, UUID run) {
+        var record = MaintenanceRecords.run(ByteString.copyFrom(encoded), run).value();
+        if (!table.equals(record.tableId()) || record.operation() != MaintenanceOperation.COMPACT
+                || record.state() != org.pangrova.table.api.enums.MaintenanceRunState.RUNNING
+                || record.finishedAt() != null || !record.versionAfter().isEmpty()) {
+            throw new IllegalStateException("Not the active original compaction");
+        }
+        return record;
+    }
+
     public static TableMaintenanceRun compact(byte[] encoded, UUID table, UUID run) {
         var record = compact(encoded, run);
         if (!table.equals(record.tableId())) throw new IllegalStateException("Compaction table changed");

@@ -56,11 +56,16 @@ record MetaCompactionPages(CoordinatorMetaRuntime runtime, TaskWindowObjects win
     }
 
     void recordStage(CompactionWindow group, UUID attempt, long seq, long timestampMs,
-            ExactObjectRevision stage, String digest) {
+            ExactObjectRevision stage, String digest, org.pangrova.connector.api.compaction.CompactionStage.Attempt elected,
+            int reportedOutputs) {
         var call = new Call();
         var key = key(group);
         var row = new Stage(group.groupOrdinal(), attempt, seq, timestampMs, new ObjectRef(stage, digest));
-        call.client.report(call.owner(key), key, row, call.deadline, call.workflow);
+        if ("PAIMON".equals(elected.plan().table().format())){
+            if(!elected.attemptId().equals(attempt)||elected.group().ordinal()!=group.groupOrdinal())throw new SecurityException("Foreign Paimon stage counter");
+            call.client.reportPaimon(call.owner(key),key,row,elected.group().inputInventorySha256(),elected.group().inputFiles(),reportedOutputs,
+                    call.deadline,call.workflow);
+        }else call.client.report(call.owner(key), key, row, call.deadline, call.workflow);
     }
 
     Optional<StageEvidence> stage(CompactionWindow group, UUID attempt) {
@@ -81,6 +86,19 @@ record MetaCompactionPages(CoordinatorMetaRuntime runtime, TaskWindowObjects win
             }
             return first;
         });
+    }
+
+    /** No completed-stage accessor until the exact sealed prefix has been issued and its original final Worker drained. */
+    void requireAllPaimonDrains(ConnectorMaintenanceRun run) {
+        var call=new Call();var first=new Key(run.tableId(),run.runId(),run.epoch(),0);
+        var prefix=call.client.prefix(first,call.deadline,call.workflow).orElseThrow();
+        if(prefix.next().isPresent()||prefix.count()!=prefix.issued())throw new IllegalStateException("Paimon requires a sealed and drained page chain");
+        var last=new Key(first.table(),first.run(),first.epoch(),prefix.lastOrdinal());
+        var page=call.page(last).orElseThrow();
+        if(!prefix.plan().equals(page.plan())||page.settlement().isEmpty()||page.next().isPresent()||page.attempts().isEmpty()
+                || Math.addExact(page.key().ordinal(),page.attempts().size())!=prefix.nextOrdinal()){
+            throw new IllegalStateException("Paimon requires a sealed and drained page chain");
+        }
     }
 
     CompactionPlan originalPlan(ConnectorMaintenanceRun run, MetaCompactionObjectSession.Recovery recovery) {
@@ -133,6 +151,62 @@ record MetaCompactionPages(CoordinatorMetaRuntime runtime, TaskWindowObjects win
         return List.copyOf(result);
     }
 
+    @Override public Optional<PlanPreparation> planPreparation(CompactionPlan plan) {
+        if (!"PAIMON".equals(plan.table().format())) return Optional.empty();
+        var first = key(CompactionPlanPage.Cursor.start(plan));
+        return Optional.of(new PlanPreparation() {
+            @Override public boolean sealed() {
+                var call = new Call();
+                return call.client.prefix(first,call.deadline,call.workflow).map(prefix -> {
+                    if (!prefix.plan().equals(plan.identity().admissionSha256())) throw new SecurityException("Paimon prefix changed");
+                    return prefix.next().isEmpty();
+                }).orElse(false);
+            }
+
+            @Override public void append(CompactionPlanPage page) {
+                if (!plan.equals(page.cursor().plan())) throw new SecurityException("Paimon metadata plan changed");
+                var call = new Call();
+                var k = key(page.cursor());
+                var bytes = CompactionPlanPageCodec.toJson(page).getBytes(StandardCharsets.UTF_8);
+                var previous = call.client.prepared(k,call.deadline,call.workflow);
+                if (previous.isPresent()) {
+                    verifyPrepared(page,previous.orElseThrow(),bytes);
+                    return;
+                }
+                var owner = call.owner(k);
+                var object = call.put(k,bytes);
+                var value = new CompactionPageClient.Prepared(k,plan.identity().admissionSha256(),position(page.cursor()),
+                        page.next().map(MetaCompactionPages::position),page.groups().stream().map(CompactionPlan.Group::inputInventorySha256).toList(),object);
+                call.client.prepare(owner,value,call.deadline,call.workflow);
+            }
+
+            @Override public CompactionPlanPage page(CompactionPlanPage.Cursor cursor) {
+                if (!cursor.plan().equals(plan) || !sealed()) throw new SecurityException("Unsealed Paimon preparation");
+                var call = new Call();
+                var saved = call.client.prepared(key(cursor),call.deadline,call.workflow).orElseThrow();
+                try {
+                    var bytes = objects.read(saved.original().revision(), saved.original().contentSha256(), MAX_BYTES,
+                            call.workflow,() -> runtime.requireExistingExecutionLease(call.workflow));
+                    var page = CompactionPlanPageCodec.fromJson(new String(bytes,StandardCharsets.UTF_8));
+                    if (!cursor.equals(page.cursor()) || !Arrays.equals(bytes,CompactionPlanPageCodec.toJson(page).getBytes(StandardCharsets.UTF_8))) {
+                        throw new SecurityException("Paimon prepared plan differs from the requested original");
+                    }
+                    verifyPrepared(page,saved,bytes);
+                    return page;
+                } catch(IOException failure) {throw new IllegalStateException("Could not read the exact prepared Paimon plan",failure);}
+            }
+        });
+    }
+
+    private static void verifyPrepared(CompactionPlanPage page, CompactionPageClient.Prepared saved, byte[] original) {
+        if (!key(page.cursor()).equals(saved.key()) || !page.cursor().plan().identity().admissionSha256().equals(saved.plan())
+                || !position(page.cursor()).equals(saved.cursor()) || !page.next().map(MetaCompactionPages::position).equals(saved.next())
+                || !page.groups().stream().map(CompactionPlan.Group::inputInventorySha256).toList().equals(saved.inventories())
+                || !Sha256Digests.sha256Hex(original).equals(saved.original().contentSha256())) {
+            throw new SecurityException("Prepared Paimon page changed");
+        }
+    }
+
     @Override
     public State issue(CompactionPlanPage page) {
         var key = key(page.cursor());
@@ -149,7 +223,12 @@ record MetaCompactionPages(CoordinatorMetaRuntime runtime, TaskWindowObjects win
             return state;
         }
         var raw = CompactionPlanPageCodec.toJson(page).getBytes(StandardCharsets.UTF_8);
-        var saved = call.put(key, raw);
+        ObjectRef saved;
+        if ("PAIMON".equals(page.cursor().plan().table().format())) {
+            var prepared = call.client.prepared(key,call.deadline,call.workflow).orElseThrow();
+            verifyPrepared(page,prepared,raw);
+            saved = prepared.original();
+        } else saved = call.put(key,raw);
         var row = new Page(key, page.cursor().plan().identity().admissionSha256(), position(page.cursor()),
                 page.next().map(MetaCompactionPages::position),
                 page.groups().stream().map(group -> UUID.randomUUID()).toList(),
