@@ -18,7 +18,7 @@ import java.util.UUID;
 
 /** Durable Stage manifest, exact Worker copy admissions and accepted table-snapshot association. */
 @Experimental
-public interface StageImportStore extends StageFrozenReads {
+public interface StageImportStore extends StageFrozenNativeInputs {
     /** Seals an immutable exact source manifest or reconciles the identical prior one. */
     State seal(StageImportManifest manifest, UserIdentity identity, ExecutionAnchor anchor);
     /** Reads only the exact manifest with renewed current authority. */
@@ -46,22 +46,6 @@ public interface StageImportStore extends StageFrozenReads {
     /** Holds the content identity before managed object publication. */
     StageImportManifest.CopyReceipt prepare(StageImportAccess.Request request, StageImportManifest.CopyReceipt receipt,
             UserIdentity identity, ExecutionAnchor anchor);
-    /** Revalidates the original frozen write at its exact current table base, without authorizing its submission. */
-    FrozenExactIntent requireCurrentFrozenWrite(UUID id, String manifestSha256,
-            UserIdentity identity, ExecutionAnchor anchor);
-
-    /** Freezes the qualified write target once in the original Stage job; does not submit or publish the child. */
-    FrozenNativeClaim claimFrozenNativeWrite(UUID id, String manifestSha256, FrozenNativeClaim claim,
-            UserIdentity identity, ExecutionAnchor anchor);
-
-    /** Reads the original private child claim under current Stage ownership without advancing it. */
-    Optional<FrozenNativeClaim> observeFrozenNativeClaim(UUID id, String manifestSha256,
-            UserIdentity identity, ExecutionAnchor anchor);
-
-    /** Revalidates an already issued, non-cancelled child against its original exact table base and read proof. */
-    FrozenExactIntent requireStartedFrozenWrite(UUID id, String manifestSha256, UserIdentity identity,
-            ExecutionAnchor anchor);
-
     /** Observes a frozen child's exact durable commit, without publishing the Stage or releasing its FILE holds. */
     Optional<SnapshotPublication> observeCommittedFrozenWrite(UUID id, String manifestSha256,
             UserIdentity identity, ExecutionAnchor anchor);

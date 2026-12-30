@@ -15,7 +15,8 @@ import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Phase;
 import org.pangrova.persistence.file.api.importing.StageImportStore.DisplacedVersion;
-import org.pangrova.persistence.file.api.importing.StageFrozenReads;
+import org.pangrova.persistence.file.api.importing.StageFrozenNativeInputs;
+import org.pangrova.persistence.file.api.importing.StageImportStore.FrozenNativeClaim;
 import org.pangrova.file.api.importing.StageImportAccess.FrozenReadIssue;
 import org.pangrova.persistence.file.api.importing.StageImportStore.FrozenReadObservation;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.Job;
@@ -46,7 +47,7 @@ import static org.pangrova.server.coordinator.bootstrap.MetaStageReservation.cha
 
 /** Owns the private preparation release. A verified freeze grants neither a read issuance nor a child write. */
 record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation location,
-        ManagedFileCapabilityKeyring keys) implements MetaStageImportJobs.Delivery, StageFrozenReads {
+        ManagedFileCapabilityKeyring keys) implements MetaStageImportJobs.Delivery, StageFrozenNativeInputs {
     private MetaStageImportIntents.Request owned(UUID id, String hash, UserIdentity actor, ExecutionAnchor anchor) {
         var row = requests.owned(id, anchor);
         var manifest = row.job().manifest().orElseThrow(MetaStageReservation::changed);
@@ -364,10 +365,53 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
         journal(id, hash, actor, owner).transition(issue, MetaStageFrozenReadJournal.STOPPED_AFTER, 0);
     }
 
+    private FrozenExactIntent nativeInput(MetaStageImportIntents.Request row, ExecutionAnchor owner, boolean started) {
+        var child = row.stored().publication().child();
+        if (row.job().cancelRequested() || row.job().terminal().isPresent() || row.stored().openTask() != null
+                || child == null || !child.hasStarted() || child.getStarted() != started || child.getPublished()
+                || !child.hasInspectedTableVersion() || child.getInspectedTableVersion() != child.getBaseVersion()
+                || !child.hasWriteState() || child.getWriteState() > (started ? 1 : 0)) throw changed();
+        if (started && MetaStageNativePlacement.selected(child).isEmpty()) throw changed();
+        return retained(row, owner).orElseThrow(MetaStageReservation::changed);
+    }
+
+    @Override
+    public FrozenExactIntent requireCurrentFrozenWrite(UUID id, String hash, UserIdentity actor, ExecutionAnchor owner) {
+        return nativeInput(owned(id, hash, actor, owner), owner, false);
+    }
+
+    @Override
+    public FrozenExactIntent requireStartedFrozenWrite(UUID id, String hash, UserIdentity actor, ExecutionAnchor owner) {
+        return nativeInput(owned(id, hash, actor, owner), owner, true);
+    }
+
+    @Override
+    public Optional<FrozenNativeClaim> observeFrozenNativeClaim(UUID id, String hash, UserIdentity actor,
+            ExecutionAnchor owner) {
+        return MetaStageNativePlacement.selected(owned(id, hash, actor, owner).stored().publication().child());
+    }
+
+    @Override
+    public FrozenNativeClaim claimFrozenNativeWrite(UUID id, String hash, FrozenNativeClaim claim,
+            UserIdentity actor, ExecutionAnchor owner) {
+        var row = owned(id, hash, actor, owner);
+        var intent = nativeInput(row, owner, false);
+        var read = new MetaStageFrozenReadJournal(requests, row, owner).observation();
+        if (!(read instanceof FrozenReadObservation.Joined joined) || !joined.issued().equals(claim.readIssuanceId())
+                || !joined.rowManifestSha256().equals(claim.rowManifestSha256())
+                || !intent.write().childExecutionId().equals(claim.childExecutionId())) throw changed();
+        var original = MetaStageNativePlacement.selected(row.stored().publication().child());
+        if (original.isPresent()) return original.filter(claim::equals).orElseThrow(MetaStageReservation::changed);
+        requests.publication(row, owner, Phase.NATIVE_CLAIM, MetaStageNativePlacement.encode(claim));
+        return observeFrozenNativeClaim(id, hash, actor, owner).filter(claim::equals)
+                .orElseThrow(MetaStageReservation::changed);
+    }
+
     @Override
     public boolean frozenReadMayRelease(UUID id, String hash, UserIdentity actor, ExecutionAnchor anchor) {
         var row = owned(id, hash, actor, anchor);
-        if (row.stored().openTask() != null || row.job().childSubmissionStarted() || retained(row, anchor).isEmpty()) {
+        if (row.stored().openTask() != null || row.job().childSubmissionStarted() || retained(row, anchor).isEmpty()
+                || MetaStageNativePlacement.selected(row.stored().publication().child()).isPresent()) {
             return false;
         }
         return !(new MetaStageFrozenReadJournal(requests, row, anchor).observation()

@@ -276,6 +276,34 @@ pub(super) fn frozen(s: &mut Selected<'_, '_>, job: &Job) -> io::Result<Vec<u8>>
     f.bytes().map_err(err)
 }
 
+/// Rebuild the original immutable physical FILE values from the retained version, not the current object.
+pub(super) fn native_projection(
+    s: &mut Selected<'_, '_>,
+    job: &Job,
+) -> Result<[u8; 32], PlanError> {
+    let key = x::frozen(s.generation, job.original.import_id).map_err(err)?;
+    let Some(Cell::Frozen(f)) = read(s, key)? else {
+        return Err(conflict());
+    };
+    f.require_job(job).map_err(|_| conflict())?;
+    let at = job.progress.sealed.ok_or_else(conflict)?;
+    let mut rows = Vec::with_capacity(f.locators.len());
+    for (n, locator) in f.locators.iter().enumerate() {
+        let slot = current_slot(s, job, n as u16)?.ok_or_else(conflict)?;
+        let winner = selected(s, job, &slot)?.ok_or_else(conflict)?;
+        f.require_locator(job, n, &winner).map_err(|_| conflict())?;
+        let size = job.progress.discovered.get(n).ok_or_else(conflict)?.size;
+        rows.push(import::native_row_digest(
+            locator,
+            import::mime(&job.original.paths[n].name),
+            size,
+            winner.target.content,
+            at,
+        ));
+    }
+    import::native_projection(rows).map_err(|_| conflict())
+}
+
 pub(super) fn progress(
     s: &mut Selected<'_, '_>,
     job: &Job,

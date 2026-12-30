@@ -501,6 +501,22 @@ impl Transition<'_> {
                             .map_err(err)?,
                     ));
                 }
+                import::Action::NativeClaim(claim) => {
+                    if after
+                        .1
+                        .progress
+                        .lifecycle
+                        .binding
+                        .as_ref()
+                        .is_none_or(|b| b.base != version)
+                        || publication::child(selected, &after.1, cmd.observed_at)?
+                            != Some(import::Child::Missing)
+                        || !native_worker(selected, claim, &cmd.route, cmd.observed_at)?
+                        || exact::native_projection(selected, &after.1)? != claim.projection
+                    {
+                        return Err(PlanError::Denied);
+                    }
+                }
                 import::Action::FrozenRead(_) => {
                     let read = after
                         .1
@@ -661,6 +677,28 @@ fn copy_page(
         }
         _ => Err(err("missing or invalid Stage copy page").into()),
     }
+}
+
+fn native_worker(
+    s: &mut Selected<'_, '_>,
+    claim: &import::NativeClaim,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+) -> io::Result<bool> {
+    let Some((registry, _)) = s.active_route(WORKER_REGISTRY_SCOPE)? else {
+        return Ok(false);
+    };
+    if registry.group_id != route.group_id
+        || registry.cluster_incarnation != route.cluster_incarnation
+    {
+        return Ok(false);
+    }
+    Ok(s.registered_worker(&claim.identity(), now)?
+        .is_some_and(|m| {
+            m.expires_at > now
+                && m.lifecycle == registry::WorkerLifecycle::Ready
+                && claim.matches_worker(&m.registration)
+        }))
 }
 
 fn frozen_worker(

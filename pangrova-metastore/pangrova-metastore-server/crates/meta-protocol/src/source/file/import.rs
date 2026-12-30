@@ -9,6 +9,8 @@ pub use copy::*;
 mod intake;
 pub use intake::*;
 mod discovery;
+mod native_claim;
+pub use native_claim::{native_projection, native_row_digest, NativeClaim};
 mod frozen_read;
 pub use frozen_read::{FrozenChange, FrozenIssue, FrozenRead};
 pub use copies::*;

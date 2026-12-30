@@ -76,6 +76,21 @@ pub(super) fn advance(job: &mut Job, action: &Action, now: InstantValue) -> Resu
     if let Action::FrozenRead(change) = action {
         return frozen_read(job, change);
     }
+    if let Action::NativeClaim(claim) = action {
+        let p = &job.progress;
+        if job.cancelled
+            || p.aborted
+            || p.open.is_some()
+            || p.lifecycle.terminal()
+            || p.lifecycle.started
+            || p.native.is_some()
+        {
+            return Err(conflict());
+        }
+        claim.require_original(job).map_err(|_| conflict())?;
+        job.progress.native = Some(claim.clone());
+        return Ok(());
+    }
     let p = &mut job.progress;
     if matches!(action, Action::Retire(..))
         && job.original.exact
@@ -416,10 +431,10 @@ pub fn read_stage_work(
             let Some((revision, job)) = current(&mut selected, id)? else {
                 return Ok(None);
             };
-            if job.progress.intake.is_some()
-                || current_scope(&mut selected, &job.original)?
-                    .is_none_or(|(scope, _)| scope != job.stable_scope)
-            {
+            let Some((scope, table_version)) = current_scope(&mut selected, &job.original)? else {
+                return Ok(None);
+            };
+            if job.progress.intake.is_some() || scope != job.stable_scope {
                 return Ok(None);
             }
             if let Some(candidate) = candidate {
@@ -522,7 +537,13 @@ pub fn read_stage_work(
             };
             Ok(
                 (!selected.exhausted).then_some(FileRegistryObservation::StageOwned(
-                    revision, job, entries, child, frozen, live,
+                    revision,
+                    job,
+                    entries,
+                    child,
+                    frozen,
+                    live,
+                    table_version,
                 )),
             )
         }

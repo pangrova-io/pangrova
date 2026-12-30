@@ -223,6 +223,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_SECURITY_AUDIT = 52;
   SOURCE_INTENT_KIND_INDEX_BUILD = 79;
   SOURCE_INTENT_KIND_INDEX_PUBLICATION = 95;
+  SOURCE_INTENT_KIND_MATERIALIZATION_READER = 96;
   SOURCE_INTENT_KIND_GENERATION = 78;
   SOURCE_INTENT_KIND_COMPACTION_PAGE = 70;
   SOURCE_INTENT_KIND_TABLE_MAINTENANCE = 71;
@@ -283,6 +284,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope security_audit = 33;
     IntentEnvelope index_build = 60;
     IntentEnvelope index_publication = 75;
+    IntentEnvelope materialization_reader = 76;
     IntentEnvelope generation = 59;
     IntentEnvelope compaction_page = 51;
     IntentEnvelope table_maintenance = 52;
@@ -640,6 +642,7 @@ message SourceAuthorityMutationReceipt {
     SourceSecurityAuditOutcome security_audit = 36;
     SourceIndexBuildOutcome index_build = 62;
     bytes index_publication_sha256 = 77;
+    bytes materialization_reader_sha256 = 78;
     bytes generation_sha256 = 61;
     bytes compaction_page_sha256 = 53;
     bytes table_maintenance_sha256 = 54;
@@ -1404,6 +1407,10 @@ message StageImportChild {
   bytes commit_fingerprint = 7;
   bytes snapshot_manifest_sha256 = 8;
   bool published = 9;
+  // The bounded original native placement claim, only visible to the current fenced parent.
+  bytes original_native_claim = 10;
+  // Current target version from the same authorized linear read; absent is not the frozen base.
+  optional uint64 inspected_table_version = 11;
 }
 
 message StageImportCopyProgress {
@@ -1630,6 +1637,8 @@ message ReadMaterializationPublicationsRequest {
   uint64 minimum_publication_revision = 5;
   AnchorInstant absolute_deadline = 6;
   MaterializationHistoryRequest history = 7;
+  // Exact original query reader request; mutually exclusive with history.
+  bytes reader_intent = 8;
 }
 
 message MaterializationHistoryRequest {
@@ -1746,10 +1755,21 @@ message MaterializationDirectory {
   repeated MaterializationHead rows = 9;
 }
 
+message MaterializationReaderObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  // Canonical business observation for the exact original reader identity.
+  bytes canonical_reader_observation = 5;
+  uint64 pin_revision = 6;
+}
+
 message ReadMaterializationPublicationsResponse {
   oneof result {
     MaterializationDirectory observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
+    MaterializationReaderObservation reader = 3;
   }
 }
 

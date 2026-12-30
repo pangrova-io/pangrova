@@ -74,6 +74,7 @@ pub enum Action {
     Exact(Box<Preparation>, Hash, Box<exact::Command>),
     Freeze(Box<exact::Frozen>),
     FrozenRead(FrozenChange),
+    NativeClaim(NativeClaim),
     Retire(exact::Id, Hash),
     Bind(Binding),
     Start,
@@ -150,6 +151,10 @@ impl Change {
                 p.push(18);
                 f.append(p)?;
             }
+            Action::NativeClaim(claim) => {
+                p.push(21);
+                p.extend(claim.bytes()?);
+            }
             Action::FrozenRead(change) => {
                 p.push(20);
                 change.append(p)?;
@@ -209,6 +214,7 @@ impl Change {
             16 => Action::Activate,
             18 => Action::Freeze(Box::new(exact::Frozen::read(r)?)),
             20 => Action::FrozenRead(FrozenChange::read(r)?),
+            21 => Action::NativeClaim(NativeClaim::read(r)?),
             19 => Action::Retire(id(r)?, hash(r)?),
             17 => Action::Exact(
                 Box::new(Preparation::read(r)?),
@@ -238,6 +244,7 @@ pub struct Progress {
     pub copied: Vec<u8>,
     pub lifecycle: Lifecycle,
     pub frozen_read: Option<FrozenRead>,
+    pub native: Option<NativeClaim>,
     pub intake: Option<Intake>,
     pub open: Option<Open>,
     pub discovered: Vec<Head>,
@@ -269,7 +276,15 @@ impl Progress {
         cancelled: bool,
     ) -> Result<(), CodecError> {
         let n = self.discovered.len();
-        if self.frozen_read.as_ref().is_some_and(|read| {
+        if self.native.as_ref().is_some_and(|claim| {
+            self.frozen_read.as_ref().is_none_or(|r| {
+                r.phase != 3 || r.issue.event != claim.read_event || r.issue.rows != claim.rows
+            }) || self
+                .lifecycle
+                .binding
+                .as_ref()
+                .is_none_or(|b| b.child != id_text(&claim.child) || b.rows != claim.rows)
+        }) || self.frozen_read.as_ref().is_some_and(|read| {
             !o.exact
                 || self.sealed.is_none()
                 || self.open.is_some()
@@ -336,7 +351,9 @@ impl Progress {
                         + 2 * u8::from(!self.joined.is_empty())
                         + 4 * u8::from(!self.copied.is_empty())
                         + 8 * u8::from(self.lifecycle != Lifecycle::default());
-                    p.push(if self.frozen_read.is_some() {
+                    p.push(if self.native.is_some() {
+                        21
+                    } else if self.frozen_read.is_some() {
                         20
                     } else {
                         phase
@@ -360,6 +377,9 @@ impl Progress {
                     }
                     if let Some(read) = &self.frozen_read {
                         p.extend(read.bytes()?);
+                    }
+                    if let Some(native) = &self.native {
+                        p.extend(native.bytes()?);
                     }
                 } else {
                     p.push(0);
@@ -385,8 +405,8 @@ impl Progress {
             }
             2 => v.aborted = true,
             19 => v.intake = Some(Intake::read(r)?),
-            stored @ (3..=18 | 20) => {
-                let phase = if stored == 20 { 17 } else { stored };
+            stored @ (3..=18 | 20..=21) => {
+                let phase = if stored >= 20 { 17 } else { stored };
                 v.sealed = Some(InstantValue::read(r)?);
                 if (phase - 3) & 2 != 0 {
                     v.joined = read_frame(r, 512)?;
@@ -410,8 +430,11 @@ impl Progress {
                 if (phase - 3) & 8 != 0 {
                     v.lifecycle = Lifecycle::read(r)?;
                 }
-                if stored == 20 {
+                if stored >= 20 {
                     v.frozen_read = Some(FrozenRead::read(r)?);
+                }
+                if stored == 21 {
+                    v.native = Some(NativeClaim::read(r)?);
                 }
             }
             _ => return Err(CodecError::Kind),

@@ -20,6 +20,9 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.file.importing.FrozenStageReadIssuer;
+import org.pangrova.coordinator.file.importing.FrozenStageNativeInput;
+import org.pangrova.persistence.file.api.importing.StageFrozenNativeInputs;
+import org.pangrova.persistence.file.api.importing.StageImportStore.FrozenNativeClaim;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
@@ -424,6 +427,29 @@ class StageExactJoinedTaskIntegrationTest {
                 .isInstanceOf(RuntimeException.class);
         assertThatThrownBy(() -> issuer.issue(manifest, USER, owner, role, installed, workers,
                 db.meta.epoch(), expected)).isInstanceOf(RuntimeException.class);
+        // A read is not a writer grant. Install the separately selected writer only after replaying the
+        // frozen native input; the replicated state machine independently computes the physical projection.
+        var natives = StageFrozenNativeInputs.nativeInputs(db.meta.exactRole(destination, keys).publication());
+        var input = FrozenStageNativeInput.prepare(natives, manifest, USER, owner, keys);
+        String inventory = Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray());
+        var execution = worker.workerExecutionIdentity();
+        var nativeClaim = new FrozenNativeClaim(input.binding().childExecutionId(), command.issuanceEventId(),
+                input.binding().rowManifestSha256(), input.outputInventory().expectedProjectionSha256(),
+                fixtureEvidence, worker.workerId(), UUID.fromString(execution.admissionDomainId()),
+                UUID.fromString(execution.incarnationId()), inventory);
+        var wrongProjection = new FrozenNativeClaim(nativeClaim.childExecutionId(), nativeClaim.readIssuanceId(),
+                nativeClaim.rowManifestSha256(), Sha256Digests.sha256Hex("different physical FILE result"),
+                nativeClaim.qualificationSha256(), nativeClaim.workerId(), nativeClaim.workerAdmissionDomainId(),
+                nativeClaim.workerIncarnationId(), inventory);
+        assertThatThrownBy(() -> natives.claimFrozenNativeWrite(id, hash, wrongProjection, USER, owner))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(natives.observeFrozenNativeClaim(id, hash, USER, owner)).isEmpty();
+        assertThat(natives.claimFrozenNativeWrite(id, hash, nativeClaim, USER, owner)).isEqualTo(nativeClaim);
+        assertThat(natives.observeFrozenNativeClaim(id, hash, USER, owner)).contains(nativeClaim);
+        assertThat(natives.claimFrozenNativeWrite(id, hash, nativeClaim, USER, owner)).isEqualTo(nativeClaim);
+        assertThat(natives.frozenReadMayRelease(id, hash, USER, owner)).isFalse();
+        assertThatThrownBy(() -> natives.requireStartedFrozenWrite(id, hash, USER, owner))
+                .isInstanceOf(RuntimeException.class);
     }
 
 

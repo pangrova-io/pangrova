@@ -46,6 +46,8 @@ fn wire_import(
             sql_sha256: b.sql.to_vec(),
             started: Some(life.started),
             published: life.published.is_some(),
+            original_native_claim: Vec::new(),
+            inspected_table_version: None,
             write_state: state.as_ref().map(|s| match s {
                 Child::Missing => 0,
                 Child::Pending => 1,
@@ -471,7 +473,9 @@ pub(super) async fn read(
                     ..Default::default()
                 })
             }
-            FileRegistryObservation::StageOwned(revision, job, rows, child, frozen_exact_rows, live) => {
+            FileRegistryObservation::StageOwned(revision, job, rows, child, frozen_exact_rows, live, version) => {
+                let placement = job.progress.native.as_ref().map(|claim| claim.bytes()).transpose()
+                    .map_err(|_| meta_raft::replica::ReadFailure::Unavailable)?.unwrap_or_default();
                 let pending = job.progress.lifecycle.pending();
                 let pending_ordinal = pending.map(|u| u32::from(u.ordinal));
                 let pending_upload = pending.map(|u| u.id.clone());
@@ -497,6 +501,10 @@ pub(super) async fn read(
                     vec![],
                 );
                 observed.original_frozen_read_live = live;
+                if let Some(child) = &mut observed.child {
+                    child.original_native_claim = placement;
+                    child.inspected_table_version = Some(version);
+                }
                 R::StageImport(observed)
             }
             FileRegistryObservation::Preparation(

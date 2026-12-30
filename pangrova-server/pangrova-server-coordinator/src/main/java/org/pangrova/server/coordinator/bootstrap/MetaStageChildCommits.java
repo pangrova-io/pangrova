@@ -39,6 +39,9 @@ record MetaStageChildCommits(MetaStageImportIntents requests, Function<String, E
 
     @Override
     public Optional<SnapshotPublication> accepted(State state, StageWriteIntent binding, ExecutionAnchor anchor) {
+        if (state.manifest().publicationMode() != org.pangrova.common.enums.StagePublicationMode.GOVERNED_CONTENT) {
+            throw new IllegalStateException("An exact FILE snapshot also requires an independent physical row inspection");
+        }
         var row = read(state.manifest(), binding.childExecutionId(), anchor);
         if (binding(row).filter(binding::equals).isEmpty()) {
             throw new IllegalStateException("Stage child publication does not match the frozen write");

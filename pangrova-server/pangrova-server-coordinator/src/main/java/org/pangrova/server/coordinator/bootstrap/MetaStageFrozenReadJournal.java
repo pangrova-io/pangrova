@@ -84,7 +84,14 @@ record MetaStageFrozenReadJournal(MetaStageImportIntents requests, MetaStageImpo
             out.write(seal);
         });
         var existing = read();
-        if (existing.isPresent()) throw changed(); // Dispatch must never reuse a prior process's issuance.
+        if (existing.isPresent()) {
+            var prior = existing.orElseThrow();
+            // A lost issuance acknowledgement may only confirm the same live, unclaimed original.
+            // The coordinator never redispatches a pending operation, and the worker claims it with CAS.
+            if (prior.phase() == SCHEDULED && prior.original().equals(blob)
+                    && row.stored().publication().originalFrozenReadLive()) return;
+            throw changed();
+        }
         requests.publication(row, owner, Phase.FROZEN_READ, encode(out -> {
             out.writeByte(SCHEDULED);
             out.writeInt(blob.size());

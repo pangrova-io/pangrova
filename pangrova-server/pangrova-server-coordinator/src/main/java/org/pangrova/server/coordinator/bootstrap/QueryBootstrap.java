@@ -783,7 +783,7 @@ final class QueryBootstrap {
         taskStatusReceiver = buildTaskStatusReceiver(source);
         if (stageImports != null) {
             stageImports.start(queryManager, stateJournal, () -> new StageImportRuntime.ChildJournals(
-                    metaQueryJournal.publisher()::stageChild, publications.flatMap(PublicationServices::commits)),
+                    metaQueryJournal.publisher()::stageChild),
                     remoteTaskDispatcher);
         }
         if (releasePolicies.retainedRealtimeHistory().isPresent()) {

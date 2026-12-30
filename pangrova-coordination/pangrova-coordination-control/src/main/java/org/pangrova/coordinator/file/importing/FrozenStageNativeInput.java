@@ -8,6 +8,7 @@ import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.file.api.importing.StageFrozenNativeInputs;
 import org.pangrova.query.api.session.StageImportWritePermit;
 import org.pangrova.security.api.identity.UserIdentity;
 
@@ -69,18 +70,18 @@ public final class FrozenStageNativeInput {
      * Rebuilds, but never submits, only the exact input whose frozen bytes were verified by its original Worker.
      * Reopening uses the retained key and original target, not a newly minted FILE address or catalog location.
      */
-    public static Prepared prepare(StageImportStore store, StageImportManifest manifest, UserIdentity actor,
+    public static Prepared prepare(StageFrozenNativeInputs store, StageImportManifest manifest, UserIdentity actor,
             ExecutionAnchor owner, ManagedFileCapabilityKeyring keys) {
         return replay(store, manifest, actor, owner, keys, false);
     }
 
     /** Reconstructs only the already started original child for planner admission; it cannot start a new query. */
-    public static Prepared requireStarted(StageImportStore store, StageImportManifest manifest, UserIdentity actor,
+    public static Prepared requireStarted(StageFrozenNativeInputs store, StageImportManifest manifest, UserIdentity actor,
             ExecutionAnchor owner, ManagedFileCapabilityKeyring keys) {
         return replay(store, manifest, actor, owner, keys, true);
     }
 
-    private static Prepared replay(StageImportStore store, StageImportManifest manifest, UserIdentity actor,
+    private static Prepared replay(StageFrozenNativeInputs store, StageImportManifest manifest, UserIdentity actor,
             ExecutionAnchor owner, ManagedFileCapabilityKeyring keys, boolean started) {
         if (manifest.publicationMode() != StagePublicationMode.EXACT_VERSIONED
                 || !manifest.executionId().equals(owner.executionId())) {

@@ -2997,6 +2997,7 @@ file {
     field { name: "security_audit" number: 33 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "securityAudit" }
     field { name: "index_build" number: 60 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "indexBuild" }
     field { name: "index_publication" number: 75 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "indexPublication" }
+    field { name: "materialization_reader" number: 76 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "materializationReader" }
     field { name: "generation" number: 59 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "generation" }
     field { name: "compaction_page" number: 51 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "compactionPage" }
     field { name: "table_maintenance" number: 52 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "tableMaintenance" }
@@ -3381,6 +3382,7 @@ file {
     field { name: "security_audit" number: 36 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceSecurityAuditOutcome" oneof_index: 0 json_name: "securityAudit" }
     field { name: "index_build" number: 62 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceIndexBuildOutcome" oneof_index: 0 json_name: "indexBuild" }
     field { name: "index_publication_sha256" number: 77 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "indexPublicationSha256" }
+    field { name: "materialization_reader_sha256" number: 78 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "materializationReaderSha256" }
     field { name: "generation_sha256" number: 61 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "generationSha256" }
     field { name: "compaction_page_sha256" number: 53 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "compactionPageSha256" }
     field { name: "table_maintenance_sha256" number: 54 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "tableMaintenanceSha256" }
@@ -4108,9 +4110,12 @@ file {
     field { name: "commit_fingerprint" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "commitFingerprint" }
     field { name: "snapshot_manifest_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "snapshotManifestSha256" }
     field { name: "published" number: 9 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "published" }
+    field { name: "original_native_claim" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalNativeClaim" }
+    field { name: "inspected_table_version" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "inspectedTableVersion" proto3_optional: true }
     oneof_decl { name: "_base_version" }
     oneof_decl { name: "_started" }
     oneof_decl { name: "_write_state" }
+    oneof_decl { name: "_inspected_table_version" }
   }
   message_type {
     name: "StageImportCopyProgress"
@@ -4355,6 +4360,7 @@ file {
     field { name: "minimum_publication_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "minimumPublicationRevision" }
     field { name: "absolute_deadline" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
     field { name: "history" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationHistoryRequest" json_name: "history" }
+    field { name: "reader_intent" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "readerIntent" }
   }
   message_type {
     name: "MaterializationHistoryRequest"
@@ -4480,9 +4486,19 @@ file {
     field { name: "rows" number: 9 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationHead" json_name: "rows" }
   }
   message_type {
+    name: "MaterializationReaderObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "observation_expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
+    field { name: "canonical_reader_observation" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalReaderObservation" }
+    field { name: "pin_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "pinRevision" }
+  }
+  message_type {
     name: "ReadMaterializationPublicationsResponse"
     field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationDirectory" oneof_index: 0 json_name: "observation" }
     field { name: "unavailable" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceAuthorityUnavailable" oneof_index: 0 json_name: "unavailable" }
+    field { name: "reader" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationReaderObservation" oneof_index: 0 json_name: "reader" }
     oneof_decl { name: "result" }
   }
   message_type {
@@ -5670,6 +5686,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_SECURITY_AUDIT" number: 52 }
     value { name: "SOURCE_INTENT_KIND_INDEX_BUILD" number: 79 }
     value { name: "SOURCE_INTENT_KIND_INDEX_PUBLICATION" number: 95 }
+    value { name: "SOURCE_INTENT_KIND_MATERIALIZATION_READER" number: 96 }
     value { name: "SOURCE_INTENT_KIND_GENERATION" number: 78 }
     value { name: "SOURCE_INTENT_KIND_COMPACTION_PAGE" number: 70 }
     value { name: "SOURCE_INTENT_KIND_TABLE_MAINTENANCE" number: 71 }

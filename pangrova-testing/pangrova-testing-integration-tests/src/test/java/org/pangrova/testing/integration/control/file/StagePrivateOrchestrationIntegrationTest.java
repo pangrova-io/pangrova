@@ -341,28 +341,25 @@ class StagePrivateOrchestrationIntegrationTest {
                     var role = new FrozenStageReadQualification(destination.revisionScopeSha256(), "3".repeat(64),
                             Sha256Digests.sha256Hex(inventory.toByteArray()));
                     var installed = new FrozenStageReadIssuer.AcceptedWorker(worker.workerId(), local);
-                    try (var journal = frozenJournal(db)) {
-                        var issuer = new FrozenStageReadIssuer(store,
-                                event -> journal.appendTaskIssuancesSync(List.of(event)), clock);
-                        assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
-                                List.of(), 1, combinedBytes)).isInstanceOf(IllegalStateException.class);
-                        assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
-                                List.of(worker), 1, combinedBytes - 1)).isInstanceOf(IllegalStateException.class);
-                        var issued = issuer.issue(opened.manifest(), USER, recovered, role, installed,
-                                List.of(worker), 1, combinedBytes);
-                        var replay = issuer.issue(opened.manifest(), USER, recovered, role, installed,
-                                List.of(worker), 1, combinedBytes);
-                        assertThat(replay.event().context()).isEqualTo(issued.event().context());
-                        assertThat(replay.assignment()).isEqualTo(issued.assignment());
-                        assertThat(store.observeFrozenRead(id, digest, USER, recovered))
-                                .isEqualTo(new StageImportStore.FrozenReadObservation.Pending(
-                                        issued.event().context().eventId(), worker.workerId()));
-                        assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isFalse();
-                        assertRetirementGuard(store, id, digest, recovered, false);
-                        assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
-                                List.of(worker), 1, combinedBytes + 1)).isInstanceOf(RuntimeException.class);
-                        return issued;
-                    }
+                    var issuer = new FrozenStageReadIssuer(store, clock);
+                    assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
+                            List.of(), 1, combinedBytes)).isInstanceOf(IllegalStateException.class);
+                    assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
+                            List.of(worker), 1, combinedBytes - 1)).isInstanceOf(IllegalStateException.class);
+                    var issued = issuer.issue(opened.manifest(), USER, recovered, role, installed,
+                            List.of(worker), 1, combinedBytes);
+                    var replay = issuer.issue(opened.manifest(), USER, recovered, role, installed,
+                            List.of(worker), 1, combinedBytes);
+                    assertThat(replay.event().context()).isEqualTo(issued.event().context());
+                    assertThat(replay.assignment()).isEqualTo(issued.assignment());
+                    assertThat(store.observeFrozenRead(id, digest, USER, recovered))
+                            .isEqualTo(new StageImportStore.FrozenReadObservation.Pending(
+                                    issued.event().context().eventId(), worker.workerId()));
+                    assertThat(store.frozenReadMayRelease(id, digest, USER, recovered)).isFalse();
+                    assertRetirementGuard(store, id, digest, recovered, false);
+                    assertThatThrownBy(() -> issuer.issue(opened.manifest(), USER, recovered, role, installed,
+                            List.of(worker), 1, combinedBytes + 1)).isInstanceOf(RuntimeException.class);
+                    return issued;
                 }, readOwner, stopBeforeStorage || stopAfterRangeOpen);
                 if (stopBeforeStorage || stopAfterRangeOpen) {
                     var issuedId = acquired.original().event().context().eventId();

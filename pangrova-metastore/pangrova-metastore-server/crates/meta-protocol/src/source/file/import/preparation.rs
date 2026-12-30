@@ -281,7 +281,7 @@ impl Preparation {
     }
 }
 
-fn mime(path: &str) -> &'static str {
+pub fn mime(path: &str) -> &'static str {
     match path
         .rsplit_once('.')
         .map(|(_, s)| s.to_ascii_lowercase())
