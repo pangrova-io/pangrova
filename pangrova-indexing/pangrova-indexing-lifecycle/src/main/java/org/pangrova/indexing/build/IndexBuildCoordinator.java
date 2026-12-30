@@ -32,6 +32,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(IndexBuildCoordinator.class);
 
     private final IndexBuildContext context;
+    private final boolean durableScalar;
     private final IndexBuildMetrics metrics;
     private final IndexFileBuilder fileBuilder;
     private final ExecutorService executor;
@@ -61,6 +62,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             throw new IllegalArgumentException("ctx must not be null");
         }
         this.context = context;
+        this.durableScalar = artifactIntents != null && context.snapshotPinProvider() instanceof ScalarSnapshotPinLifecycle;
         this.metrics = metrics;
         fileBuilder = context.canBuild() ? new IndexFileBuilder(context, artifactIntents) : null;
         ownsExecutor = context.buildExecutor() == null;
@@ -90,7 +92,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             FileSystemAccessor fileSystemAccessor,
             ColumnValueReader reader,
             Consumer<List<BuildFileMapping>> mappingConsumer) {
-        return submitBuildTask(descriptor, dataFiles, fileSystemAccessor, reader, Optional.empty(), mappingConsumer);
+        return submitBuildTask(descriptor, dataFiles, fileSystemAccessor, reader, Optional.empty(), mappingConsumer, Optional.empty());
     }
 
     /** Submits a scalar build with the actual original selected physical source. */
@@ -102,7 +104,18 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             PhysicalSourceOwner physicalOwner,
             Consumer<List<BuildFileMapping>> mappingConsumer) {
         return submitBuildTask(descriptor, dataFiles, fileSystemAccessor, reader,
-                Optional.of(physicalOwner), mappingConsumer);
+                Optional.of(physicalOwner), mappingConsumer, Optional.empty());
+    }
+
+    /** The original claim remains live until the complete, drained physical build is published. */
+    public CompletableFuture<IndexBuildResult> submitPublication(
+            IndexDescriptor descriptor, List<DataFileInfo> files, FileSystemAccessor storage, ColumnValueReader reader,
+            PhysicalSourceOwner physicalOwner, ScalarBuildPublication publication) {
+        if (!durableScalar || descriptor.indexType().requiresNativeArtifact()) {
+            throw new IllegalStateException("Scalar publication requires durable input pins and artifact intents");
+        }
+        return submitBuildTask(descriptor, files, storage, reader, Optional.of(physicalOwner), null,
+                Optional.of(publication));
     }
 
     private CompletableFuture<IndexBuildResult> submitBuildTask(
@@ -111,7 +124,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             FileSystemAccessor fileSystemAccessor,
             ColumnValueReader reader,
             Optional<PhysicalSourceOwner> physicalOwner,
-            Consumer<List<BuildFileMapping>> mappingConsumer) {
+            Consumer<List<BuildFileMapping>> mappingConsumer, Optional<ScalarBuildPublication> publication) {
         if (descriptor == null) {
             throw new IllegalArgumentException("descriptor must not be null");
         }
@@ -124,7 +137,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
                 fileSystemAccessor,
                 reader,
                 physicalOwner,
-                mappingConsumer);
+                mappingConsumer, publication);
         BuildAttempt attempt = new BuildAttempt(request);
         attempt.future.whenComplete((result, failure) -> {
             if (attempt.future.isCancelled()) {
@@ -360,7 +373,8 @@ public final class IndexBuildCoordinator implements AutoCloseable {
                     || result.outcome() == IndexBuildOutcome.CANCELLED) {
                 recordBuildCompletion(attempt, result, startedAt);
             }
-            attempt.complete(Thread.currentThread().isInterrupted() ? IndexBuildResult.cancelled() : result);
+            attempt.complete(Thread.currentThread().isInterrupted() && !attempt.publishing
+                    ? IndexBuildResult.cancelled() : result);
         } catch (RuntimeException runtimeException) {
             LOG.error(
                     "event=index_build_failed indexId={} error={}",
@@ -424,6 +438,14 @@ public final class IndexBuildCoordinator implements AutoCloseable {
                     pinned = true;
                 }
                 result = buildFiles(attempt, readDrain);
+                if (attempt.publication != null && result.isFullySuccessful()) {
+                    if (!readDrain.proven()) throw new IllegalStateException("Index source did not drain");
+                    if (attempt.beginPublication()) {
+                        attempt.publication.publish(List.copyOf(attempt.mappings));
+                    } else {
+                        result = IndexBuildResult.cancelled();
+                    }
+                }
             }
         } catch (RuntimeException | Error buildFailure) {
             failure = buildFailure;
@@ -550,6 +572,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
         }
         // Ownership failure is terminal, not a recoverable per-file build failure.
         heartbeat(attempt);
+        if (attempt.publication != null) attempt.mappings.add(mapping);
         batch.add(mapping);
         tally.succeeded++;
     }
@@ -568,6 +591,10 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     }
 
     private boolean tryClaim(BuildAttempt attempt) {
+        if (attempt.request.publication().isPresent()) {
+            attempt.publication = attempt.request.publication().orElseThrow().acquire(attempt.attemptId).orElse(null);
+            return attempt.publication != null;
+        }
         IndexBuildClaimRepository repository = context.claimRepository();
         IndexDescriptor descriptor = attempt.request.descriptor();
         return repository == null || repository.tryClaim(
@@ -575,6 +602,10 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     }
 
     private void releaseClaim(BuildAttempt attempt) {
+        if (attempt.publication != null) {
+            attempt.publication.release();
+            return;
+        }
         IndexBuildClaimRepository repository = context.claimRepository();
         IndexDescriptor descriptor = attempt.request.descriptor();
         if (repository != null && !repository.release(
@@ -584,6 +615,10 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     }
 
     private void heartbeat(BuildAttempt attempt) {
+        if (attempt.publication != null) {
+            attempt.publication.heartbeat();
+            return;
+        }
         IndexBuildClaimRepository repository = context.claimRepository();
         IndexDescriptor descriptor = attempt.request.descriptor();
         if (repository != null && !repository.heartbeat(
@@ -671,17 +706,20 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             FileSystemAccessor fileSystemAccessor,
             ColumnValueReader reader,
             Optional<PhysicalSourceOwner> physicalOwner,
-            Consumer<List<BuildFileMapping>> mappingConsumer) {}
+            Consumer<List<BuildFileMapping>> mappingConsumer, Optional<ScalarBuildPublication> publication) {}
 
     /** Owns cancellation intent and serializes it with this submission's terminal result. */
     private static final class BuildAttempt {
         private final BuildRequest request;
+        private final List<BuildFileMapping> mappings = new ArrayList<>();
+        private ScalarBuildPublication.Attempt publication;
         private final UUID attemptId = UUID.randomUUID();
         private final String ownerId = attemptId.toString();
         private final CompletableFuture<IndexBuildResult> future = new CompletableFuture<>();
         private boolean started;
         private boolean cancelled;
         private boolean terminalChosen;
+        private boolean publishing;
         private boolean capacityReserved;
 
         private BuildAttempt(BuildRequest request) {
@@ -695,9 +733,15 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             return true;
         }
 
+        synchronized boolean beginPublication() {
+            if (stopped()) return false;
+            publishing = true;
+            return true;
+        }
+
         /** Only the winner of queued cancellation settles the future here. A running build drains first. */
         synchronized boolean requestCancellation() {
-            if (cancelled || terminalChosen) return false;
+            if (cancelled || terminalChosen || publishing) return false;
             cancelled = true;
             if (started) return false;
             terminalChosen = true;

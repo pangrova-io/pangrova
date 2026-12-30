@@ -4,6 +4,9 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.coordinator.enums.IndexFileCoverage;
+import org.pangrova.coordinator.enums.IndexSourceFreshness;
+import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -56,6 +59,25 @@ public final class ManagedIndexDeclarations {
 
     public static List<TypedRow> createResult(UUID id, IndexState state) {
         return IndexDdlExecutor.buildCreateResult(id.toString(), state);
+    }
+
+    /** Report only the published transcript. An artifact count is not proof of current file coverage. */
+    public static TypedRow showPublication(IndexDescriptor descriptor,
+            IndexGenerationManifest publication,
+            String currentSnapshot) {
+        if (descriptor.state() != IndexState.READY || !publication.indexId().equals(descriptor.indexId())
+                || publication.generation() != descriptor.generation()
+                || !publication.sourceSnapshot().equals(descriptor.lastIndexedSnapshotId())) {
+            throw new IllegalArgumentException("Publication changed during index status observation");
+        }
+        var freshness = currentSnapshot.equals(publication.sourceSnapshot())
+                ? IndexSourceFreshness.UNKNOWN
+                : IndexSourceFreshness.SOURCE_CHANGED;
+        var status = new IndexStatusReader.Status(currentSnapshot, publication.generation(),
+                publication.sourceSnapshot(), publication.publishedAt().toString(), freshness,
+                IndexFileCoverage.UNKNOWN, publication.objectCount(),
+                null, null, null);
+        return status.appendTo(IndexDdlExecutor.descriptorRow(descriptor));
     }
 
     public static TypedRow show(IndexDescriptor descriptor, boolean status) {

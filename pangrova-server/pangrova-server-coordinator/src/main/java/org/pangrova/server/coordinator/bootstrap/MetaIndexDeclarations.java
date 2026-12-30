@@ -3,6 +3,8 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.indexing.ddl.ManagedIndexDeclarations;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
@@ -29,6 +31,7 @@ import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.query.session.SessionTableNames;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.secret.SecretResolver;
+import org.pangrova.types.value.TypedRow;
 import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 
 import java.time.Instant;
@@ -40,7 +43,7 @@ import java.util.stream.Stream;
 
 /** SQL access to the directory of declarations for one managed table incarnation. */
 record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
-        SecretResolver secrets) {
+        SecretResolver secrets, java.util.function.Supplier<Optional<IndexingBootstrap>> builders) {
     void register(MetadataExecutionFactory factory) {
         factory.registerTask(CreateIndexStatement.class, this::create);
         factory.registerTask(ShowIndexesStatement.class, this::show);
@@ -65,6 +68,7 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
                 shape.properties(), source.input().snapshot());
         UUID id = UUID.randomUUID();
         commit(context, selected, id, 0, Optional.of(definition), source.input().expiresAt());
+        submitScalar(context, selected, id, 0, definition, source);
         return selected.createResult(id, IndexState.BUILDING);
     }
 
@@ -81,9 +85,33 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         ManagedIndexDeclarations.requireRebuild(selected.descriptor(row), selected.table(), source.metadata());
         var next = new Definition(previous.name(), previous.type(), previous.columns(),
                 previous.properties(), source.input().snapshot());
-        commit(context, selected, row.id(), Math.incrementExact(row.generation()),
-                Optional.of(next), source.input().expiresAt());
+        int generation = Math.incrementExact(row.generation());
+        commit(context, selected, row.id(), generation, Optional.of(next), source.input().expiresAt());
+        submitScalar(context, selected, row.id(), generation, next, source);
         return selected.createResult(row.id(), IndexState.BUILDING);
+    }
+
+    private void submitScalar(StatementExecutionContext context, Selection selected, UUID id, int generation,
+            Definition definition, Source source) {
+        if (IndexType.fromStableId(definition.type()).requiresNativeArtifact()) return;
+        var buildersHere = builders.get();
+        if (buildersHere.isEmpty()) return;
+        var access = selected.access();
+        var view = selected.client().read(selected.directory().scope(), access.deadline(), access.workflow());
+        if (view instanceof IndexAuthorityClient.Refused refusal) throw rejected(refusal.reason());
+        if (!(view instanceof Directory current) || !current.tableUuid().equals(selected.directory().tableUuid())) {
+            throw new CatalogBackendException("Index declaration changed before build");
+        }
+        var row = current.rows().stream().filter(r -> r.id().equals(id) && r.generation() == generation
+                && r.definition().equals(definition)).findFirst().orElseThrow(() ->
+                        new CatalogBackendException("Index generation superseded before build"));
+        if (row.activeRevision().isPresent()) return;
+        var installed = buildersHere.orElseThrow();
+        var scoped = installed.getAccessorResolver().forSession(SessionContextConverter.toConnectorSession(
+                context.session(), selected.table().catalog(), selected.table().schema()));
+        var snapshot = new Selection(access, selected.catalog(), selected.table(), selected.client(), current);
+        new MetaScalarBuild(access.runtime(), installed.getBuildCoordinator()).submit(snapshot.descriptor(row),
+                current, source.selection(), scoped, access.deadline(), access.workflow());
     }
 
     private StatementResult drop(DropIndexStatement statement, StatementExecutionContext context) {
@@ -100,11 +128,42 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
 
     private StatementResult show(ShowIndexesStatement statement, StatementExecutionContext context) {
         var selected = select(statement.tableName().parts(), context, false);
-        var rows = selected.directory().rows().stream().map(selected::descriptor)
-                .sorted(Comparator.comparing(IndexDescriptor::indexName))
-                .map(row -> ManagedIndexDeclarations.show(row, statement.withStatus())).toList();
+        var rows = selected.directory().rows().stream()
+                .sorted(Comparator.comparing(row -> row.definition().name())).toList();
+        boolean needsDetail = statement.withStatus() && rows.stream().anyMatch(MetaIndexDeclarations::activeScalar);
+        var input = needsDetail ? statusSource(selected) : Optional.<Source>empty();
+        var result = rows.stream().map(row -> showRow(selected, row, statement.withStatus(), input)).toList();
         selected.access().requireLive();
-        return ShowIndexesTask.result(statement, rows);
+        return ShowIndexesTask.result(statement, result);
+    }
+
+    private static boolean activeScalar(Row row) {
+        return row.activeRevision().isPresent()
+                && !IndexType.fromStableId(row.definition().type()).requiresNativeArtifact();
+    }
+
+    private Optional<Source> statusSource(Selection selected) {
+        try {
+            var source = source(selected);
+            if (source.input().columns().isEmpty()
+                    || source.input().columns().size() != source.metadata().typedColumns().size()) {
+                return Optional.empty();
+            }
+            source.requireColumns(source.metadata().typedColumns().stream().map(column -> column.name()).toList());
+            return Optional.of(source);
+        } catch (AccessDeniedException restricted) {
+            return Optional.empty();
+        }
+    }
+
+    private TypedRow showRow(Selection selected, Row row, boolean status, Optional<Source> input) {
+        var descriptor = selected.descriptor(row);
+        if (!status || input.isEmpty() || !activeScalar(row)) return ManagedIndexDeclarations.show(descriptor, status);
+        var access = selected.access();
+        var publication = new MetaScalarIndex(access.runtime()).readActive(selected.directory(), row,
+                access.deadline(), access.workflow());
+        return ManagedIndexDeclarations.showPublication(descriptor, publication.manifest(),
+                Long.toString(input.orElseThrow().input().snapshot().snapshotId()));
     }
 
     private Selection select(List<String> name, StatementExecutionContext context, boolean mutation) {
@@ -137,7 +196,7 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
                 || input.rowFilter().isPresent()) throw denied();
         var declaration = new MetaIcebergPlanningRead(projection, secrets)
                 .declaration(selected.table(), selected.catalog(), access, input);
-        return new Source(input, declaration.selection().declaration().requireExactDeclaration());
+        return new Source(input, declaration.selection());
     }
 
     private void commit(StatementExecutionContext context, Selection selected, UUID id, int generation,
@@ -163,12 +222,15 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         access.requireLive();
     }
 
-    private record Source(IcebergInputReader.Input input, ConnectorTableMetadata metadata) {
+    private record Source(IcebergInputReader.Input input, ConnectorReadSelection selection) {
+        ConnectorTableMetadata metadata() { return selection.declaration().requireExactDeclaration(); }
+
+
         void requireColumns(List<String> columns) {
             for (String column : columns) {
                 var field = input.columns().stream().filter(c -> c.name().equals(column)).findFirst()
                         .orElseThrow(MetaIndexDeclarations::denied);
-                var declared = metadata.typedColumns().stream().filter(c -> c.name().equals(column)).findFirst()
+                var declared = metadata().typedColumns().stream().filter(c -> c.name().equals(column)).findFirst()
                         .orElseThrow(MetaIndexDeclarations::denied);
                 if (!field.readable() || field.requiresMask()
                         || declared.fieldId().orElseThrow(MetaIndexDeclarations::denied) != field.id()) throw denied();

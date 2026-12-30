@@ -1,9 +1,6 @@
 package org.pangrova.testing.integration.e2e.index;
 
 import org.awaitility.Awaitility;
-import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
-import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
-import org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
@@ -63,18 +60,20 @@ class IndexCommitDrivenBuildE2ETest extends SqlE2ETestBase {
         return Long.toString(refs.get(0).getLong("snapshot_id"));
     }
 
-    private IndexGenerationManifest awaitPublishedIndex(String sourceSnapshot) {
-        String tenantId = authenticatedCatalogSession(CATALOG).getProperties().get("tenant_id");
-        var indexes = new JdbcIndexMetadataStore(stateStoreDataSource(),
-                TableWriteAuthorityFixture.create()::requireCurrent);
+    private record Publication(String indexId, int generation, long objectCount) {}
+
+    private Publication awaitPublishedIndex(String sourceSnapshot) {
         return Awaitility.await("published index generation for snapshot " + sourceSnapshot)
                 .atMost(Duration.ofSeconds(30))
-                .until(() -> indexes.findIndexesByTable(tenantId, CATALOG, SCHEMA, tableName).stream()
-                        .filter(index -> index.indexName().equals("idx_bf"))
-                        .findFirst()
-                        .flatMap(index -> indexes.findActiveIndexGeneration(index.indexId()))
-                        .filter(manifest -> sourceSnapshot.equals(manifest.sourceSnapshot())),
-                        Optional::isPresent)
+                .until(() -> sqlRunner.execute("SHOW INDEXES FROM " + fqn() + " WITH STATUS").stream()
+                        .filter(row -> "idx_bf".equals(row.getRaw("index_name")))
+                        .filter(row -> "READY".equals(row.getRaw("state")))
+                        .filter(row -> sourceSnapshot.equals(row.getRaw("publication_snapshot_id")))
+                        .filter(row -> row.getRaw("published_source_objects") instanceof Number)
+                        .map(row -> new Publication(row.getRaw("index_id").toString(),
+                                ((Number) row.getRaw("publication_generation")).intValue(),
+                                ((Number) row.getRaw("published_source_objects")).longValue()))
+                        .findFirst(), Optional::isPresent)
                 .orElseThrow();
     }
 

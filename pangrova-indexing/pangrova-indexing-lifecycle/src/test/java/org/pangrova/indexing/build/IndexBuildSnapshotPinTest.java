@@ -148,6 +148,35 @@ class IndexBuildSnapshotPinTest {
         }
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void emptyPublicationUsesOriginalAttemptAndReleasesAfterPublication(boolean rejectPublication) {
+        var provider = new DurableRecordingPinProvider();
+        var events = new java.util.ArrayList<String>();
+        var context = new IndexBuildContext(new IndexingConfig("test-index", false, null, null),
+                null, null, null, null, null, provider, null);
+        try (var builder = new IndexBuildCoordinator(context, null,
+                new org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents() {})) {
+            var result = builder.submitPublication(descriptor("42"), List.of(), null, null,
+                    new PhysicalSourceOwner("a".repeat(64)), id -> {
+                        events.add("acquire");
+                        return java.util.Optional.of(new ScalarBuildPublication.Attempt() {
+                            public void heartbeat() { throw new AssertionError("No data files"); }
+                            public void publish(List<BuildFileMapping> files) {
+                                assertThat(files).isEmpty();
+                                assertThat(provider.owner.attemptId()).isEqualTo(id.toString());
+                                events.add("publish");
+                                if (rejectPublication) throw new IllegalStateException("stale claim");
+                            }
+                            public void release() { events.add("release"); }
+                        });
+                    });
+            if (rejectPublication) assertThatThrownBy(result::join).hasRootCauseMessage("stale claim");
+            else assertThat(result.join().isFullySuccessful()).isTrue();
+        }
+        assertThat(events).containsExactly("acquire", "publish", "release");
+    }
+
     enum DrainScenario {
         COMPLETE, PARTIAL_STRATEGY, SHORT_SOURCE, EXTRA_SOURCE, STRATEGY_FAILURE,
         CLOSE_FAILURE, HAS_NEXT_FAILURE, NEXT_FAILURE, OPEN_FAILURE, UNPROVEN_CLOSE,

@@ -697,7 +697,10 @@ final class QueryExecutionBootstrap {
 
     private void registerMetaGovernanceTasks() {
         if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
-            new MetaIndexDeclarations(authority, metaCatalogProjection, metaSecrets).register(metadataFactory);
+            new MetaIndexDeclarations(authority, metaCatalogProjection, metaSecrets,
+                    () -> config.role().isMaintenance() ? Optional.ofNullable(moduleBootstrap)
+                            .map(ModuleIntegrationBootstrap::getIndexingBootstrap) : Optional.empty())
+                    .register(metadataFactory);
             new MetaColumnTags(authority, metaCatalogProjection, metaSecrets).register(metadataFactory);
             MetaQualityRules.register(metadataFactory, authority, metaCatalogProjection,
                     sourceObjects, manualReads, config.role().isMaintenance() && moduleBootstrap != null

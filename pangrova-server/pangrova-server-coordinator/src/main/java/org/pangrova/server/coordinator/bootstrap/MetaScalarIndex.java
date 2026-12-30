@@ -81,12 +81,28 @@ record MetaScalarIndex(CoordinatorMetaRuntime runtime) {
                 value.indexSizeBytes(), value.checksum(), value.snapshotToken(), value.sequenceNum());
     }
 
+    ScalarIndexPublication readActive(IndexAuthorityClient.Directory expected, IndexAuthorityClient.Row expectedRow,
+            Instant deadline, MetaCallDeadline budget) {
+        var id = new IndexAuthorityClient.Generation(expectedRow.id(), expectedRow.generation());
+        var value = runtime.indexAuthority().read(expected.scope(), Optional.of(id), deadline, budget);
+        if (!(value instanceof IndexAuthorityClient.Directory directory)
+                || !directory.tableUuid().equals(expected.tableUuid()) || !row(directory, id).equals(expectedRow)) {
+            throw new IllegalStateException("Index declaration changed during publication read");
+        }
+        return reopen(directory, id).orElseThrow(() -> new IllegalStateException("Current index publication missing"));
+    }
+
     Optional<ScalarIndexPublication> readActive(IndexAuthorityClient.Scope scope, IndexAuthorityClient.Generation id,
             Instant deadline, MetaCallDeadline budget) {
         var value = runtime.indexAuthority().read(scope, Optional.of(id), deadline, budget);
         if (!(value instanceof IndexAuthorityClient.Directory directory)) {
             throw new IllegalStateException("Index publication read unavailable");
         }
+        return reopen(directory, id);
+    }
+
+    private static Optional<ScalarIndexPublication> reopen(IndexAuthorityClient.Directory directory,
+            IndexAuthorityClient.Generation id) {
         return directory.publication().filter(IndexPublication::active).map(p -> {
             var row = row(directory, id);
             var content = p.content();
