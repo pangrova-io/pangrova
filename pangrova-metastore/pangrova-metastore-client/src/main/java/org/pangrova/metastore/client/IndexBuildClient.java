@@ -209,6 +209,40 @@ public final class IndexBuildClient {
         return new CommittedWork(value.status(),value.original());
     }
 
+    /** Every operation re-admits the original DROP, current term/ACL and signed deployment in Raft. */
+    public Result startNativeRetirement(CurrentCoordinatorEnrollment h,NativeIndexRetirement.Selection s,
+            NativeIndexRetirementDelegate delegate,NativeIndexRetirement.Slot slot,Instant deadline,MetaCallDeadline workflow) {
+        if(slot.witnessed()!=0)throw invalid("Native output has already been witnessed");
+        return retire(h,s,delegate,18,out->appendOriginalSlot(out,slot),deadline,workflow);
+    }
+    public Result witnessNativeRetirement(CurrentCoordinatorEnrollment h,NativeIndexRetirement.Selection s,
+            NativeIndexRetirementDelegate delegate,NativeIndexRetirement.Slot slot,org.pangrova.common.file.ExactObjectReclaimEvidence actual,
+            Instant deadline,MetaCallDeadline workflow){
+        if(slot.started()<=s.dropRevision()||slot.witnessed()!=0||!slot.object().hasExactRevision()
+                ||!org.pangrova.protocol.storage.ObjectRevisionCodec.decode(slot.object().getExactRevision()).equals(actual.revision())
+                ||!slot.object().getChecksum().getDigest().equals(ByteString.copyFrom(SourceCatalogIntentCodec.digestBytes(actual.checksumSha256()))))
+            throw invalid("Absence evidence does not identify the exact started Native revision");
+        return retire(h,s,delegate,19,out->{appendOriginalSlot(out,slot);out.writeLong(slot.started());
+            out.writeByte(switch(actual.observation()){case AFTER_DELETE_REQUEST->1;case ALREADY_ABSENT->2;});
+            out.writeByte(switch(actual.absenceReason()){case NO_SUCH_KEY->1;case NO_SUCH_VERSION->2;});},deadline,workflow);
+    }
+    public Result sealNativeRetirement(CurrentCoordinatorEnrollment h,NativeIndexRetirement.Selection s,
+            NativeIndexRetirementDelegate delegate,Instant deadline,MetaCallDeadline workflow){
+        return retire(h,s,delegate,20,out->{},deadline,workflow);
+    }
+    private static void appendOriginalSlot(java.io.DataOutputStream out,NativeIndexRetirement.Slot slot)throws java.io.IOException{
+        int n=slot.object().getOrdinal();
+        if(n<0||n>=3||!org.pangrova.common.crypto.Sha256Digests.sha256Hex(slot.object().toByteArray()).equals(slot.originalSha256()))
+            throw invalid("Wrong original Native output");
+        out.writeByte(n);out.write(SourceCatalogIntentCodec.digestBytes(slot.originalSha256()));
+    }
+    private Result retire(CurrentCoordinatorEnrollment h,NativeIndexRetirement.Selection s,NativeIndexRetirementDelegate delegate,
+            int opcode,SourceCatalogIntentCodec.Writer op,Instant end,MetaCallDeadline workflow){
+        delegate.require(route,h,s.tenant(),end);
+        var body=encode(out->{SourceCatalogIntentCodec.frame(out,s.encode(h).toByteArray());delegate.append(out);op.write(out);});
+        return mutate(h,s.index(),s.generation(),s.attempt().toString(),opcode,body,end,workflow);
+    }
+
     private Result mutate(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, String owner,
             int action, byte[] payload, Instant deadline, MetaCallDeadline budget) {
         return mutateOriginal(enrollment,index,generation,owner,action,payload,deadline,budget).status();
@@ -257,7 +291,7 @@ public final class IndexBuildClient {
         SourceAuthorityChecks.requireReceipt(request, receipt);
         var result = receipt.getIndexBuild();
         if (!operation.equals(result.getOperationSha256())
-                || result.hasHeartbeat() != (result.getAccepted() && action != Action.RELEASE.code && action != 14)) {
+                || result.hasHeartbeat() != (result.getAccepted() && action != Action.RELEASE.code && action != 14 && (action < 18 || action > 20))) {
             throw invalid("Index build receipt differs from the original operation");
         }
         return new CommittedWork(new Result(result.getAccepted(), result.hasHeartbeat()

@@ -24,6 +24,10 @@ pub(super) async fn read(
         Lookup::WorkerRunId(v) if request.limit.is_none() => Query::WorkerStatus(id(v)?),
         Lookup::PolicyTableId(v) if request.limit.is_none() => Query::Policy(id(v)?),
         Lookup::SummaryTableId(v) if request.limit.is_none() => Query::Summary(id(v)?),
+        Lookup::NativeIndexRetirement(v) if request.limit.is_none() && v.first()==Some(&3)=>Query::NativeIndexSealedAudit(
+            meta_protocol::source::indexing::retire::discovery::Audit::decode(&v).map_err(|_|invalid("sealed original index audit"))?),
+        Lookup::NativeIndexRetirement(v) if request.limit.is_none() && v.first()==Some(&2) => Query::NativeIndexRetirementDiscovery(
+            meta_protocol::source::indexing::retire::discovery::Search::decode(&v).map_err(|_|invalid("original retirement discovery deployment"))?),
         Lookup::NativeIndexRetirement(v) if request.limit.is_none() => Query::NativeIndexRetirement(
             meta_protocol::source::indexing::drop_work::Lookup::decode(&v).map_err(|_|invalid("original Native retirement holder"))?),
         Lookup::AfterIndexCommit(v) => Query::IndexCommits(
@@ -43,7 +47,7 @@ pub(super) async fn read(
         ),
         _ => return Err(invalid("maintenance lookup")),
     };
-    let retirement=matches!(&query,Query::NativeIndexRetirement(_));
+    let retirement=matches!(&query,Query::NativeIndexRetirement(_)|Query::NativeIndexRetirementDiscovery(_)|Query::NativeIndexSealedAudit(_));
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
         let v = service

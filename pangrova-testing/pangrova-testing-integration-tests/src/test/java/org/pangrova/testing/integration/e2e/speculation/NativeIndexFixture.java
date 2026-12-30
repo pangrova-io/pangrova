@@ -198,7 +198,8 @@ final class NativeIndexFixture {
         return "'" + value.replace("'", "''") + "'";
     }
 
-    Roles sign(Path root, LocalRuntimeArtifacts artifacts, String id, byte[] inventory) throws Exception {
+    Roles sign(Path root, LocalRuntimeArtifacts artifacts, String id, byte[] inventory,java.util.Optional<ProcessSecurityAuthority.IndexProvision> provision) throws Exception {
+        if(retirement.isPresent()!=provision.isPresent())throw new IllegalStateException("Measured reclamation must use its original bootstrapped release signer");
         var geometry = output.geometry();
         var read = new NativeIndexDeploymentInputs.Settings(output.tenant(), output.root(), output.provider(),
                 output.endpoint(), output.region(), output.routingOptions(), output.catalogBinding(), output.readBytes(),
@@ -215,32 +216,43 @@ final class NativeIndexFixture {
                 "NATIVE_INDEX:VERSIONED_READ_V1:" + NativeIndexDeploymentInputs.readConfigurationSha256(id, geometry, REFERENCE),
                 Map.of(TrustedReleaseRole.NATIVE_INDEX_VERSIONED_READ, verified), inventory));
         var coordinatorOnly = retirement.isEmpty() ? List.<String>of()
-                : signRetirement(root, artifacts, source, inventory);
+                : signRetirement(provision.orElseThrow(), artifacts, source, inventory);
         return new Roles(root, artifacts.roleArtifact("coordinator"), List.copyOf(args), output, read, coordinatorOnly);
     }
 
-    private List<String> signRetirement(Path root, LocalRuntimeArtifacts artifacts, String source, byte[] inventory)
+    private List<String> signRetirement(ProcessSecurityAuthority.IndexProvision provision, LocalRuntimeArtifacts artifacts, String source, byte[] inventory)
             throws Exception {
-        Path owner = Files.createDirectory(root.resolve("retirement"));
+        Path owner = provision.signer().key().getParent();
+        if(!output.geometry().root().equals(provision.root()))throw new IllegalStateException("Measured storage must match original signed namespace");
         var measured = Files.write(owner.resolve("retirement-proof.json"), retirement.orElseThrow().proof);
         var digest = Sha256Digests.sha256();
         Sha256Digests.updateUtf8Frame(digest, "pangrova.native-index.retirement-configuration.v1");
         Sha256Digests.updateUtf8Frame(digest, output.geometry().sha256());
         Sha256Digests.updateUtf8Frame(digest, RETIREMENT_REF);
-        var args = new ArrayList<>(LocalReleaseEvidence.NATIVE_INDEX_RETIREMENT.signedArguments(owner, artifacts, source,
-                "NATIVE_INDEX:EXACT_RETIREMENT_V1:" + HexFormat.of().formatHex(digest.digest()),
+        var args = new ArrayList<>(LocalReleaseEvidence.NATIVE_INDEX_RETIREMENT.signedArguments(provision.signer(), artifacts, source,
+                role -> "NATIVE_INDEX:EXACT_RETIREMENT_V1:" + HexFormat.of().formatHex(digest.digest()),
                 Map.of(TrustedReleaseRole.NATIVE_INDEX_EXACT_RETIREMENT, measured), inventory));
         var settings = new NativeIndexDeploymentInputs.Settings(output.tenant(), output.root(), output.provider(),
                 output.endpoint(), output.region(), output.routingOptions(), output.catalogBinding(),
                 output.readBytes(), output.writeBytes(), RETIREMENT_REF);
         var file = Files.write(owner.resolve("retirement-settings.json"),
                 JsonMapperFactory.shared().writeValueAsBytes(settings));
-        args.addAll(List.of("--native-index-retirement-settings", file.toString()));
+        args.addAll(List.of("--native-index-retirement-settings", file.toString(),"--native-index-retirement-meta-delegate",provision.grant().toString()));
         return List.copyOf(args);
     }
 
     record Roles(Path root, Path coordinator, List<String> arguments, NativeIndexDeploymentInputs.OutputSettings output,
             NativeIndexDeploymentInputs.Settings read, List<String> coordinatorOnly) {
+        void installDelegate(ProcessMetaAuthority meta,ProcessSecurityAuthority.IndexProvision p)throws Exception{
+            var proof=org.pangrova.server.bootstrap.VerifiedRoleDeployment.verifiedNativeIndexRetirement(p.signer().key(),p.signer().deployment(),coordinator);
+            var d=Sha256Digests.sha256();Sha256Digests.updateUtf8Frame(d,"pangrova.native-index.retirement-configuration.v1");
+            Sha256Digests.updateUtf8Frame(d,output.geometry().sha256());Sha256Digests.updateUtf8Frame(d,RETIREMENT_REF);
+            var configuration=HexFormat.of().formatHex(d.digest());
+            var delegate=meta.retirementDelegate(p.coordinator(),configuration,proof.nativeIndexRetirementPayload(configuration),proof.nativeIndexRetirementSignature(configuration));
+            var delivery=Files.createTempFile(p.grant().getParent(),"retirement-grant-", ".json");
+            Files.write(delivery,JsonMapperFactory.shared().writeValueAsBytes(delegate));
+            Files.move(delivery,p.grant(),java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        }
         List<String> workerArguments() throws Exception {
             var args = new ArrayList<>(arguments);
             for (var role : List.of("output", "read")) {

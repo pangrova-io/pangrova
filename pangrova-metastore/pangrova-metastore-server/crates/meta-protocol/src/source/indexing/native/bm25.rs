@@ -35,6 +35,12 @@ pub enum Kind {
     Reduce(Vec<u16>),
     Finalize(Vec<u16>),
 }
+/// Canonical digest of the complete original typed Worker output, including provider, scope,
+/// object ID, generation role, version, bytes and checksum. It is not a physical authority.
+pub fn object_commitment(o:&ArtifactObject)->[u8;32]{
+    use sha2::{Digest,Sha256};
+    Sha256::digest(o.encode_to_vec()).into()
+}
 pub struct Graph<'a> {
     pub pages: Vec<&'a Page>,
     pub kinds: Vec<Kind>,

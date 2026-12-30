@@ -2,6 +2,7 @@
 //! selected canonical records from the same inactive/pinned generation.
 //! No provider IO, current ACL replay override, or compatibility row parser.
 mod generation;
+mod index_retirement;
 mod compaction;
 mod maintenance;
 mod external;
@@ -2233,12 +2234,26 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     }
                 }
             }
+            SourceRelativeValue::Source(SourceCell::IndexNativeRetirement(v)) => {
+                self.native_retirement(v,record.revision)?;
+            }
+            SourceRelativeValue::Source(SourceCell::IndexNativeDropLocator(v)) => {
+                self.native_drop_locator(v,record.revision)?;
+            }
             SourceRelativeValue::Source(SourceCell::IndexNativeDrop(w)) => {
                 use meta_protocol::{journal::{acceptance::{query_acceptance_key,QueryJournalRecord},provider::MAX_JOURNAL_EVENT_BYTES},
                     source::{indexing,query::{admission_key,OriginalQueryAdmission},subject::source_subject_key}};
                 let g=self.generation;
                 let i=&w.drop;
                 let query=&i.owner.execution_id;
+                if let Some(scope)=w.discovery_scope {
+                    let id=indexing::build::Id{index:i.index_id,generation:i.generation};
+                    let key=indexing::retire::discovery::Locator::point(g,&i.target.tenant,&scope,&id).map_err(err)?;
+                    let l=self.optional_record(key)?.ok_or_else(||err("missing original DROP discovery sibling"))?;
+                    if l.revision!=w.dropped||!matches!(l.value,SourceRelativeValue::Source(SourceCell::IndexNativeDropLocator(ref k))
+                        if k.root==scope&&k.id==id&&k.dropped==w.dropped&&k.original==w.original&&k.tenant==i.target.tenant){
+                        return Err(err("wrong original DROP discovery sibling"));}
+                }
                 let key=indexing::drop_work::DropWork::binding_key(g,i).map_err(err)?;
                 let a=self.optional_record(key)?.ok_or_else(||err("missing original Native issuance for DROP"))?;
                 let subject=self.optional_record(source_subject_key(g,query.as_bytes()).map_err(err)?)?

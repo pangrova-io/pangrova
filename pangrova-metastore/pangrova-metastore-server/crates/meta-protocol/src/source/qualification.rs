@@ -84,6 +84,9 @@ struct OriginalRoleAcceptance {
 }
 impl OriginalRoleAcceptance {
     fn decode(raw: &[u8]) -> Result<Self, CodecError> {
+        Self::decode_expected(raw,false)
+    }
+    fn decode_expected(raw:&[u8],retirement:bool)->Result<Self,CodecError>{
         if raw.len() > MAX_ROLE_BODY {
             return Err(CodecError::Bounds);
         }
@@ -97,10 +100,10 @@ impl OriginalRoleAcceptance {
         let classifier = ascii(&mut r)?;
         let ci_run_id = ascii(&mut r)?;
         let ci_run_attempt = ascii(&mut r)?;
-        if !matches!(
+        if (if retirement {role!="NATIVE_INDEX_EXACT_RETIREMENT"}else{!matches!(
             role.as_str(),
             NATIVE_ROLE | FRAME_ROLE | CONFIG_ROLE | JOURNAL_ROLE
-        ) || source_commit.len() != 40
+        )}) || source_commit.len() != 40
             || !source_commit
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -220,6 +223,24 @@ impl SignedOriginalReleaseRole {
         };
         v.append(&mut Vec::new())?;
         Ok(v)
+    }
+    /// Separate from original source/frame roles. This proof is not a transport role or
+    /// a delete permit; only a separately selected enrolled operator delegate may use it.
+    pub fn native_index_retirement_claim(&self, configuration:Hash)->Result<Hash,CodecError>{
+        nz(&configuration)?;nz(&self.signer_key)?;
+        if self.signature==[0;64]{return Err(CodecError::Inconsistent);}
+        let claim=OriginalRoleAcceptance::decode_expected(&self.body,true)?;
+        if claim.cohort!=format!("NATIVE_INDEX:EXACT_RETIREMENT_V1:{}",crate::source::publication::hex(&configuration)){
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(claim.acceptance)
+    }
+    #[cfg(feature="bootstrap-signature")]
+    pub fn verify_native_index_retirement(&self, configuration:Hash, signer_pin:Hash,
+        provider:&rustls::crypto::CryptoProvider)->Result<Hash,CodecError>{
+        let accepted=self.native_index_retirement_claim(configuration)?;
+        crate::root::bootstrap::verify_operator_signature(provider,&self.signer_key,signer_pin,&self.body,&self.signature)?;
+        Ok(accepted)
     }
     pub(crate) fn query_journal_claim(&self, policy_sha256: Hash) -> Result<Hash, CodecError> {
         self.append(&mut Vec::new())?;
@@ -573,6 +594,28 @@ mod tests {
             body: a.canonical().unwrap(),
             signature: [12; 64],
         }
+    }
+    #[cfg(feature = "bootstrap-signature")]
+    #[test]
+    fn retirement_release_proof_matches_only_original_pinned_role_geometry_and_signature() {
+        use aws_lc_rs::{rand::SystemRandom,signature::{Ed25519KeyPair,KeyPair}};
+        use sha2::{Digest,Sha256};
+        let key=Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap().as_ref()).unwrap();
+        let public:[u8;32]=key.public_key().as_ref().try_into().unwrap();
+        let pin:[u8;32]=Sha256::digest(public).into();
+        let configuration=[0x41;32];let acceptance=[0x61;32];
+        let cohort=format!("NATIVE_INDEX:EXACT_RETIREMENT_V1:{}",crate::source::publication::hex(&configuration));
+        let sign=|role:&str|{let mut proof=evidence(role,cohort.clone(),acceptance);proof.signer_key=public;
+            proof.signature=key.sign(&proof.body).as_ref().try_into().unwrap();proof};
+        let crypto=rustls::crypto::aws_lc_rs::default_provider();
+        let signed=sign("NATIVE_INDEX_EXACT_RETIREMENT");
+        assert_eq!(signed.verify_native_index_retirement(configuration,pin,&crypto),Ok(acceptance));
+        assert!(signed.verify_native_index_retirement([0x42;32],pin,&crypto).is_err());
+        assert!(signed.verify_native_index_retirement(configuration,[0x62;32],&crypto).is_err());
+        assert!(sign("NATIVE_INDEX_VERSIONED_OUTPUT").verify_native_index_retirement(configuration,pin,&crypto).is_err());
+        assert!(signed.append(&mut Vec::new()).is_err());
+        let mut changed=signed;changed.signature[6]^=1;
+        assert!(changed.verify_native_index_retirement(configuration,pin,&crypto).is_err());
     }
     #[cfg(feature = "bootstrap-signature")]
     #[test]

@@ -492,6 +492,8 @@ pub enum Query {
     IndexCommits(Option<Id>, u32),
     IndexCommitHolder(super::indexing::build::Intent),
     NativeIndexRetirement(super::indexing::drop_work::Lookup),
+    NativeIndexRetirementDiscovery(super::indexing::retire::discovery::Search),
+    NativeIndexSealedAudit(super::indexing::retire::discovery::Audit),
 }
 
 #[cfg(test)]

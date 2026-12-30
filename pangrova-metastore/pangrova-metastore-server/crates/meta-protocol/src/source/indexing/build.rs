@@ -208,6 +208,7 @@ pub enum Action {
     AckObject(Slot, crate::object::ImmutableObjectRef),
     SealObject(Mapping),
     ReconcileCommit(super::rebuild::Reconcile),
+    Retire(Box<super::retire::command::Command>),
     StartReference(Box<super::reference::Draft>),
     VerifyReference(Box<super::reference::observation::Witness>),
     AckReference { attach: bool, draft: Hash, started_at: u64, original: crate::object::ImmutableObjectRef },
@@ -220,6 +221,28 @@ pub struct Intent {
     pub nonce: [u8; 16],
 }
 impl Intent {
+    pub fn opcode(&self)->u8{
+        match self.action {
+            Action::Acquire => 1,
+            Action::Heartbeat => 2,
+            Action::Release => 3,
+            Action::Inspect => 4,
+            Action::Reserve(_) => 5,
+            Action::Seal(_) => 6,
+            Action::ReservePin(_) => 7,
+            Action::HoldPin => 8,
+            Action::DrainPin => 9,
+            Action::CoverPin(_) => 10,
+            Action::StartObject(..) => 11,
+            Action::AckObject(..) => 12,
+            Action::SealObject(_) => 13,
+            Action::ReconcileCommit(_) => 14,
+            Action::Retire(ref v)=>v.opcode(),
+            Action::StartReference(_) => 15,
+            Action::AckReference{..} => 16,
+            Action::VerifyReference(_) => 17,
+        }
+    }
     /// Authenticate the exact action14 original a maintenance reader asks to resume.
     pub fn decode_reconcile(body: &[u8]) -> Result<Self> {
         if body.len() > 2048 { return Err(CodecError::Bounds); }
@@ -250,25 +273,7 @@ impl Intent {
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
         self.id.append(p)?;
         self.owner.append(p)?;
-        p.push(match self.action {
-            Action::Acquire => 1,
-            Action::Heartbeat => 2,
-            Action::Release => 3,
-            Action::Inspect => 4,
-            Action::Reserve(_) => 5,
-            Action::Seal(_) => 6,
-            Action::ReservePin(_) => 7,
-            Action::HoldPin => 8,
-            Action::DrainPin => 9,
-            Action::CoverPin(_) => 10,
-            Action::StartObject(..) => 11,
-            Action::AckObject(..) => 12,
-            Action::SealObject(_) => 13,
-            Action::ReconcileCommit(_) => 14,
-            Action::StartReference(_) => 15,
-            Action::AckReference{..} => 16,
-            Action::VerifyReference(_) => 17,
-        });
+        p.push(self.opcode());
         if self.nonce == [0; 16] {
             return Err(CodecError::Bounds);
         }
@@ -282,6 +287,7 @@ impl Intent {
                 original.append(p,super::reference::MAX)?;
             }
             Action::ReconcileCommit(proof) => proof.append(p)?,
+            Action::Retire(v)=>{if v.select.id!=self.id||v.select.owner!=self.owner{return Err(CodecError::Inconsistent);}v.append(p)?;},
             Action::Reserve(slot) => slot.append(p)?,
             Action::Seal(mapping) if mapping.original.is_none() => mapping.append(p)?,
             Action::SealObject(mapping) if mapping.original.is_some() => mapping.append(p)?,
@@ -335,6 +341,7 @@ impl Intent {
             ),
             13 => Action::SealObject(Mapping::read(r)?),
             14 => Action::ReconcileCommit(super::rebuild::Reconcile::read(r)?),
+            n @ 18..=20 => Action::Retire(Box::new(super::retire::command::Command::read(r,n)?)),
             17 => Action::VerifyReference(Box::new(super::reference::observation::Witness::read(r)?)),
             15 => Action::StartReference(Box::new(super::reference::Draft::read(r)?)),
             16 => Action::AckReference{attach:match r.u8()?{0=>false,1=>true,_=>return Err(CodecError::Kind)},draft:hash(r)?,started_at:r.u64()?,
@@ -384,5 +391,27 @@ impl Outcome {
                 _ => return Err(CodecError::Kind),
             },
         })
+    }
+}
+
+
+/// Only operations on a still-held scalar claim return its real heartbeat. A commit launch
+/// or immutable provider retirement never acquires that claim (and must not invent one).
+pub fn receipt_shape(op:u8,accepted:bool,present:bool)->bool{
+    match op{
+        1|2|4..=13|15..=17=>present==accepted,
+        3|14|18..=20=>!present,
+        _=>false,
+    }
+}
+#[cfg(test)]
+mod original_receipt_tests{
+    use super::receipt_shape;
+    #[test]
+    fn original_commit_and_exact_retirement_do_not_own_a_scalar_claim(){
+        for n in [3,14,18,19,20]{assert!(receipt_shape(n,true,false));assert!(!receipt_shape(n,true,true));}
+        for n in [1,2,4,5,6,7,8,9,10,11,12,13,15,16,17]{assert!(receipt_shape(n,true,true));assert!(!receipt_shape(n,true,false));}
+        for n in 1..=20{assert!(receipt_shape(n,false,false));assert!(!receipt_shape(n,false,true));}
+        for n in [0,21,255]{assert!(!receipt_shape(n,true,false));}
     }
 }

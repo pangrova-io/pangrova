@@ -17,6 +17,7 @@ pub mod drop_work;
 pub mod pin;
 pub mod publication;
 pub mod remote;
+pub mod retire;
 pub mod native;
 pub mod rebuild;
 pub mod reference;

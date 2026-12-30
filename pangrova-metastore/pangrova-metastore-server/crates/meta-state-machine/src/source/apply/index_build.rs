@@ -429,6 +429,7 @@ impl Transition<'_> {
         i: &Intent,
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
+        if let Action::Retire(v)=&i.action {return self.retire_native_index(selected,i,v);}
         if !require_reference_writer(selected,i,&cmd.route,cmd.observed_at,self.provider)?{return Err(PlanError::Denied)}
         let Some((_, (mut build, successor))) = authorize(selected, i, &cmd.route, cmd.observed_at)? else {
             return Err(PlanError::Denied);

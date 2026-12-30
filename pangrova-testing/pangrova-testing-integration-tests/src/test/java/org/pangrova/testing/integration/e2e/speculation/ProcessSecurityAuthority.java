@@ -168,6 +168,22 @@ final class ProcessSecurityAuthority implements AutoCloseable {
         return externalCatalog;
     }
 
+    record IndexProvision(String coordinator,String root,LocalReleaseEvidence.PreparedSigner signer) {
+        java.util.List<String> publicStartup(){
+            var raw=((java.security.interfaces.EdECPublicKey)signer.keypair().getPublic()).getEncoded();
+            String pub=java.util.HexFormat.of().formatHex(java.util.Arrays.copyOfRange(raw,raw.length-32,raw.length));
+            return List.of("index-retirement-v17",coordinator,TENANT,root,pub);
+        }
+        java.nio.file.Path grant(){return signer.key().resolveSibling("meta-delegate.json");}
+    }
+    private IndexProvision indexProvision;
+    void provisionIndexRetirement(java.nio.file.Path workspace,String coordinator,String root)throws Exception{
+        if(storageCreated||paimonFirst!=null||indexProvision!=null)throw new IllegalStateException("Retirement must precede isolated bootstrap");
+        var owner=java.nio.file.Files.createDirectory(workspace.resolve("retirement"));
+        indexProvision=new IndexProvision(coordinator,root,LocalReleaseEvidence.NATIVE_INDEX_RETIREMENT.prepare(owner));
+    }
+    java.util.Optional<IndexProvision> indexRetirement(){return java.util.Optional.ofNullable(indexProvision);}
+
     void provisionPaimon(PaimonFirstReadProvisioning seed) {
         if (storageCreated || paimonFirst != null) throw new IllegalStateException("Paimon seed must precede startup");
         paimonFirst = java.util.Objects.requireNonNull(seed);

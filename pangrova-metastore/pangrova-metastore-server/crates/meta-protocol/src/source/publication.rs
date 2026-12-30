@@ -685,6 +685,8 @@ pub enum SourceCell {
     IndexReferenceAnchor(Box<super::indexing::reference::pointer::Anchor>),
     IndexNativeBinding(Box<super::indexing::native::Binding>),
     IndexNativeDrop(Box<super::indexing::drop_work::DropWork>),
+    IndexNativeRetirement(Box<super::indexing::retire::command::Durable>),
+    IndexNativeDropLocator(Box<super::indexing::retire::discovery::Locator>),
     IndexPin(Box<crate::source::indexing::pin::Pin>),
     IndexHistory(Box<crate::source::indexing::publication::Published>),
     IndexHead(crate::source::indexing::publication::Head),
@@ -1024,6 +1026,8 @@ impl SourceCell {
             }
             Self::IndexRebuildWork(work) => { p.push(118); work.append(&mut p)?; }
             Self::IndexNativeBinding(row) => {p.push(122);row.append(&mut p)?;}
+            Self::IndexNativeDropLocator(l)=>{if l.dropped!=revision{return Err(CodecError::Inconsistent);}p.push(133);l.append(&mut p)?;}
+            Self::IndexNativeRetirement(row)=>{if row.revision()!=revision{return Err(CodecError::Inconsistent);}p.push(130);row.append(&mut p)?;}
             Self::IndexNativeDrop(row) => {if row.dropped!=revision{return Err(CodecError::Inconsistent);}p.push(129);row.append(&mut p)?;}
             Self::IndexReference(row) => {p.push(124);row.append(&mut p)?;}
             Self::IndexReferenceAnchor(row)=>{p.push(126);row.append(&mut p)?;}
@@ -1185,6 +1189,8 @@ impl SourceCell {
             )?)),
             118 => Self::IndexRebuildWork(Box::new(super::indexing::rebuild::Work::read(&mut r)?)),
             122 => Self::IndexNativeBinding(Box::new(super::indexing::native::Binding::read(&mut r)?)),
+            133=>Self::IndexNativeDropLocator(Box::new(super::indexing::retire::discovery::Locator::read(&mut r)?)),
+            130 => Self::IndexNativeRetirement(Box::new(super::indexing::retire::command::Durable::read(&mut r)?)),
             129 => Self::IndexNativeDrop(Box::new(super::indexing::drop_work::DropWork::read(&mut r)?)),
             124 => Self::IndexReference(Box::new(super::indexing::reference::Transfer::read(&mut r)?)),
             126 => Self::IndexReferenceAnchor(Box::new(super::indexing::reference::pointer::Anchor::read(&mut r)?)),
@@ -1531,6 +1537,8 @@ impl SourceCell {
             Self::IndexRebuildWork(work) => work.key(generation),
             Self::IndexNativeBinding(row) => row.key(generation),
             Self::IndexNativeDrop(row) => row.key(generation),
+            Self::IndexNativeDropLocator(l)=>l.key(generation),
+            Self::IndexNativeRetirement(row)=>row.key(generation),
             Self::IndexReference(row) => row.key(generation),
             Self::IndexReferenceAnchor(row)=>row.key(generation),
             Self::IndexPin(v) => v.key(generation),
@@ -2425,8 +2433,7 @@ impl SourceIntent {
             (Self::TenantMembership(i), SourceOutcome::TenantMembership(o)) => i.matches_outcome(o),
             (Self::SecurityAudit(i), SourceOutcome::SecurityAudit(d)) => i.event.digest()? == *d,
             (Self::IndexBuild(i), SourceOutcome::IndexBuild(o)) => {
-                i.digest()? == o.operation && o.heartbeat.is_some() ==
-                    (o.accepted && i.action != crate::source::indexing::build::Action::Release)
+                i.digest()? == o.operation && crate::source::indexing::build::receipt_shape(i.opcode(),o.accepted,o.heartbeat.is_some())
             }
             (Self::IndexPublication(i), SourceOutcome::IndexPublication(d)) => i.digest()? == *d,
             (Self::Generation(i), SourceOutcome::Generation(d)) => i.digest()? == *d,

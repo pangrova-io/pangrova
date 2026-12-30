@@ -68,6 +68,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
                 var args = new java.util.ArrayList<>(List.of(frame.revisionScopeSha256(), catalog.revisionScopeSha256(),
                         journal.revisionScopeSha256(), journal.baseKey()));
                 if (principals.paimonFirstRead().isPresent()) args.add("paimon-first-read");
+                principals.indexRetirement().ifPresent(p->args.addAll(p.publicStartup()));
                 started = MetaFixtureProcess.start(work, MAIN, args.toArray(String[]::new));
             }
             process = started;
@@ -408,6 +409,33 @@ final class ProcessMetaAuthority implements AutoCloseable {
         commands.writeLong(head.deployment().revision());commands.writeUTF(head.table().toString());
         commands.writeLong(head.revision());commands.writeLong(head.snapshot());commands.writeUTF(head.digest());commands.flush();response();
         return org.pangrova.metastore.client.NativeIndexAcceptance.read(replies);
+    }
+
+    synchronized java.util.Map<String,Object> retirementDelegate(String coordinator,String configuration,byte[] body,byte[] sig)throws IOException{
+        if(body.length==0||body.length>4096||sig.length!=64)throw new IOException("Invalid measured exact-retirement release");
+        commands.write(85);commands.writeUTF(coordinator);commands.writeUTF(configuration);commands.writeShort(body.length);
+        commands.write(body);commands.write(sig);commands.flush();response();
+        var grant=new java.util.HashMap<String,Object>();
+        for(String k:List.of("policy","tenant","root","configuration","coordinator","incarnation","certificate","enrollment","start","end","signer","signature")){
+            var v=replies.readUTF();grant.put(k,k.equals("enrollment")?Long.parseLong(v):v);
+        }
+        if(!configuration.equals(grant.get("configuration"))||!coordinator.equals(grant.get("coordinator")))throw new IOException("Foreign retirement enrollment");
+        return java.util.Map.copyOf(grant);
+    }
+
+    record SealedIndexObject(String key,String version,String grade,String reason,java.time.Instant witnessed){}
+    synchronized java.util.Optional<List<SealedIndexObject>> sealedText(String coordinator,org.pangrova.metastore.client.NativeIndexAcceptance.Cut cut)throws IOException{
+        var h=cut.header();var p=h.publication().orElseThrow();var scope=h.scope();
+        commands.write(86);for(String v:List.of(coordinator,scope.tenant(),scope.principal(),scope.catalog(),scope.schema(),scope.table(),scope.incarnation()))commands.writeUTF(v);
+        commands.writeLong(scope.catalogRevision());commands.writeUTF(h.table().toString());commands.writeUTF(h.row().id().toString());
+        commands.writeInt(h.row().generation());commands.writeUTF(p.originalSha256());commands.writeUTF(p.publication().manifest());
+        commands.writeUTF(p.job());commands.writeShort(cut.ranks().size());commands.flush();response();
+        if(!replies.readBoolean())return java.util.Optional.empty();int count=replies.readUnsignedShort();
+        if(count==0||count>cut.ranks().size()*3)throw new IOException("Malformed sealed original index audit");
+        var objects=new java.util.ArrayList<SealedIndexObject>();
+        for(int i=0;i<count;i++)objects.add(new SealedIndexObject(replies.readUTF(),replies.readUTF(),replies.readUTF(),
+                replies.readUTF(),java.time.Instant.parse(replies.readUTF())));
+        return java.util.Optional.of(List.copyOf(objects));
     }
 
     synchronized java.util.Optional<RemoteRTreeEvidence> commitDrivenBloom(String coordinator,String schema,String table,

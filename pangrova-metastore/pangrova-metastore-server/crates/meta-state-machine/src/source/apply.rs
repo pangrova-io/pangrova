@@ -26,6 +26,7 @@ pub(super) mod ordinary_native;
 pub(super) mod native_origin;
 pub(super) mod index_publication;
 pub(super) mod index_build;
+pub(super) mod index_retirement;
 mod index_rebuild;
 pub(super) mod indexing;
 pub(super) mod lance_ordinary_slot;

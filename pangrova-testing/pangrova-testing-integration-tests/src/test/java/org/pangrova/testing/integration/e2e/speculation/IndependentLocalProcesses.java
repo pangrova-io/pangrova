@@ -1398,6 +1398,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
         enrollOrdinaryWorkers();
     }
 
+    void configureNativeIndexRetirement(IndependentStageStorage storage)throws Exception{
+        security.provisionIndexRetirement(workspace,coordinatorId(),"s3://"+storage.sourceBucket()+"/"+NativeIndexFixture.PREFIX);
+        configureNativeIndex(storage);
+    }
+
     void configureNativeIndex(IndependentStageStorage storage) throws Exception {
         configureNativeIndex(storage, false);
     }
@@ -1411,7 +1416,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         String id = workerId(1);
         var original = acceptedWorkers.get(id).request();
         var inventory = CapabilityInventoryCodec.decode(original.capabilityInventory());
-        var roles = deployment.sign(workspace, artifacts, id, inventory.toByteArray());
+        var roles = deployment.sign(workspace, artifacts, id, inventory.toByteArray(),security.indexRetirement());
         stopWorkers();
         workerReleaseArguments = roles.workerArguments();
         indexReadCredential = deployment.readCredential();
@@ -1424,6 +1429,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         coordinatorReleaseArguments = roles.coordinatorArguments(current);
         indexRetirementCredential = deployment.retirementCredential().orElse(null);
         enrollOrdinaryWorkers();
+        if(security.indexRetirement().isPresent())roles.installDelegate(security.meta(),security.indexRetirement().orElseThrow());
     }
 
     void configureMultipartExport(IndependentStageStorage storage) throws Exception {

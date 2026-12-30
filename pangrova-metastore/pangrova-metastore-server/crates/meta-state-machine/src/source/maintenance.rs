@@ -3,7 +3,8 @@
 //! the selected execution must both belong to that process at the apply cut.
 mod status;
 mod index_work;
-mod native_retirement;
+pub(in crate::source) mod native_retirement;
+mod native_drop_discovery;
 use super::*;
 use meta_protocol::{
     command::InstantValue,
@@ -165,6 +166,7 @@ pub fn read_table_maintenance(
     now: InstantValue,
     membership: PersistedStoredMembership,
     limits: crate::ApplyLimits,
+    provider:&rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<Option<Vec<u8>>>> {
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
     let key = match query {
@@ -172,6 +174,8 @@ pub fn read_table_maintenance(
         Query::Policy(id) => model::policy_key(generation, id),
         Query::Summary(id) => model::summary_key(generation, id),
         Query::IndexCommits(after, limit) => return index_work::page(&mut selected,*after,*limit).map(|v|Some(Some(v))),
+        Query::NativeIndexSealedAudit(a)=>return native_retirement::audit(&mut selected,route,certificate,a,now),
+        Query::NativeIndexRetirementDiscovery(search)=>return native_drop_discovery::page(&mut selected,route,certificate,search,now,provider).map(|v|v.map(Some)),
         Query::NativeIndexRetirement(lookup) => return native_retirement::read(&mut selected,route,certificate,lookup,now).map(|v|v.map(Some)),
         Query::IndexCommitHolder(intent) => return index_work::holder(&mut selected,route,certificate,intent,now).map(Some),
         Query::Expired(after, limit) => {

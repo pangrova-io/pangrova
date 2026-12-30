@@ -436,6 +436,24 @@ public final class TrustedReleaseEvidence {
             return sourceRoleSignerPublicKey.clone();
         }
 
+        /** Preserve the verified independent retirement proof for replay against Meta's pinned issuer.
+         * A versioned reader or writer is not a retirement authority. */
+        public byte[] nativeIndexRetirementPayload(String configurationSha256) {
+            requireNativeIndexRetirement(configurationSha256); requireRetirementSignature();
+            return acceptance.canonicalPayload();
+        }
+        public byte[] nativeIndexRetirementSignature(String configurationSha256) {
+            requireNativeIndexRetirement(configurationSha256); requireRetirementSignature();
+            return sourceRoleSignature.clone();
+        }
+        public byte[] nativeIndexRetirementSigner(String configurationSha256) {
+            requireNativeIndexRetirement(configurationSha256); requireRetirementSignature();
+            return sourceRoleSignerPublicKey.clone();
+        }
+        private void requireRetirementSignature() {
+            if(sourceRoleSignature.length != 64 || sourceRoleSignerPublicKey.length != 32)
+                throw new IllegalStateException("No independent exact-version retirement release proof");
+        }
         private void requireSourceRoleProof() {
             if ((acceptance.role() != TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK
                     && acceptance.role() != TrustedReleaseRole.META_SOURCE_FRAME_PROVIDER
@@ -621,7 +639,8 @@ public final class TrustedReleaseEvidence {
             if (!equalDigest(digest(observation.acceptanceReport()), acceptance.acceptanceSha256())) {
                 throw new GeneralSecurityException("Independent role acceptance does not match observed evidence");
             }
-            if (acceptance.role() == TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK
+            if (acceptance.role() == TrustedReleaseRole.NATIVE_INDEX_EXACT_RETIREMENT
+                    || acceptance.role() == TrustedReleaseRole.LANCE_BLOB_EXTENT_PACK
                     || acceptance.role() == TrustedReleaseRole.META_SOURCE_FRAME_PROVIDER
                     || acceptance.role() == TrustedReleaseRole.META_CATALOG_CONFIG_PROVIDER) {
                 return new VerifiedRole(acceptance, observed, Optional.empty(), Optional.empty(),

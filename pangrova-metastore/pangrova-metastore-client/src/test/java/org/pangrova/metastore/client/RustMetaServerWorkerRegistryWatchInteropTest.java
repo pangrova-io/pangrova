@@ -502,6 +502,7 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
             }
             // Process suites keep original terminal, lineage, audit and source records after client disconnect.
             if (fleet) sourceRowsLimit += 128 * 16;
+            var scopedRetirement=catalogSeed.filter(LiveProcessAuthority.class::isInstance).map(LiveProcessAuthority.class::cast).flatMap(LiveProcessAuthority::indexRetirement);
             var sourcePolicy = new SourceBootstrapCodec.SourcePolicy(sourceRowsLimit, 1_048_576, 128, 64, 262_144,
                     new SourceBootstrapCodec.FramePolicy(1, frameScope, "private/source-frame",
                             15 | (materialization ? 256 : stream ? 128 : host.filter(LiveQueryHostScenario::semantic).isPresent() ? 16 : 0)
@@ -509,13 +510,14 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                                             || host.filter(LiveQueryHostScenario::taskWindows).isPresent() ? 32 : 0)
                                     | (host.filter(LiveQueryHostScenario::qualityResults).isPresent() ? 64 : 0)),
                     new SourceBootstrapCodec.CatalogConfigPolicy(1, configScope, "private/catalog-config"),
-                    Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(sourcePub),
+                    scopedRetirement.map(LiveRetirementProvision::signerPin).orElseGet(()->Sha256Digests.sha256().digest(sourcePub)), Sha256Digests.sha256().digest(sourcePub),
                     Sha256Digests.sha256().digest(sourcePub), Sha256Digests.sha256().digest(catalogPub),
                     new SourceBootstrapCodec.InitialAuthority(
                             new SourceBootstrapCodec.ManifestRef(1, fill(17),
                                     "private/import/fixture/source.pb", "fixture-v1", 1, summary.hash()),
                             summary.hash(), fill(18), summary.records(), summary.bytes(), 1, summary.maxKeyBytes(),
                             summary.maxValueBytes(), hasHistory ? 128 : 16, 65_536, 1));
+            scopedRetirement.ifPresent(p->p.installOriginalOperator(sourcePolicy,operatorKeys));
             var sourceScope = scopeSpec(sourcePolicyProto(sourcePolicy), fill(21), "archive/source");
             if (datasetOutputs > 0) {
                 // Per-object reservation and acknowledgment, plus one due-time update per batch.

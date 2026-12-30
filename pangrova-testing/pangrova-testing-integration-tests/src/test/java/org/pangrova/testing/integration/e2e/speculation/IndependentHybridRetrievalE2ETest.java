@@ -6,10 +6,8 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.worker.function.NativeFunctionConfig;
-import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.core.sync.RequestBody;
 
-import javax.sql.DataSource;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -30,7 +28,7 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
                 var witness=new ProcessNativeTextWitness(processes)) {
             try {
                 processes.allowCatalog("index_store", "default");
-                processes.configureNativeIndex(storage);
+                processes.configureNativeIndexRetirement(storage);
                 processes.startCoordinatorAndFirstWorker();
                 NativeIndexFixture.createSourceCatalog(processes, storage);
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
@@ -54,11 +52,12 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
                         assertThat(rows.next()).isFalse();
                     }
                     witness.require(selected,true);
-                    var outputs = retainReplacements(processes, storage);
-                    var db = processes.metadataDataSource();
+                    var issuer=processes.stageAuthority();
+                    var cut=issuer.meta().nativeIndex(issuer.coordinator(),SOURCE,"docs_text");
+                    var outputs = retainReplacements(cut, storage);
                     sql.execute("DROP INDEX docs_text ON " + SOURCE);
                     await("original native index publication physically retired").atMost(Duration.ofMinutes(6))
-                            .pollInterval(Duration.ofSeconds(2)).until(() -> sealed(db, outputs));
+                            .pollInterval(Duration.ofSeconds(2)).until(() -> sealed(issuer.meta().sealedText(issuer.coordinator(),cut), outputs));
                     for (var output : outputs) output.verify(storage);
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
@@ -202,9 +201,7 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
     /** Obtain all original outputs, including private build shards, from the original signed
      * DDL and complete Native receipt cohort. The replacement PUT is then independently
      * observed on the versioned source bucket and is not a retirement proof. */
-    private static List<Output> retainReplacements(IndependentLocalProcesses processes,IndependentStageStorage storage)throws Exception {
-        var issuer=processes.stageAuthority();
-        var cut=issuer.meta().nativeIndex(issuer.coordinator(),SOURCE,"docs_text");
+    private static List<Output> retainReplacements(org.pangrova.metastore.client.NativeIndexAcceptance.Cut cut,IndependentStageStorage storage)throws Exception {
         var proof=org.pangrova.server.coordinator.bootstrap.MetaNativeIndexFixture.verify(cut);
         var m=proof.manifest().orElseThrow();var original=cut.original().orElseThrow();
         assertThat(m.tenantId()).isEqualTo(ProcessSecurityAuthority.TENANT);
@@ -233,34 +230,15 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
         return List.copyOf(result);
     }
 
-    private static boolean sealed(DataSource db, List<Output> outputs) throws SQLException {
-        var first = outputs.get(0);
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT o.exact_revision_key,o.exact_revision_version,o.native_index_reclaim_observation,
-                       o.native_index_reclaim_absence_reason,o.native_index_reclaimed_at
-                FROM artifact_build_jobs j JOIN artifact_build_outputs o USING (tenant_id,job_id)
-                WHERE j.tenant_id=? AND j.job_id=? AND j.manifest_sha256=? AND j.native_index_reclaimed_at IS NOT NULL
-                """)) {
-            query.setString(1, first.tenant());
-            query.setString(2, first.job());
-            query.setString(3, first.manifest());
-            try (var rows = query.executeQuery()) {
-                if (!rows.next()) return false;
-                var pending = new ArrayList<>(outputs);
-                do {
-                    var key = rows.getString(1);
-                    var version = rows.getString(2);
-                    assertThat(pending.removeIf(o -> key.equals(o.key()) && version.equals(o.version()))).isTrue();
-                    assertThat(rows.getString(3)).isEqualTo("AFTER_DELETE_REQUEST");
-                    assertThat(rows.getString(4)).isIn("NO_SUCH_KEY", "NO_SUCH_VERSION");
-                    assertThat(rows.getTimestamp(5)).isNotNull();
-                } while (rows.next());
-                assertThat(pending).isEmpty();
-            }
+    private static boolean sealed(java.util.Optional<List<ProcessMetaAuthority.SealedIndexObject>> evidence,List<Output> outputs){
+        if(evidence.isEmpty())return false;
+        var pending=new ArrayList<>(outputs);
+        for(var receipt:evidence.orElseThrow()){
+            assertThat(pending.removeIf(o->o.key().equals(receipt.key())&&o.version().equals(receipt.version()))).isTrue();
+            assertThat(receipt.grade()).isEqualTo("AFTER_DELETE_REQUEST");
+            assertThat(receipt.reason()).isIn("NO_SUCH_KEY","NO_SUCH_VERSION");
+            assertThat(receipt.witnessed()).isAfter(java.time.Instant.EPOCH);
         }
-        LoggerFactory.getLogger(IndependentHybridRetrievalE2ETest.class)
-                .info("Native index retirement job={} manifest={} outputs={}",
-                        first.job(), first.manifest(), outputs.size());
-        return true;
+        assertThat(pending).isEmpty();return true;
     }
 }

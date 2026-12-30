@@ -122,17 +122,28 @@ pub(super) fn create(
 /// A successful DROP can retire an old declaration even when no Native job was
 /// ever issued. Do not invent a cleanup owner for that case.
 pub(super) fn drop_work(selected: &mut Selected<'_, '_>, i: &Intent, directory: &Directory,
-    revision: u64, at: InstantValue) -> Result<Option<Change>, PlanError> {
+    revision: u64, at: InstantValue) -> Result<Vec<Change>, PlanError> {
     let g=selected.generation;
     let key=indexing::drop_work::DropWork::binding_key(g,i).map_err(err)?;
     let binding=selected.table_cell::<SourceCell>(key)?;
     if selected.exhausted{return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));}
-    let Some((issued, source))=binding else{return Ok(None);};
+    let Some((issued, source))=binding else{return Ok(Vec::new());};
     let SourceCell::IndexNativeBinding(b)=source else{return Err(PlanError::Denied);};
-    let work=indexing::drop_work::DropWork::from_drop(i,issued,&b,directory,revision,at)
+    let mut work=indexing::drop_work::DropWork::from_drop(i,issued,&b,directory,revision,at)
         .map_err(|_|PlanError::Denied)?;
     let k=work.key(g).map_err(err)?;
     if selected.source(k.clone())?.is_some(){return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));}
     if selected.exhausted{return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));}
-    Ok(Some(Change::Put(k,SourceCell::IndexNativeDrop(Box::new(work)).encode(revision).map_err(err)?)))
+    let mut out=vec![];
+    if b.declaration.definition.as_ref().is_some_and(|d|d.kind==2) {
+        let data=crate::source::generation::original(selected,&i.target.tenant,&work.job)?
+            .ok_or(PlanError::Denied)?;
+        let sub=meta_protocol::source::generation::Submission::decode(&data).map_err(err)?;
+        if !b.matches(&sub).map_err(err)?{return Err(PlanError::Denied);}
+        let loc=indexing::retire::discovery::Locator::original(&work,&sub).ok_or(PlanError::Denied)?;
+        work.discovery_scope=Some(loc.root);
+        let k=loc.key(g).map_err(err)?;if selected.source(k.clone())?.is_some()||selected.exhausted{return Err(PlanError::Denied);}
+        out.push(Change::Put(k,SourceCell::IndexNativeDropLocator(Box::new(loc)).encode(revision).map_err(err)?));
+    }
+    out.push(Change::Put(k,SourceCell::IndexNativeDrop(Box::new(work)).encode(revision).map_err(err)?));Ok(out)
 }

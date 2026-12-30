@@ -35,13 +35,19 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
 
     private final boolean provisionPaimon;
 
-    private LiveProcessAuthority(boolean provisionPaimon) { this.provisionPaimon = provisionPaimon; }
+    private final Optional<LiveRetirementProvision> indexProvision;
+    private LiveProcessAuthority(boolean provisionPaimon,Optional<LiveRetirementProvision> provision) {
+        this.provisionPaimon=provisionPaimon;this.indexProvision=provision;
+    }
+    Optional<LiveRetirementProvision> indexRetirement(){return indexProvision;}
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 5 && (args.length != 6 || !"paimon-first-read".equals(args[5]))) {
+        boolean paimon=args.length==6&&"paimon-first-read".equals(args[5]);
+        boolean index=args.length==10&&"index-retirement-v17".equals(args[5]);
+        if (args.length != 5 && !paimon&&!index) {
             throw new IllegalArgumentException("Unexpected authority fixture arguments");
         }
-        var authority = new LiveProcessAuthority(args.length == 6);
+        var authority = new LiveProcessAuthority(paimon,index?Optional.of(new LiveRetirementProvision(args[6],args[7],args[8],args[9])):Optional.empty());
         System.setOut(System.err);
         var scenario = new LiveQueryHostScenario<>(args[1], args[2], args[3], args[4],
                 false, true, false, Optional.of(authority), new LiveQueryHostScenario.Fleet<Void>(authority));
@@ -60,6 +66,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
         int concurrent = requests.readInt();
         var tenant = requests.readUTF();
         var user = requests.readUTF();
+        if(indexProvision.filter(v->!v.tenant.equals(tenant)).isPresent())throw new IOException("Retirement tenant differs from original roster");
         var catalogs = names();
         var schemas = names();
         var models = names();
@@ -151,6 +158,31 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                         var cut=NativeIndexAcceptance.observe(client.sourceCatalogAuthority(source), client.indexAuthority(source), client.generationJobs(source),
                                 tenant,user,catalog,schema,table,name,Optional.of(new NativeIndexAcceptance.Expected(incarnation,catalogRevision,uuid,snapshot)));
                         NativeIndexAcceptance.write(replies,cut);
+                    }
+                }
+                case 85 -> {
+                    var p=indexProvision.orElseThrow(()->new IOException("No original retirement bootstrap"));
+                    var name=requests.readUTF();var id=coordinatorIds.get(name);var config=coordinators.get(name);
+                    if(!name.equals(p.coordinator)||id==null||config==null)throw new IOException("Wrong original retirement deployment");
+                    try(var client=new MetaClient(config)){
+                        var limit=Duration.ofSeconds(10);var end=MetaCallDeadline.absoluteAfter(limit);
+                        var member=client.coordinatorMembershipClient(registry,id).readEnrollment(end,MetaCallDeadline.start(end,limit));
+                        if(!member.hasEnrollment()||!member.getEnrollment().hasMemberFence()
+                                ||!member.getEnrollment().getMemberFence().getIdentity().equals(id))throw new IOException("No original authenticated retirement enrollment");
+                        p.issueOriginal(source,member.getEnrollment(),requests,replies);
+                    }
+                }
+                case 86 -> {
+                    var name=requests.readUTF();var id=coordinatorIds.get(name);var config=coordinators.get(name);
+                    if(id==null||config==null)throw new IOException("Missing enrolled original index auditor");
+                    try(var client=new MetaClient(config)){
+                        var limit=java.time.Duration.ofSeconds(10);var end=MetaCallDeadline.absoluteAfter(limit);
+                        var budget=MetaCallDeadline.start(end,limit);
+                        var member=client.coordinatorMembershipClient(registry,id).readEnrollment(end,budget);
+                        if(!member.hasEnrollment()||!member.getEnrollment().hasMemberFence()
+                                ||!member.getEnrollment().getMemberFence().getIdentity().equals(id))
+                            throw new IOException("Unconfirmed original index auditor");
+                        LiveSealedTextIndex.read(client,source,member.getEnrollment(),requests,replies,end,budget);
                     }
                 }
                 case 75 -> {

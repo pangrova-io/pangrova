@@ -13,6 +13,8 @@ pub struct DropWork {
     pub root: [u8; 32],
     pub original: [u8; 32],
     pub job: String,
+    /// Present only when this original DROP atomically installed the output-root discovery locator.
+    pub discovery_scope: Option<[u8;32]>,
 }
 impl DropWork {
     pub fn binding_key(g: u64, drop: &Intent) -> Result<Vec<u8>, CodecError> {
@@ -39,6 +41,7 @@ impl DropWork {
             root: binding.root,
             original: binding.digest,
             job: binding.job.clone(),
+            discovery_scope:None,
         };
         row.append(&mut Vec::new())?;
         if !row.matches(binding, directory) {
@@ -103,7 +106,9 @@ impl DropWork {
         p.extend(self.root);
         require_hash(&self.original)?;
         p.extend(self.original);
-        field(p, &self.job, 1024)
+        field(p, &self.job, 1024)?;
+        if let Some(root)=self.discovery_scope {require_hash(&root)?;p.push(0x52);p.extend(root);}
+        Ok(())
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let x = Self {
@@ -114,6 +119,7 @@ impl DropWork {
             root: hash(r)?,
             original: hash(r)?,
             job: text(r, 1024)?,
+            discovery_scope:match r.u8(){Err(CodecError::Truncated)=>None,Ok(0x52)=>Some(hash(r)?),_=>return Err(CodecError::Kind)},
         };
         x.append(&mut Vec::new())?;
         Ok(x)

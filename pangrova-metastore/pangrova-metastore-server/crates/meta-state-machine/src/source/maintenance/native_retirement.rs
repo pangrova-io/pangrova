@@ -11,6 +11,15 @@ use meta_protocol::source::{
         native::bm25::Graph,
     },
 };
+pub(in crate::source) struct Candidate {
+    pub coords: indexing::retire::Coordinates,
+    pub total: u16,
+    pub rank: u16,
+    pub until: InstantValue,
+    pub objects: Vec<(u32, [u8; 32])>,
+    pub original: gen::Submission,
+    report: Vec<u8>,
+}
 pub(super) fn read(
     s: &mut Selected<'_, '_>,
     route: &MetaScopeRoute,
@@ -18,22 +27,115 @@ pub(super) fn read(
     q: &Lookup,
     now: InstantValue,
 ) -> io::Result<Option<Vec<u8>>> {
-    let g = s.generation;
+    let Some(value) = candidate(s, route, cert, q, now)? else {
+        return Ok(None);
+    };
+    let raw = value.wire(s, false)?;
+    Ok((!s.exhausted).then_some(raw))
+}
+impl Candidate {
+    fn wire(&self, s: &mut Selected<'_, '_>, audit: bool) -> io::Result<Vec<u8>> {
+        use indexing::retire::{Cell, Grade, Position, Progress, Reason};
+        let c = &self.coords;
+        let mut out = vec![if audit { 4 } else { 2 }];
+        for n in [c.issued, c.published, c.drop] {
+            out.extend(n.to_be_bytes());
+        }
+        out.extend(c.original);
+        out.extend(c.manifest);
+        out.extend(c.transcript);
+        out.extend(self.total.to_be_bytes());
+        out.extend(self.rank.to_be_bytes());
+        out.extend(u32::try_from(self.report.len()).map_err(err)?.to_be_bytes());
+        out.extend(&self.report);
+        let job = self.original.job.as_bytes();
+        if job.is_empty() || job.len() > 1024 {
+            return Err(err("invalid original retirement job"));
+        }
+        out.extend((job.len() as u16).to_be_bytes());
+        out.extend(job);
+        let g = s.generation;
+        let progress = match s.source(Cell::slot_key(g, c, None).map_err(err)?)? {
+            Some(SourceCell::IndexNativeRetirement(d)) => match d.row {
+                Cell::Progress(p) if p.coordinates == *c && p.total == self.total => p,
+                _ => return Err(err("foreign physical retirement progress")),
+            },
+            None => Progress::initial(c.clone(), self.total).map_err(err)?,
+            _ => return Err(err("invalid physical retirement cursor")),
+        };
+        out.extend(progress.next.rank.to_be_bytes());
+        out.push(progress.next.object);
+        out.extend(progress.last.to_be_bytes());
+        out.push(u8::from(progress.seal.is_some()));
+        out.push(self.objects.len() as u8);
+        for (ordinal, object) in &self.objects {
+            let pos = Position {
+                rank: self.rank,
+                object: u8::try_from(*ordinal).map_err(err)?,
+            };
+            out.push(pos.object);
+            out.extend(object);
+            match s.source(Cell::slot_key(g, c, Some(&pos)).map_err(err)?)? {
+                None => out.push(0),
+                Some(SourceCell::IndexNativeRetirement(d)) => {
+                    let (r, w) = match &d.row {
+                        Cell::Reserved(r) => (r, None),
+                        Cell::Recorded(v) => (&v.reservation, Some(v)),
+                        _ => return Err(err("invalid physical retirement slot")),
+                    };
+                    if r.coordinates != *c
+                        || r.at != pos
+                        || r.total != self.total
+                        || usize::from(r.width) != self.objects.len()
+                        || r.object_sha256 != *object
+                    {
+                        return Err(err("foreign original retirement receipt"));
+                    }
+                    out.push(if w.is_some() { 2 } else { 1 });
+                    out.extend(r.started.to_be_bytes());
+                    out.extend(r.authority);
+                    if let Some(v) = w {
+                        out.extend(v.witnessed.to_be_bytes());
+                        out.push(match v.grade {
+                            Grade::AfterDelete => 1,
+                            Grade::AlreadyAbsent => 2,
+                        });
+                        out.push(match v.reason {
+                            Reason::NoSuchKey => 1,
+                            Reason::NoSuchVersion => 2,
+                        });
+                        if audit {out.extend(v.at.epoch_second.to_be_bytes());out.extend(v.at.nano.to_be_bytes());}
+                    }
+                }
+                _ => return Err(err("invalid original retirement holder")),
+            }
+        }
+        Ok(out)
+    }
+}
+pub(in crate::source) fn candidate(
+    s: &mut Selected<'_, '_>,
+    route: &MetaScopeRoute,
+    cert: [u8; 32],
+    q: &Lookup,
+    now: InstantValue,
+) -> io::Result<Option<Candidate>> {
     let o = &q.owner;
-    if o.certificate != cert
-        || s.coordinator_owner_purpose(
-            cert,
-            o.enrollment,
-            &o.coordinator,
-            &o.incarnation,
-            route,
-            now,
-            CoordinatorPurpose::NewQuery,
-        )?
-        .is_none()
-    {
+    if o.certificate != cert {
         return Ok(None);
     }
+    let Some(actor_until) = s.coordinator_owner_purpose(
+        cert,
+        o.enrollment,
+        &o.coordinator,
+        &o.incarnation,
+        route,
+        now,
+        CoordinatorPurpose::NewQuery,
+    )?
+    else {
+        return Ok(None);
+    };
     let purpose = LeadershipPurpose::TableMaintenance {
         table_id: q.table,
         attempt_id: q.attempt,
@@ -47,13 +149,36 @@ pub(super) fn read(
     {
         return Ok(None);
     }
+    original(s,Known{tenant:q.tenant.clone(),principal:q.principal.clone(),id:q.id.clone(),table:q.table,dropped:Some(q.dropped),
+        original:q.original,manifest:q.manifest,rank:q.rank},now,term.valid_through.min(actor_until))
+}
+struct Known {tenant:String,principal:String,id:indexing::build::Id,table:[u8;16],dropped:Option<u64>,original:[u8;32],manifest:[u8;32],rank:u16}
+pub(super) fn audit(s:&mut Selected<'_,'_>,route:&MetaScopeRoute,cert:[u8;32],q:&indexing::retire::discovery::Audit,now:InstantValue)
+    ->io::Result<Option<Option<Vec<u8>>>>{
+    if q.cert!=cert||s.acl(AclIdentity::AuthorizationRevision)?!=Some(AclCell::AuthorizationRevision(q.acl)){return Ok(None);}
+    let Some(until)=s.coordinator_owner_purpose(cert,q.enrollment,&q.coordinator,&q.incarnation,route,now,CoordinatorPurpose::ExistingExecutionRead)?
+        else{return Ok(None);};
+    let Some(c)=original(s,Known{tenant:q.tenant.clone(),principal:q.principal.clone(),id:q.id.clone(),table:q.table,dropped:None,
+        original:q.original,manifest:q.manifest,rank:q.rank},now,until)? else{return Ok(None);};
+    let k=indexing::retire::Cell::slot_key(s.generation,&c.coords,None).map_err(err)?;
+    match s.source(k)? {
+        None if !s.exhausted=>return Ok(Some(None)),
+        Some(SourceCell::IndexNativeRetirement(v))=>match &v.row {
+            indexing::retire::Cell::Progress(p) if p.coordinates==c.coords&&p.total==c.total=>{
+                if p.seal.is_none(){return Ok(Some(None));}},
+            _=>return Err(err("invalid sealed original Native retirement"))},_=>return Ok(None)
+    }
+    let raw=c.wire(s,true)?;Ok((!s.exhausted).then_some(Some(raw)))
+}
+fn original(s:&mut Selected<'_,'_>,q:Known,now:InstantValue,until:InstantValue)->io::Result<Option<Candidate>>{
+    let g=s.generation;
     let Some((cut, SourceCell::IndexNativeDrop(work))) =
         s.table_cell::<SourceCell>(DropWork::key_for(g, &q.tenant, &q.id).map_err(err)?)?
     else {
         return Ok(None);
     };
     let d = &work.drop;
-    if cut != q.dropped
+    if q.dropped.is_some_and(|v|cut!=v)
         || work.dropped != cut
         || work.original != q.original
         || d.principal != q.principal
@@ -153,7 +278,6 @@ pub(super) fn read(
         || q.rank != lease.position
         || rank_cut >= published
         || lease_cut > rank_cut
-        || graph.outputs(&sub, q.rank, &e).is_none()
         || s.exhausted
     {
         return Ok(None);
@@ -164,18 +288,35 @@ pub(super) fn read(
     if *completed > p.at {
         return Ok(None);
     }
-    // encode the immutable original Worker report. No object key or version was supplied by the caller.
-    let mut out = vec![1];
-    for n in [work.issued, published, cut] {
-        out.extend(n.to_be_bytes());
+    let Some(all) = graph.outputs(&sub, q.rank, &e) else {
+        return Ok(None);
+    };
+    let mut objects = all
+        .into_iter()
+        .map(|o| (o.ordinal, indexing::native::bm25::object_commitment(&o)))
+        .collect::<Vec<_>>();
+    objects.sort_by_key(|o| o.0);
+    if objects.iter().enumerate().any(|(n, o)| n as u32 != o.0) {
+        return Ok(None);
     }
-    out.extend(b.digest);
-    out.extend(p.manifest);
-    out.extend(p.reports);
-    out.extend((graph.pages.len() as u16).to_be_bytes());
-    out.extend(q.rank.to_be_bytes());
-    let len = u32::try_from(report.len()).map_err(err)?;
-    out.extend(len.to_be_bytes());
-    out.extend(report);
-    Ok(Some(out))
+    let total = graph.pages.len() as u16;
+    let coords = indexing::retire::Coordinates {
+        tenant: q.tenant.clone(),
+        id: q.id.clone(),
+        drop: cut,
+        issued,
+        published,
+        original: b.digest,
+        manifest: p.manifest,
+        transcript: p.reports,
+    };
+    Ok(Some(Candidate {
+        coords,
+        total,
+        rank: q.rank,
+        until,
+        objects,
+        original: sub,
+        report: report.clone(),
+    }))
 }

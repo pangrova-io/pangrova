@@ -81,6 +81,39 @@ public final class TableMaintenanceClient {
                 .map(value -> IndexCommitWork.holder(value,work,index));
     }
 
+    /** Select one actual Native report under its known DROP, current lease and ACL. No provider write authority. */
+    public Optional<NativeIndexRetirement.Rank> nativeIndexRetirement(
+            org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment holder, NativeIndexRetirement.Selection selection,
+            Instant deadline, MetaCallDeadline workflow) {
+        if (!holder.getCertificateSha256().equals(certificate)) throw invalid("Foreign index retirement holder");
+        var raw = selection.encode(holder);
+        return read(ReadTableMaintenanceRequest.newBuilder().setNativeIndexRetirement(raw),deadline,workflow)
+                .map(body -> NativeIndexRetirement.rank(selection,body));
+    }
+
+    /** An enrolled tenant-specific role can locate one original DROP. This grants neither a table lease nor provider access. */
+    public NativeRetirementDiscovery.Page nativeRetirementWork(org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment holder,
+            NativeIndexRetirementDelegate actor,Optional<NativeRetirementDiscovery.Cursor> after,Instant deadline,MetaCallDeadline workflow){
+        if(!holder.getCertificateSha256().equals(certificate))throw invalid("Foreign retirement discovery holder");
+        actor.require(route,holder,actor.tenant(),deadline);
+        var raw=NativeRetirementDiscovery.search(actor,after);
+        return NativeRetirementDiscovery.page(after,read(ReadTableMaintenanceRequest.newBuilder().setNativeIndexRetirement(raw),deadline,workflow)
+                .orElseThrow(()->invalid("No authenticated retirement discovery result")));
+    }
+    public Optional<NativeIndexRetirement.Rank> sealedNativeRetirement(org.pangrova.protocol.meta.v1.CurrentCoordinatorEnrollment holder,
+            IndexAuthorityClient.Scope scope,UUID table,UUID index,int generation,String original,String manifest,int rank,Instant end,MetaCallDeadline workflow){
+        if(!holder.hasIdentity()||!holder.getCertificateSha256().equals(certificate)||holder.getEnrollmentRevision()<=0||generation<0||rank<0||rank>=4096)
+            throw invalid("Invalid sealed Native audit subject");
+        var q=encode(out->{out.writeByte(3);SourceCatalogIntentCodec.text(out,scope.tenant(),256);SourceCatalogIntentCodec.text(out,scope.principal(),1024);
+            out.writeLong(scope.authorizationRevision());id(index).writeTo(out);out.writeInt(generation);id(table).writeTo(out);
+            out.write(SourceCatalogIntentCodec.digestBytes(original));out.write(SourceCatalogIntentCodec.digestBytes(manifest));out.writeShort(rank);
+            SourceCatalogIntentCodec.text(out,holder.getIdentity().getCoordinatorId(),512);SourceCatalogIntentCodec.text(out,holder.getIdentity().getIncarnation(),256);
+            certificate.writeTo(out);out.writeLong(holder.getEnrollmentRevision());});
+        return read(ReadTableMaintenanceRequest.newBuilder().setNativeIndexRetirement(ByteString.copyFrom(q)),end,workflow).map(value->{
+            var result=NativeIndexRetirement.rank(scope.tenant(),index,generation,rank,original,manifest,0,value);
+            if(!result.sealed()||result.slots().stream().anyMatch(s->s.witnessed()==0||s.recordedAt().isEmpty()))
+                throw invalid("Native index has no complete sealed receipt");return result;});
+    }
     private static ByteString id(UUID id) {
         if (NIL.equals(id)) throw new IllegalArgumentException("Invalid maintenance identity");
         return ByteString.copyFrom(java.nio.ByteBuffer.allocate(16)
@@ -104,6 +137,11 @@ public final class TableMaintenanceClient {
                 page.getApplied(), page.getObservedAt(), deadline);
         workflow.limit(ReadObservationChecks.requireExpiry(
                 observed, page.getObservationExpiresAt(), deadline, "Expired maintenance observation"));
+        if (request.hasNativeIndexRetirement()) {
+            if (page.hasOriginal()) throw invalid("Unexpected generic maintenance evidence");
+            return page.hasNativeIndexRetirement() ? Optional.of(page.getNativeIndexRetirement()) : Optional.empty();
+        }
+        if (page.hasNativeIndexRetirement()) throw invalid("Unexpected Native index retirement evidence");
         return page.hasOriginal() ? Optional.of(page.getOriginal()) : Optional.empty();
     }
 

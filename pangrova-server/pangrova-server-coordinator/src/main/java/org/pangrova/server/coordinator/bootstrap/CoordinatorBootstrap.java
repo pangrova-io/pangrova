@@ -134,6 +134,7 @@ public final class CoordinatorBootstrap {
     private QueryBootstrap query;
     private CoordinatorRetainedStageFileDeployment retainedStageFileRead;
     private CoordinatorNativeIndexRetirementDeployment nativeIndexRetirement;
+    private MetaNativeIndexRetirementReconcile metaNativeRetirement;
     private CoordinatorNativeIndexOutputDeployment nativeIndexOutput;
     private volatile CoordinatorGeneratedAnnModelDeployment generatedAnnModel;
     private CoordinatorBlobExtentDeployment blobExtent;
@@ -523,6 +524,9 @@ public final class CoordinatorBootstrap {
         if (config.indexingEnabled() && config.role().isMaintenance()) {
             moduleBootstrap.startMetaScalar(config, metadataBootstrap.catalogRegistry(), metaCatalogProjection,
                     observability.metricsProvider());
+            if(nativeIndexRetirement!=null&&nativeIndexRetirement.metaDelegate().isPresent()){
+                metaNativeRetirement=new MetaNativeIndexRetirementReconcile(this::metaRuntime,moduleBootstrap::tableMaintenanceLease,nativeIndexRetirement,secretResolver);
+            }
         }
         generation().ifPresent(generation -> {
             generation.indexes().ifPresent(stores -> startRoleIndexing(generation, stores));
@@ -824,6 +828,7 @@ public final class CoordinatorBootstrap {
     }
 
     private void closeOwnedResources() {
+        if(metaNativeRetirement!=null)lifecycle.step("exact-native-index-retirement-drain",metaNativeRetirement::close);
         CoordinatorShutdownSequence.closeOwnedResources(lifecycle, new CoordinatorShutdownSequence.ShutdownOwners(
                 query, ha, maintenanceLeadership, branchTtlCleanupTask,
                 http, moduleBootstrap,
@@ -927,11 +932,7 @@ public final class CoordinatorBootstrap {
                     this::measureGeneratedAnnModel, java.util.Optional.ofNullable(snapshotGeneratedValuesRead())
                             .map(CoordinatorGeneratedValuesReadDeployment::enrollment));
         }
-        if (nativeIndexRetirement != null) {
-            indexing.installNativeIndexRetirement(nativeIndexRetirement.proof(), nativeIndexRetirement.geometry(),
-                    nativeIndexRetirement.credentialRef(),
-                    reference -> nativeIndexRetirement.resolveCredential(reference, secretResolver));
-        }
+
     }
 
     private void bindExecutionAuthority() {

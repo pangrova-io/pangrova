@@ -199,7 +199,7 @@ impl Transition<'_> {
         let retirement = if i.definition.is_none() && next.rows.iter().any(|row|
             row.identity==i.outcome() && matches!(row.definition.kind,2|11)) {
             native::drop_work(selected,i,&next,revision,cmd.observed_at)?
-        }else{None};
+        }else{Vec::new()};
         let value = SourceCell::Index(Box::new(next))
             .encode(revision)
             .map_err(|_| PlanError::Rejected(SourceAuthorityRejection::Capacity))?;

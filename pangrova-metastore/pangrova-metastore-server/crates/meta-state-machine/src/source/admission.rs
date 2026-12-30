@@ -553,12 +553,17 @@ pub fn qualify_source_transport(
             auth
         }
         SourceIntent::IndexBuild(i) => {
+            if let meta_protocol::source::indexing::build::Action::Retire(v)=&i.action {
+                let Some((auth,_,_))=apply::index_retirement::authorize(&mut selected,target,i,v,now,provider)? else{no!()};
+                auth
+            }else{
             if !apply::index_build::require_reference_writer(&mut selected,i,target,now,provider)? {no!()}
             let Some((auth, _)) = apply::index_build::authorize(&mut selected, i, target, now)?
             else {
                 no!()
             };
             auth
+            }
         }
         SourceIntent::Generation(i) => {
             let Some(auth) = apply::generation::authorize(&mut selected, i, target, now, provider)?
