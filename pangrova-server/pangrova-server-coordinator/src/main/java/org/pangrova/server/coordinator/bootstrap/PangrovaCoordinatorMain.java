@@ -67,6 +67,13 @@ public final class PangrovaCoordinatorMain {
                 TrustedExternalTableMetadataRelease.load(args, coordinator), exactStage);
     }
 
+    static java.util.Optional<IcebergOriginalSdkWriteDeployment> readIcebergWriter(String[] args, Path coordinatorArtifact)
+            throws java.io.IOException, java.security.GeneralSecurityException {
+        return VerifiedSdkWriteDeployment.coordinator(OriginalSdkWriter.ICEBERG_112, args, coordinatorArtifact)
+                .map(role -> new IcebergOriginalSdkWriteDeployment(role.qualification()::supports,
+                        1024L * 1024 * 1024, role.drafts()));
+    }
+
     /** Starts the coordinator from its command-line configuration. */
     public static void main(String[] args) {
         launch(args, started -> { });
@@ -84,10 +91,7 @@ public final class PangrovaCoordinatorMain {
             var paimon = VerifiedSdkWriteDeployment.coordinator(
                     OriginalSdkWriter.PAIMON_211, args, coordinatorArtifact)
                     .map(role -> new PaimonOriginalSdkWriteDeployment(role.qualification()::supports, role.drafts()));
-            var iceberg = VerifiedSdkWriteDeployment.coordinator(
-                    OriginalSdkWriter.ICEBERG_112, args, coordinatorArtifact)
-                    .map(role -> new IcebergOriginalSdkWriteDeployment(
-                            role.qualification()::supports, 1024L * 1024 * 1024, role.drafts()));
+            var iceberg = readIcebergWriter(args, coordinatorArtifact);
             CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config, paimon, iceberg, release);
             var localWitness = CoordinatorGeneratedInputWitnessDeployment.load(args, coordinatorArtifact);
             var versionedWitness = CoordinatorGeneratedInputWitnessVersionedDeployment.load(args, coordinatorArtifact);
@@ -304,7 +308,7 @@ public final class PangrovaCoordinatorMain {
     }
 
     /** Every server process must use an explicit MetaServer identity. */
-    private static void configureMetaDeployment(PangrovaConfiguration configuration, CoordinatorBootstrap bootstrap) {
+    static void configureMetaDeployment(PangrovaConfiguration configuration, CoordinatorBootstrap bootstrap) {
         var selected = MetaDeploymentSettings.selectCoordinator(configuration).orElseThrow(
                 () -> new IllegalArgumentException("Coordinator requires meta.client.host"));
         if (selected.qualityResultProvider().isPresent()

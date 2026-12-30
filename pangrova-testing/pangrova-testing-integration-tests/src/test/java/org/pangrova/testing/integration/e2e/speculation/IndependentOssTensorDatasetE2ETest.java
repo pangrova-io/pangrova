@@ -64,7 +64,10 @@ class IndependentOssTensorDatasetE2ETest extends ContainerTestBase {
             processes.enableOrdinaryWriteReceipts();
             try {
                 processes.startCoordinatorAndFirstWorker();
-                if (paimon) processes.createSourceCatalog();
+                if (paimon) {
+                    declareCatalog(processes, "spec_catalog", false, "oss://fixture-bucket/tensor-target", wire.endpoint());
+                    IndependentManagedIcebergOssE2ETest.requireEmptyNamespace(processes, "spec_catalog", "default");
+                }
                 declareCatalog(processes, catalog, paimon, warehouse, wire.endpoint());
                 var key = new SourceTableKey(ProcessSecurityAuthority.TENANT,
                         new SchemaTableName(paimon ? "db" : "default", paimon ? "docs" : "reference_source"));
@@ -175,7 +178,8 @@ class IndependentOssTensorDatasetE2ETest extends ContainerTestBase {
                 + "'warehouse'='" + warehouse + "','native.storage.oss.endpoint'='" + endpoint + "',"
                 + "'native.storage.oss.region'='cn-hangzhou','native.storage.oss.path-style-access'='true',"
                 + "'native.storage.oss.tls-enabled'='true','native.storage.oss.sse-type'='AES256',"
-                + "'native.storage.oss.access-key'='fixture','native.storage.oss.secret-key'='fixture')", FLIGHT);
+                + "'native.storage.oss.access-key'='${ENV:PANGROVA_TEST_ORDINARY_OSS_ACCESS}',"
+                + "'native.storage.oss.secret-key'='${ENV:PANGROVA_TEST_ORDINARY_OSS_SECRET}')", FLIGHT);
     }
 
     private static void publishAndVerify(IndependentLocalProcesses processes, String source, String format,

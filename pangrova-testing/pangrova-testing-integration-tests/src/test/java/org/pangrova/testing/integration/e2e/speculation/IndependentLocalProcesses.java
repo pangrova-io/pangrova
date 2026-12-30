@@ -84,6 +84,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private OwnedProcess coordinator;
     private URI lineageCollector;
     private IndependentStageStorage stageStorage;
+    private boolean typedOssWriter;
+    private List<String> datasetSourceCoordinatorArguments = List.of();
+    private List<String> datasetSourceWorkerArguments = List.of();
     private boolean retainedExternalMediaQualification;
     private ProcessRemoteShuffle remoteShuffle;
     private boolean pairedShuffleServices;
@@ -622,6 +625,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
         originalOssBlobTrustCa = ca.toRealPath();
     }
 
+    void configureTypedOssWriter(GeneratedValuesOssObjects target) throws IOException {
+        configureTypedOssTargetTrust(target.ca());
+        typedOssWriter = true;
+    }
+
     /** Test-only native OSS trust, retaining the ordinary worker launcher rather than artifact qualification. */
     Path enableOriginalOssBlobQualification(Path ca) throws IOException {
         if (coordinator != null || ossQualificationCa != null || originalOssBlobTrustCa != null) {
@@ -791,6 +799,38 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startWorker(workerId(1));
         startWorker(workerId(2));
         coordinatorReleaseArguments = args;
+        enrollOrdinaryWorkers();
+    }
+
+    /** Authorize only original SDK writes for the observed catalog, without installing COMPACT roles or changing cohort size. */
+    void enrollManagedDatasetSource(IndependentStageStorage storage, String catalog) throws Exception {
+        if (stageStorage != storage || ordinaryReceiptPort <= 0 || originalSdkWrites
+                || !datasetSourceCoordinatorArguments.isEmpty() || workers.isEmpty()) {
+            throw new IllegalStateException("Expected one running, unenrolled managed source with owned storage");
+        }
+        var directory = Files.createDirectory(workspace.resolve("dataset-source-original-write"));
+        var report = ManagedDatasetCatalogFixture.emptySource(this, storage, catalog, directory);
+        var cohort = org.pangrova.protocol.catalog.OriginalSdkWriteQualification.cohort(
+                catalogBinding(catalog), ProcessSecurityAuthority.TENANT);
+        var inventory = CapabilityInventoryCodec.decode(acceptedWorkers.get(workerId(1)).request().capabilityInventory());
+        var args = LocalReleaseEvidence.ICEBERG_WRITE.signedArguments(directory, artifacts,
+                LocalRuntimeArtifacts.fixtureReleaseSourceCommit(), cohort,
+                Map.of(TrustedReleaseRole.ICEBERG_ORIGINAL_SDK_WRITE, report), inventory.toByteArray());
+        var coordinatorArgs = new ArrayList<>(args);
+        coordinatorArgs.addAll(List.of("--iceberg-write-drafts", Files.createDirectory(directory.resolve("coordinator-drafts")).toString()));
+        datasetSourceCoordinatorArguments = List.copyOf(coordinatorArgs);
+        var workerArgs = new ArrayList<>(args);
+        workerArgs.addAll(List.of("--iceberg-write-coordinator-artifact", artifacts.roleArtifact("coordinator").toString()));
+        datasetSourceWorkerArguments = List.copyOf(workerArgs);
+        var ids = List.copyOf(workers.keySet());
+        stopWorkers();
+        originalSdkWrites = true;
+        for (String id : ids) {
+            startWorker(id);
+            if (!inventory.equals(CapabilityInventoryCodec.decode(acceptedWorkers.get(id).request().capabilityInventory()))) {
+                throw new IllegalStateException("Original Dataset source Worker inventory changed: " + id);
+            }
+        }
         enrollOrdinaryWorkers();
     }
 
@@ -1311,6 +1351,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
             throw new IllegalStateException("Configure Stage storage before starting Coordinator");
         }
         Objects.requireNonNull(storage, "storage").trustCoordinator(tls.root());
+        if (typedOssWriter || ossQualificationCa != null) {
+            storage.trustGeneratedFixture(typedOssWriter ? originalOssBlobTrustCa : ossQualificationCa);
+        }
         reports.enableWorkerTls(org.pangrova.testing.testkit.security.TestHttpsEndpoint.serverContext(
                 tls.root(), coordinatorIdentity));
         stageStorage = storage;
@@ -3195,6 +3238,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED",
                 "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", classpath, mainClass, "--config", config.toString()));
+        if ("coordinator".equals(name)) command.addAll(datasetSourceCoordinatorArguments);
+        if (name.startsWith(nodeName + "-worker-") && !datasetSourceWorkerArguments.isEmpty()) {
+            command.addAll(datasetSourceWorkerArguments);
+            command.addAll(List.of("--iceberg-write-drafts", Files.createDirectories(
+                    workspace.resolve("dataset-source-original-write").resolve(name + "-drafts")).toString()));
+        }
         if ("coordinator".equals(name)) command.addAll(coordinatorReleaseArguments);
         if (name.startsWith(nodeName + "-worker-")) command.addAll(workerReleaseArguments);
         if (name.equals(workerId(2))) command.addAll(extentOssReadWorkerArguments);

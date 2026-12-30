@@ -202,8 +202,21 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     @Internal
     public static WorkerCatalogRuntime discoverTrainingArtifactQualification(String coordinatorUrl,
             String internalAuthSecret, ClassLoader classLoader, Optional<Path> pluginDirectory) {
+        return discoverTrainingArtifactQualification(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory,
+                Optional.empty());
+    }
+
+    /** Separate source authority from the private output observer; never infer writer rights from that observer. */
+    @Internal
+    public static WorkerCatalogRuntime discoverTrainingArtifactQualification(String coordinatorUrl,
+            String internalAuthSecret, ClassLoader classLoader, Optional<Path> pluginDirectory,
+            Optional<OriginalIcebergRole> originalIceberg) {
+        if (originalIceberg.isPresent() && pluginDirectory.isEmpty()) {
+            throw new IllegalArgumentException("Verified Iceberg writer requires its original SDK plugin");
+        }
         return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory,
-                plugins -> Optional.empty(), true, false);
+                plugins -> Optional.empty(), true, originalIceberg.isPresent(), Optional.empty(),
+                originalIceberg.map(role -> new ConfiguredIcebergRole(classLoader, role)));
     }
 
     /** Installed from the existing verified Dataset release before any task can be admitted. */

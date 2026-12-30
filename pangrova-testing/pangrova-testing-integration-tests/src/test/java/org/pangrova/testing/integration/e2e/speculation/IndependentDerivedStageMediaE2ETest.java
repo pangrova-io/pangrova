@@ -384,11 +384,11 @@ class IndependentDerivedStageMediaE2ETest extends ContainerTestBase {
                 if (remote) {
                     if (oss == null) processes.configureGeneratedValuesS3(storage);
                     else processes.configureGeneratedValuesOss(storage, oss);
-                    IndependentAiProcessesE2ETest.startGeneratedTablesWithConfiguredArtifactRoot(processes, provider);
+                    IndependentAiProcessesE2ETest.startGeneratedTablesWithConfiguredArtifactRoot(processes, provider, storage);
                     if (oss == null) processes.enrollGeneratedValuesS3(storage);
                     else processes.enrollGeneratedValuesOss(oss);
                 } else {
-                    IndependentAiProcessesE2ETest.startGeneratedTables(processes, provider);
+                    IndependentAiProcessesE2ETest.startGeneratedTables(processes, provider, storage);
                 }
                 String rawTable = "spec_catalog.default.model_input";
                 processes.command("CREATE TABLE " + rawTable + " (id BIGINT)", FLIGHT);

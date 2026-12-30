@@ -28,12 +28,14 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
 
     @Test
     void bothNativeWorkersInvokeTheRealModelBeforeAndAfterWorkerRestart() throws Exception {
-        try (var provider = new SharedAiProvider()) {
+        try (var provider = new SharedAiProvider(); var storage = IndependentStageStorage.retainedMedia()) {
             var deployment = provider.prepare();
             try (var processes = new IndependentLocalProcesses(deployment)) {
                 try {
+                    processes.configureStageStorage(storage);
+                    processes.enableOrdinaryWriteReceipts();
                     processes.startCoordinatorAndFirstWorker();
-                    processes.createSourceCatalog();
+                    declareManagedModelSource(processes, storage);
                     String table = "spec_catalog.default.ai_process_"
                             + UUID.randomUUID().toString().replace("-", "");
                     processes.command("CREATE TABLE " + table + " (id BIGINT, prompt VARCHAR)",
@@ -53,6 +55,7 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
                             SharedAiProvider.LOGICAL_MODEL, "USAGE_MODEL", false));
                     verifySingleWorkerModelCalls(processes, provider, table, "local-worker-1");
                     processes.startSecondWorker();
+                    processes.enrollOrdinaryWorkers();
                     assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
                             processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
                     verifyArithmetic(processes, table);
@@ -81,16 +84,17 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
 
     @Test
     void generatedBatchesAreReusedAcrossSnapshotsOnIndependentWorkers() throws Exception {
-        try (var provider = new SharedAiProvider();
+        try (var provider = new SharedAiProvider(); var storage = IndependentStageStorage.retainedMedia();
                 var processes = IndependentLocalProcesses.indexed(provider.prepare())) {
             try {
-                startGeneratedTables(processes, provider);
+                startGeneratedTables(processes, provider, storage);
                 String table = createGeneratedTable(processes);
                 String qualified = "spec_catalog.default." + table;
                 long before = provider.requestCount("/v1/embeddings");
                 var first = appendAndAwaitPublication(processes, table, 1);
                 assertThat(first.workerIncarnations()).hasSize(1);
                 processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
                 long firstPid = processes.pid("local-worker-1");
                 assertThat(Set.of(firstPid, processes.pid("local-worker-2"), processes.coordinatorPid(),
                         ProcessHandle.current().pid())).hasSize(4);
@@ -120,17 +124,29 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
         }
     }
 
-    static void startGeneratedTables(IndependentLocalProcesses processes, SharedAiProvider provider)
+    static void startGeneratedTables(IndependentLocalProcesses processes, SharedAiProvider provider, IndependentStageStorage storage)
             throws Exception {
+        processes.configureStageStorage(storage);
+        processes.enableOrdinaryWriteReceipts();
         processes.configureLocalMaterializedArtifactRoot();
-        startGeneratedTablesWithConfiguredArtifactRoot(processes, provider);
+        startGeneratedTablesWithConfiguredArtifactRoot(processes, provider, storage);
     }
 
     static void startGeneratedTablesWithConfiguredArtifactRoot(
-            IndependentLocalProcesses processes, SharedAiProvider provider) throws Exception {
+            IndependentLocalProcesses processes, SharedAiProvider provider, IndependentStageStorage storage) throws Exception {
+        startGeneratedModel(processes, provider);
+        declareManagedModelSource(processes, storage);
+    }
+
+    private static void declareManagedModelSource(IndependentLocalProcesses processes, IndependentStageStorage storage)
+            throws Exception {
+        ManagedDatasetCatalogFixture.declare(processes, storage, "spec_catalog", storage.sourceBucket(), "warehouse");
+        processes.enrollManagedDatasetSource(storage, "spec_catalog");
+    }
+
+    static void startGeneratedModel(IndependentLocalProcesses processes, SharedAiProvider provider) throws Exception {
         processes.allowModel(SharedAiProvider.EMBEDDING_LOGICAL_MODEL);
         processes.startCoordinatorAndFirstWorker();
-        processes.createSourceCatalog();
         var created = processes.query("CREATE EMBEDDING MODEL \"" + SharedAiProvider.EMBEDDING_LOGICAL_MODEL
                 + "\" (provider = 'openai-compatible', endpoint = '" + provider.endpoint("/v1/embeddings")
                 + "', dimension = " + SharedAiProvider.EMBEDDING_DIMENSION + ", authentication = 'none', "
@@ -153,12 +169,12 @@ class IndependentAiProcessesE2ETest extends ContainerTestBase {
 
     @Test
     void tenantCeilingEvictsColdGeneratedValuesWhileWorkerHasFreeSpace() throws Exception {
-        try (var provider = new SharedAiProvider();
+        try (var provider = new SharedAiProvider(); var storage = IndependentStageStorage.retainedMedia();
                 var processes = IndependentLocalProcesses.indexed(provider.prepare())) {
             try {
                 long ceiling = 2048;
                 processes.limitTenantArtifactBytes(ceiling);
-                startGeneratedTables(processes, provider);
+                startGeneratedTables(processes, provider, storage);
                 var first = createGeneratedTable(processes);
                 var second = createGeneratedTable(processes);
                 var firstReceipt = appendAndAwaitPublication(processes, first, 1);

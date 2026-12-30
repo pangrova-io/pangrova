@@ -90,18 +90,20 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                 try {
                     processes.allowCatalog(CATALOG);
                     if (independentTarget) processes.allowCatalog(TARGET);
-                    if (ossTarget != null) processes.configureTypedOssTargetTrust(ossTarget.ca());
+                    if (ossTarget != null) processes.configureTypedOssWriter(ossTarget);
                     if (oss == null) {
                         processes.configureStageStorage(storage);
                         processes.enableOrdinaryWriteReceipts();
-                        IndependentAiProcessesE2ETest.startGeneratedTables(processes, provider);
-                        processes.enrollOrdinaryWorkers();
+                        processes.configureLocalMaterializedArtifactRoot();
+                        IndependentAiProcessesE2ETest.startGeneratedModel(processes, provider);
                     } else {
                         processes.configureGeneratedValuesOss(storage, oss);
-                        IndependentAiProcessesE2ETest.startGeneratedTablesWithConfiguredArtifactRoot(processes, provider);
-                        processes.enrollGeneratedValuesOss(oss);
+                        IndependentAiProcessesE2ETest.startGeneratedModel(processes, provider);
                     }
+                    ManagedDatasetCatalogFixture.declare(processes, storage, "spec_catalog", storage.sourceBucket(), "session");
                     createS3SourceCatalog(processes, storage);
+                    processes.enrollManagedDatasetSource(storage, CATALOG);
+                    if (oss != null) processes.enrollGeneratedValuesOss(oss);
                     if (independentTarget) {
                         if (ossTarget == null) createS3Catalog(processes, storage, TARGET, storage.managedBucket());
                         else createOssTarget(processes, ossTarget);
@@ -256,16 +258,7 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
 
     static void createS3Catalog(IndependentLocalProcesses processes, IndependentStageStorage storage,
             String name, String bucket) throws Exception {
-        var credential = storage.credentials().resolveCredentials();
-        processes.command("CREATE CATALOG " + name + " WITH ('connector'='iceberg','type'='jdbc',"
-                + "'uri'='" + processes.hostJdbcUrl().replace("'", "''") + "','jdbc.user'='pangrova',"
-                + "'jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
-                + "'warehouse'='s3://" + bucket + "/warehouse',"
-                + "'native.storage.s3.endpoint'='" + storage.directEndpoint() + "',"
-                + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
-                + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'='"
-                + credential.accessKeyId() + "','native.storage.s3.secret-key'='" + credential.secretAccessKey() + "')",
-                FLIGHT);
+        ManagedDatasetCatalogFixture.declare(processes, storage, name, bucket, "warehouse");
     }
 
     private static void createOssTarget(IndependentLocalProcesses processes, GeneratedValuesOssObjects target)
@@ -274,9 +267,8 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                 + "'warehouse'='oss://" + java.net.URI.create(target.root()).getHost() + "/warehouse',"
                 + "'native.storage.oss.endpoint'='" + target.endpoint() + "',"
                 + "'native.storage.oss.region'='cn-hangzhou','native.storage.oss.path-style-access'='true',"
-                + "'native.storage.oss.tls-enabled'='true','native.storage.oss.access-key'='"
-                + GeneratedValuesOssObjects.WRITE + "','native.storage.oss.secret-key'='"
-                + GeneratedValuesOssObjects.WRITE_SECRET + "')", FLIGHT);
+                + "'native.storage.oss.tls-enabled'='true','native.storage.oss.access-key'='${ENV:PANGROVA_TEST_DATASET_OSS_ACCESS}',"
+                + "'native.storage.oss.secret-key'='${ENV:PANGROVA_TEST_DATASET_OSS_SECRET}')", FLIGHT);
     }
 
     private static void requireExactOssTypedOutput(IndependentLocalProcesses processes, String manifest,

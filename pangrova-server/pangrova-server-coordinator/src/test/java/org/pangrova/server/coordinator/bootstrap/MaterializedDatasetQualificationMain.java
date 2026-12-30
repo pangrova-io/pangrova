@@ -90,10 +90,18 @@ public final class MaterializedDatasetQualificationMain {
         Path inventory = directory.resolve("registered-worker.pb");
         var probe = Files.isRegularFile(inventory) ? JsonMapperFactory.shared().readValue(
                 directory.resolve("preflight.json").toFile(), Preflight.class) : null;
+        var originalWriter = PangrovaCoordinatorMain.readIcebergWriter(args,
+                VerifiedDatasetDeployment.runningArtifact(PangrovaCoordinatorMain.class));
         var bootstrap = probe != null
                 ? isolatedExportProbe(config, Path.of(properties.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
-                        inventory, probe)
-                : PangrovaCoordinatorMain.configuredBootstrap(properties, config);
+                        inventory, probe, originalWriter)
+                : PangrovaCoordinatorMain.configuredBootstrap(properties, config, Optional.empty(), originalWriter);
+        if (probe != null) {
+            // The private release policy is its only override. This process uses the exact
+            // enrolled Meta identity, SQL session, journal and original-object routes of a
+            // normal coordinator; a missing route must fail closed, never open a local store.
+            PangrovaCoordinatorMain.configureMetaDeployment(properties, bootstrap);
+        }
         if (probe != null && probe.probe() == Probe.TYPED_SINGLETON_OSS_INPUT) {
             // The normal separately signed ordinary generated-input reader is
             // the only remote artifact role admitted to this private typed probe.
@@ -130,7 +138,7 @@ public final class MaterializedDatasetQualificationMain {
      * There is no signed acceptance here. Neither public materialization nor physical serving is installed.
      */
     private static CoordinatorBootstrap isolatedExportProbe(CoordinatorBootstrapConfig config, Path state,
-            Path registration, Preflight probe) throws Exception {
+            Path registration, Preflight probe, Optional<IcebergOriginalSdkWriteDeployment> originalWriter) throws Exception {
         var artifact = VerifiedDatasetDeployment.runningArtifact(PangrovaCoordinatorMain.class);
         String coordinator = Sha256Digests.sha256Hex(Files.readAllBytes(artifact));
         byte[] inventory = Files.readAllBytes(registration);
@@ -157,7 +165,7 @@ public final class MaterializedDatasetQualificationMain {
             case TYPED_SINGLETON, TYPED_SINGLETON_OSS_INPUT -> base.withObservedTypedCandidate(
                     coordinator, digest, Set.of(ConnectorFormat.ICEBERG));
         };
-        return new CoordinatorBootstrap(config, state, null, null, null,
+        return new CoordinatorBootstrap(config, state, null, null, originalWriter.orElse(null),
                 new CoordinatorQueryReleasePolicies(Optional.empty(), Optional.of(privateOnly)));
     }
 

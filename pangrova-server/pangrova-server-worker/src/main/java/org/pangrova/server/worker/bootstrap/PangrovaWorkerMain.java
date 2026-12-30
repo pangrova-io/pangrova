@@ -16,6 +16,7 @@ import org.pangrova.common.lifecycle.ProcessShutdown;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
 import org.pangrova.server.bootstrap.VerifiedSdkWriteDeployment;
+import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 import org.pangrova.worker.dataset.NativeRealtimeHistoryControl;
 import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
@@ -51,6 +52,13 @@ public final class PangrovaWorkerMain {
 
     private PangrovaWorkerMain() {}
 
+    static java.util.Optional<WorkerCatalogRuntime.OriginalIcebergRole> readIcebergWriter(String[] args, java.nio.file.Path workerArtifact)
+            throws java.io.IOException, java.security.GeneralSecurityException {
+        return VerifiedSdkWriteDeployment.worker(OriginalSdkWriter.ICEBERG_112, args, workerArtifact)
+                .map(role -> new WorkerCatalogRuntime.OriginalIcebergRole(
+                        role.drafts(), 1024L * 1024 * 1024, role.qualification()));
+    }
+
     /** Worker process entry point. */
     public static void main(String[] args) {
         try {
@@ -62,9 +70,7 @@ public final class PangrovaWorkerMain {
             var paimon = VerifiedSdkWriteDeployment.worker(OriginalSdkWriter.PAIMON_211, args, workerArtifact)
                     .map(role -> new org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole(
                             role.drafts(), 1024L * 1024 * 1024, role.qualification()));
-            var iceberg = VerifiedSdkWriteDeployment.worker(OriginalSdkWriter.ICEBERG_112, args, workerArtifact)
-                    .map(role -> new org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole(
-                            role.drafts(), 1024L * 1024 * 1024, role.qualification()));
+            var iceberg = readIcebergWriter(args, workerArtifact);
             var lancePlanner = LancePlanningReleaseDeployment.load(args);
             var lanceFinalizer = LanceFinalizationReleaseDeployment.loadConfigured(args, pangrovaConfig);
             var exactStage = FrozenStageWorkerReleaseDeployment.load(args, pangrovaConfig, config.fileStorageConfig());

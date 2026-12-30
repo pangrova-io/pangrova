@@ -48,12 +48,16 @@ class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
 
     @Test
     void retainedMaterializedVectorPublishesAndReplaysBoundedNativeOutput() throws Exception {
-        try (var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+        try (var storage = IndependentStageStorage.retainedMedia();
+                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             Path directory = processes.enableMaterializedDatasetQualification();
             try {
+                processes.configureStageStorage(storage);
+                processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog();
+                ManagedDatasetCatalogFixture.declare(processes, storage, "spec_catalog", storage.sourceBucket(), "warehouse");
                 processes.startSecondWorker();
+                processes.enrollManagedDatasetSource(storage, "spec_catalog");
                 assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
                         processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
                 processes.command("CREATE TABLE " + FIRST + " (id BIGINT)", FLIGHT);
@@ -97,13 +101,17 @@ class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
         String source = "spec_catalog.default.training_schema_source";
         String dataset = "spec_catalog.default.training_schema_dataset";
         var columns = List.of("id", "score");
-        try (var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+        try (var storage = IndependentStageStorage.retainedMedia();
+                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             try {
                 // Real normal startup, with ordinary DDL, Warehouse storage and Worker task ownership.
                 processes.configureLocalMaterializedArtifactRoot();
+                processes.configureStageStorage(storage);
+                processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog();
+                ManagedDatasetCatalogFixture.declare(processes, storage, "spec_catalog", storage.sourceBucket(), "warehouse");
                 processes.startSecondWorker();
+                processes.enrollManagedDatasetSource(storage, "spec_catalog");
                 assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
                         processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
                 processes.command("CREATE TABLE " + source + " (id BIGINT, score INTEGER)", FLIGHT);

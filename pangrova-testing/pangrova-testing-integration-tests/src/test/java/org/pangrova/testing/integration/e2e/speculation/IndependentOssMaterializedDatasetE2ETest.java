@@ -51,7 +51,7 @@ class IndependentOssMaterializedDatasetE2ETest extends ContainerTestBase {
     @Test
     void isolatedRetainedSourceVectorExportsToExactOssAndReadsOriginalThroughFlight(@TempDir Path workspace)
             throws Exception {
-        try (var ca = new TestTlsAuthority(workspace);
+        try (var storage = IndependentStageStorage.retainedMedia(); var ca = new TestTlsAuthority(workspace);
                 var wire = OssVersionedObjectFixture.nativeArtifacts(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("dataset-oss", "localhost", false)),
                         IndependentOssMaterializedDatasetE2ETest::crc64, Md5Utils::md5AsBase64);
@@ -59,9 +59,12 @@ class IndependentOssMaterializedDatasetE2ETest extends ContainerTestBase {
             Path directory = processes.enableOssMaterializedDatasetQualification(ROOT, ca.root());
             try {
                 processes.allowCatalog(DESTINATION, "default");
+                processes.configureStageStorage(storage);
+                processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog();
+                ManagedDatasetCatalogFixture.declare(processes, storage, "spec_catalog", storage.sourceBucket(), "warehouse");
                 processes.startSecondWorker();
+                processes.enrollManagedDatasetSource(storage, "spec_catalog");
                 assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
                         processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
                 declareDestination(processes, wire);
@@ -121,8 +124,8 @@ class IndependentOssMaterializedDatasetE2ETest extends ContainerTestBase {
         processes.command("CREATE CATALOG " + DESTINATION + " WITH ('connector'='lance',"
                 + "'warehouse'='" + WAREHOUSE + "','native.storage.oss.endpoint'='" + wire.endpoint() + "',"
                 + "'native.storage.oss.region'='cn-hangzhou','native.storage.oss.path-style-access'='true',"
-                + "'native.storage.oss.tls-enabled'='true','native.storage.oss.access-key'='fixture-access',"
-                + "'native.storage.oss.secret-key'='fixture-secret')", FLIGHT);
+                + "'native.storage.oss.tls-enabled'='true','native.storage.oss.access-key'='${ENV:PANGROVA_TEST_DATASET_OSS_ACCESS}',"
+                + "'native.storage.oss.secret-key'='${ENV:PANGROVA_TEST_DATASET_OSS_SECRET}')", FLIGHT);
         processes.command("CREATE SCHEMA IF NOT EXISTS " + DESTINATION + ".default", FLIGHT);
     }
 
