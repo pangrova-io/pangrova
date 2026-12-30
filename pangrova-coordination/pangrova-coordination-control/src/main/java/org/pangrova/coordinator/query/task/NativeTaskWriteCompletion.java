@@ -331,7 +331,8 @@ final class NativeTaskWriteCompletion {
         var boundHandle = DefaultWriteCommitReconciler.decodeExactHandle(
                 intent, writeState.outputHandle().targetTable().orElseThrow(),
                 connectorCatalog);
-        if (approval != null && approval.ordinaryIcebergAppend() || approval instanceof ManagedInsertAuthority.OriginalSdk
+        if (approval != null && (approval.ordinaryIcebergAppend() || approval.privateMaterializationNative())
+                || approval instanceof ManagedInsertAuthority.OriginalSdk
                 || approval instanceof ManagedInsertAuthority.LanceApproval) {
             if (!(publication instanceof ManagedWriteJournal.Original original)
                     || owner == null || intent.copyFile() != null || intent.cdcSource() != null

@@ -6,6 +6,9 @@ mod iceberg;
 mod membership_archive;
 mod ordinary_admit;
 pub use ordinary_admit::{OrdinaryNativeAdmission,OrdinaryNativeRequest,OrdinaryNativeQuery,reserve_first_original};
+mod private_materialization_admit;
+pub use private_materialization_admit::{PrivateNativeAdmission,PrivateNativeRequest,PrivateNativeQuery,PrivateNativeObservation,private_native_declaration};
+
 pub use membership_archive::IcebergMembershipArchive;
 mod paimon;
 
@@ -2302,6 +2305,7 @@ impl ManagedFormatJournal {
 pub enum ManagedFormatAction {
     Admit,
     AdmitOrdinary(Box<OrdinaryNativeRequest>),
+    AdmitMaterialization(Box<PrivateNativeRequest>),
     Publish { expected_preparation_sha256: Hash },
     AbortNeverDispatched { expected_journal_sha256: Hash },
     SlotEffect(crate::managed::slots::effects::NativeSlotEffectIntent),
@@ -2316,6 +2320,7 @@ impl ManagedFormatIntent {
         match &self.action {
             ManagedFormatAction::Admit => 1,
             ManagedFormatAction::AdmitOrdinary(_) => 4,
+            ManagedFormatAction::AdmitMaterialization(_) => 8,
             ManagedFormatAction::Publish { .. } => 2,
             ManagedFormatAction::AbortNeverDispatched { .. } => 3,
             ManagedFormatAction::SlotEffect(effect) => effect.tag(),
@@ -2327,6 +2332,7 @@ impl ManagedFormatIntent {
         match &self.action {
             ManagedFormatAction::Admit => (),
             ManagedFormatAction::AdmitOrdinary(o)=>{if !o.matches(&self.write)?{return Err(CodecError::Inconsistent);}o.append(p)?;},
+            ManagedFormatAction::AdmitMaterialization(o)=>{if !o.matches(&self.write)?{return Err(CodecError::Inconsistent);}o.append(p)?;},
             ManagedFormatAction::Publish {
                 expected_preparation_sha256: h,
             }
@@ -2345,6 +2351,7 @@ impl ManagedFormatIntent {
         let action = match r.u8()? {
             1 => ManagedFormatAction::Admit,
             4 => ManagedFormatAction::AdmitOrdinary(Box::new(OrdinaryNativeRequest::read(r)?)),
+            8 => ManagedFormatAction::AdmitMaterialization(Box::new(PrivateNativeRequest::read(r)?)),
             2 => ManagedFormatAction::Publish {
                 expected_preparation_sha256: hash(r)?,
             },

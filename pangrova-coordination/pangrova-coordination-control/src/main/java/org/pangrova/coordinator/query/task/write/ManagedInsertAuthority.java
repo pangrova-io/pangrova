@@ -165,6 +165,9 @@ public interface ManagedInsertAuthority {
         /** Only the original signed, no-snapshot Iceberg seed may enter the ordinary first APPEND branch. */
         default boolean ordinaryIcebergAppend() { return false; }
 
+        /** Only a frozen private refresh may enter the distinct original native REDO branch. */
+        default boolean privateMaterializationNative() { return false; }
+
         /** Only an original foreground partitioned Iceberg target needs a frozen member inventory
          * even when its standard managed output is not the external SDK publication route. */
         default Optional<org.pangrova.execution.authority.OriginalSdkWritePlan> partitionedAppendPlan(

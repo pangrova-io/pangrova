@@ -108,7 +108,7 @@ public final class ManagedFormatIntentCodec {
         }
     }
 
-    public sealed interface Action permits Admit, AdmitOrdinary, Publish, AbortNeverDispatched, SlotEffect {
+    public sealed interface Action permits Admit, AdmitOrdinary, AdmitMaterialization, Publish, AbortNeverDispatched, SlotEffect {
         int tag();
     }
 
@@ -149,6 +149,26 @@ public final class ManagedFormatIntentCodec {
         byte[] commitment=SourceCatalogIntentCodec.hash(ascii("PANGROVA-META-ORIGINAL-NATIVE-WRITE-V17\0"),
                 encode(out->write(out,write)));
         return ByteString.copyFrom(SourceCatalogIntentCodec.hash(ascii("PANGROVA-META-ORDINARY-NATIVE-PENDING-REDO-V17\0"),
+                encode(out->{out.write(commitment);out.write(request.body());})));
+    }
+
+    /** Private refresh original REDO only, never an ordinary publisher or provider START. */
+    public record AdmitMaterialization(PrivateMaterializationNativeClient.Query query,TransferObject originalRedo,
+            long freezeRevision,long redoCommittedAt) implements Action {
+        public AdmitMaterialization{
+            Objects.requireNonNull(query);Objects.requireNonNull(originalRedo);
+            if(freezeRevision<=0||redoCommittedAt<=freezeRevision)throw invalid();
+        }
+        @Override public int tag(){return 8;}
+        private byte[] body(){
+            return encode(out->{out.write(query.body());originalRedo.encodeTo(out);out.writeLong(freezeRevision);out.writeLong(redoCommittedAt);});
+        }
+    }
+    public static ByteString privateMaterializationOperation(Write write,AdmitMaterialization request){
+        request.query().require(write);
+        byte[] commitment=SourceCatalogIntentCodec.hash(ascii("PANGROVA-META-ORIGINAL-NATIVE-WRITE-V17\0"),
+                encode(out->write(out,write)));
+        return ByteString.copyFrom(SourceCatalogIntentCodec.hash(ascii("PANGROVA-META-PRIVATE-MATERIALIZATION-NATIVE-PENDING-REDO-V17\0"),
                 encode(out->{out.write(commitment);out.write(request.body());})));
     }
 
@@ -383,12 +403,15 @@ public final class ManagedFormatIntentCodec {
     /** Encode one exact original managed native action, not an I/O grant. */
     public static EncodedIntent original(Write write, Action action, ByteString operation, Instant deadline) {
         if (action instanceof AdmitOrdinary ordinary && !ordinaryOperation(write,ordinary).equals(operation)) throw invalid();
+        if(action instanceof AdmitMaterialization privateWrite&&!privateMaterializationOperation(write,privateWrite).equals(operation))throw invalid();
         return SourcePublicationIntentCodec.command(
                 SourceIntentKind.SOURCE_INTENT_KIND_MANAGED_FORMAT_VALUE, operation, encode(out -> {
                     write(out, write);
                     out.writeByte(action.tag());
                     if (action instanceof AdmitOrdinary ordinary) {
                         out.write(ordinary.body());
+                    } else if(action instanceof AdmitMaterialization privateWrite){
+                        out.write(privateWrite.body());
                     } else if (action instanceof Publish publish) {
                         out.write(digestBytes(publish.expectedPreparationSha256()));
                     } else if (action instanceof AbortNeverDispatched abort) {

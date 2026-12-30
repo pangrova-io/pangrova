@@ -40,8 +40,15 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
 
     record Authorization(Permit permit, Optional<java.util.function.Function<String,
             org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.GeneratedAppend>> generated,
-            Optional<MetaPaimonInsert.Readback> paimon, Optional<LanceWrite> lance, Optional<MetaOrdinaryIcebergCommit> ordinary)
+            Optional<MetaPaimonInsert.Readback> paimon, Optional<LanceWrite> lance, Optional<MetaOrdinaryIcebergCommit> ordinary,
+            Optional<MetaPrivateMaterializationNativeProducer> privateNative)
             implements Publication {
+        Authorization(Permit permit, Optional<java.util.function.Function<String,
+                org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.GeneratedAppend>> generated,
+                Optional<MetaPaimonInsert.Readback> paimon, Optional<LanceWrite> lance,
+                Optional<MetaOrdinaryIcebergCommit> ordinary) {
+            this(permit,generated,paimon,lance,ordinary,Optional.empty());
+        }
         Authorization(Permit permit, Optional<java.util.function.Function<String,
                 org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec.GeneratedAppend>> generated,
                 Optional<MetaPaimonInsert.Readback> paimon, Optional<LanceWrite> lance) {
@@ -54,6 +61,12 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
             Objects.requireNonNull(generated);
             Objects.requireNonNull(paimon);
             Objects.requireNonNull(lance);
+            Objects.requireNonNull(ordinary);
+            Objects.requireNonNull(privateNative);
+            if (privateNative.isPresent() && (ordinary.isPresent() || generated.isPresent()
+                    || paimon.isPresent() || lance.isPresent())) {
+                throw new SecurityException("Private materialization cannot borrow another publication");
+            }
             if (ordinary.isPresent() && (generated.isPresent() || paimon.isPresent() || lance.isPresent())) {
                 throw new SecurityException("Ordinary first APPEND cannot borrow another publication");
             }
@@ -311,7 +324,8 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
                 approval instanceof MetaPaimonInsert.Selected selected
                         ? Optional.of(new MetaPaimonInsert.Readback(selected, current)) : Optional.empty(),
                 approval instanceof LanceApproval lance ? Optional.of(new LanceWrite(lance, runtime)) : Optional.empty(),
-                MetaManagedInsert.ordinaryCommit(approval,current));
+                MetaManagedInsert.ordinaryCommit(approval,current),
+                MetaManagedInsert.privateNativeCommit(approval,current));
         authorization.requireCommit(intent.commitContext());
         return authorization;
     }

@@ -219,6 +219,13 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         return Optional.of(requireOrdinaryFirst(approval).lease().ordinaryCommit(approval,current));
     }
 
+    static Optional<MetaPrivateMaterializationNativeProducer> privateNativeCommit(Approval approval,
+            java.util.function.Supplier<CoordinatorMetaCatalogAuthority.Access> current) {
+        if (!(approval instanceof RefreshSelected selected)) return Optional.empty();
+        selected.requireCurrent();
+        return Optional.of(new MetaPrivateMaterializationNativeProducer(selected,selected.lease().seed.intent(),current));
+    }
+
     static IcebergOriginalWriteParent ordinaryParent(Approval approval) {
         return requireOrdinaryFirst(approval).parent();
     }
@@ -643,8 +650,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         default IcebergIssuedWrite allocation(TaskRequest request) {
             // The tracker owns the original request. Its detached approval was signed and sent after registration.
             if (this instanceof RefreshSelected) {
-                if(request.getSplitsCount()>1)MaterializationTaskContract.nativePrefix(request);
-                else MaterializationTaskContract.prefix(request);
+                MaterializationTaskContract.requirePrivateShape(request);
             }
             else IcebergWriteTaskContract.prefix(request);
             var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
@@ -694,6 +700,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
     }
 
     record RefreshSelected(RefreshLease lease, WriteAuthorizationReceipt receipt) implements Authorized {
+        @Override public boolean privateMaterializationNative() { return true; }
         @Override public Optional<StatementAuthorityBinding> maintenanceStatementAuthority() {
             return lease.admission instanceof MetaScheduledMaterializationRun run ? Optional.of(run) : Optional.empty();
         }

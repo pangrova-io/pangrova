@@ -253,6 +253,11 @@ public final class MetaClient implements AutoCloseable {
                 java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
     }
 
+    PrivateMaterializationNativeClient privateMaterializationNative(MetaRoute route) {
+        requireRoute(route);
+        return new PrivateMaterializationNativeClient(selected.channel(),route);
+    }
+
     MaterializationDefinitionClient materializationDefinitions(MetaRoute route) {
         requireRoute(route);
         return new MaterializationDefinitionClient(selected.channel(), route,

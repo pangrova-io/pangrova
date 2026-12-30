@@ -3,6 +3,7 @@
 //! Only the native commit transaction can turn the reservation into a generation.
 pub(in crate::source) mod native;
 mod dependency_terminal;
+pub(in crate::source) mod native_admit;
 use super::*;
 use meta_protocol::{
     command::InstantValue,

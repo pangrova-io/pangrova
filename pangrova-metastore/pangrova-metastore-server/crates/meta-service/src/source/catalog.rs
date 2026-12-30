@@ -206,6 +206,25 @@ pub(super) async fn read_managed_iceberg(
             }.await.unwrap_or_else(|e|wire::ReadManagedIcebergCatalogResponse{result:Some(R::Unavailable(failure(e)))});
             return Ok(Response::new(response));
         }
+        Query::MaterializationNativeOriginal(raw)=>{
+            let q=meta_protocol::managed::format::PrivateNativeQuery::decode(&raw)
+                .map_err(|_|invalid("private materialization native original"))?;
+            if q.owner.coordinator_certificate_sha256!=certificate{return Err(invalid("private materialization native owner"))}
+            let name=w.catalog.clone();
+            let response=async{
+                let deadline=ReadDeadline::for_request(service.clock.as_ref(),absolute)?;
+                let v=service.root.read_private_native_original(target,q,w.tenant,w.principal,w.catalog,certificate,deadline,service.clock.clone()).await?;
+                let response=wire::ReadManagedIcebergCatalogResponse{result:Some(R::Observation(wire::ManagedIcebergCatalogObservation{
+                    route:Some(wire_route(v.route)),applied:Some(crate::codec::wire_log(v.applied)),
+                    observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
+                    catalog:name,catalog_incarnation:v.value.catalog_incarnation,catalog_revision:v.value.catalog_revision,
+                    present:true,materialization_native_original:Some(v.value.exact),..Default::default()
+                }))};
+                if prost::Message::encoded_len(&response)>MAX_MANAGED_ICEBERG_RESPONSE_BYTES{return Err(ReadFailure::Unavailable)}
+                v.publication.check(service.clock.as_ref())?;Ok(response)
+            }.await.unwrap_or_else(|e|wire::ReadManagedIcebergCatalogResponse{result:Some(R::Unavailable(failure(e)))});
+            return Ok(Response::new(response));
+        }
         Query::ListNamespaces(_) => Q::ListNamespaces,
         Query::VisibleNamespaces(v) => Q::VisibleNamespaces {
             authorization_revision: revision(v.authorization_revision)?,
@@ -399,6 +418,7 @@ pub(super) async fn read_managed_iceberg(
                 ordinary_iceberg_append: None,
                 ordinary_iceberg_preparation: None,
                 ordinary_native_original: None,
+                materialization_native_original:None,
                 catalog: value.catalog.clone(),
                 catalog_incarnation: value.catalog_incarnation.clone(),
                 catalog_revision: value.catalog_revision,

@@ -22,7 +22,7 @@ import java.util.Optional;
 import java.util.Set;
 
 /** A private CREATE head and the single exact metadata object authenticated by the foreground refresh. */
-record MetaRefreshSeed(Target target, QualifiedTableName source, Table head, MetadataReceipt metadata) {
+record MetaRefreshSeed(Intent intent, Target target, QualifiedTableName source, Table head, MetadataReceipt metadata) {
     static MetaRefreshSeed select(Intent intent, Target target) {
         var scope = intent.scope();
         if (!(intent.operation() instanceof Refresh refresh) || intent.sources().size() != 1
@@ -46,7 +46,7 @@ record MetaRefreshSeed(Target target, QualifiedTableName source, Table head, Met
                 physical.location(), physical.metadataLocation(), null, physical.formatVersion(), 1);
         var receipt = new MetadataReceipt(head.metadataLocation(), refresh.metadata().revision(),
                 refresh.metadata().contentSha256());
-        return new MetaRefreshSeed(target, source, head, receipt);
+        return new MetaRefreshSeed(intent, target, source, head, receipt);
     }
 
     void requireCurrent(CoordinatorMetaCatalogAuthority.Access access) {

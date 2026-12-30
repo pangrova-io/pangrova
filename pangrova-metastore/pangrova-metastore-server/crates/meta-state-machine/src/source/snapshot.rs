@@ -12,6 +12,7 @@ mod lineage;
 mod materialization;
 mod iceberg_seed;
 mod ordinary_native;
+mod private_materialization_native;
 mod paimon;
 mod lance_blob_reader;
 mod lance_read_control;
@@ -1131,6 +1132,11 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 self.historical_actor(RootActorRole::Administrator,o.original.administrator_certificate_sha256,o.original.administrator_enrollment_revision,c.changed_at)?;
                 self.native_historical_actor(&p.body.writer,c.changed_at)?;
                 self.native_historical_actor(&p.body.observer,c.changed_at)?;
+            }
+            SourceRelativeValue::Source(SourceCell::PrivateNativeAdmission(a))=>{
+                let SourceCell::ManagedFormatJournal(j)=self.source(source::original_journal_key(self.generation,&a.request.original.owner.execution_id).map_err(err)?)?
+                    else{return Err(err("missing original private native pending journal"))};
+                self.check_private_native(a,&j,record.revision)?;
             }
             SourceRelativeValue::Source(SourceCell::OrdinaryNativeAdmission(a)) => {
                 let SourceCell::ManagedFormatJournal(j)=self.source(source::original_journal_key(self.generation,&a.request.owner.write.owner.execution_id).map_err(err)?)? else{return Err(err("missing original ordinary native pending journal"));};

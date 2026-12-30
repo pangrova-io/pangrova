@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The original dependency native writer's elected fragment, not a generic
+//! The original dependency or interval native writer's elected fragment, not a generic
 //! successful SQL window or a caller-provided hash. Its exact original signed
 //! approval/roster/dispatch and independently committed report remain in the
 //! bounded task window while the original reader still holds the source.
@@ -8,6 +8,7 @@ use meta_protocol::{
     managed::format::ManagedFormatJournal,
     source::materialization::{
         dependency_elected_fragments, dependency_window_digests, dependency_writer_binding,
+        interval_window_digests,interval_writer_binding,
     },
     task::window::{
         completion_report_digest, execution_roots_range, task_window_root_key,
@@ -35,25 +36,38 @@ fn sole(
 }
 
 pub(super) fn matches(
-    selected:&mut Selected<'_, '_>,refresh:&Refresh,journal:&ManagedFormatJournal,now:InstantValue,
+    selected:&mut Selected<'_, '_>,refresh:&Refresh,journal:&ManagedFormatJournal,
+    route:&MetaScopeRoute,now:InstantValue,provider:&rustls::crypto::CryptoProvider,
 )->io::Result<bool>{
-    let Some(binding)=refresh.dependency.as_ref() else{return Ok(false)};
     let req=&refresh.request;
     let g=selected.generation;
     let Some((frozen,Cell::Refresh{original,..}))=selected.table_cell::<Cell>(refresh_key(g,&req.owner.execution_id).map_err(err)?)?
         else{return Ok(false)};
     if original.as_ref()!=refresh{return Ok(false)}
-    let Some((pin,row,_))=super::super::dependency_seed::selected(selected,&refresh.seed(),now)? else{return Ok(false)};
     let reservation=refresh.operation_id().map_err(err)?.try_into().map_err(|_|err("invalid original refresh operation digest"))?;
-    let writer=dependency_writer_binding(reservation,journal.write.write_output_binding_sha256,
-        journal.write.authorization_receipt_sha256,pin,row.intent.publication_revision).map_err(err)?;
+    let (expected_source,writer,is_interval)=if let Some(binding)=refresh.dependency.as_ref(){
+        let Some((pin,row,_))=super::super::dependency_seed::selected(selected,&refresh.seed(),now)? else{return Ok(false)};
+        let source=row.intent.digest().map_err(err)?;
+        if source!=binding.reader_intent_sha256{return Ok(false)}
+        (source,dependency_writer_binding(reservation,journal.write.write_output_binding_sha256,
+            journal.write.authorization_receipt_sha256,pin,row.intent.publication_revision).map_err(err)?,false)
+    }else if refresh.interval.is_some(){
+        let Some((preparation,_,_,_))=super::super::interval_preparation::current(&refresh.seed(),selected,route,now,provider,true)?
+            else{return Ok(false)};
+        if preparation.consumed_at.map(|v|v.index)!=Some(frozen){return Ok(false)}
+        (preparation.original.digest().map_err(err)?,
+            interval_writer_binding(reservation,journal.write.write_output_binding_sha256,
+                journal.write.authorization_receipt_sha256,preparation.held_at.index,
+                preparation.original.publication_revision).map_err(err)?,true)
+    }else{return Ok(false)};
     let Some((key,raw))=sole(selected,execution_roots_range(g,&req.owner.execution_id).map_err(err)?)?
         else{return Ok(false)};
     let (revision,root)=TaskWindowRoot::decode(&raw).map_err(err)?;
     prior(revision,selected.previous)?;
-    let Some((reader,original_writer,_signed_approval))=dependency_window_digests(&root.identity.window_id).map_err(err)? else{return Ok(false)};
+    let original=if is_interval{interval_window_digests(&root.identity.window_id)}else{dependency_window_digests(&root.identity.window_id)}.map_err(err)?;
+    let Some((reader,original_writer,_signed_approval))=original else{return Ok(false)};
     if task_window_root_key(g,&root.identity).map_err(err)?!=key
-        || reader!=binding.reader_intent_sha256 || reader!=row.intent.digest().map_err(err)?
+        || reader!=expected_source
         || writer!=original_writer || root.identity.execution_id!=req.owner.execution_id
         || root.owner_fence.execution_id!=req.owner.execution_id
         || root.owner_fence.owner_id!=req.owner.owner_id || root.owner_fence.owner_incarnation!=req.owner.owner_incarnation

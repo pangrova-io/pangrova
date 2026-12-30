@@ -64,7 +64,7 @@ final class MetaWriteJournal implements ManagedWriteJournal {
         var event = event(original, Optional.empty());
         var bytes = MetaWriteFrame.redo(event, entry, cohort);
         journal.publishWrite(event, bytes);
-        var acceptedRedo=authorization.ordinary().map(unused->new AcceptedRedo(event.eventId(),bytes.length,
+        var acceptedRedo=authorization.ordinary().map(unused->Boolean.TRUE).or(()->authorization.privateNative().map(unused->Boolean.TRUE)).map(unused->new AcceptedRedo(event.eventId(),bytes.length,
                 org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes)));
         authorization.paimon().ifPresent(readback -> readback.verify(entry));
         return new Selected(authorization, stream, entry,acceptedRedo);
@@ -118,6 +118,16 @@ final class MetaWriteJournal implements ManagedWriteJournal {
                 throw new SecurityException("The original SQL REDO, event or immutable object was replaced");
         }
 
+        void requirePrivateMaterializationRedo(MetaPrivateMaterializationNativeProducer source,WriteCommitEntry entry,
+                org.pangrova.metastore.client.PrivateMaterializationNativeClient.Original original) {
+            var body=acceptedRedo.orElseThrow();
+            if (!originalStarted.get() || entered.get() || authorization.privateNative().orElseThrow()!=source || redo!=entry
+                    || !body.event().equals(original.event()) || body.length()!=original.redo().revision().sizeBytes()
+                    || !body.sha256().equals(original.redo().contentSha256())) {
+                throw new SecurityException("Original private SQL REDO event/reference changed");
+            }
+        }
+
         private String ordinaryPreparation;
         synchronized void bindOrdinaryPreparation(MetaOrdinaryIcebergCommit selected, String preparation) {
             if (!originalStarted.get() || authorization.ordinary().orElseThrow()!=selected || ordinaryPreparation!=null
@@ -158,6 +168,11 @@ final class MetaWriteJournal implements ManagedWriteJournal {
                 var ordinary = authorization.ordinary().orElseThrow();
                 if (ordinary.approval() != approval) throw new SecurityException("Ordinary first-append allocation changed");
                 return ordinary.commit(entry, this);
+            }
+            if (approval instanceof MetaManagedInsert.RefreshSelected selected) {
+                var producer=authorization.privateNative().orElseThrow();
+                if (producer.approval()!=selected) throw new SecurityException("Private refresh allocation changed");
+                return producer.commit(this,entry);
             }
             if (approval instanceof MetaPaimonInsert.Selected selected) {
                 var readback = authorization.paimon().orElseThrow();
@@ -238,6 +253,9 @@ final class MetaWriteJournal implements ManagedWriteJournal {
                     || authorization.ordinary().isPresent() && (ordinaryPreparation == null
                         || !write.nativePreparationSha256().equals(Optional.of(ordinaryPreparation)))) {
                 throw new SecurityException("Original stream projection changed during publication");
+            }
+            if (authorization.privateNative().isPresent()) {
+                throw new SecurityException("Private refresh cannot publish via an unqualified direct SDK callback");
             }
             if (authorization.paimon().isPresent() || authorization.lance().isPresent()) {
                 throw new SecurityException("Native publication cannot propose an Iceberg mutation");

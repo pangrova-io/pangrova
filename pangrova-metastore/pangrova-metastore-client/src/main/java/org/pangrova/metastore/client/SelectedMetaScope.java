@@ -141,6 +141,11 @@ public final class SelectedMetaScope {
         return client.icebergAppends(route);
     }
 
+    /** Exact original frozen private refresh and committed REDO; never ordinary write authority. */
+    public PrivateMaterializationNativeClient privateMaterializationNative() {
+        return client.privateMaterializationNative(route);
+    }
+
     public MaterializationDefinitionClient materializationDefinitions() {
         return client.materializationDefinitions(route);
     }

@@ -602,6 +602,11 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return sourceRoute.on(client).icebergAppends();
     }
 
+    synchronized org.pangrova.metastore.client.PrivateMaterializationNativeClient privateMaterializationNative() {
+        requireLive();
+        return sourceRoute.on(client).privateMaterializationNative();
+    }
+
     synchronized org.pangrova.metastore.client.MaterializationDefinitionClient materializationDefinitions() {
         requireLive();
         return sourceRoute.on(client).materializationDefinitions();

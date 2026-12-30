@@ -48,6 +48,12 @@ public final class MaterializationTaskContract {
         return true;
     }
 
+    /** Original task allocation uses the same private shape dispatcher as the
+     * transport. This is not admission or authority to access private data. */
+    public static void requirePrivateShape(TaskRequest task){
+        if(!requireIfPrivate(task))throw denied();
+    }
+
     private static boolean projectedShape(TaskRequest task){
         var plan=ManagedReadPlan.parse(task.getSubstraitPlan());
         if(plan.getRelationsCount()!=1||!plan.getRelations(0).hasRoot())throw denied();

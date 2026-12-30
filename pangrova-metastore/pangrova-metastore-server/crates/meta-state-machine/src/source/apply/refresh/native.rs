@@ -66,7 +66,11 @@ fn select(
     if !crate::source::apply::iceberg_append::verified_archive(selected,&journal,&policy)? {
         return Ok(None);
     }
-    if refresh.dependency.is_some() && !super::dependency_terminal::matches(selected,refresh,&journal,now)? {
+    let Some(SourceCell::PrivateNativeAdmission(original))=selected.source(
+        published::materialization_native_admission_key(g,&permit.owner.execution_id).map_err(err)?)?
+        else{return Ok(None)};
+    if original.request.original.reservation.as_slice()!=refresh.operation_id().map_err(err)?.as_slice()
+        || super::native_admit::authorize_existing(selected,&original,&journal,route,now,provider)?.is_none(){
         return Ok(None);
     }
     let Some((_, SourceCell::NativeNameCustody(custody))) = selected
