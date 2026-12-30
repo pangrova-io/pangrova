@@ -113,7 +113,24 @@ public final class ManagedFormatIntentCodec {
     }
 
     /** Only the currently signed original actor can use these private native steps. */
-    public sealed interface Step permits ReserveNamePage, StartSlot, VerifySlot, ConfirmNamePage {}
+    public sealed interface Step permits ReserveNamePage, StartSlot, VerifySlot, ConfirmNamePage, ReserveSdkTarget, CheckpointBoundary, CheckpointPage {}
+    /** The original four absence paths: physical scope/key and URI, then write serial and SDK key.
+     * A zero-length path is permitted only for the corresponding genuinely empty root. */
+    public record ReserveSdkTarget(UUID reservation,TransferTarget target,List<ByteString> paths) implements Step {
+        public ReserveSdkTarget {
+            Objects.requireNonNull(target);Objects.requireNonNull(reservation);
+            if((reservation.getMostSignificantBits() & ~3L)!=0x50414e47534c8000L
+                    ||(reservation.getLeastSignificantBits() & 0xc000000000000000L)!=0x8000000000000000L
+                    ||((reservation.getMostSignificantBits()&3L)==0 && (reservation.getLeastSignificantBits() & 0x3fffffffffffffffL)==0))throw invalid();
+            paths=List.copyOf(paths);if(paths.size()!=4||paths.stream().mapToLong(ByteString::size).sum()>24576)throw invalid();
+            paths=paths.stream().map(MetaWireCodec::snapshot).toList();
+        }
+        void append(DataOutputStream out)throws IOException{
+            uuid(out,reservation);out.write(target.canonicalBytes(Long.MAX_VALUE));for(var p:paths){out.writeShort(p.size());p.writeTo(out);}
+        }
+    }
+    public record CheckpointBoundary(UUID reservation,boolean complete) implements Step{public CheckpointBoundary{Objects.requireNonNull(reservation);}}
+    public record CheckpointPage(ByteString path,boolean confirm) implements Step{public CheckpointPage{path=boundedPath(path);}}
     public record ReserveNamePage(ByteString path) implements Step { public ReserveNamePage { path=boundedPath(path); } }
     public record ConfirmNamePage(ByteString path) implements Step { public ConfirmNamePage { path=boundedPath(path); } }
     private static ByteString boundedPath(ByteString path){if(path==null||path.size()>32768)throw invalid();return MetaWireCodec.snapshot(path);}
@@ -129,7 +146,10 @@ public final class ManagedFormatIntentCodec {
         byte[] body(){return encode(out->{
             out.write(digestBytes(expectedJournal));out.write(digestBytes(expectedCustody));out.write(digestBytes(actor.certificateSha256()));
             out.write(digestBytes(actor.permanentProcessSha256()));out.writeLong(actor.enrollmentRevision());
-            if(step instanceof ReserveNamePage pg){out.writeByte(1);out.writeShort(pg.path().size());pg.path().writeTo(out);}
+            if(step instanceof CheckpointBoundary c){out.writeByte(c.complete()?9:6);uuid(out,c.reservation());}
+            else if(step instanceof CheckpointPage page){out.writeByte(page.confirm()?8:7);out.writeShort(page.path().size());page.path().writeTo(out);}
+            else if(step instanceof ReserveSdkTarget original){out.writeByte(5);original.append(out);}
+            else if(step instanceof ReserveNamePage pg){out.writeByte(1);out.writeShort(pg.path().size());pg.path().writeTo(out);}
             else if(step instanceof ConfirmNamePage pg){out.writeByte(4);out.writeShort(pg.path().size());pg.path().writeTo(out);}
             else if(step instanceof StartSlot start){out.writeByte(2);writeAddress(out,start.address());out.write(digestBytes(start.expectedSlot()));
                 out.writeLong(start.deadline().getEpochSecond());out.writeInt(start.deadline().getNano());}

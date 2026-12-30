@@ -101,17 +101,28 @@ impl NativeNameDomain {
         kind: NativeNameKeyKind,
     ) -> Result<Vec<u8>, CodecError> {
         claim.append(&mut Vec::new())?;
+        self.name_identity(claim.storage_scope_sha256,claim.provider,&claim.object_key,&claim.canonical_uri,kind)
+    }
+    /// Lookup identity for an actual SDK target before the same CAS issues a reservation.
+    /// Neither the physical key nor the canonical URI is derived from a guessed slot ID.
+    pub fn prospective_identity(&self,write:&ManagedFormatWrite,target:&ImmutableObjectTarget,kind:NativeNameKeyKind)->Result<Vec<u8>,CodecError>{
+        NativeSlotKind::IcebergOriginal.require_target(write,target)?;
+        let (_,host,_)=format::canonical_root(&write.identity.table_root)?;
+        let uri=format!("{}://{host}/{}",scheme(target.provider),target.object_key);
+        self.name_identity(target.scope_sha256,target.provider,&target.object_key,&uri,kind)
+    }
+    fn name_identity(&self,scope:Hash,provider:ObjectProvider,key:&str,canonical_uri:&str,kind:NativeNameKeyKind)->Result<Vec<u8>,CodecError>{
         let mut p = self.commitment()?.to_vec();
         match kind {
             NativeNameKeyKind::ScopeKey => {
                 p.push(1);
-                p.extend(claim.storage_scope_sha256);
-                framed(&mut p, claim.object_key.as_bytes())?
+                p.extend(scope);
+                framed(&mut p,key.as_bytes())?
             }
             NativeNameKeyKind::ProviderUri => {
                 p.push(2);
-                p.push(claim.provider as u8);
-                framed(&mut p, claim.canonical_uri.as_bytes())?
+                p.push(provider as u8);
+                framed(&mut p,canonical_uri.as_bytes())?
             }
         }
         Ok(p)
@@ -866,7 +877,7 @@ impl NativeNameRoot {
     }
 }
 impl NativeNameFold {
-    fn append(
+    pub(crate) fn append(
         &self,
         p: &mut Vec<u8>,
         d: &NativeNameDomain,
@@ -1020,7 +1031,7 @@ impl NativeNamePromotion {
         if replay.complete(d,&self.prior,write,o,&uri,y.bytes().ok_or(CodecError::Inconsistent)?,at)?!=*published{return Err(CodecError::Inconsistent)}
         Ok(())
     }
-    fn append(&self,p:&mut Vec<u8>,d:&NativeNameDomain)->Result<(),CodecError>{
+    pub(crate) fn append(&self,p:&mut Vec<u8>,d:&NativeNameDomain)->Result<(),CodecError>{
         let from=p.len();
         self.prior.append(p,d)?;self.fold.append(p,d,&self.prior)?;self.original.append_structural(p)?;
         framed(p,&self.scope_path)?;framed(p,&self.uri_path)?;
@@ -1028,10 +1039,15 @@ impl NativeNamePromotion {
         Ok(())
     }
     const BOUND:usize=32*1024;
-    fn read(r:&mut Cursor<'_>,d:&NativeNameDomain)->Result<Self,CodecError>{
+    pub(crate) fn read(r:&mut Cursor<'_>,d:&NativeNameDomain)->Result<Self,CodecError>{
         let prior=NativeNameRoot::read(r,d)?;let fold=NativeNameFold::read(r,d,&prior)?;
         Ok(Self{prior,fold,original:NativeSlot::read_structural(r)?,scope_path:read_frame(r,Self::BOUND)?,uri_path:read_frame(r,Self::BOUND)?})
     }
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct NativeActiveReservation{
+    pub initial:crate::managed::format::NativeOriginalReservation,
+    pub after_scope_uri:Vec<u8>,
 }
 /// Single canonical current singleton, SourceCell21, relative32 subtype10.
 /// No new scope, authority, secondary root or one row per native object.
@@ -1039,6 +1055,7 @@ impl NativeNamePromotion {
 /// and current original Reserved slot remain mandatory on every action.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativeNameCustody {
+    pub active_reservation:Option<Box<NativeActiveReservation>>,
     pub last_promotion:Option<Box<NativeNamePromotion>>,
     pub confirmed_scope:Vec<u8>,
     pub domain: NativeNameDomain,
@@ -1081,8 +1098,21 @@ impl NativeNameCustody {
         }
         // Old empty/first-reservation records retain their exact canonical prefix and body.
         // A trailing typed extension is only present when a real path or promotion exists.
-        if self.last_promotion.is_some()||!self.confirmed_scope.is_empty(){
-            let begin=p.len();p.push(0xc1);
+        if self.last_promotion.is_some()||!self.confirmed_scope.is_empty()||self.active_reservation.is_some(){
+            let begin=p.len();
+            if let Some(rs)=&self.active_reservation{
+                let f=self.active.as_ref().ok_or(CodecError::Inconsistent)?;
+                if rs.initial.id!=f.claim.original_reservation || rs.initial.target.object_key!=f.claim.object_key || rs.initial.paths.iter().all(|p|p.is_empty())
+                    ||!self.confirmed_scope.is_empty(){return Err(CodecError::Inconsistent)}
+                p.push(0xc2);rs.initial.append(p)?;
+                if !rs.after_scope_uri.is_empty() {
+                    if f.first_page.is_none()||f.pending_page.is_none(){return Err(CodecError::Inconsistent)}
+                    let path=OriginalPath::decode(&rs.after_scope_uri,&self.domain)?;
+                    if path.root()!=f.first_page.as_ref()||path.body().is_some()
+                        ||path.identity()!=self.domain.identity(&f.claim,NativeNameKeyKind::ProviderUri)?.as_slice(){return Err(CodecError::Inconsistent)}
+                }else if f.first_page.is_some()&&f.pending_page.is_some(){return Err(CodecError::Inconsistent)}
+                framed(p,&rs.after_scope_uri)?;
+            }else{p.push(0xc1);}
             if self.confirmed_scope.is_empty(){p.push(0)}else{
                if self.active.as_ref().is_none_or(|f|f.first_verified_slot.is_none()) || self.published.root.is_none(){return Err(CodecError::Inconsistent)}
                let path=OriginalPath::decode(&self.confirmed_scope,&self.domain)?;
@@ -1105,15 +1135,16 @@ impl NativeNameCustody {
             1 => Some(NativeNameFold::read(r, &domain, &published)?),
             _ => return Err(CodecError::Kind),
         };
-        let (confirmed_scope,last_promotion)=if r.rest.is_empty(){(Vec::new(),None)}else{
-            if r.u8()?!=0xc1{return Err(CodecError::Kind)}
+        let (confirmed_scope,last_promotion,active_reservation)=if r.rest.is_empty(){(Vec::new(),None,None)}else{
+            let active_path=match r.u8()?{0xc1=>None,0xc2=>Some(Box::new(NativeActiveReservation{initial:crate::managed::format::NativeOriginalReservation::read(r)?,
+                after_scope_uri:read_frame(r,NativeNamePromotion::BOUND)?})),_=>return Err(CodecError::Kind)};
             let scope=match r.u8()?{0=>Vec::new(),1=>{let v=read_frame(r,NativeNamePromotion::BOUND)?;if v.is_empty(){return Err(CodecError::NonCanonical)}v},_=>return Err(CodecError::Kind)};
             let last=match r.u8()?{0=>None,1=>Some(Box::new(NativeNamePromotion::read(r,&domain)?)),_=>return Err(CodecError::Kind)};
-            if scope.is_empty()&&last.is_none(){return Err(CodecError::NonCanonical)}
-            (scope,last)
+            if scope.is_empty()&&last.is_none()&&active_path.is_none(){return Err(CodecError::NonCanonical)}
+            (scope,last,active_path)
         };
         let v = Self {
-            last_promotion,confirmed_scope,domain,
+            active_reservation,last_promotion,confirmed_scope,domain,
             original_origin,
             published,
             active,
@@ -1431,7 +1462,7 @@ pub(crate) mod tests {
             content_sha256: origin_hash,
         };
         let custody = NativeNameCustody {
-            last_promotion:None,confirmed_scope:Vec::new(),
+            active_reservation:None,last_promotion:None,confirmed_scope:Vec::new(),
             domain: d.clone(),
             original_origin: origin,
             published,
@@ -1599,7 +1630,7 @@ pub(crate) mod tests {
             content_sha256: origin_hash,
         };
         let mut state = NativeNameCustody {
-            last_promotion:None,confirmed_scope:Vec::new(),
+            active_reservation:None,last_promotion:None,confirmed_scope:Vec::new(),
             domain: d.clone(),
             original_origin: origin.clone(),
             published: empty.clone(),
@@ -1767,7 +1798,7 @@ pub(crate) mod tests {
                     )
                     .unwrap();
                 state = NativeNameCustody {
-                    last_promotion:None,confirmed_scope:Vec::new(),
+                    active_reservation:None,last_promotion:None,confirmed_scope:Vec::new(),
                     domain: d.clone(),
                     original_origin: origin.clone(),
                     published: root,

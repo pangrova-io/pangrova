@@ -2,16 +2,16 @@
 use super::*;
 use meta_protocol::{
     journal::{
-        acceptance::{QueryJournalRecord, query_acceptance_key},
+        acceptance::{query_acceptance_key, QueryJournalRecord},
         provider::MAX_JOURNAL_EVENT_BYTES,
     },
     managed::{
         format::{ManagedFormatJournal, OrdinaryNativeAdmission},
-        policy::{SignedNativeProofPolicy, native_proof_policy_key},
+        policy::{native_proof_policy_key, SignedNativeProofPolicy},
     },
     source::{
-        query::{OriginalQueryAdmission, admission_key},
-        subject::{SourceSubjectAttestation, source_subject_key},
+        query::{admission_key, OriginalQueryAdmission},
+        subject::{source_subject_key, SourceSubjectAttestation},
     },
 };
 impl SourceSnapshotContext<'_, '_> {
@@ -129,38 +129,95 @@ impl SourceSnapshotContext<'_, '_> {
         let g = self.generation;
         let Phase::Staging {
             window,
-            fold: None,
+            fold,
             changed_at,
         } = &j.phase
         else {
             return Err(err("original reservation is not staging"));
         };
+        if let Some(e) = j.window_witness.as_ref() {
+            e.require(&j.write, &j.phase).map_err(err)?;
+            let (_, p) = SignedNativeProofPolicy::decode(
+                &self.raw(&native_proof_policy_key(g).map_err(err)?)?,
+            )
+            .map_err(err)?;
+            if let Some(seal) = &e.latest {
+                seal.require(&j.write, &window.checkpoint).map_err(err)?;
+                let [sdk] = seal.source.active.as_slice() else {
+                    return Err(err("missing actual previously verified SDK slot"));
+                };
+                for slot in [sdk, &seal.first.slot, &seal.second.slot] {
+                    self.check_original_page_actor(&j.write, slot, &p)?;
+                }
+            }
+            if let Some(f) = fold {
+                let a = e
+                    .active
+                    .as_ref()
+                    .ok_or_else(|| err("checkpoint fold lost original evidence"))?;
+                for page in [&a.first, &a.second].into_iter().flatten() {
+                    self.check_original_page_actor(&j.write, &page.slot, &p)?;
+                }
+                if let Some(page) = &f.pending_page {
+                    self.check_original_page_actor(&j.write, page, &p)?;
+                }
+            }
+            if window.active.is_empty() {
+                return if e.latest.is_some() && e.active.is_none() && fold.is_none() {
+                    Ok(())
+                } else {
+                    Err(err("uncorroborated empty SDK window"))
+                };
+            }
+        } else if fold.is_some()
+            || window.checkpoint != meta_protocol::managed::slots::NativeSlotCheckpoint::empty()
+        {
+            return Err(err("positive SDK checkpoint lacks physical proof"));
+        }
         let [only] = window.active.as_slice() else {
             return Err(err("not the first immutable slot reservation"));
         };
-        if c.active.is_none() {
-            let seal = c
-                .last_promotion
-                .as_ref()
-                .ok_or_else(|| err("positive native name root lacks its two original witnesses"))?;
-            let promoted = c
-                .published
+        let held = j.window_witness.as_ref().and_then(|v| v.name.as_ref());
+        if held.is_some() || c.active.is_none() {
+            let (seal, root) = if let Some(h) = held {
+                (&h.evidence, &h.root)
+            } else {
+                (
+                    c.last_promotion
+                        .as_deref()
+                        .ok_or_else(|| err("missing positive name proof"))?,
+                    &c.published,
+                )
+            };
+            let promoted = root
                 .last_promoted
                 .ok_or_else(|| err("native name root never promoted"))?;
             if !promoted.at_or_before(*changed_at)
                 || !only.current_applied().at_or_before(*changed_at)
                 || only.plan != seal.original.plan
                 || only.reserved_at != seal.original.reserved_at
-                || only.plan.ordinal != 1
-                || window.checkpoint != meta_protocol::managed::slots::NativeSlotCheckpoint::empty()
+                || Some(only.plan.ordinal)
+                    != window.checkpoint.original_verified_count.checked_add(1)
             {
                 return Err(err("SDK target differs from the witnessed promotion"));
             }
-            self.check_native_promotion(c)?;
+            if held.is_none() {
+                self.check_native_promotion(c)?;
+            }
+            seal.require(&c.domain, root, &j.write).map_err(err)?;
+
             let (_, p) = SignedNativeProofPolicy::decode(
                 &self.raw(&native_proof_policy_key(g).map_err(err)?)?,
             )
             .map_err(err)?;
+            for pg in [&seal.fold.first_verified_slot, &seal.fold.pending_page] {
+                self.check_original_page_actor(
+                    &j.write,
+                    pg.as_ref()
+                        .ok_or_else(|| err("original name witness missing"))?,
+                    &p,
+                )?;
+            }
             self.check_original_page_actor(&j.write, only, &p)?;
             if let Some(a) = ordinary_owner {
                 use meta_protocol::{
@@ -219,7 +276,9 @@ impl SourceSnapshotContext<'_, '_> {
             .active
             .as_ref()
             .ok_or_else(|| err("global name custody did not start"))?;
-        if c.changed_at != *changed_at || c.published != NativeNameRoot::empty() {
+        if c.changed_at != *changed_at
+            || (c.published != NativeNameRoot::empty() && c.active_reservation.is_none())
+        {
             return Err(err("different global reservation cut"));
         }
         if let Some(a) = ordinary_owner {
@@ -280,9 +339,8 @@ impl SourceSnapshotContext<'_, '_> {
             .map_err(err)?;
         if only.reserved_at != f.created
             || !only.reserved_at.at_or_before(*changed_at)
-            || only.plan.ordinal != 1
+            || Some(only.plan.ordinal) != window.checkpoint.original_verified_count.checked_add(1)
             || only.plan.kind != meta_protocol::managed::slots::NativeSlotKind::IcebergOriginal
-            || window.checkpoint != meta_protocol::managed::slots::NativeSlotCheckpoint::empty()
             || only.plan.reservation.sequence().map_err(err)?.is_none()
             || j.created.index >= only.reserved_at.index
             || !j.created.at_or_before(only.reserved_at)
@@ -296,26 +354,36 @@ impl SourceSnapshotContext<'_, '_> {
             managed::{
                 names::{NativeNameClaim, NativeNameFold, NativeNameKeyKind},
                 slots::{
-                    MAX_ACTIVE_WINDOW_BYTES, MAX_ACTIVE_WINDOW_SLOTS, NativeSlotDomain,
-                    NativeSlotWindow,
+                    NativeSlotDomain, NativeSlotWindow, MAX_ACTIVE_WINDOW_BYTES,
+                    MAX_ACTIVE_WINDOW_SLOTS,
                 },
             },
         };
-        let base = NativeSlotWindow::new(
-            MAX_ACTIVE_WINDOW_SLOTS as u16,
-            MAX_ACTIVE_WINDOW_BYTES as u64,
-        )
-        .map_err(err)?;
+        let base = NativeSlotWindow {
+            checkpoint: window.checkpoint.clone(),
+            ..NativeSlotWindow::new(
+                MAX_ACTIVE_WINDOW_SLOTS as u16,
+                MAX_ACTIVE_WINDOW_BYTES as u64,
+            )
+            .map_err(err)?
+        };
         let d = NativeSlotDomain { write: &j.write };
-        let primary =
-            OriginalPath::empty_tree(&d, d.primary_identity(only.plan.reservation).map_err(err)?)
-                .map_err(err)?;
-        let target = OriginalPath::empty_tree(
-            &d,
+        let proof = |idx: usize, identity: Vec<u8>| -> io::Result<OriginalPath> {
+            match c
+                .active_reservation
+                .as_ref()
+                .map(|r| r.initial.paths[idx].as_slice())
+            {
+                Some(path) if !path.is_empty() => OriginalPath::decode(path, &d).map_err(err),
+                _ => OriginalPath::empty_tree(&d, identity).map_err(err),
+            }
+        };
+        let primary = proof(2, d.primary_identity(only.plan.reservation).map_err(err)?)?;
+        let target = proof(
+            3,
             d.target_identity(&only.plan.target.object_key)
                 .map_err(err)?,
-        )
-        .map_err(err)?;
+        )?;
         let expected = base
             .reserve(
                 &j.write,
@@ -327,20 +395,39 @@ impl SourceSnapshotContext<'_, '_> {
             .map_err(err)?;
         let name = NativeNameClaim::from_slot(&j.write, only).map_err(err)?;
         let domain = &c.domain;
-        let key = OriginalPath::empty_tree(
-            domain,
-            domain
-                .identity(&name, NativeNameKeyKind::ScopeKey)
-                .map_err(err)?,
-        )
-        .map_err(err)?;
-        let uri = OriginalPath::empty_tree(
-            domain,
-            domain
-                .identity(&name, NativeNameKeyKind::ProviderUri)
-                .map_err(err)?,
-        )
-        .map_err(err)?;
+        let key = if let Some(p) = c
+            .active_reservation
+            .as_ref()
+            .filter(|p| !p.initial.paths[0].is_empty())
+        {
+            if p.initial.target != only.plan.target || p.initial.id != only.plan.reservation {
+                return Err(err("different witness for the SDK reservation"));
+            }
+            OriginalPath::decode(&p.initial.paths[0], domain).map_err(err)?
+        } else {
+            OriginalPath::empty_tree(
+                domain,
+                domain
+                    .identity(&name, NativeNameKeyKind::ScopeKey)
+                    .map_err(err)?,
+            )
+            .map_err(err)?
+        };
+        let uri = if let Some(p) = c
+            .active_reservation
+            .as_ref()
+            .filter(|p| !p.initial.paths[1].is_empty())
+        {
+            OriginalPath::decode(&p.initial.paths[1], domain).map_err(err)?
+        } else {
+            OriginalPath::empty_tree(
+                domain,
+                domain
+                    .identity(&name, NativeNameKeyKind::ProviderUri)
+                    .map_err(err)?,
+            )
+            .map_err(err)?
+        };
         if expected != *window {
             return Err(err("initial SDK reservation did not match its issued slot"));
         }
@@ -403,7 +490,7 @@ impl SourceSnapshotContext<'_, '_> {
             .map_err(err)?;
         if let Some(second) = &f.pending_page {
             use meta_protocol::{
-                index::pages::{OriginalIndexReader, PathReadLimits, read_path},
+                index::pages::{read_path, OriginalIndexReader, PathReadLimits},
                 object::ImmutableObjectRef,
                 storage::CodecError,
             };
@@ -420,19 +507,26 @@ impl SourceSnapshotContext<'_, '_> {
                 }
             }
             let v = first.require_verified(&j.write).map_err(err)?;
-            let path = read_path(
-                domain,
-                left.first_page.as_ref(),
-                &domain
-                    .identity(&name, NativeNameKeyKind::ProviderUri)
-                    .map_err(err)?,
-                &mut First(&v.ack.original, bytes),
-                PathReadLimits {
-                    max_page_reads: 1,
-                    max_total_bytes: bytes.len() as u64,
-                },
-            )
-            .map_err(err)?;
+            let path = if let Some(r) = &c.active_reservation {
+                if r.after_scope_uri.is_empty() {
+                    return Err(err("missing post-scope URI witness"));
+                }
+                OriginalPath::decode(&r.after_scope_uri, domain).map_err(err)?
+            } else {
+                read_path(
+                    domain,
+                    left.first_page.as_ref(),
+                    &domain
+                        .identity(&name, NativeNameKeyKind::ProviderUri)
+                        .map_err(err)?,
+                    &mut First(&v.ack.original, bytes),
+                    PathReadLimits {
+                        max_page_reads: 1,
+                        max_total_bytes: bytes.len() as u64,
+                    },
+                )
+                .map_err(err)?
+            };
             self.check_original_page_actor(&j.write, second, &policy)?;
             left = left
                 .reserve_page(

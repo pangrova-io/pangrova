@@ -185,78 +185,17 @@ pub fn reserve_first_original(
     ),
     CodecError,
 > {
-    use crate::{
-        index::pages::OriginalPath,
-        managed::{
-            names::{NativeNameClaim, NativeNameFold, NativeNameKeyKind, NativeNameRoot},
-            slots::{
-                MAX_ACTIVE_WINDOW_BYTES, MAX_ACTIVE_WINDOW_SLOTS, NativeSlotDomain, NativeSlotKind,
-                NativeSlotPlan, NativeSlotWindow,
-            },
-        },
-    };
-    let write = &j.write;
-    let root = &custody.published;
-    if !matches!(j.phase, ManagedFormatJournalPhase::PendingNeverDispatched)
-        || j.created.index >= at.index
-        || !j.created.at_or_before(at)
-        || custody.changed_at.index >= at.index
-        || !custody.changed_at.at_or_before(at)
-        || custody.active.is_some()
-        || root != &NativeNameRoot::empty()
-        || write.owner != source.owner.write.owner
-        || write.fingerprint != source.owner.write.commit_fingerprint
-        || write.identity.table_root != source.owner.table_root
-        || write.proof_namespace.exclusive_namespace_sha256
-            != custody.domain.exclusive_namespace_sha256
-    {
-        return Err(CodecError::Inconsistent);
-    }
     source.validate()?;
-    let w = NativeSlotWindow::new(
-        MAX_ACTIVE_WINDOW_SLOTS as u16,
-        MAX_ACTIVE_WINDOW_BYTES as u64,
-    )?;
-    let d = NativeSlotDomain { write };
-    let primary = OriginalPath::empty_tree(&d, d.primary_identity(id)?)?;
-    let target = OriginalPath::empty_tree(&d, d.target_identity(&source.target.object_key)?)?;
-    let next = w.reserve(
-        write,
-        NativeSlotPlan {
-            reservation: id,
-            ordinal: 1,
-            write_sha256: write.commitment()?,
-            kind: NativeSlotKind::IcebergOriginal,
-            target: source.target.clone(),
-        },
-        &primary,
-        &target,
-        at,
-    )?;
-    let [original] = next.active.as_slice() else {
-        return Err(CodecError::Inconsistent);
-    };
-    let claim = NativeNameClaim::from_slot(write, original)?;
-    let d = &custody.domain;
-    let scope = OriginalPath::empty_tree(d, d.identity(&claim, NativeNameKeyKind::ScopeKey)?)?;
-    let uri = OriginalPath::empty_tree(d, d.identity(&claim, NativeNameKeyKind::ProviderUri)?)?;
-    let fold = NativeNameFold::begin(d, root, write, original, &scope, &uri, at)?;
-    let c = crate::managed::names::NativeNameCustody {
-        active: Some(fold),
-        changed_at: at,
-        ..custody.clone()
-    };
-    let j = ManagedFormatJournal {
-        phase: ManagedFormatJournalPhase::Staging {
-            window: next,
-            fold: None,
-            changed_at: at,
-        },
-        ..j.clone()
-    };
-    j.commitment()?;
-    c.commitment()?;
-    Ok((j, c))
+    if !matches!(j.phase,ManagedFormatJournalPhase::PendingNeverDispatched)
+        || !source.owner.write.owner.eq(&j.write.owner)
+        || j.write.fingerprint!=source.owner.write.commit_fingerprint
+        || j.write.identity.table_root!=source.owner.table_root
+        || custody.published!=crate::managed::names::NativeNameRoot::empty(){return Err(CodecError::Inconsistent)}
+    // Old initial reservation uses the same planner. Four empty paths are lawful
+    // only against the physically qualified empty name and per-write roots.
+    let requested=NativeOriginalReservation{id,target:source.target.clone(),paths:Default::default()};
+    native_reserve::reserve(j,custody,&requested,id,at)
+
 }
 
 #[cfg(test)]
@@ -341,7 +280,7 @@ mod tests {
         req.redo_committed_at += 1;
         assert_ne!(req.operation(&w).unwrap(), old);
         req.redo_committed_at -= 1;
-        let j = ManagedFormatJournal {
+        let j = ManagedFormatJournal {window_witness:None,
             write: w.clone(),
             created: at(4),
             phase: ManagedFormatJournalPhase::PendingNeverDispatched,
@@ -354,7 +293,7 @@ mod tests {
         ad.require_journal(&j).unwrap();
         let n = &w.proof_namespace;
         let new = NativeNameCustody {
-            last_promotion:None,confirmed_scope:Vec::new(),
+            active_reservation:None,last_promotion:None,confirmed_scope:Vec::new(),
             domain: NativeNameDomain {
                 exclusive_namespace_sha256: n.exclusive_namespace_sha256,
                 proof_root_uri: n.root_uri.clone(),
@@ -385,7 +324,7 @@ mod tests {
                 scope_sha256: t.storage_namespace_sha256,
                 object_key: "db/t/metadata/manifest.avro".into(),
                 size_bytes: 25,
-                content_sha256: [34; 32],
+                content_sha256: Sha256::digest([34; 25]).into(),
             },
         };
         let id = NativeSlotId::from_sequence(1).unwrap();

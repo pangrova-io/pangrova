@@ -71,6 +71,7 @@ public final class ManagedNativeSlotClient {
      * Page bytes are returned only to the signed writer; an observer receives an acknowledged
      * object only.
      */
+    public record Checkpoint(UUID source,int stage){}
     public record Observation(
             String journal,
             String custody,
@@ -79,7 +80,11 @@ public final class ManagedNativeSlotClient {
             ByteString path,
             ByteString pageBytes,
             Optional<Slot> slot,
-            Instant validThrough) {
+            Instant validThrough,Optional<ReserveSdkTarget> reservation,Optional<Checkpoint> checkpoint) {
+        public Observation(String journal,String custody,Actor actor,Actor peer,boolean metadataObject,
+                ByteString path,ByteString pageBytes,Optional<Slot> slot,Instant validThrough){
+            this(journal,custody,actor,peer,metadataObject,path,pageBytes,slot,validThrough,Optional.empty(),Optional.empty());
+        }
         /** Never substitutes for PKIX or hostname verification. Only the actual original peer is trusted. */
         public javax.net.ssl.X509ExtendedTrustManager peerTrust(java.nio.file.Path roots){
             try{return MetaPeerTrust.create(roots,peer.certificateSha256());}
@@ -98,6 +103,10 @@ public final class ManagedNativeSlotClient {
             Instant end,
             MetaCallDeadline flow)
             throws IOException {
+        return read(w,admission,target,observer,false,cold,end,flow);
+    }
+    public Observation read(Write w,ByteString admission,TransferTarget target,boolean observer,boolean checkpoint,
+                            ProofPages cold,Instant end,MetaCallDeadline flow)throws IOException{
         Objects.requireNonNull(cold);
         if (admission.size() != 32) throw bad();
         var pages = new ArrayList<Page>();
@@ -105,7 +114,7 @@ public final class ManagedNativeSlotClient {
         String j = null, c = null;
         flow.limit(end);
         for (int n = 0; n <= 32; n++) {
-            var raw = probe(w, admission, target, observer, j, c, pages);
+            var raw = probe(w, admission, target, observer, checkpoint,j, c, pages);
             if (raw.length > PACKET) throw bad();
             var id = w.identity();
             var req =
@@ -167,6 +176,32 @@ public final class ManagedNativeSlotClient {
                     continue;
                 }
                 ByteString path = ByteString.EMPTY, body = ByteString.EMPTY;
+                if(which==6 && checkpoint){
+                    UUID source=new UUID(in.readLong(),in.readLong());int stage=in.readUnsignedByte();Optional<Slot> ss=Optional.empty();
+                    if(observer){
+                        if(stage!=5)throw bad();ss=Optional.of(slot(in));
+                    }else if(stage==2){
+                        int len=in.readUnsignedShort();if(len>32768)throw bad();path=ByteString.copyFrom(bytes(in,len));
+                        len=in.readInt();if(len<=0||len>PACKET/2)throw bad();body=ByteString.copyFrom(bytes(in,len));
+                        int has=in.readUnsignedByte();if(has>1)throw bad();if(has==1)ss=Optional.of(slot(in));
+                    }else if(stage!=1&&stage!=3&&stage!=4)throw bad();
+                    if(ss.isPresent() && (!(ss.get().address() instanceof WriteCheckpoint)
+                             ||(observer && ss.get().phase()!=Phase.ACKNOWLEDGED)
+                             ||(!observer && (!ss.get().target().contentSha256().equals(Sha256Digests.sha256Hex(body.toByteArray()))
+                                             ||ss.get().target().sizeBytes()!=body.size()))))throw bad();
+                    if(in.read()!=-1)throw bad();
+                    return new Observation(j,c,actor,peer,false,path,body,ss,through,Optional.empty(),Optional.of(new Checkpoint(source,stage)));
+                }
+                if(checkpoint)throw bad();
+                if(which==5 && !observer){
+                    UUID serial=new UUID(in.readLong(),in.readLong());var expected=ImmutableRootRefCodec.readBoundedTarget(in,Long.MAX_VALUE);
+                    var checked=new TransferTarget(expected.target(),expected.contentSha256());
+                    ArrayList<ByteString> paths=new ArrayList<>(4);int left=24576;
+                    for(int i=0;i<4;i++){int size=in.readUnsignedShort();if(size>left)throw bad();left-=size;paths.add(ByteString.copyFrom(bytes(in,size)));}
+                    if(!checked.equals(target)||in.read()!=-1)throw bad();
+                    return new Observation(j,c,actor,peer,false,ByteString.EMPTY,ByteString.EMPTY,Optional.empty(),through,
+                            Optional.of(new ReserveSdkTarget(serial,checked,paths)),Optional.empty());
+                }
                 Optional<Slot> slot;
                 if (which == 2 && !observer) {
                     int len = in.readUnsignedShort();
@@ -209,7 +244,7 @@ public final class ManagedNativeSlotClient {
             Write w,
             ByteString a,
             TransferTarget target,
-            boolean observer,
+            boolean observer,boolean checkpoint,
             String j,
             String c,
             List<Page> pages) {
@@ -218,7 +253,7 @@ public final class ManagedNativeSlotClient {
                     out.writeByte(1);
                     ManagedFormatIntentCodec.write(out, w);
                     a.writeTo(out);
-                    out.writeByte(observer ? 1 : 0);
+                    out.writeByte((observer?1:0)|(checkpoint?2:0));
                     out.write(target.canonicalBytes(Long.MAX_VALUE));
                     if (j == null) {
                         if (c != null || !pages.isEmpty()) throw bad();
@@ -250,6 +285,7 @@ public final class ManagedNativeSlotClient {
                                         id,
                                         hash(r),
                                         ByteString.copyFrom(bytes(r, 32 + 2 * 256 * 32)));
+                        case 2 -> new WriteCheckpoint(id);
                         case 3 -> new GlobalNamePage(id, hash(r));
                         default -> throw bad();
                     };

@@ -4,12 +4,12 @@
 //! never a caller-selected object URI and never a physical write permit.
 use super::*;
 use crate::{
-    index::pages::{OriginalIndexReader, PathReadLimits, read_path},
+    index::pages::{read_path, OriginalIndexReader, PathReadLimits},
     managed::{
         names::{NativeNameClaim, NativeNameClaimProof, NativeNameCustody, NativeNameKeyKind},
         slots::{
-            NativeSlot, NativeSlotActor, NativeSlotKind, NativeSlotPhase,
-            effects::NativeSlotAddress,
+            effects::NativeSlotAddress, NativeSlot, NativeSlotActor, NativeSlotKind,
+            NativeSlotPhase,
         },
     },
     object::ImmutableObjectTarget,
@@ -21,6 +21,7 @@ pub struct ManagedNativeSlotQuery {
     pub write: ManagedFormatWrite,
     pub admission: Hash,
     pub observer: bool,
+    pub checkpoint: bool,
     pub target: ImmutableObjectTarget,
     pub cut: Option<(Hash, Hash)>,
     pub pages: Vec<(ImmutableObjectRef, Vec<u8>)>,
@@ -34,7 +35,7 @@ impl ManagedNativeSlotQuery {
         self.write.append(&mut b)?;
         nonzero(&self.admission)?;
         b.extend(self.admission);
-        b.push(self.observer as u8);
+        b.push(self.observer as u8 | ((self.checkpoint as u8) << 1));
         self.target
             .append_native_slot(&mut b, crate::managed::slots::MAX_OBJECT_BYTES)?;
         match self.cut {
@@ -76,11 +77,12 @@ impl ManagedNativeSlotQuery {
         }
         let write = ManagedFormatWrite::read(&mut r)?;
         let admission = hash(&mut r)?;
-        let observer = match r.u8()? {
-            0 => false,
-            1 => true,
-            _ => return Err(CodecError::Kind),
-        };
+        let mode = r.u8()?;
+        if mode > 3 {
+            return Err(CodecError::Kind);
+        }
+        let observer = mode & 1 != 0;
+        let checkpoint = mode & 2 != 0;
         let target = ImmutableObjectTarget::read_native_slot(
             &mut r,
             crate::managed::slots::MAX_OBJECT_BYTES,
@@ -106,6 +108,7 @@ impl ManagedNativeSlotQuery {
             write,
             admission,
             observer,
+            checkpoint,
             target,
             cut,
             pages,
@@ -119,7 +122,9 @@ impl ManagedNativeSlotQuery {
         &self,
         j: &ManagedFormatJournal,
         c: &NativeNameCustody,
-        actor: &NativeSlotActor, peer:&NativeSlotActor,
+        actor: &NativeSlotActor,
+        peer: &NativeSlotActor,
+        next_id: Option<crate::managed::slots::NativeSlotId>,
     ) -> Result<Vec<u8>, CodecError> {
         let packet = self.encode()?;
         if self.write != j.write {
@@ -131,24 +136,25 @@ impl ManagedNativeSlotQuery {
         if self.cut.is_some_and(|v| v != (h, g)) {
             return Err(CodecError::Inconsistent);
         }
-        if actor.certificate_sha256==peer.certificate_sha256 || actor.permanent_process_sha256==peer.permanent_process_sha256{return Err(CodecError::Inconsistent)}
+        if actor.certificate_sha256 == peer.certificate_sha256
+            || actor.permanent_process_sha256 == peer.permanent_process_sha256
+        {
+            return Err(CodecError::Inconsistent);
+        }
         let mut b = vec![2];
         b.extend(Sha256::digest(&packet));
         b.extend(h);
         b.extend(g);
-        actor.append(&mut b)?;peer.append(&mut b)?;
+        actor.append(&mut b)?;
+        peer.append(&mut b)?;
         let prefix = b.len();
-        let ManagedFormatJournalPhase::Staging { window, .. } = &j.phase else {
-            return Err(CodecError::Inconsistent);
-        };
-        let original = window
-            .active
-            .iter()
-            .find(|s| {
+        let original = match &j.phase {
+            ManagedFormatJournalPhase::Staging { window, .. } => window.active.iter().find(|s| {
                 s.plan.target == self.target && s.plan.kind == NativeSlotKind::IcebergOriginal
-            })
-            .ok_or(CodecError::Inconsistent)?;
-        let claim = NativeNameClaim::from_slot(w, original)?;
+            }),
+            ManagedFormatJournalPhase::PendingNeverDispatched => None,
+            _ => return Err(CodecError::Inconsistent),
+        };
         let mut provider = Pages {
             selected: self,
             used: vec![false; self.pages.len()],
@@ -159,6 +165,130 @@ impl ManagedNativeSlotQuery {
             max_total_bytes: MAX_PACKET as u64,
         };
         let result = (|| -> Result<(), CodecError> {
+            let recovered = if original.is_none() && !self.observer {
+                if let ManagedFormatJournalPhase::Staging { window, .. } = &j.phase {
+                    native_checkpoint::recovered(w, window, &self.target, &mut provider)?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if self.checkpoint {
+                use crate::managed::slots::{NativeSlotDomain, NativeSlotPhase};
+                let ManagedFormatJournalPhase::Staging { window, fold, .. } = &j.phase else {
+                    return Err(CodecError::Inconsistent);
+                };
+                b.push(6);
+                if let Some(sdk) = &recovered {
+                    b.extend(sdk.plan.reservation.0);
+                    b.push(4);
+                    return Ok(());
+                }
+                if window.active.is_empty() {
+                    if self.observer || fold.is_some() {
+                        return Err(CodecError::Inconsistent);
+                    }
+                    let last = j
+                        .window_witness
+                        .as_ref()
+                        .and_then(|v| v.latest.as_ref())
+                        .ok_or(CodecError::Inconsistent)?;
+                    let [sdk] = last.source.active.as_slice() else {
+                        return Err(CodecError::Inconsistent);
+                    };
+                    last.require(w, &window.checkpoint)?;
+                    if sdk.plan.target != self.target {
+                        return Err(CodecError::Inconsistent);
+                    }
+                    b.extend(sdk.plan.reservation.0);
+                    b.push(4);
+                    return Ok(());
+                }
+                let [sdk] = window.active.as_slice() else {
+                    return Err(CodecError::Inconsistent);
+                };
+                if sdk.plan.target != self.target {
+                    return Err(CodecError::Inconsistent);
+                }
+                sdk.require_verified(w)?;
+                b.extend(sdk.plan.reservation.0);
+                let Some(f) = fold else {
+                    if self.observer {
+                        return Err(CodecError::Inconsistent);
+                    }
+                    b.push(1);
+                    return Ok(());
+                };
+                if self.observer {
+                    let p = f.pending_page.as_ref().ok_or(CodecError::Inconsistent)?;
+                    if !matches!(p.phase, NativeSlotPhase::Acknowledged(_)) {
+                        return Err(CodecError::Inconsistent);
+                    }
+                    b.push(5);
+                    return slot_view(
+                        &mut b,
+                        w,
+                        p,
+                        &NativeSlotAddress::WriteCheckpoint {
+                            reservation: p.plan.reservation,
+                        },
+                        actor,
+                    );
+                }
+                if f.folded == 1 && f.pending_page.is_none() && f.primary_pending.is_none() {
+                    b.push(3);
+                    return Ok(());
+                }
+                let d = NativeSlotDomain { write: w };
+                let (root, id) = native_checkpoint::coordinates(w, window, f)?;
+                let p = read_path(&d, root, &id, &mut provider, limits())?;
+                let raw = if root.is_none() {
+                    vec![]
+                } else {
+                    p.encode(&d)?
+                };
+                let data = native_checkpoint::bytes(w, window, f, &p)?;
+                if raw.len() > 32768 || data.len() > MAX_PACKET / 2 {
+                    return Err(CodecError::Bounds);
+                }
+                b.push(2);
+                b.extend((raw.len() as u16).to_be_bytes());
+                b.extend(raw);
+                b.extend((data.len() as u32).to_be_bytes());
+                b.extend(data);
+                if let Some(s) = &f.pending_page {
+                    b.push(1);
+                    slot_view(
+                        &mut b,
+                        w,
+                        s,
+                        &NativeSlotAddress::WriteCheckpoint {
+                            reservation: s.plan.reservation,
+                        },
+                        actor,
+                    )?;
+                } else {
+                    b.push(0)
+                }
+                return Ok(());
+            }
+            let Some(original) = original.or(recovered.as_ref()) else {
+                if self.observer {
+                    return Err(CodecError::Inconsistent);
+                }
+                let plan = NativeOriginalReservation::read_paths(
+                    j,
+                    c,
+                    &self.target,
+                    next_id.ok_or(CodecError::Bounds)?,
+                    &mut provider,
+                )?;
+                b.push(5);
+                plan.append(&mut b)?;
+                return Ok(());
+            };
+            let claim = NativeNameClaim::from_slot(w, original)?;
             let d = &c.domain;
             let root = c.published.node(d)?;
             let mut path = |root: Option<&crate::index::pages::NodeRef>, kind| {

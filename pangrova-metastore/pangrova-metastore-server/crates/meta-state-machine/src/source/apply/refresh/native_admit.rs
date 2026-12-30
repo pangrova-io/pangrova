@@ -168,7 +168,7 @@ impl Transition<'_>{
         let cmd=self.cmd;let at=self.applied;
         let Some((_,terminal))=qualified(s,i,&cmd.route,cmd.observed_at,self.provider)? else{return Err(PlanError::Denied)};
         if let Some(replay)=self.admit_ddl(s)?{return Ok(replay)}
-        let j=ManagedFormatJournal{write:i.write.clone(),created:at,phase:ManagedFormatJournalPhase::PendingNeverDispatched};
+        let j=ManagedFormatJournal{window_witness:None,write:i.write.clone(),created:at,phase:ManagedFormatJournalPhase::PendingNeverDispatched};
         let a=PrivateNativeAdmission{request:request.clone(),original_write:i.write.commitment().map_err(err)?,created:at,terminal};
         a.require_journal(&j).map_err(err)?;
         let execution=&request.original.owner.execution_id;

@@ -9,9 +9,9 @@ use crate::{
     managed::{
         names::{NativeNameCustody, NativeNameFold, NativeNameKeyKind},
         slots::{
+            effects::{NativeSlotAddress, NativeSlotEffectIntent, SelectedSlotCustody},
             NativeSlot, NativeSlotActor, NativeSlotId, NativeSlotKind, NativeSlotPhase,
             NativeSlotPlan,
-            effects::{NativeSlotAddress, NativeSlotEffectIntent, SelectedSlotCustody},
         },
     },
     object::ImmutableObjectTarget,
@@ -29,6 +29,19 @@ pub struct NativeSlotControl {
 /// it is never the absence of an external object or proof for a non-empty tree.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NativeControlStep {
+    ReserveOriginal(NativeOriginalReservation),
+    BeginCheckpoint {
+        reservation: NativeSlotId,
+    },
+    ReserveCheckpointPage {
+        path: Vec<u8>,
+    },
+    ConfirmCheckpointPage {
+        path: Vec<u8>,
+    },
+    CompleteCheckpoint {
+        reservation: NativeSlotId,
+    },
     ReserveNamePage {
         path: Vec<u8>,
     },
@@ -52,7 +65,12 @@ impl NativeSlotControl {
         matches!(self.step, NativeControlStep::Verify { .. })
     }
     pub fn newly_issued(&self) -> bool {
-        matches!(self.step, NativeControlStep::ReserveNamePage { .. })
+        matches!(
+            self.step,
+            NativeControlStep::ReserveNamePage { .. }
+                | NativeControlStep::ReserveOriginal(_)
+                | NativeControlStep::ReserveCheckpointPage { .. }
+        )
     }
     pub(crate) fn append(&self, b: &mut Vec<u8>) -> Result<(), CodecError> {
         nonzero(&self.expected_journal)?;
@@ -61,6 +79,31 @@ impl NativeSlotControl {
         b.extend(self.expected_custody);
         self.actor.append(b)?;
         match &self.step {
+            NativeControlStep::BeginCheckpoint { reservation }
+            | NativeControlStep::CompleteCheckpoint { reservation } => {
+                b.push(
+                    if matches!(self.step, NativeControlStep::BeginCheckpoint { .. }) {
+                        6
+                    } else {
+                        9
+                    },
+                );
+                reservation.sequence()?.ok_or(CodecError::Inconsistent)?;
+                b.extend(reservation.0);
+            }
+            NativeControlStep::ReserveCheckpointPage { path }
+            | NativeControlStep::ConfirmCheckpointPage { path } => {
+                b.push(if self.newly_issued() { 7 } else { 8 });
+                if path.len() > MAX_PATH {
+                    return Err(CodecError::Bounds);
+                }
+                b.extend((path.len() as u16).to_be_bytes());
+                b.extend(path);
+            }
+            NativeControlStep::ReserveOriginal(v) => {
+                b.push(5);
+                v.append(b)?;
+            }
             NativeControlStep::ReserveNamePage { path }
             | NativeControlStep::ConfirmNamePage { path } => {
                 b.push(if self.newly_issued() { 1 } else { 4 });
@@ -109,6 +152,29 @@ impl NativeSlotControl {
         let expected_custody = hash(r)?;
         let actor = NativeSlotActor::read(r)?;
         let step = match r.u8()? {
+            tag @ (6 | 9) => {
+                let reservation =
+                    NativeSlotId(r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?);
+                if tag == 6 {
+                    NativeControlStep::BeginCheckpoint { reservation }
+                } else {
+                    NativeControlStep::CompleteCheckpoint { reservation }
+                }
+            }
+            tag @ (7 | 8) => {
+                let n = usize::from(r.u16()?);
+                if n > MAX_PATH {
+                    return Err(CodecError::Bounds);
+                }
+                let path = r.take(n)?.to_vec();
+                if tag == 7 {
+                    NativeControlStep::ReserveCheckpointPage { path }
+                } else {
+                    NativeControlStep::ConfirmCheckpointPage { path }
+                }
+            }
+
+            5 => NativeControlStep::ReserveOriginal(NativeOriginalReservation::read(r)?),
             tag @ (1 | 4) => {
                 let n = usize::from(r.u16()?);
                 if n > MAX_PATH {
@@ -178,7 +244,11 @@ impl<'a> SelectedNativePages<'a> {
         {
             return Err(CodecError::Inconsistent);
         }
-        if !matches!(j.phase, ManagedFormatJournalPhase::Staging { .. }) {
+        if !matches!(
+            j.phase,
+            ManagedFormatJournalPhase::Staging { .. }
+                | ManagedFormatJournalPhase::PendingNeverDispatched
+        ) {
             return Err(CodecError::Inconsistent);
         }
         Ok(Self { j, c })
@@ -233,6 +303,17 @@ impl<'a> SelectedNativePages<'a> {
             return Err(CodecError::Inconsistent);
         };
         let (slot, selected) = match address {
+            NativeSlotAddress::WriteCheckpoint { reservation } => {
+                let ManagedFormatJournalPhase::Staging { fold: Some(f), .. } = &self.j.phase else {
+                    return Err(CodecError::Inconsistent);
+                };
+                let slot = f
+                    .pending_page
+                    .as_ref()
+                    .filter(|s| s.plan.reservation == *reservation)
+                    .ok_or(CodecError::Inconsistent)?;
+                (slot, SelectedSlotCustody::WriteCheckpoint)
+            }
             NativeSlotAddress::GlobalNamePage { .. } => {
                 let (f, _) = self.name()?;
                 (
@@ -295,6 +376,27 @@ impl<'a> SelectedNativePages<'a> {
         next: NativeSlot,
         at: PersistedLogId,
     ) -> Result<(ManagedFormatJournal, NativeNameCustody), CodecError> {
+        if slot.plan.kind == NativeSlotKind::CheckpointPage {
+            let ManagedFormatJournalPhase::Staging {
+                window,
+                fold: Some(f),
+                ..
+            } = &self.j.phase
+            else {
+                return Err(CodecError::Inconsistent);
+            };
+            let next = f.replace_page(&self.j.write, window, slot, next)?;
+            let after = ManagedFormatJournal {
+                phase: ManagedFormatJournalPhase::Staging {
+                    window: window.clone(),
+                    fold: Some(next),
+                    changed_at: at,
+                },
+                ..self.j.clone()
+            };
+            after.commitment()?;
+            return Ok((after, self.c.clone()));
+        }
         if slot.plan.kind != NativeSlotKind::GlobalNamePage {
             return self.changed(self.c.clone(), Some((slot, next)), at);
         }
@@ -358,6 +460,15 @@ impl<'a> SelectedNativePages<'a> {
                     return Err(CodecError::Inconsistent);
                 }
                 slot
+            }
+            NativeSlotAddress::WriteCheckpoint { reservation } => {
+                let ManagedFormatJournalPhase::Staging { fold: Some(f), .. } = &self.j.phase else {
+                    return Err(CodecError::Kind);
+                };
+                f.pending_page
+                    .as_ref()
+                    .filter(|v| v.plan.reservation == *reservation)
+                    .ok_or(CodecError::Inconsistent)?
             }
             NativeSlotAddress::GlobalNamePage { reservation, .. } => {
                 let (f, _) = self.name()?;
@@ -436,6 +547,20 @@ impl<'a> SelectedNativePages<'a> {
         let d = &self.c.domain;
         let root = &self.c.published;
         match &i.step {
+            NativeControlStep::BeginCheckpoint { .. }
+            | NativeControlStep::CompleteCheckpoint { .. }
+            | NativeControlStep::ReserveCheckpointPage { .. }
+            | NativeControlStep::ConfirmCheckpointPage { .. } => Ok((
+                native_checkpoint::transition(self.j, &i.step, issued, at)?,
+                self.c.clone(),
+            )),
+            NativeControlStep::ReserveOriginal(v) => native_reserve::reserve(
+                self.j,
+                self.c,
+                v,
+                issued.ok_or(CodecError::Inconsistent)?,
+                at,
+            ),
             NativeControlStep::Start {
                 address,
                 expected_slot,
@@ -513,12 +638,21 @@ impl<'a> SelectedNativePages<'a> {
                         prior: root.clone(),
                         fold: f.clone(),
                         original: original.clone(),
-                        scope_path: self.c.confirmed_scope.clone(),
+                        scope_path: self
+                            .c
+                            .active_reservation
+                            .as_ref()
+                            .map(|r| r.initial.paths[0].clone())
+                            .unwrap_or_else(|| self.c.confirmed_scope.clone()),
                         uri_path: path.encode(d)?,
                     };
                     v.require(d, &published, w)?;
                     (Some(Box::new(v)), Vec::new())
-                } else if issued.is_none() && f.first_page.is_none() && root.node(d)?.is_some() {
+                } else if issued.is_none()
+                    && f.first_page.is_none()
+                    && root.node(d)?.is_some()
+                    && self.c.active_reservation.is_none()
+                {
                     (self.c.last_promotion.clone(), path.encode(d)?)
                 } else {
                     (
@@ -526,8 +660,20 @@ impl<'a> SelectedNativePages<'a> {
                         self.c.confirmed_scope.clone(),
                     )
                 };
-                self.changed(
+                let promoted = active.is_none();
+                let (mut next, global) = self.changed(
                     NativeNameCustody {
+                        active_reservation: if active.is_some() {
+                            let mut holder = self.c.active_reservation.clone();
+                            if issued.is_some() && f.first_page.is_some() {
+                                if let Some(r) = holder.as_mut() {
+                                    r.after_scope_uri = path.encode(d)?
+                                }
+                            }
+                            holder
+                        } else {
+                            None
+                        },
                         active,
                         last_promotion,
                         confirmed_scope,
@@ -537,7 +683,27 @@ impl<'a> SelectedNativePages<'a> {
                     },
                     None,
                     at,
-                )
+                )?;
+                if promoted {
+                    let mut witness = next
+                        .window_witness
+                        .as_ref()
+                        .map(|v| (**v).clone())
+                        .unwrap_or_default();
+                    if witness.name.is_some() {
+                        return Err(CodecError::Inconsistent);
+                    }
+                    witness.name = Some(Box::new(native_checkpoint::ActiveName {
+                        root: global.published.clone(),
+                        evidence: *global
+                            .last_promotion
+                            .clone()
+                            .ok_or(CodecError::Inconsistent)?,
+                    }));
+                    next.window_witness = Some(Box::new(witness));
+                    next.commitment()?;
+                }
+                Ok((next, global))
             }
         }
     }
@@ -549,7 +715,7 @@ pub(super) fn check_first_original(
     mut custody: NativeNameCustody,
 ) {
     use crate::{
-        index::pages::{OriginalIndexReader, PathReadLimits, read_path},
+        index::pages::{read_path, OriginalIndexReader, PathReadLimits},
         managed::slots::effects::OriginalNativeSlotEffect as Effect,
     };
     use std::collections::BTreeMap;
@@ -601,6 +767,112 @@ pub(super) fn check_first_original(
     };
     let mut provider = Pages(BTreeMap::new());
     let mut tick = 6u64;
+    let store_slot = |mut journal: ManagedFormatJournal,
+                      mut custody: NativeNameCustody,
+                      addr: &dyn Fn(&NativeNameCustody) -> NativeSlotAddress,
+                      raw: Vec<u8>,
+                      provider: &mut Pages,
+                      tick: &mut u64| {
+        let a = addr(&custody);
+        let selected = SelectedNativePages::new(&journal, &custody).unwrap();
+        let (slot, _) = selected.locate(&a).unwrap();
+        let start = mk(
+            &journal,
+            &custody,
+            &wr,
+            NativeControlStep::Start {
+                address: a,
+                expected_slot: slot.commitment(&journal.write).unwrap(),
+                deadline: end,
+            },
+        );
+        (journal, custody) = selected.control(&start, &wr, None, now, at(*tick)).unwrap();
+        *tick += 1;
+        let call = |c: &NativeNameCustody, j: &ManagedFormatJournal, fx: Effect| {
+            let a = addr(c);
+            let selected = SelectedNativePages::new(j, c).unwrap();
+            let (slot, _) = selected.locate(&a).unwrap();
+            NativeSlotEffectIntent {
+                address: a,
+                expected_slot_sha256: slot.commitment(&j.write).unwrap(),
+                expected_journal_sha256: j.commitment().unwrap(),
+                effect: fx,
+            }
+        };
+        let select = SelectedNativePages::new(&journal, &custody).unwrap();
+        let (slot, _) = select.locate(&addr(&custody)).unwrap();
+        let NativeSlotPhase::Started(start) = &slot.phase else {
+            panic!("not started")
+        };
+        let once = start.claim(&journal.write, &slot.plan, &wr).unwrap();
+        let enter = call(
+            &custody,
+            &journal,
+            Effect::ProviderAdmit {
+                original_start: start.at,
+                provider: wr.clone(),
+                claim_sha256: once,
+            },
+        );
+        (journal, custody) = select.effect(&enter, &wr, now, at(*tick)).unwrap();
+        *tick += 1;
+        let select = SelectedNativePages::new(&journal, &custody).unwrap();
+        assert!(select.effect(&enter, &wr, now, at(*tick)).is_err());
+        let (slot, _) = select.locate(&addr(&custody)).unwrap();
+        let target = &slot.plan.target;
+        let actual = ImmutableObjectRef {
+            provider: target.provider,
+            scope_sha256: target.scope_sha256,
+            object_key: target.object_key.clone(),
+            version_id: format!("test-immutable-object-{}", tick),
+            size_bytes: raw.len() as i64,
+            content_sha256: Sha256::digest(&raw).into(),
+        };
+        let ack = call(
+            &custody,
+            &journal,
+            Effect::Acknowledge {
+                original_admitted: at(*tick - 1),
+                provider: wr.clone(),
+                claim_sha256: once,
+                original: actual.clone(),
+            },
+        );
+        (journal, custody) = select.effect(&ack, &wr, now, at(*tick)).unwrap();
+        *tick += 1;
+        provider
+            .0
+            .insert(actual.object_key.clone(), (actual.clone(), raw));
+        let observed = provider.read_original(&actual).unwrap();
+        let select = SelectedNativePages::new(&journal, &custody).unwrap();
+        let (slot, _) = select.locate(&addr(&custody)).unwrap();
+        let verify = NativeControlStep::Verify {
+            address: addr(&custody),
+            expected_slot: slot.commitment(&journal.write).unwrap(),
+            original: actual.clone(),
+            read_sha256: Sha256::digest(observed).into(),
+        };
+        assert!(select
+            .control(
+                &mk(&journal, &custody, &wr, verify.clone()),
+                &wr,
+                None,
+                now,
+                at(*tick)
+            )
+            .is_err());
+        (journal, custody) = select
+            .control(
+                &mk(&journal, &custody, &obs, verify),
+                &obs,
+                None,
+                now,
+                at(*tick),
+            )
+            .unwrap();
+        *tick += 1;
+        (journal, custody)
+    };
     let claim = custody.active.as_ref().unwrap().claim.clone();
     for i in 0..2 {
         let ns = &custody.domain;
@@ -656,106 +928,7 @@ pub(super) fn check_first_original(
             reservation: NativeSlotId::from_sequence(i + 2).unwrap(),
             expected_global_custody_sha256: c.commitment().unwrap(),
         };
-        let a = addr(&custody);
-        let selected = SelectedNativePages::new(&journal, &custody).unwrap();
-        let (slot, _) = selected.locate(&a).unwrap();
-        let start = mk(
-            &journal,
-            &custody,
-            &wr,
-            NativeControlStep::Start {
-                address: a,
-                expected_slot: slot.commitment(&journal.write).unwrap(),
-                deadline: end,
-            },
-        );
-        (journal, custody) = selected.control(&start, &wr, None, now, at(tick)).unwrap();
-        tick += 1;
-        let call = |c: &NativeNameCustody, j: &ManagedFormatJournal, fx: Effect| {
-            let a = addr(c);
-            let selected = SelectedNativePages::new(j, c).unwrap();
-            let (slot, _) = selected.locate(&a).unwrap();
-            NativeSlotEffectIntent {
-                address: a,
-                expected_slot_sha256: slot.commitment(&j.write).unwrap(),
-                expected_journal_sha256: j.commitment().unwrap(),
-                effect: fx,
-            }
-        };
-        let select = SelectedNativePages::new(&journal, &custody).unwrap();
-        let (slot, _) = select.locate(&addr(&custody)).unwrap();
-        let NativeSlotPhase::Started(start) = &slot.phase else {
-            panic!("not started")
-        };
-        let once = start.claim(&journal.write, &slot.plan, &wr).unwrap();
-        let enter = call(
-            &custody,
-            &journal,
-            Effect::ProviderAdmit {
-                original_start: start.at,
-                provider: wr.clone(),
-                claim_sha256: once,
-            },
-        );
-        (journal, custody) = select.effect(&enter, &wr, now, at(tick)).unwrap();
-        tick += 1;
-        let select = SelectedNativePages::new(&journal, &custody).unwrap();
-        assert!(select.effect(&enter, &wr, now, at(tick)).is_err());
-        let (slot, _) = select.locate(&addr(&custody)).unwrap();
-        let target = &slot.plan.target;
-        let actual = ImmutableObjectRef {
-            provider: target.provider,
-            scope_sha256: target.scope_sha256,
-            object_key: target.object_key.clone(),
-            version_id: format!("test-immutable-page-{i}"),
-            size_bytes: raw.len() as i64,
-            content_sha256: Sha256::digest(&raw).into(),
-        };
-        let ack = call(
-            &custody,
-            &journal,
-            Effect::Acknowledge {
-                original_admitted: at(tick - 1),
-                provider: wr.clone(),
-                claim_sha256: once,
-                original: actual.clone(),
-            },
-        );
-        (journal, custody) = select.effect(&ack, &wr, now, at(tick)).unwrap();
-        tick += 1;
-        provider
-            .0
-            .insert(actual.object_key.clone(), (actual.clone(), raw));
-        let observed = provider.read_original(&actual).unwrap();
-        let select = SelectedNativePages::new(&journal, &custody).unwrap();
-        let (slot, _) = select.locate(&addr(&custody)).unwrap();
-        let verify = NativeControlStep::Verify {
-            address: addr(&custody),
-            expected_slot: slot.commitment(&journal.write).unwrap(),
-            original: actual.clone(),
-            read_sha256: Sha256::digest(observed).into(),
-        };
-        assert!(
-            select
-                .control(
-                    &mk(&journal, &custody, &wr, verify.clone()),
-                    &wr,
-                    None,
-                    now,
-                    at(tick)
-                )
-                .is_err()
-        );
-        (journal, custody) = select
-            .control(
-                &mk(&journal, &custody, &obs, verify),
-                &obs,
-                None,
-                now,
-                at(tick),
-            )
-            .unwrap();
-        tick += 1;
+        (journal, custody) = store_slot(journal, custody, &addr, raw, &mut provider, &mut tick);
         let promote = mk(
             &journal,
             &custody,
@@ -779,18 +952,14 @@ pub(super) fn check_first_original(
     assert_eq!(recovered, custody);
     let mut corrupted = seal.as_ref().clone();
     corrupted.uri_path.clear();
-    assert!(
-        corrupted
-            .require(&custody.domain, &custody.published, &journal.write)
-            .is_err()
-    );
+    assert!(corrupted
+        .require(&custody.domain, &custody.published, &journal.write)
+        .is_err());
     let mut swapped = seal.as_ref().clone();
     swapped.fold.first_verified_slot = swapped.fold.pending_page.clone();
-    assert!(
-        swapped
-            .require(&custody.domain, &custody.published, &journal.write)
-            .is_err()
-    );
+    assert!(swapped
+        .require(&custody.domain, &custody.published, &journal.write)
+        .is_err());
     let ns = &custody.domain;
     let published = custody.published.node(ns).unwrap();
     let mut evidence = |kind| {
@@ -819,4 +988,198 @@ pub(super) fn check_first_original(
     assert_eq!(slot.phase, NativeSlotPhase::Reserved);
     // Even the two physical, independently verified name pages do not constitute an SDK provider START.
     assert_eq!(slot.current_applied(), at(5));
+    assert!(journal.window_witness.as_ref().unwrap().name.is_some());
+    let sdk_target = slot.plan.target.clone();
+    let sdk_id = slot.plan.reservation;
+    (journal, custody) = store_slot(
+        journal,
+        custody,
+        &|_| a.clone(),
+        vec![34; 25],
+        &mut provider,
+        &mut tick,
+    );
+    let ctrl = |j: &ManagedFormatJournal,
+                c: &NativeNameCustody,
+                s: NativeControlStep,
+                id: Option<NativeSlotId>,
+                cut: u64| {
+        let cmd = mk(j, c, &wr, s);
+        let mut v = vec![];
+        cmd.append(&mut v).unwrap();
+        let mut r = Cursor::new(&v);
+        assert_eq!(NativeSlotControl::read(&mut r).unwrap(), cmd);
+        r.finish().unwrap();
+        SelectedNativePages::new(j, c)
+            .unwrap()
+            .control(&cmd, &wr, id, now, at(cut))
+    };
+    (journal, custody) = ctrl(
+        &journal,
+        &custody,
+        NativeControlStep::BeginCheckpoint {
+            reservation: sdk_id,
+        },
+        None,
+        tick,
+    )
+    .unwrap();
+    tick += 1;
+    for i in 0..2 {
+        let ManagedFormatJournalPhase::Staging {
+            window,
+            fold: Some(f),
+            ..
+        } = &journal.phase
+        else {
+            panic!("missing real SDK fold")
+        };
+        let d = crate::managed::slots::NativeSlotDomain {
+            write: &journal.write,
+        };
+        let (root, key) = native_checkpoint::coordinates(&journal.write, window, f).unwrap();
+        let raw_path = match root {
+            None => Vec::new(),
+            Some(n) => read_path(&d, Some(n), &key, &mut provider, limits())
+                .unwrap()
+                .encode(&d)
+                .unwrap(),
+        };
+        let path = native_checkpoint::path(&journal.write, window, f, &raw_path).unwrap();
+        let raw = native_checkpoint::bytes(&journal.write, window, f, &path).unwrap();
+        if i == 1 {
+            assert!(native_checkpoint::path(&journal.write, window, f, &[]).is_err())
+        }
+        let id = NativeSlotId::from_sequence(4 + i).unwrap();
+        (journal, custody) = ctrl(
+            &journal,
+            &custody,
+            NativeControlStep::ReserveCheckpointPage {
+                path: raw_path.clone(),
+            },
+            Some(id),
+            tick,
+        )
+        .unwrap();
+        tick += 1;
+        assert!(ctrl(
+            &journal,
+            &custody,
+            NativeControlStep::ConfirmCheckpointPage {
+                path: raw_path.clone()
+            },
+            None,
+            tick
+        )
+        .is_err());
+        (journal, custody) = store_slot(
+            journal,
+            custody,
+            &|_| NativeSlotAddress::WriteCheckpoint { reservation: id },
+            raw,
+            &mut provider,
+            &mut tick,
+        );
+        (journal, custody) = ctrl(
+            &journal,
+            &custody,
+            NativeControlStep::ConfirmCheckpointPage { path: raw_path },
+            None,
+            tick,
+        )
+        .unwrap();
+        tick += 1;
+    }
+    (journal, custody) = ctrl(
+        &journal,
+        &custody,
+        NativeControlStep::CompleteCheckpoint {
+            reservation: sdk_id,
+        },
+        None,
+        tick,
+    )
+    .unwrap();
+    tick += 1;
+    let ManagedFormatJournalPhase::Staging {
+        window, fold: None, ..
+    } = &journal.phase
+    else {
+        panic!("missing sealed SDK checkpoint")
+    };
+    assert_eq!(window.checkpoint.original_verified_count, 1);
+    assert!(window.active.is_empty());
+    let witness = journal.window_witness.as_ref().unwrap();
+    assert!(witness.name.is_none());
+    let seal = witness.latest.as_ref().unwrap();
+    seal.require(&journal.write, &window.checkpoint).unwrap();
+    let mut swapped = (**seal).clone();
+    swapped.second = swapped.first.clone();
+    assert!(swapped.require(&journal.write, &window.checkpoint).is_err());
+    let recovered =
+        native_checkpoint::recovered(&journal.write, window, &sdk_target, &mut provider)
+            .unwrap()
+            .unwrap();
+    assert_eq!(recovered.plan.reservation, sdk_id);
+    recovered.require_verified(&journal.write).unwrap();
+    let mut bytes = vec![];
+    journal.append(&mut bytes).unwrap();
+    let mut r = Cursor::new(&bytes);
+    assert_eq!(ManagedFormatJournal::read(&mut r).unwrap(), journal);
+    r.finish().unwrap();
+    // A new SDK target must prove exact ABSENCE under FOUR positive external indexes, not just a new local URI.
+    let id = NativeSlotId::from_sequence(6).unwrap();
+    assert!(NativeOriginalReservation::read_paths(
+        &journal,
+        &custody,
+        &sdk_target,
+        id,
+        &mut provider
+    )
+    .is_err());
+    let next = ImmutableObjectTarget {
+        object_key: "db/t/metadata/actual-next.avro".into(),
+        ..sdk_target
+    };
+    let input = NativeOriginalReservation::read_paths(&journal, &custody, &next, id, &mut provider)
+        .unwrap();
+    assert!(input.paths.iter().all(|s| !s.is_empty()));
+    for i in 0..4 {
+        let mut bad = input.clone();
+        bad.paths[i].clear();
+        assert!(ctrl(
+            &journal,
+            &custody,
+            NativeControlStep::ReserveOriginal(bad),
+            Some(id),
+            tick
+        )
+        .is_err())
+    }
+    assert!(ctrl(
+        &journal,
+        &custody,
+        NativeControlStep::ReserveOriginal(input.clone()),
+        Some(NativeSlotId::from_sequence(7).unwrap()),
+        tick
+    )
+    .is_err());
+    let (new, c) = ctrl(
+        &journal,
+        &custody,
+        NativeControlStep::ReserveOriginal(input),
+        Some(id),
+        tick,
+    )
+    .unwrap();
+    let ManagedFormatJournalPhase::Staging {
+        window, fold: None, ..
+    } = &new.phase
+    else {
+        panic!("missing second SDK reservation")
+    };
+    assert_eq!(window.active[0].plan.target, next);
+    assert_eq!(window.active[0].plan.ordinal, 2);
+    assert_eq!(window.checkpoint.original_verified_count, 1);
+    assert!(c.active_reservation.is_some());
 }

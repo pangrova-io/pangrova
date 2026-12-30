@@ -4,7 +4,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.metastore.client.OrdinaryIcebergAppendClient;
-import org.pangrova.metastore.client.SourceObjectTransfer;
 import org.pangrova.metastore.client.TransferTarget;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
@@ -64,7 +63,8 @@ record MetaOrdinaryIcebergSlots(CatalogWriteObjectReservation.Plan plan, Ordinar
     }
     @Override public CatalogWriteObjectReservation reserve(String uri,long bytes,String sha)throws IOException{
         checkOwner.run();var slot=new CatalogWriteObjectReservation(id(uri),plan,uri,bytes,sha);
-        MetaSourceObjects.committed(client.mutateOrResolve(bind(slot),new SourceObjectTransfer.Reserve(),deadline,workflow));
+        nativeSlots().reserve(bind(slot).target());
+        var row=exact(slot);if(!row.slot().equals(bind(slot)))throw new IOException("Original native reservation has no matching SDK record");
         return slot;
     }
     void bindNative(MetaNativeOriginalSlots value) {

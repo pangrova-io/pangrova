@@ -7,6 +7,10 @@ mod membership_archive;
 mod ordinary_admit;
 mod native_control;
 mod native_probe;
+mod native_reserve;
+mod native_checkpoint;
+pub use native_checkpoint::NativeWindowWitness;
+pub use native_reserve::NativeOriginalReservation;
 pub use native_probe::ManagedNativeSlotQuery;
 pub use native_control::{NativeSlotControl, NativeControlStep, SelectedNativePages, native_effect_operation};
 pub use ordinary_admit::{OrdinaryNativeAdmission,OrdinaryNativeRequest,OrdinaryNativeQuery,reserve_first_original};
@@ -1506,7 +1510,7 @@ mod tests {
         wrong.observer = wrong.producer.clone();
         assert!(wrong.commitment(&write).is_err());
         let journal = ManagedFormatJournal {
-            write,
+            window_witness:None,write,
             created: log(1),
             phase: ManagedFormatJournalPhase::Accepted {
                 preparation: prep,
@@ -2010,6 +2014,7 @@ pub enum ManagedFormatJournalPhase {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedFormatJournal {
+    pub window_witness:Option<Box<NativeWindowWitness>>,
     pub write: ManagedFormatWrite,
     pub created: crate::storage::PersistedLogId,
     pub phase: ManagedFormatJournalPhase,
@@ -2123,6 +2128,7 @@ impl ManagedFormatJournal {
                 at.append_payload(p);
             }
         }
+        if let Some(proof)=&self.window_witness{proof.require(&self.write,&self.phase)?;proof.append(p,&self.write)?;}
         Ok(())
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -2164,8 +2170,9 @@ impl ManagedFormatJournal {
             }
             _ => return Err(CodecError::Kind),
         };
+        let window_witness=if r.rest.is_empty(){None}else{Some(Box::new(NativeWindowWitness::read(r,&write)?))};
         let v = Self {
-            write,
+            window_witness,write,
             created,
             phase,
         };
@@ -2232,6 +2239,10 @@ impl ManagedFormatJournal {
             ManagedFormatJournalPhase::Accepted { .. }
             | ManagedFormatJournalPhase::Aborted { .. } => 0,
         };
+        let reserve=if matches!(self.phase,ManagedFormatJournalPhase::Staging{..}) && self.write.format==ManagedFormat::Iceberg{
+            let mut used=vec![];if let Some(v)=&self.window_witness{v.append(&mut used,&self.write)?;}
+            reserve.checked_add((native_checkpoint::WITNESS_BOUND-used.len()) as u64).ok_or(CodecError::Bounds)?
+        }else{reserve};
         let mut body = vec![18];
         self.append(&mut body)?;
         if (body.len() as u64)

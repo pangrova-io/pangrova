@@ -151,7 +151,7 @@ impl NativeSlotKind {
             }
         }
     }
-    fn require_target(
+    pub(super) fn require_target(
         self,
         write: &ManagedFormatWrite,
         target: &ImmutableObjectTarget,
@@ -1528,7 +1528,7 @@ impl NativeSlotFold {
         }
         Ok(())
     }
-    fn desired_change(
+    pub(super) fn desired_change(
         &self,
         write: &ManagedFormatWrite,
         window: &NativeSlotWindow,

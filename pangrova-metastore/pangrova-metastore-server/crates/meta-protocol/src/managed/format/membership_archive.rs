@@ -189,7 +189,7 @@ mod tests {
         let sealed = checkpoint.completed_at.unwrap();
         let mut window = NativeSlotWindow::new(1, 4096).unwrap();
         window.checkpoint = checkpoint.clone();
-        let journal = ManagedFormatJournal {
+        let journal = ManagedFormatJournal {window_witness:None,
             write: write.clone(),
             created: PersistedLogId {
                 term: 1,

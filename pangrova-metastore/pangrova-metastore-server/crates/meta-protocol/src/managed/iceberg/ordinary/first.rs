@@ -177,7 +177,7 @@ impl OrdinaryFirstCommit {
             ..table.clone()
         };
         proof.require_head(&destination, &head)?;
-        let committed = ManagedFormatJournal {
+        let committed = ManagedFormatJournal {window_witness:None,
             write: w.clone(),
             created: journal.created,
             phase: ManagedFormatJournalPhase::Accepted {

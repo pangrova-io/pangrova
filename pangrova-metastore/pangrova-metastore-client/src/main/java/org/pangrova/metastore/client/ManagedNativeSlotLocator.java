@@ -14,7 +14,8 @@ import java.util.*;
 /** Private writer-to-observer original locator. No storage credential, ability to choose an
  * endpoint, PUT grant, or purported provider version. The observer reselects the real ACK. */
 @Internal
-public record ManagedNativeSlotLocator(Write write,ByteString admission,TransferTarget sdk,Instant deadline) {
+public record ManagedNativeSlotLocator(Write write,ByteString admission,TransferTarget sdk,Instant deadline,boolean checkpoint) {
+    public ManagedNativeSlotLocator(Write w,ByteString a,TransferTarget s,Instant d){this(w,a,s,d,false);}
     public static final String PATH="/v1/task/managed-native-slot/verify";
     public static final String MEDIA="application/vnd.pangrova.native-slot-v1";
     public static final int MAX_BYTES=32*1024;
@@ -26,7 +27,7 @@ public record ManagedNativeSlotLocator(Write write,ByteString admission,Transfer
     }
     public byte[] bytes(){
         var b=encode(out->{
-            out.writeInt(0x4e535201);instant(out,deadline);
+            out.writeInt(checkpoint?0x4e535202:0x4e535201);instant(out,deadline);
             instant(out,write.owner().anchor().acquiredAt());instant(out,write.owner().anchor().expiresAt());
             ManagedFormatIntentCodec.write(out,write);admission.writeTo(out);frame(out,sdk.canonicalBytes(Long.MAX_VALUE));
         });
@@ -35,7 +36,7 @@ public record ManagedNativeSlotLocator(Write write,ByteString admission,Transfer
     public static ManagedNativeSlotLocator parse(byte[] original)throws IOException{
         if(original==null||original.length>MAX_BYTES)throw invalid();
         try(var in=new DataInputStream(new ByteArrayInputStream(original))){
-            if(in.readInt()!=0x4e535201)throw invalid();var end=time(in);var acquired=time(in);var expires=time(in);
+            int fmt=in.readInt();if(fmt!=0x4e535201 && fmt!=0x4e535202)throw invalid();var end=time(in);var acquired=time(in);var expires=time(in);
             if(in.readUnsignedByte()!=Format.ICEBERG.tag())throw invalid();
             var identity=new Identity(string(in,1024),string(in,1024),string(in,1024),string(in,1024),string(in,4096),in.readLong(),
                     new UUID(in.readLong(),in.readLong()),string(in,4096),digest(in),ByteString.copyFrom(framed(in,128)));
@@ -44,7 +45,7 @@ public record ManagedNativeSlotLocator(Write write,ByteString admission,Transfer
                     digest(in),in.readLong());
             var write=new Write(Format.ICEBERG,identity,namespace,owner,string(in,4096),digest(in),digest(in),digest(in),digest(in),digest(in),
                     digest(in),digest(in),digest(in),in.readLong());
-            var lookup=new ManagedNativeSlotLocator(write,ByteString.copyFrom(exact(in,32)),TransferTarget.decode(framed(in,1200),Long.MAX_VALUE),end);
+            var lookup=new ManagedNativeSlotLocator(write,ByteString.copyFrom(exact(in,32)),TransferTarget.decode(framed(in,1200),Long.MAX_VALUE),end,fmt==0x4e535202);
             if(in.read()!=-1||!Arrays.equals(original,lookup.bytes()))throw invalid();return lookup;
         }
     }

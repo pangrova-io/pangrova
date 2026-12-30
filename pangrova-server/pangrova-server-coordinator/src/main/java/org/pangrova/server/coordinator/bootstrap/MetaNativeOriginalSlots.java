@@ -73,7 +73,10 @@ final class MetaNativeOriginalSlots {
                 ||!write.proofNamespace().rootUri().equals("s3://"+proofWriter.location.profile().bucket()+"/"+proofWriter.location.baseKey()))throw denied();
     }
     private Observation current(TransferTarget sdk)throws IOException{
-        live.run();flow.requireLive();return reads.read(write,admission,sdk,false,(o,n)->proofWriter.page(o,n,flow,live),end,flow);
+        return current(sdk,false);
+    }
+    private Observation current(TransferTarget sdk,boolean checkpoint)throws IOException{
+        live.run();flow.requireLive();return reads.read(write,admission,sdk,false,checkpoint,(o,n)->proofWriter.page(o,n,flow,live),end,flow);
     }
     private static OriginalCall call(SourcePublicationAuthorityClient state,Write w,Action act,Instant end){
         return state.originalManagedFormat(w,act,nativeOperation(w,act),end);
@@ -95,13 +98,26 @@ final class MetaNativeOriginalSlots {
         var c=call(state,write,grant,end);var sent=state.mutate(c,flow);
         if(!(sent instanceof Entered entered))throw new IOException("No fresh native provider admission; do not resubmit this object");
         // Freeze exactly what is needed for an ACK before allowing any external SDK invocation.
-        var after=current(sdk);var next=after.slot().orElseThrow();
+        var after=current(sdk,before.checkpoint().isPresent());var next=after.slot().orElseThrow();
         var receipt=entered.claim(c,flow);
         if(next.phase()!=Phase.ADMITTED || !next.target().equals(started.target())||!next.claim().equals(started.claim())
                 ||next.cut().orElseThrow().getIndex()!=receipt.getAppliedRevision()
                 ||!next.commitment().equals(HexFormat.of().formatHex(receipt.getManagedFormat().getEffectStateSha256().toByteArray()))
                 ||!after.journal().equals(HexFormat.of().formatHex(receipt.getManagedFormat().getJournalSha256().toByteArray())))throw denied();
         live.run();flow.requireLive();return new Permit(this,after,next);
+    }
+    /** Durable original reservation only. Neither a recovered reservation nor an
+     * already-known result can enter the physical SDK. */
+    void reserve(TransferTarget target)throws IOException{
+        var v=current(target);
+        if(v.reservation().isEmpty()){
+            // A real grant may be recovered later by beforePut; do not place any provider call here.
+            if(v.metadataObject() && !v.slot().orElseThrow().target().equals(target))throw denied();
+            return;
+        }
+        var requested=v.reservation().orElseThrow();if(!requested.target().equals(target))throw denied();
+        control(v,requested);var persisted=current(target);
+        if(persisted.reservation().isPresent())throw new IOException("Original native SDK reservation has not committed");
     }
     /** May be called only for the actual SDK target; returns a fresh grant once or fails closed. */
     Permit beforePut(TransferTarget sdk)throws IOException{
@@ -119,13 +135,7 @@ final class MetaNativeOriginalSlots {
                     // Ambiguous after a previous grant: no automatic or transport replay.
                     var permit=enter(sdk,v,slot);
                     if(v.metadataObject())return permit;
-                    var raw=v.pageBytes();var target=permit.target();
-                    if(raw.isEmpty()||raw.size()>PAGE_BYTES||!proofWriter.matches(target)||raw.size()!=target.sizeBytes()
-                            ||!Sha256Digests.equalSha256(Sha256Digests.sha256Hex(raw.toByteArray()),target.contentSha256()))throw denied();
-                    String relative=target.objectKey().substring(proofWriter.location.baseKey().length()+1);
-                    live.run();var actual=proofWriter.provider.putReservedRevision(proofWriter.location,relative,raw.newInput(),raw.size(),
-                            "application/octet-stream",Duration.ofNanos(flow.remainingNanos()));
-                    acknowledge(permit,actual);
+                    putProofPage(v,permit);
                 }
                 case ADMITTED -> throw new IOException("Original provider admission has no acknowledged version; no second PUT");
                 case ACKNOWLEDGED -> {
@@ -140,6 +150,34 @@ final class MetaNativeOriginalSlots {
         }
         throw new IOException("Original native name work did not reach the SDK slot");
     }
+    private void putProofPage(Observation v,Permit permit)throws IOException{
+                    var raw=v.pageBytes();var target=permit.target();
+                    if(raw.isEmpty()||raw.size()>PAGE_BYTES||!proofWriter.matches(target)||raw.size()!=target.sizeBytes()
+                            ||!Sha256Digests.equalSha256(Sha256Digests.sha256Hex(raw.toByteArray()),target.contentSha256()))throw denied();
+                    String relative=target.objectKey().substring(proofWriter.location.baseKey().length()+1);
+                    live.run();var actual=proofWriter.provider.putReservedRevision(proofWriter.location,relative,raw.newInput(),raw.size(),
+                            "application/octet-stream",Duration.ofNanos(flow.remainingNanos()));
+                    acknowledge(permit,actual);
+    }
+    private void checkpoint(TransferTarget sdk)throws IOException{
+        for(int i=0;i<24;i++){
+            var v=current(sdk,true);var k=v.checkpoint().orElseThrow();
+            if(k.stage()==1||k.stage()==3){control(v,new CheckpointBoundary(k.source(),k.stage()==3));continue;}
+            if(k.stage()==4)return;
+            if(k.stage()!=2||v.metadataObject()||v.pageBytes().isEmpty())throw denied();
+            if(v.slot().isEmpty()){control(v,new CheckpointPage(v.path(),false));continue;}
+            var slot=v.slot().orElseThrow();if(!(slot.address() instanceof WriteCheckpoint))throw denied();
+            switch(slot.phase()){
+                case RESERVED->{var until=end.isBefore(v.validThrough())?end:v.validThrough();
+                    control(v,new StartSlot(slot.address(),slot.commitment(),until.truncatedTo(ChronoUnit.MICROS)));}
+                case STARTED->putProofPage(v,enter(sdk,v,slot));
+                case ADMITTED->throw new IOException("Original checkpoint page has an unresolved provider admission; no second PUT");
+                case ACKNOWLEDGED->confirmedByPeer(sdk,v);
+                case VERIFIED->control(v,new CheckpointPage(v.path(),true));
+            }
+        }
+        throw new IOException("Original checkpoint was not sealed in the bounded writer workflow");
+    }
     void acknowledge(Permit permit,ExactObjectRevision actual)throws IOException{
         if(permit==null||permit.owner!=this||!permit.target().target().acknowledged(actual.versionId()).equals(actual))throw denied();
         if(!permit.deposited.compareAndSet(false,true))throw new IOException("Original provider reply was already deposited or is unresolved");
@@ -153,13 +191,14 @@ final class MetaNativeOriginalSlots {
         if(!v.metadataObject()||!slot.target().equals(sdk)||!slot.original().orElseThrow().revision().equals(actual))throw denied();
         if(slot.phase()==Phase.ACKNOWLEDGED){v=confirmedByPeer(sdk,v);slot=v.slot().orElseThrow();}
         if(!v.metadataObject()||slot.phase()!=Phase.VERIFIED||!slot.original().orElseThrow().revision().equals(actual))throw denied();
+        checkpoint(sdk);
     }
     private Observation confirmedByPeer(TransferTarget sdk,Observation acknowledged)throws IOException{
         IOException lost=null;
         try{peer.verify(write,admission,sdk,acknowledged,end,flow);}catch(IOException e){lost=e;}
         // May have committed even when the HTTP acknowledgement was lost. Resolve by
         // the original Meta read only; never repeat a provider request on uncertainty.
-        var observed=current(sdk);var prior=acknowledged.slot().orElseThrow();var slot=observed.slot().orElseThrow();
+        var observed=current(sdk,acknowledged.checkpoint().isPresent());var prior=acknowledged.slot().orElseThrow();var slot=observed.slot().orElseThrow();
         if(observed.metadataObject()!=acknowledged.metadataObject() || slot.phase()!=Phase.VERIFIED
                 || slot.address().getClass()!=prior.address().getClass() || !slot.address().reservation().equals(prior.address().reservation()) || !slot.target().equals(prior.target())
                 || !slot.original().equals(prior.original())){
@@ -169,8 +208,8 @@ final class MetaNativeOriginalSlots {
     }
     /** Installed on the separate proof observer only. No writer client or write capability is accepted here. */
     static void verify(Write w,ByteString admission,TransferTarget sdk,SourcePublicationAuthorityClient state,
-           ManagedNativeSlotClient reads,Store proofRead,List<Store> dataRead,String incomingWriter,Instant end,MetaCallDeadline flow,Runnable current)throws IOException{
-        current.run();var v=reads.read(w,admission,sdk,true,(o,n)->proofRead.page(o,n,flow,current),end,flow);var slot=v.slot().orElseThrow();
+           ManagedNativeSlotClient reads,Store proofRead,List<Store> dataRead,String incomingWriter,boolean checkpoint,Instant end,MetaCallDeadline flow,Runnable current)throws IOException{
+        current.run();var v=reads.read(w,admission,sdk,true,checkpoint,(o,n)->proofRead.page(o,n,flow,current),end,flow);var slot=v.slot().orElseThrow();
         if(slot.phase()!=Phase.ACKNOWLEDGED||!v.peer().certificateSha256().equals(incomingWriter)||v.actor().certificateSha256().equals(w.owner().coordinatorCertificate()))throw denied();
         var actual=slot.original().orElseThrow();var target=slot.target();Store route;
         if(v.metadataObject()){
@@ -178,7 +217,7 @@ final class MetaNativeOriginalSlots {
             if(matching.size()!=1)throw denied();route=matching.get(0);
         }else{if(!proofRead.matches(target))throw denied();route=proofRead;}
         ExactObjectRangeTransfer.StreamCheckpoint selected=()->{
-            var latest=reads.read(w,admission,sdk,true,(o,n)->proofRead.page(o,n,flow,current),end,flow);
+            var latest=reads.read(w,admission,sdk,true,checkpoint,(o,n)->proofRead.page(o,n,flow,current),end,flow);
             if(!latest.journal().equals(v.journal())||!latest.custody().equals(v.custody())||!latest.actor().equals(v.actor())
                     ||!latest.peer().equals(v.peer())||!latest.slot().equals(v.slot()))throw denied();
         };

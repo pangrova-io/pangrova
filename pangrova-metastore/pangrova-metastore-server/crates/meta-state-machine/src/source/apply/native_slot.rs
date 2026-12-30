@@ -141,7 +141,11 @@ fn select_for(
         custody,
         authority,
         actor: role.clone(),
-        peer:if observer{policy.body.writer.clone()}else{policy.body.observer.clone()},
+        peer: if observer {
+            policy.body.writer.clone()
+        } else {
+            policy.body.observer.clone()
+        },
     }))
 }
 pub(super) fn transport_matches(a: &SourceTransportActor, b: &NativeSlotActor) -> bool {
@@ -289,9 +293,13 @@ impl Transition<'_> {
                             .active
                             .iter()
                             .find(|s| s.plan.reservation == *reservation),
-                        _ => None,
+                        _=>None,
                     },
-                    _ => None,
+                    meta_protocol::managed::slots::effects::NativeSlotAddress::WriteCheckpoint{reservation}=>match &after.phase{
+                        meta_protocol::managed::format::ManagedFormatJournalPhase::Staging{fold:Some(f),..}=>f.pending_page.as_ref().filter(|v|v.plan.reservation==*reservation),
+                        _=>None
+                    },
+                    _=>None,
                 }
                 .ok_or_else(conflict)?;
                 Some(next.commitment(&i.write).map_err(err)?)
@@ -300,7 +308,61 @@ impl Transition<'_> {
         };
         let js = after.commitment().map_err(err)?;
         self.native_reserve = Some((old, new));
-        let mut changes = Vec::with_capacity(2);
+        let mut changes = Vec::with_capacity(4);
+        let original = match &i.action {
+            Action::Control(c) => match &c.step {
+                NativeControlStep::ReserveOriginal(r) => Some(r),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let (Some(owner), Some(r)) = (&sel.ordinary_owner, original) {
+            use meta_protocol::{
+                managed::{
+                    iceberg::{OrdinaryAppendObject, OrdinaryAppendSlot},
+                    names::NativeNameClaim,
+                },
+                object::transfer::OriginalTransferCuts,
+                source::input::FrameTransferPhase,
+            };
+            use sha2::{Digest, Sha256};
+            let meta_protocol::managed::format::ManagedFormatJournalPhase::Staging {
+                window, ..
+            } = &after.phase
+            else {
+                return Err(conflict());
+            };
+            let slot = window.active.last().ok_or_else(conflict)?;
+            if slot.plan.reservation != r.id
+                || slot.plan.target != r.target
+                || slot.reserved_at != at
+            {
+                return Err(conflict());
+            }
+            let name = NativeNameClaim::from_slot(&i.write, slot).map_err(err)?;
+            let obj = OrdinaryAppendObject {
+                owner: owner.clone(),
+                id: Sha256::digest(name.canonical_uri.as_bytes())[..16]
+                    .try_into()
+                    .map_err(err)?,
+                uri: name.canonical_uri,
+                target: r.target.clone(),
+            };
+            let claim = SourceCell::OrdinaryIcebergAppendClaim(Box::new(obj.clone()));
+            let sdk = SourceCell::OrdinaryIcebergAppendSlot(Box::new(OrdinaryAppendSlot {
+                slot: obj,
+                reserved: at,
+                phase: FrameTransferPhase::Reserved,
+                cuts: OriginalTransferCuts::reserved(),
+            }));
+            for cell in [claim, sdk] {
+                let key = cell.key(s.generation).map_err(err)?;
+                if s.table_cell::<SourceCell>(key.clone())?.is_some() {
+                    return Err(conflict());
+                }
+                changes.push(Change::Put(key, cell.encode(at.index).map_err(err)?));
+            }
+        }
         if let Some(change) = original_sdk_sidecar(s, &sel, i, &after, cmd.intent_sha256, at)? {
             changes.push(change)
         }
@@ -350,7 +412,7 @@ fn original_sdk_sidecar(
         format::ManagedFormatJournalPhase,
         iceberg::OrdinaryAppendObject,
         names::NativeNameClaim,
-        slots::{NativeSlotPhase, effects::NativeSlotAddress},
+        slots::{effects::NativeSlotAddress, NativeSlotPhase},
     };
     use meta_protocol::{
         object::transfer::{OriginalAction, OriginalProof},
@@ -494,7 +556,17 @@ pub fn read_managed_native_slot(
     let Some(through) = sel.authority.expires_at else {
         return Ok(None);
     };
-    let Ok(exact) = q.observe(&sel.journal, &sel.custody, &actor,&sel.peer) else {
+    use meta_protocol::source::budget::{source_domain_budget_key, SourceDomainBudget};
+    let Some(raw) = s.get(source_domain_budget_key(g).map_err(err)?)? else {
+        return Ok(None);
+    };
+    let (rev, domain) = SourceDomainBudget::decode(&raw).map_err(err)?;
+    if rev > applied.index || s.exhausted {
+        return Ok(None);
+    }
+    // Preview only: apply issues precisely this serial from its own current domain CAS.
+    let next_id = domain.issue_native_slot().ok().map(|(_, id)| id);
+    let Ok(exact) = q.observe(&sel.journal, &sel.custody, &actor, &sel.peer, next_id) else {
         return Ok(None);
     };
     Ok(Some(

@@ -285,7 +285,7 @@ impl Transition<'_> {
         if let Some(replay) = self.admit_ddl(s)? {
             return Ok(replay);
         }
-        let j = ManagedFormatJournal {
+        let j = ManagedFormatJournal {window_witness:None,
             write: i.write.clone(),
             created: at,
             phase: ManagedFormatJournalPhase::PendingNeverDispatched,
