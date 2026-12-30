@@ -1281,14 +1281,107 @@ bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string
   return true;
 }
 
+// Local enrichment is valid only for the exact signed/network request. Prove
+// that removing the two local fields yields that *same complete* request;
+// stable row IDs, all fragments and the actual RLS/Mask plan stay in the seal.
+void requireProtectedLanceTask(const proto::TaskRequest& request, std::string_view admission) {
+  const auto hasPrivate = [](const auto& split) {
+    const auto& p = split.file_detail().scan_partition();
+    return p.has_protected_lance_scalar_read() || !p.protected_lance_sql_pin().empty();
+  };
+  if (std::none_of(request.splits().begin(), request.splits().end(), hasPrivate)) return;
+  if (admission.size() != 32 || request.task_kind() != proto::TASK_KIND_READ ||
+      request.splits_size() > 256 || request.worker_local_storage_bindings_size() != 1 ||
+      !request.attempt().has_worker_execution_identity() || request.attempt().stage_id() != 0 ||
+      request.attempt().partition_id() != 0 || !request.execution_options().direct_result_output() ||
+      request.execution_options().has_write() || request.has_worker_local_copy_input() ||
+      request.has_worker_local_generated_input_witness_read() || request.has_worker_local_retained_file() ||
+      request.has_compaction_stage() || request.has_cdc_ingest() || request.has_lance_oss_tensor_snapshot() ||
+      request.exchange_inputs_size() != 0 || request.operator_bindings_size() != 0 ||
+      request.resource_grant().object_store_read_bytes() == 0 || request.resource_grant().object_store_write_bytes() != 0 ||
+      request.ByteSizeLong() > 16U * 1024 * 1024) throw std::invalid_argument("Invalid protected SQL task authority");
+  const auto& first = request.splits(0);
+  const auto& original = first.file_detail().scan_partition();
+  const auto& local = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+      first.catalog(), request.security().tenant_id(), first.opaque_location());
+  proto::ObjectStoreExecutionBinding plain;
+  *plain.mutable_catalog() = first.catalog();
+  *plain.mutable_s3() = local.s3();
+  plain.set_tenant_id(request.security().tenant_id());
+  plain.set_warehouse_uri(local.warehouse_uri());
+  if (!local.has_s3() || plain.SerializeAsString() != local.SerializeAsString() ||
+      !first.opaque_location().starts_with("s3://") || !first.opaque_location().ends_with("/" + first.data_object_id() + ".lance")) {
+    throw std::invalid_argument("Protected SQL storage has a different provider, role, scope or source");
+  }
+  const auto& h = original.accepted_snapshot();
+  const auto& proof = original.protected_lance_scalar_read();
+  const auto positive = [](const std::string& d) { return d.size() == 32 &&
+      std::any_of(d.begin(), d.end(), [](char c){ return c != 0; }); };
+  const auto& pin = original.protected_lance_sql_pin();
+  if (pin.size() != 125 || !pin.starts_with("LPN1") || (pin[4] != 1 && pin[4] != 2) ||
+      !constantTimeEqual(proof.issued_task_sha256(), std::string(admission)) || !positive(proof.worker_evidence_sha256()) ||
+      !positive(h.exact_revision_scope_sha256()) || h.exact_revision_scope_sha256() != proof.exact_revision_scope_sha256() ||
+      h.catalog().SerializeAsString() != first.catalog().SerializeAsString() || h.tenant_id() != request.security().tenant_id() ||
+      h.table_id() != first.data_object_id() || h.table_id() != proof.physical_id() || h.table_generation() == 0 ||
+      h.table_generation() != proof.generation() || h.dataset_uri() != proof.dataset_uri() || h.dataset_uri() != first.opaque_location() ||
+      h.version() == 0 || h.version() != proof.version() || std::to_string(h.version()) != first.source_snapshot() ||
+      h.membership_id() != hex(pin.substr(61,32)) || h.manifest_sha256().digest() != pin.substr(93,32) ||
+      h.manifest_sha256().SerializeAsString() != original.manifest_sha256().SerializeAsString() ||
+      h.physical_schema_sha256().SerializeAsString() != original.physical_schema_sha256().SerializeAsString() ||
+      !proof.has_original_manifest() || proof.original_manifest().relative_path() != h.manifest_relative_path() ||
+      proof.original_manifest().content_sha256().SerializeAsString() != h.manifest_sha256().SerializeAsString() ||
+      h.size_bytes() == 0 || h.size_bytes() != proof.original_manifest().revision().size_bytes() || h.size_bytes() > 8U*1024*1024 ||
+      proof.original_data_size() < 1 || proof.original_data_size() > 256 || proof.source_fields_size() < 1 || proof.source_fields_size() > 256 ||
+      proof.physical_projection_size() < 1 || proof.physical_projection_size() > 257 || proof.ByteSizeLong()>128U*1024 ||
+      (pin[4] == 1 ? static_cast<int>(h.closure_profile()) != 0 : static_cast<int>(h.closure_profile()) != 2)) {
+    throw std::invalid_argument("Protected SQL original source differs from Worker physical evidence");
+  }
+  std::unordered_set<std::string> paths;
+  auto member = [&](const auto& r, bool manifest) {
+    if (!r.has_revision() || !paths.insert(r.relative_path()).second || !positive(r.content_sha256().digest()) ||
+        r.content_sha256().algorithm() != proto::Checksum::ALGORITHM_SHA256 ||
+        (!manifest && (!r.relative_path().starts_with("data/") || !r.relative_path().ends_with(".lance"))) ||
+        r.revision().scope_sha256() != h.exact_revision_scope_sha256() ||
+        r.revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3) {
+      throw std::invalid_argument("Protected SQL cannot read another object class or provider version");
+    }
+    (void)resource::requireRetainedExactObjectRoute(r.revision(), h.dataset_uri() + "/" + r.relative_path(),
+        h.catalog(), h.dataset_uri(), resource::ExactObjectRouteProfile::ManagedSource, local, h.tenant_id());
+  };
+  member(proof.original_manifest(),true);
+  for(const auto& r:proof.original_data()) member(r,false);
+  proto::TaskRequest network=request;network.clear_worker_local_storage_bindings();
+  const auto expectedHead = h.SerializeAsString(), expectedProof = proof.SerializeAsString();
+  uint64_t previous=0;bool hasPrevious=false;
+  for(auto& s:*network.mutable_splits()){
+    const auto& f=s.file_detail().scan_partition();
+    if(s.file_detail().file_format()!=proto::FILE_FORMAT_LANCE || !s.file_detail().has_scan_partition() ||
+       !f.has_accepted_snapshot() || !f.has_protected_lance_scalar_read() || f.has_external_lance() || f.has_exact_read_receipts() ||
+       f.accepted_snapshot().SerializeAsString()!=expectedHead || f.protected_lance_scalar_read().SerializeAsString()!=expectedProof ||
+       f.protected_lance_sql_pin()!=pin || s.source_id()!=first.source_id() || s.source_snapshot()!=first.source_snapshot() ||
+       s.data_object_id()!=first.data_object_id() || s.opaque_location()!=first.opaque_location() || s.start_offset()!=0 || s.length()!=0 ||
+       s.connector_id()!="lance" || s.catalog().SerializeAsString()!=first.catalog().SerializeAsString() ||
+       f.manifest_sha256().SerializeAsString()!=original.manifest_sha256().SerializeAsString() ||
+       f.physical_schema_sha256().SerializeAsString()!=original.physical_schema_sha256().SerializeAsString() ||
+       (hasPrevious && f.partition_id()<=previous)) throw std::invalid_argument("Changed signed protected fragment roster");
+    hasPrevious=true;previous=f.partition_id();
+    auto* stripped=s.mutable_file_detail()->mutable_scan_partition();
+    stripped->clear_accepted_snapshot();stripped->clear_protected_lance_scalar_read();
+  }
+  const auto size=network.ByteSizeLong();std::string bytes(size,'\0');
+  {
+    google::protobuf::io::ArrayOutputStream output(bytes.data(),static_cast<int>(size));
+    google::protobuf::io::CodedOutputStream coded(&output);coded.SetSerializationDeterministic(true);
+    if(!network.SerializeToCodedStream(&coded)||coded.HadError())throw std::invalid_argument("Invalid protected task canonical bytes");
+  }
+  if(!constantTimeEqual(sha256(bytes.data(),bytes.size()),std::string(admission)))throw std::invalid_argument("Original protected SQL seal changed");
+}
+
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request,
     std::string_view originalAdmissionDigest, bool paimonOssLogicalRead, bool icebergEqualityRead,
     bool managedOssParquetRead, bool materializationRead) {
-  if (split.file_detail().has_scan_partition() &&
-      (!split.file_detail().scan_partition().protected_lance_sql_pin().empty() ||
-          split.file_detail().scan_partition().has_protected_lance_scalar_read())) {
-    throw std::invalid_argument("Protected Lance SQL requires the separately verified original scalar reader");
-  }
+  const bool protectedLance = split.file_detail().has_scan_partition() &&
+      split.file_detail().scan_partition().has_protected_lance_scalar_read();
   // Fixed-PK MOR and MOW are logical READs, not retained physical export/compute qualification.
   if ((pangrova::split::hasPaimonExactMembers(split) || pangrova::split::hasPaimonExactDeletionVector(split)
           || pangrova::split::requiresPaimonExactMorReader(split)
@@ -1779,7 +1872,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         "Metadata JSON split requires typed system table detail");
   }
   if (config.file_format == split::FileFormatType::LANCE) {
-    if (detail.has_scan_partition() && !pangrova::lance::closure_profile::legacy(detail.scan_partition())) {
+    if (!protectedLance && detail.has_scan_partition() && !pangrova::lance::closure_profile::legacy(detail.scan_partition())) {
       throw std::invalid_argument("Extent-pack partition requires a qualified original reader");
     }
     if (!split.has_catalog() || split.start_offset() != 0) {
@@ -1942,7 +2035,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         || detail.scan_partition().physical_schema_sha256().digest().size() != 32) {
       throw std::runtime_error("Lance DataSplit requires exact catalog and manifest partition, not a byte range");
     }
-    if (detail.has_scan_partition() && !pangrova::lance::closure_profile::legacy(detail.scan_partition())) {
+    if (!protectedLance && detail.has_scan_partition() && !pangrova::lance::closure_profile::legacy(detail.scan_partition())) {
       const auto& partition = detail.scan_partition();
       const auto& accepted = partition.accepted_snapshot();
       const auto& receipts = partition.exact_read_receipts();
@@ -3683,6 +3776,7 @@ void requireTypedExtentScalarGroup(const proto::TaskRequest& request) {
 
 executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
     std::string_view originalAdmissionDigest = {}) {
+  requireProtectedLanceTask(request, originalAdmissionDigest);
   requireOriginalOssTensorTask(request, originalAdmissionDigest);
   requireTypedExtentScalarGroup(request);
   validateWorkerCopyInput(request);

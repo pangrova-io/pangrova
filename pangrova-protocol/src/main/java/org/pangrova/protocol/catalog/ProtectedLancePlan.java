@@ -67,7 +67,7 @@ public final class ProtectedLancePlan {
             if(depth>32 || !node.getUnknownFields().asMap().isEmpty())throw denied();
             if(node.hasRead()){
                 var r=node.getRead();if(r.hasAdvancedExtension() || r.hasBestEffortFilter() || r.hasProjection())throw denied();
-                var schema=r.getBaseSchema();var names=schema.getNamesList();
+                var schema=r.getBaseSchema();var names=org.pangrova.protocol.substrait.SubstraitRelationLayout.topLevelNames(schema);
                 if(names.size()!=schema.getStruct().getTypesCount() || names.isEmpty() || names.size()>257
                         || new HashSet<>(names).size()!=names.size())throw denied();
                 if(r.hasVirtualTable()){

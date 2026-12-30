@@ -106,8 +106,9 @@ class LanceSelectedPartitionReader final {
         reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size(), slots.data(), slots.size()));
     if (!handle_) throw LanceSelectedReadTask::failure("Cannot open original selected Lance partition");
     task_->requireActive();
-    projection_.assign(partition.exact_read_receipts().physical_projection().begin(),
-        partition.exact_read_receipts().physical_projection().end());
+    const auto& columns = partition.has_protected_lance_scalar_read()
+        ? partition.protected_lance_scalar_read().physical_projection() : partition.exact_read_receipts().physical_projection();
+    projection_.assign(columns.begin(), columns.end());
   }
 
   // Official scalar selection is a distinct typed whole-snapshot cursor,

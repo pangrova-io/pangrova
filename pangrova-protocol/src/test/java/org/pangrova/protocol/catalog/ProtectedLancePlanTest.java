@@ -26,7 +26,7 @@ final class ProtectedLancePlanTest {
     private static Rel read(String name){
         return Rel.newBuilder().setRead(ReadRel.newBuilder().setNamedTable(ReadRel.NamedTable.newBuilder().addAllNames(List.of("lake","default",name)))
                 .setBaseSchema(NamedStruct.newBuilder().addAllNames(List.of("id","payload"))
-                        .setStruct(Type.Struct.newBuilder().addTypes(BIG).addTypes(Type.newBuilder().setBinary(Type.Binary.getDefaultInstance()))))).build();
+                        .setStruct(Type.Struct.newBuilder().addTypes(BIG).addTypes(Type.newBuilder().setBinary(Type.Binary.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))))).build();
     }
     private static Rel filtered(Rel input,int field,long id){return Rel.newBuilder().setFilter(
             FilterRel.newBuilder().setInput(input).setCondition(equal(field(field),integer(id)))).build();}

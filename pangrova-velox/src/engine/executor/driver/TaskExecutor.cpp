@@ -40,7 +40,8 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
     const bool scalar = detail.has_lance_scalar_index();
     const bool official = detail.has_lance_official_index();
     const bool history = detail.has_lance_realtime_history();
-    if (!scalar && !official && !history && (!detail.has_scan_partition() ||
+    const bool protectedRead = detail.has_scan_partition() && detail.scan_partition().has_protected_lance_scalar_read();
+    if (!protectedRead && !scalar && !official && !history && (!detail.has_scan_partition() ||
         !detail.scan_partition().has_exact_read_receipts())) continue;
     const auto& partition = detail.scan_partition();
     const auto& lookup = detail.lance_scalar_index();
@@ -76,12 +77,15 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
                     || !ranked.has_accepted_snapshot() || !ranked.has_exact_read_receipts())
                 : history ? (!read || !split.selected_realtime_history_qualified ||
                     !events.has_stage() || !events.stage().has_accepted_base() || !events.has_manifest())
+                : protectedRead ? (!read || !config.is_result_task || !partition.has_accepted_snapshot() ||
+                    partition.has_exact_read_receipts() || observed || split.selected_oss_qualified || partition.protected_lance_sql_pin().size() != 125 ||
+                    split.data_object_id != partition.protected_lance_scalar_read().physical_id())
                 : observed ? (!read || !split.selected_oss_qualified || partition.has_accepted_snapshot())
                 : ((!read && !exportPartition && !retainedCompute) || !partition.has_accepted_snapshot()))
         || split.selected_lance || !(observed ? external.has_catalog() : accepted.has_catalog()) ||
         tenant != config.tenant_id || config.tenant_id.empty() ||
         uri != split.file_path || std::to_string(version) != split.source_snapshot ||
-        (!scalar && !official && !history && split.data_object_id != id + ":" + std::to_string(version) + ":" +
+        (!protectedRead && !scalar && !official && !history && split.data_object_id != id + ":" + std::to_string(version) + ":" +
             std::to_string(partition.partition_id())) || split.start_offset != 0 || split.length != 0 ||
         config.deadline_epoch_ms <= 0 || config.resource_limit.max_object_store_read_bytes <= 0 ||
         config.resource_limit.max_memory_bytes <= 0 || config.owner_id.empty() ||
@@ -100,7 +104,7 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
         throw std::invalid_argument("Selected Lance read requires its original local provider storage");
       }
       std::shared_ptr<const lance::LanceStorageContext> authority;
-      if (!split.selected_oss_qualified) {
+      if (!split.selected_oss_qualified && !protectedRead) {
         authority = std::make_shared<const lance::LanceStorageContext>(split.storage_binding);
       }
       found = owners.emplace(split.storage_binding, StorageOwner{std::move(storage), std::move(authority)}).first;
@@ -140,6 +144,8 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
         throw std::invalid_argument("Original retained event selection identity differs");
       }
       split.selected_lance = std::move(unit);
+    } else if (protectedRead) {
+      split.selected_lance = lance::SelectedLanceReadUnit::fromProtectedS3(partition, found->second.storage);
     } else if (split.selected_oss_qualified) {
       if (!read || (!split.selected_oss_tensor_qualified && config.splits.size() != 1)) {
         throw std::invalid_argument("Original OSS Dataset requires its admitted read-only partition scope");

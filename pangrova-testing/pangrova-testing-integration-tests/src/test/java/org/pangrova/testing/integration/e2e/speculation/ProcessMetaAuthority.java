@@ -533,7 +533,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
         return java.util.Optional.of(MetaExternalReadFixture.receive(replies, bytes));
     }
 
-    record OriginalLanceHead(UUID table, long version, long rows, long revision) {}
+    record OriginalLanceHead(java.util.UUID table, long version, long rows, long revision) {}
 
     synchronized OriginalLanceHead originalLanceHead(String coordinator, String catalog, String schema, String table)
             throws IOException {
