@@ -33,6 +33,7 @@ final class IndexFileBuilder {
     BuildFileMapping build(
             IndexDescriptor descriptor,
             UUID attemptId,
+            long sequenceNum,
             DataFileInfo file,
             FileSystemAccessor fileSystemAccessor,
             ColumnValueReader reader,
@@ -96,6 +97,7 @@ final class IndexFileBuilder {
         }
         return new BuildFileMapping(
                 attemptId,
+                sequenceNum,
                 descriptor.indexId(),
                 file.filePath(),
                 indexFilePath,

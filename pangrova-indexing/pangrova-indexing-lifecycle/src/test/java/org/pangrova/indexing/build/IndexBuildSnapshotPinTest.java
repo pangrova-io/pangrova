@@ -348,7 +348,7 @@ class IndexBuildSnapshotPinTest {
         };
         var proof = new IndexFileBuilder.ReadDrain();
         assertThatThrownBy(() -> new IndexFileBuilder(context, null).build(descriptor("42"),
-                java.util.UUID.randomUUID(), new DataFileInfo("file", 2, 10, "test"),
+                java.util.UUID.randomUUID(), 0, new DataFileInfo("file", 2, 10, "test"),
                 new LocalFileSystemAccessor(), reader, () -> false, proof))
                 .isSameAs(primary).satisfies(failure ->
                         assertThat(failure.getSuppressed()).containsExactly(closeFailure, witnessFailure));

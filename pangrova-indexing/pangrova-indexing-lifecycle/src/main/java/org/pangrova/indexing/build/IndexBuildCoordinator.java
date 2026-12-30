@@ -535,7 +535,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
         BuildFileMapping mapping;
         try {
             mapping = fileBuilder.build(
-                    request.descriptor(), attempt.attemptId, file, request.fileSystemAccessor(),
+                    request.descriptor(), attempt.attemptId, tally.succeeded, file, request.fileSystemAccessor(),
                     request.reader(), attempt::stopped, readDrain);
         } catch (Exception exception) {
             tally.failed++;

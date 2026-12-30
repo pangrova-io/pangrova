@@ -49,15 +49,19 @@ public final class BuildMappingPersister {
         long verifiedAt = System.currentTimeMillis();
         String token = snapshotToken != null ? snapshotToken : "";
         List<IndexFileMapping> mappings = new ArrayList<>(batch.size());
-        long sequence = 0;
+        String indexId = batch.get(0).indexId();
+        long firstSequence = batch.get(0).sequenceNum();
         for (BuildFileMapping bfm : batch) {
             if (!attemptId.equals(bfm.attemptId())) {
                 throw new IllegalArgumentException("Mapping batch spans build attempts");
             }
+            if (!indexId.equals(bfm.indexId()) || bfm.sequenceNum() != Math.addExact(firstSequence, mappings.size())) {
+                throw new IllegalArgumentException("Mapping batch must preserve one index and consecutive positions");
+            }
             mappings.add(new IndexFileMapping(
                     bfm.indexId(), bfm.dataFilePath(), bfm.indexFilePath(),
                     bfm.rowCount(), bfm.indexSizeBytes(), bfm.checksum(),
-                    generation, token, sequence++, now, verifiedAt));
+                    generation, token, bfm.sequenceNum(), now, verifiedAt));
         }
         store.batchRegisterIndexFiles(attemptId.toString(), mappings);
     }

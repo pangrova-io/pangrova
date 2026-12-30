@@ -35,6 +35,9 @@ dependencies. Payload bytes remain in object storage.
 
 - Scalar `.idx` objects live under `indexing.base-path` using
   `v3/{catalog}/{schema}/{table}/{indexId}/g{generation}/{attemptId}/{hash}.idx`.
+  The Coordinator assigns each successful file a zero-based position within
+  its build attempt. Flushing a batch preserves those positions. A batch
+  spanning multiple indexes or attempts is rejected.
   The Coordinator JVM builds them. A successful build records artifact coverage
   for a generation. Establishing that a query used an artifact also requires a
   scan plan and a Worker that can open that exact artifact.

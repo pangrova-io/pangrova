@@ -129,7 +129,9 @@ class IndexBuildClaimLifecycleTest {
             assertThat(builder.submitBuildTask(descriptor(), files(), new LocalFiles(), reader, mappings::addAll)
                     .get(5, TimeUnit.SECONDS).isFullySuccessful()).isTrue();
         }
+        // The fixture flushes every file. A new batch must not restart the attempt sequence.
         assertThat(mappings).hasSize(2);
+        assertThat(mappings).extracting(BuildFileMapping::sequenceNum).containsExactly(0L, 1L);
         assertThat(mappings).allMatch(mapping -> mapping.attemptId().toString().equals(claims.acquired.get(0)));
         assertThat(reader.reads).isEqualTo(2);
         assertThat(claims.renewed).containsOnly(claims.acquired.get(0));
