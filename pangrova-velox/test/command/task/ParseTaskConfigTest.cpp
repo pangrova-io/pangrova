@@ -1274,6 +1274,20 @@ TEST(ParseTaskConfigTest, MaterializationRequiresOriginalSourceAndBoundPrivateSi
   nativeProof->set_native_input_roster_sha256(rosterDigest(native));
   EXPECT_THROW(taskConfigFromRequest(native,admission),std::invalid_argument);
 
+  // A private interval cannot reuse the original single-source marker or
+  // infer a second source from a duplicated exact file.
+  auto interval = request;
+  auto* intervalProof = interval.mutable_worker_local_storage_bindings(0)->mutable_qualified_materialization_read();
+  intervalProof->set_interval_input_roster_sha256(sha256("original-interval-roster"));
+  EXPECT_THROW(taskConfigFromRequest(interval, admission), std::invalid_argument);
+  intervalProof->clear_source_snapshot_id();
+  intervalProof->clear_source_scope_sha256();
+  EXPECT_THROW(taskConfigFromRequest(interval, admission), std::invalid_argument);
+  *interval.add_splits() = interval.splits(0);
+  EXPECT_THROW(taskConfigFromRequest(interval, admission), std::invalid_argument);
+  intervalProof->set_native_input_roster_sha256(rosterDigest(interval));
+  EXPECT_THROW(taskConfigFromRequest(interval, admission), std::invalid_argument);
+
   EXPECT_THROW(taskConfigFromRequest(request, sha256("other-admission")), std::invalid_argument);
   proof->set_source_snapshot_id(2);
   EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);

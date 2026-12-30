@@ -22,7 +22,7 @@ public final class MaterializationTaskContract {
     private static final UUID ZERO = new UUID(0, 0);
     public static final ByteString NATIVE_MARKER=ByteString.copyFrom(new byte[]{(byte)0xff,'M','N','F'});
     public static final ByteString DEPENDENCY_MARKER=ByteString.copyFrom(new byte[]{(byte)0xff,'M','D','W'});
-    public static boolean isNativeApproval(ByteString approval){return approval.startsWith(NATIVE_MARKER)||approval.startsWith(DEPENDENCY_MARKER);}
+    public static boolean isNativeApproval(ByteString approval){return approval.startsWith(NATIVE_MARKER)||approval.startsWith(DEPENDENCY_MARKER)||approval.startsWith(MaterializationIntervalTaskContract.MARKER);}
 
     private MaterializationTaskContract() {}
 
@@ -42,7 +42,9 @@ public final class MaterializationTaskContract {
         if (task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE || !isPrivateOutput(task)) {
             return false;
         }
-        if(task.getSplitsCount()>1)nativePrefix(task);else prefix(task);
+        if(task.getSplitsList().stream().map(org.pangrova.protocol.v2.DataSplit::getSourceId).distinct().count()>1)
+            MaterializationIntervalTaskContract.prefix(task);
+        else if(task.getSplitsCount()>1)nativePrefix(task);else prefix(task);
         return true;
     }
 
@@ -129,7 +131,6 @@ public final class MaterializationTaskContract {
                     ||!exact.scopeSha256().equals(scope)||split.getStartOffset()!=0||split.getLength()!=exact.sizeBytes()
                     ||file.getFileFormat()!=org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_PARQUET
                     ||file.getIceberg().getDeleteFilesCount()!=0||split.hasExternalIcebergRead()
-                    ||split.getPartitionValuesCount()!=0
                     ||!ids.add(split.getSplitId())||!members.add(split.getOpaqueLocation()))throw denied();
             var bytes=split.toByteArray();
             digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array());digest.update(bytes);
@@ -144,10 +145,21 @@ public final class MaterializationTaskContract {
         var deployment=write.getOutputBinding().getConnector();
         var names=deployment.getOutputHandle().getWriteColumnNamesList();
         if(names.isEmpty()||!names.equals(rootRel.getNamesList())||!names.equals(read.getBaseSchema().getNamesList())
+                ||task.getSplitsList().stream().anyMatch(split->!validIdentityPartitions(split,names))
                 ||read.getCommon().hasEmit()||!deployment.getCatalog().equals(first.getCatalog())
                 ||!String.join(".",deployment.getCatalog().getCatalogName(),PRIVATE_SCHEMA,
                         candidate(task.getAttempt().getQueryOrJobId())).equals(write.getTargetTable()))throw denied();
         return ByteString.copyFrom(digest.digest());
+    }
+
+    /** Shape only. The qualified Worker independently obtains exactly these
+     * identity partition constants from the original SDK manifest. */
+    static boolean validIdentityPartitions(org.pangrova.protocol.v2.DataSplit split,java.util.List<String> names){
+        if(split.getPartitionValuesCount()>32)return false;
+        var seen=new java.util.HashSet<String>();
+        return split.getPartitionValuesList().stream().allMatch(value->names.contains(value.getColumnName())
+                &&seen.add(value.getColumnName())&&!value.getColumnName().isBlank()&&value.getValue().hasStringValue()
+                &&value.getValue().getStringValue().length()<=4096&&value.getUnknownFields().asMap().isEmpty());
     }
 
     public static boolean isApproval(ByteString approval) {
@@ -158,6 +170,10 @@ public final class MaterializationTaskContract {
     public static IcebergWriteTaskContract.Target selected(TaskRequest task, ByteString approval) {
         if (approval.startsWith(MaterializationEmptyTaskContract.MARKER)) {
             return MaterializationEmptyTaskContract.selected(task,approval).output();
+        }
+        if(approval.startsWith(MaterializationIntervalTaskContract.MARKER)){
+            var interval=MaterializationIntervalTaskContract.selected(task,approval);
+            return new IcebergWriteTaskContract.Target(interval.outputTable(),-1,PRIVATE_SCHEMA,candidate(task.getAttempt().getQueryOrJobId()));
         }
         var expected=approval.startsWith(DEPENDENCY_MARKER)?dependencyPrefix(task):approval.startsWith(NATIVE_MARKER)?nativePrefix(task):prefix(task);
         if (!approval.startsWith(expected) || approval.size() > SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES
@@ -201,7 +217,7 @@ public final class MaterializationTaskContract {
 
     /** Source identity/commitment from the already signed native subpurpose. */
     public static NativeInput nativeInput(TaskRequest task,ByteString approval) {
-        if(!isNativeApproval(approval))throw denied();
+        if(!approval.startsWith(NATIVE_MARKER)&&!approval.startsWith(DEPENDENCY_MARKER))throw denied();
         selected(task,approval);
         var b=approval.asReadOnlyByteBuffer();
         b.position(PREFIX_BYTES);

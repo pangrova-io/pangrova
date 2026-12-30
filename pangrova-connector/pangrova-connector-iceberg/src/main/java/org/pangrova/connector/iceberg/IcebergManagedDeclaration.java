@@ -323,6 +323,39 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
                 closure.dataFiles()).stream().map(IcebergManagedSplit.Planned::split).toList();
     }
 
+    @Override public List<ConnectorSplit> planNativeMaterializationSnapshotFiles(SourceCatalogDeclaration catalog,SelectedTableRead selected,
+            MetadataObject primary,NativeReadMembers members)throws IOException{
+        var identity=selected.identity();var nativeMetadata=original(UUID.fromString(identity.formatTableUuid()),identity.location(),primary);
+        requireSelected(catalog,selected,primary,nativeMetadata);
+        var closure=discoverNative(nativeMetadata,selected.snapshot(),primary,members);
+        if(closure.dataFiles().isEmpty())return List.of();
+        return IcebergManagedSplit.planAll(catalog,new SchemaTableName(selected.name().schema(),selected.name().table()),nativeMetadata,
+                primary,closure.manifestList(),closure.manifests(),closure.dataFiles(),true).stream().map(IcebergManagedSplit.Planned::split).toList();
+    }
+
+    @Override public Map<MetadataReceipt,Map<String,String>> nativeMaterializationPartitions(UUID uuid,String root,long snapshot,
+            MetadataObject primary,NativeReadMembers members)throws IOException{
+        var nativeMetadata=original(uuid,root,primary);
+        var current=nativeMetadata.currentSnapshot();
+        if(current==null||current.snapshotId()!=snapshot)throw new IllegalArgumentException("Changed original materialization snapshot");
+        var values=new java.util.LinkedHashMap<MetadataReceipt,Map<String,String>>();
+        try(var io=new IcebergArchiveClosureFileIO(root,primary,members)){
+            var selected=new IcebergRetainedSnapshotClosure.Selection(nativeMetadata.uuid(),root,primary.receipt().uri(),snapshot,current.sequenceNumber());
+            var closure=IcebergRetainedSnapshotClosure.verify(selected,io,required->{
+                if(io.selected(required.uri()).revision().sizeBytes()!=required.expectedBytes())throw new IllegalArgumentException("Changed original partition file version");
+            },ignored->{},content->{
+                if(!(content instanceof org.apache.iceberg.DataFile file)||file.specId()!=nativeMetadata.spec().specId())
+                    throw new IllegalArgumentException("Original materialization partition evolution/deletes are not qualified");
+                var receipt=io.selected(file.location());var partition=IcebergTaskToSplit.exactIdentityPartitionValues(file.partition(),
+                        nativeMetadata.spec(),nativeMetadata.schema());
+                if(values.putIfAbsent(receipt,partition)!=null)throw new IllegalArgumentException("Duplicate original partition file");
+            });
+            io.requireComplete();
+            if(closure.deleteFiles()!=0||closure.dataFiles()!=values.size())throw new IllegalArgumentException("Incomplete original partition roster");
+            return Map.copyOf(values);
+        }catch(UncheckedIOException failure){throw failure.getCause();}
+    }
+
     @Override
     public Map<Integer, String> verifyNativeReadMember(UUID tableUuid, String tableRoot, long snapshotId,
             MetadataObject primary, NativeReadMembers members, MetadataReceipt proposed) throws IOException {

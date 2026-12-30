@@ -61,6 +61,13 @@ impl SourceSnapshotContext<'_, '_> {
         use meta_protocol::managed::iceberg::{table_root_key, table_uuid_key};
         let g = self.generation;
         let seed = &slot.seed;
+        if seed.mode_change.is_some(){
+            let (at,Cell::ModeChange(original))=self.publication_row(meta_protocol::source::materialization::mode_change_key(g,
+                &seed.request.owner.execution_id).map_err(err)?)?else{return Err(err("mode seed lacks original replacement"))};
+            if at>=slot.reserved.index||original.committed.map(|cut|cut.index)!=Some(at)||!original.matches_seed(seed){
+                return Err(err("mode seed changed original replacement"));
+            }
+        }
         let row = &seed.prepared;
         let last = slot
             .cuts
@@ -229,9 +236,27 @@ impl SourceSnapshotContext<'_, '_> {
         Ok(())
     }
 
+    fn check_mode_change(&mut self,refresh:&Refresh,revision:u64)->io::Result<Option<Box<Declaration>>>{
+        let Some(binding)=&refresh.mode_change else{return Ok(None)};
+        let (at,Cell::ModeChange(row))=self.publication_row(meta_protocol::source::materialization::mode_change_key(self.generation,
+            &refresh.request.owner.execution_id).map_err(err)?)? else{return Err(err("mode refresh lacks its original verified definition"))};
+        if at>=revision||row.committed.map(|cut|cut.index)!=Some(at)||&row.binding()!=binding||!row.matches_seed(&refresh.seed()){
+            return Err(err("mode refresh changed its original definition candidate"))
+        }
+        Ok(Some(row.previous))
+    }
+
     pub(super) fn check_materialization(&mut self, revision: u64, cell: &Cell) -> io::Result<()> {
         match cell {
             Cell::IntervalPreparation(preparation)=>self.check_interval_preparation(revision,preparation)?,
+            Cell::ModeChange(change)=>{
+                let (at,Cell::Capture(base))=self.publication_row(capture_key(self.generation,&change.fence.base_generation).map_err(err)?)?
+                    else{return Err(err("mode replacement lost original base capture"))};
+                if at>=change.pending.reserved.index||!base.matches(&change.previous,at)
+                    ||change.committed.is_some_and(|cut|cut.index!=revision){
+                    return Err(err("mode replacement changed original published base"))
+                }
+            }
             Cell::Dependency(link)=>{
                 use meta_protocol::source::materialization::head_key;
                 let g=self.generation;let downstream=&link.fact.downstream;let upstream=&link.fact.upstream;
@@ -446,6 +471,7 @@ impl SourceSnapshotContext<'_, '_> {
                 history_origin,
                 retained_target_sha256,retained_interval_sha256,
             } => {
+                self.check_mode_change(refresh,revision)?;
                 self.check_retained_target(refresh,*retained_target_sha256,*retained_interval_sha256,false,revision)?;
                 self.check_attempt(revision,Attempt::selected_origin(refresh,*accepted_at,None,*history_origin))?;
                 let target = refresh.prepared_key(self.generation).map_err(err)?;
@@ -459,6 +485,7 @@ impl SourceSnapshotContext<'_, '_> {
                 }
             }
             Cell::Capture(capture) => {
+                let mode_previous=self.check_mode_change(&capture.refresh,revision)?;
                 self.check_retained_target(&capture.refresh,capture.retained_target_sha256,capture.retained_interval_sha256,true,revision)?;
                 self.check_attempt(
                     revision,
@@ -482,9 +509,10 @@ impl SourceSnapshotContext<'_, '_> {
                 {
                     return Err(err("materialization has no committed native target"));
                 }
-                self.check_active(&capture.declaration, revision)?;
+                let previous=mode_previous.as_deref().unwrap_or(&capture.declaration);
+                self.check_active(previous, revision)?;
                 self.check_deferral(
-                    &capture.declaration,
+                    previous,
                     Some(capture.refresh.generation()),
                     capture.published_at,
                     revision,

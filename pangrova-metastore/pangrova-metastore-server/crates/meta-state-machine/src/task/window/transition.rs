@@ -125,8 +125,9 @@ pub(super) fn plan_action(
             // Use the actual execution prefix on this same committed view; the
             // Raft apply point serializes competing Opens. Other purposes retain
             // their existing independent/multi-window contracts.
-            if identity.window_id.starts_with(meta_protocol::source::materialization::DEPENDENCY_WINDOW_PREFIX) {
-                if meta_protocol::source::materialization::dependency_window_digests(&identity.window_id).is_err()
+            if identity.window_id.starts_with(meta_protocol::source::materialization::DEPENDENCY_WINDOW_PREFIX)
+                ||identity.window_id.starts_with(meta_protocol::source::materialization::INTERVAL_WINDOW_PREFIX) {
+                if !matches!(meta_protocol::source::materialization::original_materialization_window(&identity.window_id),Ok(Some(_)))
                     || identity.attempt_number != 1 || *slot_count != 1 || *expected_slots != 1
                     || *reserved_credits != 1 || roster_manifest.content_sha256 != *plan_roster_sha256
                     || roster_manifest.size_bytes > 3110 || roster_manifest.size_bytes <= 42 {

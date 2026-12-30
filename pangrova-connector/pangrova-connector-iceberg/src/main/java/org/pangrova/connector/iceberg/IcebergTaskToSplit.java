@@ -186,6 +186,22 @@ final class IcebergTaskToSplit {
         return values;
     }
 
+    /** Whole retained materialization files carry only exact current identity
+     * partitions, never hidden transforms, dropped columns or guessed NULL strings. */
+    static Map<String,String> exactIdentityPartitionValues(StructLike partition,PartitionSpec spec,Schema selected){
+        var fields=spec.fields();
+        if(partition.size()!=fields.size()||fields.stream().anyMatch(field->!field.transform().isIdentity()))
+            throw new IllegalArgumentException("Original materialization requires one exact identity partition spec");
+        var values=new LinkedHashMap<String,String>();var names=new java.util.HashSet<String>();
+        for(int i=0;i<fields.size();i++){
+            var field=selected.asStruct().field(fields.get(i).sourceId());
+            if(field==null||!names.add(field.name()))throw new IllegalArgumentException("Changed original identity field");
+            Object value=partition.get(i,Object.class);
+            if(value!=null)values.put(field.name(),value.toString());
+        }
+        return Map.copyOf(values);
+    }
+
     private void logHiddenTransform(PartitionField field, Schema schema, Object value) {
         Types.NestedField sourceField = schema.findField(field.sourceId());
         if (sourceField != null) {

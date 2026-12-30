@@ -168,9 +168,9 @@ public final class MaterializationIntervalClient {
                     ||!target.tableUuid().equals(before.tableUuid())||before.snapshot()!=request.beforeSnapshot()
                     ||before.headRevision()>=target.headRevision()||!before.root().equals(target.root())
                     ||base.tableUuid().equals(target.tableUuid())||!base.table().schema().equals("__pangrova_materializations")
-                    ||!base.table().table().equals("__pangrova_mat_"+request.baseGeneration().toString().replace("-",""))
-                    ||!target.membership().namespace().equals(before.membership().namespace())
-                    ||!target.membership().namespace().equals(base.membership().namespace()))throw invalid();
+                    ||!base.table().table().equals("__pangrova_mat_"+request.baseGeneration().toString().replace("-","")))throw invalid();
+            // Each role was decoded against its own original signed namespace
+            // above; its configured independent archive is opened separately.
             String roster=HexFormat.of().formatHex(hash(ascii("PANGROVA-META-MATERIALIZATION-INTERVAL-RETAINED-ROSTER-V17\0"),
                     SourceCatalogIntentCodec.encode(out->{for(var endpoint:endpoints)out.write(digestBytes(endpoint.retainedUseSha256()));})));
             if(!roster.equals(hex(value.getRosterSha256())))throw invalid();

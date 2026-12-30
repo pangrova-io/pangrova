@@ -202,8 +202,13 @@ pub fn dependency_report(
     raw: &[u8],
     original: &crate::object::ImmutableObjectRef,
 ) -> Result<(meta_capability::original_v2::pangrova::protocol::v2::TaskAttemptId,Hash), CodecError> {
+    original_materialization_report(raw,original,1)
+}
+pub fn original_materialization_report(raw:&[u8],original:&crate::object::ImmutableObjectRef,expected_sources:usize)
+    ->Result<(meta_capability::original_v2::pangrova::protocol::v2::TaskAttemptId,Hash),CodecError>{
     use meta_capability::original_v2::pangrova::protocol::v2::TaskReport;
     use prost::Message;
+    if !(1..=2).contains(&expected_sources){return Err(CodecError::Bounds)}
     original.validate(MAX_DEPENDENCY_REPORT_BYTES as u64)?;
     require_hash(&original.scope_sha256)?;require_hash(&original.content_sha256)?;
     if raw.is_empty() || raw.len()>MAX_DEPENDENCY_REPORT_BYTES
@@ -223,11 +228,11 @@ pub fn dependency_report(
         || coverage.expected_work_units!=coverage.completed_work_units || coverage.coverage_ratio!=1.0
         || !coverage.failed_work_unit_ids.is_empty() || coverage.all_work_units_failed
         || !coverage.artifacts.is_empty() || !coverage.exact_fallbacks.is_empty()
-        || coverage.source_snapshots.len()!=1
-        || coverage.source_snapshots[0].expected_work_units!=coverage.expected_work_units
-        || coverage.source_snapshots[0].completed_work_units!=coverage.completed_work_units
-        || coverage.source_snapshots[0].source_id.is_empty()
-        || coverage.source_snapshots[0].snapshot_id.is_empty()
+        || coverage.source_snapshots.len()!=expected_sources
+        || coverage.source_snapshots.iter().any(|s|s.source_id.is_empty()||s.snapshot_id.is_empty()||s.expected_work_units==0
+            ||s.expected_work_units!=s.completed_work_units)
+        || coverage.source_snapshots.iter().map(|s|&s.source_id).collect::<std::collections::BTreeSet<_>>().len()!=expected_sources
+        || coverage.source_snapshots.iter().try_fold(0u64,|sum,s|sum.checked_add(s.expected_work_units as u64))!=Some(coverage.expected_work_units as u64)
         || attempt.execution_owner.is_none() || attempt.worker_execution_identity.is_none()
         || manifest.algorithm!=1 {
         return Err(CodecError::Inconsistent)
@@ -245,18 +250,19 @@ pub fn dependency_completion_fragment(
     dispatch:&crate::task::window::TaskWindowDispatch, attempt_id:[u8;16],
 )->Result<Hash,CodecError>{
     use prost::Message;
-    if dependency_window_digests(&root.identity.window_id)?.is_none() || dispatch.worker.is_none()
+    let Some(expected_sources)=original_materialization_window(&root.identity.window_id)? else{return Err(CodecError::Inconsistent)};
+    if dispatch.worker.is_none()
         || dispatch.plan_roster_sha256!=root.roster.plan_roster_sha256
         || dispatch.worker_incarnation_sha256!=root.roster.participant_set_sha256
         || dispatch.task_id!=task {
         return Err(CodecError::Inconsistent)
     }
-    let (attempt,fragment)=dependency_report(raw,original)?;
+    let (attempt,fragment)=original_materialization_report(raw,original,expected_sources)?;
     let owner=attempt.execution_owner.as_ref().ok_or(CodecError::Inconsistent)?;
     let worker=attempt.worker_execution_identity.as_ref().ok_or(CodecError::Inconsistent)?;
     if attempt.query_or_job_id!=root.identity.execution_id || attempt.task_id!=task
         || attempt.control_epoch!=root.quota.scope_fence.authority_epoch
-        || attempt.stage_id<0 || attempt.partition_id<0 || attempt.plan_epoch==0 || attempt.fencing_token==0
+        || attempt.stage_id<0 || attempt.partition_id<0 || expected_sources==2&&(attempt.stage_id!=0||attempt.partition_id!=0) || attempt.plan_epoch==0 || attempt.fencing_token==0
         || owner.owner_id!=root.owner_fence.owner_id || owner.owner_incarnation!=root.owner_fence.owner_incarnation
         || i64::try_from(owner.fencing_token).ok()!=Some(root.owner_fence.fencing_token)
         || worker.admission_domain_id.is_empty() || worker.incarnation_id.is_empty()
@@ -347,6 +353,25 @@ mod original_window_tests {
         assert_eq!(&roster[38..],raw);
         assert_ne!(roster,dependency_task_roster([7;32],raw).unwrap());
         assert!(dependency_task_roster([8;32],b"\xffMNFwrong-purpose").is_err());
+    }
+    #[test]
+    fn original_interval_completion_requires_both_distinct_complete_roles(){
+        let mut actual=report();
+        let coverage=actual.coverage.as_mut().unwrap();
+        coverage.source_snapshots[0].expected_work_units=1;
+        coverage.source_snapshots[0].completed_work_units=1;
+        coverage.source_snapshots.push(SourceSnapshotReport{source_id:"ordinary_delta".into(),snapshot_id:"101".into(),
+            expected_work_units:1,completed_work_units:1,..Default::default()});
+        let raw=actual.encode_to_vec();let reference=original(&raw);
+        assert_eq!(original_materialization_report(&raw,&reference,2).unwrap().1,[9;32]);
+        assert!(dependency_report(&raw,&reference).is_err());
+        for duplicate in [true,false]{
+            let mut changed=actual.clone();let c=changed.coverage.as_mut().unwrap();
+            if duplicate{c.source_snapshots[1].source_id=c.source_snapshots[0].source_id.clone();}
+            else{c.source_snapshots[1].completed_work_units=0;}
+            let bytes=changed.encode_to_vec();
+            assert!(original_materialization_report(&bytes,&original(&bytes),2).is_err());
+        }
     }
     #[test]
     fn native_fragment_is_from_exact_actual_report_and_complete_drain(){

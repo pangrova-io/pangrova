@@ -167,6 +167,18 @@ final class QueryExecutionBootstrap {
 
     private java.util.function.BiConsumer<StatementExecutionContext, MetaMaterializationIntervalRead.Admitted> materializationIntervalRegistrar;
 
+    private java.util.function.BiConsumer<StatementExecutionContext,
+            org.pangrova.metastore.client.MaterializationDefinitionClient.Intent> materializationOrdinaryWriterRegistrar;
+
+    void configureMaterializationOrdinaryWriterRegistrar(
+            java.util.function.BiConsumer<StatementExecutionContext,
+                    org.pangrova.metastore.client.MaterializationDefinitionClient.Intent> registrar) {
+        if (metadataFactory != null || materializationOrdinaryWriterRegistrar != null) {
+            throw new IllegalStateException("Original materialization writer registrar must precede task registration");
+        }
+        materializationOrdinaryWriterRegistrar = Objects.requireNonNull(registrar);
+    }
+
     void configureMaterializationIntervalRegistrar(
             java.util.function.BiConsumer<StatementExecutionContext, MetaMaterializationIntervalRead.Admitted> registrar) {
         if (metadataFactory != null || materializationIntervalRegistrar != null) {
@@ -759,11 +771,13 @@ final class QueryExecutionBootstrap {
 
     private Optional<MetaMaterializations> metaMaterializations() {
         if (!(metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority)) return Optional.empty();
-        if (materializationDependencyReader == null || materializationIntervalRegistrar == null) {
+        if (materializationDependencyReader == null || materializationIntervalRegistrar == null
+                || materializationOrdinaryWriterRegistrar == null) {
             return Optional.of(new MetaMaterializations(authority, metaCatalogProjection, metaSecrets, sourceObjects));
         }
         return Optional.of(new MetaMaterializations(authority, metaCatalogProjection, metaSecrets, sourceObjects,
-                materializationDependencyReader, nativeProofReader, materializationIntervalRegistrar));
+                materializationDependencyReader, nativeProofReader, materializationIntervalRegistrar,
+                materializationOrdinaryWriterRegistrar));
     }
 
     private void registerMetaGovernanceTasks() {

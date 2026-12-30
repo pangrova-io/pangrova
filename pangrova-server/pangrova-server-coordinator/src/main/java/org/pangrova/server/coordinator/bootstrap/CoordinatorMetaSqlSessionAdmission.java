@@ -330,6 +330,44 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
             throw new SecurityException("Missing original retained SDK interval preparation");
     }
 
+    static void attestMaterializationModeChange(StatementExecutionContext context,CoordinatorMetaRuntime runtime,
+            org.pangrova.metastore.client.MaterializationDefinitionClient.Intent intent,Instant expires,MetaCallDeadline workflow){
+        var selection=context.session().sqlSessionAdmission().orElseThrow();var admitted=original(selection);
+        if(intent.modeChange().isEmpty()||intent.modeChange().orElseThrow().originalStatementSha256().isPresent()
+                ||!(intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Draft)
+                ||!admitted.binding.owner().equals(intent.owner())||!admitted.binding.acceptanceSha256().equals(intent.acceptanceSha256()))
+            throw new SecurityException("Missing original mode-change draft");
+        var parsed=new org.pangrova.parser.syntax.AntlrSqlParser().parse(context.stateMachine().getSql());
+        org.pangrova.parser.api.ast.Identifier name;boolean dynamic;
+        if(parsed instanceof org.pangrova.parser.api.ast.statement.AlterDynamicTableStatement alter
+                &&alter.action() instanceof org.pangrova.parser.api.ast.statement.AlterDynamicTableAction.SetRefreshMode){name=alter.name();dynamic=true;}
+        else if(parsed instanceof org.pangrova.parser.api.ast.statement.AlterMaterializedViewStatement alter
+                &&alter.action() instanceof org.pangrova.parser.api.ast.statement.AlterMaterializedViewAction.SetRefreshMode){name=alter.name();dynamic=false;}
+        else throw new SecurityException("Only original SET REFRESH_MODE may prepare a replacement definition");
+        var parts=org.pangrova.coordinator.materialization.MaterializationDeclarations.object(name,context).name().parts();
+        if(dynamic!=intent.dynamicTable()||!intent.name().equals(new org.pangrova.metastore.client.MaterializationAuthorityClient.Name(parts.get(0),parts.get(1),parts.get(2)))
+                ||admitted.materializationMode.get()!=null)throw new SecurityException("Changed original SET REFRESH_MODE target");
+        attestDdl(selection,runtime.sourceIssuerAuthority(),intent.owner(),intent.scope().tenant(),intent.scope().principal(),
+                context.queryId(),intent.statementSha256(),expires,workflow);
+        if(!admitted.materializationMode.compareAndSet(null,intent))throw new SecurityException("Mode replacement already attested");
+    }
+
+    private static void requireOriginalModeChange(Original owner,org.pangrova.metastore.client.MaterializationDefinitionClient.Intent intent){
+        var mode=owner.materializationMode.get();
+        if(mode==null||mode.modeChange().isEmpty()||!(mode.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Draft draft)
+                ||!mode.owner().equals(intent.owner())||!mode.acceptanceSha256().equals(intent.acceptanceSha256())
+                ||!mode.scope().equals(intent.scope())||!mode.name().equals(intent.name())||!mode.catalogIncarnation().equals(intent.catalogIncarnation())
+                ||mode.catalogRevision()!=intent.catalogRevision()||!mode.incarnation().equals(intent.incarnation())||mode.dynamicTable()!=intent.dynamicTable()
+                ||!mode.sources().equals(intent.sources())||mode.epoch()!=intent.epoch()
+                ||!mode.modeChange().orElseThrow().bind(mode.statementSha256()).equals(intent.modeChange().orElseThrow()))
+            throw new SecurityException("Changed original mode replacement");
+        String digest;
+        if(intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Seed seed)digest=seed.definitionSha256();
+        else if(intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh refresh)digest=refresh.definitionSha256();
+        else throw new SecurityException("Mode replacement requires its actual FULL seed");
+        if(!draft.digest().equals(digest))throw new SecurityException("Changed original verified replacement definition");
+    }
+
     static void attestMaterialization(SqlSessionAdmission selection, CoordinatorMetaRuntime runtime,
             org.pangrova.metastore.client.MaterializationDefinitionClient.Intent intent,
             Instant expires, MetaCallDeadline workflow) {
@@ -339,7 +377,11 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
             throw new SecurityException("Materialization admission changed");
         }
         Runnable attest = () -> {
-            if(intent.interval().isPresent()){
+            if(intent.modeChange().isPresent()){
+                requireOriginalModeChange(admitted,intent);
+                verifiedAdmission(selection,runtime.sourceIssuerAuthority(),intent.owner(),intent.scope().tenant(),intent.scope().principal(),
+                        selection.queryId(),expires,workflow,admitted.foreground);
+            }else if(intent.interval().isPresent()){
                 requireOriginalMaterializationInterval(admitted,intent);
                 verifiedAdmission(selection,runtime.sourceIssuerAuthority(),intent.owner(),intent.scope().tenant(),intent.scope().principal(),
                         selection.queryId(),expires,workflow,admitted.foreground);
@@ -363,7 +405,7 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
             }
         };
         if (intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh) {
-            if (intent.bootstrapCreateSha256().isPresent()||intent.dependency().isPresent()||intent.interval().isPresent()) attest.run();
+            if (intent.bootstrapCreateSha256().isPresent()||intent.dependency().isPresent()||intent.interval().isPresent()||intent.modeChange().isPresent()) attest.run();
             workflow.limit(expires);
             admitted.materialization.freeze(intent, () -> {
                 if (!intent.statementSha256().equals(admitted.seed.get())) {
@@ -615,6 +657,8 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         private final java.util.concurrent.atomic.AtomicReference<org.pangrova.metastore.client.MaterializationIntervalClient.Request> intervalPreparation=
                 new java.util.concurrent.atomic.AtomicReference<>();
         private final java.util.concurrent.atomic.AtomicReference<org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.MaterializationInterval> intervalPlan=
+                new java.util.concurrent.atomic.AtomicReference<>();
+        private final java.util.concurrent.atomic.AtomicReference<org.pangrova.metastore.client.MaterializationDefinitionClient.Intent> materializationMode=
                 new java.util.concurrent.atomic.AtomicReference<>();
         private final java.util.concurrent.atomic.AtomicReference<org.pangrova.metastore.client.MaterializationReaderClient.Request> materializationDependency=
                 new java.util.concurrent.atomic.AtomicReference<>();

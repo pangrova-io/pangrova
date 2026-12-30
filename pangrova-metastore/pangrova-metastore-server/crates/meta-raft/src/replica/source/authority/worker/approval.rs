@@ -31,6 +31,7 @@ impl SignedReadTaskApproval {
     const MATERIALIZATION_EMPTY: &[u8] = b"\xffMAE";
     const MATERIALIZATION_NATIVE:&[u8]=b"\xffMNF";
     const MATERIALIZATION_DEPENDENCY:&[u8]=b"\xffMDW";
+    const MATERIALIZATION_INTERVAL:&[u8]=b"\xffMIV";
 
     const MATERIALIZATION_READER: &[u8] = b"\xffMRD";
 
@@ -62,6 +63,7 @@ impl SignedReadTaskApproval {
     pub fn is_materialization(&self) -> bool {
         self.raw.starts_with(Self::MATERIALIZATION)||self.raw.starts_with(Self::MATERIALIZATION_EMPTY)
             || self.raw.starts_with(Self::MATERIALIZATION_NATIVE)||self.raw.starts_with(Self::MATERIALIZATION_DEPENDENCY)
+            ||self.raw.starts_with(Self::MATERIALIZATION_INTERVAL)
     }
 
     const INSERT: &[u8] = b"\xffIWR";
@@ -131,7 +133,8 @@ impl SignedReadTaskApproval {
         let mut materialization = None;
         let mut materialization_empty = None;
         let materialization_dependency=self.raw.starts_with(Self::MATERIALIZATION_DEPENDENCY);
-        let materialization_native=self.raw.starts_with(Self::MATERIALIZATION_NATIVE)||materialization_dependency;
+        let materialization_interval=self.raw.starts_with(Self::MATERIALIZATION_INTERVAL);
+        let materialization_native=self.raw.starts_with(Self::MATERIALIZATION_NATIVE)||materialization_dependency||materialization_interval;
         let mut materialization_reader = None;
         let mut insert = None;
         let mut indexed = None;
@@ -267,10 +270,39 @@ impl SignedReadTaskApproval {
                 catalog,catalog_incarnation,schema,table,
                 output:meta_protocol::source::materialization::TaskSelection {
                     table_uuid:input.split_off(..16)?.try_into().ok()?, reservation:digest(&mut input)?,
-                    output:digest(&mut input)?,authorization:digest(&mut input)?,dependency:None,
+                    output:digest(&mut input)?,authorization:digest(&mut input)?,dependency:None,interval:None,
                 },
             }));
             (None,None)
+        } else if materialization_interval {
+            use meta_protocol::source::materialization as m;
+            use meta_protocol::managed::iceberg::{IcebergTaskSelection,IcebergSnapshot};
+            input=input.strip_prefix(Self::MATERIALIZATION_INTERVAL)?;
+            digest(&mut input)?;let roster=digest(&mut input)?;let target_snapshot=number(&mut input)?;
+            let authorization_revision=number(&mut input)?;let catalog_revision=number(&mut input)?;
+            let preparation=digest(&mut input)?;let held_revision=number(&mut input)?;let publication_revision=number(&mut input)?;
+            let retained_roster_sha256=digest(&mut input)?;let interval_sha256=digest(&mut input)?;
+            let kind=match *input.first()?{
+                1=>m::IntervalKind::AppendOnly,2=>m::IntervalKind::PartitionReplace,_=>return None};
+            input=input.strip_prefix(&[kind as u8])?;
+            let base_generation=input.split_off(..16)?.try_into().ok()?;let before_snapshot=number(&mut input)?;
+            let base=interval_endpoint(&mut input)?;let target=interval_endpoint(&mut input)?;
+            let catalog=text(&mut input)?;let catalog_incarnation=text(&mut input)?;
+            let table_uuid=input.split_off(..16)?.try_into().ok()?;let reservation=digest(&mut input)?;
+            let output=digest(&mut input)?;let authorization=digest(&mut input)?;
+            if target.snapshot!=target_snapshot||table_uuid==base.uuid||table_uuid==target.uuid{return None}
+            let source=IcebergTaskSelection{authorization_revision,catalog_revision,catalog:catalog.clone(),catalog_incarnation:catalog_incarnation.clone(),
+                schema:target.schema.clone(),table:target.table.clone(),table_uuid:target.uuid,
+                snapshot:IcebergSnapshot{head_revision:target.head_revision,snapshot_id:target.snapshot,head_sha256:target.head_sha256},
+                roster_sha256:target.membership_sha256,data_sha256:roster};
+            let interval=m::IntervalTaskSelection{authorization_revision,catalog_revision,preparation,held_revision,publication_revision,
+                retained_roster_sha256,interval_sha256,kind,base_generation,before_snapshot,base,target,catalog,catalog_incarnation,
+                signed_approval_sha256:Sha256::digest(&self.raw).into(),
+                signed_roster_sha256:Sha256::digest(m::interval_task_roster(intent.seal_sha256,&self.raw).ok()?).into(),
+                writer_binding_sha256:m::interval_writer_binding(reservation,output,authorization,held_revision,publication_revision).ok()?};
+            if !interval.valid(){return None}
+            materialization=Some(m::TaskSelection{table_uuid,reservation,output,authorization,dependency:None,interval:Some(interval)});
+            (Some(Box::new(source)),None)
         } else if self.is_materialization() {
             input=input.strip_prefix(if materialization_dependency{Self::MATERIALIZATION_DEPENDENCY}else if materialization_native{Self::MATERIALIZATION_NATIVE}else{Self::MATERIALIZATION})?;
             let source=iceberg_selection(&mut input,false)?;
@@ -288,7 +320,7 @@ impl SignedReadTaskApproval {
                     writer_binding_sha256:meta_protocol::source::materialization::dependency_writer_binding(reservation,output,authorization,pin_revision,publication_revision).ok()?,
                 })
             }else{None};
-            materialization=Some(meta_protocol::source::materialization::TaskSelection{table_uuid,reservation,output,authorization,dependency});
+            materialization=Some(meta_protocol::source::materialization::TaskSelection{table_uuid,reservation,output,authorization,dependency,interval:None});
             (Some(Box::new(source)), None)
         } else if self.is_insert() {
             input = input.strip_prefix(Self::INSERT)?;
@@ -401,6 +433,8 @@ impl SignedReadTaskApproval {
             b"pangrova.paimon-write-task.v2\0".to_vec()
         } else if materialization_reader.is_some() {
             b"pangrova.materialization-reader-task.v1\0".to_vec()
+        } else if materialization_interval {
+            b"pangrova.materialization-interval-task.v1\0".to_vec()
         } else if materialization.is_some() {
             b"pangrova.materialization-task.v1\0".to_vec()
         } else if insert.is_some() {
@@ -556,6 +590,12 @@ fn paimon_selection(
     };
     target.reference_revision.sequence().ok()??;
     (target.uuid != [0; 16] && target.schema_id <= 1).then_some(target)
+}
+
+fn interval_endpoint(input:&mut &[u8])->Option<meta_protocol::source::materialization::IntervalTaskEndpoint>{
+    Some(meta_protocol::source::materialization::IntervalTaskEndpoint{uuid:input.split_off(..16)?.try_into().ok()?,
+        head_revision:number(input)?,snapshot:number(input)?,head_sha256:digest(input)?,
+        membership_sha256:digest(input)?,schema:text(input)?,table:text(input)?})
 }
 
 fn iceberg_selection(

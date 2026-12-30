@@ -218,13 +218,13 @@ impl TaskWindowAction {
                 drain_state,
                 ..
             } => {
-                let dependency=crate::source::materialization::dependency_window_digests(&identity.window_id)?;
+                let dependency=crate::source::materialization::original_materialization_window(&identity.window_id)?;
                 match (dependency, original_materialization_report) {
-                    (Some(_),Some(report)) if *outcome==TaskWindowOutcome::Finished
+                    (Some(expected),Some(report)) if *outcome==TaskWindowOutcome::Finished
                         && *drain_state==TaskWindowDrainState::Drained
                         && *slot_index==0 && *attempt_number==1 && *winning_attempt_number==Some(1)=>{
-                        crate::source::materialization::dependency_report(report,
-                            output_manifest.as_ref().ok_or(CodecError::Inconsistent)?)?;
+                        crate::source::materialization::original_materialization_report(report,
+                            output_manifest.as_ref().ok_or(CodecError::Inconsistent)?,expected)?;
                     }
                     (None,None)=>(),
                     _=>return Err(CodecError::Inconsistent),

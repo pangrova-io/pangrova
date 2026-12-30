@@ -86,6 +86,7 @@ impl TryFrom<source_authority_mutation_request::Action> for SourceIntent {
             Action::PaimonReader(v) => (Kind::PaimonReader, v),
             Action::MaterializationReader(v) => (Kind::MaterializationReader, v),
             Action::MaterializationIntervalPreparation(v)=>(Kind::MaterializationIntervalPreparation,v),
+            Action::MaterializationModeChange(v)=>(Kind::MaterializationModeChange,v),
             Action::Materialization(v) => (Kind::Materialization, v),
             Action::Stream(v) => (Kind::Stream, v),
             Action::StageImport(v) => (Kind::StageImport, v),

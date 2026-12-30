@@ -113,6 +113,19 @@ public interface ManagedIcebergDeclaration {
         throw new UnsupportedOperationException("Original native Iceberg member verification is not installed");
     }
 
+    /** Private materialization role only: exact whole original SDK files including identity partitions. */
+    default List<ConnectorSplit> planNativeMaterializationSnapshotFiles(SourceCatalogDeclaration catalog,SelectedTableRead selected,
+            MetadataObject primary,NativeReadMembers original)throws IOException{
+        throw new UnsupportedOperationException("Original partition-aware materialization planning is not installed");
+    }
+
+    /** Actual SDK metadata/manifest partition values for each exact live original file.
+     * No provider permission or current catalog lookup is conferred by this evidence. */
+    default Map<MetadataReceipt,Map<String,String>> nativeMaterializationPartitions(UUID uuid,String root,long snapshot,
+            MetadataObject primary,NativeReadMembers original)throws IOException{
+        throw new UnsupportedOperationException("Original materialization partition evidence is not installed");
+    }
+
     /** A complete private refresh must prove the entire live SDK data roster. */
     default Map<Integer,String> verifyNativeReadRoster(UUID uuid,String tableRoot,long snapshotId,
             MetadataObject primary,NativeReadMembers original,List<MetadataReceipt> proposed)throws IOException{

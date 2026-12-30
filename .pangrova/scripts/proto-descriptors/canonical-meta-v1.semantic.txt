@@ -3053,6 +3053,7 @@ file {
     field { name: "lance_blob_reader" number: 81 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "lanceBlobReader" }
     field { name: "lance_blob_read_control" number: 82 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "lanceBlobReadControl" }
     field { name: "materialization_interval_preparation" number: 83 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "materializationIntervalPreparation" }
+    field { name: "materialization_mode_change" number: 84 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "materializationModeChange" }
     field { name: "generation" number: 59 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "generation" }
     field { name: "compaction_page" number: 51 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "compactionPage" }
     field { name: "table_maintenance" number: 52 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "tableMaintenance" }
@@ -3499,6 +3500,7 @@ file {
     field { name: "lance_blob_reader_sha256" number: 84 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "lanceBlobReaderSha256" }
     field { name: "lance_blob_read_control_sha256" number: 85 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "lanceBlobReadControlSha256" }
     field { name: "materialization_interval_preparation_sha256" number: 86 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "materializationIntervalPreparationSha256" }
+    field { name: "materialization_mode_change" number: 87 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.SourceMaterializationOutcome" oneof_index: 0 json_name: "materializationModeChange" }
     field { name: "generation_sha256" number: 61 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "generationSha256" }
     field { name: "compaction_page_sha256" number: 53 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "compactionPageSha256" }
     field { name: "table_maintenance_sha256" number: 54 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "tableMaintenanceSha256" }
@@ -3535,6 +3537,7 @@ file {
       value { name: "ICEBERG_CREATE_SEED" number: 17 }
       value { name: "ORDINARY_ICEBERG_APPEND" number: 18 }
       value { name: "LANCE_BLOB_READ_CONTROL" number: 19 }
+      value { name: "MATERIALIZATION_MODE_CHANGE" number: 20 }
       value { name: "PAIMON_PUBLICATION" number: 15 }
       value { name: "GENERATED_PUBLICATION" number: 12 }
       value { name: "STREAM" number: 7 }
@@ -6315,6 +6318,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_LANCE_BLOB_READER" number: 101 }
     value { name: "SOURCE_INTENT_KIND_LANCE_BLOB_READ_CONTROL" number: 102 }
     value { name: "SOURCE_INTENT_KIND_MATERIALIZATION_INTERVAL_PREPARATION" number: 103 }
+    value { name: "SOURCE_INTENT_KIND_MATERIALIZATION_MODE_CHANGE" number: 104 }
     value { name: "SOURCE_INTENT_KIND_GENERATION" number: 78 }
     value { name: "SOURCE_INTENT_KIND_COMPACTION_PAGE" number: 70 }
     value { name: "SOURCE_INTENT_KIND_TABLE_MAINTENANCE" number: 71 }

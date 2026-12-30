@@ -52,6 +52,12 @@ public interface StageSplitSource {
         throw new SecurityException("No original selected materialization INSERT authority");
     }
 
+    /** Two original, separately retained physical roles of a single private interval.
+     * No ordinary INSERT/SELECT may invoke this specialization without its original proof. */
+    default SelectedSplit prepareIntervalMaterialization(List<SplitSourceDescriptor> sources,QuerySession session){
+        throw new SecurityException("No original Materialization interval authority");
+    }
+
     /** A private empty source has no fabricated split. A host must prove the
      * same frozen refresh and current original no-snapshot declaration. */
     default SelectedSplit prepareEmptyMaterialization(SplitSourceDescriptor source, QuerySession session) {

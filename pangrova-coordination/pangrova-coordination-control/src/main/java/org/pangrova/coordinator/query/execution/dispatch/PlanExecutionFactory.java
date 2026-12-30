@@ -255,6 +255,19 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
 
     public CompletionStage<StatementResult> startCreateMaterialization(Statement statement,
             StatementExecutionContext ctx, Supplier<CreateBootstrap> prepare) {
+        return startDefinitionMaterialization(statement,ctx,prepare,false);
+    }
+
+    /** SET REFRESH_MODE must wait for a real FULL publication by its original accepted statement. */
+    public StatementResult executeMaterializationModeChange(Statement statement,StatementExecutionContext ctx,Supplier<CreateBootstrap> prepare){
+        return DAGCompletionEvaluator.awaitResult(startMaterializationModeChange(statement,ctx,prepare),ctx.queryId(),()->{});
+    }
+    public CompletionStage<StatementResult> startMaterializationModeChange(Statement statement,StatementExecutionContext ctx,
+            Supplier<CreateBootstrap> prepare){
+        return startDefinitionMaterialization(statement,ctx,prepare,true);
+    }
+    private CompletionStage<StatementResult> startDefinitionMaterialization(Statement statement,
+            StatementExecutionContext ctx,Supplier<CreateBootstrap> prepare,boolean modeChange){
         if (prepareRefresh == null || ctx.session() == null || ctx.stateMachine() == null) throw deniedRefresh();
         var session = ctx.session();
         var admission = session.sqlSessionAdmission().orElseThrow(PlanExecutionFactory::deniedRefresh);
@@ -262,10 +275,16 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         var state = ctx.stateMachine();
         var owner = state.journalGrant();
         Identifier name;
-        if (statement instanceof CreateDynamicTableStatement dynamic) name = dynamic.name();
-        else if (statement instanceof CreateContinuousQueryStatement continuous) name = continuous.asDynamicTable().name();
-        else if (statement instanceof CreateMaterializedViewStatement view) name = view.name();
-        else throw deniedRefresh();
+        if(modeChange){
+            if(statement instanceof AlterDynamicTableStatement dynamic&&dynamic.action() instanceof AlterDynamicTableAction.SetRefreshMode)name=dynamic.name();
+            else if(statement instanceof AlterMaterializedViewStatement view&&view.action() instanceof AlterMaterializedViewAction.SetRefreshMode)name=view.name();
+            else throw deniedRefresh();
+        }else{
+            if (statement instanceof CreateDynamicTableStatement dynamic) name = dynamic.name();
+            else if (statement instanceof CreateContinuousQueryStatement continuous) name = continuous.asDynamicTable().name();
+            else if (statement instanceof CreateMaterializedViewStatement view) name = view.name();
+            else throw deniedRefresh();
+        }
         if (!ctx.queryId().equals(session.queryId()) || !ctx.queryId().equals(admission.queryId())
                 || owner == null || !owner.executionId().equals(ctx.queryId()) || state.isTerminal()
                 || !state.hasJournalOwnership() || !state.hasJournalPublisher()
@@ -280,6 +299,7 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         var prepared = prepare.get();
         if (admission.acceptedQuery().orElseThrow(PlanExecutionFactory::deniedRefresh) != original
                 || !owner.equals(state.journalGrant()) || state.isTerminal()) throw deniedRefresh();
+        if(prepared.insert().isEmpty()&&modeChange)throw deniedRefresh();
         if (prepared.insert().isEmpty()) return CompletableFuture.completedFuture(prepared.result());
         var insert = prepared.insert().orElseThrow();
         requireRefreshTarget(ctx.queryId(), logical.catalog(), insert);

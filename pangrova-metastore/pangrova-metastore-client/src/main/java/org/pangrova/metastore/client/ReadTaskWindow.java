@@ -59,6 +59,8 @@ public final class ReadTaskWindow {
         private static final String MATERIALIZATION = "materialization-output/v1";
         private static final ByteString DEPENDENCY = ByteString.copyFromUtf8("materialization-dependency/v2/");
         private static final ByteString DEPENDENCY_MAGIC = ByteString.copyFromUtf8("MDW1");
+        private static final ByteString INTERVAL=ByteString.copyFromUtf8("materialization-interval/v1/");
+        private static final ByteString INTERVAL_MAGIC=ByteString.copyFromUtf8("MIV1");
 
         private final DataSplit split;
         private final java.util.List<String> roster;
@@ -66,6 +68,7 @@ public final class ReadTaskWindow {
         private final ByteString window;
         private final boolean compaction;
         private final ByteString dependencyApproval;
+        private final java.util.List<SourceSnapshotReport> intervalReports;
 
         /** A distinct external-write group in the table maintenance run. */
         public static Source compaction(CompactionWindow group) {
@@ -79,6 +82,7 @@ public final class ReadTaskWindow {
             this.window = group.id();
             this.compaction = true;
             this.dependencyApproval = ByteString.EMPTY;
+            this.intervalReports = java.util.List.of();
         }
 
         /** A write reserves an external effect. An uncertain dispatch must never become a pure retry. */
@@ -128,6 +132,7 @@ public final class ReadTaskWindow {
             this.event = null;
             this.compaction = false;
             this.dependencyApproval = ByteString.EMPTY;
+            this.intervalReports = java.util.List.of();
             this.window = ordinary;
         }
 
@@ -137,7 +142,7 @@ public final class ReadTaskWindow {
 
         private boolean externalWrite() {
             return window.startsWith(ByteString.copyFromUtf8("lance-ordinary/v1/"))
-                    || dependencyMaterialization() || remoteShuffle() || compaction || this == INSERT || this == PAIMON_INSERT || event != null
+                    || originalMaterializationWriter() || remoteShuffle() || compaction || this == INSERT || this == PAIMON_INSERT || event != null
                     || (window.equals(ByteString.copyFromUtf8(MATERIALIZATION))
                     || window.equals(ByteString.copyFromUtf8("materialization-empty-output/v1")));
         }
@@ -148,6 +153,7 @@ public final class ReadTaskWindow {
             this.event = event;
             this.compaction = false;
             this.dependencyApproval = ByteString.EMPTY;
+            this.intervalReports = java.util.List.of();
             this.window = ByteString.copyFromUtf8(event.getCdcIngest().hasRealtimeOutput()
                     ? "realtime-event/v1/" : "iceberg-cdc/v1/")
                     .concat(sha256(CanonicalTaskAdmissionSeals.create(event).toByteString()));
@@ -159,6 +165,7 @@ public final class ReadTaskWindow {
             this.event = null;
             this.compaction = false;
             this.dependencyApproval = ByteString.EMPTY;
+            this.intervalReports = java.util.List.of();
             this.window = ByteString.copyFromUtf8(id);
         }
 
@@ -198,6 +205,20 @@ public final class ReadTaskWindow {
                     .concat(writerBinding), ByteString.EMPTY);
         }
 
+        public static Source intervalMaterialization(TaskRequest task,String preparation,String reservation,String output,
+                String authorization,long held,long cut){
+            org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.prefix(task);
+            require(cut>0&&held>cut,"Missing original interval preparation");
+            var binding=sha256(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
+                out.writeBytes("PANGROVA-META-INTERVAL-WRITER-BINDING-V17\0");
+                out.write(SourceCatalogIntentCodec.digestBytes(reservation));
+                out.write(SourceCatalogIntentCodec.digestBytes(output));out.write(SourceCatalogIntentCodec.digestBytes(authorization));
+                out.writeLong(held);out.writeLong(cut);
+            })));
+            return new Source(task.getSplitsList(),INTERVAL.concat(ByteString.copyFrom(SourceCatalogIntentCodec.digestBytes(preparation)))
+                    .concat(binding),ByteString.EMPTY);
+        }
+
         private Source(java.util.List<DataSplit> physical, ByteString identity, ByteString approval) {
             require(!physical.isEmpty(), "Missing dependency physical roster");
             this.split = physical.get(0);
@@ -206,6 +227,17 @@ public final class ReadTaskWindow {
             this.compaction = false;
             this.window = identity;
             this.dependencyApproval = approval;
+            if(identity.startsWith(INTERVAL)){
+                var grouped=new java.util.LinkedHashMap<String,java.util.List<DataSplit>>();
+                for(var split:physical)grouped.computeIfAbsent(split.getSourceId(),ignored->new java.util.ArrayList<>()).add(split);
+                require(grouped.size()==2,"Original interval role coverage changed");
+                this.intervalReports=grouped.values().stream().map(role->{
+                    var first=role.get(0);
+                    require(role.stream().allMatch(member->member.getSourceSnapshot().equals(first.getSourceSnapshot())),"Changed original interval snapshot");
+                    return SourceSnapshotReport.newBuilder().setSourceId(first.getSourceId()).setSnapshotId(first.getSourceSnapshot())
+                            .setExpectedWorkUnits(role.size()).setCompletedWorkUnits(role.size()).build();
+                }).toList();
+            }else this.intervalReports=java.util.List.of();
         }
 
         private Source(Source original, ByteString approval) {
@@ -215,18 +247,25 @@ public final class ReadTaskWindow {
             this.compaction = false;
             this.window = original.window.concat(sha256(approval));
             this.dependencyApproval = approval;
+            this.intervalReports=original.intervalReports;
         }
 
         public boolean dependencyMaterialization() {
             return window.startsWith(DEPENDENCY);
         }
 
-        /** The signed exact approval must exist before an external write can reserve its roster. */
+        public boolean intervalMaterialization(){return window.startsWith(INTERVAL);}
+        public boolean originalMaterializationWriter(){return dependencyMaterialization()||intervalMaterialization();}
+        private ByteString originalPrefix(){return intervalMaterialization()?INTERVAL:DEPENDENCY;}
+
+        /** The signed exact original-purpose approval must precede external output custody. */
         public Source bindDependencyApproval(ByteString approval) {
-            require(dependencyMaterialization() && dependencyApproval.isEmpty()
-                    && window.size() == DEPENDENCY.size() + 64
+            var marker=intervalMaterialization()?org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.MARKER:
+                    org.pangrova.protocol.catalog.MaterializationTaskContract.DEPENDENCY_MARKER;
+            require(originalMaterializationWriter() && dependencyApproval.isEmpty()
+                    && window.size() == originalPrefix().size() + 64
                     && approval.size() >= 4 && approval.size() <= 3072
-                    && approval.startsWith(ByteString.copyFrom(new byte[]{(byte) 0xff, 'M', 'D', 'W'})),
+                    && approval.startsWith(marker),
                     "Missing genuine dependency task approval");
             return new Source(this, approval);
         }
@@ -234,11 +273,11 @@ public final class ReadTaskWindow {
         /** Bounded immutable provider object: seal digest followed by the full signed original.
          * The same bytes are independently reconstructed from the verified signature in Meta. */
         public ByteString rosterBody(TaskAdmissionSealRequest seal) {
-            if (!dependencyMaterialization()) return seal.toByteString();
-            require(!dependencyApproval.isEmpty() && window.size() == DEPENDENCY.size() + 96,
+            if (!originalMaterializationWriter()) return seal.toByteString();
+            require(!dependencyApproval.isEmpty() && window.size() == originalPrefix().size() + 96,
                     "Unbound dependency signature");
             var size = java.nio.ByteBuffer.allocate(2).putShort((short) dependencyApproval.size()).array();
-            return DEPENDENCY_MAGIC.concat(sha256(seal.toByteString())).concat(ByteString.copyFrom(size))
+            return (intervalMaterialization()?INTERVAL_MAGIC:DEPENDENCY_MAGIC).concat(sha256(seal.toByteString())).concat(ByteString.copyFrom(size))
                     .concat(dependencyApproval);
         }
 
@@ -268,6 +307,7 @@ public final class ReadTaskWindow {
             this.event = null;
             this.compaction = false;
             this.dependencyApproval = ByteString.EMPTY;
+            this.intervalReports = java.util.List.of();
             this.window = ByteString.copyFromUtf8(purpose);
         }
 
@@ -314,6 +354,12 @@ public final class ReadTaskWindow {
             var coverage = report.getCoverage();
             if (split == null) return coverage.getSourceSnapshotsCount() == 0;
             if (!report.hasCoverage()) return report.getState() != TaskState.TASK_STATE_FINISHED;
+            if(intervalMaterialization()){
+                var expected=intervalReports.stream().map(role->report.getState()==TaskState.TASK_STATE_FINISHED?role:
+                        role.toBuilder().setCompletedWorkUnits(0).build()).collect(java.util.stream.Collectors.toUnmodifiableSet());
+                return coverage.getSourceSnapshotsCount()==2&&expected.size()==2
+                        &&expected.equals(java.util.Set.copyOf(coverage.getSourceSnapshotsList()));
+            }
             var source = SourceSnapshotReport.newBuilder().setSourceId(split.getSourceId())
                     .setSnapshotId(split.getSourceSnapshot()).setExpectedWorkUnits(workUnits())
                     .setCompletedWorkUnits(report.getState() == TaskState.TASK_STATE_FINISHED ? workUnits() : 0).build();
@@ -452,7 +498,7 @@ public final class ReadTaskWindow {
                 .setDrainState(TaskWindowDrainState.TASK_WINDOW_DRAIN_STATE_DRAINED)
                 .setWinningAttemptNumber(1).setCanonicalOutputManifestRef(reference(exact))
                 .addCoverage(TaskWindowInterval.newBuilder().setStart(ordinal).setEnd(ordinal));
-        if (source.dependencyMaterialization()) completion.setOriginalMaterializationReport(actual.toByteString());
+        if (source.originalMaterializationWriter()) completion.setOriginalMaterializationReport(actual.toByteString());
         var draft = request(operation, deadline).setComplete(completion);
         var digest = TaskWindowCompletion.reportDigest(draft.build(), task);
         return prepare.apply(draft.setComplete(completion.setReportSha256(digest)).build());
@@ -481,7 +527,7 @@ public final class ReadTaskWindow {
     private TaskReport requireFinished(TaskAdmissionSealRequest seal, TaskReport report) {
         var actual = requireDrained(seal, report);
         require(actual.getState() == TaskState.TASK_STATE_FINISHED, "Expected a finished task");
-        if (source.dependencyMaterialization())
+        if (source.originalMaterializationWriter())
             require(actual.getSerializedSize() <= TaskWindowCompletion.MAX_DEPENDENCY_REPORT_BYTES,
                     "Original dependency completion exceeds bounded proof");
         if (source.event != null) return actual;

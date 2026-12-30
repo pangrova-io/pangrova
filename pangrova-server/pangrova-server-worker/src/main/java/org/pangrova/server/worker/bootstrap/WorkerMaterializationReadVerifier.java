@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ServiceLoader;
+import java.util.List;
 
 /** Original table metadata uses its selected local table scope. Native membership
  * is read with the independently enrolled read-only proof namespace, never those credentials. */
@@ -76,6 +77,9 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
 
     @Override public void verifyNativeInput(TaskRequest task,ByteString approval,ByteString canonical,
             Runnable current)throws IOException {
+        if(approval.startsWith(org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.MARKER)){
+            verifyIntervalInput(task,approval,canonical,current);return;
+        }
         if(approval.startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.DEPENDENCY_MARKER)){
             verifyDependencyInput(task,approval,canonical,current);return;
         }
@@ -96,6 +100,119 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
         if(!verified.fields().equals(source.fields()) || fields.isEmpty()
                 ||fields.stream().distinct().count()!=fields.size()
                 ||!verified.declaration().declaration().requireExactDeclaration().columns().containsAll(fields))throw denied();
+    }
+
+    /** Re-open BEFORE, TARGET and BASE_PHYSICAL from each original version; the
+     * Worker repeats the official SDK ancestry/delta calculation independently. */
+    private void verifyIntervalInput(TaskRequest task,ByteString approval,ByteString canonical,Runnable current)throws IOException{
+        var signed=org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.selected(task,approval);
+        var roles=org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.roles(task);
+        var evidence=org.pangrova.metastore.client.MaterializationIntervalNativeEvidence.decode(canonical,signed);
+        var workflow=MetaCallDeadline.start(Instant.ofEpochMilli(task.getDeadlineEpochMs()),Duration.ofSeconds(5));
+        Runnable guard=()->{workflow.requireLive();current.run();};guard.run();
+        var deployment=roles.base().get(0).getCatalog();
+        try(var lease=catalogs.leaseControl(deployment,task.getSecurity(),java.util.Optional.empty())){
+            if(!lease.storageBinding().hasS3()||lease.storageBinding().hasOss())throw denied();
+            var baseRoute=WorkerStorageRevisionScope.materializationReaderMetadata(roles.base().get(0),lease.storageBinding(),evidence.base().metadata());
+            var targetRoute=WorkerStorageRevisionScope.materializationReaderMetadata(roles.target().get(0),lease.storageBinding(),evidence.target().metadata());
+            var beforeRoute=WorkerStorageRevisionScope.materializationReaderMetadata(roles.target().get(0),lease.storageBinding(),evidence.before().metadata());
+            try(var base=new IntervalEndpoint(evidence.base(),baseRoute,workflow,guard);
+                var target=new IntervalEndpoint(evidence.target(),targetRoute,workflow,guard);
+                var before=new IntervalEndpoint(evidence.before(),beforeRoute,workflow,guard)){
+                var providers=ServiceLoader.load(ManagedIcebergDeclaration.class).stream().limit(2).toList();
+                if(providers.size()!=1)throw denied();var sdk=providers.get(0).get();
+                var actual=sdk.planMaterializationInterval(evidence.target().uuid(),evidence.target().root(),
+                        new org.pangrova.connector.api.materialization.SourceRef("iceberg",evidence.target().catalog(),evidence.target().schema(),evidence.target().table()),
+                        before.endpoint(),target.endpoint(),signed.mode());
+                if(!actual.fingerprint().equals(java.util.HexFormat.of().formatHex(signed.interval().toByteArray()))
+                        ||actual.mode()!=signed.mode())throw denied();
+                var expected=switch(actual.mode()){
+                    case APPEND_ONLY->{if(!actual.removed().isEmpty()||roles.partitionFilter().isPresent())throw denied();yield actual.added();}
+                    case PARTITION_REPLACE->{if(actual.changedPartitions().isEmpty()||roles.partitionFilter().isEmpty())throw denied();yield actual.replacementFiles();}
+                    default->throw denied();
+                };
+                var baseFiles=base.selected(roles.base());var targetFiles=target.selected(roles.target());
+                if(java.util.Set.copyOf(targetFiles).size()!=targetFiles.size()||!java.util.Set.copyOf(targetFiles).equals(java.util.Set.copyOf(expected)))throw denied();
+                requirePartitionEvidence(roles.base(),baseFiles,sdk.nativeMaterializationPartitions(evidence.base().uuid(),
+                        evidence.base().root(),evidence.base().snapshot(),base.endpoint().primary(),base.endpoint().original()));
+                requirePartitionEvidence(roles.target(),targetFiles,sdk.nativeMaterializationPartitions(evidence.target().uuid(),
+                        evidence.target().root(),evidence.target().snapshot(),target.endpoint().primary(),target.endpoint().original()));
+                var baseFields=sdk.verifyNativeReadRoster(evidence.base().uuid(),evidence.base().root(),evidence.base().snapshot(),
+                        base.endpoint().primary(),base.endpoint().original(),baseFiles);
+                var targetFields=sdk.exactSnapshotFields(evidence.target().uuid(),evidence.target().root(),evidence.target().snapshot(),
+                        target.endpoint().primary());
+                var baseDeclaration=sdk.bind(new SchemaTableName(evidence.base().schema(),evidence.base().table()),evidence.base().uuid(),
+                        evidence.base().root(),evidence.base().snapshot(),baseFields,base.endpoint().primary());
+                var targetDeclaration=sdk.bind(new SchemaTableName(evidence.target().schema(),evidence.target().table()),evidence.target().uuid(),
+                        evidence.target().root(),evidence.target().snapshot(),targetFields,target.endpoint().primary());
+                var output=task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getOutputHandle().getWriteColumnNamesList();
+                if(!baseDeclaration.declaration().requireExactDeclaration().columns().equals(output)
+                        ||!targetDeclaration.declaration().requireExactDeclaration().columns().equals(output))throw denied();
+                if(actual.mode()==org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE){
+                    var partition=org.pangrova.protocol.catalog.MaterializationPartitionComplement.requirePartition(actual.changedPartitions(),output);
+                    for(var declaration:List.of(baseDeclaration.declaration().requireExactDeclaration(),targetDeclaration.declaration().requireExactDeclaration())){
+                        if(declaration.typedColumns().stream().noneMatch(column->column.name().equals(partition.column())
+                                &&column.type()==org.pangrova.types.enums.PangrovaType.BIGINT))throw denied();
+                    }
+                    var originalFilter=roles.partitionFilter().orElseThrow();
+                    org.pangrova.protocol.catalog.MaterializationPartitionComplement.require(originalFilter.plan(),originalFilter.condition(),originalFilter.schema(),partition);
+                }
+                guard.run();
+            }
+        }
+    }
+
+    private final class IntervalEndpoint implements AutoCloseable {
+        private final org.pangrova.metastore.client.MaterializationIntervalNativeEvidence.Endpoint original;
+        private final org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider providers;
+        private final java.util.concurrent.ScheduledExecutorService cancellation;
+        private final ManagedIcebergDeclaration.IntervalEndpoint endpoint;
+        IntervalEndpoint(org.pangrova.metastore.client.MaterializationIntervalNativeEvidence.Endpoint original,
+                org.pangrova.filesystem.api.object.ObjectLocation route,MetaCallDeadline workflow,Runnable current)throws IOException{
+            this.original=original;
+            this.cancellation=ManagedExecutorFactory.newSingleThreadScheduledExecutor("materialization-interval-original");
+            org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider opened=null;
+            try{
+                opened=ObjectStoreProviders.openExplicit(route.profile());var accessor=opened.accessor(route.profile());
+                var primary=original.metadata();var metadataRef=primary.revision();var scheme=metadataRef.provider().name().toLowerCase(java.util.Locale.ROOT);
+                var members=new ManagedIcebergDeclaration.NativeReadMembers(){
+                    @Override public long memberCount(){return original.membership().originalMemberCount();}
+                    @Override public MetadataReceipt member(String uri)throws IOException{
+                        var selected=archive.find(original.membership(),uri,current,workflow).orElseThrow(WorkerMaterializationReadVerifier::denied);
+                        String actual=StorageObjectScope.object(scheme,original.root(),selected.uri());
+                        if(!actual.equals(uri)||!selected.namespaceId().equals(metadataRef.scopeSha256()))throw denied();
+                        String key=StorageObjectScope.canonical(scheme,actual).getRawPath().substring(1);
+                        return new MetadataReceipt(actual,new ExactObjectRevision(metadataRef.provider(),selected.namespaceId(),key,selected.version(),selected.bytes()),selected.sha256());
+                    }
+                    @Override public MetadataObject metadata(MetadataReceipt receipt,long remaining)throws IOException{
+                        current.run();if(receipt.revision().sizeBytes()>remaining||!receipt.equals(member(receipt.uri())))throw denied();
+                        StorageObjectScope.object(scheme,original.root()+"/metadata",receipt.uri());
+                        route.requireRevisionPath(receipt.revision().provider(),receipt.revision());
+                        byte[] bytes=ExactObjectRangeTransfer.readVerifiedReservedWhole(accessor,route,receipt.revision(),receipt.sha256(),
+                                receipt.revision().sizeBytes(),size->{if(size!=receipt.revision().sizeBytes())throw denied();},
+                                ()->Duration.ofNanos(workflow.remainingNanos()),cancellation,current);
+                        current.run();return new MetadataObject(receipt,bytes);
+                    }
+                };
+                this.endpoint=new ManagedIcebergDeclaration.IntervalEndpoint(original.snapshot(),
+                        members.metadata(primary,ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES),members);
+                this.providers=opened;
+            }catch(IOException|RuntimeException|Error failed){
+                cancellation.shutdownNow();if(opened!=null)try{opened.close();}catch(Exception close){failed.addSuppressed(close);}throw failed;
+            }
+        }
+        ManagedIcebergDeclaration.IntervalEndpoint endpoint(){return endpoint;}
+        java.util.List<MetadataReceipt> selected(java.util.List<org.pangrova.protocol.v2.DataSplit> splits)throws IOException{
+            var output=new java.util.ArrayList<MetadataReceipt>();
+            for(var split:splits){
+                var receipt=endpoint.original().member(split.getOpaqueLocation());
+                if(!receipt.revision().equals(ExactSourceReadContract.require(split))||!original.root().equals(split.getIcebergExactTableRoot())
+                        ||original.snapshot()!=split.getFileDetail().getIceberg().getSnapshotId())throw denied();
+                output.add(receipt);
+            }
+            return java.util.List.copyOf(output);
+        }
+        @Override public void close(){try{providers.close();}finally{cancellation.shutdownNow();}}
     }
 
     /** The actual private task consumes its own confirmed upstream pin. An
@@ -200,6 +317,7 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
                 var declarations = ServiceLoader.load(ManagedIcebergDeclaration.class).stream().limit(2).toList();
                 if (declarations.size() != 1) throw denied();
                 var sdk = declarations.get(0).get();
+                if(completeRoster)requirePartitionEvidence(actual,selectedData,sdk.nativeMaterializationPartitions(uuid,root,snapshot,primary,members));
                 var fields=completeRoster?sdk.verifyNativeReadRoster(uuid,root,snapshot,primary,members,selectedData)
                         :sdk.verifyNativeReadMember(uuid,root,snapshot,primary,members,selectedData.get(0));
                 var declaration=sdk.bind(name,uuid,root,snapshot,fields,primary);
@@ -208,6 +326,18 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
             } finally {
                 cancellation.shutdownNow();
             }
+        }
+    }
+
+    private static void requirePartitionEvidence(java.util.List<org.pangrova.protocol.v2.DataSplit> splits,java.util.List<MetadataReceipt> receipts,
+            java.util.Map<MetadataReceipt,java.util.Map<String,String>> actual){
+        if(splits.size()!=receipts.size())throw denied();
+        for(int i=0;i<splits.size();i++){
+            var expected=actual.get(receipts.get(i));var values=new java.util.HashMap<String,String>();
+            for(var value:splits.get(i).getPartitionValuesList()){
+                if(!value.getValue().hasStringValue()||values.put(value.getColumnName(),value.getValue().getStringValue())!=null)throw denied();
+            }
+            if(expected==null||!expected.equals(values))throw denied();
         }
     }
 

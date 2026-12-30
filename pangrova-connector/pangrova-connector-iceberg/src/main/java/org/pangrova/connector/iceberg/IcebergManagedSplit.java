@@ -57,6 +57,12 @@ final class IcebergManagedSplit {
             List<MetadataObject> manifests,
             List<MetadataReceipt> dataFiles)
             throws IOException {
+        return planAll(catalog,name,original,metadata,manifestList,manifests,dataFiles,false);
+    }
+
+    static List<Planned> planAll(SourceCatalogDeclaration catalog,SchemaTableName name,TableMetadata original,
+            MetadataObject metadata,MetadataObject manifestList,List<MetadataObject> manifests,
+            List<MetadataReceipt> dataFiles,boolean materializationIdentityPartitions)throws IOException{
         if (manifests.isEmpty()
                 || dataFiles.isEmpty()
                 || (long) manifests.size() + dataFiles.size() + 1
@@ -67,7 +73,9 @@ final class IcebergManagedSplit {
         if (!factory.getName().equals(catalog.provider())
                 || !factory.storageContract().equals(catalog.storageContract())
                 || !"meta".equals(catalog.properties().get("type"))
-                || !original.spec().isUnpartitioned()) {
+                || !original.spec().isUnpartitioned()&&(!materializationIdentityPartitions
+                    ||original.spec().fields().stream().anyMatch(field->!field.transform().isIdentity()
+                        ||original.schema().asStruct().field(field.sourceId())==null))) {
             throw new IllegalArgumentException(
                     "Expected one managed unpartitioned Iceberg declaration");
         }
@@ -151,7 +159,7 @@ final class IcebergManagedSplit {
             String qualified =
                     catalog.deployment().catalog() + "." + name.schema() + "." + name.table();
             var table = new BaseTable(new StaticTableOperations(original, files), qualified);
-            return planFiles(catalog, table, qualified, data);
+            return planFiles(catalog, table, qualified, data,materializationIdentityPartitions);
         } catch (UncheckedIOException failure) {
             throw failure.getCause();
         }
@@ -161,7 +169,7 @@ final class IcebergManagedSplit {
             SourceCatalogDeclaration catalog,
             BaseTable table,
             String qualified,
-            Map<String, MetadataReceipt> dataFiles)
+            Map<String, MetadataReceipt> dataFiles,boolean materializationIdentityPartitions)
             throws IOException {
         long snapshot = table.currentSnapshot().snapshotId();
         if (table.schemas().size() != 1
@@ -176,7 +184,9 @@ final class IcebergManagedSplit {
                 var data = remaining.remove(task.file().location());
                 if (data == null
                         || !task.deletes().isEmpty()
-                        || !task.spec().isUnpartitioned()
+                        || !task.spec().isUnpartitioned()&&(!materializationIdentityPartitions
+                            ||task.spec().specId()!=table.spec().specId()
+                            ||task.spec().fields().stream().anyMatch(field->!field.transform().isIdentity()))
                         || task.start() != 0
                         || task.length() != data.revision().sizeBytes()) {
                     throw new IllegalArgumentException(
@@ -193,6 +203,9 @@ final class IcebergManagedSplit {
                                 0,
                                 table.schema(),
                                 List.of());
+                if(materializationIdentityPartitions&&!split.partitionValues().equals(
+                        IcebergTaskToSplit.exactIdentityPartitionValues(task.file().partition(),task.spec(),table.schema())))
+                    throw new IllegalArgumentException("Changed original SDK partition values");
                 var bound =
                         split.toDataSplit().toBuilder()
                                 .setCatalog(IcebergRetainedFileScan.retainedBinding(catalog));

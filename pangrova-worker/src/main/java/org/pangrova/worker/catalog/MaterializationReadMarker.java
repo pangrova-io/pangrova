@@ -39,6 +39,8 @@ final class MaterializationReadMarker {
         if (submission.taskApproval().startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
             var selected=org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.selected(request,submission.taskApproval());
             marker.setEmptySourceDeclarationSha256(selected.emptyProof());
+        } else if(submission.taskApproval().startsWith(org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.MARKER)){
+            marker.setIntervalInputRosterSha256(org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.rosterDigest(request));
         } else {
             var source=request.getSplits(0);
             marker.setSourceSnapshotId(source.getFileDetail().getIceberg().getSnapshotId())

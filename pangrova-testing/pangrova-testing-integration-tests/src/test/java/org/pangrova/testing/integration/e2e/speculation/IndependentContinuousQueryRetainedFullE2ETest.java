@@ -29,10 +29,9 @@ class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
 
     @Test
     void scheduledFullRefreshKeepsAndReleasesEachOriginalSnapshot() throws Exception {
-        try (var processes = new IndependentLocalProcesses()) {
+        try (var storage=new IndependentStageStorage();var processes = new IndependentLocalProcesses()) {
             try {
-                processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog(); // real independently versioned SDK warehouse
+                IndependentMaterializationFixture.start(processes,storage);
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", FLIGHT);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (17)", FLIGHT);
                 processes.query("CREATE CONTINUOUS QUERY " + LOGICAL
@@ -73,10 +72,9 @@ class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
     @EnumSource(value = RefreshKind.class, names = {"INCREMENTAL_APPEND_ONLY", "INCREMENTAL_PARTITION_REPLACE"})
     void namedIntervalRefreshesThePublishedFullAndKeepsEveryOccurrence(RefreshKind kind) throws Exception {
         String logical = "spec_catalog.default.dt_original_interval";
-        try (var processes = new IndependentLocalProcesses()) {
+        try (var storage=new IndependentStageStorage();var processes = new IndependentLocalProcesses()) {
             try {
-                processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog();
+                IndependentMaterializationFixture.start(processes,storage);
                 String partition = kind == RefreshKind.INCREMENTAL_PARTITION_REPLACE ? " PARTITIONED BY (id)" : "";
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)" + partition, FLIGHT);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (17), (19)", FLIGHT);

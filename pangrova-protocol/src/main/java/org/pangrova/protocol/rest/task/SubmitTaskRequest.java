@@ -125,6 +125,8 @@ public final class SubmitTaskRequest {
         approval = exclusive(approval,envelope.getMaterializationApproval(),
                 envelope.getMaterializationApproval().startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)
                         ? org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER
+                        : envelope.getMaterializationApproval().startsWith(org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.MARKER)
+                                ? org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.MARKER
                         : envelope.getMaterializationApproval().startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.DEPENDENCY_MARKER)
                                 ? org.pangrova.protocol.catalog.MaterializationTaskContract.DEPENDENCY_MARKER
                                 : envelope.getMaterializationApproval().startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER)

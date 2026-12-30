@@ -118,6 +118,14 @@ public final class StageSplitFetcher {
             return new FetchedSplits(List.of(), sourcePlan, false);
         }
         if (sources.stream().anyMatch(source -> source.relationAuthority().selected().isPresent())) {
+            if(sources.size()==2 && sources.stream().allMatch(source->source.relationAuthority().selected().isPresent())
+                    && "INSERT".equals(writeMode) && materialization.isEmpty() && filter==null
+                    && overrides.isEmpty() && session.sourceSnapshots().isEmpty() && fileGranularity==FileGranularity.WHOLE_OBJECT){
+                var interval=splitSource.prepareIntervalMaterialization(sources,session);
+                if(interval.verifiedEmpty())throw new SecurityException("Missing two original positive interval roles");
+                sourcePlan.requireCurrent();
+                return new FetchedSplits(interval.splits(),sourcePlan,false,Optional.of(interval));
+            }
             if (sources.size() != 1 || materialization.isPresent()
                     || writeMode != null && !"INSERT".equals(writeMode) || filter != null
                     || !overrides.equals(session.sourceSnapshots()) || fileGranularity == null) {

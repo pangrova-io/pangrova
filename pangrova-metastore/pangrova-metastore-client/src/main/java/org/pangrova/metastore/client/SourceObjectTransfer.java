@@ -169,6 +169,8 @@ public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer
     abstract SourceAuthorityMutationReceipt checked(SourceAuthorityMutationRequest request, I intent, A action,
             SourceAuthorityMutationReceipt receipt);
 
+    SourceAuthorityEntered.Kind entryKind(I intent){return kind;}
+
     private void requireChannel(I intent, A action) {
         // Coordinator-only transfers never borrow an external provider identity.
         boolean provider = role != RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR
@@ -193,7 +195,7 @@ public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer
                     checked(request, intent, action, reply.getReceipt()));
             case ENTERED -> {
                 var entry = reply.getEntered();
-                if (!(action instanceof Start) || entry.getKind() != kind
+                if (!(action instanceof Start) || entry.getKind() != entryKind(intent)
                         || !entry.hasReceipt()) throw invalid("Unexpected source object entry");
                 yield new Entered(intent, originalDeadline, workflow,
                         checked(request, intent, action, entry.getReceipt()));

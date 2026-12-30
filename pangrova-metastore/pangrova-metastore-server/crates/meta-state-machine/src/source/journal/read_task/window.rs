@@ -26,6 +26,7 @@ pub(super) enum Issued {
     LanceOrdinary(u64, [u8; 32]),
     Materialization(u64),
     MaterializationDependency(u64, [u8;32], [u8;32], [u8;32], [u8;32]),
+    MaterializationInterval(u64,[u8;32],[u8;32],[u8;32],[u8;32]),
     MaterializationEmpty(u64),
     MaterializationReader(u64),
     Insert(u64),
@@ -55,6 +56,8 @@ impl Issued {
             return Self::MaterializationEmpty(revision);
         }
         if let Some(materialization) = &approval.materialization {
+            if let Some(v)=&materialization.interval{return Self::MaterializationInterval(revision,v.preparation,v.writer_binding_sha256,
+                v.signed_approval_sha256,v.signed_roster_sha256);}
             if let Some(d) = &materialization.dependency {
                 return Self::MaterializationDependency(revision,d.reader_intent_sha256,d.writer_binding_sha256,d.signed_approval_sha256,d.signed_roster_sha256);
             }
@@ -94,6 +97,7 @@ impl Issued {
             Self::Paimon(r) => (r, b"paimon-insert-output/v1"),
             Self::Materialization(r) => (r, b"materialization-output/v1"),
             Self::MaterializationDependency(r, ..) => (r, meta_protocol::source::materialization::DEPENDENCY_WINDOW_PREFIX),
+            Self::MaterializationInterval(r,..)=>(r,meta_protocol::source::materialization::INTERVAL_WINDOW_PREFIX),
             Self::MaterializationEmpty(r)=>(r,b"materialization-empty-output/v1"),
             Self::MaterializationReader(r) => (r, b"materialization-reader-output/v1"),
             Self::Insert(r) => (r, b"iceberg-insert-output/v1"),
@@ -164,6 +168,7 @@ pub(super) fn select(
             | Issued::Paimon(_)
             | Issued::Materialization(_)
             | Issued::MaterializationDependency(..)
+            | Issued::MaterializationInterval(..)
             | Issued::MaterializationEmpty(_)
     ) {
         TaskWindowSinkContract::ExternalWrites
@@ -180,14 +185,16 @@ pub(super) fn select(
         _ => None,
     };
     let dependency = match &issued {
-        Issued::MaterializationDependency(_, reader,binding,signed,roster) => Some((*reader,*binding,*signed,*roster)),
+        Issued::MaterializationDependency(_, reader,binding,signed,roster) => Some((false,*reader,*binding,*signed,*roster)),
+        Issued::MaterializationInterval(_,prep,binding,signed,roster)=>Some((true,*prep,*binding,*signed,*roster)),
         _ => None,
     };
     let (accepted_revision, prefix) = issued.binding();
-    let mut window_id = if let Some((reader,binding,signed,_))=dependency {
-        meta_protocol::source::materialization::dependency_window_id(reader,binding,signed).map_err(err)?
+    let mut window_id = if let Some((interval,original,binding,signed,_))=dependency {
+        if interval{meta_protocol::source::materialization::interval_window_id(original,binding,signed).map_err(err)?}
+        else{meta_protocol::source::materialization::dependency_window_id(original,binding,signed).map_err(err)?}
     } else {prefix.to_vec()};
-    let roster_sha256=dependency.map_or(intent.seal_sha256, |(_,_,_,roster)| roster);
+    let roster_sha256=dependency.map_or(intent.seal_sha256, |(_,_,_,_,roster)| roster);
     if let Some(hash) = suffix {
         window_id.extend(hash);
     }

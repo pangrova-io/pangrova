@@ -1208,9 +1208,12 @@ bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string
   };
   const bool empty = !marker.empty_source_declaration_sha256().empty();
   const bool nativeRoster = !marker.native_input_roster_sha256().empty();
-  if (empty ? (nativeRoster || request.splits_size() != 0 || marker.source_snapshot_id() != 0 ||
+  const bool intervalRoster = !marker.interval_input_roster_sha256().empty();
+  if (empty ? (nativeRoster || intervalRoster || request.splits_size() != 0 || marker.source_snapshot_id() != 0 ||
                    !marker.source_scope_sha256().empty() || !validDigest(marker.empty_source_declaration_sha256()))
-            : (nativeRoster ? (request.splits_size() < 1 || request.splits_size() > 512 ||
+            : (intervalRoster ? (nativeRoster || marker.source_snapshot_id() != 0 || !marker.source_scope_sha256().empty() ||
+                   request.splits_size() < 2 || request.splits_size() > 512 || !validDigest(marker.interval_input_roster_sha256()))
+               : nativeRoster ? (request.splits_size() < 1 || request.splits_size() > 512 ||
                    !validDigest(marker.native_input_roster_sha256())) : request.splits_size() != 1)) {
     throw std::invalid_argument("No-snapshot materialization evidence cannot confer a scan");
   }
@@ -1246,8 +1249,56 @@ bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string
       throw std::invalid_argument("Native materialization lost its complete original task roster");
     }
   }
-  for (const auto& split: request.splits()) {
-    const auto& first=request.splits(0);
+  int intervalTargetStart = 0;
+  if (intervalRoster) {
+    const auto& base = request.splits(0);
+    const auto privatePrefix = output.catalog().catalog_name() + ".__pangrova_materializations.__pangrova_mat_";
+    const auto privateSchema = output.catalog().catalog_name() + ".__pangrova_materializations.";
+    if (base.source_id().rfind(privatePrefix, 0) != 0) {
+      throw std::invalid_argument("Original interval lacks its private base generation");
+    }
+    while (intervalTargetStart < request.splits_size() &&
+           request.splits(intervalTargetStart).source_id() == base.source_id()) ++intervalTargetStart;
+    if (intervalTargetStart == 0 || intervalTargetStart == request.splits_size()) {
+      throw std::invalid_argument("Original interval requires two physical source roles");
+    }
+    const auto& target = request.splits(intervalTargetStart);
+    if (target.source_id().rfind(privateSchema, 0) == 0 ||
+        target.iceberg_exact_table_root() == base.iceberg_exact_table_root()) {
+      throw std::invalid_argument("Original interval target differs from its ordinary source role");
+    }
+    std::string roster("PANGROVA-MATERIALIZATION-INTERVAL-TASK-ROSTER-V17");
+    roster.push_back('\0');
+    auto append32 = [&roster](uint32_t value) {
+      for (int shift = 24; shift >= 0; shift -= 8) roster.push_back(static_cast<char>((value >> shift) & 0xff));
+    };
+    std::unordered_set<std::string> members;
+    std::unordered_set<std::string> ids;
+    auto appendRole = [&](char role, int begin, int end) {
+      const auto& first = request.splits(begin);
+      roster.push_back(role);
+      append32(static_cast<uint32_t>(end - begin));
+      for (int i = begin; i < end; ++i) {
+        const auto& split = request.splits(i);
+        if (split.source_id() != first.source_id() || split.iceberg_exact_table_root() != first.iceberg_exact_table_root() ||
+            split.file_detail().iceberg().snapshot_id() != first.file_detail().iceberg().snapshot_id() ||
+            split.exact_source_revision().scope_sha256() != first.exact_source_revision().scope_sha256() ||
+            !members.emplace(split.opaque_location()).second || !ids.emplace(split.split_id()).second) {
+          throw std::invalid_argument("Original interval role lost an exact physical member");
+        }
+        const auto bytes = split.SerializeAsString();
+        append32(static_cast<uint32_t>(bytes.size())); roster.append(bytes);
+      }
+    };
+    appendRole(3, 0, intervalTargetStart);
+    appendRole(1, intervalTargetStart, request.splits_size());
+    if (!constantTimeEqual(marker.interval_input_roster_sha256(), sha256(roster.data(), roster.size()))) {
+      throw std::invalid_argument("Original interval lost its exact role roster");
+    }
+  }
+  for (int i = 0; i < request.splits_size(); ++i) {
+    const auto& split = request.splits(i);
+    const auto& first = request.splits(intervalRoster && i >= intervalTargetStart ? intervalTargetStart : 0);
     const auto& file = split.file_detail();
     const auto& revision = split.exact_source_revision();
     if (local.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
@@ -1255,11 +1306,15 @@ bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string
       !split.has_iceberg_exact_table_root() || split.has_external_iceberg_read() ||
       revision.provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 ||
       file.file_format() != proto::FILE_FORMAT_PARQUET || !file.index_eval_hints().empty() ||
-      !split.partition_values().empty() || file.has_split_constraint() ||
+      (!nativeRoster && !intervalRoster && !split.partition_values().empty()) || file.has_split_constraint() ||
       file.read_unit_case() != proto::FileSplitDetail::READ_UNIT_NOT_SET ||
       file.iceberg().read_mode() != proto::ICEBERG_READ_MODE_SNAPSHOT || !file.iceberg().delete_files().empty() ||
-      marker.source_snapshot_id() <= 0 || marker.source_snapshot_id() != file.iceberg().snapshot_id() ||
-      marker.source_scope_sha256().size() != 32 || marker.source_scope_sha256() != revision.scope_sha256()) {
+      (intervalRoster ? (file.iceberg().snapshot_id() <= 0 || !validDigest(revision.scope_sha256()) ||
+            split.start_offset() != 0 || revision.size_bytes() <= 0 || split.length() != revision.size_bytes() ||
+            first.file_detail().iceberg().snapshot_id() != file.iceberg().snapshot_id() ||
+            first.exact_source_revision().scope_sha256() != revision.scope_sha256())
+          : (marker.source_snapshot_id() <= 0 || marker.source_snapshot_id() != file.iceberg().snapshot_id() ||
+            marker.source_scope_sha256().size() != 32 || marker.source_scope_sha256() != revision.scope_sha256()))) {
       throw std::invalid_argument("Materialization source differs from its original S3 member");
     }
   }

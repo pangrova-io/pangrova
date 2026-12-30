@@ -37,6 +37,7 @@ mod managed;
 pub(super) mod materialization;
 pub(super) mod materialization_reader;
 pub(in crate::source) mod interval_preparation;
+pub(in crate::source) mod mode_change;
 pub(super) mod materialization_schedule_retirement;
 pub(super) mod retained;
 pub(super) mod dependency;
@@ -237,6 +238,7 @@ impl Transition<'_> {
             SourceIntent::LanceBlobReadControl(i) => self.lance_read_control(selected,i),
             SourceIntent::PaimonReader(i) => self.paimon_reader(selected, i),
             SourceIntent::MaterializationIntervalPreparation(i)=>self.materialization_interval_preparation(selected,i),
+            SourceIntent::MaterializationModeChange(i)=>self.materialization_mode_change(selected,i),
             SourceIntent::MaterializationReader(i) => {
                 let publication = selected.original_publication_revision(&i.owner)?;
                 self.materialization_reader(selected, i, publication)

@@ -73,6 +73,8 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
     @Override
     public SelectedSplit prepareSelectedMaterialization(SplitSourceDescriptor source,QuerySession session) {
         var selected=source.relationAuthority().selected().orElseThrow();
+        if(selected.queryPin().orElse(null) instanceof MetaMaterializationIntervalPlanning.BaseContext)
+            throw new SecurityException("Interval base requires both original physical roles");
         if(selected.queryPin().orElse(null) instanceof MetaMaterializationNativeRead.Context dependency
                 &&dependency.request.dependency().isPresent())return prepareDependencyMaterialization(source,session,selected,dependency);
         requireMaterializationSource(session,selected.name(),selected.deployment().incarnation(),
@@ -99,6 +101,39 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 }
             });
         }
+    }
+
+    /** Two original complete physical roles from a single accepted interval DDL. */
+    @Override public SelectedSplit prepareIntervalMaterialization(List<SplitSourceDescriptor> sources,QuerySession session){
+        var state=states.apply(session.queryId());var owner=session.queryAuthority().orElseThrow();
+        var admitted=session.sqlSessionAdmission().orElseThrow(()->new SecurityException("Missing original interval foreground owner"));
+        admitted.requireQuery(session);var intent=CoordinatorMetaSqlSessionAdmission.requireRefresh(admitted);
+        if(state==null||state.connectorAuthority()!=owner||owner.isClosed()||state.isTerminal()||!state.hasJournalOwnership()
+                ||!state.hasJournalPublisher()||session.internalMaterializationExecution()||session.stageImportWrite().isPresent()
+                ||sources.size()!=2||intent.interval().isEmpty()||!intent.owner().anchor().equals(state.journalGrant())
+                ||sources.stream().anyMatch(source->source.stableRowId()||source.constraint()==org.pangrova.connector.api.metadata.Constraint.NONE
+                        ||!source.tableColumns().equals(source.readBinding().orElseThrow().declaration().requireExactDeclaration().columns())))
+            throw new SecurityException("Changed original interval writer stage");
+        var selections=sources.stream().map(source->source.relationAuthority().selected().orElseThrow()).toList();
+        var base=selections.stream().filter(selected->selected.queryPin().orElse(null) instanceof MetaMaterializationIntervalPlanning.BaseContext)
+                .reduce((left,right)->{throw new SecurityException("Duplicate original interval base role");}).orElseThrow();
+        var target=selections.stream().filter(selected->selected!=base).findFirst().orElseThrow();
+        var context=(MetaMaterializationIntervalPlanning.BaseContext)base.queryPin().orElseThrow();
+        var interval=context.interval();var original=interval.original();var spec=intent.interval().orElseThrow();
+        if(!context.queryId().equals(session.queryId())||target.queryPin().isPresent()||!original.request().matches(intent)
+                ||!interval.plan().fingerprint().equals(spec.exactSdkIntervalSha256())||!intent.scope().tenant().equals(session.tenantId())
+                ||!intent.scope().principal().equals(session.userIdentity().principal()))
+            throw new SecurityException("Changed original materialization interval selection");
+        try(var ignored=owner.enterOperation()){
+            var physical=interval.roles(base,target);
+            return new SelectedSplit(physical.ordered(),raw->{
+                if(states.apply(session.queryId())!=state||owner.isClosed()||raw.length==0)throw new SecurityException("Interval task lost original owner");
+                interval.requireCurrent().run();
+                state.bindSelectedReadPlan(owner,new MetaIntervalMaterializationEvidence(target,base,interval,
+                        Sha256Digests.sha256Hex(raw),physical.base().stream().map(QuerySplit::data).toList(),
+                        physical.target().stream().map(QuerySplit::data).toList()));
+            });
+        }catch(java.io.IOException failure){throw new IllegalStateException("Cannot verify the original two-role materialization roster",failure);}
     }
 
     private SelectedSplit prepareDependencyMaterialization(SplitSourceDescriptor source,QuerySession session,SelectedTableRead selected,
@@ -220,6 +255,8 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
             }
             var counted = requireSelection(session.sourceSnapshots(), selected.name(), selected.snapshot(),
                     manual.map(plan -> plan.request()));
+            if(selected.queryPin().orElse(null) instanceof MetaMaterializationIntervalPlanning.BaseContext)
+                throw new SecurityException("Interval base cannot authorize ordinary SELECT");
             if (selected.queryPin().orElse(null) instanceof MetaMaterializationNativeRead.Context context) {
                 if(context.request.dependency().isPresent())throw new SecurityException("A private writer dependency is not an ordinary SELECT");
                 if (!context.queryId().equals(session.queryId()) || manual.isPresent() || counted.isPresent()

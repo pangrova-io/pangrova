@@ -124,7 +124,7 @@ record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCata
             }
         };
         try {
-            var roster=MetaIcebergOriginals.decoder().planNativeSnapshotFiles(descriptor.sourceDeclaration(),
+            var roster=MetaIcebergOriginals.decoder().planNativeMaterializationSnapshotFiles(descriptor.sourceDeclaration(),
                     selected,primary,members);
             var prepared=new java.util.ArrayList<QuerySplit>();
             for(var split:roster){

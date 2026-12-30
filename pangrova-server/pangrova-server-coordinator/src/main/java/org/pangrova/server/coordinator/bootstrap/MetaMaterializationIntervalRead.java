@@ -41,15 +41,20 @@ final class MetaMaterializationIntervalRead {
                     ||!base.primary().receipt().uri().equals(original.role(3).metadataUri()))throw denied();
         }
 
-        /** Enumerate the whole published base and exactly the SDK's appended files, never the target's full rows. */
-        RoleSplits append(SelectedTableRead selectedBase,SelectedTableRead selectedTarget)throws IOException{
+        /** Whole immutable base plus only the actual SDK-selected target files. The
+         * base predicate is independently proved for replacement intervals. */
+        RoleSplits roles(SelectedTableRead selectedBase,SelectedTableRead selectedTarget)throws IOException{
             requireCurrent.run();
-            if(plan.mode()!=ChangeSetMode.APPEND_ONLY||!plan.removed().isEmpty()||plan.added().isEmpty())throw denied();
+            var selectedFiles=switch(plan.mode()){
+                case APPEND_ONLY->{if(!plan.removed().isEmpty()||plan.added().isEmpty())throw denied();yield plan.added();}
+                case PARTITION_REPLACE->{if(plan.changedPartitions().isEmpty()||plan.replacementFiles().isEmpty())throw denied();yield plan.replacementFiles();}
+                default->throw denied();
+            };
             var baseFiles=splits(selectedBase,base,original.role(3));
             var targetFiles=splits(selectedTarget,target,original.role(1));
             var actual=targetFiles.stream().map(RoleMember::receipt).collect(java.util.stream.Collectors.toUnmodifiableSet());
             if(actual.size()!=targetFiles.size()||!actual.equals(java.util.Set.copyOf(plan.targetFiles())))throw denied();
-            var additions=java.util.Set.copyOf(plan.added());
+            var additions=java.util.Set.copyOf(selectedFiles);
             var added=targetFiles.stream().filter(member->additions.contains(member.receipt())).toList();
             if(added.size()!=additions.size()||baseFiles.isEmpty()||added.isEmpty())throw denied();
             requireCurrent.run();
@@ -71,7 +76,7 @@ final class MetaMaterializationIntervalRead {
                     ||!selection.headSha256().equals(authority.headSha256())||!selection.metadata().equals(endpoint.primary().receipt()))throw denied();
             var output=new java.util.ArrayList<RoleMember>();
             var distinct=new java.util.HashSet<MetadataReceipt>();
-            for(var split:MetaIcebergOriginals.decoder().planNativeSnapshotFiles(catalog,selection,endpoint.primary(),endpoint.original())){
+            for(var split:MetaIcebergOriginals.decoder().planNativeMaterializationSnapshotFiles(catalog,selection,endpoint.primary(),endpoint.original())){
                 var wire=CanonicalConnectorSplit.from(split);
                 var revision=ExactSourceReadContract.require(wire);
                 String uri=StorageObjectScope.object(revision.provider().name().toLowerCase(Locale.ROOT),authority.root(),wire.getOpaqueLocation());

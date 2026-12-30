@@ -25,6 +25,7 @@ public final class TaskWindowCompletion {
     private static final int MAX_MANIFEST_REF_BYTES = 4096;
     static final int MAX_DEPENDENCY_REPORT_BYTES = 4096;
     private static final ByteString DEPENDENCY_PREFIX = ByteString.copyFromUtf8("materialization-dependency/v2/");
+    private static final ByteString INTERVAL_PREFIX = ByteString.copyFromUtf8("materialization-interval/v1/");
 
     private TaskWindowCompletion() {}
 
@@ -46,18 +47,20 @@ public final class TaskWindowCompletion {
     }
 
     static void requirePurpose(TaskWindowMutationRequest input) {
-        boolean dependency = input.getWindowId().startsWith(DEPENDENCY_PREFIX);
+        boolean interval=input.getWindowId().startsWith(INTERVAL_PREFIX);
+        boolean dependency = input.getWindowId().startsWith(DEPENDENCY_PREFIX)||interval;
         var action = input.getComplete();
         require(dependency == !action.getOriginalMaterializationReport().isEmpty()
-                && (!dependency || input.getWindowId().size() == DEPENDENCY_PREFIX.size() + 96
+                && (!dependency || input.getWindowId().size() == (interval?INTERVAL_PREFIX:DEPENDENCY_PREFIX).size() + 96
                     && input.getWindowAttemptNumber() == 1 && action.getSlotIndex() == 0
                     && action.getAttemptNumber() == 1 && action.getWinningAttemptNumber() == 1
                     && action.getOutcome() == TaskWindowOutcome.TASK_WINDOW_OUTCOME_FINISHED
                     && action.getDrainState() == TaskWindowDrainState.TASK_WINDOW_DRAIN_STATE_DRAINED),
                 "Dependency completion must contain the exact original Native report");
+        if(dependency)nativeFragment(action,interval);
     }
 
-    private static ByteString nativeFragment(TaskWindowCompleteAction action) {
+    private static ByteString nativeFragment(TaskWindowCompleteAction action,boolean interval) {
         var raw = action.getOriginalMaterializationReport();
         require(raw.size() > 0 && raw.size() <= MAX_DEPENDENCY_REPORT_BYTES,
                 "Original dependency report exceeds bounded proof");
@@ -77,7 +80,11 @@ public final class TaskWindowCompletion {
                     && coverage.getCompletionState() == org.pangrova.protocol.v2.CompletionState.COMPLETION_STATE_COMPLETE
                     && coverage.getExpectedWorkUnits() > 0
                     && coverage.getExpectedWorkUnits() == coverage.getCompletedWorkUnits()
-                    && coverage.getSourceSnapshotsCount() == 1 && coverage.getCoverageRatio() == 1.0
+                    && coverage.getSourceSnapshotsCount() == (interval?2:1) && coverage.getCoverageRatio() == 1.0
+                    && coverage.getSourceSnapshotsList().stream().map(v->v.getSourceId()).distinct().count()==coverage.getSourceSnapshotsCount()
+                    && coverage.getSourceSnapshotsList().stream().allMatch(v->!v.getSourceId().isBlank()&&!v.getSnapshotId().isBlank()
+                            &&v.getExpectedWorkUnits()>0&&v.getExpectedWorkUnits()==v.getCompletedWorkUnits())
+                    && coverage.getSourceSnapshotsList().stream().mapToLong(v->v.getExpectedWorkUnits()).reduce(0L,Math::addExact)==coverage.getExpectedWorkUnits()
                     && report.hasOutputManifestChecksum()
                     && manifest.getAlgorithmValue() == 1 && TaskWindowChecks.validDigest(manifest.getDigest()),
                     "Foreign original dependency Native output");
@@ -113,7 +120,7 @@ public final class TaskWindowCompletion {
             manifest(out, action.getCanonicalOutputManifestRef());
             if (!action.getOriginalMaterializationReport().isEmpty()) {
                 out.writeByte(0x7d);
-                nativeFragment(action).writeTo(out);
+                nativeFragment(action,draft.getWindowId().startsWith(INTERVAL_PREFIX)).writeTo(out);
             }
         } catch (IOException impossible) {
             throw new AssertionError(impossible);
@@ -162,7 +169,6 @@ public final class TaskWindowCompletion {
             default -> throw new IllegalArgumentException("Invalid task outcome");
         }
         if (!output.isEmpty()) requireManifest(output);
-        if (!action.getOriginalMaterializationReport().isEmpty()) nativeFragment(action);
         return claim;
     }
 
@@ -195,6 +201,7 @@ public final class TaskWindowCompletion {
     /** The common envelope has already verified the operation, selected revision, bitmap and frontier. */
     public static void requireReceipt(TaskWindowMutationRequest original, TaskWindowMutationReceipt receipt,
             long bits) {
+        requirePurpose(original);
         var action = original.getComplete();
         long claim = validate(action);
         var result = receipt.getCompleted();

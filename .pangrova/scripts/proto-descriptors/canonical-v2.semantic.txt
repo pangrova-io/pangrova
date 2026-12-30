@@ -3540,6 +3540,7 @@ file {
     field { name: "source_scope_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sourceScopeSha256" }
     field { name: "empty_source_declaration_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "emptySourceDeclarationSha256" }
     field { name: "native_input_roster_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "nativeInputRosterSha256" }
+    field { name: "interval_input_roster_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intervalInputRosterSha256" }
   }
   message_type {
     name: "QualifiedGeneratedValuesRead"

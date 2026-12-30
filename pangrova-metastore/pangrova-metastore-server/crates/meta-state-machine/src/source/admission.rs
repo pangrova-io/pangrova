@@ -796,6 +796,9 @@ pub fn qualify_source_transport(
             let Some(auth) = apply::paimon_reader::authorize(&mut selected, i, target, now, provider)? else { no!() };
             auth
         }
+        SourceIntent::MaterializationModeChange(i)=>{
+            let Some(auth)=apply::mode_change::authorize(&mut selected,i,target,now,&policy,provider)? else{no!()};auth
+        }
         SourceIntent::MaterializationIntervalPreparation(i)=>{
             let Some(auth)=apply::interval_preparation::authorize(&mut selected,i,target,now,provider)? else{no!()};
             auth

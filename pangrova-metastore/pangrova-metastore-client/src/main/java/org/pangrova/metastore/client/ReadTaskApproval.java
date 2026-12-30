@@ -278,6 +278,51 @@ public final class ReadTaskApproval {
         })));
     }
 
+    /** One original APPEND interval and two distinct actual bound Native roles. */
+    public static ByteString intervalMaterialization(TaskRequest task,MaterializationDefinitionClient.Intent intent,
+            MaterializationIntervalClient.Observation original,String outputSha256,String authorizationSha256){
+        var request=original.request();var interval=intent.interval().orElseThrow();
+        var roles=org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.roles(task);
+        var base=original.role(3);var target=original.role(1);
+        var deploy=roles.base().get(0).getCatalog();var write=task.getExecutionOptions().getWrite();
+        if(!(intent.operation() instanceof MaterializationDefinitionClient.Refresh refresh)||!request.matches(intent)
+                ||interval.mode()!=request.mode()
+                ||(interval.mode()==org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE)!=roles.partitionFilter().isPresent()
+                ||!request.owner().anchor().executionId().equals(task.getAttempt().getQueryOrJobId())
+                ||!request.scope().tenant().equals(task.getSecurity().getTenantId())||!request.scope().principal().equals(task.getSecurity().getPrincipal())
+                ||!request.name().catalog().equals(deploy.getCatalogName())||!request.catalogIncarnation().equals(deploy.getCatalogIncarnationId())
+                ||request.catalogRevision()!=deploy.getCatalogRevision()
+                ||!matchesIntervalRole(roles.base().get(0),base)||!matchesIntervalRole(roles.target().get(0),target)
+                ||!outputSha256.equals(Sha256Digests.sha256Hex(write.getOutputBinding().toByteArray())))throw new SecurityException("Foreign interval writer");
+        return org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.prefix(task).concat(ByteString.copyFrom(
+                SourceCatalogIntentCodec.encode(out->{
+                    out.writeLong(request.scope().authorizationRevision());out.writeLong(request.catalogRevision());
+                    out.write(SourceCatalogIntentCodec.digestBytes(request.digest()));
+                    out.writeLong(original.revision());out.writeLong(request.scope().minimumPublicationRevision());
+                    out.write(SourceCatalogIntentCodec.digestBytes(original.rosterSha256()));
+                    out.write(SourceCatalogIntentCodec.digestBytes(interval.exactSdkIntervalSha256()));
+                    out.writeByte(switch(interval.mode()){
+                        case APPEND_ONLY->1;case PARTITION_REPLACE->2;default->throw new SecurityException("Unsupported original interval");
+                    });
+                    out.writeLong(request.baseGeneration().getMostSignificantBits());out.writeLong(request.baseGeneration().getLeastSignificantBits());
+                    out.writeLong(request.beforeSnapshot());intervalEndpoint(out,base);intervalEndpoint(out,target);
+                    text(out,request.name().catalog());text(out,request.catalogIncarnation());
+                    out.writeLong(refresh.prepared().tableUuid().getMostSignificantBits());out.writeLong(refresh.prepared().tableUuid().getLeastSignificantBits());
+                    out.write(SourceCatalogIntentCodec.digestBytes(intent.refreshOperationSha256()));
+                    out.write(SourceCatalogIntentCodec.digestBytes(outputSha256));out.write(SourceCatalogIntentCodec.digestBytes(authorizationSha256));
+                })));
+    }
+    private static boolean matchesIntervalRole(org.pangrova.protocol.v2.DataSplit split,MaterializationIntervalClient.Endpoint endpoint){
+        var table=endpoint.table();return split.getSourceId().equals(String.join(".",table.catalog(),table.schema(),table.table()))
+                &&split.getIcebergExactTableRoot().equals(endpoint.root())&&split.getFileDetail().getIceberg().getSnapshotId()==endpoint.snapshot();
+    }
+    private static void intervalEndpoint(DataOutputStream out,MaterializationIntervalClient.Endpoint endpoint)throws IOException{
+        out.writeLong(endpoint.tableUuid().getMostSignificantBits());out.writeLong(endpoint.tableUuid().getLeastSignificantBits());
+        out.writeLong(endpoint.headRevision());out.writeLong(endpoint.snapshot());out.write(SourceCatalogIntentCodec.digestBytes(endpoint.headSha256()));
+        endpoint.wire().getNativeMembershipSha256().writeTo(out);
+        text(out,endpoint.table().schema());text(out,endpoint.table().table());
+    }
+
     /** A private logical dependency may only feed its own original confirmed private write. */
     public static ByteString dependencyMaterialization(IcebergInputReader.Target target,IcebergInputReader.Input input,
             TaskRequest task,MaterializationDefinitionClient.Intent intent,String outputSha256,String authorizationSha256,
@@ -631,6 +676,8 @@ public final class ReadTaskApproval {
         if (selection.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
             return "pangrova.materialization-reader-task.v1";
         }
+        if(selection.startsWith(org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.MARKER))
+            return "pangrova.materialization-interval-task.v1";
         if (org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(selection)) {
             return "pangrova.materialization-task.v1";
         }

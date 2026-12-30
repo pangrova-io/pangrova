@@ -1012,6 +1012,7 @@ final class QueryBootstrap {
         if (paimonPrivateCreation != null) queryExecutionBootstrap.configurePaimonPrivateCreation(paimonPrivateCreation);
         queryExecutionBootstrap.configureMaterializationDependencyReader(materializationReaderOwners::dependency);
         queryExecutionBootstrap.configureMaterializationIntervalRegistrar(materializationReaderOwners::registerInterval);
+        queryExecutionBootstrap.configureMaterializationOrdinaryWriterRegistrar(materializationReaderOwners::registerOrdinaryWriter);
         queryExecutionBootstrap.configureNativeProofReader(nativeProofReader);
         if (nativeIndexOutput != null) {
             queryExecutionBootstrap.configureNativeIndexOutput(nativeIndexOutput);

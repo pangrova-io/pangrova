@@ -226,6 +226,7 @@ mod tests {
         metadata.object_key = "warehouse/gen/metadata/initial.json".into();
         let mut refresh = Refresh {
             bootstrap_create_sha256: None,
+            mode_change:None,
             interval:None,dependency:None,
             request: Request {
                 owner: published::DdlExecutionOwner {

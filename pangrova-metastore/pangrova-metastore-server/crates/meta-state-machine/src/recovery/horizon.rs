@@ -71,6 +71,7 @@ pub fn source_custody_completion(
         SourceIntent::Task(i) => matches!(&i.action, SourceTaskAction::Finish { .. } | SourceTaskAction::FinishOriginal { .. }),
         SourceIntent::QualityResult(i) => i.custody_only(),
         SourceIntent::Materialization(i) => i.custody_only(),
+        SourceIntent::MaterializationModeChange(i)=>i.custody_only(),
         SourceIntent::OrdinaryIcebergAppend(i) => matches!(i.action, meta_protocol::object::transfer::OriginalAction::Ack(_)),
         SourceIntent::IcebergCreateSeed(i) => matches!(i.action, meta_protocol::object::transfer::OriginalAction::Ack(_)),
         SourceIntent::MaterializationSeed(i) => i.custody_only(),

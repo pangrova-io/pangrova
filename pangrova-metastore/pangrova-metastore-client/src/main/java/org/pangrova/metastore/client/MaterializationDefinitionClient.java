@@ -160,10 +160,26 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
         }
     }
 
+    /** The new immutable definition is a private candidate until the same ALTER publishes a real FULL generation. */
+    public record ModeChange(String previousDefinitionSha256,long previousDefinitionRevision,UUID baseGeneration,
+            Optional<String> originalStatementSha256){
+        public ModeChange{
+            digestBytes(previousDefinitionSha256);Objects.requireNonNull(originalStatementSha256);
+            originalStatementSha256.ifPresent(SourceCatalogIntentCodec::digestBytes);
+            if(previousDefinitionRevision<=0||baseGeneration.equals(new UUID(0,0)))throw invalid(INVALID);
+        }
+        public ModeChange bind(String original){if(originalStatementSha256.isPresent())throw invalid(INVALID);
+            return new ModeChange(previousDefinitionSha256,previousDefinitionRevision,baseGeneration,Optional.of(original));}
+        void fence(java.io.DataOutputStream out)throws java.io.IOException{
+            out.write(digestBytes(previousDefinitionSha256));out.writeLong(previousDefinitionRevision);out.write(uuid(baseGeneration));
+        }
+    }
+
     public record Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Scope scope,
                          Name name, String catalogIncarnation, long catalogRevision, UUID incarnation,
                          boolean dynamicTable, List<Source> sources, long epoch, Operation operation,
-                         OptionalLong initialLagMillis, Optional<String> bootstrapCreateSha256,Optional<Interval> interval,Optional<DependencySeedBinding> dependency)
+                         OptionalLong initialLagMillis, Optional<String> bootstrapCreateSha256,Optional<Interval> interval,Optional<DependencySeedBinding> dependency,
+                         Optional<ModeChange> modeChange)
             implements Original {
         public Intent {
             digestBytes(acceptanceSha256);
@@ -172,7 +188,13 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             Objects.requireNonNull(operation);
             Objects.requireNonNull(initialLagMillis);
             Objects.requireNonNull(bootstrapCreateSha256);
-            Objects.requireNonNull(interval);Objects.requireNonNull(dependency);
+            Objects.requireNonNull(interval);Objects.requireNonNull(dependency);Objects.requireNonNull(modeChange);
+            if(modeChange.isPresent()){
+                var mode=modeChange.orElseThrow();
+                if(epoch<2||sources.size()!=1||sources.get(0).logical()||initialLagMillis.isPresent()||bootstrapCreateSha256.isPresent()
+                        ||interval.isPresent()||dependency.isPresent()||mode.originalStatementSha256().isPresent()!=(operation instanceof Seed||operation instanceof Refresh)
+                        ||!(operation instanceof Draft||operation instanceof Seed||operation instanceof Refresh))throw invalid(INVALID);
+            }
             if(operation instanceof Seed||operation instanceof Refresh){
                 if(sources.stream().anyMatch(Source::logical)!=dependency.isPresent()||dependency.isPresent()&&(sources.size()!=1||interval.isPresent()
                         ||bootstrapCreateSha256.isPresent()&&!bootstrapCreateSha256.equals(Optional.of(dependency.orElseThrow().originalSubjectSha256()))))throw invalid(INVALID);
@@ -217,6 +239,13 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                 Operation operation,OptionalLong initialLagMillis,Optional<String> bootstrapCreateSha256){
             this(owner,acceptanceSha256,scope,name,catalogIncarnation,catalogRevision,incarnation,dynamicTable,sources,epoch,operation,
                     initialLagMillis,bootstrapCreateSha256,Optional.empty(),Optional.empty());
+        }
+
+        public Intent(SourceCatalogIntentCodec.DdlOwner owner,String acceptanceSha256,Scope scope,Name name,String catalogIncarnation,
+                long catalogRevision,UUID incarnation,boolean dynamicTable,List<Source> sources,long epoch,Operation operation,
+                OptionalLong initialLagMillis,Optional<String> bootstrapCreateSha256,Optional<Interval> interval,Optional<DependencySeedBinding> dependency){
+            this(owner,acceptanceSha256,scope,name,catalogIncarnation,catalogRevision,incarnation,dynamicTable,sources,epoch,
+                    operation,initialLagMillis,bootstrapCreateSha256,interval,dependency,Optional.empty());
         }
 
         public Intent(SourceCatalogIntentCodec.DdlOwner owner,String acceptanceSha256,Scope scope,Name name,String catalogIncarnation,
@@ -273,7 +302,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             return new Intent(owner, acceptanceSha256, scope, name, catalogIncarnation, catalogRevision,
                     incarnation, dynamicTable, sources, epoch, new Refresh(
                             seed.definitionSha256(), seed.sourceHeads(), seed.prepared(), metadata),
-                    OptionalLong.empty(), bootstrapCreateSha256,interval,dependency);
+                    OptionalLong.empty(), bootstrapCreateSha256,interval,dependency,modeChange);
         }
 
         private void writeBase(java.io.DataOutputStream out, Seed seed) throws java.io.IOException {
@@ -295,7 +324,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             return SourceCatalogIntentCodec.encode(out -> {
                 writeBase(out, seed);
                 out.write(ImmutableRootRefCodec.encodeTarget(seed.destination(), MAX_BYTES));
-                writeBootstrap(out);writeInterval(out);writeDependency(out);
+                writeBootstrap(out);writeInterval(out);writeDependency(out);writeModeChange(out);
             });
         }
 
@@ -304,7 +333,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             return SourceCatalogIntentCodec.encode(out -> {
                 writeBase(out, refresh.seed());
                 refresh.metadata().encodeTo(out);
-                writeBootstrap(out);writeInterval(out);writeDependency(out);
+                writeBootstrap(out);writeInterval(out);writeDependency(out);writeModeChange(out);
             });
         }
 
@@ -329,8 +358,16 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                 out.write(digestBytes(binding.readerIntentSha256()));out.write(digestBytes(binding.originalSubjectSha256()));}
         }
 
+        private void writeModeChange(java.io.DataOutputStream out)throws java.io.IOException{
+            if(modeChange.isPresent()){
+                var mode=modeChange.orElseThrow();out.writeByte(0x76);mode.fence(out);
+                out.write(digestBytes(mode.originalStatementSha256().orElseThrow()));
+            }
+        }
+
         /** The subject remains the original CREATE, while each seed has its own immutable operation hash. */
         public String subjectStatementSha256() {
+            if(modeChange.isPresent()&&modeChange.orElseThrow().originalStatementSha256().isPresent())return modeChange.orElseThrow().originalStatementSha256().orElseThrow();
             return dependency.map(DependencySeedBinding::originalSubjectSha256)
                     .orElseGet(()->interval.map(Interval::preparationSha256).orElseGet(()->bootstrapCreateSha256.orElseGet(this::statementSha256)));
         }
@@ -363,7 +400,8 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                 return HexFormat.of().formatHex(hash(ascii("PANGROVA-META-MATERIALIZATION-SEED-V17\0"), seedBody()));
             }
             Action action = operation instanceof Change control ? control : new Reserve();
-            return HexFormat.of().formatHex(hash(ascii("PANGROVA-META-MATERIALIZATION-DDL-V17\0"), body(this, action)));
+            return HexFormat.of().formatHex(hash(ascii(modeChange.isPresent()?"PANGROVA-META-MATERIALIZATION-MODE-CHANGE-V17\0":
+                    "PANGROVA-META-MATERIALIZATION-DDL-V17\0"), body(this, action)));
         }
     }
 
@@ -425,6 +463,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             throw invalid("Mismatched materialization operation");
         }
         return SourceCatalogIntentCodec.encode(out -> {
+            if(intent.modeChange().isPresent())intent.modeChange().orElseThrow().fence(out);
             out.writeByte(action.tag());
             writeIdentity(out, intent);
             if (intent.operation() instanceof SetTargetLag lag) {
@@ -446,15 +485,21 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
 
     @Override
     SourceAuthorityMutationRequest encode(ReadRoute route, Intent intent, Action action, Instant deadline) {
-        var id = ByteString.copyFrom(hash(ascii("PANGROVA-META-MATERIALIZATION-OP-V17\0"),
+        boolean mode=intent.modeChange().isPresent();
+        var id = ByteString.copyFrom(hash(ascii(mode?"PANGROVA-META-MATERIALIZATION-MODE-CHANGE-OP-V17\0":
+                "PANGROVA-META-MATERIALIZATION-OP-V17\0"),
                 SourceCatalogIntentCodec.encode(out -> {
                     text(out, intent.owner().anchor().executionId(), 128);
                     out.writeByte(action.tag());
                 })));
-        var command = SourcePublicationIntentCodec.command(SourceIntentKind.SOURCE_INTENT_KIND_MATERIALIZATION_VALUE,
-                id, body(intent, action), deadline);
-        return SourceAuthorityChecks.original(route, id, command.intentSha256(), deadline)
-                .setMaterialization(command.envelope()).build();
+        var command = SourcePublicationIntentCodec.command(mode?SourceIntentKind.SOURCE_INTENT_KIND_MATERIALIZATION_MODE_CHANGE_VALUE:
+                SourceIntentKind.SOURCE_INTENT_KIND_MATERIALIZATION_VALUE,id,body(intent,action),deadline);
+        var request=SourceAuthorityChecks.original(route,id,command.intentSha256(),deadline);
+        return (mode?request.setMaterializationModeChange(command.envelope()):request.setMaterialization(command.envelope())).build();
+    }
+
+    @Override SourceAuthorityEntered.Kind entryKind(Intent intent){
+        return intent.modeChange().isPresent()?SourceAuthorityEntered.Kind.MATERIALIZATION_MODE_CHANGE:SourceAuthorityEntered.Kind.MATERIALIZATION;
     }
 
     @Override
@@ -466,11 +511,12 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
     static SourceAuthorityMutationReceipt requireOutcome(SourceAuthorityMutationRequest request, Intent intent,
             Action action, SourceAuthorityMutationReceipt receipt) {
         SourceAuthorityChecks.requireReceipt(request, receipt);
-        var row = receipt.getMaterialization();
+        boolean mode=intent.modeChange().isPresent()&&intent.operation() instanceof Draft;
+        var row=mode?receipt.getMaterializationModeChange():receipt.getMaterialization();
         var proof = ByteString.EMPTY;
         if (action instanceof Start) proof = request.getIntentSha256();
         if (action instanceof Transferred issued) proof = ByteString.copyFrom(digestBytes(issued.startSha256()));
-        if (!receipt.hasMaterialization() || !row.hasEpoch() || row.getAction() != action.tag()
+        if (!(mode?receipt.hasMaterializationModeChange():receipt.hasMaterialization()) || !row.hasEpoch() || row.getAction() != action.tag()
                 || row.getEpoch() != intent.epoch()
                 || !row.getIncarnation().equals(ByteString.copyFrom(uuid(intent.incarnation())))
                 || !proof.equals(row.getStartSha256())) throw invalid(INVALID);

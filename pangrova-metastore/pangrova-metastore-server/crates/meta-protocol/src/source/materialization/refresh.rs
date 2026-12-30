@@ -22,6 +22,7 @@ pub struct TaskSelection {
     pub output: Hash,
     pub authorization: Hash,
     pub dependency:Option<DependencyTaskSelection>,
+    pub interval:Option<IntervalTaskSelection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +35,7 @@ pub struct Refresh {
     pub bootstrap_create_sha256: Option<Hash>,
     pub interval:Option<Interval>,
     pub dependency:Option<DependencySeedBinding>,
+    pub mode_change:Option<ModeChangeBinding>,
 }
 
 pub fn refresh_key(g: u64, execution: &str) -> Result<Vec<u8>, CodecError> {
@@ -109,7 +111,10 @@ impl Seed {
         self.request.publication()
     }
     pub fn current(&self, row: &Declaration) -> bool {
-        self.request.current(self.definition_sha256, row)
+        if let Some(mode)=&self.mode_change{
+            !row.suspended&&self.request.identity==row.identity&&row.epoch.checked_add(1)==Some(self.request.epoch)
+                &&mode.fence.matches(row)
+        }else{self.request.current(self.definition_sha256,row)}
     }
     pub fn prepared_key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         prepared_key(g, &self.prepared)
@@ -127,7 +132,10 @@ impl Refresh {
         self.request.publication()
     }
     pub fn current(&self, row: &Declaration) -> bool {
-        self.request.current(self.definition_sha256, row)
+        if let Some(mode)=&self.mode_change{
+            !row.suspended&&self.request.identity==row.identity&&row.epoch.checked_add(1)==Some(self.request.epoch)
+                &&mode.fence.matches(row)
+        }else{self.request.current(self.definition_sha256,row)}
     }
     pub fn prepared_key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         prepared_key(g, &self.prepared)
@@ -139,7 +147,7 @@ impl Refresh {
             request: self.request.clone(),
             definition_sha256: self.definition_sha256,
             bootstrap_create_sha256: self.bootstrap_create_sha256,
-            interval:self.interval.clone(),dependency:self.dependency.clone(),
+            interval:self.interval.clone(),dependency:self.dependency.clone(),mode_change:self.mode_change.clone(),
             source_heads: self.source_heads.clone(),
             prepared: self.prepared.clone(),
             target: crate::object::ImmutableObjectTarget {
@@ -191,7 +199,8 @@ impl Refresh {
         self.metadata.append(p, MAX_BODY)?;
         append_bootstrap(p, &self.request, self.bootstrap_create_sha256)?;
         interval::append_interval(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref())?;
-        dependency_reader::append_seed(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref(),self.dependency.as_ref())
+        dependency_reader::append_seed(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref(),self.dependency.as_ref())?;
+        mode_change::append_binding(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref(),self.dependency.as_ref(),self.mode_change.as_ref())
     }
 
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -205,13 +214,14 @@ impl Refresh {
         let bootstrap_create_sha256 = read_bootstrap(r, &request)?;
         let interval=interval::read_interval(r,&request,bootstrap_create_sha256)?;
         let dependency=dependency_reader::read_seed(r,&request,bootstrap_create_sha256,interval.as_ref())?;
+        let mode_change=mode_change::read_binding(r,&request,bootstrap_create_sha256,interval.as_ref(),dependency.as_ref())?;
         Ok(Self {
             request,
             definition_sha256,
             source_heads,
             prepared,
             metadata,
-            bootstrap_create_sha256,interval,dependency,
+            bootstrap_create_sha256,interval,dependency,mode_change,
         })
     }
 
@@ -336,7 +346,12 @@ impl Capture {
     pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         if self.table_uuid != self.refresh.prepared.table_uuid
             || self.head_revision != 2
-            || !self.refresh.current(&self.declaration)
+            || !(if self.refresh.mode_change.is_some(){
+                self.declaration.active.is_none()&&!self.declaration.suspended
+                    &&self.declaration.identity==self.refresh.request.identity
+                    &&self.declaration.epoch.checked_add(1)==Some(self.refresh.request.epoch)
+                    &&self.declaration.original.content_sha256==self.refresh.definition_sha256
+            }else{self.refresh.current(&self.declaration)})
             || self.published_at < self.declaration.updated
             || self.published_at < self.accepted_at
             || self
@@ -406,6 +421,7 @@ mod tests {
     fn refresh() -> Refresh {
         Refresh {
             bootstrap_create_sha256: None,
+            mode_change:None,
             interval:None,dependency:None,
             request: Request {
                 owner: DdlExecutionOwner {
@@ -526,6 +542,33 @@ mod tests {
             generation.operation_id().is_err(),
             "cannot reuse CREATE authority on a later generation"
         );
+    }
+
+    #[test]
+    fn mode_change_has_exact_original_statement_and_full_seed_not_an_incremental_claim(){
+        use crate::object::transfer::OriginalAction;
+        let mut full=refresh();full.request.epoch=2;
+        let prior=ModeChangeFence{previous_definition_sha256:[0x54;32],previous_definition_revision:4,base_generation:[0x55;16]};
+        let draft=crate::source::definition::Draft{target:crate::object::ImmutableObjectTarget{
+            provider:crate::object::ObjectProvider::S3,scope_sha256:[0x12;32],object_key:"root/new-definition.json".into(),
+            size_bytes:64,content_sha256:full.definition_sha256},provider:[0x29;32],enrollment:3};
+        let request=ModeChangeIntent{fence:prior.clone(),original:Intent{request:full.request.clone(),
+            action:Action::Define(Box::new(draft),OriginalAction::Reserve)}};
+        let mut body=Vec::new();request.append(&mut body).unwrap();let mut cursor=Cursor::new(&body);
+        assert_eq!(ModeChangeIntent::read(&mut cursor).unwrap(),request);cursor.finish().unwrap();
+        let full_id=full.operation_id().unwrap();
+        full.mode_change=Some(ModeChangeBinding{fence:prior,original_statement_sha256:request.statement_sha256().unwrap()});
+        assert_ne!(full.operation_id().unwrap(),full_id);
+        assert_eq!(full.seed().subject_statement_sha256().unwrap(),request.statement_sha256().unwrap());
+        let at=InstantValue{epoch_second:100,nano:0};
+        assert_eq!(Attempt::selected_origin(&full,at,None,None).fact.kind,history::RefreshKind::Full);
+        let mut body=Vec::new();full.append(&mut body).unwrap();let mut cursor=Cursor::new(&body);
+        assert_eq!(Refresh::read(&mut cursor).unwrap(),full);cursor.finish().unwrap();
+        let mut wrong=full.clone();wrong.request.epoch=1;assert!(wrong.operation_id().is_err());
+        let mut wrong=full.clone();wrong.mode_change.as_mut().unwrap().original_statement_sha256=[0;32];assert!(wrong.operation_id().is_err());
+        let mut wrong=full;wrong.interval=Some(Interval{kind:IntervalKind::AppendOnly,base_generation:[0x66;16],
+            before_retained_use_sha256:[0x31;32],before_snapshot:17,target_snapshot:23,exact_sdk_interval_sha256:[0x32;32],preparation_sha256:[0x67;32]});
+        assert!(wrong.operation_id().is_err());
     }
 
     #[test]

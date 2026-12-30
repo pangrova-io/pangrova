@@ -200,6 +200,10 @@ impl ReadTaskApproval {
                 || self.insert.is_some()
                 || m.table_uuid == [0; 16]
                 || [m.output, m.reservation, m.authorization].contains(&[0; 32])
+                ||m.interval.as_ref().is_some_and(|v|!v.valid()||!self.materialization_native||m.dependency.is_some()
+                    ||self.indexed.is_some()||self.projected.is_some()||self.native_ann.is_some()||self.remote_shuffle.is_some()
+                    ||self.materialization_reader.is_some()||self.paimon.is_some()||self.paimon_read.is_some()||self.external_lance.is_some()
+                    ||self.embedding.is_some()||self.realtime_event.is_some()||self.iceberg_cdc||self.lance_ordinary.is_some())
                 ||m.dependency.as_ref().is_some_and(|d|!self.materialization_native||d.reader_intent_sha256==[0;32]
                     ||d.fields_sha256==[0;32]||d.publication_revision==0||d.pin_revision<=d.publication_revision
                     ||self.indexed.is_some()||self.projected.is_some()||self.native_ann.is_some()||self.remote_shuffle.is_some()

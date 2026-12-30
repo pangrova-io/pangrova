@@ -28,8 +28,9 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
 
     @Test
     void incrementalRefreshAfterRestartPreservesTheDependentHeadUntilPublication() throws Exception {
-        try (var processes = new IndependentLocalProcesses()) {
+        try (var storage=new IndependentStageStorage();var processes = new IndependentLocalProcesses()) {
             try {
+                IndependentMaterializationFixture.start(processes,storage);
                 verifyRefresh(processes);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
@@ -41,10 +42,9 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
 
     @Test
     void scheduledRefreshAfterRestartPublishesTheFirstCommitOverAnEmptyGeneration() throws Exception {
-        try (var processes = new IndependentLocalProcesses()) {
+        try (var storage=new IndependentStageStorage();var processes = new IndependentLocalProcesses()) {
             try {
-                processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog();
+                IndependentMaterializationFixture.start(processes,storage);
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", GRPC_TLS);
                 processes.query("CREATE DYNAMIC TABLE " + DYNAMIC
                         + " REFRESH_MODE = SNAPSHOT AS SELECT id FROM " + SOURCE, GRPC_TLS);
@@ -104,8 +104,6 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
     }
 
     private static void verifyRefresh(IndependentLocalProcesses processes) throws Exception {
-        processes.startCoordinatorAndFirstWorker();
-        processes.createSourceCatalog();
         processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", GRPC_TLS);
         processes.command("INSERT INTO " + SOURCE + " VALUES (2), (2), (7)", GRPC_TLS);
         processes.query("CREATE DYNAMIC TABLE " + DYNAMIC

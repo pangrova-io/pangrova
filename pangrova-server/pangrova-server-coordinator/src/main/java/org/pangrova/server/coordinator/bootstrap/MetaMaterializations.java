@@ -45,24 +45,34 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         java.util.function.BiFunction<StatementExecutionContext,org.pangrova.metastore.client.MaterializationReaderClient.Request,
                 org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection> dependencyReader,
         Optional<MetaIcebergNativeMembership> intervalProofReader,
-        java.util.function.BiConsumer<StatementExecutionContext,MetaMaterializationIntervalRead.Admitted> intervalRegistrar) {
+        java.util.function.BiConsumer<StatementExecutionContext,MetaMaterializationIntervalRead.Admitted> intervalRegistrar,
+        java.util.function.BiConsumer<StatementExecutionContext,org.pangrova.metastore.client.MaterializationDefinitionClient.Intent> ordinaryWriterRegistrar) {
     MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs,MetaCatalogDeploymentProjection projection,
             SecretResolver secrets,Optional<MetaSourceObjects> storage){
-        this(catalogs,projection,secrets,storage,(context,request)->{throw unavailable();},Optional.empty(),(context,interval)->{throw unavailable();});
+        this(catalogs,projection,secrets,storage,(context,request)->{throw unavailable();},Optional.empty(),(context,interval)->{throw unavailable();},(context,writer)->{throw unavailable();});
     }
     MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs,MetaCatalogDeploymentProjection projection,
             SecretResolver secrets,Optional<MetaSourceObjects> storage,
             java.util.function.BiFunction<StatementExecutionContext,org.pangrova.metastore.client.MaterializationReaderClient.Request,
                     org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection> dependencyReader){
-        this(catalogs,projection,secrets,storage,dependencyReader,Optional.empty(),(context,interval)->{throw unavailable();});
+        this(catalogs,projection,secrets,storage,dependencyReader,Optional.empty(),(context,interval)->{throw unavailable();},(context,writer)->{throw unavailable();});
     }
     MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs,MetaCatalogDeploymentProjection projection,
             SecretResolver secrets,Optional<MetaSourceObjects> storage,
             java.util.function.BiFunction<StatementExecutionContext,org.pangrova.metastore.client.MaterializationReaderClient.Request,
                     org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection> dependencyReader,
             Optional<MetaIcebergNativeMembership> intervalProofReader){
-        this(catalogs,projection,secrets,storage,dependencyReader,intervalProofReader,(context,interval)->{throw unavailable();});
+        this(catalogs,projection,secrets,storage,dependencyReader,intervalProofReader,(context,interval)->{throw unavailable();},(context,writer)->{throw unavailable();});
     }
+    MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs,MetaCatalogDeploymentProjection projection,
+            SecretResolver secrets,Optional<MetaSourceObjects> storage,
+            java.util.function.BiFunction<StatementExecutionContext,org.pangrova.metastore.client.MaterializationReaderClient.Request,
+                    org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection> dependencyReader,
+            Optional<MetaIcebergNativeMembership> intervalProofReader,
+            java.util.function.BiConsumer<StatementExecutionContext,MetaMaterializationIntervalRead.Admitted> intervalRegistrar){
+        this(catalogs,projection,secrets,storage,dependencyReader,intervalProofReader,intervalRegistrar,(context,writer)->{throw unavailable();});
+    }
+
     PlanExecutionFactory plans(NativeDmlCompileFunction dispatch, ManagedInsertAuthority writer) {
         return PlanExecutionFactory.managedInsert(dispatch, writer, (statement, context) ->
                 select(context).prepareRefresh(statement));
@@ -122,6 +132,17 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
     /** The original Coordinator reservation covers preparation and remains live until Native completion. */
     private record RefreshTask<T extends Statement>(MetaMaterializations owner, Optional<PlanExecutionFactory> plans)
             implements MetadataTask<T> {
+        private boolean modeChange(T statement){
+            return statement instanceof AlterDynamicTableStatement dynamic&&dynamic.action() instanceof AlterDynamicTableAction.SetRefreshMode
+                    ||statement instanceof AlterMaterializedViewStatement view&&view.action() instanceof AlterMaterializedViewAction.SetRefreshMode;
+        }
+        private PlanExecutionFactory.CreateBootstrap prepareMode(T statement,StatementExecutionContext context){
+            if(statement instanceof AlterDynamicTableStatement dynamic&&dynamic.action() instanceof AlterDynamicTableAction.SetRefreshMode mode)
+                return owner.select(context).changeMode(dynamic.name(),true,mode.mode(),mode.incrementalStrategy());
+            if(statement instanceof AlterMaterializedViewStatement view&&view.action() instanceof AlterMaterializedViewAction.SetRefreshMode mode)
+                return owner.select(context).changeMode(view.name(),false,mode.mode(),Optional.empty());
+            throw unavailable();
+        }
         private boolean control(T statement) {
             return statement instanceof AlterDynamicTableStatement dynamic
                     && !(dynamic.action() instanceof AlterDynamicTableAction.Refresh)
@@ -131,6 +152,8 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
 
         @Override
         public StatementResult execute(T statement, StatementExecutionContext context) {
+            if(modeChange(statement))return plans.orElseThrow(MetaMaterializations::unavailable)
+                    .executeMaterializationModeChange(statement,context,()->prepareMode(statement,context));
             if (control(statement)) {
                 if (statement instanceof AlterDynamicTableStatement dynamic) {
                     return owner.alter(context, dynamic.name(), dynamic.action(), true);
@@ -144,6 +167,8 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         @Override
         public java.util.concurrent.CompletionStage<StatementResult> start(
                 T statement, StatementExecutionContext context) {
+            if(modeChange(statement))return plans.orElseThrow(MetaMaterializations::unavailable)
+                    .startMaterializationModeChange(statement,context,()->prepareMode(statement,context));
             if (control(statement)) return MetadataTask.super.start(statement, context);
             return plans.orElseThrow(MetaMaterializations::unavailable).startRefresh(statement, context);
         }

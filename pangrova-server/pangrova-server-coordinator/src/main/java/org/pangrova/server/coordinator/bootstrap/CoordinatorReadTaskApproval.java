@@ -123,7 +123,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         var expires = approvalExpiry(original, current, limit);
         workflow.limit(expires);
         var recovery = runtime.executionOwner(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS).taskWindows();
-        if (!source.dependencyMaterialization() && (group == null || ordinal == 0)) recovery.requireUnopened(original.executionId(),
+        if (!source.originalMaterializationWriter() && (group == null || ordinal == 0)) recovery.requireUnopened(original.executionId(),
                 group == null ? source.id() : org.pangrova.protocol.catalog.PaimonInsertRoster.WINDOW, 1, expires);
         runtime.requireConfirmedReady(workflow);
         try {
@@ -132,8 +132,8 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             var approval = signed(runtime, request.taskRequest(), seal, worker, group == null ? chosen.selection()
                     : chosen.selection().concat(group.roster.extension(ordinal)),
                     commitment, expires, group != null);
-            var reservedSource = source.dependencyMaterialization() ? source.bindDependencyApproval(approval) : source;
-            if (source.dependencyMaterialization())
+            var reservedSource = source.originalMaterializationWriter() ? source.bindDependencyApproval(approval) : source;
+            if (source.originalMaterializationWriter())
                 recovery.requireUnopened(original.executionId(), reservedSource.id(), 1, expires);
             runtime.requireConfirmedReady(workflow);
             if (!Instant.now().isBefore(expires) || !chosen.same(select(state, request, seal, worker, embedding))) {
@@ -472,6 +472,32 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                     .authorizationSha256(approval.receipt());
             return new Selection(commitment,ReadTaskApproval.emptyMaterialization(selected.target(),input,task,
                     intent,output,authorization),ReadTaskWindow.Source.emptyMaterialization());
+        }
+        if(intent.interval().isPresent()){
+            if(scheduled.isPresent()||!(state.requireSelectedReadPlan() instanceof MetaIntervalMaterializationEvidence evidence)
+                    ||!evidence.splits().equals(task.getSplitsList())
+                    ||!Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray()).equals(evidence.planSha256())
+                    ||!evidence.interval().original().request().matches(intent))throw new SecurityException("Missing original complete interval stage");
+            var original=evidence.interval().original();evidence.interval().requireCurrent().run();
+            var signedRoles=org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.roles(task);
+            if(evidence.interval().plan().mode()==org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE){
+                var predicate=signedRoles.partitionFilter().orElseThrow();
+                var partition=org.pangrova.protocol.catalog.MaterializationPartitionComplement.requirePartition(
+                        evidence.interval().plan().changedPartitions(),predicate.schema().getNamesList());
+                org.pangrova.protocol.catalog.MaterializationPartitionComplement.require(predicate.plan(),predicate.condition(),predicate.schema(),partition);
+            }else if(signedRoles.partitionFilter().isPresent())throw new SecurityException("Changed original APPEND plan");
+            long metadataBytes=refresh.metadata().revision().sizeBytes();
+            for(var endpoint:original.endpoints())metadataBytes=Math.addExact(metadataBytes,endpoint.metadata().revision().sizeBytes());
+            if(grant.getObjectStoreReadBytes()<=metadataBytes)throw new SecurityException("Original interval metadata exceeds task budget");
+            var admitted=session.orElseThrow();var commitment=state.journalAcceptanceSha256(event);
+            var binding=CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admitted);
+            requireInsertAcceptance(event,state.journalGrant(),binding,intent.scope().tenant(),intent.scope().principal(),
+                    admitted.scopedRequestFingerprint(),commitment);
+            var output=Sha256Digests.sha256Hex(write.writeOutputBinding());
+            var authorization=org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.authorizationSha256(approval.receipt());
+            return new Selection(commitment,ReadTaskApproval.intervalMaterialization(task,intent,original,output,authorization),
+                    ReadTaskWindow.Source.intervalMaterialization(task,original.request().digest(),intent.refreshOperationSha256(),
+                            output,authorization,original.revision(),original.request().scope().minimumPublicationRevision()));
         }
         if(intent.dependency().isPresent()){
             if(scheduled.isPresent()||materializationPins==null||!(state.requireSelectedReadPlan() instanceof MetaMaterializationReadEvidence evidence))

@@ -72,6 +72,7 @@ pub(super) fn authorize_seed(
             return Ok(None);
         }
     }
+    if refresh.mode_change.is_some()&&super::mode_change::selected(selected,refresh,now)?.is_none(){return Ok(None)}
     let Some(mut auth) =
         statement::authorize_refresh(selected, refresh, subject, route, now, provider)?
     else {
@@ -124,7 +125,8 @@ pub(super) fn active(
     let Some((at, Cell::Declared(row))) = selected.table_cell(id.key(g).map_err(err)?)? else {
         return Err(conflict());
     };
-    if !refresh.current(&row) || row.updated > now {
+    if !refresh.current(&row) || row.updated > now
+        ||refresh.mode_change.is_some()&&super::mode_change::selected(selected,refresh,now)?.is_none() {
         return Err(conflict());
     }
     if let Some(schedule) = super::materialization::schedule(selected, &row)? {
@@ -269,7 +271,7 @@ pub(in crate::source) fn task_authority(
         return Ok(None);
     };
     let Some(source)=source.ordinary() else{return Ok(None)};
-    if selection.dependency.is_some() || refresh.interval.is_some() || req.owner != *owner
+    if selection.dependency.is_some() || selection.interval.is_some() || refresh.interval.is_some() || req.owner != *owner
         || req.acceptance != acceptance
         || req.revision != input.authorization_revision
         || refresh.operation_id().map_err(err)? != selection.reservation
@@ -308,7 +310,7 @@ pub(in crate::source) fn dependency_task_authority(selected:&mut Selected<'_, '_
     let key=refresh_key(selected.generation,&owner.execution_id).map_err(err)?;
     let Some((revision,Cell::Refresh{original:refresh,..}))=selected.table_cell::<Cell>(key)? else{return Ok(None)};
     let req=&refresh.request;
-    if refresh.interval.is_some()||refresh.dependency.is_none()||req.owner!=*owner||req.acceptance!=acceptance||req.revision!=input.authorization_revision
+    if selection.interval.is_some()||refresh.interval.is_some()||refresh.dependency.is_none()||req.owner!=*owner||req.acceptance!=acceptance||req.revision!=input.authorization_revision
         ||refresh.operation_id().map_err(err)?!=selection.reservation||refresh.prepared.table_uuid!=selection.table_uuid{return Ok(None)}
     let Some(until)=current_seed(selected,&refresh,revision,route,now,provider)? else{return Ok(None)};
     let Some((pin,row,generation))=super::dependency_seed::selected(selected,&refresh.seed(),now)? else{return Ok(None)};
@@ -329,6 +331,33 @@ pub(in crate::source) fn dependency_task_authority(selected:&mut Selected<'_, '_
     Ok(Some((until.min(row.valid_through),output,evidence)))
 }
 
+/// Original two-role interval must have consumed its one pre-freeze preparation.
+pub(in crate::source) fn interval_task_authority(selected:&mut Selected<'_, '_>,owner:&meta_protocol::source::publication::DdlExecutionOwner,
+    acceptance:[u8;32],selection:&meta_protocol::source::materialization::TaskSelection,input:&meta_protocol::managed::iceberg::IcebergTaskSelection,
+    route:&MetaScopeRoute,now:InstantValue,provider:&rustls::crypto::CryptoProvider)
+    ->io::Result<Option<(InstantValue,Box<crate::source::worker::IcebergWriteHead>,Vec<u8>)>>{
+    use meta_protocol::source::materialization::interval_native_evidence;
+    let Some(signed)=&selection.interval else{return Ok(None)};
+    let Some((revision,Cell::Refresh{original:refresh,retained_interval_sha256,..}))=selected.table_cell::<Cell>(
+        refresh_key(selected.generation,&owner.execution_id).map_err(err)?)? else{return Ok(None)};
+    let req=&refresh.request;
+    let Some(interval)=&refresh.interval else{return Ok(None)};
+    if selection.dependency.is_some()||refresh.dependency.is_some()||req.owner!=*owner||req.acceptance!=acceptance
+        ||req.revision!=signed.authorization_revision||interval.preparation_sha256!=signed.preparation
+        ||interval.exact_sdk_interval_sha256!=signed.interval_sha256||interval.kind!=signed.kind
+        ||retained_interval_sha256!=Some(signed.retained_roster_sha256)
+        ||refresh.operation_id().map_err(err)?!=selection.reservation||refresh.prepared.table_uuid!=selection.table_uuid
+        ||input.table_uuid!=signed.target.uuid||input.snapshot.snapshot_id!=signed.target.snapshot||input.roster_sha256!=signed.target.membership_sha256{return Ok(None)}
+    let Some(until)=current_seed(selected,&refresh,revision,route,now,provider)? else{return Ok(None)};
+    let Some((preparation,target,before,base))=super::interval_preparation::current(&refresh.seed(),selected,route,now,provider,true)? else{return Ok(None)};
+    if preparation.consumed_at.map(|p|p.index)!=Some(revision)||!signed.matches(&preparation,&base,&target)
+        ||selected.exhausted{return Ok(None)}
+    let evidence=match interval_native_evidence(&preparation,signed,&target,&before,&base){Ok(value)=>value,Err(_)=>return Ok(None)};
+    let output=Box::new(crate::source::worker::IcebergWriteHead{canonical_metadata_ref:refresh.metadata_reference().map_err(err)?,
+        table_location:refresh.prepared.location.clone(),metadata_location:refresh.prepared.metadata_location.clone(),format_version:refresh.prepared.format_version});
+    Ok(Some((until,output,evidence)))
+}
+
 /// A no-input private task still needs the actual original ordinary empty
 /// declaration, exact immutable schema and the same confirmed output reservation.
 pub(in crate::source) fn empty_task_authority(
@@ -341,7 +370,7 @@ pub(in crate::source) fn empty_task_authority(
     let req=&refresh.request;
     let [source]=req.identity.sources.as_slice() else {return Ok(None);};
     let Some(source)=source.ordinary() else{return Ok(None)};
-    if empty.output.dependency.is_some() || refresh.interval.is_some() || req.owner!=*owner || req.acceptance!=acceptance || req.revision!=empty.authorization_revision
+    if empty.output.dependency.is_some() || empty.output.interval.is_some() || refresh.interval.is_some() || req.owner!=*owner || req.acceptance!=acceptance || req.revision!=empty.authorization_revision
         || req.identity.catalog_revision!=empty.catalog_revision || refresh.operation_id().map_err(err)?!=empty.output.reservation
         || refresh.prepared.table_uuid!=empty.output.table_uuid || source.table_uuid!=empty.source_uuid
         || source.catalog!=empty.catalog || source.catalog_incarnation!=empty.catalog_incarnation
@@ -440,7 +469,11 @@ impl Transition<'_> {
         } else {
             Trigger::Manual
         };
-        let history_origin=Some(AttemptOrigin{definition_revision:schedule.definition_revision,trigger});
+        let definition_revision=if refresh.mode_change.is_some(){
+            super::mode_change::selected(selected,&refresh.seed(),cmd.observed_at)?.and_then(|row|row.committed)
+                .ok_or(PlanError::Denied)?.index
+        }else{schedule.definition_revision};
+        let history_origin=Some(AttemptOrigin{definition_revision,trigger});
         let g = selected.generation;
         let history=Attempt::selected_origin(refresh,cmd.observed_at,None,history_origin);
         if selected
@@ -449,7 +482,7 @@ impl Transition<'_> {
         {
             return Err(conflict());
         }
-        let (target,mut retention)=super::retained::freeze_target(selected,refresh,schedule.definition_revision,self.applied,cmd.observed_at,through,&cmd.route,self.provider)?;
+        let (target,mut retention)=super::retained::freeze_target(selected,refresh,definition_revision,self.applied,cmd.observed_at,through,&cmd.route,self.provider)?;
         let retained_target_sha256=target.original_digest().map_err(err)?;
         let (retained_interval_sha256,interval_retention)=super::retained::freeze_interval(selected,refresh,&declaration,&target,self.applied,&cmd.route,cmd.observed_at,self.provider)?;
         retention.extend(interval_retention);
@@ -619,11 +652,23 @@ pub(super) fn publish(
     }
     let declaration = active(selected, &refresh.seed(), cmd.observed_at)?;
     let schedule = super::materialization::schedule(selected, &declaration)?;
+    let mode=if refresh.mode_change.is_some(){
+        Some(super::mode_change::selected(selected,&refresh.seed(),cmd.observed_at)?.ok_or(PlanError::Denied)?)
+    }else{None};
     let native_changes =
         native::plan_publication(selected, &refresh, permit, cmd, output, applied, provider)?;
     let references = plan.references()?;
     let original = |raw: &[u8]| ImmutableObjectRef::decode(raw, 1024 * 1024).map_err(err);
-    let mut next = declaration.clone();
+    let mut captured_declaration=declaration.clone();
+    if let Some(mode)=&mode{
+        captured_declaration.original=mode.original().ok_or(PlanError::Denied)?.clone();
+        captured_declaration.reserved=mode.pending.reserved;
+        captured_declaration.cuts=mode.pending.cuts;
+        // The capture's declaration is the verified new definition. It has
+        // no previous generation under that definition before this exact CAS.
+        captured_declaration.active=None;
+    }
+    let mut next = captured_declaration.clone();
     next.epoch = refresh.request.epoch;
     next.updated = cmd.observed_at;
     next.active = Some(ActiveGeneration {
@@ -640,7 +685,7 @@ pub(super) fn publish(
     let completed = Attempt::selected_origin(&refresh, accepted_at, Some(cmd.observed_at),history_origin);
     let capture = Capture {
         refresh: *refresh,
-        declaration: *declaration,
+        declaration: *captured_declaration,
         table_uuid: output.table_uuid,
         head_revision: output.head_revision,
         metadata_location_sha256: Sha256::digest(output.metadata_location.as_bytes()).into(),
@@ -655,7 +700,7 @@ pub(super) fn publish(
     };
     let revision = applied.index;
     let mut changes = native_changes;
-    super::materialization::revoke_bootstrap(selected, &capture.declaration, &mut changes)?;
+    super::materialization::revoke_bootstrap(selected, &declaration, &mut changes)?;
     if let Some(schedule) = schedule {
         let request = &capture.refresh.request;
         let Some(admission) = selected.admission(request.owner.execution_id.as_bytes())? else {
@@ -677,7 +722,7 @@ pub(super) fn publish(
             } else {
                 None
             };
-        let next_schedule = schedule
+        let mut next_schedule = schedule
             .publication(
                 capture.declaration.epoch,
                 capture.refresh.generation(),
@@ -685,6 +730,9 @@ pub(super) fn publish(
                 lease,
             )
             .map_err(|_| conflict())?;
+        if let Some(mode)=&mode{
+            next_schedule.definition_revision=mode.committed.ok_or(PlanError::Denied)?.index;
+        }
         if next_schedule.object_epoch != next.epoch {
             return Err(conflict());
         }
@@ -692,7 +740,7 @@ pub(super) fn publish(
     }
     super::materialization::defer_generation(
         selected,
-        &capture.declaration,
+        &declaration,
         Some(capture.refresh.generation()),
         cmd.observed_at,
         revision,
