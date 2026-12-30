@@ -2,6 +2,7 @@
 //! Reserve the exact native generation for the original admitted query.
 //! Directory and generation capture are selected in the same Raft Apply.
 pub(in crate::source) mod native;
+mod dependency;
 use super::*;
 use meta_protocol::{
     command::InstantValue,
@@ -25,6 +26,7 @@ pub(in crate::source) fn authorize(
     if original_publication_revision != Some(intent.publication_revision) {
         return Ok(None);
     }
+    if intent.dependency.is_some(){return dependency::authorize(selected,intent,route,now,provider);}
     let Some(owner) = selected.ddl_owner(&intent.owner, route, now)? else {
         return Ok(None);
     };
@@ -117,10 +119,31 @@ fn source_policies_safe(
     intent: &ReaderIntent,
     capture: &Capture,
 ) -> io::Result<bool> {
+    source_policies_path(selected,intent,capture,&mut Vec::new())
+}
+
+fn source_policies_path(selected:&mut Selected<'_, '_>,intent:&ReaderIntent,capture:&Capture,path:&mut Vec<[u8;16]>)->io::Result<bool>{
+    let identity=&capture.declaration.identity;
+    if path.len()>=64||path.contains(&identity.incarnation)||capture.refresh.request.revision!=intent.authorization_revision
+        ||identity.subject!=intent.subject{return Ok(false)}
+    path.push(identity.incarnation);
+    let valid=source_policies_node(selected,intent,capture,path)?;path.pop();Ok(valid)
+}
+fn source_policies_node(selected:&mut Selected<'_, '_>,intent:&ReaderIntent,capture:&Capture,path:&mut Vec<[u8;16]>)->io::Result<bool>{
     let Some(owned) = load_acl(selected, &intent.subject.tenant, &intent.subject.principal)? else {
         return Ok(false);
     };
     for source in &capture.declaration.identity.sources {
+        if let Some(logical)=source.logical(){
+            let identity=&capture.declaration.identity;
+            if super::dependency::direct(selected,identity,logical)?.is_none(){return Ok(false)}
+            let Some((at,Cell::Declared(row)))=selected.table_cell::<Cell>(logical.key(selected.generation).map_err(err)?)? else{return Ok(false)};
+            if row.identity.incarnation!=logical.incarnation||row.identity.name!=logical.name||row.identity.catalog_incarnation!=logical.catalog_incarnation{return Ok(false)}
+            let Some(active)=&row.active else{return Ok(false)};
+            let Some((cut,Cell::Capture(upstream)))=selected.table_cell::<Cell>(capture_key(selected.generation,&active.id).map_err(err)?)? else{return Ok(false)};
+            if cut>at||!upstream.matches(&row,cut)||!source_policies_path(selected,intent,&upstream,path)?{return Ok(false)}
+            continue;
+        }
         let Some(source)=source.ordinary() else{return Ok(false)};
         let Some(CatalogCell::Current(catalog)) = selected.catalog(
             catalog::catalog_current_key(selected.generation, &source.catalog).map_err(err)?,
@@ -338,6 +361,7 @@ impl Transition<'_> {
         let Some(selection) = select_generation(selected, intent)? else {
             return Err(PlanError::Denied);
         };
+        if intent.dependency.is_some()&&!matches!(&selection,ReaderSelection::Pinned(_)){return Err(PlanError::Denied)}
         let through = auth.expires_at.ok_or(PlanError::Denied)?;
         let row = ReaderRow {
             intent: intent.clone(),

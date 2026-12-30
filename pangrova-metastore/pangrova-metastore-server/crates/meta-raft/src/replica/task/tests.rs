@@ -427,6 +427,7 @@ fn complete_action(
         coverage: bits,
         output_manifest: output.clone(),
         report_sha256: [55; 32],
+        native_fragment_sha256: None,
     };
     let report = completion_report_digest(
         identity,
@@ -450,6 +451,7 @@ fn complete_action(
         winning_attempt_number: winning,
         output_manifest: output,
         report_sha256: report,
+        original_materialization_report: None,
     }
 }
 fn interval(start: u32, end: u32) -> Vec<TaskWindowInterval> {
@@ -1145,6 +1147,7 @@ async fn no_release_before_drain_cancel_binding_and_cancel_window() {
             winning_attempt_number: Some(1),
             output_manifest: Some(manifest("task-window/output-b")),
             report_sha256: [55; 32],
+            original_materialization_report: None,
         },
         11,
         100,

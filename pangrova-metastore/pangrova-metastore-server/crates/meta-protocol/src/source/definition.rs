@@ -36,6 +36,7 @@ fn positive(v: u64) -> Result<(), CodecError> {
 }
 pub trait Parameters: Sized {
     const TARGET_LAG: bool = false;
+    const DROP_CASCADE: bool = false;
     const PURPOSE: u16;
     const PATH: &'static str;
     const OP: &'static [u8];
@@ -102,6 +103,7 @@ pub enum Action {
     Resume,
     Drop,
     SetTargetLag(u64),
+    DropCascade,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Intent<R> {
@@ -116,6 +118,7 @@ impl<R: Parameters> Intent<R> {
             Action::Resume => 7,
             Action::Drop => 8,
             Action::SetTargetLag(_) => 9,
+            Action::DropCascade => 10,
         }
     }
     pub fn custody_only(&self) -> bool {
@@ -170,6 +173,7 @@ impl<R: Parameters> Intent<R> {
             }
         } else {
             positive(self.request.epoch())?;
+            if matches!(self.action,Action::DropCascade) && !R::DROP_CASCADE{return Err(CodecError::Kind)}
             if let Action::SetTargetLag(millis) = self.action {
                 if !R::TARGET_LAG {
                     return Err(CodecError::Kind);
@@ -215,6 +219,7 @@ impl<R: Parameters> Intent<R> {
                 require_target_lag(millis)?;
                 Action::SetTargetLag(millis)
             }
+            10 if R::DROP_CASCADE => Action::DropCascade,
             _ => return Err(CodecError::Kind),
         };
         Ok(Self { request, action })
@@ -241,8 +246,8 @@ pub struct Outcome {
 }
 impl Outcome {
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
-        if !(1..=9).contains(&self.action)
-            || (self.action == 9 && self.epoch == 0)
+        if !(1..=10).contains(&self.action)
+            || (matches!(self.action,9|10) && self.epoch == 0)
             || self.checkpoint == [0; 16]
             || self.epoch > i64::MAX as u64
             || (2..=5).contains(&self.action) != self.start.is_some()

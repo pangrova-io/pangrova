@@ -36,9 +36,11 @@ mod lineage;
 mod managed;
 pub(super) mod materialization;
 pub(super) mod materialization_reader;
+pub(in crate::source) mod interval_preparation;
 pub(super) mod materialization_schedule_retirement;
 pub(super) mod retained;
 pub(super) mod dependency;
+pub(super) mod dependency_seed;
 pub(super) mod lance_protected;
 pub(in crate::source) mod protected_lance_task;
 pub(super) mod paimon_reader;
@@ -232,6 +234,7 @@ impl Transition<'_> {
             SourceIntent::LanceProtectedRead(i) => self.lance_protected(selected,i),
             SourceIntent::LanceBlobReader(i) => self.lance_blob_reader(selected,i),
             SourceIntent::PaimonReader(i) => self.paimon_reader(selected, i),
+            SourceIntent::MaterializationIntervalPreparation(i)=>self.materialization_interval_preparation(selected,i),
             SourceIntent::MaterializationReader(i) => {
                 let publication = selected.original_publication_revision(&i.owner)?;
                 self.materialization_reader(selected, i, publication)

@@ -115,9 +115,10 @@ public final class WorkerTaskBootstrap {
                 new org.pangrova.worker.task.TaskLifecycleMetrics(refs.workerMetrics()));
         if (catalogOwner != null) catalogOwner.installManagedReadOwner(tm.currentAdmissionOwner());
         if (catalogOwner != null) catalogOwner.installProtectedLanceRead(tm::requireOriginalProtectedLance);
-        if (catalogOwner!=null && refs.catalogResourceResolver()
-                instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
-            tm.installMaterializationEmptyVerifier(new WorkerMaterializationEmptyVerifier(catalogs));
+        var materializationEmptyVerifier=refs.materializationEmptyVerifier();
+        if(materializationEmptyVerifier.isPresent()){
+            if(catalogOwner==null)throw new IllegalStateException("Original empty verifier has no actual Native catalog owner");
+            tm.installMaterializationEmptyVerifier(materializationEmptyVerifier.orElseThrow());
             catalogOwner.installMaterializationEmptyAdmission(tm::requireOriginalMaterializationEmpty);
         }
         var materializationReader = refs.materializationReadRole();

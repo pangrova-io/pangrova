@@ -21,6 +21,8 @@ pub struct Seed {
     pub prepared: Box<ManagedIcebergTable>,
     pub target: ImmutableObjectTarget,
     pub bootstrap_create_sha256: Option<Hash>,
+    pub interval:Option<Interval>,
+    pub dependency:Option<DependencySeedBinding>,
 }
 
 impl Seed {
@@ -37,7 +39,9 @@ impl Seed {
         require_hash(&self.target.scope_sha256)?;
         require_hash(&self.target.content_sha256)?;
         self.target.append(p, MAX_BODY)?;
-        append_bootstrap(p, &self.request, self.bootstrap_create_sha256)
+        append_bootstrap(p, &self.request, self.bootstrap_create_sha256)?;
+        interval::append_interval(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref())?;
+        dependency_reader::append_seed(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref(),self.dependency.as_ref())
     }
 
     fn read(r: &mut Cursor<'_>, suffix: bool) -> Result<Self, CodecError> {
@@ -53,13 +57,15 @@ impl Seed {
         } else {
             None
         };
+        let interval=if suffix {interval::read_interval(r,&request,bootstrap_create_sha256)?}else{None};
+        let dependency=if suffix{dependency_reader::read_seed(r,&request,bootstrap_create_sha256,interval.as_ref())?}else{None};
         Ok(Self {
             request,
             definition_sha256,
             source_heads,
             prepared,
             target,
-            bootstrap_create_sha256,
+            bootstrap_create_sha256,interval,dependency,
         })
     }
 
@@ -74,8 +80,9 @@ impl Seed {
     }
 
     pub fn subject_statement_sha256(&self) -> Result<Hash, CodecError> {
-        self.bootstrap_create_sha256
-            .map_or_else(|| self.statement_sha256(), Ok)
+        if let Some(dependency)=&self.dependency{return Ok(dependency.original_subject_sha256);}
+        if let Some(interval)=&self.interval{return Ok(interval.preparation_sha256);}
+        self.bootstrap_create_sha256.map_or_else(||self.statement_sha256(),Ok)
     }
 
     pub fn operation_id(&self, tag: u8) -> Result<Vec<u8>, CodecError> {
@@ -226,9 +233,9 @@ impl SeedSlot {
         }
         self.cuts.require_reservation(self.reserved, latest)
     }
-    pub(super) fn read(r: &mut Cursor<'_>, bootstrap: bool) -> Result<Self, CodecError> {
-        let seed = Seed::read(r, bootstrap)?;
-        if seed.bootstrap_create_sha256.is_some() != bootstrap {
+    pub(super) fn read(r: &mut Cursor<'_>, bootstrap: bool, interval:bool,dependency:bool) -> Result<Self, CodecError> {
+        let seed = Seed::read(r, bootstrap||interval||dependency)?;
+        if (!dependency&&seed.bootstrap_create_sha256.is_some()!=bootstrap)||seed.interval.is_some()!=interval||seed.dependency.is_some()!=dependency {
             return Err(CodecError::Inconsistent);
         }
         let reserved = PersistedLogId::read_payload(r)?;

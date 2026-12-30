@@ -259,6 +259,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_PAIMON_READER = 99;
   SOURCE_INTENT_KIND_LANCE_PROTECTED_READ = 100;
   SOURCE_INTENT_KIND_LANCE_BLOB_READER = 101;
+  SOURCE_INTENT_KIND_MATERIALIZATION_INTERVAL_PREPARATION = 103;
   SOURCE_INTENT_KIND_GENERATION = 78;
   SOURCE_INTENT_KIND_COMPACTION_PAGE = 70;
   SOURCE_INTENT_KIND_TABLE_MAINTENANCE = 71;
@@ -325,6 +326,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope paimon_reader = 79;
     IntentEnvelope lance_protected_read = 80;
     IntentEnvelope lance_blob_reader = 81;
+    IntentEnvelope materialization_interval_preparation = 83;
     IntentEnvelope generation = 59;
     IntentEnvelope compaction_page = 51;
     IntentEnvelope table_maintenance = 52;
@@ -733,6 +735,7 @@ message SourceAuthorityMutationReceipt {
     bytes native_origin_observation_sha256 = 82;
     bytes lance_protected_read_sha256 = 83;
     bytes lance_blob_reader_sha256 = 84;
+    bytes materialization_interval_preparation_sha256 = 86;
     bytes generation_sha256 = 61;
     bytes compaction_page_sha256 = 53;
     bytes table_maintenance_sha256 = 54;
@@ -1813,6 +1816,36 @@ message ReadMaterializationPublicationsRequest {
   // Exact current authorized physical publication evidence; never a generic file grant.
   MaterializationPhysicalSelector physical_selector = 10;
   MaterializationRetainedSelector retained_selector = 11; // Exact historical source-use evidence only.
+  bytes interval_intent = 12; // Original accepted interval with all three retained endpoints.
+}
+// Private pre-freeze interval observation. The original query owns all three
+// durable holds and current ACL; this is never a generic historical read grant.
+message MaterializationIntervalObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  bytes original_intent = 5;
+  uint64 held_revision = 6;
+  bytes roster_sha256 = 7;
+  repeated MaterializationIntervalSource sources = 8;
+  bytes before_retained_use_sha256 = 9;
+}
+message MaterializationIntervalSource {
+  uint32 role = 1;
+  string catalog = 2;
+  string schema = 3;
+  string name = 4;
+  bytes table_uuid = 5;
+  uint64 head_revision = 6;
+  uint64 snapshot_id = 7;
+  bytes native_head_sha256 = 8;
+  bytes original_metadata_ref = 9;
+  string root = 10;
+  string metadata_uri = 11;
+  bytes native_membership_sha256 = 12;
+  bytes native_membership_canonical = 13;
+  bytes retained_use_sha256 = 14;
 }
 message MaterializationRetainedSelector {
   string catalog = 1;
@@ -2077,6 +2110,7 @@ message ReadMaterializationPublicationsResponse {
     MaterializationSchedulePage schedule_page = 4;
     MaterializationPhysicalObservation physical = 5;
     MaterializationRetainedObservation retained = 6;
+    MaterializationIntervalObservation interval = 7;
   }
 }
 

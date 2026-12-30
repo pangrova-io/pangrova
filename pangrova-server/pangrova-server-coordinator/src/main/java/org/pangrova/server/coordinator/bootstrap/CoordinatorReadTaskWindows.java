@@ -95,11 +95,11 @@ final class CoordinatorReadTaskWindows {
             preparing.put(key, remote);
         }
         var custody = TaskWindowCustody.begin(admission, seal.getAttempt().getExecutionOwner().getOwnerIncarnation(),
-                execution, group != null ? group.roster.member(ordinal).commitment(ordinal) : remote ? source.id() : ByteString.EMPTY);
+                execution, group != null ? group.roster.member(ordinal).commitment(ordinal) : remote || source.dependencyMaterialization() ? source.id() : ByteString.EMPTY);
         org.pangrova.filesystem.api.object.ReservedObjectTransfer.Verified roster;
         if (group == null || ordinal == 0) {
             roster = objects.put(custody, tenant, execution, TaskWindowObjects.Purpose.ROSTER,
-                    group == null ? seal.toByteArray() : group.roster.manifest().toByteArray(), workflow, () -> {
+                    group == null ? source.rosterBody(seal).toByteArray() : group.roster.manifest().toByteArray(), workflow, () -> {
                         runtime.requireConfirmedReady(workflow);
                         permit.requireCurrent().run();
                     });

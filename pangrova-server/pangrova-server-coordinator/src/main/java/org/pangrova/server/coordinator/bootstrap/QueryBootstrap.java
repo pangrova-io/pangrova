@@ -1002,7 +1002,9 @@ final class QueryBootstrap {
                 sqlSessions, fileServices, copySourceReads());
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (paimonPrivateCreation != null) queryExecutionBootstrap.configurePaimonPrivateCreation(paimonPrivateCreation);
-        queryExecutionBootstrap.configureClusteringProofReader(nativeProofReader);
+        queryExecutionBootstrap.configureMaterializationDependencyReader(materializationReaderOwners::dependency);
+        queryExecutionBootstrap.configureMaterializationIntervalRegistrar(materializationReaderOwners::registerInterval);
+        queryExecutionBootstrap.configureNativeProofReader(nativeProofReader);
         if (nativeIndexOutput != null) {
             queryExecutionBootstrap.configureNativeIndexOutput(nativeIndexOutput);
         }

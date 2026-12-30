@@ -3039,6 +3039,7 @@ file {
     field { name: "paimon_reader" number: 79 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "paimonReader" }
     field { name: "lance_protected_read" number: 80 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "lanceProtectedRead" }
     field { name: "lance_blob_reader" number: 81 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "lanceBlobReader" }
+    field { name: "materialization_interval_preparation" number: 83 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "materializationIntervalPreparation" }
     field { name: "generation" number: 59 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "generation" }
     field { name: "compaction_page" number: 51 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "compactionPage" }
     field { name: "table_maintenance" number: 52 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IntentEnvelope" oneof_index: 0 json_name: "tableMaintenance" }
@@ -3483,6 +3484,7 @@ file {
     field { name: "native_origin_observation_sha256" number: 82 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "nativeOriginObservationSha256" }
     field { name: "lance_protected_read_sha256" number: 83 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "lanceProtectedReadSha256" }
     field { name: "lance_blob_reader_sha256" number: 84 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "lanceBlobReaderSha256" }
+    field { name: "materialization_interval_preparation_sha256" number: 86 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "materializationIntervalPreparationSha256" }
     field { name: "generation_sha256" number: 61 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "generationSha256" }
     field { name: "compaction_page_sha256" number: 53 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "compactionPageSha256" }
     field { name: "table_maintenance_sha256" number: 54 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "tableMaintenanceSha256" }
@@ -4532,6 +4534,36 @@ file {
     field { name: "schedule_selector" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationScheduleSelector" json_name: "scheduleSelector" }
     field { name: "physical_selector" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationPhysicalSelector" json_name: "physicalSelector" }
     field { name: "retained_selector" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationRetainedSelector" json_name: "retainedSelector" }
+    field { name: "interval_intent" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "intervalIntent" }
+  }
+  message_type {
+    name: "MaterializationIntervalObservation"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
+    field { name: "observed_at" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observedAt" }
+    field { name: "observation_expires_at" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "observationExpiresAt" }
+    field { name: "original_intent" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalIntent" }
+    field { name: "held_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "heldRevision" }
+    field { name: "roster_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "rosterSha256" }
+    field { name: "sources" number: 8 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationIntervalSource" json_name: "sources" }
+    field { name: "before_retained_use_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "beforeRetainedUseSha256" }
+  }
+  message_type {
+    name: "MaterializationIntervalSource"
+    field { name: "role" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "role" }
+    field { name: "catalog" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalog" }
+    field { name: "schema" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "schema" }
+    field { name: "name" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
+    field { name: "table_uuid" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "tableUuid" }
+    field { name: "head_revision" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "headRevision" }
+    field { name: "snapshot_id" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "snapshotId" }
+    field { name: "native_head_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "nativeHeadSha256" }
+    field { name: "original_metadata_ref" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalMetadataRef" }
+    field { name: "root" number: 10 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "root" }
+    field { name: "metadata_uri" number: 11 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "metadataUri" }
+    field { name: "native_membership_sha256" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "nativeMembershipSha256" }
+    field { name: "native_membership_canonical" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "nativeMembershipCanonical" }
+    field { name: "retained_use_sha256" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "retainedUseSha256" }
   }
   message_type {
     name: "MaterializationRetainedSelector"
@@ -4827,6 +4859,7 @@ file {
     field { name: "schedule_page" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationSchedulePage" oneof_index: 0 json_name: "schedulePage" }
     field { name: "physical" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationPhysicalObservation" oneof_index: 0 json_name: "physical" }
     field { name: "retained" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationRetainedObservation" oneof_index: 0 json_name: "retained" }
+    field { name: "interval" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationIntervalObservation" oneof_index: 0 json_name: "interval" }
     oneof_decl { name: "result" }
   }
   message_type {
@@ -6183,6 +6216,7 @@ file {
     value { name: "SOURCE_INTENT_KIND_PAIMON_READER" number: 99 }
     value { name: "SOURCE_INTENT_KIND_LANCE_PROTECTED_READ" number: 100 }
     value { name: "SOURCE_INTENT_KIND_LANCE_BLOB_READER" number: 101 }
+    value { name: "SOURCE_INTENT_KIND_MATERIALIZATION_INTERVAL_PREPARATION" number: 103 }
     value { name: "SOURCE_INTENT_KIND_GENERATION" number: 78 }
     value { name: "SOURCE_INTENT_KIND_COMPACTION_PAGE" number: 70 }
     value { name: "SOURCE_INTENT_KIND_TABLE_MAINTENANCE" number: 71 }
@@ -7083,6 +7117,7 @@ file {
     field { name: "winning_attempt_number" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 2 json_name: "winningAttemptNumber" proto3_optional: true }
     field { name: "canonical_output_manifest_ref" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOutputManifestRef" }
     field { name: "report_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "reportSha256" }
+    field { name: "original_materialization_report" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalMaterializationReport" }
     oneof_decl { name: "_slot_index" }
     oneof_decl { name: "_attempt_number" }
     oneof_decl { name: "_winning_attempt_number" }

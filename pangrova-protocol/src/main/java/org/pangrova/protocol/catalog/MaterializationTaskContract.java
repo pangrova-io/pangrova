@@ -21,6 +21,8 @@ public final class MaterializationTaskContract {
     private static final int PREFIX_BYTES = 4 + 32 + 32 + Long.BYTES;
     private static final UUID ZERO = new UUID(0, 0);
     public static final ByteString NATIVE_MARKER=ByteString.copyFrom(new byte[]{(byte)0xff,'M','N','F'});
+    public static final ByteString DEPENDENCY_MARKER=ByteString.copyFrom(new byte[]{(byte)0xff,'M','D','W'});
+    public static boolean isNativeApproval(ByteString approval){return approval.startsWith(NATIVE_MARKER)||approval.startsWith(DEPENDENCY_MARKER);}
 
     private MaterializationTaskContract() {}
 
@@ -95,9 +97,11 @@ public final class MaterializationTaskContract {
 
     /** Parse only for local comparisons. Meta independently checks the signature and both tables. */
     /** Same final plan/split shape, distinct actual Native membership authority. */
-    public static ByteString nativePrefix(TaskRequest task) {
+    public static ByteString nativePrefix(TaskRequest task){return nativePrefix(task,NATIVE_MARKER);}
+    public static ByteString dependencyPrefix(TaskRequest task){return nativePrefix(task,DEPENDENCY_MARKER);}
+    private static ByteString nativePrefix(TaskRequest task,ByteString marker) {
         var roster=nativeRosterDigest(task);
-        return ByteString.copyFrom(ByteBuffer.allocate(PREFIX_BYTES).put(NATIVE_MARKER.toByteArray())
+        return ByteString.copyFrom(ByteBuffer.allocate(PREFIX_BYTES).put(marker.toByteArray())
                 .put(task.getSubstraitPlanChecksum().getDigest().toByteArray()).put(roster.toByteArray())
                 .putLong(task.getSplits(0).getFileDetail().getIceberg().getSnapshotId()).array());
     }
@@ -148,14 +152,14 @@ public final class MaterializationTaskContract {
 
     public static boolean isApproval(ByteString approval) {
         return approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)
-                || approval.startsWith(MaterializationEmptyTaskContract.MARKER) || approval.startsWith(NATIVE_MARKER);
+                || approval.startsWith(MaterializationEmptyTaskContract.MARKER) || isNativeApproval(approval);
     }
 
     public static IcebergWriteTaskContract.Target selected(TaskRequest task, ByteString approval) {
         if (approval.startsWith(MaterializationEmptyTaskContract.MARKER)) {
             return MaterializationEmptyTaskContract.selected(task,approval).output();
         }
-        var expected=approval.startsWith(NATIVE_MARKER)?nativePrefix(task):prefix(task);
+        var expected=approval.startsWith(DEPENDENCY_MARKER)?dependencyPrefix(task):approval.startsWith(NATIVE_MARKER)?nativePrefix(task):prefix(task);
         if (!approval.startsWith(expected) || approval.size() > SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES
                 || approval.size() < PREFIX_BYTES + 5 * Long.BYTES + 64) throw denied();
         var bytes = approval.asReadOnlyByteBuffer();
@@ -177,6 +181,7 @@ public final class MaterializationTaskContract {
         digest(bytes);
         var binding = digest(bytes);
         digest(bytes);
+        if(approval.startsWith(DEPENDENCY_MARKER))readDependency(bytes);
         var security = task.getSecurity();
         if (authorization <= 0 || head <= 0 || source.equals(ZERO) || target.equals(ZERO) || source.equals(target)) {
             throw denied();
@@ -196,7 +201,7 @@ public final class MaterializationTaskContract {
 
     /** Source identity/commitment from the already signed native subpurpose. */
     public static NativeInput nativeInput(TaskRequest task,ByteString approval) {
-        if(!approval.startsWith(NATIVE_MARKER))throw denied();
+        if(!isNativeApproval(approval))throw denied();
         selected(task,approval);
         var b=approval.asReadOnlyByteBuffer();
         b.position(PREFIX_BYTES);
@@ -204,6 +209,19 @@ public final class MaterializationTaskContract {
         var id=new UUID(b.getLong(),b.getLong());
         long head=b.getLong();
         return new NativeInput(id,head,digest(b),digest(b));
+    }
+
+    public record DependencyInput(ByteString readerIntentSha256,long pinRevision,long publicationRevision,ByteString fieldsSha256){}
+    private static DependencyInput readDependency(ByteBuffer bytes){
+        var identity=digest(bytes);if(bytes.remaining()<16)throw denied();
+        long pin=bytes.getLong(),publication=bytes.getLong();var fields=digest(bytes);
+        if(publication<=0||pin<=publication)throw denied();return new DependencyInput(identity,pin,publication,fields);
+    }
+    /** Parse only the dedicated writer extension, never a normal MNF or MRD approval. */
+    public static DependencyInput dependencyInput(TaskRequest task,ByteString approval){
+        if(!approval.startsWith(DEPENDENCY_MARKER))throw denied();selected(task,approval);
+        var b=approval.asReadOnlyByteBuffer();b.position(PREFIX_BYTES);b.getLong();b.getLong();b.getLong();b.getLong();b.getLong();
+        digest(b);digest(b);text(b);text(b);text(b);text(b);b.getLong();b.getLong();digest(b);digest(b);digest(b);return readDependency(b);
     }
 
     private static IllegalArgumentException denied() {

@@ -120,6 +120,25 @@ pub(super) fn plan_action(
             if loaded.is_some() {
                 return Ok(Err(TaskWindowRejection::Conflict));
             }
+            // MDW's one original source writer must never acquire another
+            // window under a fresh signature, even after the first is closed.
+            // Use the actual execution prefix on this same committed view; the
+            // Raft apply point serializes competing Opens. Other purposes retain
+            // their existing independent/multi-window contracts.
+            if identity.window_id.starts_with(meta_protocol::source::materialization::DEPENDENCY_WINDOW_PREFIX) {
+                if meta_protocol::source::materialization::dependency_window_digests(&identity.window_id).is_err()
+                    || identity.attempt_number != 1 || *slot_count != 1 || *expected_slots != 1
+                    || *reserved_credits != 1 || roster_manifest.content_sha256 != *plan_roster_sha256
+                    || roster_manifest.size_bytes > 3110 || roster_manifest.size_bytes <= 42 {
+                    return Ok(Err(TaskWindowRejection::PermissionDenied));
+                }
+                let (lo,hi)=meta_protocol::task::window::execution_roots_range(g,&identity.execution_id).map_err(err)?;
+                let page=view.state_cursor(meta_storage::StateFamily::State,meta_storage::ScanStart::Inclusive(&lo),Some(&hi))
+                    .map_err(err)?.next_page(1,capacity.page_bytes()).map_err(err)?;
+                if page.has_more || !page.records.is_empty() {
+                    return Ok(Err(TaskWindowRejection::Conflict));
+                }
+            }
             let quota = TaskWindowQuotaEnvelope {
                 reserved_credits: *reserved_credits,
                 slot_count: *slot_count,

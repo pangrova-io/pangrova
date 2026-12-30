@@ -119,6 +119,7 @@ impl ReadTaskApproval {
                 || self.external_lance.is_some() || self.embedding.is_some() || self.realtime_event.is_some()
                 || self.lance_ordinary.is_some() || self.iceberg_cdc || self.insert.is_some()
                 || self.materialization.is_some()
+                || reader.intent.dependency.is_some()
                 || reader.intent.owner != accepted.original_owner || reader.intent.subject != accepted.subject
                 || reader.intent.acceptance != self.acceptance_sha256
                 || reader.pin_revision <= reader.intent.publication_revision
@@ -199,6 +200,11 @@ impl ReadTaskApproval {
                 || self.insert.is_some()
                 || m.table_uuid == [0; 16]
                 || [m.output, m.reservation, m.authorization].contains(&[0; 32])
+                ||m.dependency.as_ref().is_some_and(|d|!self.materialization_native||d.reader_intent_sha256==[0;32]
+                    ||d.fields_sha256==[0;32]||d.publication_revision==0||d.pin_revision<=d.publication_revision
+                    ||self.indexed.is_some()||self.projected.is_some()||self.native_ann.is_some()||self.remote_shuffle.is_some()
+                    ||self.materialization_reader.is_some()||self.paimon.is_some()||self.paimon_read.is_some()||self.external_lance.is_some()
+                    ||self.embedding.is_some()||self.realtime_event.is_some()||self.iceberg_cdc||self.lance_ordinary.is_some())
             {
                 return false;
             }
@@ -732,7 +738,7 @@ pub fn read_accepted_task_authority(
         // The dedicated refresh writer is revalidated by iceberg::authorized
         // against its exact private candidate and original SQL intent below.
         if approval.materialization.is_none()
-            && !selection.declaration.identity.sources.iter().any(|source|
+            && !selection.declaration.identity.sources.iter().filter_map(|source|source.ordinary()).any(|source|
                 source.catalog == input.catalog && source.catalog_incarnation == input.catalog_incarnation
                 && source.schema == input.schema && source.table == input.table
                 && source.table_uuid == input.table_uuid && source.tenant == approval.tenant)
@@ -763,6 +769,7 @@ pub fn read_accepted_task_authority(
     }
     let mut materialization_reader = None;
     if let Some(reader) = &approval.materialization_reader {
+        if reader.intent.dependency.is_some(){return Ok(None)}
         let publication = selected.original_publication_revision(&reader.intent.owner)?;
         if crate::source::apply::materialization_reader::authorize(
             &mut selected, &reader.intent, publication, source_route, now, provider,

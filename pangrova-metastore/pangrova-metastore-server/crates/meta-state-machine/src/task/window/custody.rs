@@ -36,7 +36,9 @@ pub(super) fn finish(
             winning_attempt_number,
             output_manifest,
             report_sha256,
+            original_materialization_report,
         } => {
+            let sole_original_attempt=slot.attempts.len()==1;
             let Some(attempt) = select(&mut slot.attempts, *attempt_number, *attempt_id) else {
                 return Ok(Err(Reject::StaleAttempt));
             };
@@ -63,6 +65,16 @@ pub(super) fn finish(
             {
                 return Ok(Err(Reject::Conflict));
             }
+            let native_fragment_sha256=if let Some(report)=original_materialization_report {
+                if slot.sink!=meta_protocol::task::window::TaskWindowSinkContract::ExternalWrites
+                    || slot.slot_index!=0 || !sole_original_attempt {
+                    return Ok(Err(Reject::Conflict))
+                }
+                let Some(original)=output_manifest else {return Ok(Err(Reject::Conflict))};
+                let Ok(digest)=meta_protocol::source::materialization::dependency_completion_fragment(report,original,root,
+                    &slot.task_id,slot.roster_entry_sha256,dispatch,*attempt_id) else {return Ok(Err(Reject::Conflict))};
+                Some(digest)
+            } else {None};
             let terminal = Terminal {
                 outcome: *outcome,
                 drain_state: *drain_state,
@@ -70,6 +82,7 @@ pub(super) fn finish(
                 coverage: claim,
                 output_manifest: output_manifest.clone(),
                 report_sha256: *report_sha256,
+                native_fragment_sha256,
             };
             let expected_report = completion_report_digest(
                 &root.identity,
@@ -214,6 +227,7 @@ pub(super) fn finish(
                     coverage: TaskWindowCoverage::EMPTY,
                     output_manifest: None,
                     report_sha256: [0; 32],
+                    native_fragment_sha256: None,
                 });
             }
             release(root, attempt.credit_cost)?;

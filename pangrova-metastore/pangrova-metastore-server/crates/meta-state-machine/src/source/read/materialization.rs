@@ -57,6 +57,22 @@ pub fn read_materialization_publications(
     else {
         return Ok(None);
     };
+    if let Some(intent)=&query.interval{
+        use crate::source::apply::interval_preparation;
+        let owner=&intent.request.owner;
+        if owner.coordinator_certificate_sha256!=transport.certificate_sha256||owner.coordinator_enrollment_revision!=transport.enrollment_revision{
+            return Ok(None)
+        }
+        let Some((through,(preparation,target_source,before,base)))=interval_preparation::current_original(&mut selected,intent,target,now,provider)?
+            else{return Ok(None)};
+        let expiry=through.min(valid_through);
+        if expiry<=now||selected.exhausted{return Ok(None)}
+        return Ok(Some(PublicationRead{
+            interval:Some(meta_protocol::source::materialization::IntervalPreparationObservation{preparation,sources:vec![target_source,before,base]}),
+            physical:None,retained:None,reader:None,reader_location:None,revision:intent.publication_revision,
+            valid_through:expiry,declarations:vec![],rows:vec![],refreshes:vec![],dependencies:vec![],gc:vec![],
+        }))
+    }
     if let Some(intent) = &query.reader {
         use crate::source::apply::materialization_reader;
         if intent.owner.coordinator_certificate_sha256 != transport.certificate_sha256
@@ -84,7 +100,7 @@ pub fn read_materialization_publications(
             return Ok(None);
         }
         return Ok(Some(PublicationRead {
-            physical:None,retained:None,
+            interval:None,physical:None,retained:None,
             reader: Some((revision, row)),
             reader_location: location,
             revision: intent.publication_revision,
@@ -213,7 +229,7 @@ fn physical(selected:&mut Selected<'_, '_>,query:&PublicationQuery,acl:&ScopePri
         .map_err(|_|err("selected physical schedule applies to another declaration"))? else{return Ok(None);};
     if selected.exhausted {return Ok(None);}
     Ok(Some(PublicationRead{
-        physical:Some(PhysicalObservation{generation,canonical_membership:canonical,membership_sha256:digest,
+        interval:None,physical:Some(PhysicalObservation{generation,canonical_membership:canonical,membership_sha256:digest,
             physical_root:table.location,metadata_uri:table.metadata_location,attempt:attempt.fact,schedule}),
         retained:None,reader:None,reader_location:None,refreshes:vec![],dependencies:vec![],gc:vec![],valid_through:through,revision,
         declarations:vec![],rows:vec![],
@@ -252,7 +268,7 @@ fn retained(selected:&mut Selected<'_, '_>,query:&PublicationQuery,acl:&ScopePri
         let req=&capture.refresh.request;
         if source.role!=role||source.original_digest().map_err(err)?!=seal||source.owner!=req.owner||source.acceptance!=req.acceptance
             || source.subject!=req.identity.subject||source.incarnation!=req.identity.incarnation||source.definition_revision!=origin.definition_revision
-            || req.identity.sources.as_slice()!=[source.source.clone().into()]||capture.refresh.source_heads.as_slice()!=[source.head_revision]
+            || !source.matches_refresh(&capture.refresh)
             || source.held_at.index>=cut {return Ok(None)}
         let hold=source.hold().map_err(err)?;
         let reverse=selected.table_cell::<Cell>(hold.key(g).map_err(err)?)?;
@@ -263,7 +279,7 @@ fn retained(selected:&mut Selected<'_, '_>,query:&PublicationQuery,acl:&ScopePri
     }
     let Some((revision,Cell::Clock(tenant)))=selected.table_cell(clock_key(g,&query.tenant).map_err(err)?)? else{return Ok(None)};
     if tenant!=query.tenant||revision<at||revision<query.minimum_publication_revision||selected.exhausted||through<=now{return Ok(None)}
-    Ok(Some(PublicationRead{physical:None,retained:Some(RetainedObservation{generation:wanted.generation,incarnation:row.identity.incarnation,
+    Ok(Some(PublicationRead{interval:None,physical:None,retained:Some(RetainedObservation{generation:wanted.generation,incarnation:row.identity.incarnation,
         attempt:attempt.fact,sources}),reader:None,reader_location:None,refreshes:vec![],dependencies:vec![],gc:vec![],valid_through:through,revision,declarations:vec![],rows:vec![]}))
 }
 
@@ -478,7 +494,7 @@ fn directory(
         }
     }
     Ok(Some(PublicationRead {
-        physical:None,retained:None,
+        interval:None,physical:None,retained:None,
         reader: None,
         reader_location: None,
         valid_through,

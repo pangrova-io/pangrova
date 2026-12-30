@@ -1845,6 +1845,7 @@ pub enum SourceIntent {
     LanceBlobReader(Box<crate::source::lance::reader::Intent>),
     PaimonReader(Box<crate::source::paimon::reader::ReaderIntent>),
     MaterializationReader(Box<crate::source::materialization::ReaderIntent>),
+    MaterializationIntervalPreparation(Box<crate::source::materialization::IntervalPreparationIntent>),
     Materialization(Box<crate::source::materialization::Intent>),
     Stream(Box<crate::source::stream::Intent>),
     StageImport(Box<crate::source::file::import::Request>),
@@ -1926,6 +1927,7 @@ impl SourceIntent {
             | Self::LanceBlobReader(_)
             | Self::PaimonReader(_)
             | Self::MaterializationReader(_)
+            | Self::MaterializationIntervalPreparation(_)
             | Self::Materialization(_)
             | Self::Stream(_)
             | Self::StageImport(_)
@@ -1986,6 +1988,7 @@ impl SourceIntent {
             SourceIntent::LanceBlobReader(_) => 101,
             SourceIntent::PaimonReader(_) => 99,
             SourceIntent::MaterializationReader(_) => 96,
+            SourceIntent::MaterializationIntervalPreparation(_) => 103,
             SourceIntent::Materialization(_) => 61,
             SourceIntent::Stream(_) => 56,
             SourceIntent::StageImport(_) => 64,
@@ -2081,6 +2084,7 @@ impl SourceIntent {
             SourceIntent::LanceBlobReader(i) => i.append(p)?,
             SourceIntent::PaimonReader(i) => i.append(p)?,
             SourceIntent::MaterializationReader(i) => i.append(p)?,
+            SourceIntent::MaterializationIntervalPreparation(i)=>i.append(p)?,
             SourceIntent::Materialization(i) => i.append(p)?,
             SourceIntent::Stream(i) => i.append(p)?,
             SourceIntent::StageImport(i) => i.append(p)?,
@@ -2166,6 +2170,7 @@ impl SourceIntent {
             100 => SourceIntent::LanceProtectedRead(Box::new(crate::source::acl::LanceProtectedPolicy::read(r)?)),
             101 => SourceIntent::LanceBlobReader(Box::new(crate::source::lance::reader::Intent::read(r)?)),
             99 => SourceIntent::PaimonReader(Box::new(crate::source::paimon::reader::ReaderIntent::read(r)?)),
+            103=>SourceIntent::MaterializationIntervalPreparation(Box::new(crate::source::materialization::IntervalPreparationIntent::read(r)?)),
             96 => SourceIntent::MaterializationReader(Box::new(
                 crate::source::materialization::ReaderIntent::read(r)?,
             )),
@@ -2423,6 +2428,7 @@ impl SourceIntent {
             (Self::LanceProtectedRead(i), SourceOutcome::LanceProtectedRead(o)) => i.digest()? == *o,
             (Self::LanceBlobReader(i),SourceOutcome::LanceBlobReader(o)) => i.digest()?==o.0 && o.1!=[0;32],
             (Self::PaimonReader(i), SourceOutcome::PaimonReader(o)) => i.digest()? == o.0 && o.1 != [0; 32],
+            (Self::MaterializationIntervalPreparation(i),SourceOutcome::MaterializationIntervalPreparation(o))=>i.digest()?==*o,
             (Self::MaterializationReader(i), SourceOutcome::MaterializationReader(o)) => {
                 i.digest()? == *o
             }
@@ -2623,6 +2629,7 @@ impl SourceIntent {
             Self::LanceBlobReader(i) => i.transport_subject(),
             Self::PaimonReader(i) => i.transport_subject(),
             Self::MaterializationReader(i) => i.transport_subject(),
+            Self::MaterializationIntervalPreparation(i)=>i.transport_subject(),
             Self::MaterializationRefresh(i) => (
                 Role::Coordinator,
                 i.request.owner.coordinator_certificate_sha256,
@@ -2766,6 +2773,7 @@ impl SourceAuthorityCommand {
             SourceIntent::LanceBlobReader(i) => Some(i.operation_id()?),
             SourceIntent::PaimonReader(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationReader(i) => Some(i.operation_id()?),
+            SourceIntent::MaterializationIntervalPreparation(i)=>Some(i.operation_id()?),
             SourceIntent::Materialization(i) => Some(i.operation_id()?),
             SourceIntent::Stream(i) => Some(i.operation_id()?),
             SourceIntent::Semantic(i) => Some(i.operation_id()?),
@@ -3009,6 +3017,7 @@ pub enum SourceOutcome {
     LanceBlobReader((Hash,Hash)),
     PaimonReader(([u8; 32], [u8; 32])),
     MaterializationReader([u8; 32]),
+    MaterializationIntervalPreparation([u8;32]),
     EventPublication([u8; 32]),
     EventSlot([u8; 32]),
     LanceOrdinarySlot([u8; 32]),
@@ -3386,6 +3395,7 @@ impl SourceAuthorityReceipt {
                 p.extend(d.0);
                 p.extend(d.1);
             }
+            SourceOutcome::MaterializationIntervalPreparation(d)=>{p.push(96);crate::source::session::require_hash(&d)?;p.extend(d);}
             SourceOutcome::MaterializationReader(d) => {
                 p.push(88);
                 crate::source::session::require_hash(&d)?;
@@ -3723,6 +3733,7 @@ impl SourceAuthorityReceipt {
             94 => SourceOutcome::LanceBlobReader((hash(&mut r)?,hash(&mut r)?)),
             91 => SourceOutcome::PaimonReader((hash(&mut r)?, hash(&mut r)?)),
             88 => SourceOutcome::MaterializationReader(hash(&mut r)?),
+            96=>SourceOutcome::MaterializationIntervalPreparation(hash(&mut r)?),
             38 => SourceOutcome::Materialization(crate::source::materialization::Outcome::read(
                 &mut r,
             )?),

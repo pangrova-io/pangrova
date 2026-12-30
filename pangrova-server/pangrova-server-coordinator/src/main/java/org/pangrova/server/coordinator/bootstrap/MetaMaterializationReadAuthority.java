@@ -39,10 +39,16 @@ final class MetaMaterializationReadAuthority implements MaterializationReadPins.
     private final Instant deadline;
     private final NativeRead nativeRead;
     private final Function<Query, Released> terminalRetirement;
+    private final java.util.Optional<Request> dependency;
 
     MetaMaterializationReadAuthority(DdlOwner owner, String acceptance, long publicationRevision,
             CoordinatorMetaCatalogAuthority.Access access, Instant deadline, NativeRead nativeRead,
             Function<Query, Released> terminalRetirement) {
+        this(owner,acceptance,publicationRevision,access,deadline,nativeRead,terminalRetirement,java.util.Optional.empty());
+    }
+
+    MetaMaterializationReadAuthority(DdlOwner owner,String acceptance,long publicationRevision,CoordinatorMetaCatalogAuthority.Access access,
+            Instant deadline,NativeRead nativeRead,Function<Query,Released> terminalRetirement,java.util.Optional<Request> dependency){
         this.owner = Objects.requireNonNull(owner);
         this.acceptance = Objects.requireNonNull(acceptance);
         this.access = Objects.requireNonNull(access);
@@ -51,6 +57,9 @@ final class MetaMaterializationReadAuthority implements MaterializationReadPins.
         this.deadline = Objects.requireNonNull(deadline);
         this.nativeRead = Objects.requireNonNull(nativeRead);
         this.terminalRetirement = Objects.requireNonNull(terminalRetirement);
+        this.dependency=java.util.Objects.requireNonNull(dependency);
+        dependency.ifPresent(value->{if(value.dependency().isEmpty()||!value.owner().equals(owner)||!value.acceptanceSha256().equals(acceptance)
+                ||!value.scope().equals(scope))throw denied();});
     }
 
     Query originalOwner() {
@@ -95,7 +104,11 @@ final class MetaMaterializationReadAuthority implements MaterializationReadPins.
 
     private Request request(Query query, QualifiedTableName logical) {
         requireOwner(query);
-        return new Request(owner, acceptance, scope, new Name(logical.catalog(), logical.schema(), logical.table()));
+        var name=new Name(logical.catalog(),logical.schema(),logical.table());
+        if(dependency.isPresent()){
+            var exact=dependency.orElseThrow();if(!exact.logical().equals(name))throw denied();return exact;
+        }
+        return new Request(owner, acceptance, scope,name);
     }
 
     private void requireOwner(Query query) {

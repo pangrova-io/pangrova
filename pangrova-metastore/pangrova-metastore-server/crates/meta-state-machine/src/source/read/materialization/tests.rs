@@ -75,6 +75,7 @@ fn directory_observes_one_complete_cut_and_requires_every_generation_index() {
             nano: 0,
         };
         let query = PublicationQuery {
+            interval:None,
             physical:None,retained:None,
             reader: None,
             history: None,

@@ -57,12 +57,15 @@ public final class ReadTaskWindow {
         private static final Source INSERT = new Source(null, "iceberg-insert-output/v1");
 
         private static final String MATERIALIZATION = "materialization-output/v1";
+        private static final ByteString DEPENDENCY = ByteString.copyFromUtf8("materialization-dependency/v2/");
+        private static final ByteString DEPENDENCY_MAGIC = ByteString.copyFromUtf8("MDW1");
 
         private final DataSplit split;
         private final java.util.List<String> roster;
         private final TaskRequest event;
         private final ByteString window;
         private final boolean compaction;
+        private final ByteString dependencyApproval;
 
         /** A distinct external-write group in the table maintenance run. */
         public static Source compaction(CompactionWindow group) {
@@ -75,6 +78,7 @@ public final class ReadTaskWindow {
             this.event = null;
             this.window = group.id();
             this.compaction = true;
+            this.dependencyApproval = ByteString.EMPTY;
         }
 
         /** A write reserves an external effect. An uncertain dispatch must never become a pure retry. */
@@ -115,7 +119,7 @@ public final class ReadTaskWindow {
         }
 
         private Source(ByteString ordinary) {
-            this(null, ordinary);
+            this((DataSplit)null, ordinary);
         }
 
         private Source(DataSplit split, ByteString ordinary) {
@@ -123,6 +127,7 @@ public final class ReadTaskWindow {
             this.roster = java.util.List.of();
             this.event = null;
             this.compaction = false;
+            this.dependencyApproval = ByteString.EMPTY;
             this.window = ordinary;
         }
 
@@ -132,7 +137,7 @@ public final class ReadTaskWindow {
 
         private boolean externalWrite() {
             return window.startsWith(ByteString.copyFromUtf8("lance-ordinary/v1/"))
-                    || remoteShuffle() || compaction || this == INSERT || this == PAIMON_INSERT || event != null
+                    || dependencyMaterialization() || remoteShuffle() || compaction || this == INSERT || this == PAIMON_INSERT || event != null
                     || (window.equals(ByteString.copyFromUtf8(MATERIALIZATION))
                     || window.equals(ByteString.copyFromUtf8("materialization-empty-output/v1")));
         }
@@ -142,6 +147,7 @@ public final class ReadTaskWindow {
             this.roster = java.util.List.of();
             this.event = event;
             this.compaction = false;
+            this.dependencyApproval = ByteString.EMPTY;
             this.window = ByteString.copyFromUtf8(event.getCdcIngest().hasRealtimeOutput()
                     ? "realtime-event/v1/" : "iceberg-cdc/v1/")
                     .concat(sha256(CanonicalTaskAdmissionSeals.create(event).toByteString()));
@@ -152,6 +158,7 @@ public final class ReadTaskWindow {
             this.roster = java.util.List.of();
             this.event = null;
             this.compaction = false;
+            this.dependencyApproval = ByteString.EMPTY;
             this.window = ByteString.copyFromUtf8(id);
         }
 
@@ -171,6 +178,67 @@ public final class ReadTaskWindow {
             org.pangrova.protocol.catalog.MaterializationTaskContract.nativePrefix(task);
             return task.getSplitsCount()==1?managed(task.getSplits(0),MATERIALIZATION)
                     :new Source(MATERIALIZATION,task.getSplitsList());
+        }
+
+        /** The source identity is fixed before signing. The reserved original dependency window
+         * also carries the actual enrolled Coordinator signature, rather than just a generic seal. */
+        public static Source dependencyMaterialization(TaskRequest task, byte[] originalReaderDigest,
+                String reservation, String output, String authorization, long pin, long cut) {
+            org.pangrova.protocol.catalog.MaterializationTaskContract.dependencyPrefix(task);
+            require(originalReaderDigest.length == 32 && cut > 0 && pin > cut, "Invalid original dependency reader");
+            var writerBinding = sha256(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
+                out.writeBytes("PANGROVA-META-DEPENDENCY-WRITER-BINDING-V17\0");
+                out.write(SourceCatalogIntentCodec.digestBytes(reservation));
+                out.write(SourceCatalogIntentCodec.digestBytes(output));
+                out.write(SourceCatalogIntentCodec.digestBytes(authorization));
+                out.writeLong(pin); out.writeLong(cut);
+            })));
+            return new Source(task.getSplitsList(), DEPENDENCY.concat(ByteString.copyFrom(originalReaderDigest))
+                    .concat(writerBinding), ByteString.EMPTY);
+        }
+
+        private Source(java.util.List<DataSplit> physical, ByteString identity, ByteString approval) {
+            require(!physical.isEmpty(), "Missing dependency physical roster");
+            this.split = physical.get(0);
+            this.roster = physical.stream().map(DataSplit::getSplitId).toList();
+            this.event = null;
+            this.compaction = false;
+            this.window = identity;
+            this.dependencyApproval = approval;
+        }
+
+        private Source(Source original, ByteString approval) {
+            this.split = original.split;
+            this.roster = original.roster;
+            this.event = null;
+            this.compaction = false;
+            this.window = original.window.concat(sha256(approval));
+            this.dependencyApproval = approval;
+        }
+
+        public boolean dependencyMaterialization() {
+            return window.startsWith(DEPENDENCY);
+        }
+
+        /** The signed exact approval must exist before an external write can reserve its roster. */
+        public Source bindDependencyApproval(ByteString approval) {
+            require(dependencyMaterialization() && dependencyApproval.isEmpty()
+                    && window.size() == DEPENDENCY.size() + 64
+                    && approval.size() >= 4 && approval.size() <= 3072
+                    && approval.startsWith(ByteString.copyFrom(new byte[]{(byte) 0xff, 'M', 'D', 'W'})),
+                    "Missing genuine dependency task approval");
+            return new Source(this, approval);
+        }
+
+        /** Bounded immutable provider object: seal digest followed by the full signed original.
+         * The same bytes are independently reconstructed from the verified signature in Meta. */
+        public ByteString rosterBody(TaskAdmissionSealRequest seal) {
+            if (!dependencyMaterialization()) return seal.toByteString();
+            require(!dependencyApproval.isEmpty() && window.size() == DEPENDENCY.size() + 96,
+                    "Unbound dependency signature");
+            var size = java.nio.ByteBuffer.allocate(2).putShort((short) dependencyApproval.size()).array();
+            return DEPENDENCY_MAGIC.concat(sha256(seal.toByteString())).concat(ByteString.copyFrom(size))
+                    .concat(dependencyApproval);
         }
 
         public static Source emptyMaterialization() {
@@ -198,6 +266,7 @@ public final class ReadTaskWindow {
             this.roster = physical.stream().map(DataSplit::getSplitId).toList();
             this.event = null;
             this.compaction = false;
+            this.dependencyApproval = ByteString.EMPTY;
             this.window = ByteString.copyFromUtf8(purpose);
         }
 
@@ -299,7 +368,7 @@ public final class ReadTaskWindow {
                 && owner.getOwnerIncarnation().equals(process.getIdentity().getIncarnation())
                 && !expiry.isAfter(Instant.ofEpochMilli(seal.getDeadlineEpochMs())),
                 "Foreign task window");
-        require(cohort != null || source.compaction || originalRoster.equals(seal.toByteString()), "Foreign task roster");
+        require(cohort != null || source.compaction || originalRoster.equals(source.rosterBody(seal)), "Foreign task roster");
         var roster = sha256(originalRoster);
         require(revision.sizeBytes() == originalRoster.size()
                 && HexFormat.of().formatHex(roster.toByteArray()).equals(verifiedSha256),
@@ -382,6 +451,7 @@ public final class ReadTaskWindow {
                 .setDrainState(TaskWindowDrainState.TASK_WINDOW_DRAIN_STATE_DRAINED)
                 .setWinningAttemptNumber(1).setCanonicalOutputManifestRef(reference(exact))
                 .addCoverage(TaskWindowInterval.newBuilder().setStart(ordinal).setEnd(ordinal));
+        if (source.dependencyMaterialization()) completion.setOriginalMaterializationReport(actual.toByteString());
         var draft = request(operation, deadline).setComplete(completion);
         var digest = TaskWindowCompletion.reportDigest(draft.build(), task);
         return prepare.apply(draft.setComplete(completion.setReportSha256(digest)).build());
@@ -410,6 +480,9 @@ public final class ReadTaskWindow {
     private TaskReport requireFinished(TaskAdmissionSealRequest seal, TaskReport report) {
         var actual = requireDrained(seal, report);
         require(actual.getState() == TaskState.TASK_STATE_FINISHED, "Expected a finished task");
+        if (source.dependencyMaterialization())
+            require(actual.getSerializedSize() <= TaskWindowCompletion.MAX_DEPENDENCY_REPORT_BYTES,
+                    "Original dependency completion exceeds bounded proof");
         if (source.event != null) return actual;
         require(actual.getReportOrigin() == TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE
                 && actual.getExecutionDrainState() == ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED,

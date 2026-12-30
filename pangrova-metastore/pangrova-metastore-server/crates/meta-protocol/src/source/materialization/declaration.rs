@@ -84,6 +84,7 @@ pub struct Request {
 }
 impl Parameters for Request {
     const TARGET_LAG: bool = true;
+    const DROP_CASCADE: bool = true;
     const PURPOSE: u16 = 256;
     const PATH: &'static str = "materializations";
     const OP: &'static [u8] = b"PANGROVA-META-MATERIALIZATION-OP-V17\0";

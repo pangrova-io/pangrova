@@ -159,6 +159,7 @@ pub(super) fn live_complete_action(
         coverage: bits,
         output_manifest: output.clone(),
         report_sha256: [0x55; 32],
+        native_fragment_sha256: None,
     };
     let report = completion_report_digest(
         identity,
@@ -182,6 +183,7 @@ pub(super) fn live_complete_action(
         winning_attempt_number: winning,
         output_manifest: output,
         report_sha256: report,
+        original_materialization_report: None,
     }
 }
 
@@ -263,6 +265,7 @@ fn live_window_action(action: &TaskWindowAction) -> wire::task_window_mutation_r
             winning_attempt_number,
             output_manifest,
             report_sha256,
+            original_materialization_report,
         } => A::Complete(wire::TaskWindowCompleteAction {
             owner_fence: Some(wire_window_owner_fence(owner_fence)),
             slot_index: Some(*slot_index),
@@ -281,6 +284,7 @@ fn live_window_action(action: &TaskWindowAction) -> wire::task_window_mutation_r
                 .map(|manifest| manifest_ref_canonical_bytes(manifest).unwrap())
                 .unwrap_or_default(),
             report_sha256: report_sha256.to_vec(),
+            original_materialization_report: original_materialization_report.clone().unwrap_or_default(),
         }),
         TaskWindowAction::Cancel {
             owner_fence,

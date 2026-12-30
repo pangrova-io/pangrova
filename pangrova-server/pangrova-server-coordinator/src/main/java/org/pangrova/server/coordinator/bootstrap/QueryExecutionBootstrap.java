@@ -146,16 +146,40 @@ final class QueryExecutionBootstrap {
         metaCatalogProjection = Objects.requireNonNull(projection, "projection");
         metaCatalogAuthority = Objects.requireNonNull(authority, "authority");
     }
-    private Optional<MetaIcebergNativeMembership> clusteringProofReader = Optional.empty();
-    void configureClusteringProofReader(Optional<MetaIcebergNativeMembership> reader) {
-        if (metadataFactory != null || clusteringProofReader.isPresent()) {
-            throw new IllegalStateException("Original clustering proof reader must be selected before task registration");
+    private Optional<MetaIcebergNativeMembership> nativeProofReader = Optional.empty();
+    void configureNativeProofReader(Optional<MetaIcebergNativeMembership> reader) {
+        if (metadataFactory != null || nativeProofReader.isPresent()) {
+            throw new IllegalStateException("Original native proof reader must be selected before task registration");
         }
-        clusteringProofReader = Objects.requireNonNull(reader);
+        nativeProofReader = Objects.requireNonNull(reader);
     }
     private WorkerManager workerManager;
     private MetaExternalRegistrationTask.Deployment externalRegistrations;
     private MetaPaimonPrivateCreation paimonPrivateCreation;
+    private java.util.function.BiFunction<StatementExecutionContext,
+            org.pangrova.metastore.client.MaterializationReaderClient.Request,
+            org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection> materializationDependencyReader;
+
+    private java.util.function.BiConsumer<StatementExecutionContext, MetaMaterializationIntervalRead.Admitted> materializationIntervalRegistrar;
+
+    void configureMaterializationIntervalRegistrar(
+            java.util.function.BiConsumer<StatementExecutionContext, MetaMaterializationIntervalRead.Admitted> registrar) {
+        if (metadataFactory != null || materializationIntervalRegistrar != null) {
+            throw new IllegalStateException("Materialization interval registrar must be bound before SQL task registration");
+        }
+        materializationIntervalRegistrar = Objects.requireNonNull(registrar);
+    }
+
+    void configureMaterializationDependencyReader(java.util.function.BiFunction<StatementExecutionContext,
+            org.pangrova.metastore.client.MaterializationReaderClient.Request,
+            org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection> reader) {
+        if (metadataFactory != null || materializationDependencyReader != null) {
+            throw new IllegalStateException("Materialization dependency reader must be bound before SQL task registration");
+        }
+        materializationDependencyReader = Objects.requireNonNull(reader);
+    }
+
+
     void configurePaimonPrivateCreation(MetaPaimonPrivateCreation creation) {
         if (metadataFactory != null || paimonPrivateCreation != null) {
             throw new IllegalStateException("Private Paimon creation must be bound before SQL task registration");
@@ -550,7 +574,7 @@ final class QueryExecutionBootstrap {
                 tasks, controlledMaintenance);
         if (metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority) {
             tasks.put(org.pangrova.parser.api.ast.statement.ShowClusteringStatusStatement.class,
-                    new MetaClusteringStatusTask(authority, metaCatalogProjection, metaSecrets, clusteringProofReader));
+                    new MetaClusteringStatusTask(authority, metaCatalogProjection, metaSecrets, nativeProofReader));
         }
         // CALL procedure
         tasks.put(org.pangrova.parser.api.ast.statement.maintenance.CallStatement.class,
@@ -727,7 +751,11 @@ final class QueryExecutionBootstrap {
 
     private Optional<MetaMaterializations> metaMaterializations() {
         if (!(metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority)) return Optional.empty();
-        return Optional.of(new MetaMaterializations(authority, metaCatalogProjection, metaSecrets, sourceObjects));
+        if (materializationDependencyReader == null || materializationIntervalRegistrar == null) {
+            return Optional.of(new MetaMaterializations(authority, metaCatalogProjection, metaSecrets, sourceObjects));
+        }
+        return Optional.of(new MetaMaterializations(authority, metaCatalogProjection, metaSecrets, sourceObjects,
+                materializationDependencyReader, nativeProofReader, materializationIntervalRegistrar));
     }
 
     private void registerMetaGovernanceTasks() {

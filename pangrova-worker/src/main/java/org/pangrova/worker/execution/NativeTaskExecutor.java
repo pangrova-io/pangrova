@@ -386,7 +386,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             throw new SecurityException("Private materialization split lacks its original independent reader approval");
         }
         if (approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)
-                || approval.startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER)) {
+                || org.pangrova.protocol.catalog.MaterializationTaskContract.isNativeApproval(approval)) {
             var verifier = materializationReadAdmission;
             if (verifier == null) throw new SecurityException("Missing original Native materialization reader");
             verifier.accept(admission.submission());

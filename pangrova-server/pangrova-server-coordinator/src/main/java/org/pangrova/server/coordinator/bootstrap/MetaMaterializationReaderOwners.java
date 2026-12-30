@@ -17,7 +17,9 @@ import java.util.function.Supplier;
 
 /** Host-local lookup of the exact issued query's pins. The authoritative holds live only in MetaServer. */
 final class MetaMaterializationReaderOwners {
-    private record Entry(ConnectorQueryAuthority lifetime, MaterializationReadPins pins) { }
+    private record Entry(ConnectorQueryAuthority lifetime,MaterializationReadPins pins,
+            Optional<org.pangrova.metastore.client.MaterializationReaderClient.Request> dependency,
+            Optional<MetaMaterializationIntervalRead.Admitted> interval) { }
     private final ConcurrentHashMap<String, Entry> readers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ConcurrentHashMap<
             org.pangrova.connector.api.metadata.table.QualifiedTableName, MetaIcebergEmptyRead>> emptyReaders =
@@ -63,9 +65,67 @@ final class MetaMaterializationReaderOwners {
                     access.deadline(), new MetaMaterializationNativeRead(projection, secrets, access),
                     selected -> journal.get().materializationReaderRetirement(selected));
             var pins = new MaterializationReadPins(lifetime, owner.originalOwner(), owner, Clock.systemUTC());
-            return new Entry(lifetime, pins);
+            return new Entry(lifetime,pins,Optional.empty(),Optional.empty());
         });
         return Optional.of(entry.pins());
+    }
+
+    /** Bind the exact upstream pin to this already accepted private writer; the
+     * actual compiler reuses the same host-local entry but may not mint a new pin. */
+    org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection dependency(
+            org.pangrova.query.dispatch.StatementExecutionContext context,
+            org.pangrova.metastore.client.MaterializationReaderClient.Request request){
+        if(request.dependency().isEmpty())throw denied();
+        var session=context.session();var state=context.stateMachine();
+        var lifetime=session.queryAuthority().orElseThrow(MetaMaterializationReaderOwners::denied);
+        if(state==null||states.apply(context.queryId())!=state||state.connectorAuthority()!=lifetime||lifetime.isClosed()
+                ||!state.hasJournalOwnership()||!state.isOwnedBy(session.userIdentity().principal())||state.isTerminal()
+                ||!context.queryId().equals(request.owner().anchor().executionId())
+                ||!session.tenantId().equals(request.scope().tenant())||!session.userIdentity().principal().equals(request.scope().principal())
+                ||session.publicationRevision().isEmpty()||session.publicationRevision().getAsLong()!=request.scope().minimumPublicationRevision())throw denied();
+        var entry=readers.compute(lifetime.queryId(),(execution,existing)->{
+            if(existing!=null){if(existing.lifetime()!=lifetime||!existing.dependency().equals(Optional.of(request)))throw denied();return existing;}
+            var access=authority.read(session.tenantId(),session.userIdentity().principal());access.requireLive();
+            var event=state.journalEvent(QueryState.QUEUED,()->{throw denied();});
+            var acceptance=state.journalAcceptanceSha256(event);
+            var actual=MetaQueryOwner.from(access.runtime()).requireOwner(state.journalGrant(),execution,access.deadline());
+            if(!actual.equals(request.owner())||!acceptance.equals(request.acceptanceSha256())||access.revision()!=request.scope().authorizationRevision())throw denied();
+            var owner=new MetaMaterializationReadAuthority(actual,acceptance,request.scope().minimumPublicationRevision(),access,
+                    access.deadline(),new MetaMaterializationNativeRead(projection,secrets,access),
+                    selected->journal.get().materializationReaderRetirement(selected),Optional.of(request));
+            return new Entry(lifetime,new MaterializationReadPins(lifetime,owner.originalOwner(),owner,Clock.systemUTC()),Optional.of(request),Optional.empty());
+        });
+        var source=request.logical();var logical=new org.pangrova.connector.api.metadata.table.QualifiedTableName(source.catalog(),source.schema(),source.table());
+        var physical=entry.pins().resolve(logical).orElseThrow(MetaMaterializationReaderOwners::denied);
+        return entry.pins().selectPhysical(physical,OptionalLong.empty());
+    }
+
+    /** Install only the previously committed and independently verified interval of this original DDL owner. */
+    void registerInterval(org.pangrova.query.dispatch.StatementExecutionContext context,
+            MetaMaterializationIntervalRead.Admitted admitted){
+        var request=admitted.original().request();var state=context.stateMachine();var session=context.session();
+        var lifetime=session.queryAuthority().orElseThrow(MetaMaterializationReaderOwners::denied);
+        if(state==null||states.apply(context.queryId())!=state||state.connectorAuthority()!=lifetime||lifetime.isClosed()
+                ||!state.hasJournalOwnership()||!state.hasJournalPublisher()||state.isTerminal()||!state.isOwnedBy(session.userIdentity().principal())
+                ||!context.queryId().equals(request.owner().anchor().executionId())||!session.tenantId().equals(request.scope().tenant())
+                ||!session.userIdentity().principal().equals(request.scope().principal())||session.publicationRevision().isEmpty()
+                ||session.publicationRevision().getAsLong()!=request.scope().minimumPublicationRevision())throw denied();
+        admitted.requireCurrent().run();
+        readers.compute(lifetime.queryId(),(execution,existing)->{
+            if(existing!=null){
+                if(existing.lifetime()!=lifetime||existing.dependency().isPresent()||existing.interval().orElse(null)!=admitted)throw denied();
+                return existing;
+            }
+            var access=authority.read(session.tenantId(),session.userIdentity().principal());access.requireLive();
+            var event=state.journalEvent(QueryState.QUEUED,()->{throw denied();});
+            var acceptance=state.journalAcceptanceSha256(event);
+            var actual=MetaQueryOwner.from(access.runtime()).requireOwner(state.journalGrant(),execution,access.deadline());
+            if(!actual.equals(request.owner())||!acceptance.equals(request.acceptance())||access.revision()!=request.scope().authorizationRevision())throw denied();
+            var original=new MetaMaterializationIntervalPlanning(admitted,selected->journal.get().materializationReaderRetirement(selected));
+            return new Entry(lifetime,new MaterializationReadPins(lifetime,original.originalOwner(),original,Clock.systemUTC()),
+                    Optional.empty(),Optional.of(admitted));
+        });
+        admitted.requireCurrent().run();
     }
 
     /** The native DML compiler can reuse only its own actual accepted private
@@ -107,7 +167,7 @@ final class MetaMaterializationReaderOwners {
 
     MaterializationReadPins.Pin pin(ConnectorQueryAuthority lifetime, SelectedTableRead selected) {
         var entry = readers.get(lifetime.queryId());
-        if (entry == null || entry.lifetime() != lifetime || lifetime.isClosed()) throw denied();
+        if (entry == null || entry.lifetime() != lifetime || lifetime.isClosed() || entry.interval().isPresent()) throw denied();
         return entry.pins().pinForTask(selected);
     }
 

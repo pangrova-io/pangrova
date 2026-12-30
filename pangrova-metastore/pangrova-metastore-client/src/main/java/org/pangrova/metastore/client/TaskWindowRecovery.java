@@ -86,7 +86,7 @@ public final class TaskWindowRecovery {
     public ReadTaskWindow readOutput(ReadTaskWindow.Source source,
             org.pangrova.protocol.v2.TaskAdmissionSealRequest seal,
             org.pangrova.common.file.ExactObjectRevision revision, String verifiedSha256, Instant expiry) {
-        return new ReadTaskWindow(source, route, owner, seal, seal.toByteString(), revision,
+        return new ReadTaskWindow(source, route, owner, seal, source.rosterBody(seal), revision,
                 verifiedSha256, expiry, this::operation);
     }
 

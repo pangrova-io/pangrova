@@ -127,6 +127,16 @@ public final class WorkerComponentRefs {
         }
     }
 
+    private java.util.Optional<org.pangrova.worker.task.admission.MaterializationEmptyVerifier> materializationEmptyVerifier =
+            java.util.Optional.empty();
+    public synchronized void installMaterializationEmptyVerifier(org.pangrova.worker.task.admission.MaterializationEmptyVerifier verifier){
+        if(materializationEmptyVerifier.isPresent())throw new IllegalStateException("Original empty verification already installed");
+        materializationEmptyVerifier=java.util.Optional.of(java.util.Objects.requireNonNull(verifier));
+    }
+    public synchronized java.util.Optional<org.pangrova.worker.task.admission.MaterializationEmptyVerifier> materializationEmptyVerifier(){
+        return materializationEmptyVerifier;
+    }
+
     private java.util.Optional<MaterializationReadRole> materializationReadRole = java.util.Optional.empty();
 
     public synchronized void installMaterializationReadRole(MaterializationReadRole role) {

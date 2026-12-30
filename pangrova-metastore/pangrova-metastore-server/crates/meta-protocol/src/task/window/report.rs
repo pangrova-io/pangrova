@@ -57,6 +57,7 @@ pub struct TaskWindowAttemptTerminal {
     pub coverage: TaskWindowCoverage,
     pub output_manifest: Option<ImmutableObjectRef>,
     pub report_sha256: [u8; 32],
+    pub native_fragment_sha256: Option<[u8;32]>,
 }
 impl TaskWindowAttemptTerminal {
     pub fn validate(&self) -> Result<(), CodecError> {
@@ -73,6 +74,13 @@ impl TaskWindowAttemptTerminal {
         }
         if self.coverage.bits != 0 && self.outcome != TaskWindowOutcome::Finished {
             return Err(CodecError::Inconsistent);
+        }
+        if let Some(fragment)=self.native_fragment_sha256 {
+            require_digest(&fragment)?;
+            if self.outcome!=TaskWindowOutcome::Finished || self.drain_state!=TaskWindowDrainState::Drained
+                || self.winning_attempt_number!=Some(1) || self.coverage.bits!=1 {
+                return Err(CodecError::Inconsistent)
+            }
         }
         match self.outcome {
             TaskWindowOutcome::Finished => {
@@ -110,7 +118,14 @@ impl TaskWindowAttemptTerminal {
         self.validate()?;
         self.append_body(p)?;
         p.extend(self.report_sha256);
+        self.append_native_fragment(p);
         Ok(())
+    }
+    fn append_native_fragment(&self,p:&mut Vec<u8>){
+        if let Some(fragment)=self.native_fragment_sha256{
+            p.push(0x7d);
+            p.extend(fragment);
+        }
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let value = Self {
@@ -124,6 +139,9 @@ impl TaskWindowAttemptTerminal {
             coverage: TaskWindowCoverage { bits: r.u64()? },
             output_manifest: read_manifest_optional(r)?,
             report_sha256: read_digest(r)?,
+            native_fragment_sha256: if r.rest.first()==Some(&0x7d) {
+                r.u8()?;Some(read_digest(r)?)
+            } else {None},
         };
         value.validate()?;
         Ok(value)
@@ -158,5 +176,6 @@ pub fn completion_report_digest(
     p.extend(request_checksum);
     framed(&mut p, task_id.as_bytes())?;
     terminal.append_body(&mut p)?;
+    terminal.append_native_fragment(&mut p);
     Ok(sha256(&p))
 }

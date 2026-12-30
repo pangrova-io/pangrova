@@ -29,6 +29,7 @@ impl SignedReadTaskApproval {
     const MATERIALIZATION: &[u8] = b"\xffMAT";
     const MATERIALIZATION_EMPTY: &[u8] = b"\xffMAE";
     const MATERIALIZATION_NATIVE:&[u8]=b"\xffMNF";
+    const MATERIALIZATION_DEPENDENCY:&[u8]=b"\xffMDW";
 
     const MATERIALIZATION_READER: &[u8] = b"\xffMRD";
 
@@ -59,7 +60,7 @@ impl SignedReadTaskApproval {
 
     pub fn is_materialization(&self) -> bool {
         self.raw.starts_with(Self::MATERIALIZATION)||self.raw.starts_with(Self::MATERIALIZATION_EMPTY)
-            || self.raw.starts_with(Self::MATERIALIZATION_NATIVE)
+            || self.raw.starts_with(Self::MATERIALIZATION_NATIVE)||self.raw.starts_with(Self::MATERIALIZATION_DEPENDENCY)
     }
 
     const INSERT: &[u8] = b"\xffIWR";
@@ -128,7 +129,8 @@ impl SignedReadTaskApproval {
         let mut projected=None;
         let mut materialization = None;
         let mut materialization_empty = None;
-        let materialization_native=self.raw.starts_with(Self::MATERIALIZATION_NATIVE);
+        let materialization_dependency=self.raw.starts_with(Self::MATERIALIZATION_DEPENDENCY);
+        let materialization_native=self.raw.starts_with(Self::MATERIALIZATION_NATIVE)||materialization_dependency;
         let mut materialization_reader = None;
         let mut insert = None;
         let mut indexed = None;
@@ -264,19 +266,28 @@ impl SignedReadTaskApproval {
                 catalog,catalog_incarnation,schema,table,
                 output:meta_protocol::source::materialization::TaskSelection {
                     table_uuid:input.split_off(..16)?.try_into().ok()?, reservation:digest(&mut input)?,
-                    output:digest(&mut input)?,authorization:digest(&mut input)?,
+                    output:digest(&mut input)?,authorization:digest(&mut input)?,dependency:None,
                 },
             }));
             (None,None)
         } else if self.is_materialization() {
-            input=input.strip_prefix(if materialization_native{Self::MATERIALIZATION_NATIVE}else{Self::MATERIALIZATION})?;
-            let source = iceberg_selection(&mut input, false)?;
-            materialization = Some(meta_protocol::source::materialization::TaskSelection {
-                table_uuid: input.split_off(..16)?.try_into().ok()?,
-                reservation: digest(&mut input)?,
-                output: digest(&mut input)?,
-                authorization: digest(&mut input)?,
-            });
+            input=input.strip_prefix(if materialization_dependency{Self::MATERIALIZATION_DEPENDENCY}else if materialization_native{Self::MATERIALIZATION_NATIVE}else{Self::MATERIALIZATION})?;
+            let source=iceberg_selection(&mut input,false)?;
+            let table_uuid=input.split_off(..16)?.try_into().ok()?;
+            let reservation=digest(&mut input)?;let output=digest(&mut input)?;let authorization=digest(&mut input)?;
+            let dependency=if materialization_dependency{
+                let reader_intent_sha256=digest(&mut input)?;
+                let pin_revision=number(&mut input)?;
+                let publication_revision=number(&mut input)?;
+                let fields_sha256=digest(&mut input)?;
+                Some(meta_protocol::source::materialization::DependencyTaskSelection{
+                    reader_intent_sha256,pin_revision,publication_revision,fields_sha256,
+                    signed_approval_sha256:Sha256::digest(&self.raw).into(),
+                    signed_roster_sha256:Sha256::digest(meta_protocol::source::materialization::dependency_task_roster(intent.seal_sha256,&self.raw).ok()?).into(),
+                    writer_binding_sha256:meta_protocol::source::materialization::dependency_writer_binding(reservation,output,authorization,pin_revision,publication_revision).ok()?,
+                })
+            }else{None};
+            materialization=Some(meta_protocol::source::materialization::TaskSelection{table_uuid,reservation,output,authorization,dependency});
             (Some(Box::new(source)), None)
         } else if self.is_insert() {
             input = input.strip_prefix(Self::INSERT)?;

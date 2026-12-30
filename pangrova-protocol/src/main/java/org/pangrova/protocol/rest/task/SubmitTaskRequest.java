@@ -123,8 +123,10 @@ public final class SubmitTaskRequest {
         approval = exclusive(approval,envelope.getMaterializationApproval(),
                 envelope.getMaterializationApproval().startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)
                         ? org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER
-                        : envelope.getMaterializationApproval().startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER)
-                                ? org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER : MATERIALIZATION_PREFIX);
+                        : envelope.getMaterializationApproval().startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.DEPENDENCY_MARKER)
+                                ? org.pangrova.protocol.catalog.MaterializationTaskContract.DEPENDENCY_MARKER
+                                : envelope.getMaterializationApproval().startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER)
+                                  ? org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER : MATERIALIZATION_PREFIX);
         approval = exclusive(approval, envelope.getMaterializationReaderApproval(), MATERIALIZATION_READER_PREFIX);
         approval = exclusive(approval, envelope.getIcebergWriteApproval(), ICEBERG_WRITE_PREFIX);
         approval = exclusive(approval, envelope.getRemoteShuffleApproval(), REMOTE_SHUFFLE_PREFIX);

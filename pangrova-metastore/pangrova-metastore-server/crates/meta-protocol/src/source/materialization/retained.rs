@@ -134,6 +134,41 @@ impl OriginalSourceProof {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetainedLogicalSource {
+    pub original: LogicalDependency,
+    pub generation: [u8; 16],
+    pub generation_revision: u64,
+}
+impl RetainedLogicalSource {
+    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+        self.original.name.append(p)?;
+        identifier(&self.original.catalog_incarnation)?;
+        framed(p, self.original.catalog_incarnation.as_bytes())?;
+        if self.original.incarnation == [0; 16]
+            || self.generation == [0; 16]
+            || self.generation_revision == 0
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        p.extend(self.original.incarnation);
+        p.extend(self.generation);
+        p.extend(self.generation_revision.to_be_bytes());
+        Ok(())
+    }
+    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            original: LogicalDependency {
+                name: TableIdentity::read(r)?,
+                catalog_incarnation: string(r)?,
+                incarnation: id(r)?,
+            },
+            generation: id(r)?,
+            generation_revision: r.u64()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RetainedSourceUse {
     pub owner: DdlExecutionOwner,
     pub acceptance: Hash,
@@ -142,6 +177,7 @@ pub struct RetainedSourceUse {
     pub definition_revision: u64,
     pub role: RetainedRole,
     pub source: ManagedTableTarget,
+    pub logical: Option<RetainedLogicalSource>,
     pub catalog_revision: u64,
     pub root: String,
     pub metadata_uri: String,
@@ -154,12 +190,35 @@ pub struct RetainedSourceUse {
     pub released: Option<ScheduleTerminal>,
 }
 impl RetainedSourceUse {
-    pub fn metadata_reference(&self) -> Result<Vec<u8>,CodecError> {
-        let mut bytes=Vec::new();self.metadata.append(&mut bytes,MAX_NATIVE_METADATA_BYTES)?;Ok(bytes)
+    pub fn matches_refresh(&self, refresh: &Refresh) -> bool {
+        let [source] = refresh.request.identity.sources.as_slice() else {
+            return false;
+        };
+        match (&self.logical, source) {
+            (None, MaterializationSource::Iceberg(original)) => {
+                self.source == *original && refresh.source_heads.as_slice() == [self.head_revision]
+            }
+            (Some(logical), MaterializationSource::Logical(original)) => {
+                logical.original == *original
+                    && refresh.source_heads.as_slice() == [logical.generation_revision]
+            }
+            _ => false,
+        }
     }
-    pub fn proof_digest(&self)->Hash {
-        match &self.proof {OriginalSourceProof::Native{membership_sha256,..}=>*membership_sha256,
-            OriginalSourceProof::Signed{roster_sha256,..}=>*roster_sha256,OriginalSourceProof::Empty{declaration_sha256}=>*declaration_sha256}
+    pub fn metadata_reference(&self) -> Result<Vec<u8>, CodecError> {
+        let mut bytes = Vec::new();
+        self.metadata
+            .append(&mut bytes, MAX_NATIVE_METADATA_BYTES)?;
+        Ok(bytes)
+    }
+    pub fn proof_digest(&self) -> Hash {
+        match &self.proof {
+            OriginalSourceProof::Native {
+                membership_sha256, ..
+            } => *membership_sha256,
+            OriginalSourceProof::Signed { roster_sha256, .. } => *roster_sha256,
+            OriginalSourceProof::Empty { declaration_sha256 } => *declaration_sha256,
+        }
     }
     pub fn attempt(&self) -> [u8; 16] {
         refresh::execution_generation(&self.owner.execution_id)
@@ -264,6 +323,21 @@ impl RetainedSourceUse {
             return Err(CodecError::Inconsistent);
         }
         self.held_at.append_payload(p);
+        if let Some(logical) = &self.logical {
+            if self.role != RetainedRole::Target
+                || logical.original.name.tenant != self.source.tenant
+                || logical.original.name.catalog != self.source.catalog
+                || logical.original.catalog_incarnation != self.source.catalog_incarnation
+                || logical.generation_revision >= self.held_at.index
+                || self.source.schema != CANDIDATE_SCHEMA
+                || !self.source.table.starts_with(CANDIDATE_PREFIX)
+                || self.snapshot.is_none()
+            {
+                return Err(CodecError::Inconsistent);
+            }
+            p.push(0x76);
+            logical.append(p)?;
+        }
         Ok(())
     }
     pub fn original_digest(&self) -> Result<Hash, CodecError> {
@@ -316,6 +390,12 @@ impl RetainedSourceUse {
         let head_sha256 = hash(r)?;
         let proof = OriginalSourceProof::read(r)?;
         let held_at = PersistedLogId::read_payload(r)?;
+        let logical = if r.rest.first() == Some(&0x76) {
+            r.u8()?;
+            Some(RetainedLogicalSource::read(r)?)
+        } else {
+            None
+        };
         let released = match r.u8()? {
             0 => None,
             1 => Some(ScheduleTerminal::read(r)?),
@@ -329,6 +409,7 @@ impl RetainedSourceUse {
             definition_revision,
             role,
             source,
+            logical,
             catalog_revision,
             root,
             metadata_uri,
@@ -476,6 +557,7 @@ mod tests {
                 table: "items".into(),
                 table_uuid: [5; 16],
             },
+            logical: None,
             catalog_revision: 2,
             root: "s3://bucket/root/items".into(),
             metadata_uri: "s3://bucket/root/items/metadata/v1.json".into(),

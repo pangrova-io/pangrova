@@ -226,6 +226,7 @@ mod tests {
         metadata.object_key = "warehouse/gen/metadata/initial.json".into();
         let mut refresh = Refresh {
             bootstrap_create_sha256: None,
+            interval:None,dependency:None,
             request: Request {
                 owner: published::DdlExecutionOwner {
                     execution_id: "refresh".into(),
@@ -246,7 +247,7 @@ mod tests {
                     catalog_revision: 2,
                     incarnation: [1; 16],
                     dynamic_table: true,
-                    sources: original.sources,
+                    sources: original.sources.into_iter().map(Into::into).collect(),
                 },
             },
             prepared: Box::new(ManagedIcebergTable {

@@ -55,6 +55,7 @@ pub enum TaskWindowAction {
         winning_attempt_number: Option<u32>,
         output_manifest: Option<ImmutableObjectRef>,
         report_sha256: [u8; 32],
+        original_materialization_report: Option<Vec<u8>>,
     },
     Cancel {
         owner_fence: TaskWindowOwnerFence,
@@ -89,6 +90,7 @@ impl TaskWindowAction {
                 worker: Some(_), ..
             } => 8,
             Self::Dispatch { .. } => 3,
+            Self::Complete { original_materialization_report: Some(_), .. } => 9,
             Self::Complete { .. } => 4,
             Self::Cancel { .. } => 5,
             Self::Replace { .. } => 6,
@@ -212,8 +214,21 @@ impl TaskWindowAction {
                 winning_attempt_number,
                 output_manifest,
                 report_sha256,
+                original_materialization_report,
+                drain_state,
                 ..
             } => {
+                let dependency=crate::source::materialization::dependency_window_digests(&identity.window_id)?;
+                match (dependency, original_materialization_report) {
+                    (Some(_),Some(report)) if *outcome==TaskWindowOutcome::Finished
+                        && *drain_state==TaskWindowDrainState::Drained
+                        && *slot_index==0 && *attempt_number==1 && *winning_attempt_number==Some(1)=>{
+                        crate::source::materialization::dependency_report(report,
+                            output_manifest.as_ref().ok_or(CodecError::Inconsistent)?)?;
+                    }
+                    (None,None)=>(),
+                    _=>return Err(CodecError::Inconsistent),
+                }
                 if *slot_index >= MAX_TASK_WINDOW_SLOTS || *attempt_number == 0 {
                     return Err(CodecError::Bounds);
                 }

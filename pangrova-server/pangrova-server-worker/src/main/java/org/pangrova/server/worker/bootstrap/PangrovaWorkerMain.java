@@ -326,6 +326,9 @@ public final class PangrovaWorkerMain {
 
     /** Dedicated original read-only Native proof namespace; no catalog or write-provider fallback. */
     private static void installMaterializationReader(PangrovaConfiguration configuration, WorkerBootstrap bootstrap) {
+        if (bootstrap.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
+            bootstrap.installMaterializationEmptyVerifier(new WorkerMaterializationEmptyVerifier(catalogs));
+        }
         if (configuration.toMap().keySet().stream().noneMatch(key -> key.startsWith("meta.native-proof-reader.storage."))) {
             return;
         }

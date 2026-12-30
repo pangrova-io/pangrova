@@ -284,7 +284,7 @@ pub(in crate::source) fn authorize(
     };
     let required = match &intent.action {
         Action::Define(..) => "CREATE_TABLE",
-        Action::Drop => "DROP",
+        Action::Drop | Action::DropCascade => "DROP",
         Action::Suspend | Action::Resume | Action::SetTargetLag(_) => "ALTER",
     };
     Ok(visible(selected, &r.identity, &acl, required)?.then_some(auth))
@@ -300,7 +300,7 @@ fn accepts(current: Option<&Declaration>, intent: &Intent) -> bool {
     let r = &intent.request;
     match (&intent.action, current) {
         (Action::Define(..), None) => r.epoch == 0,
-        (Action::Drop | Action::Suspend | Action::Resume | Action::SetTargetLag(_), Some(row)) => {
+        (Action::Drop | Action::DropCascade | Action::Suspend | Action::Resume | Action::SetTargetLag(_), Some(row)) => {
             row.identity == r.identity && row.epoch.checked_add(1) == Some(r.epoch)
         }
         _ => false,
@@ -479,19 +479,44 @@ impl Transition<'_> {
                     }
                 }
             }
-            Action::Drop => {
-                let mut old = current.ok_or_else(conflict)?;
-                changes.extend(super::dependency::drop_links(selected,&old.identity)?);
-                revoke_bootstrap(selected, &old, &mut changes)?;
-                defer_generation(selected, &old, None, now, revision, &mut changes)?;
-                if let Some(schedule) = schedule(selected, &old)? {
-                    changes.push(write(Cell::Schedule(Box::new(
-                        schedule.retire(old.epoch).map_err(|_| conflict())?,
-                    )))?);
+            Action::Drop | Action::DropCascade => {
+                let old = current.ok_or_else(conflict)?;
+                let cascade=matches!(&intent.action,Action::DropCascade);
+                let order=if cascade {
+                    super::dependency::cascade_order(selected,old)?
+                } else {
+                    vec![old]
+                };
+                // Repeat each actual target's governing privilege inside this
+                // original accepted command before the first lifecycle change.
+                if cascade {
+                    let Some(owned)=load_acl(selected,&r.identity.subject.tenant,&r.identity.subject.principal)?
+                        else{return Err(PlanError::Denied)};
+                    let refs=owned.refs();
+                    let Ok(acl)=owned.view(&refs).scope_privileges(&r.identity.subject.principal,&r.identity.subject.tenant)
+                        else{return Err(PlanError::Denied)};
+                    for dependent in &order{
+                        if dependent.updated>now || !visible(selected,&dependent.identity,&acl,"DROP")?{
+                            return Err(PlanError::Denied)
+                        }
+                    }
                 }
-                old.updated = now;
-                changes.push(retire(selected, old)?);
-                changes.push(Change::Delete(identity.key(g).map_err(err)?));
+                for mut old in order{
+                    changes.extend(if cascade {
+                        super::dependency::drop_outgoing(selected,&old.identity)?
+                    } else {super::dependency::drop_links(selected,&old.identity)?});
+                    revoke_bootstrap(selected, &old, &mut changes)?;
+                    defer_generation(selected, &old, None, now, revision, &mut changes)?;
+                    if let Some(schedule) = schedule(selected, &old)? {
+                        changes.push(write(Cell::Schedule(Box::new(
+                            schedule.retire(old.epoch).map_err(|_| conflict())?,
+                        )))?);
+                    }
+                    old.updated = now;
+                    let key=old.identity.key(g).map_err(err)?;
+                    changes.push(retire(selected, old)?);
+                    changes.push(Change::Delete(key));
+                }
             }
             Action::Suspend | Action::Resume | Action::SetTargetLag(_) => {
                 let mut row = current.ok_or_else(conflict)?;
@@ -559,6 +584,7 @@ impl Transition<'_> {
                 | Action::Resume
                 | Action::SetTargetLag(_)
                 | Action::Drop
+                | Action::DropCascade
         ) {
             changes.push(write(Cell::Clock(tenant.clone()))?);
         }

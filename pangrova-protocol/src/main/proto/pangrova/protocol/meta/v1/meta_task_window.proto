@@ -132,6 +132,7 @@ message TaskWindowCompleteAction {
   optional uint32 winning_attempt_number = 9;
   bytes canonical_output_manifest_ref = 10;
   bytes report_sha256 = 11;
+  bytes original_materialization_report = 12; // Actual bounded original MDW task completion only.
 }
 
 message TaskWindowCancelAction {

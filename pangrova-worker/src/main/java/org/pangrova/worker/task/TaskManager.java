@@ -509,7 +509,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             proof = writes.verifyMaterialization(seal, approval);
             if (approval.startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
                 verifyMaterializationEmptyOriginal(task,approval,seal,writes,proof);
-            } else if(approval.startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER)){
+            } else if(org.pangrova.protocol.catalog.MaterializationTaskContract.isNativeApproval(approval)){
                 verifyMaterializationNativeOriginal(task,approval,seal,writes,proof);
             }
         } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) {
@@ -600,7 +600,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                     "Materialization original membership is private to its selected reader");
         }
         if(proof!=null&&proof.materializationNativeInput().isPresent()
-                !=approval.startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER)){
+                !=org.pangrova.protocol.catalog.MaterializationTaskContract.isNativeApproval(approval)){
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Changed original Native source purpose");
         }
         if (proof!=null && proof.materializationEmptyDeclaration().isPresent()
@@ -1067,7 +1067,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
     }
 
     public void requireOriginalMaterializationRead(SubmitTaskRequest request) {
-        if(request.taskApproval().startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER)){
+        if(org.pangrova.protocol.catalog.MaterializationTaskContract.isNativeApproval(request.taskApproval())){
             requireOriginalMaterializationNative(request);return;
         }
 

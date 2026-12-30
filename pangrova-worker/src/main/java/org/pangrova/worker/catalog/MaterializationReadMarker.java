@@ -43,7 +43,7 @@ final class MaterializationReadMarker {
             var source=request.getSplits(0);
             marker.setSourceSnapshotId(source.getFileDetail().getIceberg().getSnapshotId())
                     .setSourceScopeSha256(source.getExactSourceRevision().getScopeSha256());
-            if(submission.taskApproval().startsWith(MaterializationTaskContract.NATIVE_MARKER)){
+            if(MaterializationTaskContract.isNativeApproval(submission.taskApproval())){
                 marker.setNativeInputRosterSha256(MaterializationTaskContract.nativeRosterDigest(request));
             }
         }

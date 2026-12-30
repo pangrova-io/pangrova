@@ -24,9 +24,10 @@ pub struct ReaderIntent {
     pub authorization_revision: u64,
     pub publication_revision: u64,
     pub logical: TableIdentity,
+    pub dependency:Option<DependencyWrite>,
 }
 impl ReaderIntent {
-    pub fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+    pub(super) fn append_original(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
         self.owner.append(p)?;
         require_hash(&self.acceptance)?;
         p.extend(self.acceptance);
@@ -55,15 +56,20 @@ impl ReaderIntent {
         self.logical.append(p)
     }
 
-    pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        Ok(Self {
-            owner: DdlExecutionOwner::read(r)?,
-            acceptance: hash(r)?,
-            subject: SqlOwner::read(r)?,
-            authorization_revision: r.u64()?,
-            publication_revision: r.u64()?,
-            logical: TableIdentity::read(r)?,
-        })
+    pub fn append(&self,p:&mut Vec<u8>)->Result<(),CodecError>{
+        self.append_original(p)?;if let Some(dependency)=&self.dependency{dependency.append(p,self)?;}Ok(())
+    }
+    fn read_original(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        Ok(Self{owner:DdlExecutionOwner::read(r)?,acceptance:hash(r)?,subject:SqlOwner::read(r)?,authorization_revision:r.u64()?,
+            publication_revision:r.u64()?,logical:TableIdentity::read(r)?,dependency:None})
+    }
+    fn read_typed(r:&mut Cursor<'_>,typed:bool)->Result<Self,CodecError>{
+        let mut v=Self::read_original(r)?;
+        if typed {v.dependency=DependencyWrite::read_optional(r)?;if v.dependency.is_none(){return Err(CodecError::Kind)}}
+        Ok(v)
+    }
+    pub(crate) fn read(r:&mut Cursor<'_>)->Result<Self,CodecError>{
+        let mut v=Self::read_original(r)?;v.dependency=DependencyWrite::read_optional(r)?;Ok(v)
     }
 
     pub fn decode(body: &[u8]) -> Result<Self, CodecError> {
@@ -95,9 +101,7 @@ impl ReaderIntent {
     }
 
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
-        let mut key = reader_prefix(g, &self.owner.execution_id)?;
-        self.logical.append(&mut key)?;
-        Ok(key)
+        reader_key(g,&self.owner.execution_id,&self.logical)
     }
 
     pub fn transport_subject(
@@ -109,6 +113,10 @@ impl ReaderIntent {
             Some(self.owner.coordinator_enrollment_revision),
         )
     }
+}
+
+pub fn reader_key(g:u64,execution:&str,logical:&TableIdentity)->Result<Vec<u8>,CodecError>{
+    let mut key=reader_prefix(g,execution)?;logical.append(&mut key)?;Ok(key)
 }
 
 pub fn reader_prefix(g: u64, execution: &str) -> Result<Vec<u8>, CodecError> {
@@ -293,9 +301,9 @@ impl ReaderRow {
         }
         Ok(())
     }
-    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+    pub(super) fn read(r: &mut Cursor<'_>,typed:bool) -> Result<Self, CodecError> {
         Ok(Self {
-            intent: ReaderIntent::read(r)?,
+            intent: ReaderIntent::read_typed(r,typed)?,
             admitted_at: InstantValue::read(r)?,
             valid_through: InstantValue::read(r)?,
             selection: match r.u8()? {
@@ -345,10 +353,10 @@ impl ReaderHold {
         p.extend(self.pin_revision.to_be_bytes());
         Ok(())
     }
-    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+    pub(super) fn read(r: &mut Cursor<'_>,typed:bool) -> Result<Self, CodecError> {
         Ok(Self {
             generation: id(r)?,
-            intent: ReaderIntent::read(r)?,
+            intent: ReaderIntent::read_typed(r,typed)?,
             pin_revision: r.u64()?,
         })
     }
@@ -399,6 +407,7 @@ mod tests {
             },
             authorization_revision: 5,
             publication_revision: 9,
+            dependency:None,
             logical: TableIdentity {
                 tenant: "tenant".into(),
                 catalog: "lake".into(),

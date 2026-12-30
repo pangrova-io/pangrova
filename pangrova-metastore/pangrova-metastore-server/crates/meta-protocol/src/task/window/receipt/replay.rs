@@ -143,6 +143,7 @@ impl TaskWindowReceipt {
                     winning_attempt_number: action_winning,
                     output_manifest: action_output,
                     report_sha256: action_report,
+                    ..
                 },
             ) if owner_fence == action_owner
                 && slot_index == action_slot

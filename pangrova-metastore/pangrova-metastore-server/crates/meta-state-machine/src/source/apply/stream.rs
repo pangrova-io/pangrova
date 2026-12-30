@@ -188,7 +188,7 @@ impl Transition<'_> {
                     }
                 }
             }
-            Action::SetTargetLag(_) => return Err(PlanError::Denied),
+            Action::SetTargetLag(_) | Action::DropCascade => return Err(PlanError::Denied),
             Action::Drop => {
                 changes.push(retire(selected, current.ok_or_else(conflict)?)?);
                 changes.push(Change::Delete(

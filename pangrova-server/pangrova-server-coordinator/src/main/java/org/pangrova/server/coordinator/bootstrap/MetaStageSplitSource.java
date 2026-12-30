@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.enums.FileGranularity;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
@@ -72,6 +73,8 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
     @Override
     public SelectedSplit prepareSelectedMaterialization(SplitSourceDescriptor source,QuerySession session) {
         var selected=source.relationAuthority().selected().orElseThrow();
+        if(selected.queryPin().orElse(null) instanceof MetaMaterializationNativeRead.Context dependency
+                &&dependency.request.dependency().isPresent())return prepareDependencyMaterialization(source,session,selected,dependency);
         requireMaterializationSource(session,selected.name(),selected.deployment().incarnation(),
                 java.util.UUID.fromString(selected.identity().formatTableUuid()),selected.headRevision());
         // No generic read/index/AI optimizer may substitute a private write's
@@ -94,6 +97,28 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                     state.bindSelectedReadPlan(owner,new MetaIcebergReadEvidence(selected,prepared.target(),prepared.input(),
                         Sha256Digests.sha256Hex(raw),prepared.splits().get(0).data(),revision,Optional.empty(),Optional.empty()));
                 }
+            });
+        }
+    }
+
+    private SelectedSplit prepareDependencyMaterialization(SplitSourceDescriptor source,QuerySession session,SelectedTableRead selected,
+            MetaMaterializationNativeRead.Context dependency){
+        var state=states.apply(session.queryId());var owner=session.queryAuthority().orElseThrow();
+        var authority=session.sqlSessionAdmission().orElseThrow(()->new SecurityException("Dependency write requires original foreground owner"));
+        authority.requireQuery(session);var intent=CoordinatorMetaSqlSessionAdmission.requireRefresh(authority);
+        if(state==null||state.connectorAuthority()!=owner||owner.isClosed()||state.isTerminal()||!state.hasJournalOwnership()||!state.hasJournalPublisher()
+                ||session.internalMaterializationExecution()||session.stageImportWrite().isPresent()||!dependency.queryId().equals(session.queryId())
+                ||!intent.owner().anchor().equals(state.journalGrant())||intent.dependency().isEmpty()
+                ||!intent.dependency().orElseThrow().equals(org.pangrova.metastore.client.MaterializationDefinitionClient.DependencySeedBinding.original(dependency.request))
+                ||source.stableRowId()||source.constraint()==org.pangrova.connector.api.metadata.Constraint.NONE
+                ||!source.tableColumns().equals(source.readBinding().orElseThrow().declaration().requireExactDeclaration().columns()))throw new SecurityException("Changed original materialization dependency write");
+        try(var ignored=owner.enterOperation()){
+            var prepared=dependency.plan(selected,nativeMembership.orElseThrow(()->new SecurityException("Missing original dependency archive")));
+            if(prepared.isEmpty())throw new SecurityException("No positive Native dependency data roster");
+            var roster=prepared.stream().map(QuerySplit::data).toList();
+            return new SelectedSplit(prepared,raw->{
+                if(states.apply(session.queryId())!=state||owner.isClosed()||raw.length==0)throw new SecurityException("Dependency writer lost original pin");
+                dependency.reselect();state.bindSelectedReadPlan(owner,new MetaMaterializationReadEvidence(selected,dependency,Sha256Digests.sha256Hex(raw),roster));
             });
         }
     }
@@ -138,6 +163,8 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
         } else {
             throw new SecurityException("Unrecognized original materialization writer");
         }
+        if(intent.interval().isPresent())
+            throw new SecurityException("Original interval requires its own BEFORE/TARGET/BASE physical Worker execution plan");
         var source=new org.pangrova.metastore.client.MaterializationAuthorityClient.Source(
                 new org.pangrova.metastore.client.MaterializationAuthorityClient.Name(name.catalog(),name.schema(),name.table()),
                 incarnation,uuid);
@@ -194,6 +221,7 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
             var counted = requireSelection(session.sourceSnapshots(), selected.name(), selected.snapshot(),
                     manual.map(plan -> plan.request()));
             if (selected.queryPin().orElse(null) instanceof MetaMaterializationNativeRead.Context context) {
+                if(context.request.dependency().isPresent())throw new SecurityException("A private writer dependency is not an ordinary SELECT");
                 if (!context.queryId().equals(session.queryId()) || manual.isPresent() || counted.isPresent()
                         || source.stableRowId()
                         || source.constraint() == org.pangrova.connector.api.metadata.Constraint.NONE

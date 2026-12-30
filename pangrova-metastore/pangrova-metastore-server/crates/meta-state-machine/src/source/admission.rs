@@ -793,6 +793,10 @@ pub fn qualify_source_transport(
             let Some(auth) = apply::paimon_reader::authorize(&mut selected, i, target, now, provider)? else { no!() };
             auth
         }
+        SourceIntent::MaterializationIntervalPreparation(i)=>{
+            let Some(auth)=apply::interval_preparation::authorize(&mut selected,i,target,now,provider)? else{no!()};
+            auth
+        }
         SourceIntent::MaterializationReader(i) => {
             let publication = selected.original_publication_revision(&i.owner)?;
             let Some(auth) = apply::materialization_reader::authorize(

@@ -14,6 +14,12 @@ use crate::{
     storage::{self, CodecError, Cursor, Kind},
 };
 
+mod interval;
+pub use interval::*;
+mod interval_preparation;
+pub use interval_preparation::*;
+mod dependency_reader;
+pub use dependency_reader::*;
 mod dependency;
 pub use dependency::*;
 mod retained;
@@ -43,6 +49,7 @@ const REFRESH: u8 = 7;
 const CAPTURE: u8 = 8;
 const SEED: u8 = 9;
 const BOOTSTRAP_SEED_PAYLOAD: u8 = 20;
+const INTERVAL_SEED_PAYLOAD:u8=25;
 const SEED_ROOT: u8 = 10;
 const SEED_UUID: u8 = 11;
 // Persistent payload versions carrying the actual accepted timestamp.
@@ -259,6 +266,7 @@ pub enum MaterializationCell {
     Bootstrap(Box<BootstrapClaim>),
     RetainedSource(Box<RetainedSourceUse>),
     RetainedHold(Box<RetainedSourceHold>),
+    IntervalPreparation(Box<IntervalPreparation>),
     Dependency(Box<DependencyLink>),
     Schedule(Box<ScheduleRecord>),
     Reader(Box<ReaderRow>),
@@ -273,6 +281,7 @@ pub enum MaterializationCell {
         accepted_at: InstantValue,
         history_origin:Option<history::AttemptOrigin>,
         retained_target_sha256:Option<crate::index::Hash>,
+        retained_interval_sha256:Option<crate::index::Hash>,
     },
     Capture(Box<Capture>),
     Declared(Box<Declaration>),
@@ -287,6 +296,7 @@ impl MaterializationCell {
             Self::Bootstrap(v) => v.key(generation),
             Self::RetainedSource(v) => v.key(generation),
             Self::RetainedHold(v) => v.key(generation),
+            Self::IntervalPreparation(v)=>v.key(generation),
             Self::Dependency(v)=>v.key(generation),
             Self::Schedule(v) => v.key(generation),
             Self::Reader(v) => v.key(generation),
@@ -315,6 +325,7 @@ impl MaterializationCell {
         match self {
             Self::RetainedSource(v) => { p.push(retained::RETAINED_SOURCE); v.append(&mut p,revision)?; }
             Self::RetainedHold(v) => { p.push(retained::RETAINED_HOLD); v.append(&mut p,revision)?; }
+            Self::IntervalPreparation(v)=>{p.push(interval_preparation::INTERVAL_PREPARATION);v.append(&mut p,revision)?;}
             Self::Dependency(v)=>v.append(&mut p,revision)?,
             Self::Bootstrap(v) => {
                 if v.definition_revision != revision { return Err(CodecError::Inconsistent); }
@@ -332,14 +343,14 @@ impl MaterializationCell {
                 if revision <= v.intent.publication_revision {
                     return Err(CodecError::Inconsistent);
                 }
-                p.push(reader::READER);
+                p.push(if v.intent.dependency.is_some(){dependency_reader::DEPENDENCY_READER}else{reader::READER});
                 v.append(&mut p)?;
             }
             Self::ReaderHold(v) => {
                 if v.pin_revision != revision {
                     return Err(CodecError::Inconsistent);
                 }
-                p.push(reader::READER_HOLD);
+                p.push(if v.intent.dependency.is_some(){dependency_reader::DEPENDENCY_READER_HOLD}else{reader::READER_HOLD});
                 v.append(&mut p)?;
             }
             Self::Deferral(v) => {
@@ -361,14 +372,14 @@ impl MaterializationCell {
             }
             Self::SeedClaim(claim) => claim.append(&mut p)?,
             Self::Seed(row) => {
-                p.push(if row.seed.bootstrap_create_sha256.is_some() { BOOTSTRAP_SEED_PAYLOAD } else { SEED });
+                p.push(if row.seed.dependency.is_some(){dependency_reader::DEPENDENCY_SEED_PAYLOAD}else if row.seed.interval.is_some(){INTERVAL_SEED_PAYLOAD}else if row.seed.bootstrap_create_sha256.is_some() { BOOTSTRAP_SEED_PAYLOAD } else { SEED });
                 row.append(&mut p, revision)?;
             }
             Self::Refresh {
                 original,
                 accepted_at,
                 history_origin,
-                retained_target_sha256,
+                retained_target_sha256,retained_interval_sha256,
             } => {
                 if let Some(origin)=history_origin {origin.require_refresh(original,revision)?;}
                 p.push(ACCEPTED_REFRESH_PAYLOAD);
@@ -377,6 +388,8 @@ impl MaterializationCell {
                 accepted_at.append(&mut p);
                 history::AttemptOrigin::append_optional(*history_origin,&mut p)?;
                 retained::append_commitment(*retained_target_sha256,*history_origin,&mut p)?;
+                if retained_interval_sha256.is_some()&&retained_target_sha256.is_none(){return Err(CodecError::Inconsistent);}
+                interval::append_roster(*retained_interval_sha256,original.interval.as_ref(),&mut p)?;
             }
             Self::Capture(row) => {
                 p.push(ACCEPTED_CAPTURE_PAYLOAD);
@@ -419,23 +432,29 @@ impl MaterializationCell {
             tag @ (DependencyLink::DIRECT|DependencyLink::REVERSE)=>Self::Dependency(Box::new(DependencyLink::read(tag,&mut r)?)),
             retained::RETAINED_SOURCE => Self::RetainedSource(Box::new(RetainedSourceUse::read(&mut r)?)),
             retained::RETAINED_HOLD => Self::RetainedHold(Box::new(RetainedSourceHold::read(&mut r)?)),
+            interval_preparation::INTERVAL_PREPARATION=>Self::IntervalPreparation(Box::new(IntervalPreparation::read(&mut r)?)),
             bootstrap::BOOTSTRAP => Self::Bootstrap(Box::new(BootstrapClaim::read(&mut r)?)),
             schedule::SCHEDULE => Self::Schedule(Box::new(ScheduleRecord::read(&mut r)?)),
-            reader::READER => Self::Reader(Box::new(ReaderRow::read(&mut r)?)),
-            reader::READER_HOLD => Self::ReaderHold(Box::new(ReaderHold::read(&mut r)?)),
+            reader::READER => Self::Reader(Box::new(ReaderRow::read(&mut r,false)?)),
+            reader::READER_HOLD => Self::ReaderHold(Box::new(ReaderHold::read(&mut r,false)?)),
+            dependency_reader::DEPENDENCY_READER=>Self::Reader(Box::new(ReaderRow::read(&mut r,true)?)),
+            dependency_reader::DEPENDENCY_READER_HOLD=>Self::ReaderHold(Box::new(ReaderHold::read(&mut r,true)?)),
             DEFERRAL => Self::Deferral(Box::new(Deferral::read(&mut r)?)),
             ATTEMPT => Self::Attempt(Box::new(Attempt::read(&mut r)?)),
             CLOCK => Self::Clock(string(&mut r)?),
             HEAD => Self::Head(Box::new(MaterializationHead::read(&mut r)?)),
             tag @ (SEED_ROOT | SEED_UUID) => Self::SeedClaim(SeedClaim::read(tag, &mut r)?),
-            SEED => Self::Seed(Box::new(SeedSlot::read(&mut r, false)?)),
-            BOOTSTRAP_SEED_PAYLOAD => Self::Seed(Box::new(SeedSlot::read(&mut r, true)?)),
+            SEED => Self::Seed(Box::new(SeedSlot::read(&mut r, false,false,false)?)),
+            dependency_reader::DEPENDENCY_SEED_PAYLOAD=>Self::Seed(Box::new(SeedSlot::read(&mut r,false,false,true)?)),
+            INTERVAL_SEED_PAYLOAD=>Self::Seed(Box::new(SeedSlot::read(&mut r,false,true,false)?)),
+            BOOTSTRAP_SEED_PAYLOAD => Self::Seed(Box::new(SeedSlot::read(&mut r, true,false,false)?)),
             REFRESH | CAPTURE => return Err(CodecError::Schema),
             ACCEPTED_REFRESH_PAYLOAD => Self::Refresh {
                 original: Box::new(Refresh::read(&mut r)?),
                 accepted_at: InstantValue::read(&mut r)?,
                 history_origin:history::AttemptOrigin::read_optional(&mut r)?,
                 retained_target_sha256:retained::read_commitment(&mut r)?,
+                retained_interval_sha256:interval::read_roster(&mut r)?,
             },
             ACCEPTED_CAPTURE_PAYLOAD => Self::Capture(Box::new(Capture::read(&mut r)?)),
             DECLARED => Self::Declared(Box::new(Declaration::read(&mut r)?)),
@@ -457,6 +476,7 @@ pub struct PublicationQuery {
     pub physical:Option<PhysicalQuery>,
     pub retained:Option<PhysicalQuery>,
     pub reader: Option<ReaderIntent>,
+    pub interval:Option<IntervalPreparationIntent>,
     pub history: Option<HistoryQuery>,
     pub tenant: String,
     pub principal: String,
@@ -467,6 +487,14 @@ pub struct PublicationQuery {
 impl PublicationQuery {
     pub fn validate(&self) -> Result<(), CodecError> {
         if self.physical.is_some() && self.retained.is_some(){return Err(CodecError::Inconsistent);}
+        if let Some(interval)=&self.interval{
+            interval.append(&mut Vec::new())?;
+            if self.physical.is_some()||self.retained.is_some()||self.history.is_some()||self.reader.is_some()
+                ||interval.request.identity.subject.tenant!=self.tenant||interval.request.identity.subject.principal!=self.principal
+                ||interval.request.revision!=self.authorization_revision||interval.publication_revision!=self.minimum_publication_revision{
+                return Err(CodecError::Inconsistent)
+            }
+        }
         if let Some(physical)=self.physical.as_ref().or(self.retained.as_ref()) {
             physical.name.append(&mut Vec::new())?;
             if physical.name.tenant!=self.tenant || physical.generation==[0;16] || self.reader.is_some()
@@ -540,8 +568,15 @@ pub struct PublishedCommit {
     pub source_heads: Vec<u64>,
 }
 
+#[derive(Clone,Debug)]
+pub struct IntervalPreparationObservation{
+    pub preparation:IntervalPreparation,
+    pub sources:Vec<RetainedSourceUse>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PublicationRead {
+    pub interval:Option<IntervalPreparationObservation>,
     pub physical:Option<PhysicalObservation>,
     pub retained:Option<RetainedObservation>,
     pub reader: Option<(u64, ReaderRow)>,

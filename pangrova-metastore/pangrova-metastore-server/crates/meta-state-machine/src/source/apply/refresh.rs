@@ -2,6 +2,7 @@
 //! A foreground refresh freezes the original SQL admission and source heads.
 //! Only the native commit transaction can turn the reservation into a generation.
 pub(in crate::source) mod native;
+mod dependency_terminal;
 use super::*;
 use meta_protocol::{
     command::InstantValue,
@@ -71,11 +72,18 @@ pub(super) fn authorize_seed(
             return Ok(None);
         }
     }
-    let Some(auth) =
+    let Some(mut auth) =
         statement::authorize_refresh(selected, refresh, subject, route, now, provider)?
     else {
         return Ok(None);
     };
+    if refresh.interval.is_some()&&!super::interval_preparation::seed_authorized(refresh,selected,route,now,provider)?{
+        return Ok(None)
+    }
+    if refresh.dependency.is_some(){
+        let Some(until)=super::dependency_seed::authorize(selected,refresh,route,now,provider)? else{return Ok(None)};
+        auth.expires_at=auth.expires_at.map(|v|v.min(until));
+    }
     let Some(owned) = load_acl(selected, &actor.tenant, &actor.principal)? else {
         return Ok(None);
     };
@@ -135,6 +143,11 @@ pub(super) fn active(
         return Err(conflict());
     }
     for (source, expected) in id.sources.iter().zip(&refresh.source_heads) {
+        if source.logical().is_some(){
+            let Some((_,_,generation))=super::dependency_seed::selected(selected,refresh,now)? else{return Err(conflict())};
+            if generation.generation_revision!=*expected{return Err(conflict())}
+            continue;
+        }
         let Some(source)=source.ordinary() else{return Err(conflict());};
         let key = table_key(
             g,
@@ -256,7 +269,7 @@ pub(in crate::source) fn task_authority(
         return Ok(None);
     };
     let Some(source)=source.ordinary() else{return Ok(None)};
-    if req.owner != *owner
+    if selection.dependency.is_some() || refresh.interval.is_some() || req.owner != *owner
         || req.acceptance != acceptance
         || req.revision != input.authorization_revision
         || refresh.operation_id().map_err(err)? != selection.reservation
@@ -282,6 +295,40 @@ pub(in crate::source) fn task_authority(
     Ok(Some((expires, Box::new(head))))
 }
 
+/// The original dependency writer can read only the exact live generation it
+/// pinned and the same reserved private output. The returned MDI1 envelope
+/// is selected from that original row; Worker independently verifies the full
+/// SDK metadata/file roster before issuing any native task.
+pub(in crate::source) fn dependency_task_authority(selected:&mut Selected<'_, '_>,owner:&meta_protocol::source::publication::DdlExecutionOwner,
+    acceptance:[u8;32],selection:&meta_protocol::source::materialization::TaskSelection,input:&meta_protocol::managed::iceberg::IcebergTaskSelection,
+    route:&MetaScopeRoute,now:InstantValue,provider:&rustls::crypto::CryptoProvider)
+    ->io::Result<Option<(InstantValue,Box<crate::source::worker::IcebergWriteHead>,Vec<u8>)>>{
+    use meta_protocol::{managed::iceberg::IcebergInputProvenance,source::materialization::{capture_key,dependency_native_evidence}};
+    let Some(signed)=&selection.dependency else{return Ok(None)};
+    let key=refresh_key(selected.generation,&owner.execution_id).map_err(err)?;
+    let Some((revision,Cell::Refresh{original:refresh,..}))=selected.table_cell::<Cell>(key)? else{return Ok(None)};
+    let req=&refresh.request;
+    if refresh.interval.is_some()||refresh.dependency.is_none()||req.owner!=*owner||req.acceptance!=acceptance||req.revision!=input.authorization_revision
+        ||refresh.operation_id().map_err(err)?!=selection.reservation||refresh.prepared.table_uuid!=selection.table_uuid{return Ok(None)}
+    let Some(until)=current_seed(selected,&refresh,revision,route,now,provider)? else{return Ok(None)};
+    let Some((pin,row,generation))=super::dependency_seed::selected(selected,&refresh.seed(),now)? else{return Ok(None)};
+    if pin!=signed.pin_revision||row.intent.publication_revision!=signed.publication_revision||row.intent.digest().map_err(err)?!=signed.reader_intent_sha256
+        ||input.catalog!=row.intent.logical.catalog||input.catalog_incarnation!=generation.catalog_incarnation||input.catalog_revision!=generation.catalog_revision
+        ||input.schema!=CANDIDATE_SCHEMA||input.table!=generation.physical||input.table_uuid!=generation.table_uuid
+        ||input.snapshot.head_revision!=generation.native_head_revision||input.snapshot.snapshot_id!=generation.native_snapshot||input.snapshot.head_sha256!=generation.native_head_sha256{return Ok(None)}
+    let Some((_,Cell::Capture(capture)))=selected.table_cell::<Cell>(capture_key(selected.generation,&generation.generation).map_err(err)?)? else{return Ok(None)};
+    let Some(SourceCell::ManagedIcebergTable(source))=selected.source(capture.table_key(selected.generation).map_err(err)?)? else{return Ok(None)};
+    let key=published::source_head_identity_key(selected.generation,&source.table_identity(),&source.catalog_incarnation).map_err(err)?;
+    let Some(SourceCell::IcebergHead(head))=selected.source(key)? else{return Ok(None)};
+    let IcebergInputProvenance::NativeMembershipEvidence{digest,canonical,namespace}=IcebergInputProvenance::selected_native(&head,true).map_err(err)? else{return Ok(None)};
+    let Some(policy)=super::native_origin::current_installed(selected,route,now,provider)? else{return Ok(None)};
+    if digest!=input.roster_sha256||policy.body.namespace(policy.original.clone()).map_err(err)?!=*namespace||selected.exhausted{return Ok(None)}
+    let evidence=dependency_native_evidence(&row,signed,&canonical,digest).map_err(err)?;
+    let output=Box::new(crate::source::worker::IcebergWriteHead{canonical_metadata_ref:refresh.metadata_reference().map_err(err)?,
+        table_location:refresh.prepared.location.clone(),metadata_location:refresh.prepared.metadata_location.clone(),format_version:refresh.prepared.format_version});
+    Ok(Some((until.min(row.valid_through),output,evidence)))
+}
+
 /// A no-input private task still needs the actual original ordinary empty
 /// declaration, exact immutable schema and the same confirmed output reservation.
 pub(in crate::source) fn empty_task_authority(
@@ -294,7 +341,7 @@ pub(in crate::source) fn empty_task_authority(
     let req=&refresh.request;
     let [source]=req.identity.sources.as_slice() else {return Ok(None);};
     let Some(source)=source.ordinary() else{return Ok(None)};
-    if req.owner!=*owner || req.acceptance!=acceptance || req.revision!=empty.authorization_revision
+    if empty.output.dependency.is_some() || refresh.interval.is_some() || req.owner!=*owner || req.acceptance!=acceptance || req.revision!=empty.authorization_revision
         || req.identity.catalog_revision!=empty.catalog_revision || refresh.operation_id().map_err(err)?!=empty.output.reservation
         || refresh.prepared.table_uuid!=empty.output.table_uuid || source.table_uuid!=empty.source_uuid
         || source.catalog!=empty.catalog || source.catalog_incarnation!=empty.catalog_incarnation
@@ -402,12 +449,15 @@ impl Transition<'_> {
         {
             return Err(conflict());
         }
-        let (retained_target_sha256,retention)=super::retained::freeze_target(selected,refresh,schedule.definition_revision,self.applied,cmd.observed_at,through,&cmd.route,self.provider)?;
+        let (target,mut retention)=super::retained::freeze_target(selected,refresh,schedule.definition_revision,self.applied,cmd.observed_at,through,&cmd.route,self.provider)?;
+        let retained_target_sha256=target.original_digest().map_err(err)?;
+        let (retained_interval_sha256,interval_retention)=super::retained::freeze_interval(selected,refresh,&declaration,&target,self.applied,&cmd.route,cmd.observed_at,self.provider)?;
+        retention.extend(interval_retention);
         let entry = Cell::Refresh {
             original: Box::new(refresh.clone()),
             accepted_at: cmd.observed_at,
             history_origin,
-            retained_target_sha256:Some(retained_target_sha256),
+            retained_target_sha256:Some(retained_target_sha256),retained_interval_sha256,
         };
         if selected
             .table_cell::<Cell>(entry.key(g).map_err(err)?)?
@@ -547,7 +597,7 @@ pub(super) fn publish(
             original: refresh,
             accepted_at,
             history_origin,
-            retained_target_sha256,
+            retained_target_sha256,retained_interval_sha256,
         },
     )) = selected.table_cell::<Cell>(key.clone())?
     else {
@@ -562,7 +612,7 @@ pub(super) fn publish(
         permit,
         output,
     };
-    if !original.matches(&refresh)
+    if refresh.interval.is_some() || refresh.dependency.is_some() || !original.matches(&refresh)
         || current_seed(selected,&refresh,frozen,&cmd.route,cmd.observed_at,provider)?.is_none()
     {
         return Err(PlanError::Denied);
@@ -598,7 +648,7 @@ pub(super) fn publish(
         applied,
         accepted_at,
         history_origin,
-        retained_target_sha256,
+        retained_target_sha256,retained_interval_sha256,
         redo: original(&references.canonical_redo_ref)?,
         published_at: cmd.observed_at,
         proposal: original(&references.canonical_proposal_ref)?,

@@ -123,7 +123,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         var expires = approvalExpiry(original, current, limit);
         workflow.limit(expires);
         var recovery = runtime.executionOwner(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS).taskWindows();
-        if (group == null || ordinal == 0) recovery.requireUnopened(original.executionId(),
+        if (!source.dependencyMaterialization() && (group == null || ordinal == 0)) recovery.requireUnopened(original.executionId(),
                 group == null ? source.id() : org.pangrova.protocol.catalog.PaimonInsertRoster.WINDOW, 1, expires);
         runtime.requireConfirmedReady(workflow);
         try {
@@ -132,6 +132,9 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             var approval = signed(runtime, request.taskRequest(), seal, worker, group == null ? chosen.selection()
                     : chosen.selection().concat(group.roster.extension(ordinal)),
                     commitment, expires, group != null);
+            var reservedSource = source.dependencyMaterialization() ? source.bindDependencyApproval(approval) : source;
+            if (source.dependencyMaterialization())
+                recovery.requireUnopened(original.executionId(), reservedSource.id(), 1, expires);
             runtime.requireConfirmedReady(workflow);
             if (!Instant.now().isBefore(expires) || !chosen.same(select(state, request, seal, worker, embedding))) {
                 throw new IllegalStateException("Original task admission expired during selection");
@@ -144,7 +147,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                     throw new IllegalStateException("Lost original task acceptance before send");
                 }
             });
-            windows.reserve(runtime, recovery, source, seal, request.taskRequest().getSecurity().getTenantId(),
+            windows.reserve(runtime, recovery, reservedSource, seal, request.taskRequest().getSecurity().getTenantId(),
                     expiry, permit, group, ordinal);
         } catch (IOException | GeneralSecurityException failure) {
             throw new IllegalStateException("Cannot prepare original Coordinator task approval", failure);
@@ -462,6 +465,23 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                     .authorizationSha256(approval.receipt());
             return new Selection(commitment,ReadTaskApproval.emptyMaterialization(selected.target(),input,task,
                     intent,output,authorization),ReadTaskWindow.Source.emptyMaterialization());
+        }
+        if(intent.dependency().isPresent()){
+            if(scheduled.isPresent()||materializationPins==null||!(state.requireSelectedReadPlan() instanceof MetaMaterializationReadEvidence evidence))
+                throw new SecurityException("Missing original dependency task evidence");
+            var dependency=evidence.context();var pin=materializationPins.apply(state.connectorAuthority(),evidence.selected());
+            if(!pin.equals(dependency.pin)||dependency.request.dependency().isEmpty()||!task.getSplitsList().equals(evidence.splits())
+                    ||!Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray()).equals(evidence.planSha256())
+                    ||grant.getObjectStoreReadBytes()<=Math.addExact(refresh.metadata().revision().sizeBytes(),dependency.input.metadata().sizeBytes()))
+                throw new SecurityException("Changed complete original dependency source roster");
+            var selected=dependency.reselect();var observed=dependency.currentObservation();
+            var commitment=state.journalAcceptanceSha256(event);var admitted=session.orElseThrow();
+            var binding=CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admitted);
+            requireInsertAcceptance(event,state.journalGrant(),binding,dependency.target,admitted.scopedRequestFingerprint(),commitment);
+            var output=Sha256Digests.sha256Hex(write.writeOutputBinding());var authorization=org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.authorizationSha256(approval.receipt());
+            return new Selection(commitment,ReadTaskApproval.dependencyMaterialization(dependency.target,selected,task,intent,output,authorization,
+                    dependency.request,observed,dependency.fields),ReadTaskWindow.Source.dependencyMaterialization(task,dependency.request.digest(),
+                    intent.refreshOperationSha256(),output,authorization,observed.pinRevision(),dependency.request.scope().minimumPublicationRevision()));
         }
         if(state.requireSelectedReadPlan() instanceof MetaNativeMaterializationInputEvidence evidence){
             if(!task.getSplitsList().equals(evidence.splits())

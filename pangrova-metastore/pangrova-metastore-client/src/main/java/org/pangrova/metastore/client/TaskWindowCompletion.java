@@ -23,6 +23,8 @@ import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.require;
 @Internal
 public final class TaskWindowCompletion {
     private static final int MAX_MANIFEST_REF_BYTES = 4096;
+    static final int MAX_DEPENDENCY_REPORT_BYTES = 4096;
+    private static final ByteString DEPENDENCY_PREFIX = ByteString.copyFromUtf8("materialization-dependency/v2/");
 
     private TaskWindowCompletion() {}
 
@@ -39,6 +41,50 @@ public final class TaskWindowCompletion {
         drainAndWinner(out, action);
         manifest(out, action.getCanonicalOutputManifestRef());
         action.getReportSha256().writeTo(out);
+        if (!action.getOriginalMaterializationReport().isEmpty())
+            frame(out, action.getOriginalMaterializationReport());
+    }
+
+    static void requirePurpose(TaskWindowMutationRequest input) {
+        boolean dependency = input.getWindowId().startsWith(DEPENDENCY_PREFIX);
+        var action = input.getComplete();
+        require(dependency == !action.getOriginalMaterializationReport().isEmpty()
+                && (!dependency || input.getWindowId().size() == DEPENDENCY_PREFIX.size() + 96
+                    && input.getWindowAttemptNumber() == 1 && action.getSlotIndex() == 0
+                    && action.getAttemptNumber() == 1 && action.getWinningAttemptNumber() == 1
+                    && action.getOutcome() == TaskWindowOutcome.TASK_WINDOW_OUTCOME_FINISHED
+                    && action.getDrainState() == TaskWindowDrainState.TASK_WINDOW_DRAIN_STATE_DRAINED),
+                "Dependency completion must contain the exact original Native report");
+    }
+
+    private static ByteString nativeFragment(TaskWindowCompleteAction action) {
+        var raw = action.getOriginalMaterializationReport();
+        require(raw.size() > 0 && raw.size() <= MAX_DEPENDENCY_REPORT_BYTES,
+                "Original dependency report exceeds bounded proof");
+        try {
+            var ref = ImmutableRootRefCodec.decodeObject(action.getCanonicalOutputManifestRef().toByteArray(),
+                    MAX_DEPENDENCY_REPORT_BYTES);
+            var report = org.pangrova.protocol.v2.TaskReport.parseFrom(raw);
+            var manifest = report.getOutputManifestChecksum();
+            var coverage = report.getCoverage();
+            require(ref.revision().sizeBytes() == raw.size()
+                    && ref.contentSha256().equals(org.pangrova.common.crypto.Sha256Digests.sha256Hex(raw.toByteArray()))
+                    && report.toByteString().equals(raw) && report.getUnknownFields().asMap().isEmpty()
+                    && report.getState() == org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED
+                    && report.getReportOrigin() == org.pangrova.protocol.v2.TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE
+                    && report.getExecutionDrainState() == org.pangrova.protocol.v2.ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED
+                    && report.hasNativeTaskStats() && !report.hasError()
+                    && coverage.getCompletionState() == org.pangrova.protocol.v2.CompletionState.COMPLETION_STATE_COMPLETE
+                    && coverage.getExpectedWorkUnits() > 0
+                    && coverage.getExpectedWorkUnits() == coverage.getCompletedWorkUnits()
+                    && coverage.getSourceSnapshotsCount() == 1 && coverage.getCoverageRatio() == 1.0
+                    && report.hasOutputManifestChecksum()
+                    && manifest.getAlgorithmValue() == 1 && TaskWindowChecks.validDigest(manifest.getDigest()),
+                    "Foreign original dependency Native output");
+            return manifest.getDigest();
+        } catch (IOException malformed) {
+            throw new IllegalArgumentException("Malformed original dependency report", malformed);
+        }
     }
 
     /** The stored dispatch supplies taskId on the server. Never mint a missing report or infer drain. */
@@ -50,6 +96,7 @@ public final class TaskWindowCompletion {
 
     static ByteString reportDigest(TaskWindowMutationRequest draft, String taskId) {
         require(draft.hasComplete() && TaskWindowIntentCodec.validTask(taskId), "Missing original dispatch task");
+        requirePurpose(draft);
         var action = draft.getComplete();
         long claim = coverage(action.getCoverageList(), false);
         var bytes = new ByteArrayOutputStream();
@@ -64,6 +111,10 @@ public final class TaskWindowCompletion {
             drainAndWinner(out, action);
             out.writeLong(claim);
             manifest(out, action.getCanonicalOutputManifestRef());
+            if (!action.getOriginalMaterializationReport().isEmpty()) {
+                out.writeByte(0x7d);
+                nativeFragment(action).writeTo(out);
+            }
         } catch (IOException impossible) {
             throw new AssertionError(impossible);
         }
@@ -111,6 +162,7 @@ public final class TaskWindowCompletion {
             default -> throw new IllegalArgumentException("Invalid task outcome");
         }
         if (!output.isEmpty()) requireManifest(output);
+        if (!action.getOriginalMaterializationReport().isEmpty()) nativeFragment(action);
         return claim;
     }
 

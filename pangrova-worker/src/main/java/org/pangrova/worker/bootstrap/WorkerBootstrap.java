@@ -762,6 +762,13 @@ public final class WorkerBootstrap {
         return refs.resultServerPort();
     }
 
+    /** The server-side authenticated exact SDK verifier is injected before task startup. */
+    public void installMaterializationEmptyVerifier(org.pangrova.worker.task.admission.MaterializationEmptyVerifier verifier){
+        if(started.get()||refs.taskManager()!=null||!(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime))
+            throw new IllegalStateException("Original empty materialization verifier must precede Worker startup");
+        refs.installMaterializationEmptyVerifier(verifier);
+    }
+
     /** Install the separate original proof provider before Worker readiness and Native task creation. */
     public void installMaterializationReadRole(
             org.pangrova.worker.task.admission.MaterializationReadVerifier verifier, AutoCloseable provider) {

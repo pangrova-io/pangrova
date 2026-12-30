@@ -28,12 +28,21 @@ fn input(
     route: &MetaScopeRoute,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<IcebergInput>> {
-    let request = &refresh.request;
+    let [expected]=refresh.source_heads.as_slice() else{return Ok(None)};
+    input_request(selected,&refresh.request,*expected,now,through,route,provider)
+}
+
+fn input_request(
+    selected:&mut Selected<'_, '_>,
+    request:&meta_protocol::source::materialization::Request,expected:u64,
+    now:InstantValue,through:InstantValue,route:&MetaScopeRoute,
+    provider:&rustls::crypto::CryptoProvider,
+)->io::Result<Option<IcebergInput>>{
+
     let [source] = request.identity.sources.as_slice() else {
         return Ok(None);
     };
-    let Some(source)=source.ordinary() else{return Ok(None)};
-    let [expected] = refresh.source_heads.as_slice() else {
+    let Some(source) = source.ordinary() else {
         return Ok(None);
     };
     let key = table_key(
@@ -48,7 +57,7 @@ fn input(
     let Some(SourceCell::ManagedIcebergTable(table)) = selected.source(key)? else {
         return Ok(None);
     };
-    if table.table_uuid != source.table_uuid || table.head_revision != *expected || through <= now {
+    if table.table_uuid != source.table_uuid || table.head_revision != expected || through <= now {
         return Ok(None);
     }
     let mut read = IcebergInputRequest {
@@ -87,7 +96,7 @@ fn input(
     let Some(input) = found else { return Ok(None) };
     if selected.exhausted
         || input.table != *table
-        || input.snapshot.head_revision != *expected
+        || input.snapshot.head_revision != expected
         || input.policy.row_filter.is_some()
         || input.table.column_tags.requires_mask()
         || input.policy.columns.is_empty()
@@ -122,10 +131,117 @@ fn input(
     Ok(Some(input))
 }
 
-fn selected_key(g: u64, execution: &str, role: RetainedRole) -> io::Result<Vec<u8>> {
+pub(super) fn selected_key(g: u64, execution: &str, role: RetainedRole) -> io::Result<Vec<u8>> {
     let mut key = retained_source_prefix(g, execution).map_err(err)?;
     key.push(role as u8);
     Ok(key)
+}
+
+fn dependency_target(
+    selected: &mut Selected<'_, '_>,
+    refresh: &Refresh,
+    definition_revision: u64,
+    applied: PersistedLogId,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<RetainedSourceUse>> {
+    use meta_protocol::{
+        managed::iceberg::ManagedTableTarget,
+        source::materialization::{RetainedLogicalSource, capture_key},
+    };
+    let Some((_, reader, generation)) =
+        super::dependency_seed::selected(selected, &refresh.seed(), now)?
+    else {
+        return Ok(None);
+    };
+    let Some((at, Cell::Capture(capture))) = selected.table_cell::<Cell>(
+        capture_key(selected.generation, &generation.generation).map_err(err)?,
+    )?
+    else {
+        return Ok(None);
+    };
+    if at != generation.generation_revision {
+        return Ok(None);
+    }
+    let Some(SourceCell::ManagedIcebergTable(table)) =
+        selected.source(capture.table_key(selected.generation).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    let key = published::source_head_identity_key(
+        selected.generation,
+        &table.table_identity(),
+        &table.catalog_incarnation,
+    )
+    .map_err(err)?;
+    let Some(SourceCell::IcebergHead(head)) = selected.source(key)? else {
+        return Ok(None);
+    };
+    let IcebergInputProvenance::NativeMembershipEvidence {
+        digest,
+        canonical,
+        namespace,
+    } = IcebergInputProvenance::selected_native(&head, true).map_err(err)?
+    else {
+        return Ok(None);
+    };
+    let Some(policy) = super::native_origin::current_installed(selected, route, now, provider)?
+    else {
+        return Ok(None);
+    };
+    if policy
+        .body
+        .namespace(policy.original.clone())
+        .map_err(err)?
+        != *namespace
+    {
+        return Ok(None);
+    }
+    let req = &refresh.request;
+    let [source] = req.identity.sources.as_slice() else {
+        return Ok(None);
+    };
+    let Some(source) = source.logical() else {
+        return Ok(None);
+    };
+    if reader.intent.logical != source.name || generation.incarnation != source.incarnation {
+        return Ok(None);
+    }
+    Ok(Some(RetainedSourceUse {
+        owner: req.owner.clone(),
+        acceptance: req.acceptance,
+        subject: req.identity.subject.clone(),
+        incarnation: req.identity.incarnation,
+        definition_revision,
+        role: RetainedRole::Target,
+        source: ManagedTableTarget {
+            tenant: table.tenant.clone(),
+            catalog: table.catalog.clone(),
+            catalog_incarnation: table.catalog_incarnation.clone(),
+            schema: table.namespace.clone(),
+            table: table.table.clone(),
+            table_uuid: table.table_uuid,
+        },
+        logical: Some(RetainedLogicalSource {
+            original: source.clone(),
+            generation: generation.generation,
+            generation_revision: generation.generation_revision,
+        }),
+        catalog_revision: table.catalog_revision,
+        root: table.location.clone(),
+        metadata_uri: table.metadata_location.clone(),
+        metadata: generation.metadata,
+        head_revision: generation.native_head_revision,
+        snapshot: Some(generation.native_snapshot),
+        head_sha256: generation.native_head_sha256,
+        proof: OriginalSourceProof::Native {
+            membership_sha256: digest,
+            canonical,
+        },
+        held_at: applied,
+        released: None,
+    }))
 }
 
 pub(super) fn freeze_target(
@@ -137,9 +253,39 @@ pub(super) fn freeze_target(
     through: InstantValue,
     route: &MetaScopeRoute,
     provider: &rustls::crypto::CryptoProvider,
-) -> Result<([u8; 32], Vec<Change>), PlanError> {
-    let actual =
-        input(selected, refresh, now, through, route, provider)?.ok_or(PlanError::Denied)?;
+) -> Result<(RetainedSourceUse, Vec<Change>), PlanError> {
+    if refresh.dependency.is_some() {
+        let row = dependency_target(
+            selected,
+            refresh,
+            definition_revision,
+            applied,
+            route,
+            now,
+            provider,
+        )?
+        .ok_or(PlanError::Denied)?;
+        let changes = hold_changes(selected, &row, applied.index)?;
+        return Ok((row, changes));
+    }
+    if refresh.interval.is_some(){
+        let (preparation,target,_,_)=super::interval_preparation::current(&refresh.seed(),selected,route,now,provider,false)?
+            .ok_or(PlanError::Denied)?;
+        if preparation.original.definition_revision!=definition_revision{return Err(PlanError::Denied)}
+        return Ok((target,Vec::new()))
+    }
+    let [expected]=refresh.source_heads.as_slice() else{return Err(PlanError::Denied)};
+    let row=ordinary_target(selected,&refresh.request,*expected,definition_revision,applied,now,through,route,provider)?;
+    let changes = hold_changes(selected, &row, applied.index)?;
+    Ok((row, changes))
+}
+
+pub(super) fn ordinary_target(
+    selected:&mut Selected<'_, '_>,req:&meta_protocol::source::materialization::Request,expected:u64,
+    definition_revision:u64,applied:PersistedLogId,now:InstantValue,through:InstantValue,
+    route:&MetaScopeRoute,provider:&rustls::crypto::CryptoProvider,
+)->Result<RetainedSourceUse,PlanError>{
+    let actual=input_request(selected,req,expected,now,through,route,provider)?.ok_or(PlanError::Denied)?;
     let proof = match &actual.provenance {
         IcebergInputProvenance::NativeMembershipEvidence {
             digest, canonical, ..
@@ -156,11 +302,12 @@ pub(super) fn freeze_target(
         },
         _ => return Err(PlanError::Denied),
     };
-    let req = &refresh.request;
     let [source] = req.identity.sources.as_slice() else {
         return Err(PlanError::Denied);
     };
-    let Some(source)=source.ordinary() else{return Err(PlanError::Denied)};
+    let Some(source) = source.ordinary() else {
+        return Err(PlanError::Denied);
+    };
     let row = RetainedSourceUse {
         owner: req.owner.clone(),
         acceptance: req.acceptance,
@@ -169,6 +316,7 @@ pub(super) fn freeze_target(
         definition_revision,
         role: RetainedRole::Target,
         source: source.clone(),
+        logical: None,
         catalog_revision: actual.table.catalog_revision,
         root: actual.table.location,
         metadata_uri: actual.table.metadata_location,
@@ -180,6 +328,14 @@ pub(super) fn freeze_target(
         held_at: applied,
         released: None,
     };
+    Ok(row)
+}
+
+pub(super) fn hold_changes(
+    selected: &mut Selected<'_, '_>,
+    row: &RetainedSourceUse,
+    revision: u64,
+) -> Result<Vec<Change>, PlanError> {
     let g = selected.generation;
     let hold = row.hold().map_err(err)?;
     if selected
@@ -192,14 +348,165 @@ pub(super) fn freeze_target(
     {
         return Err(super::refresh::conflict());
     }
-    let digest = row.original_digest().map_err(err)?;
-    Ok((
+    Ok(vec![
+        super::refresh::put(Cell::RetainedSource(Box::new(row.clone())), g, revision)?,
+        super::refresh::put(Cell::RetainedHold(Box::new(hold)), g, revision)?,
+    ])
+}
+
+/// Freeze a genuine before/base only from the current published original
+/// generation, never from a caller-supplied copy or the latest source head.
+pub(super) fn freeze_interval(
+    selected: &mut Selected<'_, '_>,
+    refresh: &Refresh,
+    definition: &meta_protocol::source::materialization::Declaration,
+    target: &RetainedSourceUse,
+    applied:PersistedLogId,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> Result<(Option<[u8; 32]>, Vec<Change>), PlanError> {
+    let Some(interval)=&refresh.interval else{return Ok((None,Vec::new()))};
+    let (mut prepared,original,_,_)=super::interval_preparation::current(&refresh.seed(),selected,route,now,provider,false)?
+        .ok_or(PlanError::Denied)?;
+    if original!=*target||definition.active.as_ref().map(|v|v.id)!=Some(interval.base_generation){return Err(PlanError::Denied)}
+    // The primary freeze consumes the actual original pre-freeze hold cut,
+    // not a second retained source row.
+    prepared.consumed_at=Some(applied);
+    let seal=prepared.roster_sha256;
+    Ok((Some(seal),vec![super::refresh::put(Cell::IntervalPreparation(Box::new(prepared)),selected.generation,applied.index)?]))
+}
+
+pub(super) fn interval_roles(
+    selected:&mut Selected<'_, '_>,definition:&meta_protocol::source::materialization::Declaration,
+    definition_sha256:[u8;32],base_generation:[u8;16],before_retained_use_sha256:[u8;32],
+    before_snapshot:u64,target_snapshot:u64,target:&RetainedSourceUse,route:&MetaScopeRoute,
+    now:InstantValue,provider:&rustls::crypto::CryptoProvider,
+)->Result<(RetainedSourceUse,RetainedSourceUse),PlanError>{
+    use meta_protocol::{managed::iceberg::ManagedTableTarget,source::materialization::capture_key};
+    if target.snapshot != Some(target_snapshot)
+        || !matches!(&target.proof, OriginalSourceProof::Native { .. })
+    {
+        return Err(PlanError::Denied);
+    }
+    let g = selected.generation;
+    let Some(active) = &definition.active else {
+        return Err(super::refresh::conflict());
+    };
+    if active.id != base_generation {
+        return Err(super::refresh::conflict());
+    }
+    let Some((at, Cell::Capture(base))) =
+        selected.table_cell::<Cell>(capture_key(g, &active.id).map_err(err)?)?
+    else {
+        return Err(super::refresh::conflict());
+    };
+    if at >= target.held_at.index
+        || !base.matches(definition, at)
+        || base.refresh.definition_sha256 != definition_sha256
+        || base
+            .history_origin
+            .is_none_or(|v| v.definition_revision != target.definition_revision)
+    {
+        return Err(super::refresh::conflict());
+    }
+    let Some((_, Cell::RetainedSource(prior))) = selected.table_cell::<Cell>(selected_key(
+        g,
+        &base.refresh.request.owner.execution_id,
+        RetainedRole::Target,
+    )?)?
+    else {
+        return Err(PlanError::Denied);
+    };
+    if prior.original_digest().map_err(err)? != before_retained_use_sha256
+        || base.retained_target_sha256 != Some(before_retained_use_sha256)
+        || prior.owner != base.refresh.request.owner
+        || prior.acceptance != base.refresh.request.acceptance
+        || prior.subject != target.subject
+        || prior.source != target.source
+        || prior.snapshot != Some(before_snapshot)
+        || prior.catalog_revision != target.catalog_revision
+        || prior.root != target.root
+        || prior.metadata.scope_sha256 != target.metadata.scope_sha256
+        || prior.head_revision >= target.head_revision
+        || !matches!(&prior.proof, OriginalSourceProof::Native { .. })
+    {
+        return Err(PlanError::Denied);
+    }
+    let mut before = (*prior).clone();
+    before.owner = target.owner.clone();
+    before.acceptance = target.acceptance;
+    before.subject = target.subject.clone();
+    before.incarnation = target.incarnation;
+    before.definition_revision = target.definition_revision;
+    before.role = RetainedRole::Before;
+    before.held_at = target.held_at;
+    before.released = None;
+    let Some(generation) = super::materialization_reader::native_capture(selected, &base)? else {
+        return Err(PlanError::Denied);
+    };
+    let Some(SourceCell::ManagedIcebergTable(table)) =
+        selected.source(base.table_key(g).map_err(err)?)?
+    else {
+        return Err(PlanError::Denied);
+    };
+    let key =
+        published::source_head_identity_key(g, &table.table_identity(), &table.catalog_incarnation)
+            .map_err(err)?;
+    let Some(SourceCell::IcebergHead(head)) = selected.source(key)? else {
+        return Err(PlanError::Denied);
+    };
+    let IcebergInputProvenance::NativeMembershipEvidence {
         digest,
-        vec![
-            super::refresh::put(Cell::RetainedSource(Box::new(row)), g, applied.index)?,
-            super::refresh::put(Cell::RetainedHold(Box::new(hold)), g, applied.index)?,
-        ],
-    ))
+        canonical,
+        namespace,
+    } = IcebergInputProvenance::selected_native(&head, true).map_err(err)?
+    else {
+        return Err(PlanError::Denied);
+    };
+    let Some(policy) = super::native_origin::current_installed(selected, route, now, provider)?
+    else {
+        return Err(PlanError::Denied);
+    };
+    if policy
+        .body
+        .namespace(policy.original.clone())
+        .map_err(err)?
+        != *namespace
+    {
+        return Err(PlanError::Denied);
+    }
+    let physical = RetainedSourceUse {
+        owner: target.owner.clone(),
+        acceptance: target.acceptance,
+        subject: target.subject.clone(),
+        incarnation: target.incarnation,
+        definition_revision: target.definition_revision,
+        role: RetainedRole::BasePhysical,
+        source: ManagedTableTarget {
+            tenant: table.tenant.clone(),
+            catalog: table.catalog.clone(),
+            catalog_incarnation: table.catalog_incarnation.clone(),
+            schema: table.namespace.clone(),
+            table: table.table.clone(),
+            table_uuid: table.table_uuid,
+        },
+        logical: None,
+        catalog_revision: table.catalog_revision,
+        root: table.location.clone(),
+        metadata_uri: table.metadata_location.clone(),
+        metadata: generation.metadata,
+        head_revision: generation.native_head_revision,
+        snapshot: Some(generation.native_snapshot),
+        head_sha256: generation.native_head_sha256,
+        proof: OriginalSourceProof::Native {
+            membership_sha256: digest,
+            canonical,
+        },
+        held_at: target.held_at,
+        released: None,
+    };
+    Ok((before,physical))
 }
 
 /// Confirm that the original immutable target is still held before permitting
@@ -220,6 +527,7 @@ pub(super) fn target_held(
         Cell::Refresh {
             original,
             retained_target_sha256: Some(digest),
+            retained_interval_sha256,
             ..
         },
     )) = selected.table_cell::<Cell>(
@@ -231,6 +539,13 @@ pub(super) fn target_held(
     };
     if cut != frozen || original.as_ref() != refresh {
         return Ok(false);
+    }
+    if refresh.interval.is_some(){
+        let Some((prepared,target,_,_))=super::interval_preparation::current(&refresh.seed(),selected,route,now,provider,true)?
+            else{return Ok(false)};
+        return Ok(prepared.consumed_at.is_some_and(|at|at.index==frozen)
+            && target.original_digest().map_err(err)?==digest
+            && retained_interval_sha256==Some(prepared.roster_sha256))
     }
     let Some((at, Cell::RetainedSource(row))) = selected.table_cell(selected_key(
         g,
@@ -248,8 +563,7 @@ pub(super) fn target_held(
         || row.acceptance != request.acceptance
         || row.subject != request.identity.subject
         || row.incarnation != request.identity.incarnation
-        || request.identity.sources.as_slice() != [row.source.clone().into()]
-        || refresh.source_heads.as_slice() != [row.head_revision]
+        || !row.matches_refresh(refresh)
     {
         return Ok(false);
     }
@@ -258,6 +572,18 @@ pub(super) fn target_held(
         != Some((frozen, Cell::RetainedHold(Box::new(hold))))
     {
         return Ok(false);
+    }
+    if refresh.dependency.is_some() {
+        return Ok(dependency_target(
+            selected,
+            refresh,
+            row.definition_revision,
+            row.held_at,
+            route,
+            now,
+            provider,
+        )?
+        .is_some_and(|actual| actual == *row));
     }
     let Some(actual) = input(selected, refresh, now, through, route, provider)? else {
         return Ok(false);

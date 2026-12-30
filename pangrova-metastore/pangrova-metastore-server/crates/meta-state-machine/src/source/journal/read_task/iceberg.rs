@@ -16,6 +16,11 @@ pub(super) fn authorized(
     route: &MetaScopeRoute,
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<(InstantValue, Option<Box<IcebergWriteHead>>,Option<Vec<u8>>)>> {
+    if let Some(task)=approval.materialization.as_ref().filter(|task|task.dependency.is_some()){
+        if !approval.materialization_native{return Ok(None)}
+        return Ok(crate::source::apply::refresh::dependency_task_authority(selected,parent,approval.acceptance_sha256,task,input,route,now,provider)?
+            .map(|(until,head,evidence)|(expires_at.min(until),Some(head),Some(evidence))));
+    }
     let Some(mut request) = input.request(
         &approval.tenant,
         &approval.principal,

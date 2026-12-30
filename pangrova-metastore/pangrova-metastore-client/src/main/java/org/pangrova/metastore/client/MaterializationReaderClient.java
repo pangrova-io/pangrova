@@ -54,12 +54,39 @@ public final class MaterializationReaderClient {
         this.route = MetaWireCodec.encodeRoute(route);
     }
 
-    public record Request(DdlOwner owner, String acceptanceSha256, Scope scope, Name logical) {
+    /** The exact logical dependency of one original private writer. */
+    public record DependencyWrite(Name downstream,String catalogIncarnation,UUID incarnation,String definitionSha256,
+            long epoch,String originalSubjectSha256) {
+        public DependencyWrite {
+            Objects.requireNonNull(downstream);Objects.requireNonNull(incarnation);
+            if(catalogIncarnation==null||catalogIncarnation.isBlank()||incarnation.equals(new UUID(0,0))||epoch<=0)throw invalid();
+            digestBytes(definitionSha256);digestBytes(originalSubjectSha256);
+        }
+        private void writeFields(DataOutputStream out,String tenant)throws IOException{
+            text(out,tenant,MAX_TEXT);text(out,downstream.catalog(),MAX_IDENTIFIER);text(out,downstream.schema(),MAX_IDENTIFIER);
+            text(out,downstream.table(),MAX_IDENTIFIER);text(out,catalogIncarnation,MAX_IDENTIFIER);
+            out.writeLong(incarnation.getMostSignificantBits());out.writeLong(incarnation.getLeastSignificantBits());
+            out.write(digestBytes(definitionSha256));out.writeLong(epoch);
+        }
+        private String refreshSubject(Request original){
+            var fields=SourceCatalogIntentCodec.encode(out->{out.write(original.originalBody());writeFields(out,original.scope().tenant());});
+            return java.util.HexFormat.of().formatHex(hash(ascii("PANGROVA-META-MATERIALIZATION-DEPENDENCY-WRITE-V17\0"),fields));
+        }
+        public static DependencyWrite refresh(Request original,Name downstream,String catalogIncarnation,UUID incarnation,
+                String definitionSha256,long epoch){
+            if(original.dependency().isPresent()||epoch<=1)throw invalid();
+            var proposed=new DependencyWrite(downstream,catalogIncarnation,incarnation,definitionSha256,epoch,definitionSha256);
+            return new DependencyWrite(downstream,catalogIncarnation,incarnation,definitionSha256,epoch,proposed.refreshSubject(original));
+        }
+    }
+
+    public record Request(DdlOwner owner, String acceptanceSha256, Scope scope, Name logical,Optional<DependencyWrite> dependency) {
         public Request {
             Objects.requireNonNull(owner);
             digestBytes(acceptanceSha256);
             Objects.requireNonNull(scope);
-            Objects.requireNonNull(logical);
+            Objects.requireNonNull(logical);Objects.requireNonNull(dependency);
+            if(dependency.filter(value->value.downstream().equals(logical)).isPresent())throw invalid();
             if (logical.schema().equalsIgnoreCase("__pangrova_materializations")
                     || logical.table().toLowerCase(java.util.Locale.ROOT).startsWith("__pangrova_mat_")
                     || logical.table().toLowerCase(java.util.Locale.ROOT).startsWith("__pg_dt_")) {
@@ -67,7 +94,8 @@ public final class MaterializationReaderClient {
             }
         }
 
-        byte[] body() {
+        public Request(DdlOwner owner,String acceptanceSha256,Scope scope,Name logical){this(owner,acceptanceSha256,scope,logical,Optional.empty());}
+        byte[] originalBody() {
             return SourceCatalogIntentCodec.encode(out -> {
                 SourceCatalogIntentCodec.writeOwner(out, owner);
                 out.write(digestBytes(acceptanceSha256));
@@ -77,6 +105,17 @@ public final class MaterializationReaderClient {
                 out.writeLong(scope.minimumPublicationRevision());
                 writeName(out);
             });
+        }
+
+        byte[] body(){
+            var original=originalBody();
+            if(dependency.isEmpty())return original;
+            var exact=dependency.orElseThrow();
+            if(exact.epoch()>1&&!exact.refreshSubject(this).equals(exact.originalSubjectSha256()))throw invalid();
+            if(exact.epoch()==1){var digest=java.nio.ByteBuffer.wrap(hash(owner.anchor().executionId().getBytes(java.nio.charset.StandardCharsets.UTF_8),new byte[0]));
+                if(!exact.incarnation().equals(new UUID(digest.getLong(),digest.getLong())))throw invalid();}
+            return SourceCatalogIntentCodec.encode(out->{out.write(original);out.writeByte(0x78);exact.writeFields(out,scope.tenant());
+                out.write(digestBytes(exact.originalSubjectSha256()));});
         }
 
         private void writeName(DataOutputStream out) throws IOException {

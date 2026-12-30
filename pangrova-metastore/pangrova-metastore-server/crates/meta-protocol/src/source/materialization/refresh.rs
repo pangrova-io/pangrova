@@ -21,6 +21,7 @@ pub struct TaskSelection {
     pub reservation: Hash,
     pub output: Hash,
     pub authorization: Hash,
+    pub dependency:Option<DependencyTaskSelection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +32,8 @@ pub struct Refresh {
     pub definition_sha256: Hash,
     pub source_heads: Vec<u64>,
     pub bootstrap_create_sha256: Option<Hash>,
+    pub interval:Option<Interval>,
+    pub dependency:Option<DependencySeedBinding>,
 }
 
 pub fn refresh_key(g: u64, execution: &str) -> Result<Vec<u8>, CodecError> {
@@ -136,6 +139,7 @@ impl Refresh {
             request: self.request.clone(),
             definition_sha256: self.definition_sha256,
             bootstrap_create_sha256: self.bootstrap_create_sha256,
+            interval:self.interval.clone(),dependency:self.dependency.clone(),
             source_heads: self.source_heads.clone(),
             prepared: self.prepared.clone(),
             target: crate::object::ImmutableObjectTarget {
@@ -185,7 +189,9 @@ impl Refresh {
             &self.metadata.object_key,
         )?;
         self.metadata.append(p, MAX_BODY)?;
-        append_bootstrap(p, &self.request, self.bootstrap_create_sha256)
+        append_bootstrap(p, &self.request, self.bootstrap_create_sha256)?;
+        interval::append_interval(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref())?;
+        dependency_reader::append_seed(p,&self.request,self.bootstrap_create_sha256,self.interval.as_ref(),self.dependency.as_ref())
     }
 
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -197,13 +203,15 @@ impl Refresh {
         let prepared = Box::new(ManagedIcebergTable::read(r)?);
         let metadata = ImmutableObjectRef::read(r, MAX_BODY)?;
         let bootstrap_create_sha256 = read_bootstrap(r, &request)?;
+        let interval=interval::read_interval(r,&request,bootstrap_create_sha256)?;
+        let dependency=dependency_reader::read_seed(r,&request,bootstrap_create_sha256,interval.as_ref())?;
         Ok(Self {
             request,
             definition_sha256,
             source_heads,
             prepared,
             metadata,
-            bootstrap_create_sha256,
+            bootstrap_create_sha256,interval,dependency,
         })
     }
 
@@ -282,6 +290,7 @@ pub struct Capture {
     pub accepted_at: InstantValue,
     pub history_origin:Option<history::AttemptOrigin>,
     pub retained_target_sha256:Option<Hash>,
+    pub retained_interval_sha256:Option<Hash>,
     pub published_at: InstantValue,
     pub redo: ImmutableObjectRef,
     pub proposal: ImmutableObjectRef,
@@ -356,7 +365,9 @@ impl Capture {
         self.redo.append(p, MAX_BODY)?;
         self.proposal.append(p, MAX_BODY)?;
         history::AttemptOrigin::append_optional(self.history_origin,p)?;
-        super::retained::append_commitment(self.retained_target_sha256,self.history_origin,p)
+        super::retained::append_commitment(self.retained_target_sha256,self.history_origin,p)?;
+        if self.retained_interval_sha256.is_some()&&self.retained_target_sha256.is_none(){return Err(CodecError::Inconsistent);}
+        interval::append_roster(self.retained_interval_sha256,self.refresh.interval.as_ref(),p)
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         Ok(Self {
@@ -373,6 +384,7 @@ impl Capture {
             proposal: ImmutableObjectRef::read(r, MAX_BODY)?,
             history_origin:history::AttemptOrigin::read_optional(r)?,
             retained_target_sha256:super::retained::read_commitment(r)?,
+            retained_interval_sha256:interval::read_roster(r)?,
         })
     }
 }
@@ -394,6 +406,7 @@ mod tests {
     fn refresh() -> Refresh {
         Refresh {
             bootstrap_create_sha256: None,
+            interval:None,dependency:None,
             request: Request {
                 owner: DdlExecutionOwner {
                     execution_id: "refresh".into(),
@@ -502,6 +515,7 @@ mod tests {
             accepted_at: at,
             history_origin: None,
             retained_target_sha256:None,
+            retained_interval_sha256:None,
         };
         assert_eq!(
             MaterializationCell::decode(&frozen.encode(11).unwrap()).unwrap(),
@@ -515,12 +529,57 @@ mod tests {
     }
 
     #[test]
+    fn interval_is_distinct_from_full_and_requires_original_three_role_seal(){
+        let mut refresh=refresh();refresh.request.epoch=2;
+        let full=refresh.operation_id().unwrap();
+        refresh.interval=Some(Interval{kind:IntervalKind::AppendOnly,base_generation:[0x66;16],before_retained_use_sha256:[0x31;32],
+            before_snapshot:17,target_snapshot:23,exact_sdk_interval_sha256:[0x32;32],preparation_sha256:[0x67;32]});
+        assert_ne!(refresh.operation_id().unwrap(),full);
+        let bytes={let mut out=Vec::new();refresh.append(&mut out).unwrap();out};
+        let mut cursor=Cursor::new(&bytes);assert_eq!(Refresh::read(&mut cursor).unwrap(),refresh);cursor.finish().unwrap();
+        let origin=history::AttemptOrigin{definition_revision:4,trigger:history::Trigger::Manual};
+        let accepted_at=InstantValue{epoch_second:100,nano:0};
+        let cell=|interval_seal|MaterializationCell::Refresh{original:Box::new(refresh.clone()),accepted_at,history_origin:Some(origin),
+            retained_target_sha256:Some([0x41;32]),retained_interval_sha256:interval_seal};
+        assert!(cell(None).encode(10).is_err());
+        let complete=cell(Some([0x42;32]));assert_eq!(MaterializationCell::decode(&complete.encode(10).unwrap()).unwrap(),(10,complete));
+        assert_eq!(Attempt::selected_origin(&refresh,accepted_at,None,Some(origin)).fact.kind,history::RefreshKind::AppendOnly);
+        let mut wrong=refresh.clone();wrong.request.epoch=1;assert!(wrong.operation_id().is_err());
+        let mut wrong=refresh.clone();wrong.interval.as_mut().unwrap().target_snapshot=17;assert!(wrong.operation_id().is_err());
+    }
+
+    #[test]
+    fn original_interval_preparation_is_single_owner_and_seed_consumes_its_exact_subject(){
+        let mut refresh=refresh();refresh.request.epoch=2;
+        refresh.source_heads=vec![8];
+        let intent=IntervalPreparationIntent{request:refresh.request.clone(),publication_revision:7,definition_revision:4,
+            definition_sha256:refresh.definition_sha256,kind:IntervalKind::AppendOnly,base_generation:[0x66;16],
+            before_retained_use_sha256:[0x31;32],before_snapshot:17,target_snapshot:23,target_head_revision:8,target_head_sha256:[0x51;32]};
+        assert_eq!(IntervalPreparationIntent::decode(&intent.body().unwrap()).unwrap(),intent);
+        refresh.interval=Some(Interval{kind:intent.kind,base_generation:intent.base_generation,before_retained_use_sha256:intent.before_retained_use_sha256,
+            before_snapshot:intent.before_snapshot,target_snapshot:intent.target_snapshot,exact_sdk_interval_sha256:[0x32;32],preparation_sha256:intent.digest().unwrap()});
+        assert!(intent.matches_seed(&refresh.seed()));
+        assert_eq!(refresh.seed().subject_statement_sha256().unwrap(),intent.digest().unwrap());
+        let mut changed=intent.clone();changed.target_snapshot+=1;
+        assert_eq!(changed.operation_id().unwrap(),intent.operation_id().unwrap());
+        assert_ne!(changed.digest().unwrap(),intent.digest().unwrap());assert!(!changed.matches_seed(&refresh.seed()));
+        let held=PersistedLogId{term:1,node_id:1,index:9};
+        let mut prepared=IntervalPreparation{original:intent,held_at:held,roster_sha256:[0x42;32],consumed_at:None};
+        let row=MaterializationCell::IntervalPreparation(Box::new(prepared.clone()));
+        assert_eq!(MaterializationCell::decode(&row.encode(9).unwrap()).unwrap(),(9,row.clone()));
+        assert!(row.encode(10).is_err());
+        prepared.consumed_at=Some(PersistedLogId{term:1,node_id:1,index:11});
+        let frozen=MaterializationCell::IntervalPreparation(Box::new(prepared));
+        assert_eq!(MaterializationCell::decode(&frozen.encode(11).unwrap()).unwrap(),(11,frozen));
+    }
+
+    #[test]
     fn history_keeps_actual_scheduled_definition_cut() {
         let refresh=refresh();
         let selected=history::AttemptOrigin{definition_revision:7,trigger:history::Trigger::Scheduled};
         let now=InstantValue{epoch_second:101,nano:0};
         let cell=MaterializationCell::Refresh{original:Box::new(refresh.clone()),accepted_at:now,
-            history_origin:Some(selected),retained_target_sha256:Some([11;32])};
+            history_origin:Some(selected),retained_target_sha256:Some([11;32]),retained_interval_sha256:None};
         assert_eq!(MaterializationCell::decode(&cell.encode(9).unwrap()).unwrap(),(9,cell));
         let attempt=Attempt::selected_origin(&refresh,now,None,Some(selected));
         assert_eq!(attempt.fact.definition_revision,7);
@@ -554,6 +613,18 @@ mod tests {
             bytes[offset..].copy_from_slice(&millis.to_be_bytes());
             assert!(Intent::read(&mut Cursor::new(&bytes)).is_err());
         }
+    }
+
+    #[test]
+    fn explicit_cascade_control_is_not_an_ordinary_drop(){
+        let restrict=Intent{request:refresh().request,action:Action::Drop};
+        let cascade=Intent{request:restrict.request.clone(),action:Action::DropCascade};
+        assert_eq!(cascade.number(),10);
+        assert_ne!(restrict.statement_sha256().unwrap(),cascade.statement_sha256().unwrap());
+        assert_ne!(restrict.operation_id().unwrap(),cascade.operation_id().unwrap());
+        let mut bytes=Vec::new();cascade.append(&mut bytes).unwrap();
+        let mut cursor=Cursor::new(&bytes);assert_eq!(Intent::read(&mut cursor).unwrap(),cascade);cursor.finish().unwrap();
+        let mut invalid=cascade;invalid.request.epoch=0;assert!(invalid.statement_sha256().is_err());
     }
 
     #[test]
@@ -622,6 +693,7 @@ mod tests {
             accepted_at,
             history_origin:None,
             retained_target_sha256:None,
+            retained_interval_sha256:None,
         };
         assert_eq!(
             cell.key(1).unwrap(),
@@ -765,6 +837,7 @@ mod tests {
             accepted_at: at(103),
             history_origin:None,
             retained_target_sha256:None,
+            retained_interval_sha256:None,
         };
         let accepted_key = accepted.key(1).unwrap();
         let accepted_bytes = accepted.encode(11).unwrap();
@@ -790,6 +863,7 @@ mod tests {
             accepted_at,
             history_origin:None,
             retained_target_sha256:None,
+            retained_interval_sha256:None,
             published_at: at(109),
             redo: reference("redo", 7),
             proposal: reference("proposal", 6),

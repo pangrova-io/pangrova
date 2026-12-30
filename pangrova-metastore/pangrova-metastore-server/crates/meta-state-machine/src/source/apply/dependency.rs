@@ -3,7 +3,7 @@
 //! and an original direct/adjacent index is never a second business authority.
 use super::*;
 use meta_protocol::source::materialization::{
-    DependencyLink, Identity, LogicalDependency, MaterializationCell as Cell,
+    Declaration, DependencyLink, Identity, LogicalDependency, MAX_HEADS, MaterializationCell as Cell,
 };
 
 fn key(
@@ -131,6 +131,13 @@ pub(super) fn drop_links(
     if blocked || !complete || selected.exhausted {
         return Err(super::refresh::conflict());
     }
+    drop_outgoing(selected,identity)
+}
+
+pub(super) fn drop_outgoing(
+    selected:&mut Selected<'_, '_>,identity:&Identity,
+)->Result<Vec<Change>,PlanError>{
+    let g=selected.generation;
     let mut changes = Vec::new();
     for source in identity
         .sources
@@ -144,4 +151,69 @@ pub(super) fn drop_links(
         changes.push(Change::Delete(link.counterpart().key(g).map_err(err)?));
     }
     Ok(changes)
+}
+
+
+/// Enumerate the complete, bidirectional live dependency closure from the same
+/// selected Raft view. No input SQL/caller list can forge a dependent or omit
+/// one. The old contract requires dependents first and original per-target
+/// authorization before retiring any name.
+pub(super) fn cascade_order(
+    selected:&mut Selected<'_, '_>,root:Box<Declaration>,
+)->Result<Vec<Box<Declaration>>,PlanError>{
+    use std::collections::BTreeSet;
+    fn visit(selected:&mut Selected<'_, '_>,row:Box<Declaration>,path:&mut BTreeSet<[u8;16]>,
+        seen:&mut BTreeSet<[u8;16]>,order:&mut Vec<Box<Declaration>>)->Result<(),PlanError>{
+        let identity=&row.identity;
+        if path.contains(&identity.incarnation){return Err(super::refresh::conflict())}
+        if seen.contains(&identity.incarnation){return Ok(())}
+        if path.len()>=64 || order.len()+path.len()>=MAX_HEADS{return Err(PlanError::Denied)}
+        path.insert(identity.incarnation);
+        let g=selected.generation;
+        let Some(schedule)=super::materialization::schedule(selected,&row)? else{return Err(PlanError::Denied)};
+        let incoming=DependencyLink::prefix(g,&identity.name.tenant,identity.incarnation,true).map_err(err)?;
+        let mut links=Vec::new();
+        let complete=selected.table_range::<Cell>(&incoming,MAX_HEADS,|_,page|{
+            for (revision,cell) in page.rows{
+                let Cell::Dependency(link)=cell else{return Err(err("logical dependency reverse kind changed"))};
+                if !link.reverse || link.fact.upstream.name!=identity.name
+                    || link.fact.upstream.catalog_incarnation!=identity.catalog_incarnation
+                    || link.fact.upstream.incarnation!=identity.incarnation
+                    || link.fact.downstream_definition_revision!=revision
+                    || link.upstream_definition_revision!=schedule.definition_revision {
+                    return Err(err("logical dependency reverse identity changed"))
+                }
+                links.push((revision,link));
+            }
+            Ok(())
+        })?;
+        if !complete||selected.exhausted{return Err(PlanError::Denied)}
+        for (revision,reverse) in links{
+            let downstream=&reverse.fact.downstream;
+            let logical=LogicalDependency{name:downstream.name.clone(),catalog_incarnation:downstream.catalog_incarnation.clone(),
+                incarnation:downstream.incarnation};
+            let Some((_,Cell::Declared(dependent)))=selected.table_cell::<Cell>(logical.key(g).map_err(err)?)?
+                else{return Err(super::refresh::conflict())};
+            if dependent.identity.name!=downstream.name||dependent.identity.catalog_incarnation!=downstream.catalog_incarnation
+                ||dependent.identity.incarnation!=downstream.incarnation{return Err(super::refresh::conflict())}
+            let Some(dependent_schedule)=super::materialization::schedule(selected,&dependent)? else{return Err(PlanError::Denied)};
+            let upstream=LogicalDependency{name:identity.name.clone(),catalog_incarnation:identity.catalog_incarnation.clone(),
+                incarnation:identity.incarnation};
+            if dependent_schedule.definition_revision!=revision
+                || !dependent.identity.sources.iter().any(|source|source.logical()==Some(&upstream))
+                || !matches!(direct(selected,&dependent.identity,&upstream)?,Some((at,link))
+                    if at==revision && link.counterpart()==*reverse){
+                return Err(super::refresh::conflict())
+            }
+            visit(selected,dependent,path,seen,order)?;
+        }
+        path.remove(&identity.incarnation);
+        if !seen.insert(identity.incarnation){return Err(super::refresh::conflict())}
+        order.push(row);
+        Ok(())
+    }
+    let mut order=Vec::new();
+    visit(selected,root,&mut BTreeSet::new(),&mut BTreeSet::new(),&mut order)?;
+    if selected.exhausted{return Err(PlanError::Denied)}
+    Ok(order)
 }

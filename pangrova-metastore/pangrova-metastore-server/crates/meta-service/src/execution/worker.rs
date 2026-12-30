@@ -98,7 +98,7 @@ impl ExecutionOwnerService {
         let materialization_reader = !w.materialization_reader_approval.is_empty();
         let protected_lance=!w.protected_lance_read_approval.is_empty();
         let materialization_empty=w.materialization_approval.starts_with(b"\xffMAE");
-        let materialization_native=w.materialization_approval.starts_with(b"\xffMNF");
+        let materialization_native=w.materialization_approval.starts_with(b"\xffMNF")||w.materialization_approval.starts_with(b"\xffMDW");
         let request_limit = if materialization_reader { transport::WORKER_MRD_REQUEST_BYTES } else { transport::WORKER_PROOF_BYTES };
         if w.encoded_len() > request_limit {
             return Err(invalid("original Worker task proof request bound"));

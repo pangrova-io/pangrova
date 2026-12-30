@@ -55,6 +55,7 @@ public final class MaterializationAuthorityClient {
 
     private final MaterializationSeedClient seeds;
     private final MaterializationReaderClient readers;
+    private final MaterializationIntervalClient intervals;
 
     MaterializationAuthorityClient(Channel channel, MetaRoute route, String leaf) {
         this.channel = Objects.requireNonNull(channel);
@@ -62,6 +63,7 @@ public final class MaterializationAuthorityClient {
         if (!SOURCE.equals(this.route.getScopeId())) throw invalid();
         seeds = new MaterializationSeedClient(channel, route, leaf);
         readers = new MaterializationReaderClient(channel, route);
+        intervals = new MaterializationIntervalClient(channel, route);
     }
 
     /** Private metadata staging on the same admitted Coordinator channel. */
@@ -73,6 +75,9 @@ public final class MaterializationAuthorityClient {
     public MaterializationReaderClient readers() {
         return readers;
     }
+
+    /** Original same-owner retained endpoints, not historical directory access. */
+    public MaterializationIntervalClient intervals() { return intervals; }
 
     /** Bound to a current elected maintenance process; this does not grant a refresh. */
     public MaterializationScheduleReader schedules(

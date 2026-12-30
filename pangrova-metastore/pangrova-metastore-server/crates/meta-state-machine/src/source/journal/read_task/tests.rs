@@ -618,6 +618,7 @@ fn reject_nonmatching_dispatches(deny: impl Fn(fn(&mut TaskWindowRoot, &mut Task
             coverage: TaskWindowCoverage::EMPTY,
             output_manifest: None,
             report_sha256: [0; 32],
+            native_fragment_sha256: None,
         });
     });
     deny(|_, s| {
@@ -639,6 +640,7 @@ fn reject_nonmatching_dispatches(deny: impl Fn(fn(&mut TaskWindowRoot, &mut Task
             coverage: TaskWindowCoverage::EMPTY,
             output_manifest: None,
             report_sha256: [24; 32],
+            native_fragment_sha256: None,
         });
     });
 }

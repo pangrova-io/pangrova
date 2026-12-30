@@ -143,6 +143,7 @@ fn superseded_dispatch_is_charged_until_drain_is_proven() {
         coverage: TaskWindowCoverage::EMPTY,
         output_manifest: None,
         report_sha256: [0; 32],
+        native_fragment_sha256: None,
     });
     let encoded = history.encode(4).unwrap();
     let (_, restored) = TaskWindowSlot::decode(&encoded).unwrap();

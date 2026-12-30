@@ -94,48 +94,144 @@ impl SourceSnapshotContext<'_, '_> {
         Ok(())
     }
 
-    fn check_retained_target(&mut self,refresh:&Refresh,seal:Option<[u8;32]>,published:bool,revision:u64)->io::Result<()> {
+    fn retained_role(&mut self,refresh:&Refresh,role:RetainedRole)->io::Result<(u64,Box<RetainedSourceUse>)>{
+        let mut key=retained_source_prefix(self.generation,&refresh.request.owner.execution_id).map_err(err)?;key.push(role as u8);
+        let (at,Cell::RetainedSource(row))=self.publication_row(key)? else{return Err(err("refresh lost original retained role"))};
+        if row.role!=role||row.owner!=refresh.request.owner||row.acceptance!=refresh.request.acceptance
+            ||row.subject!=refresh.request.identity.subject||row.incarnation!=refresh.request.identity.incarnation{return Err(err("retained role changed original owner"));}
+        Ok((at,row))
+    }
+    fn check_retained_target(&mut self,refresh:&Refresh,seal:Option<[u8;32]>,interval_seal:Option<[u8;32]>,published:bool,revision:u64)->io::Result<()> {
         let Some(seal)=seal else{return Ok(())};
-        let mut key=retained_source_prefix(self.generation,&refresh.request.owner.execution_id).map_err(err)?;
-        key.push(RetainedRole::Target as u8);
-        let (at,Cell::RetainedSource(row))=self.publication_row(key)? else{return Err(err("refresh lost original retained source"))};
-        if row.original_digest().map_err(err)?!=seal || row.owner!=refresh.request.owner || row.acceptance!=refresh.request.acceptance
-            || row.subject!=refresh.request.identity.subject||row.incarnation!=refresh.request.identity.incarnation
-            || refresh.request.identity.sources.as_slice()!=[row.source.clone().into()]||refresh.source_heads.as_slice()!=[row.head_revision]
-            || (if published{row.held_at.index>=revision}else{row.held_at.index!=revision})
+        let (at,row)=self.retained_role(refresh,RetainedRole::Target)?;
+        if row.original_digest().map_err(err)?!=seal
+            || !row.matches_refresh(refresh)
+            || (if published||refresh.interval.is_some(){row.held_at.index>=revision}else{row.held_at.index!=revision})
             || (row.released.is_none()&&at!=row.held_at.index) {
             return Err(err("refresh changed original retained source"));
         }
+        if let Some(logical)=&row.logical{
+            let (cut,Cell::Capture(upstream))=self.publication_row(capture_key(self.generation,&logical.generation).map_err(err)?)? else{return Err(err("retained logical source lost its actual original generation"))};
+            if cut!=logical.generation_revision||upstream.declaration.identity.incarnation!=logical.original.incarnation
+                ||upstream.declaration.identity.name!=logical.original.name||upstream.table_uuid!=row.source.table_uuid||upstream.head_revision!=row.head_revision{
+                return Err(err("retained logical source changed original physical generation"));
+            }
+        }
+        if let Some(interval)=&refresh.interval{
+            use meta_protocol::source::materialization::{retained_interval_roster,interval_preparation_key};
+            let (prep_at,Cell::IntervalPreparation(preparation))=self.publication_row(interval_preparation_key(self.generation,&refresh.request.owner.execution_id).map_err(err)?)?
+                else{return Err(err("interval freeze lost its original prepared read"))};
+            let Some(consumed)=preparation.consumed_at else{return Err(err("interval prepared cut was not consumed"))};
+            if prep_at!=consumed.index||preparation.held_at!=row.held_at||preparation.roster_sha256!=interval_seal.unwrap_or([0;32])
+                ||!preparation.original.matches_seed(&refresh.seed())
+                ||(if published{consumed.index>=revision}else{consumed.index!=revision}){
+                return Err(err("interval changed original prepared read cut"))
+            }
+            let (_,before)=self.retained_role(refresh,RetainedRole::Before)?;
+            let (_,physical)=self.retained_role(refresh,RetainedRole::BasePhysical)?;
+            if interval_seal!=Some(retained_interval_roster(&row,&before,&physical).map_err(err)?)
+                ||row.snapshot!=Some(interval.target_snapshot)||before.snapshot!=Some(interval.before_snapshot)
+                ||row.released!=before.released||row.released!=physical.released{return Err(err("torn retained interval roles"));}
+            let (base_at,Cell::Capture(base))=self.publication_row(capture_key(self.generation,&interval.base_generation).map_err(err)?)? else{return Err(err("interval original base capture missing"))};
+            let (_,base_target)=self.retained_role(&base.refresh,RetainedRole::Target)?;
+            if base_at>=row.held_at.index||base.refresh.definition_sha256!=refresh.definition_sha256
+                ||base.retained_target_sha256!=Some(interval.before_retained_use_sha256)||base_target.original_digest().map_err(err)?!=interval.before_retained_use_sha256
+                ||base_target.source!=before.source||base_target.metadata!=before.metadata||base_target.proof!=before.proof
+                ||base_target.snapshot!=before.snapshot||base_target.head_sha256!=before.head_sha256||base_target.head_revision!=before.head_revision
+                ||physical.source.table_uuid!=base.table_uuid||physical.head_revision!=base.head_revision{return Err(err("interval changed original BEFORE or BASE capture"));}
+        }else if interval_seal.is_some(){return Err(err("FULL has interval retention"));}
         Ok(())
     }
 
     fn check_retained_source(&mut self,revision:u64,row:&RetainedSourceUse)->io::Result<()> {
         let g=self.generation;
-        // No historical role or source vector is invented until the actual
-        // incremental planner persists its own original before/base evidence.
-        if row.role!=RetainedRole::Target{return Err(err("unsupported retained source role"))}
         let hold=row.hold().map_err(err)?;
         let hold_key=hold.key(g).map_err(err)?;
         if row.released.is_some(){
             if self.optional_record(hold_key)?.is_some(){return Err(err("released retained source has reverse hold"));}
         } else if self.publication_row(hold_key)?!=(revision,Cell::RetainedHold(Box::new(hold))){return Err(err("retained source lacks its original reverse hold"));}
         let key=refresh_key(g,&row.owner.execution_id).map_err(err)?;
-        let (at,refresh,seal,origin,published)=if self.optional_record(key.clone())?.is_some(){
-            let (at,Cell::Refresh{original,retained_target_sha256,history_origin,..})=self.publication_row(key)? else{return Err(err("retained source original freeze changed"))};
-            (at,*original,retained_target_sha256,history_origin,false)
+        let (at,refresh,seal,interval_seal,origin,published)=if self.optional_record(key.clone())?.is_some(){
+            let (at,Cell::Refresh{original,retained_target_sha256,retained_interval_sha256,history_origin,..})=self.publication_row(key)? else{return Err(err("retained source original freeze changed"))};
+            (at,*original,retained_target_sha256,retained_interval_sha256,history_origin,false)
         }else{
-            let (at,Cell::Capture(capture))=self.publication_row(capture_key(g,&row.attempt()).map_err(err)?)? else{return Err(err("retained source original capture missing"))};
-            (at,capture.refresh,capture.retained_target_sha256,capture.history_origin,true)
+            let capture_key=capture_key(g,&row.attempt()).map_err(err)?;
+            if self.optional_record(capture_key.clone())?.is_none(){
+                let (at,Cell::IntervalPreparation(preparation))=self.publication_row(
+                    meta_protocol::source::materialization::interval_preparation_key(g,&row.owner.execution_id).map_err(err)?)?
+                    else{return Err(err("retained source lost original freeze or preparation"))};
+                if preparation.consumed_at.is_some()||preparation.held_at!=row.held_at||preparation.original.request.owner!=row.owner{
+                    return Err(err("unconsumed interval hold changed original cut"))
+                }
+                return self.check_interval_preparation(at,&preparation)
+            }
+            let (at,Cell::Capture(capture))=self.publication_row(capture_key)? else{return Err(err("retained source original capture missing"))};
+            (at,capture.refresh,capture.retained_target_sha256,capture.retained_interval_sha256,capture.history_origin,true)
         };
         let Some(origin)=origin else{return Err(err("retained source original definition cut missing"))};
-        if origin.definition_revision!=row.definition_revision || seal!=Some(row.original_digest().map_err(err)?) {
+        if origin.definition_revision!=row.definition_revision ||row.role==RetainedRole::Target&&seal!=Some(row.original_digest().map_err(err)?)
+            ||row.role!=RetainedRole::Target&&interval_seal.is_none() {
             return Err(err("retained source primary original commitment changed"));
         }
-        self.check_retained_target(&refresh,seal,published,at)
+        self.check_retained_target(&refresh,seal,interval_seal,published,at)
+    }
+
+    fn check_interval_preparation(&mut self,revision:u64,prepared:&meta_protocol::source::materialization::IntervalPreparation)->io::Result<()>{
+        let g=self.generation;
+        let intent=&prepared.original;
+        let get=|check:&mut Self,role:RetainedRole|->io::Result<Box<RetainedSourceUse>>{
+            let mut key=retained_source_prefix(g,&intent.request.owner.execution_id).map_err(err)?;key.push(role as u8);
+            let (at,Cell::RetainedSource(row))=check.publication_row(key)? else{return Err(err("interval preparation lost original role"))};
+            if row.held_at!=prepared.held_at||row.role!=role||row.released.is_none()&&at!=prepared.held_at.index{
+                return Err(err("interval preparation role cut changed"))
+            }
+            let hold=row.hold().map_err(err)?;let key=hold.key(g).map_err(err)?;
+            if row.released.is_some(){
+                if check.optional_record(key)?.is_some(){return Err(err("released prepared role still owns hold"))}
+            }else if check.publication_row(key)?!=(at,Cell::RetainedHold(Box::new(hold))){
+                return Err(err("interval preparation missing original reverse hold"))
+            }
+            Ok(row)
+        };
+        let target=get(self,RetainedRole::Target)?;let before=get(self,RetainedRole::Before)?;let physical=get(self,RetainedRole::BasePhysical)?;
+        prepared.require_roles(&target,&before,&physical).map_err(err)?;
+        let (base_at,Cell::Capture(base))=self.publication_row(capture_key(g,&intent.base_generation).map_err(err)?)?
+            else{return Err(err("interval preparation original base missing"))};
+        let (_,previous)=self.retained_role(&base.refresh,RetainedRole::Target)?;
+        if base_at>=prepared.held_at.index||base.refresh.definition_sha256!=intent.definition_sha256
+            ||base.retained_target_sha256!=Some(intent.before_retained_use_sha256)
+            ||previous.original_digest().map_err(err)?!=intent.before_retained_use_sha256
+            ||previous.metadata!=before.metadata||previous.source!=before.source||previous.proof!=before.proof
+            ||previous.snapshot!=before.snapshot||previous.head_revision!=before.head_revision||previous.head_sha256!=before.head_sha256
+            ||base.table_uuid!=physical.source.table_uuid||base.head_revision!=physical.head_revision{
+            return Err(err("interval preparation original BEFORE or BASE changed"))
+        }
+        let refresh_key=refresh_key(g,&intent.request.owner.execution_id).map_err(err)?;
+        let capture_key=capture_key(g,&target.attempt()).map_err(err)?;
+        if let Some(consumed)=prepared.consumed_at{
+            if revision!=consumed.index{return Err(err("interval preparation consumed revision changed"))}
+            if self.optional_record(refresh_key.clone())?.is_some(){
+                let (at,Cell::Refresh{original,retained_interval_sha256,..})=self.publication_row(refresh_key)?
+                    else{return Err(err("original interval freeze changed"))};
+                if at!=revision||!intent.matches_seed(&original.seed())||retained_interval_sha256!=Some(prepared.roster_sha256){
+                    return Err(err("interval freeze consumed a different preparation"))
+                }
+            }else{
+                let (at,Cell::Capture(capture))=self.publication_row(capture_key)?
+                    else{return Err(err("consumed interval lost its original capture"))};
+                if at<=revision||!intent.matches_seed(&capture.refresh.seed())||capture.retained_interval_sha256!=Some(prepared.roster_sha256){
+                    return Err(err("interval capture consumed a different preparation"))
+                }
+            }
+        }else if revision!=prepared.held_at.index||self.optional_record(refresh_key)?.is_some()||self.optional_record(capture_key)?.is_some(){
+            return Err(err("unconsumed interval preparation appears published"))
+        }
+        Ok(())
     }
 
     pub(super) fn check_materialization(&mut self, revision: u64, cell: &Cell) -> io::Result<()> {
         match cell {
+            Cell::IntervalPreparation(preparation)=>self.check_interval_preparation(revision,preparation)?,
             Cell::Dependency(link)=>{
                 use meta_protocol::source::materialization::head_key;
                 let g=self.generation;let downstream=&link.fact.downstream;let upstream=&link.fact.upstream;
@@ -348,9 +444,9 @@ impl SourceSnapshotContext<'_, '_> {
                 original:refresh,
                 accepted_at,
                 history_origin,
-                retained_target_sha256,
+                retained_target_sha256,retained_interval_sha256,
             } => {
-                self.check_retained_target(refresh,*retained_target_sha256,false,revision)?;
+                self.check_retained_target(refresh,*retained_target_sha256,*retained_interval_sha256,false,revision)?;
                 self.check_attempt(revision,Attempt::selected_origin(refresh,*accepted_at,None,*history_origin))?;
                 let target = refresh.prepared_key(self.generation).map_err(err)?;
                 if !matches!(self.source(target)?,super::SourceCell::ManagedIcebergTable(row) if row==refresh.prepared)
@@ -363,7 +459,7 @@ impl SourceSnapshotContext<'_, '_> {
                 }
             }
             Cell::Capture(capture) => {
-                self.check_retained_target(&capture.refresh,capture.retained_target_sha256,true,revision)?;
+                self.check_retained_target(&capture.refresh,capture.retained_target_sha256,capture.retained_interval_sha256,true,revision)?;
                 self.check_attempt(
                     revision,
                     Attempt::selected_origin(

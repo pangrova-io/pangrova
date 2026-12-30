@@ -86,6 +86,9 @@ final class MetaMaterializationSession {
     private final CoordinatorMetaCatalogAuthority.Access access;
     private final Scope scope;
     private final Instant deadline;
+    private org.pangrova.metastore.client.MaterializationReaderClient.Request dependencyReader;
+    private org.pangrova.metastore.client.MaterializationIntervalClient.Request intervalRequest;
+    private org.pangrova.metastore.client.MaterializationDefinitionClient.Interval intervalSelection;
 
     MetaMaterializationSession(StatementExecutionContext context, MetaMaterializations config) {
         this.context = context;
@@ -296,9 +299,9 @@ final class MetaMaterializationSession {
     }
 
     private record Input(Source source, long head, MetaIcebergPlanningRead.Declaration declaration,
-                         List<String> projection) {}
+                         List<String> projection, IcebergInputReader.Input originalSource) {}
 
-    private Input source(Query query) {
+    private org.pangrova.connector.api.metadata.table.QualifiedTableName sourceName(Query query) {
         if (query.from().size() != 1 || query.selectItems().isEmpty() || query.distinct() || !query.joins().isEmpty()
                 || !query.groupBy().isEmpty() || query.having().isPresent()
                 || query.qualify().isPresent() || !query.windowDefinitions().isEmpty() || !query.orderBy().isEmpty()
@@ -309,7 +312,23 @@ final class MetaMaterializationSession {
         if (ref.name() == null || ref.name().parts().size() != 3 || !ref.equals(new TableRef(ref.name()))) {
             throw unavailable();
         }
-        var table = SessionTableNames.resolveTableRef(ref.name().parts(), context.session());
+        return SessionTableNames.resolveTableRef(ref.name().parts(), context.session());
+    }
+
+    private Input source(Query query) {
+        var table=sourceName(query);
+        if(dependencyReader!=null){
+            var request=dependencyReader;
+            if(!request.logical().equals(new Name(table.catalog(),table.schema(),table.table())))throw denied();
+            var selected=config.dependencyReader().apply(context,request);
+            var evidence=selected.snapshotEvidence().orElseThrow(MetaMaterializationSession::denied);
+            if(!(evidence.queryPin().orElse(null) instanceof MetaMaterializationNativeRead.Context original)
+                    ||!original.request.equals(request)||!original.pin.capture().logical().equals(table))throw denied();
+            var schema=selected.binding().declaration().requireExactDeclaration().typedColumns();
+            var projection=MetaMaterializationProjection.select(query,schema,original.input.columns());
+            var source=Source.logical(request.logical(),original.pin.capture().catalogIncarnation(),original.pin.capture().incarnation());
+            return new Input(source,original.pin.capture().generationRevision(),new MetaIcebergPlanningRead.Declaration(selected.binding(),original.metadata),projection,original.input);
+        }
         var catalog = access.catalog(table.catalog()).orElseThrow(MetaMaterializationSession::denied);
         config.projection().requireCurrent(scope.tenant(), List.of(catalog));
         var target = new IcebergInputReader.Target(scope.tenant(), scope.principal(), access.revision(),
@@ -335,7 +354,33 @@ final class MetaMaterializationSession {
         requireCurrent();
         var source = new Source(new Name(table.catalog(), table.schema(), table.table()), catalog.incarnationId(),
                 input.uuid());
-        return new Input(source, input.snapshot().headRevision(), declaration, projection);
+        return new Input(source, input.snapshot().headRevision(), declaration, projection,input);
+    }
+
+    private Source sourceIdentity(Query query){
+        var table=sourceName(query);var name=new Name(table.catalog(),table.schema(),table.table());
+        var observed=directory().declarations().stream().filter(row->row.name().equals(name)).findFirst();
+        if(observed.isEmpty())return source(query).source();
+        var upstream=observed.orElseThrow();
+        if(upstream.active().isEmpty()||!access.canSelectTable(name.catalog(),name.schema(),name.table()))throw denied();
+        return Source.logical(name,upstream.catalogIncarnation(),upstream.incarnation());
+    }
+
+    private void selectDependency(Identity id,String digest,long epoch,Optional<String> originalCreate){
+        if(id.sources().size()!=1||!id.sources().get(0).logical())return;
+        if(scheduled.isPresent())throw unavailable(); // current maintenance identity must not borrow foreground attestation
+        var source=id.sources().get(0);
+        var original=new org.pangrova.metastore.client.MaterializationReaderClient.Request(binding.owner(),binding.acceptanceSha256(),scope,source.name());
+        var write=originalCreate.isPresent()
+                ?new org.pangrova.metastore.client.MaterializationReaderClient.DependencyWrite(id.name(),id.catalog(),id.incarnation(),digest,epoch,originalCreate.orElseThrow())
+                :org.pangrova.metastore.client.MaterializationReaderClient.DependencyWrite.refresh(original,id.name(),id.catalog(),id.incarnation(),digest,epoch);
+        var exact=new org.pangrova.metastore.client.MaterializationReaderClient.Request(binding.owner(),binding.acceptanceSha256(),scope,source.name(),Optional.of(write));
+        if(dependencyReader!=null){if(!dependencyReader.equals(exact))throw denied();return;}
+        CoordinatorMetaSqlSessionAdmission.attestDependencyRead(context,access.runtime(),exact,deadline,access.workflow());
+        var selected=config.dependencyReader().apply(context,exact).snapshotEvidence().orElseThrow(MetaMaterializationSession::denied);
+        if(!(selected.queryPin().orElse(null) instanceof MetaMaterializationNativeRead.Context originalRead)
+                ||!originalRead.request.equals(exact)||!originalRead.pin.capture().incarnation().equals(source.logicalIncarnation()))throw denied();
+        this.dependencyReader=exact;
     }
 
     InsertSelectStatement prepareRefresh(RefreshTarget statement) {
@@ -352,12 +397,66 @@ final class MetaMaterializationSession {
         }
         if (row.sources().size() != 1) throw unavailable();
         var definition = original(row);
-        if (definition.mode() != null && definition.mode() != RefreshMode.FULL
-                && definition.mode() != RefreshMode.SNAPSHOT) throw unavailable();
         if (!definition.groups().equals(context.session().userIdentity().groups().stream().sorted().toList())
                 || !(new AntlrSqlParser().parse(definition.sql()) instanceof Query query)) throw denied();
+        if(definition.mode()==RefreshMode.AUTO||definition.mode()==RefreshMode.INCREMENTAL){
+            if(row.active().isPresent())prepareInterval(row,definition,query);
+        }else if(definition.mode()!=null&&definition.mode()!=RefreshMode.FULL&&definition.mode()!=RefreshMode.SNAPSHOT){
+            throw unavailable();
+        }
         return prepareGeneration(identity(row), row.digest(), Math.incrementExact(row.epoch()), query,
                 Optional.empty());
+    }
+
+    private void prepareInterval(Declaration row,Original definition,Query query){
+        if(scheduled.isPresent()||row.sources().size()!=1||row.sources().get(0).logical()
+                ||intervalSelection!=null||intervalRequest!=null||dependencyReader!=null)throw unavailable();
+        var mode=switch(definition.strategy()==null?IncrementalStrategy.AUTO:definition.strategy()){
+            case AUTO,APPEND_ONLY->org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY;
+            case PARTITION_REPLACE->org.pangrova.connector.api.enums.ChangeSetMode.PARTITION_REPLACE;
+            default->throw unavailable();
+        };
+        var active=row.active().orElseThrow(MetaMaterializationSession::denied);
+        var storage=access.runtime().materializationAuthority();
+        // This historical observation provides only identity of the old source
+        // evidence. No old SDK metadata is opened until original acquisition.
+        var previous=storage.retained(scope,row.name(),active.id(),deadline,access.workflow());
+        var before=previous.selection(1);
+        var source=source(query);
+        var actual=source.originalSource();
+        if(!previous.incarnation().equals(row.incarnation())||!before.source().equals(row.sources().get(0).name())
+                ||!before.tableUuid().equals(row.sources().get(0).tableUuid())||!source.source().equals(row.sources().get(0))
+                ||before.snapshot().isEmpty()||actual.nativeEvidence().isEmpty()||actual.snapshot().snapshotId()<=0
+                ||before.snapshot().orElseThrow()==actual.snapshot().snapshotId()||before.headRevision()>=actual.snapshot().headRevision())
+            throw unavailable();
+        var request=new org.pangrova.metastore.client.MaterializationIntervalClient.Request(binding.owner(),binding.acceptanceSha256(),scope,
+                row.name(),row.catalogIncarnation(),row.catalogRevision(),row.incarnation(),row.dynamicTable(),source.source(),
+                Math.incrementExact(row.epoch()),previous.wire().getAttempt().getDefinitionRevision(),row.digest(),mode,active.id(),
+                HexFormat.of().formatHex(before.useSha256().toByteArray()),before.snapshot().orElseThrow(),actual.snapshot().snapshotId(),
+                actual.snapshot().headRevision(),actual.snapshot().headSha256());
+        var archive=config.intervalProofReader().orElseThrow(MetaMaterializations::unavailable).archive();
+        var catalog=access.catalog(source.source().name().catalog()).orElseThrow(MetaMaterializationSession::denied);
+        var descriptor=config.projection().getCatalogDescriptor(catalog.name()).filter(catalog::matches)
+                .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow(MetaMaterializationSession::denied);
+        CoordinatorMetaSqlSessionAdmission.attestMaterializationInterval(context,access.runtime(),request,deadline,access.workflow());
+        var intervalClient=storage.intervals();
+        var original=intervalClient.acquire(request,deadline,access.workflow());
+        if(!original.role(3).tableUuid().equals(active.physicalTableUuid())
+                ||!original.role(2).metadata().equals(before.metadata())||!original.role(2).headSha256().equals(HexFormat.of().formatHex(before.headSha256().toByteArray()))
+                ||!original.role(1).metadata().revision().equals(actual.metadata())||!original.role(1).metadata().contentSha256().equals(actual.metadataSha256()))
+            throw denied();
+        try {
+            var admitted=MetaMaterializationIntervalRead.plan(original,active,descriptor.sourceDeclaration(),intervalClient,
+                    descriptor.properties(),config.secrets(),access,archive,deadline,this::requireCurrent);
+            var plan=admitted.plan();
+            if(plan.mode()!=org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY
+                    ||plan.added().isEmpty()||!plan.removed().isEmpty())throw unavailable();
+            CoordinatorMetaSqlSessionAdmission.bindMaterializationInterval(context.session().sqlSessionAdmission().orElseThrow(),request,plan);
+            config.intervalRegistrar().accept(context,admitted);
+            intervalRequest=request;
+            intervalSelection=new org.pangrova.metastore.client.MaterializationDefinitionClient.Interval(mode,active.id(),
+                    request.beforeRetainedUseSha256(),plan.before(),plan.target(),plan.fingerprint(),request.digest());
+        }catch(IOException failure){throw failure(failure);}
     }
 
     /** The already-confirmed CREATE receipt, not the original pre-CREATE query
@@ -366,7 +465,12 @@ final class MetaMaterializationSession {
     private InsertSelectStatement prepareGeneration(Identity id, String digest, long epoch, Query query,
             Optional<String> bootstrap) {
         var logical = id.name();
+        selectDependency(id,digest,epoch,bootstrap);
         var source = source(query);
+        if(intervalRequest!=null&&(!source.source().equals(intervalRequest.source())
+                ||source.head()!=intervalRequest.targetHeadRevision()||source.originalSource().snapshot().snapshotId()!=intervalRequest.targetSnapshot()
+                ||!source.originalSource().snapshot().headSha256().equals(intervalRequest.targetHeadSha256())))
+            throw denied();
         var catalog = access.catalog(logical.catalog()).orElseThrow(MetaMaterializationSession::denied);
         if (!source.source().equals(id.sources().get(0)) || !logical.catalog().equals(source.source().name().catalog())
                 || !catalog.incarnationId().equals(id.catalog())
@@ -397,7 +501,19 @@ final class MetaMaterializationSession {
         requireCurrent();
         return new InsertSelectStatement(
                 new Identifier(List.of(logical.catalog(), InternalNamespace.SCHEMA_NAME, table)),
-                Optional.empty(), false, new SetQuery(List.of(query)));
+                Optional.empty(), false, generationQuery(query,logical));
+    }
+
+    private SetQuery generationQuery(Query query,Name logical){
+        if(intervalRequest==null)return new SetQuery(List.of(query));
+        if(intervalRequest.mode()!=org.pangrova.connector.api.enums.ChangeSetMode.APPEND_ONLY)throw unavailable();
+        // The compiler resolves this logical reference through the original
+        // three-role hold, never by exposing the private physical namespace.
+        var base=new Query(false,List.of(new org.pangrova.parser.api.ast.AllColumns()),
+                List.of(new TableRef(new Identifier(List.of(logical.catalog(),logical.schema(),logical.table())))),
+                List.of(),Optional.empty(),List.of(),Optional.empty(),Optional.empty(),List.of(),List.of(),
+                Optional.empty(),Optional.empty(),Optional.empty());
+        return new SetQuery(List.of(base,query));
     }
 
     CreateBootstrap create(
@@ -418,7 +534,7 @@ final class MetaMaterializationSession {
                 SessionTableNames.defaultSchema(context.session()));
         var uuid = ByteBuffer.wrap(HexFormat.of().parseHex(Sha256Digests.sha256Hex(context.queryId())));
         var identity = new Identity(scope.tenant(), scope.principal(), name, target.incarnationId(), target.revision(),
-                new UUID(uuid.getLong(), uuid.getLong()), dynamic, List.of(source(bound).source()));
+                new UUID(uuid.getLong(), uuid.getLong()), dynamic, List.of(sourceIdentity(bound)));
         var original = new Original(1, identity, new AstPrinter().print(bound),
                 context.session().userIdentity().groups().stream().sorted().toList(), lag.toMillis(),
                 mode.orElse(null), strategy.orElse(null));
@@ -449,6 +565,9 @@ final class MetaMaterializationSession {
             var authority = runtime.materializationDefinitions();
             MetaSourceObjects.committed(authority.mutateOrResolve(
                     intent, new SourceObjectTransfer.Reserve(), deadline, workflow));
+            // Reserve does not move the original publication cut. Pin the
+            // exact upstream before committing this new declaration.
+            selectDependency(original.identity(),digest,1,Optional.of(intent.statementSha256()));
             storage.transfer(prepared, intent, provider, authority, deadline, workflow, this::requireCurrent);
             return intent;
         } catch (IOException failed) {
@@ -467,8 +586,13 @@ final class MetaMaterializationSession {
     private Intent attest(Identity id, long epoch, Operation operation, java.util.OptionalLong initialLag,
             Optional<String> bootstrap) {
         requireCurrent();
+        var dependency=(operation instanceof Seed||operation instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh)
+                &&dependencyReader!=null?Optional.of(org.pangrova.metastore.client.MaterializationDefinitionClient.DependencySeedBinding.original(dependencyReader))
+                :Optional.<org.pangrova.metastore.client.MaterializationDefinitionClient.DependencySeedBinding>empty();
+        var interval=(operation instanceof Seed||operation instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh)
+                ?Optional.ofNullable(intervalSelection):Optional.<org.pangrova.metastore.client.MaterializationDefinitionClient.Interval>empty();
         var intent = new Intent(binding.owner(), binding.acceptanceSha256(), scope, id.name(), id.catalog(),
-                id.revision(), id.incarnation(), id.dynamic(), id.sources(), epoch, operation, initialLag, bootstrap);
+                id.revision(), id.incarnation(), id.dynamic(), id.sources(), epoch, operation, initialLag, bootstrap,interval,dependency);
         attestOriginal(intent);
         requireCurrent();
         return intent;
@@ -493,6 +617,40 @@ final class MetaMaterializationSession {
         if (current.isEmpty() && ifExists) return result(id, "not found");
         var row = current.filter(value -> value.dynamicTable() == dynamic)
                 .orElseThrow(MetaMaterializationSession::missing);
+        if (action == org.pangrova.metastore.client.MaterializationDefinitionClient.Control.DROP) {
+            // The directory is the original current ACL-bound observation, and
+            // logical edges name the stable incarnation. This diagnostic may
+            // name only readable dependents; the Rust same-cut RESTRICT checks
+            // the complete actual reverse graph again, including hidden rows.
+            if (!access.canManage(ManagedDdl.DROP, name.catalog(), name.schema())) throw denied();
+            var downstream = new java.util.HashMap<UUID,List<Declaration>>();
+            for (var declared : directory.declarations())
+                for (var source : declared.sources()) if (source.logical())
+                    downstream.computeIfAbsent(source.logicalIncarnation(), ignored -> new ArrayList<>()).add(declared);
+            var seen = new java.util.HashSet<UUID>();
+            var pending = new java.util.ArrayDeque<Declaration>();
+            var names = new java.util.TreeSet<String>();
+            seen.add(row.incarnation()); pending.add(row);
+            while (!pending.isEmpty()) {
+                var parent = pending.removeFirst();
+                for (var dependent : downstream.getOrDefault(parent.incarnation(),List.of())) {
+                    if (!dependent.sources().stream().anyMatch(source -> source.logical()
+                            && source.logicalIncarnation().equals(parent.incarnation())
+                            && source.catalogIncarnation().equals(parent.catalogIncarnation())
+                            && source.name().equals(parent.name()))) throw denied();
+                    if (seen.add(dependent.incarnation())) {
+                        var target = dependent.name();
+                        names.add(target.catalog() + "." + target.schema() + "." + target.table());
+                        pending.add(dependent);
+                    }
+                }
+            }
+            if (!names.isEmpty())
+                throw new PangrovaException(PangrovaErrorCode.MATERIALIZATION_DEPENDENCY_CONFLICT,
+                        "Materialization " + name.catalog() + "." + name.schema() + "." + name.table()
+                                + " is referenced by " + String.join(", ", names)
+                                + "; drop the dependents first or use CASCADE");
+        }
         var intent = attest(identity(row), Math.incrementExact(row.epoch()), action);
         try {
             MetaSourceObjects.committed(access.runtime().materializationDefinitions().mutateOrResolve(

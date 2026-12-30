@@ -23,6 +23,8 @@ import java.security.cert.X509Certificate;
 import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PSSParameterSpec;
 import java.time.Instant;
+import java.util.Map;
+import java.util.List;
 import java.util.HexFormat;
 
 /** Detached approval for one sealed network task. Only the live Meta observation permits admission. */
@@ -273,6 +275,36 @@ public final class ReadTaskApproval {
             out.write(SourceCatalogIntentCodec.digestBytes(intent.refreshOperationSha256()));
             out.write(SourceCatalogIntentCodec.digestBytes(outputSha256));
             out.write(SourceCatalogIntentCodec.digestBytes(authorizationSha256));
+        })));
+    }
+
+    /** A private logical dependency may only feed its own original confirmed private write. */
+    public static ByteString dependencyMaterialization(IcebergInputReader.Target target,IcebergInputReader.Input input,
+            TaskRequest task,MaterializationDefinitionClient.Intent intent,String outputSha256,String authorizationSha256,
+            MaterializationReaderClient.Request reader,MaterializationReaderClient.Observation observed,Map<Integer,String> fields){
+        var prefix=org.pangrova.protocol.catalog.MaterializationTaskContract.dependencyPrefix(task);
+        var read=reader.dependency().orElseThrow();
+        if(!(intent.operation() instanceof MaterializationDefinitionClient.Refresh refresh)||intent.dependency().isEmpty()
+                ||!intent.dependency().orElseThrow().equals(MaterializationDefinitionClient.DependencySeedBinding.original(reader))
+                ||intent.interval().isPresent()||!reader.owner().equals(intent.owner())||!reader.acceptanceSha256().equals(intent.acceptanceSha256())
+                ||!reader.scope().equals(intent.scope())||!observed.request().equals(reader)||!(observed.selection() instanceof MaterializationReaderClient.Pinned generation)
+                ||!intent.name().equals(read.downstream())||!intent.incarnation().equals(read.incarnation())||intent.epoch()!=read.epoch()
+                ||!refresh.definitionSha256().equals(read.definitionSha256())||!refresh.sourceHeads().equals(List.of(generation.generationRevision()))
+                ||!intent.sources().equals(List.of(MaterializationAuthorityClient.Source.logical(reader.logical(),generation.catalogIncarnation(),generation.incarnation())))
+                ||!generation.tableUuid().equals(input.uuid())||generation.nativeHeadRevision()!=input.snapshot().headRevision()
+                ||generation.nativeSnapshot()!=input.snapshot().snapshotId()||!generation.nativeHeadSha256().equals(input.snapshot().headSha256())
+                ||!generation.metadata().revision().equals(input.metadata())||!generation.metadata().contentSha256().equals(input.metadataSha256())
+                ||!Sha256Digests.sha256Hex(task.getExecutionOptions().getWrite().getOutputBinding().toByteArray()).equals(outputSha256))throw new SecurityException("Changed original dependency writer");
+        var deployment=task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog();
+        if(!deployment.getCatalogName().equals(intent.name().catalog())||!deployment.getCatalogIncarnationId().equals(intent.catalogIncarnation())
+                ||deployment.getCatalogRevision()!=intent.catalogRevision())throw new SecurityException("Changed original dependency output deployment");
+        var original=nativeMaterializationSource(target,input,task,prefix);
+        return original.concat(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
+            out.writeLong(refresh.prepared().tableUuid().getMostSignificantBits());out.writeLong(refresh.prepared().tableUuid().getLeastSignificantBits());
+            out.write(SourceCatalogIntentCodec.digestBytes(intent.refreshOperationSha256()));out.write(SourceCatalogIntentCodec.digestBytes(outputSha256));
+            out.write(SourceCatalogIntentCodec.digestBytes(authorizationSha256));
+            out.write(reader.digest());out.writeLong(observed.pinRevision());out.writeLong(reader.scope().minimumPublicationRevision());
+            out.write(SourceCatalogIntentCodec.digestBytes(org.pangrova.protocol.catalog.MaterializationReaderTaskContract.rosterDigest(fields)));
         })));
     }
 

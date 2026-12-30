@@ -60,7 +60,9 @@ final class TaskWindowIntentCodec {
                     dispatch(out, input.getDispatch());
                 }
                 case COMPLETE -> {
-                    owner(out, input, 4, input.getComplete().getOwnerFence());
+                    TaskWindowCompletion.requirePurpose(input);
+                    owner(out, input, input.getComplete().getOriginalMaterializationReport().isEmpty() ? 4 : 9,
+                            input.getComplete().getOwnerFence());
                     TaskWindowCompletion.append(out, input.getComplete());
                 }
                 case CANCEL -> {

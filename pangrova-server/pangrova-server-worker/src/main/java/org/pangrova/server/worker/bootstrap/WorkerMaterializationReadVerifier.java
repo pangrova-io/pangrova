@@ -76,6 +76,9 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
 
     @Override public void verifyNativeInput(TaskRequest task,ByteString approval,ByteString canonical,
             Runnable current)throws IOException {
+        if(approval.startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.DEPENDENCY_MARKER)){
+            verifyDependencyInput(task,approval,canonical,current);return;
+        }
         var signed=org.pangrova.protocol.catalog.MaterializationTaskContract.nativeInput(task,approval);
         var source=org.pangrova.metastore.client.MaterializationNativeInputEvidence.decode(canonical);
         var split=task.getSplits(0);
@@ -93,6 +96,51 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
         if(!verified.fields().equals(source.fields()) || fields.isEmpty()
                 ||fields.stream().distinct().count()!=fields.size()
                 ||!verified.declaration().declaration().requireExactDeclaration().columns().containsAll(fields))throw denied();
+    }
+
+    /** The actual private task consumes its own confirmed upstream pin. An
+     * ordinary MNI1 source body or a foreground MRD receipt is not equivalent. */
+    private void verifyDependencyInput(TaskRequest task,ByteString approval,ByteString canonical,Runnable current)throws IOException{
+        var signed=org.pangrova.protocol.catalog.MaterializationTaskContract.nativeInput(task,approval);
+        var dependency=org.pangrova.protocol.catalog.MaterializationTaskContract.dependencyInput(task,approval);
+        if(canonical.size()>64*1024)throw denied();
+        try(var in=new java.io.DataInputStream(canonical.newInput())){
+            if(!java.util.Arrays.equals(in.readNBytes(4),new byte[]{'M','D','I','1'}))throw denied();
+            var original=frame(in,16*1024);var row=frame(in,32*1024);
+            long pin=in.readLong(),publication=in.readLong();
+            var fields=exactDigest(in);var membershipSha256=exactDigest(in);var membership=frame(in,32*1024);
+            if(in.read()!=-1||pin!=dependency.pinRevision()||publication!=dependency.publicationRevision()
+                    ||!fields.equals(dependency.fieldsSha256())||!membershipSha256.equals(signed.membershipSha256()))throw denied();
+            var intentSha=Sha256Digests.sha256();intentSha.update("PANGROVA-META-MATERIALIZATION-READER-V17\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));intentSha.update(original.asReadOnlyByteBuffer());
+            if(!ByteString.copyFrom(intentSha.digest()).equals(dependency.readerIntentSha256()))throw denied();
+            var generation=org.pangrova.metastore.client.MaterializationReaderClient.decodeWorkerPin(row.toByteArray(),original,publication,java.time.Instant.now());
+            var split=task.getSplits(0);String root=split.getIcebergExactTableRoot();var deployment=split.getCatalog();
+            if(!signed.uuid().equals(generation.tableUuid())||signed.headRevision()!=generation.nativeHeadRevision()
+                    ||!signed.headSha256().equals(ByteString.copyFrom(java.util.HexFormat.of().parseHex(generation.nativeHeadSha256())))
+                    ||generation.nativeSnapshot()!=split.getFileDetail().getIceberg().getSnapshotId()
+                    ||!generation.catalogIncarnation().equals(deployment.getCatalogIncarnationId())||generation.catalogRevision()!=deployment.getCatalogRevision()
+                    ||!split.getSourceId().equals(String.join(".",deployment.getCatalogName(),"__pangrova_materializations",generation.physicalTable())))throw denied();
+            var metadataRef=generation.metadata().revision();var scheme=metadataRef.provider().name().toLowerCase(java.util.Locale.ROOT);
+            var table=StorageObjectScope.canonical(scheme,root);String uri=scheme+"://"+table.getRawAuthority()+"/"+metadataRef.objectKey();
+            StorageObjectScope.object(scheme,root+"/metadata",uri);
+            if(!metadataRef.matchesLocation(uri,metadataRef.sizeBytes())||!Sha256Digests.sha256Hex(uri).equals(generation.metadataLocationSha256()))throw denied();
+            var evidence=IcebergNativeMembershipEvidence.fromAuthorizedSnapshot(membership,membershipSha256,SOURCE,root,metadataRef,generation.nativeSnapshot());
+            var primary=new MetadataReceipt(uri,metadataRef,generation.metadata().contentSha256());
+            current.run();
+            var verified=verifyNativeMember(task,generation.tableUuid(),root,generation.nativeSnapshot(),
+                    new SchemaTableName("__pangrova_materializations",generation.physicalTable()),primary,evidence,current,true);
+            var output=task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getOutputHandle().getWriteColumnNamesList();
+            if(!MaterializationReaderTaskContract.rosterDigest(verified.fields()).equals(fields)||output.isEmpty()
+                    ||output.stream().distinct().count()!=output.size()
+                    ||!verified.declaration().declaration().requireExactDeclaration().columns().containsAll(output))throw denied();
+            current.run();
+        }
+    }
+    private static ByteString frame(java.io.DataInputStream in,int maximum)throws IOException{
+        int size=in.readInt();if(size<=0||size>maximum)throw denied();var data=in.readNBytes(size);if(data.length!=size)throw denied();return ByteString.copyFrom(data);
+    }
+    private static ByteString exactDigest(java.io.DataInputStream in)throws IOException{
+        var data=in.readNBytes(32);if(data.length!=32||java.util.Arrays.equals(data,new byte[32]))throw denied();return ByteString.copyFrom(data);
     }
 
     private record VerifiedNative(org.pangrova.connector.api.metadata.table.ConnectorReadSelection declaration,

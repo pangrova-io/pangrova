@@ -217,9 +217,13 @@ pub(super) async fn read(
             generation:value.expected_generation_id.as_slice().try_into().map_err(|_|invalid("exact retained materialization generation"))?,
         })
     }).transpose()?;
+    let interval=if request.interval_intent.is_empty(){None}else{
+        Some(meta_protocol::source::materialization::IntervalPreparationIntent::decode(&request.interval_intent)
+            .map_err(|_|invalid("exact interval preparation request"))?)
+    };
     let query = PublicationQuery {
         physical,retained,
-        reader,
+        reader,interval,
         history: request
             .history
             .as_ref()
@@ -245,6 +249,30 @@ pub(super) async fn read(
                 service.clock.clone(),
             )
             .await?;
+        if let Some(value)=read.value.interval{
+            use meta_protocol::source::materialization::OriginalSourceProof;
+            let preparation=value.preparation;
+            let sources=value.sources.into_iter().map(|source|{
+                let use_sha256=source.original_digest().map_err(|_|ReadFailure::Unavailable)?.to_vec();
+                let metadata=source.metadata_reference().map_err(|_|ReadFailure::Unavailable)?;
+                let Some(snapshot)=source.snapshot else{return Err(ReadFailure::Unavailable)};
+                let OriginalSourceProof::Native{membership_sha256,canonical}=source.proof else{return Err(ReadFailure::Unavailable)};
+                Ok(wire::MaterializationIntervalSource{role:source.role as u32,catalog:source.source.catalog,schema:source.source.schema,
+                    name:source.source.table,table_uuid:source.source.table_uuid.to_vec(),head_revision:source.head_revision,
+                    snapshot_id:snapshot,native_head_sha256:source.head_sha256.to_vec(),original_metadata_ref:metadata,
+                    root:source.root,metadata_uri:source.metadata_uri,native_membership_sha256:membership_sha256.to_vec(),
+                    native_membership_canonical:canonical,retained_use_sha256:use_sha256})
+            }).collect::<Result<Vec<_>,ReadFailure>>()?;
+            let response=wire::ReadMaterializationPublicationsResponse{result:Some(Reply::Interval(wire::MaterializationIntervalObservation{
+                route:Some(wire_route(read.route)),applied:Some(wire_log(read.applied)),observed_at:Some(wire_time(read.observed)),
+                observation_expires_at:Some(wire_time(read.expires_at)),original_intent:preparation.original.body().map_err(|_|ReadFailure::Unavailable)?,
+                held_revision:preparation.held_at.index,roster_sha256:preparation.roster_sha256.to_vec(),
+                sources,before_retained_use_sha256:preparation.original.before_retained_use_sha256.to_vec(),
+            }))};
+            if prost::Message::encoded_len(&response)>SEMANTIC_RESPONSE_BYTES{return Err(ReadFailure::Unavailable)}
+            read.publication.check(service.clock.as_ref())?;
+            return Ok(response)
+        }
         if let Some(value)=read.value.retained {
             let sources=value.sources.into_iter().map(|source| {
                 let retained_use_sha256=source.original_digest().map_err(|_|ReadFailure::Unavailable)?.to_vec();

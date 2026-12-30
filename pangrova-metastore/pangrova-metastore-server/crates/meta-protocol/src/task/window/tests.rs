@@ -278,6 +278,7 @@ fn command_and_intent_bounds_and_dispatch_binding() {
         coverage: TaskWindowCoverage { bits: 1 },
         output_manifest: Some(manifest("task-window/output-0")),
         report_sha256: [11; 32],
+        native_fragment_sha256: None,
     };
     let first =
         completion_report_digest(&identity(), 0, 1, [1; 16], [8; 32], "task-0", &terminal).unwrap();
@@ -321,6 +322,7 @@ fn slot_attempt_replacement_and_root_closure_matrix() {
         coverage: TaskWindowCoverage { bits: 1 },
         output_manifest: Some(manifest("task-window/output-0")),
         report_sha256: [11; 32],
+        native_fragment_sha256: None,
     };
     finished.state = TaskWindowAttemptState::Completed;
     finished.credit_released = true;
@@ -376,6 +378,7 @@ fn slot_attempt_replacement_and_root_closure_matrix() {
         coverage: TaskWindowCoverage::EMPTY,
         output_manifest: None,
         report_sha256: [12; 32],
+        native_fragment_sha256: None,
     });
     let mut unknown_slot = base_slot.clone();
     unknown_slot.slot_index = 0;
