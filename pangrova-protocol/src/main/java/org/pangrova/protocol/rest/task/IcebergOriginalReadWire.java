@@ -27,8 +27,11 @@ public final class IcebergOriginalReadWire {
     private IcebergOriginalReadWire() {}
 
     public static IcebergOriginalReadRequest request(IcebergIssuedWrite original) {
-        return require(IcebergOriginalReadRequest.newBuilder().setTaskId(original.taskId())
-                .setOriginalSealSha256(ProtocolChecksums.sha256(original.canonicalSeal()).getDigest()).build());
+        var request=IcebergOriginalReadRequest.newBuilder().setTaskId(original.taskId())
+                .setOriginalSealSha256(ProtocolChecksums.sha256(original.canonicalSeal()).getDigest());
+        if(original.identityPartitions().isPresent()) request.setIdentityPartitionAllocationSha256(
+                ByteString.copyFrom(HexFormat.of().parseHex(original.allocationSha256())));
+        return require(request.build());
     }
 
     public static IcebergOriginalReadRequest cdcParent(IcebergCdcIssuedWrite original) {
@@ -45,7 +48,10 @@ public final class IcebergOriginalReadWire {
     /** Validate the bounded original task identity without selecting a caller-supplied source. */
     public static IcebergOriginalReadRequest require(IcebergOriginalReadRequest request) {
         if (request.getSerializedSize() > MAX_REQUEST_BYTES || request.getTaskId().isBlank()
-                || request.getOriginalSealSha256().size() != 32 || !request.getUnknownFields().asMap().isEmpty()) {
+                || request.getOriginalSealSha256().size() != 32
+                || request.hasIdentityPartitionAllocationSha256() && (request.getIdentityPartitionAllocationSha256().size()!=32
+                    || request.getCdcOperationCase()!=IcebergOriginalReadRequest.CdcOperationCase.CDCOPERATION_NOT_SET)
+                || !request.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Invalid original Iceberg task metadata request");
         }
         switch (request.getCdcOperationCase()) {

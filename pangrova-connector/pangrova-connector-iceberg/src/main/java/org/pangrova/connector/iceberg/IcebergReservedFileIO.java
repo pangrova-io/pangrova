@@ -188,7 +188,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             }
             return new IcebergReservedFileIO(allocation.scope(), location, owner,
                     (objects, accessor) -> new IcebergIssuedObjectWriter(allocation,
-                            new IcebergOriginalObjectTransfer(allocation.scope(), objects, location, accessor)),
+                            new IcebergOriginalObjectTransfer(allocation.scope(), objects, location, accessor),limits.spoolBytes()),
                     spool, limits, Map.of(), null);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, owner);

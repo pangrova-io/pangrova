@@ -26,6 +26,15 @@ public final class IcebergWriteTaskContract {
         return LiteralInsertTask.prefix(task, "iceberg", SubmitTaskRequest.ICEBERG_WRITE_PREFIX);
     }
 
+    // An impossible UTF-8 tenant frame length distinguishes the inventory from the unchanged singleton.
+    public static final ByteString PARTITION_INVENTORY = ByteString.copyFrom(new byte[]{(byte)0xff, 'I', 'P', 'W'});
+
+    public static ByteString partitionInventoryExtension(ByteString frozenRoster) {
+        if (frozenRoster.size() < 9 || frozenRoster.size() > 65536
+                || frozenRoster.asReadOnlyByteBuffer().getInt() != 0x50495057) throw denied();
+        return PARTITION_INVENTORY.concat(ProtocolChecksums.sha256(frozenRoster).getDigest());
+    }
+
     /** Verify the physical task before sending its exact admission seal to Meta. */
     public static TaskAdmissionSealRequest require(TaskRequest task, ByteString approval) {
         if (!approval.startsWith(prefix(task))) throw denied();
@@ -80,6 +89,10 @@ public final class IcebergWriteTaskContract {
         // Only Meta has the write authorization record. Its digest must be nonzero and covered
         // by the verified approval, including the canonical request and this exact output.
         digest(bytes);
+        if(bytes.remaining()>=4 && bytes.getInt(bytes.position())==0xff495057) {
+            bytes.position(bytes.position()+4);
+            digest(bytes);
+        }
         var security = task.getSecurity();
         if (snapshot <= 0 && snapshot != -1 || authorization <= 0 || head <= 0 || uuid.equals(new UUID(0, 0))
                 || revision != deployment.getCatalogRevision() || !catalog.equals(deployment.getCatalogName())

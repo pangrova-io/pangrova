@@ -45,6 +45,10 @@ final class IcebergWriteFiles {
         if (issued(fragments.get(0))) {
             files = new ArrayList<>();
             for (byte[] raw : fragments) {
+                if (org.pangrova.protocol.catalog.IcebergPartitionAppendReceipt.isEnvelope(raw)) {
+                    files.addAll(IcebergPartitionAppendFiles.reopen(handle,base.spec(),raw,operation));
+                    continue;
+                }
                 if (empty(raw, operation)) continue;
                 var receipt = IcebergWorkerWriteReceipt.decode(raw);
                 receipt.requireOperation(operation);
@@ -72,6 +76,10 @@ final class IcebergWriteFiles {
                 IcebergTableHandleFactory.parseSchema(handle), handle.partitionSpecJson());
         var files = new ArrayList<DataFile>();
         for (var raw : fragments) {
+            if (org.pangrova.protocol.catalog.IcebergPartitionAppendReceipt.isEnvelope(raw)) {
+                files.addAll(IcebergPartitionAppendFiles.reopen(handle,spec,raw,operation));
+                continue;
+            }
             if (empty(raw, operation)) continue;
             var receipt = IcebergWorkerWriteReceipt.decode(raw);
             receipt.requireOperation(operation);
@@ -116,7 +124,8 @@ final class IcebergWriteFiles {
     }
 
     private static boolean issued(byte[] fragment) {
-        return IcebergWorkerWriteReceipt.isEnvelope(fragment) || IcebergEmptyAppendReceipt.isEnvelope(fragment);
+        return IcebergWorkerWriteReceipt.isEnvelope(fragment) || IcebergEmptyAppendReceipt.isEnvelope(fragment)
+                || org.pangrova.protocol.catalog.IcebergPartitionAppendReceipt.isEnvelope(fragment);
     }
 
     private static boolean empty(byte[] fragment, IcebergPublicationOperation operation) {

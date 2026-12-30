@@ -55,6 +55,7 @@ public final class IcebergEmptyAppendReceipt {
 
     /** Verify the exact original admitted task and its immutable allocation. */
     public void requireAllocation(IcebergIssuedWrite allocation) {
+        if (allocation.identityPartitions().isPresent()) throw new IllegalArgumentException("Frozen SQL partition rows cannot be empty");
         Objects.requireNonNull(allocation);
         if (!canonicalSeal.equals(allocation.seal().toByteString())
                 || !Sha256Digests.equalSha256(allocationSha256, allocation.allocationSha256())) {

@@ -18,7 +18,8 @@ import java.util.UUID;
 /** One exact immutable file allocated before dispatch, independent of the later winning-fragment fingerprint. */
 public record IcebergIssuedWrite(byte[] canonicalSeal, SourceCatalogDeployment deployment,
         String tenant, String schema, String table, UUID tableUuid, long baseSnapshot,
-        StorageType provider, CatalogObjectMembership.Scope scope, String outputHandleSha256)
+        StorageType provider, CatalogObjectMembership.Scope scope, String outputHandleSha256,
+        java.util.Optional<IcebergIdentityAppendRoster> identityPartitions)
         implements OriginalSdkWriteIssuance {
 
     private static final int MAX_TEXT_BYTES = 255;
@@ -32,11 +33,27 @@ public record IcebergIssuedWrite(byte[] canonicalSeal, SourceCatalogDeployment d
                 provider, scope, outputHandleSha256);
     }
 
+    /** Old ordinary single-file issuance keeps its canonical bytes and physical path. */
+    public IcebergIssuedWrite(byte[] canonicalSeal, SourceCatalogDeployment deployment, String tenant,
+            String schema, String table, UUID tableUuid, long baseSnapshot, StorageType provider,
+            CatalogObjectMembership.Scope scope, String outputHandleSha256) {
+        this(canonicalSeal,deployment,tenant,schema,table,tableUuid,baseSnapshot,provider,scope,
+                outputHandleSha256,java.util.Optional.empty());
+    }
+
+    /** Install the complete official partition roster before dispatch or any physical PUT. */
+    public IcebergIssuedWrite withIdentityPartitions(IcebergIdentityAppendRoster selected) {
+        if (identityPartitions.isPresent()) throw new IllegalStateException("Iceberg output roster already frozen");
+        return new IcebergIssuedWrite(canonicalSeal,deployment,tenant,schema,table,tableUuid,baseSnapshot,
+                provider,scope,outputHandleSha256,java.util.Optional.of(selected));
+    }
+
     public IcebergIssuedWrite {
         if (Objects.requireNonNull(canonicalSeal).length == 0 || canonicalSeal.length > MAX_SEAL_BYTES) {
             throw new IllegalArgumentException("Iceberg issued canonical seal exceeds bounds");
         }
         canonicalSeal = canonicalSeal.clone();
+        Objects.requireNonNull(identityPartitions);
         var seal = parseSeal(canonicalSeal);
         CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
         Objects.requireNonNull(deployment);
@@ -79,7 +96,16 @@ public record IcebergIssuedWrite(byte[] canonicalSeal, SourceCatalogDeployment d
     public String generation() { return generation(seal()); }
 
     /** One immutable physical URI, never an inferred prefix or a recycled task output filename. */
-    public String uri() { return scope.tableRoot() + "/data/attempt-" + generation() + ".parquet"; }
+    public String uri() {
+        return identityPartitions.map(roster -> roster.uri(this,roster.tuples().get(0))).orElseGet(this::singleUri);
+    }
+
+    @Override public java.util.List<String> uris() {
+        return identityPartitions.map(roster -> roster.tuples().stream().map(t -> roster.uri(this,t)).toList())
+                .orElseGet(() -> java.util.List.of(singleUri()));
+    }
+
+    private String singleUri() { return scope.tableRoot() + "/data/attempt-" + generation() + ".parquet"; }
 
     @Override public String format() { return "iceberg"; }
 
@@ -129,7 +155,11 @@ public record IcebergIssuedWrite(byte[] canonicalSeal, SourceCatalogDeployment d
                 field(out, scope.namespaceId());
                 field(out, scope.tableRoot());
                 field(out, outputHandleSha256);
-                field(out, uri());
+                field(out, singleUri());
+                if (identityPartitions.isPresent()) {
+                    field(out,"pangrova.iceberg.issued-identity-partitions.v1");
+                    out.write(identityPartitions.orElseThrow().encode());
+                }
             }
             return Sha256Digests.sha256Hex(bytes.toByteArray());
         } catch (IOException impossible) {
@@ -161,12 +191,12 @@ public record IcebergIssuedWrite(byte[] canonicalSeal, SourceCatalogDeployment d
         return Arrays.equals(canonicalSeal, that.canonicalSeal) && deployment.equals(that.deployment)
                 && tenant.equals(that.tenant) && schema.equals(that.schema) && table.equals(that.table)
                 && tableUuid.equals(that.tableUuid) && baseSnapshot == that.baseSnapshot
-                && provider == that.provider && scope.equals(that.scope)
+                && provider == that.provider && scope.equals(that.scope) && identityPartitions.equals(that.identityPartitions)
                 && Sha256Digests.equalSha256(outputHandleSha256, that.outputHandleSha256);
     }
 
     @Override public int hashCode() {
         return Objects.hash(Arrays.hashCode(canonicalSeal), deployment, tenant, schema, table, tableUuid,
-                baseSnapshot, provider, scope, outputHandleSha256);
+                baseSnapshot, provider, scope, outputHandleSha256, identityPartitions);
     }
 }

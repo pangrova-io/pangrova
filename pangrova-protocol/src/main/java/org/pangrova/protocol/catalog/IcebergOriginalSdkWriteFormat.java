@@ -66,6 +66,17 @@ public interface IcebergOriginalSdkWriteFormat {
 
     boolean recognizes(TaskRequest request);
 
+    /** Decide from the signed connector output only, never a table-name convention. */
+    default boolean requiresIdentityPartitionInventory(org.pangrova.protocol.v2.SerializedConnectorOutputHandle handle) {
+        return false;
+    }
+
+    /** Exact closed foreground APPEND only. Default implementations cannot mint partitioned objects. */
+    default java.util.Optional<IcebergIdentityAppendRoster> managedIdentityAppend(TaskRequest original) {
+        return java.util.Optional.empty();
+    }
+
+
     OriginalSdkWriteAdmission.Iceberg reopenWorker(TaskRequest request, SourceCatalogDeclaration declaration);
 
     default OriginalSdkWriteAdmission.Iceberg allocateWorker(TaskRequest request,

@@ -16,18 +16,20 @@ final class IcebergIssuedObjectWriter implements IcebergOriginalObjectTransfer.U
     private final IcebergOriginalObjectTransfer transfer;
     private final Set<String> submitted = ConcurrentHashMap.newKeySet();
     private final IcebergCdcTaskBudget cdcBudget;
+    private long partitionRoom;
 
-    IcebergIssuedObjectWriter(IcebergIssuedWrite allocation, IcebergOriginalObjectTransfer transfer) {
-        this(Set.of(allocation.uri()), transfer, null);
+    IcebergIssuedObjectWriter(IcebergIssuedWrite allocation, IcebergOriginalObjectTransfer transfer,long originalBudget) {
+        this(Set.copyOf(allocation.uris()), transfer, null, allocation.identityPartitions().isPresent() ? originalBudget : -1);
     }
 
     IcebergIssuedObjectWriter(IcebergCdcIssuedWrite allocation, IcebergOriginalObjectTransfer transfer,
             IcebergCdcTaskBudget budget) {
-        this(Set.copyOf(allocation.uris()), transfer, Objects.requireNonNull(budget));
+        this(Set.copyOf(allocation.uris()), transfer, Objects.requireNonNull(budget),-1);
     }
 
     private IcebergIssuedObjectWriter(Set<String> allocations, IcebergOriginalObjectTransfer transfer,
-            IcebergCdcTaskBudget budget) {
+            IcebergCdcTaskBudget budget,long partitionRoom) {
+        this.partitionRoom=partitionRoom;
         allocated = Set.copyOf(allocations);
         this.transfer = Objects.requireNonNull(transfer);
         cdcBudget = budget;
@@ -48,6 +50,12 @@ final class IcebergIssuedObjectWriter implements IcebergOriginalObjectTransfer.U
         transfer.requireWritableTarget(uri, size);
         if (!submitted.add(uri)) {
             throw new IOException("Original issued Iceberg object has already started; do not resubmit");
+        }
+        synchronized(this) {
+            if (partitionRoom>=0) {
+                if (size<1 || size>partitionRoom) throw new IOException("Original partitioned Iceberg task exceeds its aggregate grant");
+                partitionRoom-=size; // Also covers exactly one immutable readback; never refund an uncertain PUT.
+            }
         }
         if (cdcBudget != null) {
             cdcBudget.requireWrite(size);

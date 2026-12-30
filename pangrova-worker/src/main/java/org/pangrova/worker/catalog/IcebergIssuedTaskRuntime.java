@@ -68,6 +68,11 @@ final class IcebergIssuedTaskRuntime implements AutoCloseable {
         }
     }
 
+    java.util.Optional<org.pangrova.protocol.catalog.IcebergIdentityAppendRoster>
+            managedIdentityAppend(TaskRequest original) {
+        return format.call(sdk -> sdk.managedIdentityAppend(original));
+    }
+
     void requireManagedParent(org.pangrova.protocol.catalog.IcebergIssuedWrite allocation,
             org.pangrova.protocol.catalog.IcebergWriteTaskContract.Head selected) {
         var original = authority.originalParent(new OriginalSdkWriteAdmission.Iceberg(allocation));

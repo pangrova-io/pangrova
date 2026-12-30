@@ -164,6 +164,13 @@ public interface ManagedInsertAuthority {
     interface Approval {
         /** Only the original signed, no-snapshot Iceberg seed may enter the ordinary first APPEND branch. */
         default boolean ordinaryIcebergAppend() { return false; }
+
+        /** Only an original foreground partitioned Iceberg target needs a frozen member inventory
+         * even when its standard managed output is not the external SDK publication route. */
+        default Optional<org.pangrova.execution.authority.OriginalSdkWritePlan> partitionedAppendPlan(
+                org.pangrova.execution.api.ownership.ExecutionAnchor owner,String tenant,byte[] output) {
+            return Optional.empty();
+        }
         /** The only non-foreground statement binding allowed for a private refresh writer. */
         default Optional<org.pangrova.query.api.session.StatementAuthorityBinding> maintenanceStatementAuthority() {
             return Optional.empty();

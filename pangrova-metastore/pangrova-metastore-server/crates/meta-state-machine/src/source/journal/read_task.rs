@@ -52,7 +52,8 @@ pub struct ReadTaskApproval {
     pub materialization_empty:Option<Box<meta_protocol::source::materialization::EmptyTaskSelection>>,
     pub materialization_native:bool,
     pub materialization_reader: Option<meta_protocol::source::materialization::ReaderTaskSelection>,
-    pub insert: Option<[[u8; 32]; 2]>,
+    /// Exact output and authorization; partitioned foreground INSERT additionally signs its immutable PIPW inventory.
+    pub insert: Option<([[u8; 32]; 2], Option<[u8; 32]>)>,
     pub quality: Option<meta_protocol::managed::iceberg::QualityTaskApproval>,
 }
 
@@ -213,8 +214,9 @@ impl ReadTaskApproval {
                 return false;
             }
         }
-        if let Some(digests) = self.insert {
-            if self.iceberg.is_none() || self.quality.is_some() || digests.contains(&[0; 32]) {
+        if let Some((digests, partitions)) = self.insert {
+            if self.iceberg.is_none() || self.quality.is_some() || digests.contains(&[0; 32])
+                || partitions == Some([0; 32]) {
                 return false;
             }
         }

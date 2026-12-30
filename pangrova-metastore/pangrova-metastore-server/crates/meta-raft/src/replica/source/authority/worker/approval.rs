@@ -334,7 +334,12 @@ impl SignedReadTaskApproval {
         } else if self.is_insert() {
             input = input.strip_prefix(Self::INSERT)?;
             let target = iceberg_selection(&mut input, true)?;
-            insert = Some([digest(&mut input)?, digest(&mut input)?]);
+            let writer = [digest(&mut input)?, digest(&mut input)?];
+            let partitions = if let Some(rest) = input.strip_prefix(b"\xffIPW") {
+                input = rest;
+                Some(digest(&mut input)?)
+            } else { None };
+            insert = Some((writer, partitions));
             (Some(Box::new(target)), None)
         } else if self.is_quality() {
             input = input.strip_prefix(Self::QUALITY)?;

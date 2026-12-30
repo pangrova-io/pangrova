@@ -70,7 +70,11 @@ public final class IcebergOriginalReadExchange {
         }
         if (cdc) return cdcReply(task, exact, request);
         var original = Objects.requireNonNull(reopen.apply(task));
-        if (!original.allocation().matchesCanonicalSeal(exact)) {
+        if (!original.allocation().matchesCanonicalSeal(exact)
+                || original.allocation().identityPartitions().isPresent()!=request.hasIdentityPartitionAllocationSha256()
+                || request.hasIdentityPartitionAllocationSha256() && !request.getIdentityPartitionAllocationSha256()
+                        .equals(com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of()
+                                .parseHex(original.allocation().allocationSha256())))) {
             throw new IllegalStateException("Iceberg metadata source differs from the authentic original task");
         }
         var parent = authority.originalParent(original);

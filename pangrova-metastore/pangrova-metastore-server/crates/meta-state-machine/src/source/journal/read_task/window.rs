@@ -31,6 +31,7 @@ pub(super) enum Issued {
     MaterializationEmpty(u64),
     MaterializationReader(u64),
     Insert(u64),
+    PartitionedInsert(u64, [u8; 32]),
     Paimon(u64),
     PaimonWriters(u64, meta_protocol::source::paimon::PaimonWriterCohort, [u8;32]),
     Quality(u64, meta_protocol::task::window::QualityReadStage),
@@ -64,8 +65,8 @@ impl Issued {
             }
             return Self::Materialization(revision);
         }
-        if approval.insert.is_some() {
-            return Self::Insert(revision);
+        if let Some((_, partitions)) = approval.insert {
+            return partitions.map_or(Self::Insert(revision), |hash| Self::PartitionedInsert(revision, hash));
         }
         if let Some(q) = &approval.quality {
             return Self::Quality(revision, q.stage);
@@ -102,7 +103,7 @@ impl Issued {
             Self::MaterializationInterval(r,..)=>(r,meta_protocol::source::materialization::INTERVAL_WINDOW_PREFIX),
             Self::MaterializationEmpty(r)=>(r,b"materialization-empty-output/v1"),
             Self::MaterializationReader(r) => (r, b"materialization-reader-output/v1"),
-            Self::Insert(r) => (r, b"iceberg-insert-output/v1"),
+            Self::Insert(r) | Self::PartitionedInsert(r, _) => (r, b"iceberg-insert-output/v1"),
             Self::PaimonRead(r) => (r, b"paimon-read-output/v1"),
             Self::PaimonRoster(r) => (r, b"paimon-read-roster/v2"),
             Self::PaimonLogical(r) => (r, b"paimon-logical-read/v1"),
@@ -168,6 +169,7 @@ pub(super) fn select(
             | Issued::RealtimeEvent(_)
             | Issued::LanceOrdinary(..)
             | Issued::Insert(_)
+            | Issued::PartitionedInsert(_, _)
             | Issued::Paimon(_)
             | Issued::Materialization(_)
             | Issued::MaterializationDependency(..)
@@ -192,12 +194,17 @@ pub(super) fn select(
         Issued::MaterializationInterval(_,prep,binding,signed,roster)=>Some((true,*prep,*binding,*signed,*roster)),
         _ => None,
     };
+    let insert_inventory = match &issued {
+        Issued::PartitionedInsert(_, digest) if *digest != [0;32] && *digest != intent.seal_sha256 => Some(*digest),
+        Issued::PartitionedInsert(_, _) => return Ok(None),
+        _ => None,
+    };
     let (accepted_revision, prefix) = issued.binding();
     let mut window_id = if let Some((interval,original,binding,signed,_))=dependency {
         if interval{meta_protocol::source::materialization::interval_window_id(original,binding,signed).map_err(err)?}
         else{meta_protocol::source::materialization::dependency_window_id(original,binding,signed).map_err(err)?}
     } else {prefix.to_vec()};
-    let roster_sha256=dependency.map_or(intent.seal_sha256, |(_,_,_,_,roster)| roster);
+    let roster_sha256=insert_inventory.unwrap_or_else(|| dependency.map_or(intent.seal_sha256, |(_,_,_,_,roster)| roster));
     if let Some(hash) = suffix {
         window_id.extend(hash);
     }

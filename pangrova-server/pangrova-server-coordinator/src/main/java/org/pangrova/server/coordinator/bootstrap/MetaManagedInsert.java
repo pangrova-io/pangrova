@@ -111,6 +111,19 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         return selected;
     }
 
+    /** Independently reconstruct from the retained SQL owner and actual SDK handle, not event-provided URIs. */
+    static Optional<IcebergIssuedWrite> partitionedOriginal(NativeWriteCommitTracker tracker,TaskRequest task) {
+        if (tracker.managedInserts().isEmpty() || task.getTaskKind()!=org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE || task.getSplitsCount()!=0
+                || !task.getExecutionOptions().getWrite().hasOutputBinding()
+                || !"iceberg".equals(task.getExecutionOptions().getWrite().getOutputBinding()
+                        .getConnector().getCatalog().getConnectorProvider())) return Optional.empty();
+        var query=task.getAttempt().getQueryOrJobId(); var state=tracker.peekWriteState(query);
+        var current=accepted(tracker,query,state);
+        if(!current.ordinaryIcebergAppend()) return Optional.empty();
+        var physical=current.allocation(task);
+        return physical.identityPartitions().isPresent()? Optional.of(physical) : Optional.empty();
+    }
+
     static Original requireOriginal(NativeWriteCommitTracker tracker, String queryId) {
         var state = tracker.peekWriteState(queryId);
         if (!(accepted(tracker, queryId, state) instanceof Selected selected)) {
@@ -643,17 +656,30 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
                     || !output.getCatalog().equals(CatalogExecutionBindingFactory.from(catalog().getDescriptor()))) {
                 throw new SecurityException("INSERT task differs from the selected tenant or catalog");
             }
-            return new IcebergIssuedWrite(seal,
+            var allocated = new IcebergIssuedWrite(seal,
                     new org.pangrova.connector.api.metadata.SourceCatalogDeployment(target.catalog(),
                             target.incarnation(), target.catalogRevision()),
                     target.tenant(), target.schema(), target.table(), original.identity().tableUuid(), snapshotId(),
                     original.metadata().revision().provider(), new CatalogObjectMembership.Scope(
                             original.metadata().revision().scopeSha256(), original.identity().tableRoot()),
                     java.util.HexFormat.of().formatHex(handle.toByteArray()));
+            if (!(this instanceof Selected selected) || !selected.ordinaryIcebergAppend()) return allocated;
+            try (var service=lease().factory.acquireService(catalog().getDescriptor().provider(),
+                    org.pangrova.protocol.catalog.IcebergOriginalSdkWriteFormat.class).orElseThrow()) {
+                return service.call(sdk -> sdk.managedIdentityAppend(request)).map(allocated::withIdentityPartitions)
+                        .orElse(allocated);
+            }
         }
 
         @Override default void requireIssuedReceipt(TaskRequest request, byte[] bytes) {
             var allocation = allocation(request);
+            if (allocation.identityPartitions().isPresent()) {
+                var outcome = org.pangrova.protocol.catalog.IcebergPartitionAppendReceipt.decode(bytes);
+                outcome.requireAllocation(allocation);
+                lease().requireReceiptSize(outcome.objects().stream().mapToLong(o -> o.revision().sizeBytes())
+                        .reduce(0L,Math::addExact));
+                return;
+            }
             if (IcebergEmptyAppendReceipt.isEnvelope(bytes)) {
                 var empty = IcebergEmptyAppendReceipt.decode(bytes);
                 empty.requireOperation(IcebergPublicationOperation.APPEND);
@@ -684,6 +710,26 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
 
     private record Selected(Lease lease, WriteAuthorizationReceipt receipt, Input current) implements Authorized {
         @Override public boolean ordinaryIcebergAppend() { return lease.generated.isEmpty() && current.snapshot().ordinaryWrite(); }
+        @Override public Optional<org.pangrova.execution.authority.OriginalSdkWritePlan> partitionedAppendPlan(
+                org.pangrova.execution.api.ownership.ExecutionAnchor owner,String tenant,byte[] output) {
+            if(!ordinaryIcebergAppend()) return Optional.empty();
+            try(var sdk=lease.factory.acquireService(catalog().getDescriptor().provider(),
+                    org.pangrova.protocol.catalog.IcebergOriginalSdkWriteFormat.class).orElseThrow()) {
+                var wire=org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(output);
+                if(!wire.hasConnector() || !sdk.call(format -> format.requiresIdentityPartitionInventory(
+                        wire.getConnector().getOutputHandle()))) return Optional.empty();
+                if(owner==null || !tenant.equals(lease.target.tenant())) throw new SecurityException("Lost partitioned writer owner");
+                CoordinatorReadTaskApproval.approvalExpiry(lease.initialBinding().owner().anchor(),owner,owner.expiresAt());
+                return Optional.of(new org.pangrova.execution.authority.OriginalSdkWritePlan(owner,tenant,wire.toByteString(),
+                        task -> {
+                            var allocated=requireCurrent().allocation(task);
+                            if(allocated.identityPartitions().isEmpty()) throw new SecurityException("Missing partition inventory");
+                            return new org.pangrova.protocol.catalog.OriginalSdkWriteAdmission.Iceberg(allocated);
+                        },true));
+            }catch(com.google.protobuf.InvalidProtocolBufferException malformed) {
+                throw new IllegalArgumentException("Malformed partitioned output",malformed);
+            }
+        }
         @Override public long snapshotId() { return lease.input.snapshot().snapshotId(); }
         @Override public String tableUuid() { return lease.input.uuid().toString(); }
 

@@ -90,6 +90,37 @@ public final class ReadTaskWindow {
             return INSERT;
         }
 
+        /** Same single external-write window as ordinary INSERT. Save the complete issued roster, not just the task id. */
+        public static Source partitionedIcebergInsert(org.pangrova.protocol.catalog.IcebergIssuedWrite allocation) {
+            var nativeRoster=allocation.identityPartitions().orElseThrow().encode();
+            var seal=allocation.canonicalSeal();
+            try(var bytes=new java.io.ByteArrayOutputStream();var out=new java.io.DataOutputStream(bytes)) {
+                out.writeInt(0x50495057); // PIPW, partitioned Iceberg physical write inventory.
+                out.writeInt(seal.length);out.write(seal);
+                out.write(java.util.HexFormat.of().parseHex(allocation.allocationSha256()));
+                out.writeInt(nativeRoster.length);out.write(nativeRoster);
+                var paths=allocation.uris();out.writeInt(paths.size());
+                for(var original:paths) {
+                    byte[] path=original.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    if(path.length<1 || path.length>8192 || bytes.size()+4+path.length>65536)
+                        throw new IllegalArgumentException("Original Iceberg write roster exceeds its durable window bound");
+                    out.writeInt(path.length);out.write(path);
+                }
+                return new Source(INSERT,ByteString.copyFrom(bytes.toByteArray()),true);
+            }catch(java.io.IOException impossible){throw new IllegalStateException(impossible);}
+        }
+
+        private boolean partitionedIcebergInsert() { return window.equals(INSERT.window) && !dependencyApproval.isEmpty(); }
+        public ByteString partitionSelection(TaskAdmissionSealRequest original) {
+            return partitionedIcebergInsert()
+                    ? org.pangrova.protocol.catalog.IcebergWriteTaskContract.partitionInventoryExtension(rosterBody(original))
+                    : ByteString.EMPTY;
+        }
+        public boolean samePartitionInventory(Source other) {
+            return !partitionedIcebergInsert() && !other.partitionedIcebergInsert()
+                    || partitionedIcebergInsert() && other.partitionedIcebergInsert() && dependencyApproval.equals(other.dependencyApproval);
+        }
+
         public static Source paimonInsert() {
             return PAIMON_INSERT;
         }
@@ -142,7 +173,7 @@ public final class ReadTaskWindow {
 
         private boolean externalWrite() {
             return window.startsWith(ByteString.copyFromUtf8("lance-ordinary/v1/"))
-                    || originalMaterializationWriter() || remoteShuffle() || compaction || this == INSERT || this == PAIMON_INSERT || event != null
+                    || originalMaterializationWriter() || remoteShuffle() || compaction || this == INSERT || partitionedIcebergInsert() || this == PAIMON_INSERT || event != null
                     || (window.equals(ByteString.copyFromUtf8(MATERIALIZATION))
                     || window.equals(ByteString.copyFromUtf8("materialization-empty-output/v1")));
         }
@@ -240,12 +271,14 @@ public final class ReadTaskWindow {
             }else this.intervalReports=java.util.List.of();
         }
 
-        private Source(Source original, ByteString approval) {
+        private Source(Source original, ByteString approval) { this(original,approval,false); }
+
+        private Source(Source original, ByteString approval, boolean sameWindow) {
             this.split = original.split;
             this.roster = original.roster;
             this.event = null;
             this.compaction = false;
-            this.window = original.window.concat(sha256(approval));
+            this.window = sameWindow ? original.window : original.window.concat(sha256(approval));
             this.dependencyApproval = approval;
             this.intervalReports=original.intervalReports;
         }
@@ -273,6 +306,13 @@ public final class ReadTaskWindow {
         /** Bounded immutable provider object: seal digest followed by the full signed original.
          * The same bytes are independently reconstructed from the verified signature in Meta. */
         public ByteString rosterBody(TaskAdmissionSealRequest seal) {
+            if(partitionedIcebergInsert()) {
+                var in=dependencyApproval.asReadOnlyByteBuffer();
+                int length=seal.getSerializedSize();
+                require(in.getInt()==0x50495057 && in.getInt()==length && in.remaining()>length
+                        && dependencyApproval.substring(8,8+length).equals(seal.toByteString()),"Foreign partitioned write seal");
+                return dependencyApproval;
+            }
             if (!originalMaterializationWriter()) return seal.toByteString();
             require(!dependencyApproval.isEmpty() && window.size() == originalPrefix().size() + 96,
                     "Unbound dependency signature");

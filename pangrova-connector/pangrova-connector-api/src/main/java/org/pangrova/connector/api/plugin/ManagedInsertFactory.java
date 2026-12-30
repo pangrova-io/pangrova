@@ -18,11 +18,19 @@ public interface ManagedInsertFactory {
 
     /** Canonical Worker attempt with the original allocation and object-store budgets. */
     record Issuance(byte[] taskSeal, SourceCatalogDeployment deployment, String tenant, String outputSha256,
-            long spillBytes, long readBytes, long writeBytes, java.nio.file.Path spool) {
-        public Issuance {
-            taskSeal = taskSeal.clone();
+            long spillBytes, long readBytes, long writeBytes, java.nio.file.Path spool, byte[] ordinaryIdentityRoster) {
+        public Issuance(byte[] taskSeal, SourceCatalogDeployment deployment, String tenant, String outputSha256,
+                long spillBytes, long readBytes, long writeBytes, java.nio.file.Path spool) {
+            this(taskSeal,deployment,tenant,outputSha256,spillBytes,readBytes,writeBytes,spool,new byte[0]);
         }
 
+        public Issuance {
+            taskSeal = taskSeal.clone();
+            ordinaryIdentityRoster = ordinaryIdentityRoster.clone();
+            if (ordinaryIdentityRoster.length > 16+17*64) throw new IllegalArgumentException("Oversized identity roster");
+        }
+
+        @Override public byte[] ordinaryIdentityRoster() { return ordinaryIdentityRoster.clone(); }
         @Override public byte[] taskSeal() { return taskSeal.clone(); }
     }
 

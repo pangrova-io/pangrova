@@ -67,6 +67,8 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
     private final ColumnarPageSink delegate;
     private final IcebergPublicationOperation operation;
     private final boolean requireEmptyReceipt;
+    private final IcebergOutputTableHandle handle;
+    private final TableMetadata base;
     private long rows;
     private byte[] finished;
     private boolean stopped;
@@ -148,6 +150,9 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
             allocation = permit.claim();
             operation = IcebergReservedWritePlan.requireExactOperation(handle);
             requireBase(allocation, handle, base);
+            if (allocation.identityPartitions().isPresent() && (managedCdc || operation!=IcebergPublicationOperation.APPEND
+                    || handle.requiresOriginalSdkPublication())) throw new IllegalArgumentException(
+                            "Only the original ordinary Meta APPEND owns partition data");
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, owner);
             throw failure;
@@ -162,11 +167,12 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
             var context = new IcebergWriteContext(table, IcebergTableHandleFactory.parseSchema(handle),
                     handle.schemaName(), handle.tableName());
             ColumnarPageSink sink = switch (operation) {
-                case APPEND -> new IcebergPageSink(context, allocation.uri());
+                case APPEND -> allocation.identityPartitions().isPresent() ? new IcebergPageSink(context,allocation)
+                        : new IcebergPageSink(context, allocation.uri());
                 case WHOLE_TABLE_OVERWRITE -> new IcebergOverwritePageSink(context, handle.baseSnapshotId(),
                         allocation.uri());
             };
-            return new IcebergIssuedPageSink(allocation, location, io, sink, operation,
+            return new IcebergIssuedPageSink(allocation, location, io, sink, operation, handle,base,
                     managedCdc || handle.requiresOriginalSdkPublication());
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, io::discardAbandonedDrafts, io::close);
@@ -188,7 +194,7 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
     private static void requireBase(IcebergIssuedWrite a, IcebergOutputTableHandle h, TableMetadata base) {
         long snapshot = base.currentSnapshot() == null ? -1 : base.currentSnapshot().snapshotId();
         requireHandle(a, h);
-        if (base.formatVersion() != 2 || base.spec().isPartitioned() || !base.encryptionKeys().isEmpty()
+        if (base.formatVersion() != 2 || base.spec().isPartitioned() != a.identityPartitions().isPresent() || !base.encryptionKeys().isEmpty()
                 || !a.tableUuid().toString().equals(base.uuid())
                 || !a.tableUuid().toString().equals(h.tableUuid())
                 || !a.scope().tableRoot().equals(base.location()) || !a.scope().tableRoot().equals(h.tableLocation())
@@ -200,7 +206,8 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
 
     private IcebergIssuedPageSink(IcebergIssuedWrite allocation, ObjectLocation location,
             IcebergReservedFileIO io, ColumnarPageSink delegate, IcebergPublicationOperation operation,
-            boolean requireEmptyReceipt) {
+            IcebergOutputTableHandle handle, TableMetadata base, boolean requireEmptyReceipt) {
+        this.handle=handle;this.base=base;
         this.allocation = allocation;
         this.location = location;
         this.io = io;
@@ -236,7 +243,13 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
         if (finished != null) return finished.clone();
         requireOpen();
         stopped = true;
-        if (rows == 0) {
+        if(allocation.identityPartitions().isPresent()) {
+            if(rows!=allocation.identityPartitions().orElseThrow().tuples().stream()
+                    .mapToLong(org.pangrova.protocol.catalog.IcebergIdentityAppendRoster.Tuple::rows).sum())
+                throw new IllegalStateException("Managed partitioned APPEND differs from its sealed SQL");
+            byte[] fragment=delegate.finishWithMetadata();
+            finished=IcebergPartitionAppendFiles.elected(allocation,handle,base,fragment,io.freeze(),location);
+        } else if (rows == 0) {
             // An empty issued task contributes no file. The coordinator's existing qualified overwrite
             // requires a nonempty original winner cohort; never infer a whole-table empty replacement.
             io.discardUnsubmittedDrafts();

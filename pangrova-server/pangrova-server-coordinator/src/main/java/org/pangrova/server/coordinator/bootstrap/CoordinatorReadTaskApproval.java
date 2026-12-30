@@ -79,7 +79,11 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
     /** Reconstruct the same original SDK inventory used by dispatch, never the incoming event's projection. */
     TaskStateEvent issuance(SubmitTaskRequest request, WorkerInfo worker) {
         var task = request.taskRequest();
-        if (!paimonInsert(task)) return tasks.issuanceFact(request, worker);
+        if (!paimonInsert(task)) {
+            var partitions=MetaManagedInsert.partitionedOriginal(writes,task);
+            return partitions.isEmpty()?tasks.issuanceFact(request,worker):tasks.issuanceFact(request,worker,
+                    new org.pangrova.protocol.catalog.OriginalSdkWriteAdmission.Iceberg(partitions.orElseThrow()));
+        }
         var query = task.getAttempt().getQueryOrJobId();
         var selected = MetaPaimonInsert.accepted(writes, query, writes.peekWriteState(query));
         return tasks.issuanceFact(request, worker, selected.allocation(task));
@@ -223,7 +227,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
     private record Selection(String commitment, ByteString selection, ReadTaskWindow.Source source) {
         boolean same(Selection other) {
             return commitment.equals(other.commitment) && selection.equals(other.selection)
-                    && source.id().equals(other.source.id());
+                    && source.id().equals(other.source.id()) && source.samePartitionInventory(other.source);
         }
     }
 
@@ -419,8 +423,10 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         var commitment = state.journalAcceptanceSha256(event);
         requireInsertAcceptance(event, state.journalGrant(), binding, selected.target(),
                 admission.scopedRequestFingerprint(), commitment);
+        var source=MetaManagedInsert.partitionedOriginal(writes,task).map(ReadTaskWindow.Source::partitionedIcebergInsert)
+                .orElseGet(ReadTaskWindow.Source::icebergInsert);
         return new Selection(commitment, ReadTaskApproval.insert(selected.target(), selected.input(), task,
-                selected.writeOutputSha256(), selected.authorizationSha256()), ReadTaskWindow.Source.icebergInsert());
+                selected.writeOutputSha256(), selected.authorizationSha256()).concat(source.partitionSelection(seal)), source);
     }
 
     private Selection materialization(QueryStateMachine state, TaskRequest task, QueryStateEvent event) {

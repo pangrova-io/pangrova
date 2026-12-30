@@ -68,6 +68,10 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
     protected final String tableName;
     private final Optional<Map<String, String>> encryptionProperties;
     private final String issuedObjectUri;
+    private final org.pangrova.protocol.catalog.IcebergIssuedWrite issuedPartitions;
+    private final Map<Long,Long> issuedPartitionRows;
+    private final Map<Long,String> issuedPartitionUris;
+    private final Map<Long,Long> writtenPartitionRows;
 
     /** Writer for unpartitioned tables; null when partitioned. */
     private final DataWriter<Record> writer;
@@ -94,6 +98,17 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
 
     protected AbstractIcebergPageSink(IcebergWriteContext ctx) {
         this.issuedObjectUri = ctx.issuedObjectUri().orElse(null);
+        this.issuedPartitions = ctx.issuedPartitionedAppend().orElse(null);
+        this.issuedPartitionRows = issuedPartitions == null ? Map.of() : new java.util.HashMap<>();
+        this.issuedPartitionUris = issuedPartitions == null ? Map.of() : new java.util.HashMap<>();
+        this.writtenPartitionRows = issuedPartitions == null ? Map.of() : new java.util.HashMap<>();
+        if (issuedPartitions != null) {
+            var inventory=issuedPartitions.identityPartitions().orElseThrow();
+            for(var tuple:inventory.tuples()) {
+                issuedPartitionRows.put(tuple.value(),tuple.rows());
+                issuedPartitionUris.put(tuple.value(),inventory.uri(issuedPartitions,tuple));
+            }
+        }
         this.table = ctx.table();
         this.writeSchema = ctx.writeSchema();
         this.parquetSafeSchema = IcebergValueCoercion.sanitizeSchemaForParquet(writeSchema);
@@ -173,6 +188,14 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
     private void writeToPartition(GenericRecord record) {
         partitionAdapter.wrap(record);
         partitionKey.partition(partitionAdapter);
+        if(issuedPartitions!=null) {
+            var value=partitionKey.get(0,Long.class);
+            var remaining=issuedPartitionRows.get(value);
+            if(remaining==null || writtenPartitionRows.merge(value,1L,Math::addExact)>remaining) {
+                stopped=true;
+                throw new IllegalStateException("Unissued Iceberg partition or more rows than original SQL");
+            }
+        }
         // Display paths can collide (e.g. NULL and the string 'null'). Use the
         // SDK's typed partition comparator and persist only deep-copied keys.
         DataWriter<Record> pw = partitionWriters.get(partitionLookup.set(partitionKey));
@@ -208,8 +231,9 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
 
     private DataWriter<Record> initPartitionWriter(PartitionData partition) {
         PartitionSpec spec = table.spec();
-        String filePath = IcebergOrdinaryDataLocations.newLocation(table, spec, partition,
-                UUID.randomUUID() + ".parquet");
+        String filePath = issuedPartitions==null ? IcebergOrdinaryDataLocations.newLocation(table, spec, partition,
+                UUID.randomUUID() + ".parquet") : java.util.Objects.requireNonNull(
+                        issuedPartitionUris.get(partition.get(0,Long.class)),"Unissued Iceberg partition");
         OutputFile outputFile = table.io().newOutputFile(filePath);
         try {
             var builder = Parquet.writeData(outputFile)
@@ -237,6 +261,9 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
         if (finished) return commitMetadata.clone();
         if (stopped) throw new IllegalStateException("Iceberg write sink cannot finish after failure");
         stopped = true;
+        if(issuedPartitions!=null && !writtenPartitionRows.equals(issuedPartitionRows)) {
+            throw new IllegalStateException("Iceberg writer did not consume its complete original partition roster");
+        }
         commitMetadata = collectCommitMetadata();
         finished = true;
         return commitMetadata.clone();
@@ -260,7 +287,7 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
         // Do not delete a file until all live writers have actually closed.
         close();
         // Exact Worker allocation remains held in the durable V156 inventory. No path-only deletion.
-        if (issuedObjectUri != null) return;
+        if (issuedObjectUri != null || issuedPartitions != null) return;
         Throwable failure = null;
         for (String path : ownedFilePaths) {
             try {

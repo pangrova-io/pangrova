@@ -95,6 +95,36 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
         return decode(request).requiresOriginalSdkPublication();
     }
 
+    @Override public boolean requiresIdentityPartitionInventory(SerializedConnectorOutputHandle output) {
+        var codec=new IcebergOutputHandleCodec();
+        if(!codec.typeUrl().equals(output.getTypeUrl()) || !codec.supportsDecodeVersion(output.getCodecVersion())
+                || !ProtocolChecksums.sha256(output.getPayload()).equals(output.getPayloadChecksum()))
+            throw new IllegalArgumentException("Changed original managed Iceberg handle");
+        var handle=(IcebergOutputTableHandle)codec.deserialize(output.getCodecVersion(),output.getPayload().toByteArray());
+        var schema=org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory.parseSchema(handle);
+        var spec=org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory.parsePartitionSpec(handle,schema);
+        if(spec.isUnpartitioned()) return false;
+        if(handle.requiresOriginalSdkPublication() || handle.formatVersion()!=2 || !IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode()))
+            throw new IllegalArgumentException("Not a foreground managed Iceberg APPEND");
+        IcebergIdentityAppendLayout.of(schema,spec);
+        return true;
+    }
+
+    @Override public java.util.Optional<org.pangrova.protocol.catalog.IcebergIdentityAppendRoster>
+            managedIdentityAppend(TaskRequest original) {
+        var handle = decode(original);
+        var schema = org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory.parseSchema(handle);
+        var spec = org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory.parsePartitionSpec(handle,schema);
+        if (spec.isUnpartitioned()) return java.util.Optional.empty();
+        if (handle.formatVersion() != 2 || handle.requiresOriginalSdkPublication()
+                || !IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode())) {
+            throw new SecurityException("Partitioned foreground write requires its exact original managed INSERT");
+        }
+        IcebergIssuedPageSink.requireNetworkHandle(
+                original.getExecutionOptions().getWrite().getOutputBinding().getConnector(),handle);
+        return java.util.Optional.of(IcebergIdentityAppendLayout.of(schema,spec).select(original));
+    }
+
     private static IcebergOutputTableHandle decode(TaskRequest request) {
         var serialized = request.getExecutionOptions().getWrite().getOutputBinding().getConnector().getOutputHandle();
         return (IcebergOutputTableHandle) new IcebergOutputHandleCodec().deserialize(serialized.getCodecVersion(),

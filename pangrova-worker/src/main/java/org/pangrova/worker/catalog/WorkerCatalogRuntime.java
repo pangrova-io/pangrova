@@ -593,6 +593,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                     output.getOutputHandle().getPayloadChecksum().getDigest().toByteArray());
             long spill = grant.getSpillBytes();
             Path drafts = managedInsertSpool;
+            byte[] ordinaryIdentityRoster=new byte[0];
             if (configuredIceberg.isPresent()) {
                 var role = configuredIceberg.orElseThrow().role();
                 if (!role.qualification().supports(catalog, tenant)) {
@@ -605,13 +606,21 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                         handle.writeBaseSnapshotId().orElseThrow(), head.metadata().provider(),
                         new org.pangrova.protocol.catalog.CatalogObjectMembership.Scope(
                                 head.metadata().scopeSha256(), head.tableLocation()), digest);
-                issuedIceberg.orElseThrow().requireManagedParent(allocation, head);
+                var runtime=issuedIceberg.orElseThrow();
+                if(!request.hasCdcIngest() && materialization.isEmpty()) {
+                    var partitions=runtime.managedIdentityAppend(request);
+                    if(partitions.isPresent()) {
+                        allocation=allocation.withIdentityPartitions(partitions.orElseThrow());
+                        ordinaryIdentityRoster=partitions.orElseThrow().encode();
+                    }
+                }
+                runtime.requireManagedParent(allocation, head);
                 spill = Math.min(spill, role.spoolLimit());
                 drafts = role.drafts();
             }
             var issuance = new ManagedInsertFactory.Issuance(seal.toByteArray(), source, tenant, digest,
                     spill, grant.getObjectStoreReadBytes(), grant.getObjectStoreWriteBytes(),
-                    java.util.Objects.requireNonNull(drafts, "Worker INSERT spool unavailable"));
+                    java.util.Objects.requireNonNull(drafts, "Worker INSERT spool unavailable"),ordinaryIdentityRoster);
             var metadata = new ManagedInsertFactory.Metadata(head.tableLocation(), head.metadataLocation(),
                     head.formatVersion(), head.metadata(), head.metadataSha256(), issuance);
             var sink = factory.bindManagedInsert(deployment.resolved(), metadata, session,

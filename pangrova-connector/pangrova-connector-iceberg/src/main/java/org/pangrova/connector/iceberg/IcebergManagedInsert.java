@@ -60,11 +60,14 @@ final class IcebergManagedInsert implements ManagedInsertFactory.Sink {
         location = originalLocation(resolved, head);
         var issuance = head.issuance();
         spool = issuance.spool();
-        allocation = new IcebergIssuedWrite(issuance.taskSeal(), issuance.deployment(), issuance.tenant(),
+        var workerAllocation = new IcebergIssuedWrite(issuance.taskSeal(), issuance.deployment(), issuance.tenant(),
                 handle.schemaName(), handle.tableName(), UUID.fromString(handle.tableUuid()), handle.baseSnapshotId(),
                 location.profile().type(), new CatalogObjectMembership.Scope(location.revisionScopeSha256(),
                         head.tableLocation()),
                 issuance.outputSha256());
+        var roster = issuance.ordinaryIdentityRoster();
+        allocation = roster.length == 0 ? workerAllocation : workerAllocation.withIdentityPartitions(
+                org.pangrova.protocol.catalog.IcebergIdentityAppendRoster.decode(roster));
         if (allocation.seal().getDeadlineEpochMs() != deadline) {
             throw new IllegalArgumentException("Managed INSERT task deadline differs from its seal");
         }
@@ -77,6 +80,7 @@ final class IcebergManagedInsert implements ManagedInsertFactory.Sink {
         metadata = read(head);
         active();
         if (metadata.formatVersion() != head.formatVersion()
+                || metadata.spec().isPartitioned() != allocation.identityPartitions().isPresent()
                 || !metadata.metadataFileLocation().equals(head.metadataLocation())
                 || !handle.equals(IcebergTableHandleFactory.outputFromMetadata(handle.schemaName(), handle.tableName(),
                         metadata, IcebergTableHandleFactory.parseSchema(handle)))) {

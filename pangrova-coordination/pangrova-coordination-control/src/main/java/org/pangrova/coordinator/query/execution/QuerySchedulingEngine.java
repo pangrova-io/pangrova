@@ -949,7 +949,32 @@ final class QuerySchedulingEngine {
             WriteConfig write) {
         if (write == null || writeCommitTracker == null) return Optional.empty();
         var admitted = writeCommitTracker.peekWriteState(session.queryId());
-        if (admitted == null || !admitted.outputHandle().requiresOriginalSdkPublication()) return Optional.empty();
+        if (admitted == null) return Optional.empty();
+        if (!admitted.outputHandle().requiresOriginalSdkPublication()) {
+            if (writeCommitTracker.managedInserts().isEmpty() || session.sqlSessionAdmission().isEmpty())
+                return Optional.empty();
+            final org.pangrova.protocol.v2.WriteOutputBinding output;
+            try { output=org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(admitted.writeOutputBinding()); }
+            catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                throw new IllegalArgumentException("Malformed original managed output",malformed);
+            }
+            if (!output.hasConnector() || !"iceberg".equals(output.getConnector().getCatalog().getConnectorProvider()))
+                return Optional.empty();
+            var original=writeCommitTracker.managedApproval(session.queryId(),admitted);
+            if (!original.ordinaryIcebergAppend()) return Optional.empty();
+            if (!original.receipt().equals(admitted.authorizationReceipt())
+                    || writeCommitTracker.requireStatementAuthority(session.queryId(),admitted)
+                        !=session.originalStatementAuthority().orElseThrow())
+                throw new SecurityException("Partitioned write lost its original statement");
+            var frozen=original.partitionedAppendPlan(state.journalGrant(),session.tenantId(),admitted.writeOutputBinding());
+            if (frozen.isPresent()) {
+                if(!state.hasJournalOwnership() || state.journalGrant()==null
+                        || !state.journalGrant().executionId().equals(session.queryId()))
+                    throw new SecurityException("Partitioned write has no live original owner");
+                frozen.orElseThrow().requireWrite(write);
+            }
+            return frozen;
+        }
         var owner = state.journalGrant();
         if (owner == null || !state.hasJournalOwnership() || !owner.executionId().equals(session.queryId())) {
             throw new IllegalStateException("Original SDK write requires its live durable query owner");

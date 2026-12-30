@@ -374,6 +374,20 @@ fn one_pin_excludes_local_work_writes_windows_and_exhaustion() {
     write.sink = TaskWindowSinkContract::ExternalWrites;
     install(&output, &write);
     assert!(insert(&db.read_view().unwrap()));
+    // The single external write window is unchanged, but the exact signed multi-object inventory is not a seal.
+    let inventory = [0x61;32];
+    let partitioned = |view: &ReadView<'_>, hash| check_issued(view, &anchor, 64, window::Issued::PartitionedInsert(3, hash));
+    assert!(!partitioned(&db.read_view().unwrap(), inventory));
+    let mut multi_root = output.clone();
+    let mut multi_slot = write.clone();
+    multi_root.roster.plan_roster_sha256 = inventory;
+    multi_root.roster.manifest.content_sha256 = inventory;
+    multi_slot.attempts[0].dispatch.as_mut().unwrap().plan_roster_sha256 = inventory;
+    install(&multi_root, &multi_slot);
+    assert!(partitioned(&db.read_view().unwrap(), inventory));
+    assert!(!partitioned(&db.read_view().unwrap(), [0x62;32]));
+    assert!(!insert(&db.read_view().unwrap()));
+    install(&output, &write);
     let paimon = |view: &ReadView<'_>| check_issued(view, &anchor, 64, window::Issued::Paimon(3));
     assert!(!paimon(&pinned));
     assert!(!paimon(&db.read_view().unwrap()));

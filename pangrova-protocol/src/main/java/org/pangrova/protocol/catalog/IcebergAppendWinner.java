@@ -29,7 +29,16 @@ public final class IcebergAppendWinner {
                 throw new IllegalArgumentException("Elected Iceberg fragments exceed the original journal bound");
             }
             final IcebergIssuedWrite issued;
-            if (IcebergEmptyAppendReceipt.isEnvelope(bytes)) {
+            if (IcebergPartitionAppendReceipt.isEnvelope(bytes)) {
+                var receipt = IcebergPartitionAppendReceipt.decode(bytes);
+                issued = receipt.restoreAllocation(plan,outputHandle);
+                for (var original : receipt.objects()) {
+                    var member = original.toMembershipReceipt(plan.scope());
+                    if (members.putIfAbsent(member.uri(),member) != null) {
+                        throw new IllegalArgumentException("Repeated elected Iceberg partition member");
+                    }
+                }
+            } else if (IcebergEmptyAppendReceipt.isEnvelope(bytes)) {
                 var empty = IcebergEmptyAppendReceipt.decode(bytes);
                 empty.requireOperation(IcebergPublicationOperation.APPEND);
                 issued = empty.restoreAllocation(plan, outputHandle);
