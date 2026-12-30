@@ -30,6 +30,7 @@ pub(super) enum Issued {
     MaterializationDependency(u64, [u8;32], [u8;32], [u8;32], [u8;32]),
     MaterializationInterval(u64,[u8;32],[u8;32],[u8;32],[u8;32]),
     MaterializationEmpty(u64),
+    MaterializationFull(u64,meta_protocol::source::materialization::FullTaskWindowSelection),
     MaterializationReader(u64),
     Insert(u64),
     PartitionedInsert(u64, [u8; 32]),
@@ -54,6 +55,9 @@ impl Issued {
         }
         if approval.materialization_reader.is_some() {
             return Self::MaterializationReader(revision);
+        }
+        if let Some(full)=&approval.materialization_full {
+            return Self::MaterializationFull(revision,full.clone());
         }
         if approval.materialization_empty.is_some() {
             return Self::MaterializationEmpty(revision);
@@ -104,6 +108,8 @@ impl Issued {
             Self::MaterializationDependency(r, ..) => (r, meta_protocol::source::materialization::DEPENDENCY_WINDOW_PREFIX),
             Self::MaterializationInterval(r,..)=>(r,meta_protocol::source::materialization::INTERVAL_WINDOW_PREFIX),
             Self::MaterializationEmpty(r)=>(r,b"materialization-empty-output/v1"),
+            Self::MaterializationFull(r,full)=>(r,if full.empty{meta_protocol::source::materialization::EMPTY_FULL_WINDOW_PREFIX}
+                else{meta_protocol::source::materialization::NATIVE_FULL_WINDOW_PREFIX}),
             Self::MaterializationReader(r) => (r, b"materialization-reader-output/v1"),
             Self::Insert(r) | Self::PartitionedInsert(r, _) => (r, b"iceberg-insert-output/v1"),
             Self::PaimonRead(r) => (r, b"paimon-read-output/v1"),
@@ -178,6 +184,7 @@ pub(super) fn select(
             | Issued::MaterializationDependency(..)
             | Issued::MaterializationInterval(..)
             | Issued::MaterializationEmpty(_)
+            | Issued::MaterializationFull(..)
     ) {
         TaskWindowSinkContract::ExternalWrites
     } else {
@@ -197,6 +204,7 @@ pub(super) fn select(
         Issued::MaterializationInterval(_,prep,binding,signed,roster)=>Some((true,*prep,*binding,*signed,*roster)),
         _ => None,
     };
+    let full=match &issued{Issued::MaterializationFull(_,f)=>Some(f.clone()),_=>None};
     let insert_inventory = match &issued {
         Issued::PartitionedInsert(_, digest) if *digest != [0;32] && *digest != intent.seal_sha256 => Some(*digest),
         Issued::PartitionedInsert(_, _) => return Ok(None),
@@ -206,8 +214,11 @@ pub(super) fn select(
     let mut window_id = if let Some((interval,original,binding,signed,_))=dependency {
         if interval{meta_protocol::source::materialization::interval_window_id(original,binding,signed).map_err(err)?}
         else{meta_protocol::source::materialization::dependency_window_id(original,binding,signed).map_err(err)?}
+    } else if let Some(f)=&full{
+        meta_protocol::source::materialization::full_window_id(f.empty,f.source_sha256,f.writer_binding_sha256,f.signed_approval_sha256).map_err(err)?
     } else {prefix.to_vec()};
-    let roster_sha256=insert_inventory.unwrap_or_else(|| dependency.map_or(intent.seal_sha256, |(_,_,_,_,roster)| roster));
+    let roster_sha256=insert_inventory.unwrap_or_else(|| full.as_ref().map_or_else(||
+        dependency.map_or(intent.seal_sha256, |(_,_,_,_,roster)| roster),|f|f.signed_roster_sha256));
     if let Some(hash) = suffix {
         window_id.extend(hash);
     }

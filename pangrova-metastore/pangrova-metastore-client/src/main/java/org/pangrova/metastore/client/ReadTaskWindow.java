@@ -62,6 +62,10 @@ public final class ReadTaskWindow {
         private static final ByteString DEPENDENCY_MAGIC = ByteString.copyFromUtf8("MDW1");
         private static final ByteString INTERVAL=ByteString.copyFromUtf8("materialization-interval/v1/");
         private static final ByteString INTERVAL_MAGIC=ByteString.copyFromUtf8("MIV1");
+        private static final ByteString NATIVE_FULL=ByteString.copyFromUtf8("materialization-native-full/v1/");
+        private static final ByteString EMPTY_FULL=ByteString.copyFromUtf8("materialization-empty-full/v1/");
+        private static final ByteString NATIVE_FULL_MAGIC=ByteString.copyFromUtf8("MNF1");
+        private static final ByteString EMPTY_FULL_MAGIC=ByteString.copyFromUtf8("MAE1");
 
         private final DataSplit split;
         private final java.util.List<String> roster;
@@ -220,6 +224,44 @@ public final class ReadTaskWindow {
                     :new Source(MATERIALIZATION,task.getSplitsList());
         }
 
+        /** Original fully selected own source and output; the final actual signature binds the whole task. */
+        public static Source nativeFullMaterialization(TaskRequest task,IcebergInputReader.Input input,
+                MaterializationDefinitionClient.Intent intent,String output,String authorization) {
+            org.pangrova.protocol.catalog.MaterializationTaskContract.nativePrefix(task);
+            require(input.nativeEvidence().isPresent()&&input.membershipSha256().isPresent()
+                    && input.snapshot().snapshotId()>0,"Missing original positive native proof");
+            var id=fullIdentity(false,input,input.membershipSha256().orElseThrow(),intent.refreshOperationSha256(),output,authorization);
+            return new Source(task.getSplitsList(),id,ByteString.EMPTY);
+        }
+
+        public static Source emptyFullMaterialization(TaskRequest task,IcebergInputReader.Input input,
+                MaterializationDefinitionClient.Intent intent,String output,String authorization) {
+            org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.prefix(task);
+            require(task.getSplitsCount()==0&&input.snapshot().snapshotId()==0&&input.snapshot().headRevision()==1,
+                    "Missing original empty declaration");
+            String proof=input.snapshot().emptyDeclarationProof().orElseThrow();
+            return new Source(fullIdentity(true,input,proof,intent.refreshOperationSha256(),output,authorization));
+        }
+
+        private static ByteString fullIdentity(boolean empty,IcebergInputReader.Input input,String proof,
+                String reservation,String output,String authorization) {
+            int mode=empty?2:1;
+            var source=sha256(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
+                out.writeBytes("PANGROVA-META-MATERIALIZATION-FULL-SOURCE-WINDOW-V17\0");
+                out.writeByte(mode);out.writeLong(input.uuid().getMostSignificantBits());out.writeLong(input.uuid().getLeastSignificantBits());
+                out.writeLong(input.snapshot().headRevision());out.writeLong(input.snapshot().snapshotId());
+                out.write(SourceCatalogIntentCodec.digestBytes(input.snapshot().headSha256()));
+                out.write(SourceCatalogIntentCodec.digestBytes(proof));
+            })));
+            var binding=sha256(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
+                out.writeBytes("PANGROVA-META-MATERIALIZATION-FULL-WRITER-BINDING-V17\0");
+                out.writeByte(mode);out.write(SourceCatalogIntentCodec.digestBytes(reservation));
+                out.write(SourceCatalogIntentCodec.digestBytes(output));out.write(SourceCatalogIntentCodec.digestBytes(authorization));
+                source.writeTo(out);
+            })));
+            return (empty?EMPTY_FULL:NATIVE_FULL).concat(source).concat(binding);
+        }
+
         /** The source identity is fixed before signing. The reserved original dependency window
          * also carries the actual enrolled Coordinator signature, rather than just a generic seal. */
         public static Source dependencyMaterialization(TaskRequest task, byte[] originalReaderDigest,
@@ -289,12 +331,16 @@ public final class ReadTaskWindow {
         }
 
         public boolean intervalMaterialization(){return window.startsWith(INTERVAL);}
-        public boolean originalMaterializationWriter(){return dependencyMaterialization()||intervalMaterialization();}
-        private ByteString originalPrefix(){return intervalMaterialization()?INTERVAL:DEPENDENCY;}
+        private boolean nativeFull(){return window.startsWith(NATIVE_FULL);}
+        private boolean emptyFull(){return window.startsWith(EMPTY_FULL);}
+        public boolean originalMaterializationWriter(){return dependencyMaterialization()||intervalMaterialization()||nativeFull()||emptyFull();}
+        private ByteString originalPrefix(){return intervalMaterialization()?INTERVAL:nativeFull()?NATIVE_FULL:emptyFull()?EMPTY_FULL:DEPENDENCY;}
 
         /** The signed exact original-purpose approval must precede external output custody. */
         public Source bindDependencyApproval(ByteString approval) {
             var marker=intervalMaterialization()?org.pangrova.protocol.catalog.MaterializationIntervalTaskContract.MARKER:
+                    nativeFull()?org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER:
+                    emptyFull()?org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER:
                     org.pangrova.protocol.catalog.MaterializationTaskContract.DEPENDENCY_MARKER;
             require(originalMaterializationWriter() && dependencyApproval.isEmpty()
                     && window.size() == originalPrefix().size() + 64
@@ -318,7 +364,7 @@ public final class ReadTaskWindow {
             require(!dependencyApproval.isEmpty() && window.size() == originalPrefix().size() + 96,
                     "Unbound dependency signature");
             var size = java.nio.ByteBuffer.allocate(2).putShort((short) dependencyApproval.size()).array();
-            return (intervalMaterialization()?INTERVAL_MAGIC:DEPENDENCY_MAGIC).concat(sha256(seal.toByteString())).concat(ByteString.copyFrom(size))
+            return (intervalMaterialization()?INTERVAL_MAGIC:nativeFull()?NATIVE_FULL_MAGIC:emptyFull()?EMPTY_FULL_MAGIC:DEPENDENCY_MAGIC).concat(sha256(seal.toByteString())).concat(ByteString.copyFrom(size))
                     .concat(dependencyApproval);
         }
 

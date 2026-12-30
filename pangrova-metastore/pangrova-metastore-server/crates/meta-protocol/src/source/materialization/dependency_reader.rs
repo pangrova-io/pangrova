@@ -208,7 +208,7 @@ pub fn original_materialization_report(raw:&[u8],original:&crate::object::Immuta
     ->Result<(meta_capability::original_v2::pangrova::protocol::v2::TaskAttemptId,Hash),CodecError>{
     use meta_capability::original_v2::pangrova::protocol::v2::TaskReport;
     use prost::Message;
-    if !(1..=2).contains(&expected_sources){return Err(CodecError::Bounds)}
+    if expected_sources>2{return Err(CodecError::Bounds)}
     original.validate(MAX_DEPENDENCY_REPORT_BYTES as u64)?;
     require_hash(&original.scope_sha256)?;require_hash(&original.content_sha256)?;
     if raw.is_empty() || raw.len()>MAX_DEPENDENCY_REPORT_BYTES
@@ -232,7 +232,8 @@ pub fn original_materialization_report(raw:&[u8],original:&crate::object::Immuta
         || coverage.source_snapshots.iter().any(|s|s.source_id.is_empty()||s.snapshot_id.is_empty()||s.expected_work_units==0
             ||s.expected_work_units!=s.completed_work_units)
         || coverage.source_snapshots.iter().map(|s|&s.source_id).collect::<std::collections::BTreeSet<_>>().len()!=expected_sources
-        || coverage.source_snapshots.iter().try_fold(0u64,|sum,s|sum.checked_add(s.expected_work_units as u64))!=Some(coverage.expected_work_units as u64)
+        || (expected_sources==0 && coverage.expected_work_units!=1)
+        || (expected_sources>0 && coverage.source_snapshots.iter().try_fold(0u64,|sum,s|sum.checked_add(s.expected_work_units as u64))!=Some(coverage.expected_work_units as u64))
         || attempt.execution_owner.is_none() || attempt.worker_execution_identity.is_none()
         || manifest.algorithm!=1 {
         return Err(CodecError::Inconsistent)

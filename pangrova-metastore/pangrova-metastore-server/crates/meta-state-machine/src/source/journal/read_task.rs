@@ -52,6 +52,7 @@ pub struct ReadTaskApproval {
     pub materialization: Option<meta_protocol::source::materialization::TaskSelection>,
     pub materialization_empty:Option<Box<meta_protocol::source::materialization::EmptyTaskSelection>>,
     pub materialization_native:bool,
+    pub materialization_full:Option<meta_protocol::source::materialization::FullTaskWindowSelection>,
     pub materialization_reader: Option<meta_protocol::source::materialization::ReaderTaskSelection>,
     /// Exact output and authorization; partitioned foreground INSERT additionally signs its immutable PIPW inventory.
     pub insert: Option<([[u8; 32]; 2], Option<[u8; 32]>)>,
@@ -101,6 +102,12 @@ impl ReadTaskApproval {
                 ||self.external_lance.is_some()||self.embedding.is_some()||self.realtime_event.is_some()||self.iceberg_cdc
                 ||self.lance_ordinary.is_some()||self.insert.is_some()||self.materialization.is_some()||self.materialization_empty.is_some()
                 ||self.materialization_reader.is_some(){return false}
+        }
+        let full_native=self.materialization_native&&self.materialization.as_ref().is_some_and(|m|m.dependency.is_none()&&m.interval.is_none());
+        let full_empty=self.materialization_empty.is_some();
+        if (full_native||full_empty)!=self.materialization_full.is_some()
+            ||self.materialization_full.as_ref().is_some_and(|f| !f.valid()||f.empty!=full_empty) {
+            return false;
         }
         if self.materialization_native && (self.materialization.is_none() || self.iceberg.is_none()
                 || self.materialization_empty.is_some() || self.materialization_reader.is_some()) {
@@ -343,7 +350,8 @@ fn no_other_work(
 ) -> io::Result<bool> {
     let g = selected.generation;
     let query = &intent.execution;
-    let refresh = matches!(issued,window::Issued::Materialization(_)|window::Issued::MaterializationEmpty(_));
+    let refresh = matches!(issued,window::Issued::Materialization(_)|window::Issued::MaterializationEmpty(_)
+        |window::Issued::MaterializationDependency(..)|window::Issued::MaterializationInterval(..)|window::Issued::MaterializationFull(..));
     let needs_work = refresh
         || matches!(
             issued,

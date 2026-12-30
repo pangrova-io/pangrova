@@ -30,6 +30,8 @@ mod retained;
 pub use retained::*;
 mod empty_task;
 pub use empty_task::*;
+mod full_task_window;
+pub use full_task_window::*;
 mod bootstrap;
 pub use bootstrap::*;
 mod schedule;

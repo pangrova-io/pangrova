@@ -54,6 +54,12 @@ public final class IcebergPublicationProof {
             SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Plan plan,
             IcebergCatalogPublication.Request request, Map<String, Receipt> admitted,
             ObjectStoreAccessorProvider owner) throws IOException {
+        return verify(intent,declaration,plan,request,admitted,owner,false);
+    }
+
+    static IcebergCatalogPublication.Evidence verify(IcebergOriginalWriteIntent intent,
+            SourceCatalogDeclaration declaration,CatalogWriteObjectReservation.Plan plan,IcebergCatalogPublication.Request request,
+            Map<String,Receipt> admitted,ObjectStoreAccessorProvider owner,boolean privateRefresh) throws IOException {
         Objects.requireNonNull(owner);
         IcebergOutputTableHandle handle;
         IcebergPublicationOperation operation;
@@ -64,6 +70,7 @@ public final class IcebergPublicationProof {
             IcebergReservedWritePlan.verify(intent, declaration, plan, request.metadataUri());
             IcebergWriteFiles.requireOriginalAppendReceipts(intent, plan, admitted);
             handle = IcebergReservedWritePlan.verifiedHandle(intent, declaration, plan);
+            if(privateRefresh)IcebergSdkOriginalWriteFormat.requirePrivateHandle(intent,declaration,plan,request.metadataUri());
             operation = intent.cdcSource() == null
                     ? IcebergPublicationOperation.require(handle.writeMode(), plan.baseSnapshot()) : null;
             location = IcebergReservedWritePlan.location(declaration, plan.scope().tableRoot());
@@ -74,7 +81,7 @@ public final class IcebergPublicationProof {
         }
         try (var io = IcebergRetainedFileIO.open(plan.scope().tableRoot(), location,
                 owner, members, RANGE_BYTES, STREAMS)) {
-            return inspect(intent, handle, plan, request, admitted, io, operation);
+            return inspect(intent, handle, plan, request, admitted, io, operation,privateRefresh);
         }
     }
 
@@ -99,7 +106,7 @@ public final class IcebergPublicationProof {
     private static IcebergCatalogPublication.Evidence inspect(IcebergOriginalWriteIntent intent,
             IcebergOutputTableHandle handle, CatalogWriteObjectReservation.Plan plan,
             IcebergCatalogPublication.Request request, Map<String, Receipt> admitted, IcebergRetainedFileIO io,
-            IcebergPublicationOperation operation) throws IOException {
+            IcebergPublicationOperation operation,boolean privateRefresh) throws IOException {
         var base = IcebergPublicationMetadata.read(io, request.baseMetadataUri());
         var next = IcebergPublicationMetadata.read(io, request.metadataUri());
         var original = new BaseTable(new StaticTableOperations(base, io), plan.qualifiedTable());
@@ -108,7 +115,7 @@ public final class IcebergPublicationProof {
                 ? DataOperations.APPEND : DataOperations.OVERWRITE) : cdc.operation();
         requireTransition(handle, plan, request, base, next, expectedOperation);
         var expected = cdc == null
-                ? IcebergWriteFiles.original(intent, handle, original, operation) : List.<DataFile>of();
+                ? IcebergWriteFiles.original(intent, handle, original, operation,privateRefresh) : List.<DataFile>of();
         requireMarker(intent, handle, plan, next, io);
 
         var inherited = new HashMap<String, String>();

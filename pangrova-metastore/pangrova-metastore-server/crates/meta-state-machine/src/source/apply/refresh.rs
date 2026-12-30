@@ -646,7 +646,11 @@ pub(super) fn publish(
         permit,
         output,
     };
-    if refresh.interval.is_some() || refresh.dependency.is_some() || !original.matches(&refresh)
+    // All four private output purposes use this one original publication CAS.
+    // The native plan below requires their typed original admission, exact
+    // retained source roles, actual sole terminal/election and verified SDK
+    // preparation. No interval or dependency may use a plain pointer commit.
+    if !original.matches(&refresh)
         || current_seed(selected,&refresh,frozen,&cmd.route,cmd.observed_at,provider)?.is_none()
     {
         return Err(PlanError::Denied);

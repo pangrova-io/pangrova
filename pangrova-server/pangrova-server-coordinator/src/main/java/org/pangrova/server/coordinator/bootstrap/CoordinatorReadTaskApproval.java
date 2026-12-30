@@ -486,7 +486,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             var authorization=org.pangrova.coordinator.query.task.write.ManagedInsertAuthority
                     .authorizationSha256(approval.receipt());
             return new Selection(commitment,ReadTaskApproval.emptyMaterialization(selected.target(),input,task,
-                    intent,output,authorization),ReadTaskWindow.Source.emptyMaterialization());
+                    intent,output,authorization),ReadTaskWindow.Source.emptyFullMaterialization(task,input,intent,output,authorization));
         }
         if(intent.interval().isPresent()){
             if(scheduled.isPresent()||!(state.requireSelectedReadPlan() instanceof MetaIntervalMaterializationEvidence evidence)
@@ -549,7 +549,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             String output=Sha256Digests.sha256Hex(write.writeOutputBinding());
             String authorization=org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.authorizationSha256(approval.receipt());
             return new Selection(commitment,ReadTaskApproval.materialization(evidence.target(),evidence.input(),task,
-                    intent,output,authorization),ReadTaskWindow.Source.nativeMaterialization(task));
+                    intent,output,authorization),ReadTaskWindow.Source.nativeFullMaterialization(task,evidence.input(),intent,output,authorization));
         }
         var evidence = MetaIcebergReadEvidence.require(state);
         if (grant.getSpillBytes() <= 0 || grant.getObjectStoreWriteBytes() <= 0

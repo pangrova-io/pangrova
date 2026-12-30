@@ -146,6 +146,38 @@ public interface IcebergOriginalSdkWriteFormat {
             IcebergCatalogPublication.Request request, Map<String, CatalogObjectMembership.Receipt> admitted,
             Map<String, String> resolvedCatalog) throws java.io.IOException;
 
+    /** Dedicated frozen private output; ordinary APPEND permission/empty no-change never confer this role. */
+    default void verifyPrivateMaterializationPlan(IcebergOriginalWriteIntent intent,SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan,String uri) {
+        throw new UnsupportedOperationException("Original private materialization SDK writer is not installed");
+    }
+
+    /** Exact original Worker receipts, including an independently checked zero-row result. */
+    default void verifyPrivateMaterializationWinners(IcebergOriginalWriteIntent intent,SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan,Map<String,CatalogObjectMembership.Receipt> elected,
+            Map<String,String> resolvedCatalog,Runnable requireCurrent) throws java.io.IOException {
+        throw new UnsupportedOperationException("Original private materialization Worker adoption is not installed");
+    }
+
+    /** The freshly authorized slot custodian stages a real positive snapshot even for a zero-row generation. */
+    default IcebergCatalogPublication.Request preparePrivateMaterialization(IcebergOriginalWriteIntent intent,
+            SourceCatalogDeclaration declaration,CatalogWriteObjectReservation.Authority authority,String originalBase,
+            Map<String,CatalogObjectMembership.Receipt> admitted,Map<String,String> resolvedCatalog,Path drafts,long spoolLimit)
+            throws java.io.IOException {
+        throw new UnsupportedOperationException("Original private materialization metadata writer is not installed");
+    }
+
+    default IcebergCatalogPublication.Evidence verifyPrivateMaterialization(IcebergOriginalWriteIntent intent,
+            SourceCatalogDeclaration declaration,CatalogWriteObjectReservation.Plan plan,IcebergCatalogPublication.Request candidate,
+            Map<String,CatalogObjectMembership.Receipt> admitted,Map<String,String> resolvedCatalog) throws java.io.IOException {
+        throw new UnsupportedOperationException("Original private materialization readback is not installed");
+    }
+
+    default org.pangrova.connector.api.write.CommittedWrite committedPrivateMaterialization(IcebergOriginalWriteIntent intent,
+            SourceCatalogDeclaration declaration,CatalogWriteObjectReservation.Plan plan) {
+        throw new UnsupportedOperationException("Original private materialization receipt is not installed");
+    }
+
     /** Called only after the original catalog CAS has accepted this elected SDK inventory. */
     org.pangrova.connector.api.write.CommittedWrite committedWrite(IcebergOriginalWriteIntent intent);
 

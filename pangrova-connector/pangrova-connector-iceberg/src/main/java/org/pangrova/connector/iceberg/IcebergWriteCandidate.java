@@ -47,6 +47,13 @@ public final class IcebergWriteCandidate {
             SourceCatalogDeclaration declaration, IcebergReservedObjectWriter.BoundLedger ledger,
             String baseUri, Map<String, CatalogObjectMembership.Receipt> admitted,
             ObjectStoreAccessorProvider owner, Path spool, IcebergReservedFileIO.Limits limits) throws IOException {
+        return prepareBound(intent,declaration,ledger,baseUri,admitted,owner,spool,limits,false);
+    }
+
+    static IcebergCatalogPublication.Request prepareBound(IcebergOriginalWriteIntent intent,
+            SourceCatalogDeclaration declaration,IcebergReservedObjectWriter.BoundLedger ledger,
+            String baseUri,Map<String,CatalogObjectMembership.Receipt> admitted,ObjectStoreAccessorProvider owner,
+            Path spool,IcebergReservedFileIO.Limits limits,boolean privateRefresh) throws IOException {
         IcebergOutputTableHandle handle;
         ObjectLocation location;
         CatalogWriteObjectReservation.Plan plan;
@@ -55,6 +62,7 @@ public final class IcebergWriteCandidate {
             plan = ledger.plan();
             IcebergReservedWritePlan.verify(intent, declaration, plan, baseUri);
             handle = IcebergReservedWritePlan.verifiedHandle(intent, declaration, plan);
+            if(privateRefresh)IcebergSdkOriginalWriteFormat.requirePrivateHandle(intent,declaration,plan,baseUri);
             operation = intent.cdcSource() == null
                     ? IcebergPublicationOperation.require(intent.writeMode(), plan.baseSnapshot()) : null;
             IcebergWriteFiles.requireOriginalAppendReceipts(intent, plan, admitted);
@@ -75,7 +83,7 @@ public final class IcebergWriteCandidate {
                 throw new IllegalArgumentException("Iceberg candidate differs from the original exact base");
             }
             var cdc = operation == null ? IcebergCdcWriteFiles.original(intent, handle, table) : null;
-            var winners = cdc == null ? IcebergWriteFiles.original(intent, handle, table, operation) : cdc.data();
+            var winners = cdc == null ? IcebergWriteFiles.original(intent, handle, table, operation,privateRefresh) : cdc.data();
             requireReceipts(winners, admitted, io);
             if (cdc != null) requireReceipts(cdc.deletes(), admitted, io);
             var request = new IcebergCatalogPublication.Request(baseUri, operations.uri);
@@ -101,6 +109,11 @@ public final class IcebergWriteCandidate {
                 throw new IllegalStateException("Unqualified exact Iceberg SDK write operation");
             }
             if (!operations.committed) throw new IllegalStateException("Iceberg SDK did not stage its metadata");
+            if(privateRefresh && (operations.current().currentSnapshot()==null
+                    ||operations.current().currentSnapshot().snapshotId()<=0
+                    ||operations.current().currentSnapshot().sequenceNumber()!=1)){
+                throw new IllegalStateException("Original private SDK append did not author its first positive snapshot");
+            }
             io.freeze();
             return request;
         }

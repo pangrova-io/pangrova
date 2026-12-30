@@ -314,6 +314,20 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 Optional.of(foreground)).receipt().minimalCompletionStage();
     }
 
+    /** Journal the original Dataset version/manifest before compiling its retained read. */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<QuerySubmissionResult> submitAuthenticatedDatasetSnapshot(String queryId, QuerySession session,
+            QueryAcceptanceRequest acceptance, ForegroundAuthenticationProof proof, QueryExecutionPort.AdmittedRead operation) {
+        java.util.Objects.requireNonNull(proof, "proof");
+        java.util.Objects.requireNonNull(operation, "operation");
+        if (acceptance == null || acceptance.explicitKey() || acceptance.ownerEndpoint() == null
+                || !queryId.equals(session.queryId()) || !session.userIdentity().principal().equals(acceptance.principal())) {
+            throw new IllegalArgumentException("Snapshot requires its authenticated foreground actor and owner route");
+        }
+        return startSubmission(queryId, "DATASET SNAPSHOT READ", session, acceptance, operation, null, true, null, null,
+                Optional.of(proof)).receipt().minimalCompletionStage();
+    }
+
     /** Submits a server-authored read through normal tenant, query and durable execution admission.
      * The diagnostic label is audit metadata, not executable SQL or a client-supplied command.
      */

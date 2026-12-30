@@ -218,7 +218,21 @@ public final class TrainingDatasetsResource {
                 || !selected.readManifestSha256().filter(manifestSha::equals).isPresent()) {
             throw new WebApplicationException(SNAPSHOT_NOT_READABLE, Response.Status.CONFLICT);
         }
-        reads.openSnapshot(key, manifestSha, session).whenComplete((result, failure) -> {
+        var route = mergeReceipts.orElseThrow(() -> new IllegalStateException("No Dataset snapshot owner route"));
+        Object issued = context.getProperty(AuthenticationFilter.FOREGROUND_PROOF_PROPERTY);
+        if (!(issued instanceof org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof)) {
+            throw new jakarta.ws.rs.ForbiddenException("Dataset snapshot requires its authenticated request");
+        }
+        String fingerprint = TrainingDatasetReadService.snapshotRequestFingerprint(key, manifestSha);
+        String principal = session.userIdentity().principal();
+        reads.openSnapshot(key, manifestSha, session, id -> {
+            var receipt = new QueryAcceptanceRequest(principal,
+                    MergeReceipts.digest(List.of("dataset-snapshot-execution-v1", id)), fingerprint,
+                    route.peers().issue(route.owner().get(), id, principal), false);
+            proof.bindRequest(new org.pangrova.security.api.authentication.ForegroundAuthenticationProof.ForegroundQueryRequest(
+                    id, principal, Optional.empty(), fingerprint));
+            return new TrainingDatasetReadService.FlightAcceptance(receipt, proof);
+        }).whenComplete((result, failure) -> {
             if (failure == null) {
                 resumeSnapshot(response, result, clock,
                         () -> reads.close(session.tenantId(), result.readId(), session.userIdentity().principal()));

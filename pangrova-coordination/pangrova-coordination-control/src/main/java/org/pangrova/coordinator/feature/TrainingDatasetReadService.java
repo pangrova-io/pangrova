@@ -90,6 +90,7 @@ public final class TrainingDatasetReadService {
     private final TrainingDatasetStatementService statements;
     private final ReadSubmitter submitRead;
     private final AuthenticatedFlightSubmitter authenticatedFlight;
+    private final AuthenticatedFlightSubmitter authenticatedSnapshot;
     @FunctionalInterface private interface AuthenticatedFlightSubmitter {
         CompletionStage<QuerySubmissionResult> submit(String read,QuerySession session,QueryAcceptanceRequest request,
                 org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof,QueryExecutionPort.AdmittedRead callback);
@@ -296,6 +297,7 @@ public final class TrainingDatasetReadService {
         // exact owner instances; cancellation is intent, never drain proof.
         submitRead = queryOwner::submitAdmittedRead;
         authenticatedFlight=queryOwner::submitAuthenticatedDatasetFlight;
+        authenticatedSnapshot = queryOwner::submitAuthenticatedDatasetSnapshot;
         submitAcceptedWrite = queryOwner::submitAcceptedWrite;
         submitMetadataWrite = (id, label, session, operation) ->
                 queryOwner.submitAdmittedWrite(id, label, session, operation::dispatch);
@@ -632,12 +634,29 @@ public final class TrainingDatasetReadService {
                                  long admissionDeadlineEpochMs) { }
 
     /** Opens an admitted ordinary SQL query against the exact retained source. */
-    public CompletionStage<OpenedSnapshot> openSnapshot(Key key, String manifestSha256, QuerySession caller) {
+    public CompletionStage<OpenedSnapshot> openSnapshot(Key key, String manifestSha256, QuerySession caller,
+            Function<String, FlightAcceptance> authenticatedRequest) {
+        Objects.requireNonNull(authenticatedRequest, "authenticatedRequest");
+        String original = snapshotRequestFingerprint(key, manifestSha256);
         return openRetainedSnapshot(key, manifestSha256, caller, "DATASET SNAPSHOT READ",
+                session -> statements.snapshotRead(key, session, manifestSha256),
                 (state, read, request) -> TrainingDatasetStatementService.ossTensorSnapshot(read)
                         ? dispatchOssTensorSnapshot(state, read, request)
                         : dispatchSnapshot.dispatch(state, read.sql(), read.session()),
-                (result, request) -> result);
+                (result, request) -> result, Optional.empty(), (id, label, session, callback) -> {
+                    var issued = authenticatedRequest.apply(id);
+                    if (!original.equals(issued.request().requestFingerprint())) {
+                        throw new SecurityException("Changed authenticated Dataset snapshot");
+                    }
+                    return authenticatedSnapshot.submit(id, session, issued.request(), issued.proof(), callback);
+                });
+    }
+
+    /** Identity of this endpoint, not of Blob, an ordinary SQL statement or an arbitrary manifest. */
+    public static String snapshotRequestFingerprint(Key key, String manifestSha256) {
+        var id = key.id();
+        return org.pangrova.protocol.catalog.DatasetSnapshotRequest.fingerprint(id.tenantId(),
+                id.catalogName(), id.schemaName(), id.datasetName(), key.version(), manifestSha256);
     }
 
     /** Exact immutable page identity. This is an execution receipt, not an application checkpoint. */

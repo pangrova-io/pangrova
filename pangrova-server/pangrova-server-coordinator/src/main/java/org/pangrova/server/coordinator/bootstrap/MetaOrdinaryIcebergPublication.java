@@ -118,6 +118,57 @@ final class MetaOrdinaryIcebergPublication {
                 proof.sequence(), proof.membershipDigest(), members));
     }
 
+    /** Private refresh has a distinct original writer and real zero-file output snapshot semantics.
+     * It shares only the official SDK object-closure algorithm and the qualified slot custodian. */
+    static IcebergCatalogPublication.Retained preparePrivateMaterialization(
+            IcebergOriginalSdkWriteFormat format,SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Authority authority,IcebergOriginalWriteParent parent,
+            IcebergOriginalWriteIntent intent,Map<String,String> resolvedCatalog,Path drafts,long spoolLimit,
+            Runnable checkOwner) throws IOException {
+        checkOwner.run();var plan=authority.plan();
+        if(!parent.initial()||parent.identity().sequence()!=0||plan.baseSnapshot()!=-1
+                ||!plan.tableUuid().equals(parent.identity().tableUuid())
+                ||!plan.scope().tableRoot().equals(parent.identity().tableRoot())
+                ||!plan.deployment().equals(declaration.deployment())||parent.metadata().revision().provider()!=plan.provider()
+                ||intent.winners().size()!=1||spoolLimit<=0){
+            throw new SecurityException("Private generation differs from its original exact empty CREATE");
+        }
+        var base=parent.metadata().uri();
+        format.verifyPrivateMaterializationPlan(intent,declaration,plan,base);
+        var elected=IcebergAppendWinner.receipts(plan,
+                IcebergIssuedWrite.originalOutputHandleSha256(intent.writeOutputBinding()),intent.fragments());
+        if(elected.values().stream().anyMatch(row->row.bytes()>spoolLimit)){
+            throw new SecurityException("Private elected original exceeds spool bound");
+        }
+        format.verifyPrivateMaterializationWinners(intent,declaration,plan,elected,resolvedCatalog,checkOwner);
+        var original=new HashMap<String,Receipt>();
+        original.put(base,parent.metadata().toMembershipReceipt(plan.scope()));
+        for(var winner:elected.entrySet()){
+            if(original.putIfAbsent(winner.getKey(),winner.getValue())!=null)throw new SecurityException("Private SDK winner replaced an original");
+        }
+        var before=originals(format,declaration,resolvedCatalog,authority,checkOwner,original);
+        var request=format.preparePrivateMaterialization(intent,declaration,authority,base,before,resolvedCatalog,drafts,spoolLimit);
+        if(!base.equals(request.baseMetadataUri()))throw new SecurityException("Private SDK candidate changed original empty declaration");
+        var closed=originals(format,declaration,resolvedCatalog,authority,checkOwner,original);
+        checkOwner.run();
+        var proof=format.verifyPrivateMaterialization(intent,declaration,plan,request,closed,resolvedCatalog);
+        var members=new HashMap<String,Receipt>();
+        var ordered=new java.util.ArrayList<Receipt>(proof.selected().size());
+        for(var required:proof.selected()){
+            var exact=closed.get(required.uri());
+            if(exact==null||members.putIfAbsent(required.uri(),exact)!=null)
+                throw new SecurityException("Private SDK closure lacks one exact member");
+            ordered.add(exact);
+        }
+        var seal=CatalogObjectMembership.verify(plan.scope(),proof.selected().iterator(),ordered.iterator());
+        if(proof.sequence()!=1||proof.snapshotId()<=0||!members.containsKey(request.metadataUri())||members.containsKey(base)
+                ||!members.keySet().containsAll(elected.keySet())||!Sha256Digests.equalSha256(seal.digest(plan.scope()),proof.membershipDigest())){
+            throw new SecurityException("Private SDK first actual snapshot or elected closure changed");
+        }
+        checkOwner.run();
+        return new IcebergCatalogPublication.Retained(plan,request.metadataUri(),proof.snapshotId(),proof.sequence(),proof.membershipDigest(),members);
+    }
+
     /** Only the original SDK metadata slot page, not a bucket listing or the current object version. */
     private static Map<String, Receipt> originals(IcebergOriginalSdkWriteFormat format,
             SourceCatalogDeclaration declaration, Map<String, String> resolvedCatalog,

@@ -8,7 +8,8 @@ use meta_protocol::{
     managed::format::ManagedFormatJournal,
     source::materialization::{
         dependency_elected_fragments, dependency_window_digests, dependency_writer_binding,
-        interval_window_digests,interval_writer_binding,
+        interval_window_digests,interval_writer_binding,full_window_digests,full_source_sha256,full_writer_binding,
+        RetainedRole,OriginalSourceProof,
     },
     task::window::{
         completion_report_digest, execution_roots_range, task_window_root_key,
@@ -41,16 +42,16 @@ pub(super) fn matches(
 )->io::Result<bool>{
     let req=&refresh.request;
     let g=selected.generation;
-    let Some((frozen,Cell::Refresh{original,..}))=selected.table_cell::<Cell>(refresh_key(g,&req.owner.execution_id).map_err(err)?)?
+    let Some((frozen,Cell::Refresh{original,retained_target_sha256,..}))=selected.table_cell::<Cell>(refresh_key(g,&req.owner.execution_id).map_err(err)?)?
         else{return Ok(false)};
     if original.as_ref()!=refresh{return Ok(false)}
     let reservation=refresh.operation_id().map_err(err)?.try_into().map_err(|_|err("invalid original refresh operation digest"))?;
-    let (expected_source,writer,is_interval)=if let Some(binding)=refresh.dependency.as_ref(){
+    let (expected_source,writer,purpose)=if let Some(binding)=refresh.dependency.as_ref(){
         let Some((pin,row,_))=super::super::dependency_seed::selected(selected,&refresh.seed(),now)? else{return Ok(false)};
         let source=row.intent.digest().map_err(err)?;
         if source!=binding.reader_intent_sha256{return Ok(false)}
         (source,dependency_writer_binding(reservation,journal.write.write_output_binding_sha256,
-            journal.write.authorization_receipt_sha256,pin,row.intent.publication_revision).map_err(err)?,false)
+            journal.write.authorization_receipt_sha256,pin,row.intent.publication_revision).map_err(err)?,1u8)
     }else if refresh.interval.is_some(){
         let Some((preparation,_,_,_))=super::super::interval_preparation::current(&refresh.seed(),selected,route,now,provider,true)?
             else{return Ok(false)};
@@ -58,13 +59,34 @@ pub(super) fn matches(
         (preparation.original.digest().map_err(err)?,
             interval_writer_binding(reservation,journal.write.write_output_binding_sha256,
                 journal.write.authorization_receipt_sha256,preparation.held_at.index,
-                preparation.original.publication_revision).map_err(err)?,true)
-    }else{return Ok(false)};
+                preparation.original.publication_revision).map_err(err)?,2)
+    }else{
+        let Some((at,Cell::RetainedSource(row)))=selected.table_cell::<Cell>(super::super::retained::selected_key(g,&req.owner.execution_id,RetainedRole::Target)?)?
+            else{return Ok(false)};
+        if at!=frozen||row.held_at.index!=frozen||row.released.is_some()||row.role!=RetainedRole::Target
+            ||row.logical.is_some()||row.owner!=req.owner||row.acceptance!=req.acceptance
+            ||row.subject!=req.identity.subject||row.incarnation!=req.identity.incarnation||!row.matches_refresh(refresh)
+            ||retained_target_sha256!=Some(row.original_digest().map_err(err)?){return Ok(false)}
+        let empty=match (&row.proof,row.snapshot){
+            (OriginalSourceProof::Native{..},Some(_))=>false,
+            (OriginalSourceProof::Empty{..},None)=>true,
+            _=>return Ok(false),
+        };
+        let source=full_source_sha256(empty,row.source.table_uuid,row.head_revision,row.snapshot.unwrap_or(0),
+            row.head_sha256,row.proof_digest()).map_err(err)?;
+        (source,full_writer_binding(empty,reservation,journal.write.write_output_binding_sha256,
+            journal.write.authorization_receipt_sha256,source).map_err(err)?,if empty{4}else{3})
+    };
     let Some((key,raw))=sole(selected,execution_roots_range(g,&req.owner.execution_id).map_err(err)?)?
         else{return Ok(false)};
     let (revision,root)=TaskWindowRoot::decode(&raw).map_err(err)?;
     prior(revision,selected.previous)?;
-    let original=if is_interval{interval_window_digests(&root.identity.window_id)}else{dependency_window_digests(&root.identity.window_id)}.map_err(err)?;
+    let original=match purpose{
+        1=>dependency_window_digests(&root.identity.window_id).map_err(err)?,
+        2=>interval_window_digests(&root.identity.window_id).map_err(err)?,
+        _=>full_window_digests(&root.identity.window_id).map_err(err)?
+            .filter(|(empty,..)|*empty==(purpose==4)).map(|(_,source,writer,approval)|(source,writer,approval)),
+    };
     let Some((reader,original_writer,_signed_approval))=original else{return Ok(false)};
     if task_window_root_key(g,&root.identity).map_err(err)?!=key
         || reader!=expected_source

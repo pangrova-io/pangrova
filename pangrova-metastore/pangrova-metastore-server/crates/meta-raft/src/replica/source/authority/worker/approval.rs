@@ -137,6 +137,7 @@ impl SignedReadTaskApproval {
         let mut projected=None;
         let mut materialization = None;
         let mut materialization_empty = None;
+        let mut materialization_full=None;
         let materialization_dependency=self.raw.starts_with(Self::MATERIALIZATION_DEPENDENCY);
         let materialization_interval=self.raw.starts_with(Self::MATERIALIZATION_INTERVAL);
         let materialization_native=self.raw.starts_with(Self::MATERIALIZATION_NATIVE)||materialization_dependency||materialization_interval;
@@ -292,6 +293,10 @@ impl SignedReadTaskApproval {
                     output:digest(&mut input)?,authorization:digest(&mut input)?,dependency:None,interval:None,
                 },
             }));
+            let empty=materialization_empty.as_ref()?;
+            let source=meta_protocol::source::materialization::full_source_sha256(true,source_uuid,1,0,head_sha256,proof_sha256).ok()?;
+            materialization_full=Some(full_window_selection(true,source,empty.output.reservation,empty.output.output,
+                empty.output.authorization,intent.seal_sha256,&self.raw)?);
             (None,None)
         } else if materialization_interval {
             use meta_protocol::source::materialization as m;
@@ -339,6 +344,11 @@ impl SignedReadTaskApproval {
                     writer_binding_sha256:meta_protocol::source::materialization::dependency_writer_binding(reservation,output,authorization,pin_revision,publication_revision).ok()?,
                 })
             }else{None};
+            if materialization_native&&!materialization_dependency {
+                let original=meta_protocol::source::materialization::full_source_sha256(false,source.table_uuid,
+                    source.snapshot.head_revision,source.snapshot.snapshot_id,source.snapshot.head_sha256,source.roster_sha256).ok()?;
+                materialization_full=Some(full_window_selection(false,original,reservation,output,authorization,intent.seal_sha256,&self.raw)?);
+            }
             materialization=Some(meta_protocol::source::materialization::TaskSelection{table_uuid,reservation,output,authorization,dependency,interval:None});
             (Some(Box::new(source)), None)
         } else if self.is_insert() {
@@ -525,6 +535,7 @@ impl SignedReadTaskApproval {
             materialization,
             materialization_empty,
             materialization_native,
+            materialization_full,
             materialization_reader,
             insert,
             quality,
@@ -540,6 +551,14 @@ impl SignedReadTaskApproval {
             },
         })
     }
+}
+
+fn full_window_selection(empty:bool,source:[u8;32],reservation:[u8;32],output:[u8;32],authorization:[u8;32],
+    seal:[u8;32],raw:&[u8])->Option<meta_protocol::source::materialization::FullTaskWindowSelection>{
+    use meta_protocol::source::materialization as m;
+    Some(m::FullTaskWindowSelection{empty,source_sha256:source,
+        writer_binding_sha256:m::full_writer_binding(empty,reservation,output,authorization,source).ok()?,
+        signed_approval_sha256:Sha256::digest(raw).into(),signed_roster_sha256:Sha256::digest(m::full_task_roster(empty,seal,raw).ok()?).into()})
 }
 
 fn number(input: &mut &[u8]) -> Option<u64> {

@@ -39,8 +39,17 @@ final class IcebergWriteFiles {
 
     static List<DataFile> original(IcebergOriginalWriteIntent intent, IcebergOutputTableHandle handle, Table base,
             IcebergPublicationOperation operation) {
+        return original(intent,handle,base,operation,false);
+    }
+
+    /** Only the explicitly qualified private refresh may author a real zero-file initial generation. */
+    static List<DataFile> original(IcebergOriginalWriteIntent intent,IcebergOutputTableHandle handle,Table base,
+            IcebergPublicationOperation operation,boolean privateRefresh) {
         var fragments = intent.fragments();
         verifyOriginal(intent, handle, fragments, operation);
+        if(privateRefresh && fragments.stream().anyMatch(raw->!issued(raw))){
+            throw new IllegalArgumentException("Private refresh requires actual original issued Worker receipts");
+        }
         List<DataFile> files;
         if (issued(fragments.get(0))) {
             files = new ArrayList<>();
@@ -62,7 +71,10 @@ final class IcebergWriteFiles {
         } else {
             files = collect(base, handle, fragments, operation);
         }
-        if (files.isEmpty()) throw new IllegalArgumentException("Empty APPEND cannot prepare a physical snapshot");
+        if (files.isEmpty() && (!privateRefresh || base.currentSnapshot()!=null || operation!=IcebergPublicationOperation.APPEND
+                || !fragments.stream().allMatch(raw->empty(raw,operation)))) {
+            throw new IllegalArgumentException("Empty APPEND cannot prepare a physical snapshot");
+        }
         validateFiles(files, base.spec());
         return files;
     }

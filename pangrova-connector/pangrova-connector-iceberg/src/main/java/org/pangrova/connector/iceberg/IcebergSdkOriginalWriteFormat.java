@@ -216,11 +216,20 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
     public void verifyElectedAppendObjects(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan plan, Map<String, CatalogObjectMembership.Receipt> elected,
             Map<String, String> resolvedCatalog, Runnable requireCurrent) throws java.io.IOException {
+        verifyPlan(intent,declaration,plan,null);
+        verifyElectedAppendObjectsExact(intent,declaration,plan,elected,resolvedCatalog,requireCurrent);
+    }
+
+    private void verifyElectedAppendObjectsExact(IcebergOriginalWriteIntent intent,SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan,Map<String,CatalogObjectMembership.Receipt> elected,
+            Map<String,String> resolvedCatalog,Runnable requireCurrent) throws java.io.IOException {
         requireCurrent.run();
-        verifyPlan(intent, declaration, plan, null);
-        if (plan.baseSnapshot() != -1 || !"INSERT".equals(intent.writeMode()) || intent.cdcSource() != null
+        // The original signed journal and output handle both bind the same parent. A positive
+        // parent is valid for APPEND; zero (or an arbitrary negative id) is never a parent.
+        if (plan.baseSnapshot() != intent.baseSnapshotId() || (plan.baseSnapshot() != -1 && plan.baseSnapshot() <= 0)
+                || !"INSERT".equals(intent.writeMode()) || intent.cdcSource() != null
                 || intent.copyFile() != null || intent.authorizationReceipt().declaration().hasGeneratedColumns()) {
-            throw new IllegalArgumentException("Not an original foreground first Iceberg APPEND");
+            throw new IllegalArgumentException("Not an original Iceberg APPEND at the admitted parent");
         }
         var actual = org.pangrova.protocol.catalog.IcebergAppendWinner.receipts(plan,
                 org.pangrova.protocol.catalog.IcebergIssuedWrite.originalOutputHandleSha256(intent.writeOutputBinding()),
@@ -302,6 +311,63 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
         var profile = IcebergReservedWritePlan.resolvedCompactionProfile(declaration, plan.scope(), resolvedCatalog);
         return IcebergPublicationProof.verify(intent, declaration, plan, request, admitted,
                 ObjectStoreProviders.openExplicit(profile));
+    }
+
+    /** Private physical identity is only a guard. The actual allowed SDK I/O is the same original native
+     * slot authority held by the caller, never a schema-derived authorization. */
+    static void requirePrivateHandle(IcebergOriginalWriteIntent intent,SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan,String uri) {
+        IcebergReservedWritePlan.verify(intent,declaration,plan,uri);
+        var handle=IcebergReservedWritePlan.verifiedHandle(intent,declaration,plan);
+        if(handle.requiresOriginalSdkPublication() || !plan.schema().equals("__pangrova_materializations")
+                ||!plan.table().equals(org.pangrova.protocol.catalog.MaterializationTaskContract.candidate(intent.queryId()))
+                ||!plan.controlTableId().equals(plan.tableUuid())||plan.baseSnapshot()!=-1||!"INSERT".equals(intent.writeMode())
+                ||intent.copyFile()!=null||intent.cdcSource()!=null||intent.authorizationReceipt().declaration().hasGeneratedColumns()
+                ||intent.fragments().size()!=1||(!org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt.isEnvelope(intent.fragments().get(0))
+                    && !org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt.isEnvelope(intent.fragments().get(0)))){
+            throw new SecurityException("Not an original frozen private materialization writer");
+        }
+    }
+
+    @Override public void verifyPrivateMaterializationPlan(IcebergOriginalWriteIntent intent,SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan,String uri){
+        requirePrivateHandle(intent,declaration,plan,uri);
+    }
+
+    @Override public void verifyPrivateMaterializationWinners(IcebergOriginalWriteIntent intent,SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan,Map<String,CatalogObjectMembership.Receipt> elected,
+            Map<String,String> resolvedCatalog,Runnable requireCurrent) throws java.io.IOException {
+        requirePrivateHandle(intent,declaration,plan,null);
+        requireCurrent.run();
+        if(elected.isEmpty())IcebergWriteFiles.requireEmptyAppend(intent,IcebergReservedWritePlan.verifiedHandle(intent,declaration,plan));
+        verifyElectedAppendObjectsExact(intent,declaration,plan,elected,resolvedCatalog,requireCurrent);
+        requireCurrent.run();
+    }
+
+    @Override public IcebergCatalogPublication.Request preparePrivateMaterialization(IcebergOriginalWriteIntent intent,
+            SourceCatalogDeclaration declaration,CatalogWriteObjectReservation.Authority authority,String base,
+            Map<String,CatalogObjectMembership.Receipt> admitted,Map<String,String> resolvedCatalog,Path drafts,long spoolLimit)
+            throws java.io.IOException{
+        var ledger=new IcebergReservedObjectWriter.BoundLedger(authority);
+        requirePrivateHandle(intent,declaration,ledger.plan(),base);
+        var profile=IcebergReservedWritePlan.resolvedCompactionProfile(declaration,ledger.plan().scope(),resolvedCatalog);
+        long bounded=IcebergReservedFileIO.Limits.boundedSpool(spoolLimit,spoolLimit);
+        var limits=new IcebergReservedFileIO.Limits(bounded,bounded,1024*1024,4);
+        return IcebergWriteCandidate.prepareBound(intent,declaration,ledger,base,admitted,ObjectStoreProviders.openExplicit(profile),drafts,limits,true);
+    }
+
+    @Override public IcebergCatalogPublication.Evidence verifyPrivateMaterialization(IcebergOriginalWriteIntent intent,
+            SourceCatalogDeclaration declaration,CatalogWriteObjectReservation.Plan plan,IcebergCatalogPublication.Request request,
+            Map<String,CatalogObjectMembership.Receipt> admitted,Map<String,String> resolvedCatalog) throws java.io.IOException {
+        requirePrivateHandle(intent,declaration,plan,request.metadataUri());
+        var profile=IcebergReservedWritePlan.resolvedCompactionProfile(declaration,plan.scope(),resolvedCatalog);
+        return IcebergPublicationProof.verify(intent,declaration,plan,request,admitted,ObjectStoreProviders.openExplicit(profile),true);
+    }
+
+    @Override public org.pangrova.connector.api.write.CommittedWrite committedPrivateMaterialization(IcebergOriginalWriteIntent intent,
+            SourceCatalogDeclaration declaration,CatalogWriteObjectReservation.Plan plan){
+        requirePrivateHandle(intent,declaration,plan,null);
+        return IcebergWriteFiles.committed(intent,IcebergReservedWritePlan.verifiedHandle(intent,declaration,plan));
     }
 
     @Override

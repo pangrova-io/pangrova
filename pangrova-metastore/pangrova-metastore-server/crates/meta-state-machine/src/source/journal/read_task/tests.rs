@@ -107,6 +107,7 @@ fn accepted_event_never_authorizes_another_principal_owner_assignment_or_termina
         materialization_reader: None,
         materialization_empty:None,
         materialization_native:false,
+        materialization_full:None,
         external_lance: None,
         dataset_flight: None,
         protected_lance: None,
