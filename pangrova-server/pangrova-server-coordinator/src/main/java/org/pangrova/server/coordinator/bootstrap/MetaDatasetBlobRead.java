@@ -104,5 +104,62 @@ record MetaDatasetBlobRead(CoordinatorMetaCatalogAuthority catalogs,Supplier<Met
                         runtime.lancePublication().originalReaderWorker(elected,role,command.deadline()),command,access.workflow());
                 });
     }
+    @Override public void bindFlight(QueryStateMachine state,ConnectorSession session,CatalogDescriptor descriptor,
+            QualifiedTableName table,AcceptedSourceSnapshot source,ReadRequest request,org.pangrova.protocol.v2.RetainedBlobReadDetail detail,
+            NativeDatasetControlPlane.RetainedReadWorker worker,String release){
+        var owner=session.getQueryAuthority().orElseThrow();var key=MetaTrainingDatasets.wireKey(request.key());
+        var s=detail.getSelection();var accepted=s.getAcceptedSnapshot();var cat=accepted.getCatalog();
+        if(owner!=state.connectorAuthority() || owner.isClosed() || !owner.queryId().equals(request.readId()) || !state.hasJournalOwnership()
+                || !session.getUser().equals(request.principal()) || !request.columns().equals(java.util.List.of(s.getFieldName()))
+                || !accepted.equals(org.pangrova.protocol.source.SourceSnapshotCodec.encodeExtent(source,
+                    org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor)))
+                || !cat.getCatalogName().equals(table.catalog()) || !source.tenant().equals(key.tenant()))throw denied();
+        var uuid=LanceDeclarationClient.originalPhysicalUuid(key.tenant(),table.catalog(),cat.getCatalogIncarnationId(),source.tableId(),source.generation());
+        Supplier<org.pangrova.protocol.catalog.DatasetBlobFlightTask.Original> selected=()->{
+            if(owner.isClosed() || state.connectorAuthority()!=owner || !state.hasJournalOwnership() || !request.expiresAt().isAfter(java.time.Instant.now()))throw denied();
+            var a=catalogs.read(key.tenant(),request.principal());var runtime=a.runtime();var grant=state.journalGrant();
+            if(!grant.executionId().equals(request.readId()) || !grant.ownerId().equals(request.ownerId())
+                    || !grant.ownerIncarnation().equals(request.ownerIncarnation()) || grant.fencingToken()!=request.ownerFence())throw denied();
+            MetaQueryOwner.from(runtime).requireOwner(grant,request.readId(),a.deadline());
+            var r=runtime.sourcePublicationAuthority().trainingDatasets().findPhysical(key,a.deadline(),a.workflow()).orElseThrow(MetaDatasetBlobRead::denied);
+            var leases=r.row().control().reads().stream().filter(v->v.id().equals(request.readId())).toList();
+            var holds=r.row().holds().stream().filter(v->v.source().equals(table.catalog()+"."+table.schema()+"."+table.table())).toList();
+            if(leases.size()!=1 || holds.size()!=1 || !r.row().key().equals(key))throw denied();
+            var lease=leases.get(0);var h=holds.get(0);var original=h.lance().orElseThrow(MetaDatasetBlobRead::denied);
+            if(!lease.expires().equals(request.expiresAt()) || lease.fence()!=request.ownerFence() || !lease.owner().equals(request.ownerId())
+                    || !lease.incarnation().equals(request.ownerIncarnation()) || !lease.principal().equals(request.principal())
+                    || lease.status()!=0 && lease.status()!=1 || h.phase()!=org.pangrova.metastore.client.TrainingDatasetClient.Phase.PINNED
+                    || !original.physicalId().equals(source.tableId()) || original.snapshot()!=source.version()
+                    || !original.manifest().equals(accepted.getManifestSha256().getDigest())
+                    || !original.membership().equals(com.google.protobuf.ByteString.fromHex(accepted.getMembershipId())))throw denied();
+            var name=new LanceDeclarationClient.Name(key.tenant(),request.principal(),a.revision(),table.catalog(),descriptor.incarnationId(),
+                    descriptor.revision(),table.schema(),table.table());
+            var base=runtime.sourcePublicationAuthority().lanceDeclarations().datasetBlob(runtime.sourceActor(a.deadline()),name,uuid,
+                    source.tableId(),source.datasetUri(),r,lease,java.util.OptionalInt.of(s.getFieldId()),s.getFieldName(),lease.status()==0,
+                    Optional.empty(),Optional.empty(),a.deadline(),a.workflow()).creator();
+            if(base.version()!=source.version() || base.blobParent().orElseThrow(MetaDatasetBlobRead::denied).field()!=s.getFieldId())throw denied();
+            return new org.pangrova.protocol.catalog.DatasetBlobFlightTask.Original(key.tenant(),key.catalog(),key.schema(),key.dataset(),key.version(),
+                    h.identity(),lease.identity(),descriptor.revision(),uuid,source.version(),s.getFieldId(),s.getFieldName(),
+                    com.google.protobuf.ByteString.fromHex(request.manifestSha256()),original.membership(),original.manifest(),accepted.getExactRevisionScopeSha256(),
+                    org.pangrova.protocol.catalog.DatasetBlobFlightTask.hash(detail),com.google.protobuf.ByteString.fromHex(release),
+                    com.google.protobuf.ByteString.fromHex(worker.inventorySha256()),s.getStableRowId(),detail.getRangeOffset(),detail.getRangeLength());
+        };
+        state.bindDatasetFlight(owner,new FlightPlan(request.readId(),key.tenant(),request.principal(),worker,selected.get(),selected));
+    }
+
+    record FlightPlan(String execution,String tenant,String principal,NativeDatasetControlPlane.RetainedReadWorker target,
+            org.pangrova.protocol.catalog.DatasetBlobFlightTask.Original original,
+            Supplier<org.pangrova.protocol.catalog.DatasetBlobFlightTask.Original> reselect) implements QueryStateMachine.DatasetFlightPlan {
+        com.google.protobuf.ByteString approve(org.pangrova.protocol.v2.TaskRequest task, org.pangrova.protocol.v2.TaskAdmissionSealRequest seal,
+                org.pangrova.coordinator.worker.WorkerInfo worker){
+            var incarnation=java.util.Objects.requireNonNull(worker.workerExecutionIdentity());
+            if(!worker.workerId().equals(target.workerId()) || !incarnation.incarnationId().equals(target.incarnationId())
+                    || !incarnation.admissionDomainId().equals(target.admissionDomainId()) || !execution.equals(task.getAttempt().getQueryOrJobId())
+                    || !principal.equals(task.getSecurity().getPrincipal()) || !tenant.equals(task.getSecurity().getTenantId())
+                    || !org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(task).equals(seal)
+                    || !original.equals(reselect.get()))throw denied();
+            original.requireTask(task);return original.prefix();
+        }
+    }
     private static SecurityException denied(){return new SecurityException("Missing exact original Dataset Blob read lease");}
 }

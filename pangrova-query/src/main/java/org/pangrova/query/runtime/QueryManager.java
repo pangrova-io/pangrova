@@ -302,6 +302,18 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 .receipt().minimalCompletionStage();
     }
 
+    /** Accept the original authenticated Dataset Flight request without treating its callback or diagnostic label as SQL. */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<QuerySubmissionResult> submitAuthenticatedDatasetFlight(String queryId,QuerySession session,
+            QueryAcceptanceRequest acceptance,ForegroundAuthenticationProof foreground,QueryExecutionPort.AdmittedRead callback){
+        java.util.Objects.requireNonNull(callback);java.util.Objects.requireNonNull(foreground);
+        if(acceptance==null || acceptance.explicitKey() || acceptance.ownerEndpoint()==null
+                || !queryId.equals(session.queryId()) || !session.userIdentity().principal().equals(acceptance.principal()))
+            throw new IllegalArgumentException("Dataset Flight requires the original foreground actor and owner route");
+        return startSubmission(queryId,"DATASET RETAINED BLOB FLIGHT",session,acceptance,callback,null,true,null,null,
+                Optional.of(foreground)).receipt().minimalCompletionStage();
+    }
+
     /** Submits a server-authored read through normal tenant, query and durable execution admission.
      * The diagnostic label is audit metadata, not executable SQL or a client-supplied command.
      */

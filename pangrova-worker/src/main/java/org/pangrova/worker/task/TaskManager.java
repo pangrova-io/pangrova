@@ -395,6 +395,9 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                     "Remote Shuffle requires its own partition approval");
         }
         TaskAdmissionProof proof;
+        boolean datasetFlight=org.pangrova.protocol.catalog.DatasetBlobFlightTask.candidate(task);
+        if(datasetFlight!=approval.startsWith(SubmitTaskRequest.DATASET_BLOB_FLIGHT_PREFIX))
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Dataset Flight requires the original retained dispatch");
         boolean protectedLance=org.pangrova.protocol.catalog.ProtectedLanceTaskContract.candidate(task);
         if(protectedLance!=approval.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX))
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Protected Lance requires its original signed query window");
@@ -439,6 +442,13 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = authority.verify(seal);
+        } else if(datasetFlight){
+            if(!(authority instanceof TaskAdmissionAuthority.DatasetBlobFlight scoped) || request.copySourceRead()!=null)
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing original Dataset Flight authority");
+            org.pangrova.protocol.catalog.DatasetBlobFlightTask.require(task,approval);
+            var seal=CanonicalTaskAdmissionSeals.create(task);
+            verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof=scoped.verifyDatasetBlobFlight(seal,approval);
         } else if(protectedLance){
             if(!(authority instanceof TaskAdmissionAuthority.ProtectedLance scoped) || request.copySourceRead()!=null)
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing protected Lance authority");

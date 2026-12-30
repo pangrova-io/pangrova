@@ -48,6 +48,15 @@ pub fn blob_name(document:&[u8])->Option<String> {
 }
 pub fn unique_blob(document:&[u8],field:&str)->bool {blob_name(document).as_deref()==Some(field)}
 
+pub fn original_manifest(row:&Row,lease:&Lease,request:&Read)->Option<Hash>{
+    if !original(row,lease,request){return None;}
+    let admission:Original=serde_json::from_slice(&lease.request).ok()?;
+    let mut digest=[0u8;32];let bytes=admission.manifest.as_bytes();
+    if bytes.len()!=64{return None;}
+    fn digit(n:u8)->Option<u8>{match n{b'0'..=b'9'=>Some(n-b'0'),b'a'..=b'f'=>Some(n-b'a'+10),_=>None}}
+    for (i,h) in digest.iter_mut().enumerate(){*h=digit(bytes[2*i])?*16+digit(bytes[2*i+1])?;}
+    Some(digest)
+}
 fn key(a:&DatasetKey,b:&Key)->bool {
     a.id.tenant_id==b.tenant && a.id.catalog_name==b.catalog && a.id.schema_name==b.schema
         && a.id.dataset_name==b.dataset && a.version==b.version

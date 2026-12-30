@@ -52,6 +52,7 @@ public final class ReadTaskWindow {
     /** Distinct window identities prevent a literal read from authorizing a split. */
     public static final class Source {
         public static final Source EMBEDDING = new Source(null, "embedding-output/v1");
+        public static final Source DATASET_BLOB_FLIGHT = new Source(null, "dataset-blob-flight/v1");
         public static final Source TABLE_FREE = new Source(null, "table-free-output/v1");
         private static final Source PAIMON_INSERT = new Source(null, "paimon-insert-output/v1");
         private static final Source INSERT = new Source(null, "iceberg-insert-output/v1");

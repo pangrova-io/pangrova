@@ -216,11 +216,11 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 64 -> new LiveGeneratedAppend(registry, source, execution, coordinators, coordinatorIds)
                         .observe(requests, replies);
                 case 44 -> datasetEvidence();
-                case 84 -> {
+                case 84, 90 -> {
                     var enrolled=coordinators.get(requests.readUTF());
                     if(enrolled==null)throw new IOException("Missing original Dataset query observer");
                     try(var client=new MetaClient(enrolled)) {
-                        new LiveOriginalDatasetBlobRead(client,source,execution).observe(requests,replies);
+                        new LiveOriginalDatasetBlobRead(client,source,execution).observe(requests,replies,command==90);
                     }
                 }
                 case 70, 73 -> datasetPhysicalOriginal(command == 73);

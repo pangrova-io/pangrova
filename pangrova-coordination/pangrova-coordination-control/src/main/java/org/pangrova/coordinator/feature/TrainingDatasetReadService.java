@@ -89,6 +89,13 @@ import java.util.function.Predicate;
 public final class TrainingDatasetReadService {
     private final TrainingDatasetStatementService statements;
     private final ReadSubmitter submitRead;
+    private final AuthenticatedFlightSubmitter authenticatedFlight;
+    @FunctionalInterface private interface AuthenticatedFlightSubmitter {
+        CompletionStage<QuerySubmissionResult> submit(String read,QuerySession session,QueryAcceptanceRequest request,
+                org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof,QueryExecutionPort.AdmittedRead callback);
+    }
+    public record FlightAcceptance(QueryAcceptanceRequest request,org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof) {}
+    public boolean requiresOriginalFlightAcceptance(){return originalDatasetBlob!=null;}
     private final MetadataSubmitter submitMetadataWrite;
     private final AcceptedWriteSubmitter submitAcceptedWrite;
     private final Consumer<String> cancelRead;
@@ -114,6 +121,11 @@ public final class TrainingDatasetReadService {
     private final HistoryReceipts originalHistoryReceipts;
     /** Typed concrete Dataset ownership, distinct from a primary SQL read or writer. */
     public interface OriginalDatasetBlob {
+        void bindFlight(QueryStateMachine state,org.pangrova.connector.api.session.ConnectorSession session,
+                org.pangrova.metadata.api.catalog.CatalogDescriptor descriptor,org.pangrova.connector.api.metadata.table.QualifiedTableName table,
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot original,ReadRequest lease,
+                org.pangrova.protocol.v2.RetainedBlobReadDetail detail,
+                org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker worker,String releaseSha256);
         org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.OriginalExtentReader open(
                 QueryStateMachine state,org.pangrova.connector.api.session.ConnectorSession session,
                 org.pangrova.metadata.api.catalog.CatalogDescriptor descriptor,
@@ -283,6 +295,7 @@ public final class TrainingDatasetReadService {
         // mutable query, execution or task managers. Method handles capture the
         // exact owner instances; cancellation is intent, never drain proof.
         submitRead = queryOwner::submitAdmittedRead;
+        authenticatedFlight=queryOwner::submitAuthenticatedDatasetFlight;
         submitAcceptedWrite = queryOwner::submitAcceptedWrite;
         submitMetadataWrite = (id, label, session, operation) ->
                 queryOwner.submitAdmittedWrite(id, label, session, operation::dispatch);
@@ -871,6 +884,12 @@ public final class TrainingDatasetReadService {
     /** Uses the exact original Dataset read lifetime; REST readiness does not advertise this result path. */
     public CompletionStage<OpenedSnapshot> openPublicBlobFlight(Key key, String manifestSha256,
             NativeDatasetReadReceiptPort.BlobWindow window, QuerySession caller) {
+        return openPublicBlobFlight(key,manifestSha256,window,caller,null);
+    }
+
+    public CompletionStage<OpenedSnapshot> openPublicBlobFlight(Key key,String manifestSha256,NativeDatasetReadReceiptPort.BlobWindow window,
+            QuerySession caller,java.util.function.Function<String,FlightAcceptance> endpoint) {
+        if (requiresOriginalFlightAcceptance() && endpoint==null)throw new SecurityException("Missing authenticated Dataset Flight request");
         if (!publicBlobFlightEnabled()) {
             throw new IllegalStateException("Public Dataset Blob Flight is not independently qualified");
         }
@@ -879,7 +898,13 @@ public final class TrainingDatasetReadService {
                         ? statements.publicOssBlobSnapshotRead(key, session, manifestSha256)
                         : statements.snapshotRead(key, session, manifestSha256),
                 (state, read, lease) -> dispatchRetainedBlobFlight(state, read, lease, window),
-                (opened, request) -> opened, Optional.of(window.column()));
+                (opened, request) -> opened, Optional.of(window.column()),endpoint==null?submitRead:(id,label,session,callback)->{
+                    var a=endpoint.apply(id);var identity=key.id();
+                    var fingerprint=org.pangrova.protocol.catalog.DatasetBlobFlightTask.request(identity.tenantId(),identity.catalogName(),identity.schemaName(),
+                            identity.datasetName(),key.version(),com.google.protobuf.ByteString.fromHex(manifestSha256),window.column(),window.rowId(),window.offset(),window.length());
+                    if(!java.util.HexFormat.of().formatHex(fingerprint.toByteArray()).equals(a.request().requestFingerprint()))throw new SecurityException("Changed Flight request");
+                    return authenticatedFlight.submit(id,session,a.request(),a.proof(),callback);
+                });
     }
 
     private CompletionStage<QueryDispatchOutcome> dispatchRetainedBlobFlight(QueryStateMachine state,
@@ -939,6 +964,10 @@ public final class TrainingDatasetReadService {
         var pending = Objects.requireNonNull(localReads.get(lease.readId()));
         if (!pending.request.equals(lease) || pending.retainedBlobFlight != null) {
             throw new IllegalStateException("Original retained Blob read was already prepared");
+        }
+        if(original!=null){
+            original.bindFlight(state,context.connector(),context.deployment().descriptor(),source,selected.publication(),lease,
+                    planned,target,release.acceptanceEvidenceSha256());
         }
         pending.retainedBlobFlight = new RetainedBlobFlightRead(selected, planned, release, incarnation);
         return issuePhysicalPage(state, lease, worker, task,
@@ -1639,9 +1668,14 @@ public final class TrainingDatasetReadService {
     private <T> CompletionStage<T> openRetainedSnapshot(Key key,String manifestSha256,QuerySession caller,String label,
             Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind,RetainedReadDispatch dispatch,
             BiFunction<OpenedSnapshot,ReadRequest,T> receipt,Optional<String> selectedField) {
+        return openRetainedSnapshot(key,manifestSha256,caller,label,bind,dispatch,receipt,selectedField,submitRead);
+    }
+    private <T> CompletionStage<T> openRetainedSnapshot(Key key,String manifestSha256,QuerySession caller,String label,
+            Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind,RetainedReadDispatch dispatch,
+            BiFunction<OpenedSnapshot,ReadRequest,T> receipt,Optional<String> selectedField,ReadSubmitter original) {
         requireSnapshotIdentity(key, manifestSha256, caller);
         String readId = UUID.randomUUID().toString();
-        return submitRead.submit(readId, label, caller.withQueryId(readId),
+        return original.submit(readId, label, caller.withQueryId(readId),
                 (state, session) -> dispatchRetainedSnapshot(key, manifestSha256, state, session, bind, dispatch,selectedField))
                 .thenApply(result -> {
                     if (!readId.equals(result.queryId()) || result.resultDisposition() != ResultDisposition.STREAM

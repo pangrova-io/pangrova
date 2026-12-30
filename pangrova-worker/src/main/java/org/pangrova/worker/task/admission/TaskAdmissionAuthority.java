@@ -30,6 +30,10 @@ public interface TaskAdmissionAuthority {
     }
 
     /** Original external Lance read under an active independently qualified registration. */
+    interface DatasetBlobFlight extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyDatasetBlobFlight(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
     interface ProtectedLance extends TaskAdmissionAuthority {
         TaskAdmissionProof verifyProtectedLance(TaskAdmissionSealRequest seal,ByteString approval);
         /** Worker-private physical source. An authority without its own observer/provider cannot issue one. */

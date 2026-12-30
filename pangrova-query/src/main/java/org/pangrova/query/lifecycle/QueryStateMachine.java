@@ -548,6 +548,33 @@ public class QueryStateMachine {
 
     private SelectedReadPlan selectedReadPlan;
 
+    /** A Dataset-owned Flight task has no SQL scan split. Do not synthesize a SelectedTableRead. */
+    @org.pangrova.common.api.annotation.Internal
+    public interface DatasetFlightPlan {
+        String execution();
+        String tenant();
+        String principal();
+    }
+
+    private DatasetFlightPlan datasetFlightPlan;
+
+    public synchronized void bindDatasetFlight(org.pangrova.connector.api.query.ConnectorQueryAuthority owner, DatasetFlightPlan plan) {
+        if (connectorAuthority==null || owner!=connectorAuthority || selectedReadPlan!=null || emptyMaterializationPlan!=null
+                || datasetFlightPlan!=null || connectorAdmissionClosed() || !hasJournalOwnership() || journalGrant==null
+                || !owner.queryId().equals(plan.execution()) || !plan.execution().equals(journalGrant.executionId())
+                || !isOwnedBy(plan.principal()) || !getTenantId().equals(plan.tenant()))
+            throw new SecurityException("Dataset Flight plan requires its original Dataset query");
+        datasetFlightPlan=plan;
+    }
+
+    public synchronized DatasetFlightPlan requireDatasetFlight() {
+        if(datasetFlightPlan==null || connectorAdmissionClosed() || !hasJournalOwnership() || journalGrant==null
+                || !datasetFlightPlan.execution().equals(journalGrant.executionId()) || !connectorAuthority.queryId().equals(journalGrant.executionId()))
+            throw new SecurityException("Dataset Flight owner is no longer live");
+        return datasetFlightPlan;
+    }
+
+
     /** Separate proof type: zero-member private DML has no positive source snapshot. */
     public interface EmptyMaterializationPlan {
         org.pangrova.connector.api.metadata.EmptySelectedRead selection();
@@ -556,7 +583,7 @@ public class QueryStateMachine {
 
     public synchronized void bindEmptyMaterializationPlan(
             org.pangrova.connector.api.query.ConnectorQueryAuthority owner,EmptyMaterializationPlan plan) {
-        if (connectorAuthority==null || connectorAuthority!=owner || selectedReadPlan!=null
+        if (connectorAuthority==null || connectorAuthority!=owner || datasetFlightPlan!=null || selectedReadPlan!=null
                 || emptyMaterializationPlan!=null || !isOwnedBy(plan.selection().principal())
                 || !plan.selection().tenant().equals(getTenantId()) || connectorAdmissionClosed()
                 || journalGrant==null || !hasJournalOwnership()
@@ -577,7 +604,7 @@ public class QueryStateMachine {
     /** Admit the final protected stage only once, before task approval. */
     public synchronized void bindSelectedReadPlan(
             org.pangrova.connector.api.query.ConnectorQueryAuthority owner, SelectedReadPlan plan) {
-        if (connectorAuthority == null || connectorAuthority != owner || selectedReadPlan != null || emptyMaterializationPlan!=null
+        if (connectorAuthority == null || connectorAuthority != owner || datasetFlightPlan!=null || selectedReadPlan != null || emptyMaterializationPlan!=null
                 || !isOwnedBy(plan.selection().principal()) || !plan.selection().tenant().equals(getTenantId())
                 || connectorAdmissionClosed() || journalGrant == null || !hasJournalOwnership()
                 || !connectorAuthority.queryId().equals(journalGrant.executionId())) {

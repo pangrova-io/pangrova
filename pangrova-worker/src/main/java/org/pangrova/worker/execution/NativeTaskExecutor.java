@@ -474,9 +474,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
                     .prepare(request);
         }
         if (org.pangrova.protocol.catalog.RetainedBlobReadContract.directLeaf(request).isPresent()) {
-            return java.util.Optional.ofNullable(retainedBlobResult).orElseThrow(() ->
-                    new IllegalStateException("No independently qualified original retained Blob result owner"))
-                    .prepare(request, catalogRuntime);
+            var qualified=java.util.Optional.ofNullable(retainedBlobResult).orElseThrow(() ->
+                    new IllegalStateException("No independently qualified original retained Blob result owner"));
+            if(org.pangrova.protocol.catalog.DatasetBlobFlightTask.candidate(request))
+                return qualified.prepareFlight(request,approval,catalogRuntime);
+            return qualified.prepare(request,catalogRuntime);
         }
         if (org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification.containsHistory(request)) {
             return java.util.Optional.ofNullable(historyReadQualification).orElseThrow(() ->

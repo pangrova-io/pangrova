@@ -50,6 +50,7 @@ pub(in crate::source) mod protected_lance_task;
 pub(super) mod paimon_reader;
 pub(in crate::source) mod lance_blob_reader;
 pub(in crate::source) mod lance_read_control;
+pub(in crate::source) mod dataset_flight;
 pub(super) mod paimon;
 pub(super) mod paimon_publication;
 pub(super) mod privilege;

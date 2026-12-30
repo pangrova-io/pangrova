@@ -84,6 +84,7 @@ message ReadWorkerExecutionAuthorityRequest {
   // Separate signed approval for the exact original pinned materialization reader.
   bytes materialization_reader_approval = 27;
   bytes protected_lance_read_approval = 28;
+  bytes dataset_blob_flight_approval = 30;
 }
 
 // Canonical reference to the selected metadata object. Only a Worker admitted
@@ -135,6 +136,7 @@ message WorkerExecutionAuthorityObservation {
   bytes materialization_empty_declaration = 34;
   bytes materialization_native_input = 35; // Actual selected MAT Native membership, never a synthetic roster.
   bytes protected_lance_read_approval_sha256 = 36;
+  bytes dataset_blob_flight_approval_sha256 = 40;
   bytes protected_lance_input = 37; // Exact original protected SQL policy and admitted native input.
 }
 

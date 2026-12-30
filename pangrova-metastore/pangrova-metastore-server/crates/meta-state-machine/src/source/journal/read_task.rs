@@ -42,6 +42,7 @@ pub struct ReadTaskApproval {
     pub coordinator_enrollment_revision: u64,
     pub worker_id: String,
     pub expires_at: InstantValue,
+    pub dataset_flight: Option<Box<meta_protocol::source::lance::dataset_flight::Selection>>,
     pub protected_lance: Option<meta_protocol::source::lance::protected_task::Selection>,
     pub external_lance: Option<meta_protocol::source::external::TaskSelection>,
     pub iceberg: Option<Box<meta_protocol::managed::iceberg::IcebergTaskSelection>>,
@@ -76,6 +77,16 @@ impl ReadTaskApproval {
         intent: &WorkerExecutionProofIntent,
         accepted: &journal::QueryJournalAcceptance,
     ) -> bool {
+        if let Some(p) = &self.dataset_flight {
+            if p.canonical().is_err() || p.dataset.tenant != self.tenant || self.protected_lance.is_some()
+                || self.iceberg.is_some() || self.quality.is_some() || self.projected.is_some() || self.indexed.is_some()
+                || self.native_ann.is_some() || self.remote_shuffle.is_some() || self.paimon.is_some() || self.paimon_read.is_some()
+                || self.external_lance.is_some() || self.embedding.is_some() || self.realtime_event.is_some() || self.iceberg_cdc
+                || self.lance_ordinary.is_some() || self.insert.is_some() || self.materialization.is_some()
+                || self.materialization_empty.is_some() || self.materialization_native || self.materialization_reader.is_some() {
+                return false;
+            }
+        }
         if let Some(p)=&self.protected_lance {
             if p.canonical().is_err() || p.source.table.tenant!=self.tenant || self.iceberg.is_some() || self.quality.is_some()
                 || self.projected.is_some() || self.indexed.is_some() || self.native_ann.is_some() || self.remote_shuffle.is_some()
@@ -845,6 +856,12 @@ pub fn read_accepted_task_authority(
         if !paimon::authorized(&mut selected, approval, target, &accepted.original_owner, source_route, now)? {
             return Ok(None);
         }
+    }
+    if let Some(plan) = &approval.dataset_flight {
+        let Some(until) = crate::source::apply::dataset_flight::select(&mut selected, plan,
+            &accepted.original_owner, &admission, &approval.principal, approval.acceptance_sha256,
+            &worker.registration.capability_inventory, now, provider)? else { return Ok(None); };
+        expires_at = expires_at.min(until);
     }
     let protected_lance_input=if let Some(p)=&approval.protected_lance {
         let Some(evidence)=crate::source::apply::protected_lance_task::select(&mut selected,p,

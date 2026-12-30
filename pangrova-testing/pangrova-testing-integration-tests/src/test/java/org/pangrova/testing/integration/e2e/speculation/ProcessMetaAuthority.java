@@ -780,6 +780,21 @@ final class ProcessMetaAuthority implements AutoCloseable {
     }
 
     record BlobAuditedVersion(long version,long rows,long verifiedMedia) {}
+    record BlobFlightSlot(String read,int phase,boolean retired,long opened,String task,String attempt,String worker,String checksum,boolean released){}
+    synchronized java.util.Optional<BlobFlightSlot> blobFlightSlot(String coordinator,org.pangrova.common.client.dataset.DatasetVersionId id,String catalog,
+            String schema,String table,String fingerprint,String original)throws IOException{
+        if(original.isBlank()||!fingerprint.matches("[0-9a-f]{64}"))throw new IOException("Missing original Dataset read");
+        commands.write(90);commands.writeUTF(coordinator);commands.writeUTF(ProcessSecurityAuthority.TENANT);commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(id.catalog());commands.writeUTF(id.schema());commands.writeUTF(id.name());commands.writeLong(id.version());
+        commands.writeUTF(catalog);commands.writeUTF(schema);commands.writeUTF(table);commands.writeUTF(fingerprint);commands.writeUTF(original);commands.flush();
+        if(!replies.readBoolean())return java.util.Optional.empty();
+        var slot=new BlobFlightSlot(replies.readUTF(),replies.readUnsignedByte(),replies.readBoolean(),replies.readLong(),replies.readUTF(),
+                replies.readUTF(),replies.readUTF(),replies.readUTF(),replies.readBoolean());
+        if(!slot.read().equals(original)||slot.phase()>3||slot.retired()!=(slot.phase()==3)||slot.opened()<=0||slot.task().isBlank()
+                ||!slot.attempt().matches("[0-9a-f]{32}")||!slot.worker().matches("[0-9a-f]{64}")||!slot.checksum().matches("[0-9a-f]{64}")
+                ||slot.retired()&&!slot.released())throw new IOException("Changed original physical Flight attempt");
+        return java.util.Optional.of(slot);
+    }
     record BlobDatasetRead(String read,int phase,boolean drained) {}
     synchronized java.util.Optional<BlobDatasetRead> blobDatasetRead(String coordinator,
             org.pangrova.common.client.dataset.DatasetVersionId id,String catalog,String schema,String table,String fingerprint,String original)throws IOException {

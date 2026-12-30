@@ -632,8 +632,25 @@ public final class TrainingDatasetsResource {
         }
         var scope = parseBlobWindow(request);
         var caller = session(context);
-        reads.openPublicBlobFlight(key(caller, catalog, schema, name, version), scope.manifestSha256(),
-                scope.window(), caller).whenComplete((result, failure) -> {
+        var selected=key(caller,catalog,schema,name,version);var window=scope.window();
+        java.util.function.Function<String,TrainingDatasetReadService.FlightAcceptance> endpoint=null;
+        if(reads.requiresOriginalFlightAcceptance()){
+            var routing=mergeReceipts.orElseThrow(()->new IllegalStateException("No original Dataset Flight owner route"));
+            var raw=org.pangrova.protocol.catalog.DatasetBlobFlightTask.request(caller.tenantId(),catalog,schema,name,version,
+                    com.google.protobuf.ByteString.fromHex(scope.manifestSha256()),window.column(),window.rowId(),window.offset(),window.length());
+            Object issued=context.getProperty(AuthenticationFilter.FOREGROUND_PROOF_PROPERTY);
+            if(!(issued instanceof org.pangrova.security.api.authentication.ForegroundAuthenticationProof proof))
+                throw new jakarta.ws.rs.ForbiddenException("No original authenticated Dataset Flight request");
+            endpoint=id->{
+                String principal=caller.userIdentity().principal();String fingerprint=java.util.HexFormat.of().formatHex(raw.toByteArray());
+                var receipt=new QueryAcceptanceRequest(principal,MergeReceipts.digest(List.of("dataset-blob-flight-execution-v1",id)),fingerprint,
+                        routing.peers().issue(routing.owner().get(),id,principal),false);
+                proof.bindRequest(new org.pangrova.security.api.authentication.ForegroundAuthenticationProof.ForegroundQueryRequest(id,principal,Optional.empty(),fingerprint));
+                return new TrainingDatasetReadService.FlightAcceptance(receipt,proof);
+            };
+        }
+        reads.openPublicBlobFlight(selected, scope.manifestSha256(),
+                window, caller,endpoint).whenComplete((result, failure) -> {
                     if (failure != null) {
                         resumeFailure(response, failure);
                     } else {

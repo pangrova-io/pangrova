@@ -260,6 +260,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
         try {
             String readId;
+            ProcessMetaAuthority.BlobFlightSlot entered;
             java.util.concurrent.Future<?> reader;
             java.util.concurrent.Future<Integer> closing;
             try (held) {
@@ -277,6 +278,9 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 providerResponse.await(Duration.ofSeconds(15));
                 readId = datasetRead(processes,id,fingerprint,"").orElseThrow().read();
                 assertBlobReadRoot(processes,id,readId,fingerprint);
+                entered=flightSlot(processes,id,fingerprint,readId).orElseThrow();
+                assertThat(entered.released()).isFalse();
+                assertThat(entered.worker()).isEqualTo(org.pangrova.common.crypto.Sha256Digests.sha256Hex(worker.toByteArray()));
                 assertThat(reader.isDone()).isFalse();
                 closing = executor.submit(() -> api.request(
                         "DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode());
@@ -284,15 +288,36 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                         .atMost(Duration.ofSeconds(10)).until(() -> datasetRead(processes,id,fingerprint,readId).filter(value->value.phase()==2 && !value.drained()).isPresent());
                 var heldSource=datasetRead(processes,id,fingerprint,readId).orElseThrow();
                 assertThat(heldSource.phase()).isEqualTo(2);assertThat(heldSource.drained()).isFalse();
+                var draining=flightSlot(processes,id,fingerprint,readId).orElseThrow();sameFlight(entered,draining);assertThat(draining.released()).isFalse();
             }
             assertThat(closing.get(20, java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(204);
             reader.get(25, java.util.concurrent.TimeUnit.SECONDS);
             awaitBlobFlightTerminal(processes, readId, worker, false);
+            await("same original dispatched Flight attempt released after actual immutable response").atMost(Duration.ofSeconds(35)).until(()->{
+                var slot=flightSlot(processes,id,fingerprint,readId).orElseThrow();sameFlight(entered,slot);
+                if(!slot.released()||!slot.retired())return false;
+                return processes.reports().deliveries().stream().filter(d->readId.equals(d.report().queryId())&&d.response().get()!=null
+                        && d.response().get().statusCode()==200 && d.report().terminalEvidence()!=null)
+                        .map(d->d.report().terminalEvidence().report()).anyMatch(report->report.getAttempt().getTaskId().equals(slot.task())
+                                && report.getAttempt().getWorkerExecutionIdentity().equals(worker) && report.getExecutionDrainState()
+                                ==org.pangrova.protocol.v2.ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED
+                                && org.pangrova.common.crypto.Sha256Digests.sha256Hex(report.getAttempt().toByteArray()).substring(0,32).equals(slot.attempt()));
+            });
             await("cancelled immutable range drained the original Dataset read")
                     .atMost(Duration.ofSeconds(35)).until(() -> datasetRead(processes,id,fingerprint,readId).filter(value->value.phase()==3 && value.drained()).isPresent());
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    static java.util.Optional<ProcessMetaAuthority.BlobFlightSlot> flightSlot(IndependentLocalProcesses processes,DatasetVersionId id,
+            String fingerprint,String read)throws java.io.IOException{
+        var a=processes.stageAuthority();return a.meta().blobFlightSlot(a.coordinator(),id,CATALOG,"default",TABLE,fingerprint,read);
+    }
+    private static void sameFlight(ProcessMetaAuthority.BlobFlightSlot before,ProcessMetaAuthority.BlobFlightSlot after){
+        assertThat(after.opened()).isEqualTo(before.opened());assertThat(after.task()).isEqualTo(before.task());
+        assertThat(after.attempt()).isEqualTo(before.attempt());assertThat(after.worker()).isEqualTo(before.worker());
+        assertThat(after.checksum()).isEqualTo(before.checksum());
     }
 
     static void awaitBlobFlightTerminal(IndependentLocalProcesses processes, String readId,

@@ -16,6 +16,7 @@ use crate::{
 use sha2::{Digest, Sha256};
 
 pub mod dataset_blob;
+pub mod dataset_flight;
 pub mod namespace;
 pub mod retention;
 pub mod reader;

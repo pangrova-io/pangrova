@@ -442,6 +442,7 @@ fn leases(
             return Ok(false);
         }
         if value.status == 3 {
+            if !super::dataset_flight::original_drained(selected,value)? {return Ok(false);}
             if !super::lance_read_control::original_read_control_drained(selected.view,selected.generation,selected.previous,&value.id)? {return Ok(false);}
             if value.worker.is_empty() {
                 if !selected

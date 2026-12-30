@@ -303,6 +303,15 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             MetaEmbeddingTask.requireOriginal(event.sql(), task, seal);
             return new Selection(state.journalAcceptanceSha256(event), embedding, ReadTaskWindow.Source.EMBEDDING);
         }
+        if(org.pangrova.protocol.catalog.DatasetBlobFlightTask.candidate(task)){
+            if(!(state.requireDatasetFlight() instanceof MetaDatasetBlobRead.FlightPlan plan))throw new SecurityException("Missing Dataset Flight original");
+            var event=MetaReadAdmission.requireIssued(state,tasks,request);
+            var fingerprint=SourceIssuerIntentCodec.scopedRequestCommitment(new SourceIssuerIntentCodec.Owner(plan.tenant(),plan.principal()),
+                    new SourceIssuerIntentCodec.Ordinary(),java.util.HexFormat.of().formatHex(plan.original().requestFingerprint().toByteArray()));
+            if(!state.hasJournalPublisher() || event.acceptance()==null || !event.acceptance().principal().equals(plan.principal())
+                    || !event.acceptance().requestFingerprint().equals(fingerprint))throw new SecurityException("Changed original authenticated Dataset Flight request");
+            return new Selection(state.journalAcceptanceSha256(event),plan.approve(task,seal,worker),ReadTaskWindow.Source.DATASET_BLOB_FLIGHT);
+        }
         if (task.getSplitsCount() == 0) {
             var admission = MetaTableFreeReadTask.requireOriginal(state, tasks, request, seal);
             return new Selection(state.journalAcceptanceSha256(admission), ByteString.EMPTY,

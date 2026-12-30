@@ -176,6 +176,7 @@ public final class WorkerExecutionAuthorityClient {
             throw denied();
         }
         approval = MetaWireCodec.snapshot(approval);
+        boolean datasetFlight = approval.startsWith(SubmitTaskRequest.DATASET_BLOB_FLIGHT_PREFIX);
         boolean protectedLance = approval.startsWith(SubmitTaskRequest.PROTECTED_LANCE_READ_PREFIX);
         boolean external = approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX);
         boolean iceberg = SubmitTaskRequest.isIcebergRead(approval);
@@ -196,7 +197,7 @@ public final class WorkerExecutionAuthorityClient {
         boolean quality = approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX);
         boolean reader = approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX);
         boolean literal = !(paimonRead || iceberg || quality || write || paimon || external || embedding
-                || refresh || reader || protectedLance || event || ordinary || remote || cdc);
+                || refresh || reader || protectedLance || datasetFlight || event || ordinary || remote || cdc);
         var approvalDigest = approval.isEmpty() ? ByteString.EMPTY
                 : ByteString.copyFrom(Sha256Digests.sha256().digest(approval.toByteArray()));
         if (!localLease.hasFence() || !localLease.hasRegistrationRevision()
@@ -250,6 +251,7 @@ public final class WorkerExecutionAuthorityClient {
                         .setAdmissionSealSha256(sealSha)
                         .setTableFreeApproval(literal ? approval : ByteString.EMPTY)
                         .setExternalLanceReadApproval(external ? approval : ByteString.EMPTY)
+                        .setDatasetBlobFlightApproval(datasetFlight ? approval : ByteString.EMPTY)
                         .setProtectedLanceReadApproval(protectedLance ? approval : ByteString.EMPTY)
                         .setIcebergReadApproval(iceberg ? approval : ByteString.EMPTY)
                         .setMaterializationApproval(refresh ? approval : ByteString.EMPTY)
@@ -319,6 +321,7 @@ public final class WorkerExecutionAuthorityClient {
                 || !v.getAdmissionSealSha256().equals(sealSha)
                 || !v.getTableFreeApprovalSha256().equals(
                         literal ? approvalDigest : ByteString.EMPTY)
+                || !v.getDatasetBlobFlightApprovalSha256().equals(datasetFlight ? approvalDigest : ByteString.EMPTY)
                 || !v.getProtectedLanceReadApprovalSha256().equals(protectedLance ? approvalDigest : ByteString.EMPTY)
                 || !v.getExternalLanceReadApprovalSha256().equals(external ? approvalDigest : ByteString.EMPTY)
                 || !v.getEmbeddingApprovalSha256().equals(embedding ? approvalDigest : ByteString.EMPTY)

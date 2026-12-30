@@ -68,6 +68,10 @@ impl SignedReadTaskApproval {
 
     const INSERT: &[u8] = b"\xffIWR";
 
+    pub fn is_dataset_flight(&self) -> bool {
+        self.raw.starts_with(meta_protocol::source::lance::dataset_flight::MARKER)
+    }
+
     const PROTECTED_LANCE: &[u8] = b"\xffLPR";
 
     pub fn is_protected_lance(&self) -> bool {
@@ -140,6 +144,7 @@ impl SignedReadTaskApproval {
         let mut insert = None;
         let mut indexed = None;
         let mut protected_lance = None;
+        let mut dataset_flight = None;
         let mut external_lance = None;
         let mut paimon = None;
         let mut paimon_read = None;
@@ -155,6 +160,11 @@ impl SignedReadTaskApproval {
             let port = u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?);
             remote_shuffle = Some((partition, port));
             (Some(Box::new(iceberg_selection(&mut input, false)?)), None)
+        } else if self.is_dataset_flight() {
+            use meta_protocol::source::lance::dataset_flight::{Selection, MARKER};
+            input = input.strip_prefix(MARKER)?;
+            dataset_flight = Some(Box::new(Selection::decode(frame(&mut input)?).ok()?));
+            (None, None)
         } else if self.is_protected_lance() {
             input=input.strip_prefix(Self::PROTECTED_LANCE)?;
             protected_lance=Some(meta_protocol::source::lance::protected_task::Selection::decode(frame(&mut input)?).ok()?);
@@ -429,6 +439,8 @@ impl SignedReadTaskApproval {
             b"pangrova.embedding-task.v1\0".to_vec()
         } else if remote_shuffle.is_some() {
             b"pangrova.remote-shuffle-task.v1\0".to_vec()
+        } else if dataset_flight.is_some() {
+            b"pangrova.dataset-blob-flight-task.v1\0".to_vec()
         } else if protected_lance.is_some() {
             b"pangrova.protected-lance-read-task.v1\0".to_vec()
         } else if lance_ordinary.is_some() {
@@ -502,6 +514,7 @@ impl SignedReadTaskApproval {
             remote_shuffle,
             lance_ordinary,
             protected_lance,
+            dataset_flight,
             realtime_event,
             iceberg_cdc,
             external_lance,
