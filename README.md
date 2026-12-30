@@ -107,8 +107,11 @@ The first Native build compiles external dependencies. Standalone mode is for
 development and evaluation; use the [deployment guide](docs/deployment/planning.md)
 to plan a distributed deployment. For tooling requirements and platform-specific
 instructions, see the [Developer Guide](docs/contributing/developer-guide.md).
-A [Docker quick start](docs/getting-started/quickstart.md#docker-quick-start)
-is also available for isolated development.
+The Standalone Quickstart still requires PostgreSQL. The
+[Docker quick start](docs/getting-started/quickstart.md#docker-quick-start) and
+[Helm deployment guide](docs/deployment/helm-kubernetes.md) describe the independent
+MetaServer deployment candidate and require verified, same-source image digests.
+Actual startup and first-query qualification for that candidate are still pending.
 
 ## Documentation
 
