@@ -138,6 +138,32 @@ class IcebergOssStorageContractTest {
         }
     }
 
+    @Test
+    void originalEncryptionBindsBothTheSelectedAndCredentialedTableRoute() {
+        var config = new HashMap<>(configuration("https://fixture.example"));
+        String prefix = "native.storage.oss.";
+        var plain = IcebergStorageProfile.exactTableLocation(ROOT, StorageType.OSS, config);
+        config.put(prefix + StorageProfile.SSE_TYPE, "AES256");
+        var encrypted = IcebergStorageProfile.exactTableLocation(ROOT, StorageType.OSS, config);
+        assertThat(encrypted.profile().options()).containsEntry(StorageProfile.SSE_TYPE, "AES256");
+        assertThat(encrypted.revisionScopeSha256()).isNotEqualTo(plain.revisionScopeSha256());
+        config.put(prefix + StorageProfile.SSE_TYPE, "KMS");
+        config.put(prefix + StorageProfile.SSE_KEY, "key-a");
+        var kms = IcebergStorageProfile.exactTableLocation(ROOT, StorageType.OSS, config);
+        var resolved = IcebergStorageProfile.from(ROOT, StorageType.OSS, config);
+        assertThat(kms.profile().credentials()).isEmpty();
+        assertThat(resolved.options()).containsEntry(StorageProfile.SSE_TYPE, "KMS")
+                .containsEntry(StorageProfile.SSE_KEY, "key-a");
+        assertThat(new org.pangrova.filesystem.api.object.ObjectLocation(resolved, resolved.prefix())
+                .revisionScopeSha256()).isEqualTo(kms.revisionScopeSha256());
+        config.put(prefix + StorageProfile.SSE_KEY, "key-b");
+        assertThat(IcebergStorageProfile.exactTableLocation(ROOT, StorageType.OSS, config).revisionScopeSha256())
+                .isNotEqualTo(kms.revisionScopeSha256());
+        config.remove(prefix + StorageProfile.SSE_TYPE);
+        assertThatThrownBy(() -> IcebergStorageProfile.from(ROOT, StorageType.OSS, config))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static Map<String, String> configuration(String endpoint) {
         String prefix = "native.storage.oss.";
         var config = new HashMap<String, String>();

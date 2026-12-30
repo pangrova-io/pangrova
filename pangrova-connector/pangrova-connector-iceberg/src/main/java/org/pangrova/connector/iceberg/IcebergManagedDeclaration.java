@@ -6,7 +6,6 @@ import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.inmemory.InMemoryInputFile;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
@@ -117,9 +116,11 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
 
     private static TableMetadata original(UUID uuid, String root, MetadataObject object) {
         var receipt = object.receipt();
-        StorageObjectScope.object("s3", root + "/metadata", receipt.uri());
+        var provider = StorageObjectScope.requireRemoteProvider(root);
+        StorageObjectScope.object(provider.name().toLowerCase(java.util.Locale.ROOT),
+                root + "/metadata", receipt.uri());
         var value = IcebergPublicationMetadata.read(new InMemoryInputFile(receipt.uri(), object.bytes()));
-        if (uuid.equals(new UUID(0, 0)) || receipt.revision().provider() != StorageType.S3
+        if (uuid.equals(new UUID(0, 0)) || receipt.revision().provider() != provider
                 || value.formatVersion() != 2 || !uuid.toString().equals(value.uuid())
                 || !root.equals(value.location()) || value.schema().columns().size() > MAX_FIELDS) {
             throw new IllegalArgumentException("Original metadata differs from the managed Iceberg table");
@@ -132,13 +133,12 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
             Map<Integer, String> fields, MetadataObject metadata) {
         if (table.schema().isBlank() || table.table().isBlank() || table.table().contains("$")
                 || tableUuid.equals(new UUID(0, 0)) || snapshotId <= 0 || fields.isEmpty()
-                || fields.size() > MAX_FIELDS || metadata.receipt().revision().provider() != StorageType.S3) {
+                || fields.size() > MAX_FIELDS) {
             throw new IllegalArgumentException("Invalid managed Iceberg declaration");
         }
         var roster = Map.copyOf(fields);
         var receipt = metadata.receipt();
-        StorageObjectScope.object("s3", tableRoot + "/metadata", receipt.uri());
-        var original = IcebergPublicationMetadata.read(new InMemoryInputFile(receipt.uri(), metadata.bytes()));
+        var original = original(tableUuid, tableRoot, metadata);
         requireHead(original, tableUuid, tableRoot, snapshotId, roster);
         var identity = IcebergReadBinder.liveIdentity(original);
         var declaration = IcebergCatalogTables.declaration(table, original.schema(), original.properties(),

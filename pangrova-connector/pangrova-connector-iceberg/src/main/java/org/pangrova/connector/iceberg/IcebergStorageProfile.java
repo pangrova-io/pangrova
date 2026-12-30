@@ -5,6 +5,7 @@ import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 
 import java.util.HashMap;
 import java.util.Locale;
@@ -41,6 +42,12 @@ final class IcebergStorageProfile {
         options.put("path-style-access", config.get(prefix + "path-style-access"));
         if (config.containsKey(prefix + StorageAddressingMode.OPTION)) {
             options.put(StorageAddressingMode.OPTION, config.get(prefix + StorageAddressingMode.OPTION));
+        }
+        // The encryption policy participates in exact revision identity. Project it identically
+        // for the credential-free authority route and the resolved SDK writer/reader.
+        if (type == StorageType.OSS && (config.containsKey(prefix + StorageProfile.SSE_TYPE)
+                || config.containsKey(prefix + StorageProfile.SSE_KEY))) {
+            options.putAll(CatalogStorageRoutingContract.originalOssEncryptionOptions(config));
         }
         return new StorageProfile("iceberg-warehouse", type, uri.getAuthority(), root,
                 config.get(prefix + "endpoint").replaceAll("/+$", ""), config.get(prefix + "region"),

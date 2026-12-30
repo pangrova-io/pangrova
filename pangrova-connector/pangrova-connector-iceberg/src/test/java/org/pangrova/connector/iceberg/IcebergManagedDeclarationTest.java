@@ -285,6 +285,53 @@ class IcebergManagedDeclarationTest {
                 original.list(), original.manifest(), data)).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void ossOriginalCreateAndFirstAppendRemainOnTheirExactRoute() throws Exception {
+        String warehouse = "oss://bucket/lake";
+        var properties = Map.of("native.storage.oss.endpoint", "https://oss.example.invalid",
+                "native.storage.oss.path-style-access", "true", "native.storage.oss.tls-enabled", "true",
+                "native.storage.oss.region", "cn-hangzhou", "native.storage.oss.sse-type", "AES256");
+        try (var catalog = new InMemoryCatalog()) {
+            catalog.initialize("lake", Map.of("warehouse", warehouse));
+            catalog.createNamespace(Namespace.of("sales"));
+            var table = (BaseTable) catalog.createTable(TableIdentifier.of("sales", "orders"),
+                    new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+                    PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+            var uuid = UUID.fromString(table.operations().current().uuid());
+            var initial = ossHead(table, properties);
+            assertThat(decoder.publication(uuid, table.location(), initial, java.util.Optional.empty()).snapshot())
+                    .isEmpty();
+            table.newFastAppend().appendFile(DataFiles.builder(table.spec())
+                    .withPath(table.location() + "/data/first.parquet")
+                    .withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+            var appended = ossHead(table, properties);
+            long snapshot = table.currentSnapshot().snapshotId();
+            assertThat(decoder.publication(uuid, table.location(), appended, java.util.Optional.of(initial)).snapshot())
+                    .hasValue(snapshot);
+            assertThat(decoder.bind(TABLE, uuid, table.location(), snapshot, FIELDS, appended).snapshotId())
+                    .hasValue(snapshot);
+            assertThatThrownBy(() -> decoder.publication(uuid, table.location().replace("oss://", "s3://"),
+                    appended, java.util.Optional.of(initial))).isInstanceOf(IllegalArgumentException.class);
+            var otherRoute = new java.util.HashMap<>(properties);
+            otherRoute.put("native.storage.oss.region", "cn-shanghai");
+            var rebound = ossHead(table, otherRoute);
+            assertThatThrownBy(() -> decoder.publication(uuid, table.location(), rebound,
+                    java.util.Optional.of(initial))).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    private static MetadataObject ossHead(BaseTable table, Map<String, String> properties) throws Exception {
+        var uri = table.operations().current().metadataFileLocation();
+        var route = IcebergStorageProfile.exactTableLocation(table.location(), StorageType.OSS, properties);
+        try (var input = table.io().newInputFile(uri).newStream()) {
+            var bytes = input.readAllBytes();
+            var receipt = new MetadataReceipt(uri, new ExactObjectRevision(StorageType.OSS,
+                    route.revisionScopeSha256(), URI.create(uri).getPath().substring(1), "v1", bytes.length),
+                    Sha256Digests.sha256Hex(bytes));
+            return new MetadataObject(receipt, bytes);
+        }
+    }
+
     private record Original(UUID uuid, String root, long snapshot, MetadataObject initial, MetadataObject metadata,
             MetadataObject list, MetadataObject manifest, MetadataReceipt data) {}
 
