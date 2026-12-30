@@ -100,6 +100,11 @@ final class WorkerMaterializationReadVerifier implements MaterializationReadVeri
         if(!verified.fields().equals(source.fields()) || fields.isEmpty()
                 ||fields.stream().distinct().count()!=fields.size()
                 ||!verified.declaration().declaration().requireExactDeclaration().columns().containsAll(fields))throw denied();
+        // The exact original plan and complete roster were signed jointly;
+        // re-prove its executable output/typed predicates against actual SDK
+        // columns rather than accepting a caller-supplied schema label.
+        var shape=org.pangrova.protocol.catalog.MaterializationFullPlan.inspect(task);
+        shape.require(verified.declaration().declaration().requireExactDeclaration(),shape.result());
     }
 
     /** Re-open BEFORE, TARGET and BASE_PHYSICAL from each original version; the

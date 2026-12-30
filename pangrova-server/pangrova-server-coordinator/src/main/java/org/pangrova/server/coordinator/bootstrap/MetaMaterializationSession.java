@@ -263,7 +263,7 @@ final class MetaMaterializationSession {
         if (directory.heads().stream().anyMatch(row -> selected.isEmpty() || row.name().equals(selected.get()))) {
             throw unavailable();
         }
-        var rows = new ArrayList<Status>();
+        var rows = new ArrayList<MaterializationDeclarations.Observed>();
         for (var row : directory.declarations()) {
             if (selected.isPresent() && !row.name().equals(selected.get())) continue;
             if (dynamic.isPresent() && (row.dynamicTable() != dynamic.get() || row.active().isEmpty())) continue;
@@ -274,11 +274,24 @@ final class MetaMaterializationSession {
         return MaterializationDeclarations.result(dynamic, pattern, rows);
     }
 
-    private Status read(Declaration row) {
+    private MaterializationDeclarations.Observed read(Declaration row) {
         var original = original(row);
         var published = row.active().map(active -> new Generation(active.id(), active.publishedAt()));
-        return original.status(row.epoch(), row.suspended(), row.created(), row.updated(), published,
-                row.targetLagOverride());
+        var declared=original.status(row.epoch(),row.suspended(),row.created(),row.updated(),published,row.targetLagOverride());
+        var selected=row.schedule();
+        if(!selected.targetLag().equals(declared.schedule().targetLag().map(org.pangrova.materialization.api.domain.TargetLag::value)))throw denied();
+        var phase=switch(selected.phase()){
+            case "ACTIVE"->org.pangrova.materialization.api.enums.ScheduleState.ACTIVE;
+            case "DISABLED"->org.pangrova.materialization.api.enums.ScheduleState.DISABLED;
+            case "SUSPENDED","POLICY_SUSPENDED","AWAITING_PUBLICATION"->org.pangrova.materialization.api.enums.ScheduleState.SUSPENDED;
+            default->throw denied();
+        };
+        // No ephemeral scheduler/lease authority is constructed from this view.
+        var observedSchedule=new org.pangrova.materialization.api.domain.Schedule(declared.object().id(),
+                selected.targetLag().map(org.pangrova.materialization.api.domain.TargetLag::new),selected.nextDue(),selected.lastSuccess(),
+                selected.consecutiveFailures(),phase,Optional.empty(),selected.version());
+        var observed=new Status(declared.object(),observedSchedule,published);
+        return new MaterializationDeclarations.Observed(observed,selected.phase(),row.active().map(active->RefreshKind.valueOf(active.refreshKind())));
     }
 
     private Original original(Declaration row) {
@@ -504,6 +517,9 @@ final class MetaMaterializationSession {
         var table = MaterializationTaskContract.candidate(context.queryId());
         var root = MetaRefreshStorage.root(descriptor.properties(), scope.tenant(), context.queryId());
         var input = source.declaration();
+        var originalFull=dependencyReader==null&&intervalRequest==null&&source.originalSource().nativeEvidence().isPresent()
+                ?Optional.of(MetaMaterializationOriginalFullPlan.expected(query,input.selection().declaration().requireExactDeclaration(),source.projection()))
+                :Optional.<org.pangrova.protocol.catalog.MaterializationFullPlan.Expected>empty();
         var draft = MetaIcebergOriginals.decoder().prepareRefresh(input.selection(), input.original(),
                 source.projection(), root);
         var permit = new DdlPermit(binding.owner(), binding.acceptanceSha256(), scope.authorizationRevision(),
@@ -516,6 +532,11 @@ final class MetaMaterializationSession {
                     new Seed(digest, List.of(source.head()), prepared, object.target(), object.digest()),
                     java.util.OptionalLong.empty(), bootstrap));
             attestOriginal(intent);
+            if(originalFull.isPresent()){
+                var originalPlan=new MetaMaterializationOriginalFullPlan(intent,input.selection().declaration().requireExactDeclaration(),originalFull.orElseThrow());
+                if(scheduled.isPresent())scheduled.orElseThrow().bindOriginalFullPlan(originalPlan);
+                else CoordinatorMetaSqlSessionAdmission.bindMaterializationFullPlan(context.session().sqlSessionAdmission().orElseThrow(),originalPlan);
+            }
             if(dependencyReader==null&&intervalRequest==null)config.ordinaryWriterRegistrar().accept(context,intent);
         } catch (IOException failed) {
             throw failure(failed);

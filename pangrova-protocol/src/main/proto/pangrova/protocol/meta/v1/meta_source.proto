@@ -2084,6 +2084,8 @@ message MaterializationDeclaration {
   MaterializationGeneration active = 14;
   // A successful SET TARGET_LAG supersedes the protected definition value.
   optional uint64 target_lag_override_ms = 15;
+  // Actual persisted schedule under the same selected declaration and publication cut.
+  MaterializationScheduleStatus schedule = 16;
 }
 message MaterializationGeneration {
   bytes generation_id = 1;
@@ -2094,6 +2096,8 @@ message MaterializationGeneration {
   bytes commit_fingerprint = 5;
   bytes metadata_location_sha256 = 6;
   repeated uint64 source_head_revisions = 7;
+  string refresh_kind = 8; // Actual accepted publication attempt, never requested mode.
+  uint64 definition_cut_revision = 9; // Original Raft definition cut, not the SQL business ordinal.
 }
 message SourceMaterializationOutcome {
   uint32 action = 1;

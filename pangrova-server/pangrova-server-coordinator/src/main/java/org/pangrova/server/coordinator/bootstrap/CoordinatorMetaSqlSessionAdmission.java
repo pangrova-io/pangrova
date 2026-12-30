@@ -231,6 +231,20 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         return intent;
     }
 
+    static void bindMaterializationFullPlan(SqlSessionAdmission selection,MetaMaterializationOriginalFullPlan originalPlan){
+        var admitted=original(selection);
+        if(!requireRefresh(selection).equals(originalPlan.intent())||!admitted.fullMaterializationPlan.compareAndSet(null,originalPlan))
+            throw new SecurityException("Changed original private full-refresh definition");
+    }
+
+    static MetaMaterializationOriginalFullPlan requireMaterializationFullPlan(SqlSessionAdmission selection,
+            org.pangrova.metastore.client.MaterializationDefinitionClient.Intent expected){
+        var plan=original(selection).fullMaterializationPlan.get();
+        if(plan==null||!plan.intent().equals(expected)||!requireRefresh(selection).equals(expected))
+            throw new SecurityException("Missing original private full-refresh definition");
+        return plan;
+    }
+
     /** Before a private writer can acquire an upstream generation, attest only
      * its exact original dependency selection. CREATE reuses its already signed Draft. */
     static void attestDependencyRead(StatementExecutionContext context,CoordinatorMetaRuntime runtime,
@@ -657,6 +671,8 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         private final java.util.concurrent.atomic.AtomicReference<org.pangrova.metastore.client.MaterializationIntervalClient.Request> intervalPreparation=
                 new java.util.concurrent.atomic.AtomicReference<>();
         private final java.util.concurrent.atomic.AtomicReference<org.pangrova.connector.api.metadata.ManagedIcebergDeclaration.MaterializationInterval> intervalPlan=
+                new java.util.concurrent.atomic.AtomicReference<>();
+        private final java.util.concurrent.atomic.AtomicReference<MetaMaterializationOriginalFullPlan> fullMaterializationPlan=
                 new java.util.concurrent.atomic.AtomicReference<>();
         private final java.util.concurrent.atomic.AtomicReference<org.pangrova.metastore.client.MaterializationDefinitionClient.Intent> materializationMode=
                 new java.util.concurrent.atomic.AtomicReference<>();

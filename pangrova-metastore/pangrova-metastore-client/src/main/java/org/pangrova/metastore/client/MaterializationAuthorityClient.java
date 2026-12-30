@@ -127,7 +127,8 @@ public final class MaterializationAuthorityClient {
     }
 
     public record ActiveGeneration(UUID id, long revision, Instant publishedAt, UUID physicalTableUuid,
-            String commitFingerprint, String metadataLocationSha256, List<Long> sourceHeadRevisions) {
+            String commitFingerprint, String metadataLocationSha256, List<Long> sourceHeadRevisions,
+            String refreshKind,long definitionCutRevision) {
         public ActiveGeneration {
             sourceHeadRevisions = List.copyOf(sourceHeadRevisions);
         }
@@ -137,11 +138,15 @@ public final class MaterializationAuthorityClient {
     public record Declaration(Name name, String catalogIncarnation, long catalogRevision, UUID incarnation,
             long epoch, boolean suspended, boolean dynamicTable, Instant created, Instant updated,
             ExactObjectRevision original, String digest, List<Source> sources, Optional<ActiveGeneration> active,
-            Optional<Duration> targetLagOverride) {
+            Optional<Duration> targetLagOverride,ScheduleObservation schedule) {
         public Declaration {
             sources = List.copyOf(sources);
         }
     }
+
+    /** Same selected persisted scheduler state, never inferred from configured lag. */
+    public record ScheduleObservation(long objectEpoch,long version,String phase,Optional<Duration> targetLag,
+            Optional<Instant> nextDue,Optional<Instant> lastSuccess,int consecutiveFailures) {}
 
     record HistorySelection(Optional<Name> name, int limit, MaterializationHistoryRequest.Kind kind) {
         HistorySelection {
@@ -567,7 +572,8 @@ public final class MaterializationAuthorityClient {
             Instant observed, Map<UUID, UUID> generations) {
         if (declaration == null || row.getDefinitionRevision() <= 0
                 || !row.getRequesting().equals(principal) || !row.getDefiner().equals(principal)
-                || !"FULL".equals(row.getRefreshKind()) || !java.util.Set.of("MANUAL","CREATION","SCHEDULED").contains(row.getTrigger())
+                || !validRefreshKind(row.getRefreshKind())
+                || !java.util.Set.of("MANUAL","CREATION","SCHEDULED").contains(row.getTrigger())
                 || row.hasErrorCode() || !row.hasCreatedAt() || !row.hasUpdatedAt()) throw invalid();
         var created = ReadObservationChecks.requireInstant(row.getCreatedAt(), "Invalid refresh creation time");
         var updated = ReadObservationChecks.requireInstant(row.getUpdatedAt(), "Invalid refresh update time");
@@ -575,6 +581,8 @@ public final class MaterializationAuthorityClient {
             throw invalid();
         }
         var id = uuid(row.getAttemptId());
+        if(declaration.active().filter(active->active.id().equals(id)).filter(active->
+                !active.refreshKind().equals(row.getRefreshKind())||active.definitionCutRevision()!=row.getDefinitionRevision()).isPresent())throw invalid();
         requirePublication(row.getState(), declaration, id, generations.get(id), created, updated);
         return new Refresh(declaration, id, row.getDefinitionRevision(), row.getRefreshKind(), row.getTrigger(),
                 row.getState(), row.getRequesting(), row.getDefiner(), created, updated);
@@ -656,13 +664,42 @@ public final class MaterializationAuthorityClient {
         var generation = uuid(active.getGenerationId());
         if (row.getEpoch() == 0 || !ids.add(generation) || active.getRevision() <= 0
                 || active.getRevision() > directory.getPublicationRevision()
+                ||active.getDefinitionCutRevision()<=0||active.getDefinitionCutRevision()>=active.getRevision()
+                ||!validRefreshKind(active.getRefreshKind())
                 || publishedAt.isBefore(created) || publishedAt.isAfter(updated)) throw invalid();
         if (active.getSourceHeadRevisionsCount() != row.getSourcesCount()
                 || active.getSourceHeadRevisionsList().stream().anyMatch(revision -> revision <= 0)) throw invalid();
         var table = uuid(active.getPhysicalTableUuid());
         return Optional.of(new ActiveGeneration(generation, active.getRevision(), publishedAt, table,
                 digest(active.getCommitFingerprint()), digest(active.getMetadataLocationSha256()),
-                active.getSourceHeadRevisionsList()));
+                active.getSourceHeadRevisionsList(),active.getRefreshKind(),active.getDefinitionCutRevision()));
+    }
+
+    private static boolean validRefreshKind(String kind){
+        return Set.of("FULL","INCREMENTAL_APPEND_ONLY","INCREMENTAL_PARTITION_REPLACE").contains(kind);
+    }
+
+    private static ScheduleObservation schedule(org.pangrova.protocol.meta.v1.MaterializationDeclaration row,
+            Optional<ActiveGeneration> active,Optional<Duration> override){
+        if(!row.hasSchedule())throw invalid();
+        var value=row.getSchedule();MetaWireCodec.requireKnown(value);
+        if(value.getObjectEpoch()!=row.getEpoch()||value.getScheduleVersion()<0||value.getConsecutiveFailures()<0
+                ||(value.getPhase().equals("SUSPENDED")!=row.getSuspended()))throw invalid();
+        var lag=value.hasTargetLagMs()?Optional.of(Duration.ofMillis(new MaterializationDefinitionClient.SetTargetLag(
+                value.getTargetLagMs()).millis())):Optional.<Duration>empty();
+        var next=value.hasNextDue()?Optional.of(ReadObservationChecks.requireInstant(value.getNextDue(),"Invalid schedule due")):Optional.<Instant>empty();
+        var success=value.hasLastSuccess()?Optional.of(ReadObservationChecks.requireInstant(value.getLastSuccess(),"Invalid schedule success")):Optional.<Instant>empty();
+        if(!success.equals(active.map(ActiveGeneration::publishedAt))||override.isPresent()&&!override.equals(lag))throw invalid();
+        boolean valid=switch(value.getPhase()){
+            case "DISABLED"->lag.isEmpty()&&next.isEmpty();
+            case "AWAITING_PUBLICATION"->lag.isPresent()&&active.isEmpty()&&next.isEmpty();
+            case "ACTIVE"->lag.isPresent()&&active.isPresent()&&next.isPresent();
+            case "POLICY_SUSPENDED"->lag.isPresent()&&active.isPresent();
+            case "SUSPENDED"->true;
+            default->false;
+        };
+        if(!valid)throw invalid();
+        return new ScheduleObservation(value.getObjectEpoch(),value.getScheduleVersion(),value.getPhase(),lag,next,success,value.getConsecutiveFailures());
     }
 
     private static String digest(ByteString value) {
@@ -701,7 +738,7 @@ public final class MaterializationAuthorityClient {
             }
             result.add(new Declaration(name, row.getCatalogIncarnation(), row.getCatalogRevision(), id,
                     row.getEpoch(), row.getSuspended(), row.getDynamicTable(), created, updated, ref.revision(),
-                    ref.contentSha256(), sources(row.getSourcesList()), activeGeneration, lag));
+                    ref.contentSha256(), sources(row.getSourcesList()), activeGeneration, lag,schedule(row,activeGeneration,lag)));
         }
         return List.copyOf(result);
     }

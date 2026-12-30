@@ -60,12 +60,12 @@ final class MaterializationStatusRows {
 
     record View(MaterializationObject object, Schedule schedule,
             Optional<MaterializationStatus.ActiveRefresh> activeRefresh,
-            boolean activeRefreshMatchesCurrentRevision, Optional<Publication> published, boolean readablePublication) {
+            boolean activeRefreshMatchesCurrentRevision, Optional<Publication> published, boolean readablePublication,String schedulePhase) {
         static View of(MaterializationStatus row) {
             var head = row.published().map(value -> new Publication(value.generation(), value.definitionRevision(),
                     value.kind(), value.table(), value.publishedAt()));
             return new View(row.object(), row.schedule(), row.activeRefresh(),
-                    row.activeRefreshMatchesCurrentRevision(), head, row.readablePublication());
+                    row.activeRefreshMatchesCurrentRevision(), head, row.readablePublication(),row.schedule().state().name());
         }
     }
 
@@ -122,7 +122,7 @@ final class MaterializationStatusRows {
                 .putRaw("published_readable", status.readablePublication())
                 .putString("source_freshness", freshness.state().name())
                 .putString("source_observed_at", freshness.observedAt().map(Object::toString).orElse(null))
-                .putString("schedule_state", schedule.state().name())
+                .putString("schedule_state", status.schedulePhase())
                 .putLong("schedule_version", schedule.version())
                 .putString("target_lag", schedule.targetLag().map(lag -> lag.value().toString()).orElse(null))
                 .putString("next_due_at", schedule.nextDueAt().map(Object::toString).orElse(null))

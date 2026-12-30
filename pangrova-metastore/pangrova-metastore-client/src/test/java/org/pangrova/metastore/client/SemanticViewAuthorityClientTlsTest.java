@@ -278,6 +278,8 @@ final class SemanticViewAuthorityClientTlsTest {
                     .setCatalogRevision(2).setSchema(head.getSchema()).setName("next_view")
                     .setIncarnation(ByteString.copyFrom(java.nio.ByteBuffer.allocate(16).putLong(7).putLong(9).array()))
                     .setEpoch(1).setDynamicTable(true).setSuspended(false)
+                    .setSchedule(org.pangrova.protocol.meta.v1.MaterializationScheduleStatus.newBuilder()
+                            .setObjectEpoch(1).setScheduleVersion(1).setPhase("DISABLED"))
                     .setCreatedAt(head.getPublishedAt()).setUpdatedAt(head.getPublishedAt())
                     .setCanonicalDefinitionRef(head.getCanonicalPublicationRef()).addAllSources(head.getSourcesList())
                     .build();

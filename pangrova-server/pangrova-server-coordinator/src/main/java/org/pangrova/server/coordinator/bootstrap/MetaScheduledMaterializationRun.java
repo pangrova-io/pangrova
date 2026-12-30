@@ -36,6 +36,8 @@ final class MetaScheduledMaterializationRun implements ScheduledMaterializationR
     private final QuerySession session;
     private final MetaRefreshAdmission refresh = new MetaRefreshAdmission();
     private final AtomicReference<String> seed = new AtomicReference<>();
+    private final AtomicReference<MetaMaterializationOriginalFullPlan> originalFullPlan=new AtomicReference<>();
+
     private volatile MetaQueryJournalPublisher.ScheduledEvent accepted;
 
     MetaScheduledMaterializationRun(Due due, CoordinatorProcessFence holder, Runnable currentHolder,
@@ -134,6 +136,17 @@ final class MetaScheduledMaterializationRun implements ScheduledMaterializationR
         var value = refresh.get();
         if (value == null) throw denied();
         return value;
+    }
+
+    void bindOriginalFullPlan(MetaMaterializationOriginalFullPlan plan){
+        requireHolder();
+        if(!refresh().equals(plan.intent())||!originalFullPlan.compareAndSet(null,plan))throw denied();
+    }
+
+    MetaMaterializationOriginalFullPlan requireOriginalFullPlan(MaterializationDefinitionClient.Intent expected){
+        requireHolder();var plan=originalFullPlan.get();
+        if(plan==null||!refresh().equals(expected)||!plan.intent().equals(expected))throw denied();
+        return plan;
     }
 
     void attest(CoordinatorMetaRuntime runtime, MaterializationDefinitionClient.Intent intent,

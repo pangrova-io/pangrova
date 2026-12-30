@@ -4824,6 +4824,7 @@ file {
     field { name: "catalog_revision" number: 13 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "catalogRevision" }
     field { name: "active" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationGeneration" json_name: "active" }
     field { name: "target_lag_override_ms" number: 15 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 3 json_name: "targetLagOverrideMs" proto3_optional: true }
+    field { name: "schedule" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationScheduleStatus" json_name: "schedule" }
     oneof_decl { name: "_epoch" }
     oneof_decl { name: "_suspended" }
     oneof_decl { name: "_dynamic_table" }
@@ -4838,6 +4839,8 @@ file {
     field { name: "commit_fingerprint" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "commitFingerprint" }
     field { name: "metadata_location_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "metadataLocationSha256" }
     field { name: "source_head_revisions" number: 7 label: LABEL_REPEATED type: TYPE_UINT64 json_name: "sourceHeadRevisions" }
+    field { name: "refresh_kind" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "refreshKind" }
+    field { name: "definition_cut_revision" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "definitionCutRevision" }
   }
   message_type {
     name: "SourceMaterializationOutcome"

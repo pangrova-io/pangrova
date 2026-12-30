@@ -44,8 +44,16 @@ fn selection(
         .map_err(|_| invalid("invalid materialization history selection"))?;
     Ok(query)
 }
+fn refresh_kind(kind:history::RefreshKind)->Result<&'static str,ReadFailure>{
+    match kind {
+        history::RefreshKind::Full=>Ok("FULL"),
+        history::RefreshKind::AppendOnly=>Ok("INCREMENTAL_APPEND_ONLY"),
+        history::RefreshKind::PartitionReplace=>Ok("INCREMENTAL_PARTITION_REPLACE"),
+        _=>Err(ReadFailure::Unavailable),
+    }
+}
 fn attempt(row: history::RefreshHistory) -> Result<wire::MaterializationRefreshEvent, ReadFailure> {
-    if row.kind != history::RefreshKind::Full {return Err(ReadFailure::Unavailable);}
+    let kind=refresh_kind(row.kind)?;
     let trigger=match row.trigger {
         history::Trigger::Manual=>"MANUAL",history::Trigger::Scheduled=>"SCHEDULED",
         history::Trigger::Creation=>"CREATION",_=>return Err(ReadFailure::Unavailable),
@@ -58,7 +66,7 @@ fn attempt(row: history::RefreshHistory) -> Result<wire::MaterializationRefreshE
         incarnation: row.object.incarnation.to_vec(),
         attempt_id: row.attempt_id.to_vec(),
         definition_revision: row.definition_revision,
-        refresh_kind: "FULL".into(),
+        refresh_kind:kind.into(),
         trigger: trigger.into(),
         state: state.into(),
         error_code: row.error_code,
@@ -143,6 +151,8 @@ fn declaration(
             commit_fingerprint: commit.fingerprint.to_vec(),
             metadata_location_sha256: commit.metadata_location_sha256.to_vec(),
             source_head_revisions: commit.source_heads,
+            refresh_kind:refresh_kind(commit.refresh_kind)?.into(),
+            definition_cut_revision:commit.definition_cut_revision,
         }),
         _ => return Err(ReadFailure::Unavailable),
     };
@@ -157,6 +167,7 @@ fn declaration(
         epoch: Some(row.epoch),
         suspended: Some(row.suspended),
         target_lag_override_ms: row.target_lag_override_ms,
+        schedule:Some(schedule_status(*entry.schedule)),
         created_at: Some(wire_time(row.created)),
         updated_at: Some(wire_time(row.updated)),
         active,

@@ -44,8 +44,16 @@ public final class MaterializationTaskContract {
         }
         if(task.getSplitsList().stream().map(org.pangrova.protocol.v2.DataSplit::getSourceId).distinct().count()>1)
             MaterializationIntervalTaskContract.prefix(task);
-        else if(task.getSplitsCount()>1)nativePrefix(task);else prefix(task);
+        else if(task.getSplitsCount()>1||task.getSplitsCount()==1&&projectedShape(task))nativePrefix(task);else prefix(task);
         return true;
+    }
+
+    private static boolean projectedShape(TaskRequest task){
+        var plan=ManagedReadPlan.parse(task.getSubstraitPlan());
+        if(plan.getRelationsCount()!=1||!plan.getRelations(0).hasRoot())throw denied();
+        var relation=plan.getRelations(0).getRoot().getInput();
+        return relation.hasProject()||relation.hasFilter()||relation.hasRead()
+                &&(relation.getRead().hasFilter()||relation.getRead().getCommon().hasEmit());
     }
 
     private static void requireInput(TaskRequest task) {
@@ -102,14 +110,15 @@ public final class MaterializationTaskContract {
     public static ByteString nativePrefix(TaskRequest task){return nativePrefix(task,NATIVE_MARKER);}
     public static ByteString dependencyPrefix(TaskRequest task){return nativePrefix(task,DEPENDENCY_MARKER);}
     private static ByteString nativePrefix(TaskRequest task,ByteString marker) {
-        var roster=nativeRosterDigest(task);
+        var roster=nativeRosterDigest(task,marker.equals(DEPENDENCY_MARKER));
         return ByteString.copyFrom(ByteBuffer.allocate(PREFIX_BYTES).put(marker.toByteArray())
                 .put(task.getSubstraitPlanChecksum().getDigest().toByteArray()).put(roster.toByteArray())
                 .putLong(task.getSplits(0).getFileDetail().getIceberg().getSnapshotId()).array());
     }
 
     /** Every physical member of one original Native snapshot belongs to the one signed external-write task. */
-    public static ByteString nativeRosterDigest(TaskRequest task) {
+    public static ByteString nativeRosterDigest(TaskRequest task){return nativeRosterDigest(task,false);}
+    private static ByteString nativeRosterDigest(TaskRequest task,boolean dependencyIdentityOnly) {
         int n=task.getSplitsCount();
         if(n<1||n>512||task.getResourceGrant().getObjectStoreReadBytes()<=0
                 ||task.getResourceGrant().getObjectStoreWriteBytes()<=0
@@ -135,18 +144,13 @@ public final class MaterializationTaskContract {
             var bytes=split.toByteArray();
             digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array());digest.update(bytes);
         }
-        var plan=ManagedReadPlan.parse(task.getSubstraitPlan());
-        if(plan.getRelationsCount()!=1||plan.getExtensionsCount()!=0||plan.getExtensionUrnsCount()!=0
-                ||plan.hasAdvancedExtensions()||!plan.getUnknownFields().asMap().isEmpty())throw denied();
-        var rootRel=plan.getRelations(0).getRoot();
-        var read=rootRel.getInput().getRead();
-        ManagedReadPlan.requireNamedTable(read,first.getSourceId());
+        var shape=MaterializationFullPlan.inspect(task);
+        if(dependencyIdentityOnly&&!shape.directIdentity())throw denied();
         var write=task.getExecutionOptions().getWrite();
         var deployment=write.getOutputBinding().getConnector();
-        var names=deployment.getOutputHandle().getWriteColumnNamesList();
-        if(names.isEmpty()||!names.equals(rootRel.getNamesList())||!names.equals(read.getBaseSchema().getNamesList())
-                ||task.getSplitsList().stream().anyMatch(split->!validIdentityPartitions(split,names))
-                ||read.getCommon().hasEmit()||!deployment.getCatalog().equals(first.getCatalog())
+        var fields=shape.physicalFields();
+        if(task.getSplitsList().stream().anyMatch(split->!validIdentityPartitions(split,fields))
+                ||!deployment.getCatalog().equals(first.getCatalog())
                 ||!String.join(".",deployment.getCatalog().getCatalogName(),PRIVATE_SCHEMA,
                         candidate(task.getAttempt().getQueryOrJobId())).equals(write.getTargetTable()))throw denied();
         return ByteString.copyFrom(digest.digest());

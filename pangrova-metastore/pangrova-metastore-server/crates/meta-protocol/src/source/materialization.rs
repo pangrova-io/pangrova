@@ -568,6 +568,7 @@ pub struct RetainedObservation {
 pub struct PublishedDeclaration {
     pub definition: Declaration,
     pub commit: Option<PublishedCommit>,
+    pub schedule: Box<ScheduleRecord>,
 }
 
 #[derive(Clone, Debug)]
@@ -576,6 +577,8 @@ pub struct PublishedCommit {
     pub fingerprint: [u8; 32],
     pub metadata_location_sha256: [u8; 32],
     pub source_heads: Vec<u64>,
+    pub refresh_kind:history::RefreshKind,
+    pub definition_cut_revision:u64,
 }
 
 #[derive(Clone,Debug)]

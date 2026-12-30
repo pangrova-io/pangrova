@@ -48,18 +48,31 @@ class MaterializationDeclarationsTest {
                 Optional.empty(), Optional.empty(), epoch, suspended, created, updated, published);
     }
 
+    private static MaterializationDeclarations.Observed observed(MaterializationDeclaration.Status row){
+        var source=row.schedule();
+        var published=row.generation().map(MaterializationDeclaration.Generation::publishedAt);
+        boolean awaiting=source.targetLag().isPresent()&&published.isEmpty();
+        boolean active=source.targetLag().isPresent()&&published.isPresent()&&!row.object().state().equals(org.pangrova.materialization.api.enums.ObjectState.SUSPENDED);
+        var state=active?ScheduleState.ACTIVE:source.state();
+        var due=active?published.map(at->at.plus(source.targetLag().orElseThrow().value())):Optional.<Instant>empty();
+        var schedule=new org.pangrova.materialization.api.domain.Schedule(row.object().id(),source.targetLag(),due,published,0,state,Optional.empty(),source.version());
+        var status=new MaterializationDeclaration.Status(row.object(),schedule,row.generation());
+        return new MaterializationDeclarations.Observed(status,awaiting?"AWAITING_PUBLICATION":state.name(),
+                published.map(at->org.pangrova.materialization.api.enums.RefreshKind.FULL));
+    }
+
     @Test
     void pendingDeclarationKeepsTheRequestedLagWithoutAdvertisingAReadableGeneration() {
         var pending = status(true, 0, false, CREATED, CREATED, Optional.empty());
-        var all = MaterializationDeclarations.result(Optional.empty(), null, List.of(pending));
+        var all = MaterializationDeclarations.result(Optional.empty(), null, List.of(observed(pending)));
         assertThat(all.rows()).singleElement().satisfies(row -> {
             assertThat(row.getString("state")).isEqualTo("CREATING");
             assertThat(row.getString("target_lag")).isEqualTo("PT5M");
-            assertThat(row.getString("schedule_state")).isEqualTo(ScheduleState.SUSPENDED.name());
+            assertThat(row.getString("schedule_state")).isEqualTo("AWAITING_PUBLICATION");
             assertThat(row.getString("published_generation")).isNull();
             assertThat(row.getBoolean("published_readable")).isFalse();
         });
-        assertThat(MaterializationDeclarations.result(Optional.of(true), null, List.of(pending)).rows()).isEmpty();
+        assertThat(MaterializationDeclarations.result(Optional.of(true), null, List.of(observed(pending))).rows()).isEmpty();
     }
 
     @Test
@@ -67,7 +80,7 @@ class MaterializationDeclarationsTest {
         var selected = Optional.of(new MaterializationDeclaration.Generation(GENERATION, PUBLISHED));
         for (boolean suspended : List.of(false, true)) {
             var row = status(false, 3, suspended, CREATED, PUBLISHED.plusSeconds(2), selected);
-            var show = MaterializationDeclarations.result(Optional.of(false), "lake.raw.%", List.of(row));
+            var show = MaterializationDeclarations.result(Optional.of(false), "lake.raw.%", List.of(observed(row)));
             assertThat(show.rows()).singleElement().satisfies(value -> {
                 assertThat(value.getString("mv_name")).isEqualTo("lake.raw.totals");
                 assertThat(value.getString("state")).isEqualTo(suspended ? "SUSPENDED" : "ACTIVE");
@@ -78,10 +91,10 @@ class MaterializationDeclarationsTest {
                         "lake.__pangrova_materializations.__pangrova_mat_342f1c0724d84d9c8484fce3dc7acd2e");
                 assertThat(value.getBoolean("published_readable")).isTrue();
                 assertThat(value.getString("source_freshness")).isEqualTo("NOT_OBSERVED");
-                assertThat(value.getString("last_success_at")).isNull();
+                assertThat(value.getString("last_success_at")).isEqualTo(PUBLISHED.toString());
             });
-            assertThat(MaterializationDeclarations.result(Optional.of(true), null, List.of(row)).rows()).isEmpty();
-            assertThat(MaterializationDeclarations.result(Optional.of(false), "other%", List.of(row)).rows()).isEmpty();
+            assertThat(MaterializationDeclarations.result(Optional.of(true), null, List.of(observed(row))).rows()).isEmpty();
+            assertThat(MaterializationDeclarations.result(Optional.of(false), "other%", List.of(observed(row))).rows()).isEmpty();
             assertThatThrownBy(() -> new MaterializationDeclaration.Status(row.object(), row.schedule(),
                     Optional.of(new MaterializationDeclaration.Generation(new UUID(1, 2), PUBLISHED))))
                     .isInstanceOf(IllegalArgumentException.class);
@@ -93,11 +106,23 @@ class MaterializationDeclarationsTest {
     }
 
     @Test
+    void currentObservedIncrementalGenerationAndScheduleAreNotGuessedFromMode(){
+        var row=observed(status(true,3,false,CREATED,PUBLISHED,Optional.of(new MaterializationDeclaration.Generation(GENERATION,PUBLISHED))));
+        var selected=new MaterializationDeclarations.Observed(row.status(),row.schedulePhase(),
+                Optional.of(org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_PARTITION_REPLACE));
+        assertThat(MaterializationDeclarations.result(Optional.of(true),null,List.of(selected)).rows()).singleElement().satisfies(result->{
+            assertThat(result.getString("published_refresh_kind")).isEqualTo("INCREMENTAL_PARTITION_REPLACE");
+            assertThat(result.getString("schedule_state")).isEqualTo("ACTIVE");
+            assertThat(result.getString("next_due_at")).isEqualTo(PUBLISHED.plus(Duration.ofMinutes(5)).toString());
+        });
+    }
+
+    @Test
     void currentBusinessDeclarationRetainsExactSqlAndArrowResults() {
         var pending = status(true, REVISION, false, CREATED, CREATED, Optional.empty());
         var active = status(false, REVISION, false, CREATED, PUBLISHED,
                 Optional.of(new MaterializationDeclaration.Generation(GENERATION, PUBLISHED)));
-        var result = MaterializationDeclarations.result(Optional.empty(), null, List.of(pending, active));
+        var result = MaterializationDeclarations.result(Optional.empty(), null, List.of(observed(pending),observed(active)));
         assertThat(result.columnNames()).containsExactlyElementsOf(COLUMNS);
         assertThat(result.rows()).hasSize(2);
         assertThat(result.rows().get(0).getRaw("published_readable")).isEqualTo(Boolean.FALSE);
@@ -125,7 +150,7 @@ class MaterializationDeclarationsTest {
             assertThat(revisions.get(1)).isEqualTo(REVISION);
         });
 
-        var empty = MaterializationDeclarations.result(Optional.of(true), null, List.of(pending));
+        var empty = MaterializationDeclarations.result(Optional.of(true), null, List.of(observed(pending)));
         CoordinatorResultTestAccess.withControlResult(empty, root -> {
             assertThat(root.getRowCount()).isZero();
             assertThat(root.getSchema().getFields()).hasSize(COLUMNS.size());

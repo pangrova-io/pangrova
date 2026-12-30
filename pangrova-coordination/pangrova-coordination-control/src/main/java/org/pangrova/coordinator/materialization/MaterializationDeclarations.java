@@ -42,17 +42,28 @@ public final class MaterializationDeclarations {
                 refresh.mode(), refresh.strategy()).status(observation);
     }
 
-    private static MaterializationStatusRows.View view(Status status) {
+    /** Already selected authoritative schedule and publication kind. The
+     * presentation never infers either from the requested refresh mode/lag. */
+    public record Observed(Status status,String schedulePhase,Optional<RefreshKind> publishedKind) {
+        public Observed {
+            if(!java.util.Set.of("ACTIVE","SUSPENDED","DISABLED","AWAITING_PUBLICATION","POLICY_SUSPENDED").contains(schedulePhase)
+                    ||publishedKind.isPresent()!=status.generation().isPresent()
+                    ||!status.schedule().lastSuccessAt().equals(status.generation().map(Generation::publishedAt)))
+                throw new IllegalArgumentException("Materialization status lacks its original schedule/publication");
+        }
+    }
+    private static MaterializationStatusRows.View view(Observed observed) {
+        var status=observed.status();
         var object = status.object();
         var publication = status.generation().map(selected -> {
             var name = InternalNamespace.candidateTableName(selected.id().toString().replace("-", ""));
             var table = new PhysicalTableRef(object.id().name().parts().get(0),
                     InternalNamespace.SCHEMA_NAME, name);
             return new MaterializationStatusRows.Publication(new GenerationId(selected.id()),
-                    object.definitionRevision(), RefreshKind.FULL, table, selected.publishedAt());
+                    object.definitionRevision(), observed.publishedKind().orElseThrow(), table, selected.publishedAt());
         });
         return new MaterializationStatusRows.View(object, status.schedule(), Optional.empty(), false, publication,
-                status.generation().isPresent());
+                status.generation().isPresent(),observed.schedulePhase());
     }
 
     private static MaterializationKind kind(boolean dynamic) {
@@ -60,11 +71,11 @@ public final class MaterializationDeclarations {
     }
 
     /** Preserve SHOW and DESCRIBE result names, typed nulls and LIKE matching. */
-    public static StatementResult result(Optional<Boolean> dynamic, String pattern, List<Status> rows) {
+    public static StatementResult result(Optional<Boolean> dynamic, String pattern, List<Observed> rows) {
         var selected = rows.stream().filter(row -> dynamic.isEmpty()
-                || row.generation().isPresent() && row.object().kind() == kind(dynamic.get()))
+                || row.status().generation().isPresent() && row.status().object().kind() == kind(dynamic.get()))
                 .filter(row -> pattern == null
-                        || MaterializationStatusReader.matchesLike(row.object().id().name().toString(), pattern))
+                        || MaterializationStatusReader.matchesLike(row.status().object().id().name().toString(), pattern))
                 .map(MaterializationDeclarations::view).toList();
         String column = dynamic.map(value -> MaterializationStatusReader.nameColumn(kind(value))).orElse("name");
         return MaterializationStatusRows.render(column, selected,

@@ -522,6 +522,9 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                     ||!evidence.session().equals(session.map(value->value.state().selection()))
                     ||grant.getObjectStoreReadBytes()<=Math.addExact(refresh.metadata().revision().sizeBytes(),
                             evidence.input().metadata().sizeBytes()))throw new SecurityException("Native private task did not retain its complete original roster");
+            var definition=scheduled.map(run->run.requireOriginalFullPlan(intent))
+                    .orElseGet(()->CoordinatorMetaSqlSessionAdmission.requireMaterializationFullPlan(session.orElseThrow(),intent));
+            definition.require(intent,task);
             var commitment=state.journalAcceptanceSha256(event);
             var binding=scheduled.map(MetaScheduledMaterializationRun::binding)
                     .orElseGet(()->CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session.orElseThrow()));

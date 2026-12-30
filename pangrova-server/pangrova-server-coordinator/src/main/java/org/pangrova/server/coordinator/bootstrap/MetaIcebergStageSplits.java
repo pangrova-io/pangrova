@@ -86,7 +86,6 @@ record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCata
         var selected=source.relationAuthority().selected().orElseThrow();
         var binding=source.readBinding().orElseThrow();
         if(source.stableRowId()||source.constraint()==Constraint.NONE
-                ||!source.constraint().getDomains().isEmpty()
                 ||binding.snapshotId().orElseThrow()!=selected.snapshot()
                 ||!selected.identity().equals(binding.schemaIdentity().orElseThrow().tableIdentity())
                 ||!source.tableColumns().equals(binding.declaration().requireExactDeclaration().columns()))throw denied();
@@ -94,6 +93,7 @@ record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCata
         var checked=MetaTableReadAuthorization.load(selected,access);
         var input=checked.input();
         if(input.nativeEvidence().isEmpty()){
+            if(!source.constraint().getDomains().isEmpty())throw denied();
             var original=prepare(source,session,Optional.empty(),Optional.empty());
             return new MaterializationPrepared(original.target(),original.input(),List.of(original.split()));
         }

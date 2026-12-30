@@ -62,7 +62,8 @@ final class MaterializationAuthorityClientTest {
         assertEquals(Optional.empty(), MaterializationAuthorityClient.declarations(
                 initial.build(), NOW, List.of()).get(0).targetLagOverride());
         for (long value : List.of(1L, 10_000L, 31_536_000_000L)) {
-            var directory = initial.clone().setDeclarations(0, row.toBuilder().setTargetLagOverrideMs(value)).build();
+            var directory = initial.clone().setDeclarations(0, row.toBuilder().setTargetLagOverrideMs(value)
+                    .setSchedule(row.getSchedule().toBuilder().setTargetLagMs(value))).build();
             assertEquals(Optional.of(java.time.Duration.ofMillis(value)), MaterializationAuthorityClient.declarations(
                     directory, NOW, List.of()).get(0).targetLagOverride());
         }
@@ -89,7 +90,8 @@ final class MaterializationAuthorityClientTest {
         assertThrows(UnsupportedOperationException.class, rows::clear);
         var active = generation()
                 .setGenerationId(id(11, 12)).setRevision(4).setPublishedAt(published.getPublishedAt());
-        var current = directory.toBuilder().setDeclarations(0, message.toBuilder().setActive(active)).build();
+        var current = directory.toBuilder().setDeclarations(0, message.toBuilder().setActive(active)
+                .setSchedule(message.getSchedule().toBuilder().setLastSuccess(published.getPublishedAt()))).build();
         var generation = MaterializationAuthorityClient.declarations(current, NOW, List.of()).get(0).active();
         assertEquals(new UUID(11, 12), generation.orElseThrow().id());
         assertEquals(4, generation.orElseThrow().revision());
@@ -97,8 +99,10 @@ final class MaterializationAuthorityClientTest {
                 active.clone().setGenerationId(message.getIncarnation()), active.clone().clearRevision(),
                 active.clone().clearPhysicalTableUuid(), active.clone().clearCommitFingerprint(),
                 active.clone().clearSourceHeadRevisions(), active.clone().setSourceHeadRevisions(0, 0),
-                active.clone().clearMetadataLocationSha256())) {
-            var broken = directory.toBuilder().setDeclarations(0, message.toBuilder().setActive(invalid)).build();
+                active.clone().clearMetadataLocationSha256(),active.clone().clearDefinitionCutRevision(),
+                active.clone().setRefreshKind("UNKNOWN"))) {
+            var broken = directory.toBuilder().setDeclarations(0, message.toBuilder().setActive(invalid)
+                    .setSchedule(message.getSchedule().toBuilder().setLastSuccess(published.getPublishedAt()))).build();
             assertThrows(IllegalArgumentException.class,
                     () -> MaterializationAuthorityClient.declarations(broken, NOW, List.of()));
         }
@@ -112,6 +116,9 @@ final class MaterializationAuthorityClientTest {
                 directory.toBuilder().setDeclarations(0, message.toBuilder().clearSuspended()),
                 directory.toBuilder().setDeclarations(0, message.toBuilder().clearDynamicTable()),
                 directory.toBuilder().setDeclarations(0, message.toBuilder().setCatalogRevision(0)),
+                directory.toBuilder().setDeclarations(0, message.toBuilder().clearSchedule()),
+                directory.toBuilder().setDeclarations(0, message.toBuilder().setSchedule(message.getSchedule().toBuilder().setObjectEpoch(2))),
+
                 directory.toBuilder().setDeclarations(0, message.toBuilder().clearSources()),
                 directory.toBuilder().setDeclarations(0, message.toBuilder()
                         .setUpdatedAt(MetaWireCodec.encodeInstant(NOW.plusSeconds(1)))))) {
@@ -126,7 +133,9 @@ final class MaterializationAuthorityClientTest {
         var message = declaration(head()).toBuilder().setDynamicTable(false)
                 .setCreatedAt(MetaWireCodec.encodeInstant(NOW.minusSeconds(3)))
                 .setActive(generation().setGenerationId(id(3, 4))
-                        .setRevision(4).setPublishedAt(at)).build();
+                        .setRevision(4).setPublishedAt(at))
+                .setSchedule(org.pangrova.protocol.meta.v1.MaterializationScheduleStatus.newBuilder()
+                        .setObjectEpoch(1).setScheduleVersion(1).setPhase("SUSPENDED").setLastSuccess(at)).build();
         var directory = MaterializationDirectory.newBuilder().setPublicationRevision(5)
                 .addDeclarations(message).build();
         var visible = MaterializationAuthorityClient.declarations(directory, NOW, List.of());
@@ -155,7 +164,9 @@ final class MaterializationAuthorityClientTest {
         var message = declaration(head()).toBuilder().setDynamicTable(false)
                 .setCreatedAt(MetaWireCodec.encodeInstant(NOW.minusSeconds(3)))
                 .setActive(generation().setGenerationId(id(Long.MIN_VALUE, 1))
-                        .setRevision(4).setPublishedAt(at)).build();
+                        .setRevision(4).setPublishedAt(at))
+                .setSchedule(org.pangrova.protocol.meta.v1.MaterializationScheduleStatus.newBuilder()
+                        .setObjectEpoch(1).setScheduleVersion(1).setPhase("SUSPENDED").setLastSuccess(at)).build();
         var directory = MaterializationDirectory.newBuilder().setPublicationRevision(5)
                 .addDeclarations(message).build();
         var declarations = MaterializationAuthorityClient.declarations(directory, NOW, List.of());
@@ -176,6 +187,14 @@ final class MaterializationAuthorityClientTest {
         assertEquals(List.of(new UUID(Long.MIN_VALUE, 1), new UUID(1, 3), new UUID(1, 2)),
                 rows.stream().map(MaterializationAuthorityClient.Refresh::attemptId).toList());
         assertEquals("BUILDING", rows.get(2).state());
+        var incremental=prior.toBuilder().setRefreshKind("INCREMENTAL_APPEND_ONLY").build();
+        assertEquals("INCREMENTAL_APPEND_ONLY",MaterializationAuthorityClient.refreshHistory(
+                directory.toBuilder().setHistory(page.toBuilder().setRefreshes(1,incremental)).build(),
+                scope,selected,declarations,NOW).get(1).refreshKind());
+        assertThrows(IllegalArgumentException.class,()->MaterializationAuthorityClient.refreshHistory(
+                directory.toBuilder().setHistory(page.toBuilder().setRefreshes(0,current.toBuilder()
+                        .setRefreshKind("INCREMENTAL_APPEND_ONLY"))).build(),scope,selected,declarations,NOW));
+
         assertEquals(declarations.get(0), rows.get(0).declaration());
         assertThrows(UnsupportedOperationException.class, rows::clear);
 
@@ -201,7 +220,8 @@ final class MaterializationAuthorityClientTest {
     }
 
     private static MaterializationGeneration.Builder generation() {
-        return MaterializationGeneration.newBuilder().setPhysicalTableUuid(id(91, 3))
+        return MaterializationGeneration.newBuilder().setRefreshKind("FULL").setDefinitionCutRevision(1)
+                .setPhysicalTableUuid(id(91, 3))
                 .setCommitFingerprint(ByteString.copyFrom(java.util.HexFormat.of().parseHex("33".repeat(32))))
                 .setMetadataLocationSha256(ByteString.copyFrom(java.util.HexFormat.of().parseHex("45".repeat(32))))
                 .addSourceHeadRevisions(7);
@@ -212,6 +232,8 @@ final class MaterializationAuthorityClientTest {
                 .setCatalog(published.getCatalog()).setCatalogIncarnation(published.getCatalogIncarnation())
                 .setCatalogRevision(2).setSchema(published.getSchema()).setName(published.getName())
                 .setIncarnation(id(7, 9)).setEpoch(1).setDynamicTable(true).setSuspended(true)
+                .setSchedule(org.pangrova.protocol.meta.v1.MaterializationScheduleStatus.newBuilder()
+                        .setObjectEpoch(1).setScheduleVersion(1).setPhase("SUSPENDED"))
                 .setCreatedAt(published.getPublishedAt()).setUpdatedAt(published.getPublishedAt())
                 .setCanonicalDefinitionRef(published.getCanonicalPublicationRef())
                 .addAllSources(published.getSourcesList()).build();

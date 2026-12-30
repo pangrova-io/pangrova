@@ -357,16 +357,28 @@ fn directory(
                         if !matches!(selected.source(physical)?,Some(SourceCell::ManagedIcebergTable(native)) if capture.matches_table(&native)) {
                             return Err(err("generation has no native table"));
                         }
+                        let attempt=meta_protocol::source::materialization::Attempt::selected_origin(
+                            &capture.refresh,capture.accepted_at,Some(capture.published_at),capture.history_origin);
+                        if selected.table_cell::<Cell>(attempt.key(generation).map_err(err)?)?
+                            !=Some((cut,Cell::Attempt(Box::new(attempt.clone())))){
+                            return Err(err("generation missing its original accepted refresh attempt"));
+                        }
                         Some(PublishedCommit {
                             table_uuid: capture.table_uuid,
                             fingerprint: capture.commit_fingerprint,
                             metadata_location_sha256: capture.metadata_location_sha256,
                             source_heads: capture.refresh.source_heads,
+                            refresh_kind:attempt.fact.kind,
+                            definition_cut_revision:attempt.fact.definition_revision,
                         })
                     } else {
                         None
                     };
-                    declarations.push(PublishedDeclaration { definition: *row, commit });
+                    let Some(schedule)=crate::source::apply::materialization::schedule(selected,&row)
+                        .map_err(|_|err("selected schedule differs from declaration"))? else{
+                        return Err(err("original materialization schedule missing"));
+                    };
+                    declarations.push(PublishedDeclaration { definition: *row, commit, schedule });
                 }
                 continue;
             }
