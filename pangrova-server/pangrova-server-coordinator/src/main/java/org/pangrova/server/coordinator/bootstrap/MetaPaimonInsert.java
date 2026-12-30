@@ -295,7 +295,17 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
                 boolean exclusive = sdk.call(format -> format.requiresSingleIssuedWriter(seed));
                 return new OriginalSdkWritePlan(owner, tenant, com.google.protobuf.ByteString.copyFrom(output),
                         task -> lease.winners.issue(task, requireCurrent().allocation(task)), exclusive, 0,
-                        org.pangrova.protocol.catalog.PaimonAppendWinner.MAX_ELECTED);
+                        org.pangrova.protocol.catalog.PaimonAppendWinner.MAX_ELECTED, exclusive ? null : (plan, workers) -> {
+                            requireCurrent();
+                            try {
+                                var handle=org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(output).getConnector().getOutputHandle();
+                                var pieces=org.pangrova.protocol.substrait.PaimonLiteralSlices.split(plan,handle.getWriteColumnNamesList(),workers);
+                                lease.winners.bindOriginal(plan,pieces);
+                                return pieces;
+                            } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                                throw new IllegalArgumentException("Invalid original Paimon append output", malformed);
+                            }
+                        });
             }
         }
 

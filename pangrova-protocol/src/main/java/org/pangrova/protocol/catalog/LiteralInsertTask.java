@@ -22,7 +22,11 @@ final class LiteralInsertTask {
 
     /** The detached prefix binds the literal plan and the exact connector-owned output envelope. */
     static ByteString prefix(TaskRequest task, String provider, ByteString purpose) {
-        var expected = envelope(task, provider);
+        return prefix(task,provider,purpose,false);
+    }
+
+    static ByteString prefix(TaskRequest task,String provider,ByteString purpose,boolean paimonPartitions) {
+        var expected = envelope(task, provider,paimonPartitions);
         var handle = task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getOutputHandle();
         var plan = task.getSubstraitPlan();
         if (!task.equals(expected) || InsertLiteralRows.decode(plan, handle.getWriteColumnNamesList()).isEmpty()) {
@@ -34,6 +38,10 @@ final class LiteralInsertTask {
 
     /** Canonical output only. Each purpose also verifies the input and the exact physical plan. */
     static TaskRequest envelope(TaskRequest task, String provider) {
+        return envelope(task,provider,false);
+    }
+
+    private static TaskRequest envelope(TaskRequest task,String provider,boolean paimonPartitions) {
         var attempt = task.getAttempt();
         var plan = task.getSubstraitPlan();
         var security = task.getSecurity();
@@ -42,7 +50,7 @@ final class LiteralInsertTask {
         var output = write.getOutputBinding().getConnector();
         var handle = output.getOutputHandle();
         var catalog = output.getCatalog();
-        if (!attempt.hasWorkerExecutionIdentity() || attempt.getStageId() != 0 || attempt.getPartitionId() != 0
+        if (!attempt.hasWorkerExecutionIdentity() || attempt.getStageId() != 0 || (paimonPartitions ? !"paimon".equals(provider) || attempt.getPartitionId()<0 || attempt.getPartitionId()>=PaimonAppendWinner.MAX_ELECTED : attempt.getPartitionId()!=0)
                 || plan.isEmpty() || plan.size() > MAX_PLAN_BYTES || !policy.matches("[a-f0-9]{64}")
                 || !task.getResourceGrant().getGrantId().equals(attempt.getTaskId() + ":grant")
                 || !provider.equals(catalog.getConnectorProvider()) || catalog.getCatalogRevision() <= 0

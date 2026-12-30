@@ -137,7 +137,7 @@ final class LeafStageDispatcher {
             List<Long> partitionWork,
             Optional<java.util.function.Predicate<WorkerInfo>> writePlacement,
             boolean hasArtifacts,
-            int taskCount) {}
+            int taskCount,List<TaskRequestFactory.FrozenStagePlan> literalPlans) {}
 
     java.util.function.Supplier<List<DAGDispatchEngine.PartitionDispatch>> prepareLeafDispatch(
             LeafDispatch input, DurablePartitionRequest.StageRequestPlan durablePlan, boolean allowCapacityDeferral) {
@@ -383,7 +383,18 @@ final class LeafStageDispatcher {
         boolean hasArtifactBindings = input.boundPlan().operatorBindings().stream()
                 .anyMatch(binding -> binding.getArtifactsCount() > 0);
         var artifactGroups = hasArtifactBindings ? groupSourceObjects(splits) : List.<SourceObjectSplits>of();
-        int taskCount = taskCount(input, shuffleConfig, leafStage, hasArtifactBindings, artifactGroups.size());
+        int ordinaryCount = taskCount(input, shuffleConfig, leafStage, hasArtifactBindings, artifactGroups.size());
+        List<TaskRequestFactory.FrozenStagePlan> literalPlans=List.of();
+        if(ordinaryCount==1 && plan.stageId()==0 && shuffleConfig==null && splits.isEmpty() && input.writeConfig()!=null
+                && !hasArtifactBindings && input.boundPlan().operatorBindings().isEmpty() && !input.distributedRetrieval()
+                && input.synchronousInsert().isEmpty() && input.indexReadWorker().isEmpty()
+                && input.dag().findDownstreamEdge(plan.stageId())==null
+                && input.execution() instanceof StageExecutionContext.Live live && live.sdkWrite().isPresent()) {
+            literalPlans=live.sdkWrite().orElseThrow().closedLiteralPartitions(
+                    com.google.protobuf.ByteString.copyFrom(input.boundPlan().planBytes()),input.workerSelector().activeWorkerCount())
+                    .stream().map(wire -> new TaskRequestFactory.FrozenStagePlan(wire.toByteArray())).toList();
+        }
+        int taskCount = literalPlans.isEmpty() ? ordinaryCount : literalPlans.size();
         if (input.writeConfig() != null && input.execution() instanceof StageExecutionContext.Live live) {
             live.sdkWrite().ifPresent(sdk -> sdk.requireWriterCohort(taskCount));
         }
@@ -413,7 +424,7 @@ final class LeafStageDispatcher {
                 ExchangeSourceBuilder.prepare(plan, input.dag(), input.dispatched()),
                 input.workerSelector().bindStagePlacement(input.session().tenantId()),
                 shuffleConfig, partitionedSplits, partitionFilePaths, work, originalOssReplacement(input),
-                hasArtifactBindings, taskCount);
+                hasArtifactBindings, taskCount,literalPlans);
     }
 
     private static void requireOriginalIndexPlacement(LeafDispatch input, int taskCount,
@@ -797,10 +808,10 @@ final class LeafStageDispatcher {
             });
             var request = stampMaterialization(input.execution(), TaskRequestFactory.buildDmlWriteRequest(
                     new TaskRequestFactory.DmlWriteTask(
-                            input.session(), prepared.stagePlan(),
+                            input.session(), prepared.literalPlans().isEmpty()?prepared.stagePlan():prepared.literalPlans().get(partition),
                             dmlResourceGrant(input, limit), sources, taskBindings,
                             taskSplits, input.writeConfig(),
-                            taskTimeoutSeconds, attempt)));
+                            taskTimeoutSeconds, attempt), prepared.literalPlans().isEmpty()?0:partition));
             input.synchronousInsert().ifPresent(proof -> proof.requireTask(request.taskRequest()));
             return request;
         }

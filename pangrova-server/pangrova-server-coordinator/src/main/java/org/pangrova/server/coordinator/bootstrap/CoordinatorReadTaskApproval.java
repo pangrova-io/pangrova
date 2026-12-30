@@ -85,8 +85,26 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         return tasks.issuanceFact(request, worker, selected.allocation(task));
     }
 
+    org.pangrova.protocol.catalog.PaimonInsertRoster.Issued paimonMember(SubmitTaskRequest request, TaskStateEvent event) {
+        var task = request.taskRequest();
+        var pending = writes.peekWriteState(event.queryId());
+        var admitted = MetaPaimonInsert.accepted(writes, event.queryId(), pending).allocation(task);
+        if (admitted.allocation().requiresExclusiveWriter()
+                || !admitted.allocation().allocationSha256().equals(event.issuance().physicalWrite().allocationSha256())) {
+            throw new SecurityException("Exclusive or changed Paimon SDK allocation in ordinary cohort");
+        }
+        return org.pangrova.protocol.catalog.PaimonInsertRoster.Issued.of(
+                org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(task), admitted.allocation().allocationSha256(),
+                Sha256Digests.sha256Hex(pending.writeOutputBinding()));
+    }
+
     void reserve(CoordinatorMetaRuntime runtime, SubmitTaskRequest request, TaskAdmissionSealRequest seal,
             WorkerInfo worker, TaskStateEvent event) {
+        reserve(runtime, request, seal, worker, event, null, 0);
+    }
+
+    void reserve(CoordinatorMetaRuntime runtime, SubmitTaskRequest request, TaskAdmissionSealRequest seal,
+            WorkerInfo worker, TaskStateEvent event, CoordinatorReadTaskWindows.PaimonGroup group, int ordinal) {
         var limit = Instant.ofEpochMilli(Math.min(seal.getDeadlineEpochMs(), Instant.now().plusSeconds(5)
                 .toEpochMilli()));
         var workflow = MetaCallDeadline.start(limit, Duration.ofSeconds(5));
@@ -105,11 +123,15 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         var expires = approvalExpiry(original, current, limit);
         workflow.limit(expires);
         var recovery = runtime.executionOwner(CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS).taskWindows();
-        recovery.requireUnopened(original.executionId(), source.id(), 1, expires);
+        if (group == null || ordinal == 0) recovery.requireUnopened(original.executionId(),
+                group == null ? source.id() : org.pangrova.protocol.catalog.PaimonInsertRoster.WINDOW, 1, expires);
         runtime.requireConfirmedReady(workflow);
         try {
-            var approval = signed(runtime, request.taskRequest(), seal, worker, chosen.selection(),
-                    commitment, expires);
+            if (group != null && (source != ReadTaskWindow.Source.paimonInsert()
+                    || !group.roster.member(ordinal).equals(paimonMember(request,event)))) throw new SecurityException("Changed Paimon writer");
+            var approval = signed(runtime, request.taskRequest(), seal, worker, group == null ? chosen.selection()
+                    : chosen.selection().concat(group.roster.extension(ordinal)),
+                    commitment, expires, group != null);
             runtime.requireConfirmedReady(workflow);
             if (!Instant.now().isBefore(expires) || !chosen.same(select(state, request, seal, worker, embedding))) {
                 throw new IllegalStateException("Original task admission expired during selection");
@@ -123,7 +145,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                 }
             });
             windows.reserve(runtime, recovery, source, seal, request.taskRequest().getSecurity().getTenantId(),
-                    expiry, permit);
+                    expiry, permit, group, ordinal);
         } catch (IOException | GeneralSecurityException failure) {
             throw new IllegalStateException("Cannot prepare original Coordinator task approval", failure);
         }
@@ -131,6 +153,12 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
 
     private static ByteString signed(CoordinatorMetaRuntime runtime, TaskRequest task, TaskAdmissionSealRequest seal,
             WorkerInfo worker, ByteString selection, String commitment, Instant expires)
+            throws IOException, GeneralSecurityException {
+        return signed(runtime,task,seal,worker,selection,commitment,expires,false);
+    }
+
+    private static ByteString signed(CoordinatorMetaRuntime runtime, TaskRequest task, TaskAdmissionSealRequest seal,
+            WorkerInfo worker, ByteString selection, String commitment, Instant expires, boolean paimonCohort)
             throws IOException, GeneralSecurityException {
         var enrollment = runtime.readCoordinatorEnrollment(expires);
         var settings = runtime.settings();
@@ -144,7 +172,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
             return ReadTaskApproval.sign(selection, runtime.rootRoute(), seal,
                     new SourceIssuerIntentCodec.Owner(subject.getTenantId(), subject.getPrincipal()),
                     commitment, worker.workerId(), enrollment.getEnrollmentRevision(),
-                    expires, leaf, PemMutualTls.privateKey(settings.privateKey()));
+                    expires, leaf, PemMutualTls.privateKey(settings.privateKey()), paimonCohort);
         }
     }
 

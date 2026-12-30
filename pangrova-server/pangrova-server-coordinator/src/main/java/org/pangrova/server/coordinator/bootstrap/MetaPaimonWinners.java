@@ -24,9 +24,24 @@ final class MetaPaimonWinners {
     private final Map<Partition, String> byPartition = new HashMap<>();
     private boolean frozen;
 
+    private com.google.protobuf.ByteString originalPlan;
+    private List<com.google.protobuf.ByteString> originalPieces = List.of();
+
+    synchronized void bindOriginal(com.google.protobuf.ByteString original,List<com.google.protobuf.ByteString> pieces) {
+        if (!issued.isEmpty() || frozen) throw denied();
+        var digest = org.pangrova.protocol.checksum.ProtocolChecksums.sha256(original).getDigest();
+        var list=pieces.stream().map(p -> org.pangrova.protocol.checksum.ProtocolChecksums.sha256(p).getDigest()).toList();
+        if (originalPlan!=null && (!originalPlan.equals(digest)||!originalPieces.equals(list)))throw denied();
+        originalPlan=digest;
+        originalPieces=list;
+    }
+
     /** Called only by the live pre-transport plan. Later receipt validation never creates an issued slot. */
     synchronized OriginalSdkWriteAdmission.PaimonAppend issue(TaskRequest task, OriginalSdkWriteAdmission.PaimonAppend selected) {
         var attempt = task.getAttempt();
+        if(!originalPieces.isEmpty() && (selected.allocation().requiresExclusiveWriter() || attempt.getStageId()!=0
+                || attempt.getPartitionId()<0 || attempt.getPartitionId()>=originalPieces.size()
+                || !task.getSubstraitPlanChecksum().getDigest().equals(originalPieces.get(attempt.getPartitionId()))))throw denied();
         var key = new Partition(attempt.getStageId(), attempt.getPartitionId());
         var slot = new Issuance(key, attempt.getTaskId());
         var hash = selected.allocation().allocationSha256();
@@ -69,7 +84,7 @@ final class MetaPaimonWinners {
     synchronized List<OriginalSdkWriteIssuance> requireJournal(WriteCommitEntry entry,
             PaimonStagedObject.Plan plan, String seed) {
         var fragments = entry.fragments();
-        if (fragments.isEmpty() || fragments.size() != byTask.size() || !planned.equals(byPartition.keySet())) throw denied();
+        if (!originalPieces.isEmpty() && originalPieces.size()!=planned.size() || fragments.isEmpty() || fragments.size() != byTask.size() || !planned.equals(byPartition.keySet())) throw denied();
         var handle = OriginalSdkWriteIssuance.originalOutputHandleSha256(entry.writeOutputBinding());
         var tasks = new HashSet<String>();
         var result = new ArrayList<OriginalSdkWriteIssuance>(fragments.size());

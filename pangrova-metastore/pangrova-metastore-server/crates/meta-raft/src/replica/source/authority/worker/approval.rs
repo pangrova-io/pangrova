@@ -380,6 +380,8 @@ impl SignedReadTaskApproval {
             b"pangrova.paimon-read-roster.v2\0".to_vec()
         } else if paimon_read.is_some() {
             b"pangrova.paimon-read-task.v1\0".to_vec()
+        } else if paimon.as_ref().is_some_and(|t|t.cohort.is_some()) {
+            b"pangrova.paimon-write-cohort.v2\0".to_vec()
         } else if paimon.is_some() {
             b"pangrova.paimon-write-task.v2\0".to_vec()
         } else if materialization_reader.is_some() {
@@ -528,6 +530,12 @@ fn paimon_selection(
         schema_sha256: digest(input)?,
         output_sha256: digest(input)?,
         authorization_sha256: digest(input)?,
+        cohort: if input.first() == Some(&0xff) {
+            *input = input.strip_prefix(b"\xffPWC")?;
+            let [count,ordinal] = input.split_off(..2)?.try_into().ok()?;
+            if !(2..=16).contains(&count) || ordinal >= count { return None; }
+            Some(meta_protocol::source::paimon::PaimonWriterCohort { count,ordinal,roster:digest(input)?,participants:digest(input)?,allocation:digest(input)? })
+        } else {None},
     };
     target.reference_revision.sequence().ok()??;
     (target.uuid != [0; 16] && target.schema_id <= 1).then_some(target)

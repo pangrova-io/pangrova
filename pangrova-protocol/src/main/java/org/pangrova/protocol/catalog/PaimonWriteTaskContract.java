@@ -25,7 +25,7 @@ public final class PaimonWriteTaskContract {
 
     /** Select only the exact source-free Paimon output and plan. */
     public static ByteString prefix(TaskRequest task) {
-        return LiteralInsertTask.prefix(task, "paimon", SubmitTaskRequest.PAIMON_WRITE_PREFIX);
+        return LiteralInsertTask.prefix(task, "paimon", SubmitTaskRequest.PAIMON_WRITE_PREFIX, true);
     }
 
     /** Identify the provider before allowing an unapproved task to use another admission path. */
@@ -52,12 +52,14 @@ public final class PaimonWriteTaskContract {
 
     /** The selection is evidence only. Execution additionally requires the live Meta proof and SDK role. */
     public record Target(UUID uuid, String schema, String table, long schemaId, String declarationSha256,
-            String schemaSha256, UUID reference, long parentSnapshot) {
+            String schemaSha256, UUID reference, long parentSnapshot, ByteString cohortAllocation) {
         /** Compare the decoded private allocation to the original task and signed parent declaration. */
         public void requireOriginal(TaskRequest task, OriginalSdkWriteAdmission.PaimonAppend admission) {
             var selection = admission.selection();
             var root = selection.root();
             var catalog = task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog();
+            if (cohortAllocation != null && (admission.allocation().requiresExclusiveWriter()
+                    || !cohortAllocation.equals(ByteString.copyFrom(HexFormat.of().parseHex(admission.allocation().allocationSha256()))))) throw denied();
             if (selection.snapshot() != parentSnapshot || selection.parent().isEmpty() != (parentSnapshot == 0)
                     || !uuid.equals(root.tableUuid()) || !schema.equals(root.schema()) || !table.equals(root.table())
                     || !root.tenant().equals(task.getSecurity().getTenantId())
@@ -94,6 +96,18 @@ public final class PaimonWriteTaskContract {
         digest(bytes); // Meta verifies the original write authorization against its own record.
         var write = task.getExecutionOptions().getWrite();
         var deployment = write.getOutputBinding().getConnector().getCatalog();
+        ByteString cohortAllocation = null;
+        if (bytes.hasRemaining() && bytes.get(bytes.position()) == (byte)0xff) {
+            if (bytes.remaining() < PaimonInsertRoster.EXTENT) throw denied();
+            for (byte b : PaimonInsertRoster.TAG.toByteArray()) if (bytes.get() != b) throw denied();
+            int count = Byte.toUnsignedInt(bytes.get()), ordinal = Byte.toUnsignedInt(bytes.get());
+            if (count < 2 || count > PaimonAppendWinner.MAX_ELECTED || ordinal >= count
+                    || ordinal != task.getAttempt().getPartitionId()) throw denied();
+            digest(bytes); // The Meta proof independently rebuilds the entire accepted manifest.
+            digest(bytes); // Exact participant commitment of that same open root.
+            cohortAllocation = digest(bytes);
+        }
+        if (cohortAllocation == null && task.getAttempt().getPartitionId() != 0) throw denied();
         if (authorization <= 0 || parentSnapshot<0 || parentSnapshot==Long.MAX_VALUE || uuid.equals(new UUID(0, 0)) || schemaId < 0 || schemaId > 1
                 || revision != deployment.getCatalogRevision() || !catalog.equals(deployment.getCatalogName())
                 || !incarnation.equals(deployment.getCatalogIncarnationId())
@@ -103,7 +117,7 @@ public final class PaimonWriteTaskContract {
                 || !text(bytes).equals(task.getSecurity().getPrincipal())) throw denied();
         digest(bytes); // The accepted SQL request belongs to the signed subject.
         if (!bytes.hasRemaining()) throw denied();
-        return new Target(uuid, schema, table, schemaId, declaration, schemaDigest, reference, parentSnapshot);
+        return new Target(uuid, schema, table, schemaId, declaration, schemaDigest, reference, parentSnapshot, cohortAllocation);
     }
 
     private static long number(ByteBuffer bytes) {

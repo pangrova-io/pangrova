@@ -90,6 +90,53 @@ public final class TaskWindowRecovery {
                 verifiedSha256, expiry, this::operation);
     }
 
+    /** All members share one exact source object and the same single Open operation. */
+    public ReadTaskWindow paimonMember(org.pangrova.protocol.catalog.PaimonInsertRoster roster, int ordinal,
+            org.pangrova.common.file.ExactObjectRevision revision, String digest, Instant expiry) {
+        var member = roster.member(ordinal);
+        return new ReadTaskWindow(ReadTaskWindow.Source.paimonInsert(), route, owner, member.seal(), roster.manifest(),
+                revision, digest, expiry, this::operation, roster, ordinal);
+    }
+
+    /** Applied-state barrier: no sibling may enter its transport while any original slot is absent or changed. */
+    public void requirePaimonReserved(org.pangrova.protocol.catalog.PaimonInsertRoster roster, Instant deadline) {
+        var first = roster.member(0).seal().getAttempt();
+        var request = ReadTaskWindowRequest.newBuilder().setRoute(route).setExecutionId(first.getQueryOrJobId())
+                .setWindowId(org.pangrova.protocol.catalog.PaimonInsertRoster.WINDOW).setWindowAttemptNumber(1)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
+        var work = MetaCallDeadline.start(deadline, CAP);
+        var reply = MetaClient.unary(channel, READ, request, MAX_REQUEST, work);
+        require(reply.hasObservation(), "Missing complete Paimon writer window");
+        var view = reply.getObservation();
+        authority.requireApplied(view.getApplied());
+        var observed = ExecutionOwnerClient.requireObserved(view.getObservedAt(), request.getAbsoluteDeadline());
+        var fence = view.getOwnerFence();
+        int n = roster.count();
+        require(view.getRoute().equals(route) && view.getWindowId().equals(request.getWindowId())
+                && view.getWindowAttemptNumber() == 1 && view.getExecutionId().equals(first.getQueryOrJobId())
+                && fence.getExecutionId().equals(first.getQueryOrJobId())
+                && fence.getOwnerId().equals(first.getExecutionOwner().getOwnerId())
+                && fence.getOwnerIncarnation().equals(first.getExecutionOwner().getOwnerIncarnation())
+                && fence.getFencingToken() == first.getExecutionOwner().getFencingToken()
+                && view.getPlanRosterSha256().equals(roster.digest()) && view.getParticipantSetSha256().equals(roster.participants())
+                && view.getExpectedSlots() == n && view.getSlotCount() == n && view.getSlotsReserved() == n
+                && view.getReservedCredits() == n && view.getCreditsUsed() == n && !view.getReleased()
+                && view.getSlotsCount() == n && observed.isBefore(MetaWireCodec.decodeInstant(view.getExpiresAt())),
+                "Incomplete or foreign Paimon writer window");
+        var seen = new java.util.HashSet<Integer>();
+        for (var slot : view.getSlotsList()) {
+            int i = slot.getSlotIndex();
+            require(slot.hasSlotIndex() && i >= 0 && i < n && seen.add(i), "Invalid Paimon writer slot");
+            var attempt = roster.member(i).seal().getAttempt();
+            require(slot.getTaskId().equals(attempt.getTaskId()) && slot.getAttemptNumber() == 1
+                    && slot.getAttemptId().equals(WorkerRegistryIntentCodec.sha256(attempt.toByteString()).substring(0,16))
+                    && slot.getSink() == org.pangrova.protocol.meta.v1.TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES
+                    && slot.getState() == org.pangrova.protocol.meta.v1.TaskWindowAttemptState.TASK_WINDOW_ATTEMPT_STATE_RESERVED
+                    && !slot.getCreditReleased(), "Paimon writer is no longer its original reservation");
+        }
+        work.requireLive();
+    }
+
     /** Bind one exact admitted stage and the original producer time to the table group before dispatch. */
     public ReadTaskWindow compaction(CompactionWindow group, TaskRequest task, long scheduledAt,
             ExactObjectRevision revision, String verifiedSha256) {

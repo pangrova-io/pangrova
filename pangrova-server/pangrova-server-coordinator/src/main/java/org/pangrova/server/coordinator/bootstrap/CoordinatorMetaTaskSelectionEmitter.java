@@ -51,6 +51,29 @@ final class CoordinatorMetaTaskSelectionEmitter implements MetaTaskSelectionEmit
         approvalIssuer.reserve(selection.runtime(), request, selection.seal(), worker, event);
     }
 
+    /** All allocations are reconstructed from the actual bound dispatches before the first external effect. */
+    void reservePaimon(java.util.List<TaskStateEvent> cohort, java.util.function.Function<String,WorkerInfo> workers) {
+        var members = new java.util.ArrayList<org.pangrova.protocol.catalog.PaimonInsertRoster.Issued>();
+        var requests = new java.util.ArrayList<SubmitTaskRequest>();
+        var targets = new java.util.ArrayList<WorkerInfo>();
+        for (var event : cohort) {
+            var worker = workers.apply(event.workerId());
+            var request = approvalIssuer.tasks().getTaskRequest(event.taskId());
+            if (worker == null || request == null || !CoordinatorReadTaskApproval.paimonInsert(request.taskRequest())
+                    || !usesWindow(request) || !event.equals(approvalIssuer.issuance(request, worker))) {
+                throw new IllegalStateException("Lost original Paimon dispatch");
+            }
+            members.add(approvalIssuer.paimonMember(request, event));
+            requests.add(request); targets.add(worker);
+        }
+        var group = new CoordinatorReadTaskWindows.PaimonGroup(new org.pangrova.protocol.catalog.PaimonInsertRoster(members));
+        for (int i = 0; i < cohort.size(); i++) {
+            var selected = select(requests.get(i), targets.get(i));
+            approvalIssuer.reserve(selected.runtime(), requests.get(i), selected.seal(), targets.get(i), cohort.get(i), group, i);
+        }
+        group.verify();
+    }
+
     void requireDispatched(TaskStateEvent event) {
         approvalIssuer.windows().requireDispatched(event);
     }

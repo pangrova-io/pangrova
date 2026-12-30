@@ -706,3 +706,6 @@ fn only_an_authenticated_managed_scan_can_use_a_frozen_session() {
         assert!(!foreground_origin(scheduled, managed));
     }
 }
+
+#[path = "tests/paimon_writer_cohort.rs"]
+mod paimon_writer_cohort;

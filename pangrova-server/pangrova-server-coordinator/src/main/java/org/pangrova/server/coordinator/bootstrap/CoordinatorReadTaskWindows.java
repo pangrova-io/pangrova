@@ -28,6 +28,22 @@ final class CoordinatorReadTaskWindows {
     private static final Duration DRAIN_BUDGET = Duration.ofSeconds(5);
     private record Key(String execution, String task) { }
 
+    /** A common durable opening. This local barrier cannot itself authorize any Worker or a retry. */
+    static final class PaimonGroup {
+        final org.pangrova.protocol.catalog.PaimonInsertRoster roster;
+        private org.pangrova.filesystem.api.object.ReservedObjectTransfer.Verified object;
+        private TaskWindowRecovery authority;
+        private Instant expiry;
+        private int confirmed;
+        private volatile boolean ready;
+        PaimonGroup(org.pangrova.protocol.catalog.PaimonInsertRoster roster) { this.roster = roster; }
+        void verify() {
+            if (confirmed != roster.count() || object == null || authority == null) throw new IllegalStateException("Incomplete Paimon writer cohort");
+            authority.requirePaimonReserved(roster, MetaCallDeadline.absoluteAfter(Duration.ofSeconds(5)));
+            ready = true;
+        }
+    }
+    private final Map<String,PaimonGroup> paimon = new HashMap<>();
     private final Map<Key, Pending> outstanding = new HashMap<>();
     // Local exclusion only; the durable original custody and Meta receipt still own every transition.
     // Retain an uncertain preparation until the original execution retires, never start another PUT.
@@ -48,6 +64,11 @@ final class CoordinatorReadTaskWindows {
     void reserve(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, ReadTaskWindow.Source source,
             TaskAdmissionSealRequest seal,
             String tenant, Instant expiry, Permit permit) throws IOException {
+        reserve(runtime, windows, source, seal, tenant, expiry, permit, null, 0);
+    }
+
+    void reserve(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, ReadTaskWindow.Source source,
+            TaskAdmissionSealRequest seal, String tenant, Instant expiry, Permit permit, PaimonGroup group, int ordinal) throws IOException {
         var workflow = permit.workflow();
         String execution = seal.getAttempt().getQueryOrJobId();
         var key = new Key(execution, seal.getAttempt().getTaskId());
@@ -55,25 +76,45 @@ final class CoordinatorReadTaskWindows {
         permit.requireCurrent().run();
         // Check exclusivity and bounded capacity before entering provider I/O.
         synchronized (outstanding) {
+            var prior = paimon.get(execution);
+            if (prior != null && prior != group || group != null && (remote || source != ReadTaskWindow.Source.paimonInsert()
+                    || ordinal != group.confirmed || !group.roster.member(ordinal).seal().equals(seal)
+                    || (ordinal == 0 ? prior != null || outstanding.keySet().stream().anyMatch(k -> k.execution().equals(execution))
+                        || preparing.keySet().stream().anyMatch(k -> k.execution().equals(execution)) : prior != group))) {
+                throw new IllegalStateException("Conflicting original Paimon window");
+            }
+            if (group != null && ordinal == 0) paimon.put(execution,group);
             if (outstanding.size() + preparing.size() >= CoordinatorMetaRuntime.MAX_EXECUTION_ANCHORS
                     || outstanding.containsKey(key) || preparing.containsKey(key)
                     || outstanding.entrySet().stream().anyMatch(entry -> entry.getKey().execution().equals(execution)
-                            && (!remote || !entry.getValue().remote))
+                            && group == null && (!remote || !entry.getValue().remote))
                     || preparing.entrySet().stream().anyMatch(entry -> entry.getKey().execution().equals(execution)
-                            && (!remote || !entry.getValue()))) {
+                            && group == null && (!remote || !entry.getValue()))) {
                 throw new IllegalStateException("Duplicate or excessive outstanding read window");
             }
             preparing.put(key, remote);
         }
         var custody = TaskWindowCustody.begin(admission, seal.getAttempt().getExecutionOwner().getOwnerIncarnation(),
-                execution, remote ? source.id() : ByteString.EMPTY);
-        var roster = objects.put(custody, tenant, execution, TaskWindowObjects.Purpose.ROSTER, seal.toByteArray(),
-                workflow, () -> {
-                    runtime.requireConfirmedReady(workflow);
-                    permit.requireCurrent().run();
-                });
-        var window = windows.readOutput(source, seal, roster.revision(), roster.sha256(), expiry);
-        var pending = new Pending(runtime, windows, window, seal, tenant, custody, permit);
+                execution, group != null ? group.roster.member(ordinal).commitment(ordinal) : remote ? source.id() : ByteString.EMPTY);
+        org.pangrova.filesystem.api.object.ReservedObjectTransfer.Verified roster;
+        if (group == null || ordinal == 0) {
+            roster = objects.put(custody, tenant, execution, TaskWindowObjects.Purpose.ROSTER,
+                    group == null ? seal.toByteArray() : group.roster.manifest().toByteArray(), workflow, () -> {
+                        runtime.requireConfirmedReady(workflow);
+                        permit.requireCurrent().run();
+                    });
+            if (group != null) {
+                group.object = roster; group.authority = windows;
+                var upper = Instant.ofEpochMilli(group.roster.deadlineEpochMillis());
+                group.expiry = expiry.isBefore(upper) ? expiry : upper;
+            }
+        } else {
+            roster = java.util.Objects.requireNonNull(group.object);
+        }
+        var window = group == null ? windows.readOutput(source, seal, roster.revision(), roster.sha256(), expiry)
+                : windows.paimonMember(group.roster, ordinal, roster.revision(), roster.sha256(), group.expiry);
+        var pending = new Pending(runtime, windows, window, seal, tenant, custody, permit, group);
+        if (group != null && ordinal != 0) pending.opened = true; // The exact first member's Open was confirmed.
         synchronized (outstanding) {
             if (!Boolean.valueOf(remote).equals(preparing.get(key))
                     || outstanding.putIfAbsent(key, pending) != null) {
@@ -82,6 +123,7 @@ final class CoordinatorReadTaskWindows {
             preparing.remove(key);
         }
         pending.reserve();
+        if (group != null) group.confirmed++;
     }
 
     private Pending required(String execution, String task) {
@@ -125,6 +167,7 @@ final class CoordinatorReadTaskWindows {
                     && entry.getValue().released);
             // Retirement frees only a local exclusion, not a provider object or a Meta slot.
             preparing.keySet().removeIf(key -> key.execution().equals(execution));
+            paimon.remove(execution);
         }
     }
 
@@ -152,10 +195,12 @@ final class CoordinatorReadTaskWindows {
         private String terminalDigest;
         private org.pangrova.filesystem.api.object.ReservedObjectTransfer.Verified verifiedReport;
         private final boolean remote;
+        private final PaimonGroup group;
         private volatile boolean released;
 
         private Pending(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, ReadTaskWindow window,
-                TaskAdmissionSealRequest seal, String tenant, TaskWindowCustody custody, Permit permit) {
+                TaskAdmissionSealRequest seal, String tenant, TaskWindowCustody custody, Permit permit, PaimonGroup group) {
+            this.group=group;
             this.permit = permit;
             this.remote = permit.event().issuance().drainIdentity().remoteShuffle();
             this.workerId = permit.event().workerId();
@@ -197,7 +242,7 @@ final class CoordinatorReadTaskWindows {
 
         synchronized ByteString dispatch(CoordinatorMetaRuntime selected, TaskAdmissionSealRequest original,
                 WorkerInfo worker) throws IOException {
-            if (dispatched || permit == null || runtime != selected || !seal.equals(original)
+            if (dispatched || permit == null || group != null && !group.ready || runtime != selected || !seal.equals(original)
                     || remote && !org.pangrova.protocol.catalog.RemoteShuffleAdmission.targets(
                             permit.approval(), worker.copyTaskTlsPort())
                     || !workerId.equals(worker.workerId())

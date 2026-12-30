@@ -51,7 +51,11 @@ final class MetaQueryStateJournal extends MetaReadCheckpoints implements QuerySt
         var cohort = QueryStateJournal.requireTaskIssuanceCohort(events);
         boolean remote = cohort.stream().allMatch(item -> item.issuance().drainIdentity() != null
                 && item.issuance().drainIdentity().remoteShuffle());
-        if (cohort.size() != 1 && !remote) {
+        boolean paimon = cohort.size() > 1 && !remote && cohort.size() <= org.pangrova.protocol.catalog.PaimonAppendWinner.MAX_ELECTED
+                && cohort.stream().allMatch(i -> i.issuance().drainIdentity() != null
+                        && !i.issuance().drainIdentity().remoteShuffle() && i.issuance().physicalWrite() != null
+                        && "paimon".equals(i.issuance().physicalWrite().provider()));
+        if (cohort.size() != 1 && !remote && !paimon) {
             throw new IllegalArgumentException("SQL TaskWindow requires one original output or a Shuffle cohort");
         }
         var event = cohort.get(0);
@@ -65,7 +69,8 @@ final class MetaQueryStateJournal extends MetaReadCheckpoints implements QuerySt
                 if (!appendOriginalCohort(grant, cohort)) throw unbound();
                 return;
             }
-            reserve(cohort);
+            if (paimon) tasks.reservePaimon(cohort, workers);
+            else reserve(cohort);
         });
     }
 

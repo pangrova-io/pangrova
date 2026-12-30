@@ -44,6 +44,7 @@ pub struct PaimonReadTarget {
 /// Signed, statement-local identity of an unpublished first append. No catalog-head read may substitute for this.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaimonAppendTarget {
+    pub cohort: Option<PaimonWriterCohort>,
     pub parent_snapshot:u64,
     pub authorization_revision: u64,
     pub catalog: String,
@@ -58,6 +59,16 @@ pub struct PaimonAppendTarget {
     pub schema_sha256: Hash,
     pub output_sha256: Hash,
     pub authorization_sha256: Hash,
+}
+
+/// Signed extension of an original ordinary append; never a PK or sequence writer grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PaimonWriterCohort {
+    pub count: u8,
+    pub ordinal: u8,
+    pub roster: Hash,
+    pub participants: Hash,
+    pub allocation: Hash,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

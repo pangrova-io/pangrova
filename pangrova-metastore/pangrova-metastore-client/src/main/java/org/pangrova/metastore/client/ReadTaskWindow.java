@@ -248,6 +248,9 @@ public final class ReadTaskWindow {
     }
 
     private final Source source;
+    private final int ordinal;
+    private final ByteString individualWorker;
+    private final ByteString entry;
     private final TaskWindowMutationRequest identity;
     private final TaskWindowOwnerFence fence;
     private final TaskAdmissionSealRequest originalSeal;
@@ -261,6 +264,20 @@ public final class ReadTaskWindow {
             TaskAdmissionSealRequest input, ByteString originalRoster,
             ExactObjectRevision revision, String verifiedSha256, Instant expiry,
             Function<TaskWindowMutationRequest, TaskWindowRecovery.Operation> prepare) {
+        this(source, route, process, input, originalRoster, revision, verifiedSha256, expiry, prepare, null, 0);
+    }
+
+    ReadTaskWindow(Source source, ReadRoute route, CoordinatorProcessFence process,
+            TaskAdmissionSealRequest input, ByteString originalRoster,
+            ExactObjectRevision revision, String verifiedSha256, Instant expiry,
+            Function<TaskWindowMutationRequest, TaskWindowRecovery.Operation> prepare,
+            org.pangrova.protocol.catalog.PaimonInsertRoster cohort, int ordinal) {
+        this.ordinal = ordinal;
+        if (cohort != null) {
+            require(source == Source.PAIMON_INSERT && ordinal >= 0 && ordinal < cohort.count()
+                    && cohort.member(ordinal).seal().equals(input) && originalRoster.equals(cohort.manifest())
+                    && !expiry.isAfter(Instant.ofEpochMilli(cohort.deadlineEpochMillis())), "Foreign Paimon cohort slot");
+        }
         require(input.getSerializedSize() <= 64 * 1024, "Oversized task seal");
         var seal = MetaWireCodec.snapshot(input, TaskAdmissionSealRequest.parser());
         originalSeal = seal;
@@ -278,21 +295,24 @@ public final class ReadTaskWindow {
                 && owner.getOwnerIncarnation().equals(process.getIdentity().getIncarnation())
                 && !expiry.isAfter(Instant.ofEpochMilli(seal.getDeadlineEpochMs())),
                 "Foreign task window");
-        require(source.compaction || originalRoster.equals(seal.toByteString()), "Foreign task roster");
+        require(cohort != null || source.compaction || originalRoster.equals(seal.toByteString()), "Foreign task roster");
         var roster = sha256(originalRoster);
         require(revision.sizeBytes() == originalRoster.size()
                 && HexFormat.of().formatHex(roster.toByteArray()).equals(verifiedSha256),
                 "Roster object differs from the original task");
         var execution = original.getQueryOrJobId();
         identity = TaskWindowMutationRequest.newBuilder().setRoute(route).setOwner(process)
-                .setExecutionId(execution).setWindowId(source.id()).setWindowAttemptNumber(1).build();
+                .setExecutionId(execution).setWindowId(cohort == null ? source.id() : org.pangrova.protocol.catalog.PaimonInsertRoster.WINDOW).setWindowAttemptNumber(1).build();
         fence = TaskWindowOwnerFence.newBuilder().setExecutionId(execution).setOwnerId(owner.getOwnerId())
                 .setOwnerIncarnation(owner.getOwnerIncarnation()).setFencingToken(owner.getFencingToken()).build();
         attempt = sha256(original.toByteString());
         checksum = seal.getCanonicalRequestChecksum().getDigest();
+        individualWorker = sha256(original.getWorkerExecutionIdentity().toByteString());
+        entry = cohort == null ? attempt : cohort.member(ordinal).commitment(ordinal);
+        int count = cohort == null ? 1 : cohort.count();
         open = TaskWindowOpenAction.newBuilder().setOwnerFence(fence).setScopeFence(TaskWindowChecks.scopeOf(identity))
-                .setExpectedSlots(1).setSlotCount(1).setReservedCredits(1).setPlanRosterSha256(roster)
-                .setParticipantSetSha256(sha256(original.getWorkerExecutionIdentity().toByteString()))
+                .setExpectedSlots(count).setSlotCount(count).setReservedCredits(count).setPlanRosterSha256(roster)
+                .setParticipantSetSha256(cohort == null ? individualWorker : cohort.participants())
                 .setExpiresAt(MetaWireCodec.encodeInstant(expiry))
                 .setCanonicalRosterManifestRef(reference(new ObjectRef(revision, verifiedSha256))).build();
         this.prepare = prepare;
@@ -326,20 +346,20 @@ public final class ReadTaskWindow {
 
     /** Reserve exactly one credit for the original attempt and its sink contract. */
     public TaskWindowRecovery.Operation reserve(ByteString operation, Instant deadline) {
-        var reserve = TaskWindowReserveAction.newBuilder().setOwnerFence(fence).setSlotIndex(0).setTaskId(task)
+        var reserve = TaskWindowReserveAction.newBuilder().setOwnerFence(fence).setSlotIndex(ordinal).setTaskId(task)
                 .setSink(source.externalWrite() ? TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_EXTERNAL_WRITES
                         : TaskWindowSinkContract.TASK_WINDOW_SINK_CONTRACT_PURE_IDEMPOTENT)
-                .setRosterEntrySha256(attempt).setCreditCost(1).setAttemptId(attempt.substring(0, 16));
+                .setRosterEntrySha256(entry).setCreditCost(1).setAttemptId(attempt.substring(0, 16));
         return prepare.apply(request(operation, deadline).setReserve(reserve).build());
     }
 
     /** Bind the first dispatch to the selected Worker incarnation and request checksum. */
     public TaskWindowRecovery.Operation dispatch(ByteString operation, Instant deadline, String workerId,
             String host, int httpPort) {
-        var dispatch = TaskWindowDispatchAction.newBuilder().setOwnerFence(fence).setSlotIndex(0)
+        var dispatch = TaskWindowDispatchAction.newBuilder().setOwnerFence(fence).setSlotIndex(ordinal)
                 .setAttemptNumber(1).setAttemptId(attempt.substring(0, 16)).setTaskId(task)
                 .setWorker(TaskWindowWorker.newBuilder().setWorkerId(workerId).setHost(host).setHttpPort(httpPort))
-                .setWorkerIncarnationSha256(open.getParticipantSetSha256())
+                .setWorkerIncarnationSha256(individualWorker)
                 .setPlanRosterSha256(open.getPlanRosterSha256()).setRequestChecksum(checksum);
         return prepare.apply(request(operation, deadline).setDispatch(dispatch).build());
     }
@@ -353,11 +373,11 @@ public final class ReadTaskWindow {
                 && HexFormat.of().formatHex(sha256(actual.toByteString()).toByteArray()).equals(verifiedSha256),
                 "Output manifest differs from the complete task report");
         var completion = TaskWindowCompleteAction.newBuilder().setOwnerFence(fence)
-                .setSlotIndex(0).setAttemptNumber(1).setAttemptId(attempt.substring(0, 16))
+                .setSlotIndex(ordinal).setAttemptNumber(1).setAttemptId(attempt.substring(0, 16))
                 .setRequestChecksum(checksum).setOutcome(TaskWindowOutcome.TASK_WINDOW_OUTCOME_FINISHED)
                 .setDrainState(TaskWindowDrainState.TASK_WINDOW_DRAIN_STATE_DRAINED)
                 .setWinningAttemptNumber(1).setCanonicalOutputManifestRef(reference(exact))
-                .addCoverage(TaskWindowInterval.newBuilder().setStart(0).setEnd(0));
+                .addCoverage(TaskWindowInterval.newBuilder().setStart(ordinal).setEnd(ordinal));
         var draft = request(operation, deadline).setComplete(completion);
         var digest = TaskWindowCompletion.reportDigest(draft.build(), task);
         return prepare.apply(draft.setComplete(completion.setReportSha256(digest)).build());
@@ -368,7 +388,7 @@ public final class ReadTaskWindow {
             TaskReport report) {
         var actual = requireCancelled(seal, report);
         var cancellation = TaskWindowCancelAction.newBuilder().setOwnerFence(fence)
-                .setSlotIndex(0).setAttemptNumber(1).setAttemptId(attempt.substring(0, 16))
+                .setSlotIndex(ordinal).setAttemptNumber(1).setAttemptId(attempt.substring(0, 16))
                 .setRequestChecksum(checksum).setCancelWindow(true).setProvenDrain(true)
                 .setDrainProofSha256(sha256(actual.toByteString()));
         return prepare.apply(request(operation, deadline).setCancel(cancellation).build());

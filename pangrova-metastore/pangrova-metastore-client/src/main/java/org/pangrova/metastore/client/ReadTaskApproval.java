@@ -476,6 +476,16 @@ public final class ReadTaskApproval {
     public static ByteString sign(ByteString selection, ReadRoute root, TaskAdmissionSealRequest seal,
             SourceIssuerIntentCodec.Owner subject, String acceptanceSha256, String workerId, long enrollmentRevision,
             Instant expiresAt, X509Certificate leaf, PrivateKey key) {
+        return sign(selection, root, seal, subject, acceptanceSha256, workerId, enrollmentRevision, expiresAt, leaf, key, false);
+    }
+
+    public static ByteString sign(ByteString selection, ReadRoute root, TaskAdmissionSealRequest seal,
+            SourceIssuerIntentCodec.Owner subject, String acceptanceSha256, String workerId, long enrollmentRevision,
+            Instant expiresAt, X509Certificate leaf, PrivateKey key, boolean paimonCohort) {
+        if (paimonCohort && (!selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
+                || !org.pangrova.protocol.catalog.PaimonInsertRoster.extendedSelection(selection))) {
+            throw new IllegalArgumentException("Missing original Paimon writer roster");
+        }
         var attempt = seal.getAttempt();
         var owner = attempt.getExecutionOwner();
         var request = seal.getCanonicalRequestChecksum();
@@ -519,7 +529,7 @@ public final class ReadTaskApproval {
 
             var message = new ByteArrayOutputStream();
             var binding = new DataOutputStream(message);
-            binding.writeBytes(domain(selection));
+            binding.writeBytes(paimonCohort ? "pangrova.paimon-write-cohort.v2" : domain(selection));
             binding.writeByte(0);
             frame(binding, MetaWireCodec.encodeRoute(MetaWireCodec.decodeRoute(root)).toByteArray());
             text(binding, attempt.getQueryOrJobId());

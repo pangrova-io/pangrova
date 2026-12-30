@@ -18,6 +18,7 @@ public final class OriginalSdkWritePlan {
     private final Function<TaskRequest, OriginalSdkWriteAdmission> allocation;
     private final boolean singleWriter;
     private final int maximumWriters;
+    private final java.util.function.BiFunction<ByteString,Integer,java.util.List<ByteString>> closedLiteralPartitions;
     private String singleOriginalAllocation;
 
     private final long workerHeapBytes;
@@ -38,6 +39,14 @@ public final class OriginalSdkWritePlan {
     public OriginalSdkWritePlan(ExecutionAnchor owner, String tenant, ByteString output,
             Function<TaskRequest, OriginalSdkWriteAdmission> allocation, boolean singleWriter,
             long workerHeapBytes, int maximumWriters) {
+        this(owner,tenant,output,allocation,singleWriter,workerHeapBytes,maximumWriters,null);
+    }
+
+    public OriginalSdkWritePlan(ExecutionAnchor owner,String tenant,ByteString output,
+            Function<TaskRequest,OriginalSdkWriteAdmission> allocation,boolean singleWriter,long workerHeapBytes,
+            int maximumWriters,java.util.function.BiFunction<ByteString,Integer,java.util.List<ByteString>> closedLiteralPartitions) {
+        if (singleWriter && closedLiteralPartitions != null) throw new IllegalArgumentException("Exclusive SDK writes cannot fan out");
+        this.closedLiteralPartitions=closedLiteralPartitions;
         if (maximumWriters < 1) throw new IllegalArgumentException("Invalid maximum SDK writer count");
         this.maximumWriters = maximumWriters;
         if (workerHeapBytes < 0) throw new IllegalArgumentException("Negative SDK worker heap");
@@ -66,6 +75,15 @@ public final class OriginalSdkWritePlan {
                 java.util.Base64.getDecoder().decode(write.outputBindingBase64())))) {
             throw new IllegalArgumentException("SQL write config differs from its original SDK plan");
         }
+    }
+
+    /** Only an installed format can return row-preserving, statement-owned closed literal partitions. */
+    public java.util.List<ByteString> closedLiteralPartitions(ByteString original,int workers) {
+        if(closedLiteralPartitions==null || workers<2)return java.util.List.of();
+        var selected=java.util.List.copyOf(closedLiteralPartitions.apply(original,Math.min(workers,maximumWriters)));
+        if(!selected.isEmpty() && (selected.size()<2 || selected.size()>maximumWriters || selected.size()>workers
+                || selected.stream().anyMatch(ByteString::isEmpty)))throw new IllegalStateException("Invalid SDK literal partition roster");
+        return selected;
     }
 
     /** The existing complete issuance cohort is checked before any original Worker is dispatched. */

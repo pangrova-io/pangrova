@@ -7,6 +7,7 @@ use meta_protocol::task::window::{
     TaskWindowRoot, TaskWindowSinkContract, TaskWindowSlot, TaskWindowState, SHUFFLE_WINDOW_PREFIX,
 };
 
+mod paimon_writers;
 
 pub(super) enum Issued {
     NativeAnn(u64),
@@ -27,6 +28,7 @@ pub(super) enum Issued {
     MaterializationReader(u64),
     Insert(u64),
     Paimon(u64),
+    PaimonWriters(u64, meta_protocol::source::paimon::PaimonWriterCohort, [u8;32]),
     Quality(u64, meta_protocol::task::window::QualityReadStage),
 }
 impl Issued {
@@ -40,7 +42,8 @@ impl Issued {
         if approval.embedding.is_some() {
             return Self::Embedding(revision);
         }
-        if approval.paimon.is_some() {
+        if let Some(t) = &approval.paimon {
+            if let Some(cohort) = t.cohort { return Self::PaimonWriters(revision,cohort,t.output_sha256); }
             return Self::Paimon(revision);
         }
         if approval.materialization_reader.is_some() {
@@ -81,6 +84,7 @@ impl Issued {
             Self::LanceOrdinary(r, _) => (r, b"lance-ordinary/v1/"),
             Self::IcebergCdc(r) => (r, b"iceberg-cdc/v1/"),
             Self::RealtimeEvent(r) => (r, b"realtime-event/v1/"),
+            Self::PaimonWriters(r, ..) => (r, b"paimon-insert-cohort/v2"),
             Self::Paimon(r) => (r, b"paimon-insert-output/v1"),
             Self::Materialization(r) => (r, b"materialization-output/v1"),
             Self::MaterializationEmpty(r)=>(r,b"materialization-empty-output/v1"),
@@ -138,6 +142,9 @@ pub(super) fn select(
     issued: Issued,
     now: InstantValue,
 ) -> io::Result<Option<Dispatch>> {
+    if let Issued::PaimonWriters(accepted,cohort,output) = &issued {
+        return paimon_writers::select(selected, anchor, route, intent, participant,*accepted,*cohort,output,now);
+    }
     let (worker_sha256, endpoint) = participant;
     let sink = if matches!(
         issued,
