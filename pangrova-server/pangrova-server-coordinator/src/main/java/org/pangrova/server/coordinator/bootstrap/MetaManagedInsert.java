@@ -189,6 +189,36 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
         return lease.select(ManagedInsertAuthority.authorize(target, observation));
     }
 
+    @Override
+    public Approval selectPaimonMutation(QuerySession session, ConnectorSession connector, QualifiedTableName target,
+            String sqlMode, WritePolicyObservation observation) {
+        if (session.internalMaterializationExecution() || session.stageImportWrite().isPresent()
+                || session.maintenanceStatementAuthority().isPresent() || InternalNamespace.isReservedSchema(target.schema())
+                || InternalNamespace.isReservedTable(target.table())) throw new SecurityException("Invalid foreground Paimon mutation");
+        var admission = session.sqlSessionAdmission().orElseThrow();
+        var owner = ConnectorMetadataScope.require(connector.getQueryAuthority().orElseThrow());
+        if (owner != session.queryAuthority().orElseThrow() || owner.isClosed() || !owner.queryId().equals(admission.queryId())
+                || !connector.getUser().equals(admission.foregroundProof().orElseThrow().identity().principal())
+                || !session.tenantId().equals(connector.getProperties().get("tenant_id"))) {
+            throw new SecurityException("Paimon mutation SQL identity changed");
+        }
+        var access = catalogs.managedTableAccess(session.userIdentity(), session.tenantId(),
+                target.catalog(), target.schema(), true);
+        var catalog = access.catalog(target.catalog()).orElseThrow();
+        projection.requireCurrent(access.tenant(), List.of(catalog));
+        var descriptor = projection.getCatalogDescriptor(target.catalog()).filter(catalog::matches)
+                .filter(MetaCatalogDeploymentProjection::managedPaimon).orElseThrow();
+        var source = catalogs.paimon().orElseThrow().mutation(access, session, target);
+        var receipt = source.policy().receipt(sqlMode, observation);
+        var held = owner.acquireMetadata(target.catalog(), () -> MetaPaimonInsert.openMutation(
+                this, admission, connector, target, descriptor, access, source));
+        if (!(held instanceof MetaPaimonInsert lease) || !lease.mutation().filter(source::equals).isPresent()) {
+            throw new SecurityException("Changed original Paimon mutation input");
+        }
+        lease.verify(admission, target);
+        return lease.select(receipt);
+    }
+
     static Optional<java.util.function.Function<String, GeneratedAppend>> generatedCommit(
             Approval approval, WriteCommitEntry entry) {
         if (!entry.authorizationReceipt().declaration().hasGeneratedColumns()) return Optional.empty();

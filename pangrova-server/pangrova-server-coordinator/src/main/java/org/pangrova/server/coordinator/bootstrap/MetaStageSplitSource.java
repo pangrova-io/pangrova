@@ -221,6 +221,26 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
     @Override
     public SelectedSplit prepareSelected(SplitSourceDescriptor source, QuerySession session,
             Optional<org.pangrova.planner.analysis.ScanPredicates> predicates) {
+        return prepareSelected(source,session,predicates, Optional.empty());
+    }
+
+    @Override public SelectedSplit preparePaimonDelete(SplitSourceDescriptor source,QuerySession session) {
+        var selected=source.relationAuthority().selected().orElseThrow();
+        var owner=session.queryAuthority().orElseThrow();
+        var writer=org.pangrova.connector.api.metadata.ConnectorMetadataScope.require(owner)
+                .begunMetadata(selected.name().catalog()).filter(MetaPaimonInsert.class::isInstance)
+                .map(MetaPaimonInsert.class::cast).orElseThrow();
+        var mutation=writer.mutation().orElseThrow();
+        if (mutation.owner()!=owner || mutation.admission()!=session.sqlSessionAdmission().orElseThrow()
+                || !"DELETE".equals(mutation.policy().actions().statementMode())
+                || !selected.name().equals(mutation.policy().target()) || selected.snapshot()!=mutation.pin().request().snapshot()
+                || !selected.identity().formatTableUuid().equals(mutation.pin().request().uuid().toString())
+                || !selected.identity().format().equals("PAIMON")) throw new SecurityException("Changed fixed-PK DELETE owner");
+        return prepareSelected(source,session,Optional.empty(),Optional.of(writer));
+    }
+
+    private SelectedSplit prepareSelected(SplitSourceDescriptor source,QuerySession session,
+            Optional<org.pangrova.planner.analysis.ScanPredicates> predicates,Optional<MetaPaimonInsert> mutationWriter) {
         var state = states.apply(session.queryId());
         var owner = session.queryAuthority().orElseThrow();
         var selected = source.relationAuthority().selected().orElseThrow();
@@ -309,7 +329,7 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 var binding = source.readBinding().orElseThrow();
                 if (manual.isPresent() || counted.isPresent() || source.stableRowId()
                         || source.constraint() == org.pangrova.connector.api.metadata.Constraint.NONE
-                        || !source.constraint().getDomains().isEmpty()
+                        || mutationWriter.isEmpty() && !source.constraint().getDomains().isEmpty()
                         || !source.tableColumns().equals(binding.declaration().requireExactDeclaration().columns())) {
                     throw new SecurityException("Paimon requires its complete selected foreground read");
                 }
@@ -332,6 +352,7 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                     if (states.apply(session.queryId()) != state || owner.isClosed() || raw.length == 0) {
                         throw new SecurityException("Paimon stage lost its issuing query");
                     }
+                    mutationWriter.ifPresent(writer->writer.confirmDeletePlan(com.google.protobuf.ByteString.copyFrom(raw),false));
                     state.bindSelectedReadPlan(owner, new MetaPaimonReadEvidence(catalogs, selected,
                             Sha256Digests.sha256Hex(raw), issued, revision));
                 });

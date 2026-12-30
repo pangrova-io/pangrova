@@ -48,6 +48,8 @@ pub struct PaimonReadTarget {
 /// Signed, statement-local identity of an unpublished first append. No catalog-head read may substitute for this.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaimonAppendTarget {
+    /// Same-task, current fixed-PK matched DELETE source. Never populated by an ordinary INSERT.
+    pub mutation_read: Option<Box<PaimonReadTarget>>,
     pub cohort: Option<PaimonWriterCohort>,
     pub parent_snapshot:u64,
     pub authorization_revision: u64,

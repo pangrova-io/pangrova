@@ -514,7 +514,35 @@ public final class ReadTaskApproval {
     /** The Worker compares the independently decoded allocation with the selected parent. */
     public static ByteString paimonInsert(PaimonCatalogClient.Schema row, TaskRequest task,
             String writeOutputSha256, String authorizationSha256) {
-        var prefix = org.pangrova.protocol.catalog.PaimonWriteTaskContract.prefix(task);
+        return paimonWriterBody(row,task,writeOutputSha256,authorizationSha256,
+                org.pangrova.protocol.catalog.PaimonWriteTaskContract.prefix(task));
+    }
+
+    public static ByteString paimonDelete(PaimonCatalogClient.Schema row,TaskRequest task,String output,String authorization,
+            java.util.List<java.util.List<Integer>> groups) {
+        var prefix=org.pangrova.protocol.catalog.PaimonMutationTaskContract.prefix(task);
+        requirePaimonRow(row,task);
+        var head=row.published().orElseThrow();
+        var ordinals=new java.util.HashSet<Integer>();
+        if(groups.size()!=task.getSplitsCount() || head.snapshot()!=row.parentSnapshot()) throw new SecurityException("Changed original DELETE source");
+        var extra=SourceCatalogIntentCodec.encode(out->{
+            out.writeLong(head.applied());out.write(HexFormat.of().parseHex(head.requestDigest()));out.writeShort(groups.size());
+            for(int i=0;i<groups.size();i++){
+                var members=org.pangrova.protocol.source.ExactSourceReadContract.memberRevisions(task.getSplits(i));
+                if(members.size()!=groups.get(i).size()) throw new SecurityException("Wrong original bucket size");
+                out.writeShort(members.size());
+                for(int j=0;j<members.size();j++) {
+                    int ordinal=groups.get(i).get(j);
+                    if(ordinal<0 || ordinal>=head.members() || !ordinals.add(ordinal))throw new SecurityException("Foreign original member");
+                    out.writeInt(ordinal);org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.memberDigest(members.get(j)).writeTo(out);
+                }
+            }
+        });
+        return paimonWriterBody(row,task,output,authorization,prefix).concat(ByteString.copyFrom(extra));
+    }
+
+    private static ByteString paimonWriterBody(PaimonCatalogClient.Schema row,TaskRequest task,String writeOutputSha256,
+            String authorizationSha256,ByteString prefix) {
         var write = task.getExecutionOptions().getWrite();
         var output = write.getOutputBinding();
         var deployment = output.getConnector().getCatalog();
@@ -632,7 +660,7 @@ public final class ReadTaskApproval {
                         && !selection.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)
                         && !SubmitTaskRequest.isPaimonRead(selection)
-                        && !selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
+                        && !SubmitTaskRequest.isPaimonWrite(selection)
                         && !org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(selection)
                         && !selection.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX))
@@ -720,6 +748,7 @@ public final class ReadTaskApproval {
         if (selection.startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER)) return "pangrova.paimon-logical-read-task.v1";
         if (org.pangrova.protocol.catalog.PaimonReadTaskContract.isRoster(selection)) return "pangrova.paimon-read-roster.v2";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) return "pangrova.paimon-read-task.v1";
+        if (selection.startsWith(org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER)) return "pangrova.paimon-current-mutation.v1";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) return "pangrova.paimon-write-task.v2";
         if (selection.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
             return "pangrova.materialization-reader-task.v1";

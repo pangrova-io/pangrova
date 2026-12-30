@@ -37,6 +37,13 @@ final class PaimonRetainedReadSelection {
         return fromSchema(publication, schema, TableStatistics.UNKNOWN);
     }
 
+    static ConnectorReadSelection forMutation(PaimonRetainedPublication publication, TableSchema schema) {
+        var read = fromMetadata(publication,schema);
+        var original = (Handle) read.handle();
+        return read.withHandle(new Handle(original.identity(),original.readIdentity(),original.snapshot(),
+                original.partitionKeys(),schema.primaryKeys()));
+    }
+
     private static ConnectorReadSelection fromSchema(PaimonRetainedPublication publication, TableSchema schema,
             TableStatistics statistics) {
         return fromDeclaration(publication.root(), schema, statistics, ReadSnapshotState.SNAPSHOT,
@@ -66,7 +73,7 @@ final class PaimonRetainedReadSelection {
         var fields = columns.typedColumns();
         var declaration = new ConnectorTableReadMetadata(columns, TableDeclarationEvidence.EXACT);
         var identity = tableIdentity(root);
-        var handle = new Handle(identity, selectedIdentity, snapshot, schema.partitionKeys());
+        var handle = new Handle(identity, selectedIdentity, snapshot, schema.partitionKeys(),List.of());
         var schemaIdentity = new ConnectorReadSchemaIdentity(identity, "paimon.branch-fields.v1:" + root.branch(),
                 fields, FieldIdStability.SELECTED_SOURCE);
         return new ConnectorReadSelection(handle, declaration, statistics, state, snapshot, handle.readIdentity(),
@@ -100,16 +107,27 @@ final class PaimonRetainedReadSelection {
 
     /** No mutable catalog operation or ordinary SDK dispatch capability is attached to this handle. */
     private record Handle(TableIdentity identity, String readIdentity, OptionalLong snapshot,
-            List<String> partitionKeys) implements ConnectorTableHandle {
+            List<String> partitionKeys, List<String> mutationKeyColumns) implements ConnectorTableHandle {
         private Handle {
             partitionKeys = List.copyOf(partitionKeys);
+            mutationKeyColumns = List.copyOf(mutationKeyColumns);
+        }
+
+        @Override public org.pangrova.connector.api.enums.DeleteMutationMode plannedDeleteMode() {
+            return mutationKeyColumns.isEmpty() ? org.pangrova.connector.api.enums.DeleteMutationMode.COPY_ON_WRITE
+                    : org.pangrova.connector.api.enums.DeleteMutationMode.MATCHED_ROWS;
+        }
+
+        @Override public org.pangrova.connector.api.enums.MergeMutationMode mergeMutationMode() {
+            return mutationKeyColumns.isEmpty() ? org.pangrova.connector.api.enums.MergeMutationMode.COPY_ON_WRITE
+                    : org.pangrova.connector.api.enums.MergeMutationMode.ORDERED_ACTIONS;
         }
 
         @Override public Optional<TableIdentity> tableIdentity() { return Optional.of(identity); }
 
         @Override
         public ConnectorTableHandle withTimeTravelSnapshot(String snapshotToken) {
-            if (snapshot.isEmpty() || !Long.toString(snapshot.getAsLong()).equals(snapshotToken)) {
+            if (!mutationKeyColumns.isEmpty() || snapshot.isEmpty() || !Long.toString(snapshot.getAsLong()).equals(snapshotToken)) {
                 throw new IllegalArgumentException("Retained Paimon read selector is immutable");
             }
             return this;

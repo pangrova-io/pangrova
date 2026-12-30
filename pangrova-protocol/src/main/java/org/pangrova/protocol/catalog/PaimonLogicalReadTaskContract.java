@@ -35,6 +35,16 @@ public final class PaimonLogicalReadTaskContract {
         var splits = ManagedReadPlan.requireEnvelope(task, MAX_MEMBERS);
         if (!candidate(task) || task.getResourceGrant().getObjectStoreWriteBytes() != 0
                 || task.getResourceGrant().getNativeMemoryBytes() <= 0) throw denied();
+        var provider=checkNativeBuckets(task,splits);
+        if(provider==StorageType.OSS) PaimonOssLogicalReadContract.requireTask(task);
+        else if(provider!=StorageType.S3) throw denied();
+        PaimonForegroundPlan.require(task.getSubstraitPlan(), splits.get(0).getSourceId());
+        return splits;
+    }
+
+    /** Pure physical membership check. It does not classify a task or grant either read or write access. */
+    static StorageType checkNativeBuckets(TaskRequest task,List<DataSplit> splits) {
+        if(splits.isEmpty() || splits.size()>MAX_MEMBERS) throw denied();
         var first = splits.get(0);
         var provider = ExactSourceReadContract.require(first).provider();
         var scope = ExactSourceReadContract.require(first).scopeSha256();
@@ -66,14 +76,15 @@ public final class PaimonLogicalReadTaskContract {
             }
         }
         if(bytes>task.getResourceGrant().getObjectStoreReadBytes()) throw denied();
-        if(provider==StorageType.OSS) PaimonOssLogicalReadContract.requireTask(task);
-        else if(provider!=StorageType.S3) throw denied();
-        PaimonForegroundPlan.require(task.getSubstraitPlan(), first.getSourceId());
-        return splits;
+        return provider;
     }
 
     public static ByteString prefix(TaskRequest task) {
         var splits=requireSplits(task);
+        return MARKER.concat(task.getSubstraitPlanChecksum().getDigest()).concat(groupDigests(splits));
+    }
+
+    static ByteString groupDigests(List<DataSplit> splits) {
         var originals = framed("PANGROVA-PAIMON-LOGICAL-SPLITS-V1\0",splits.size());
         var members = framed("PANGROVA-PAIMON-LOGICAL-MEMBERS-V1\0",splits.size());
         for(var split:splits){
@@ -82,7 +93,7 @@ public final class PaimonLogicalReadTaskContract {
             members.update(integer(exacts.size()));
             exacts.forEach(member->members.update(memberDigest(member).asReadOnlyByteBuffer()));
         }
-        return MARKER.concat(task.getSubstraitPlanChecksum().getDigest()).concat(ByteString.copyFrom(originals.digest()))
+        return ByteString.copyFrom(originals.digest())
                 .concat(ByteString.copyFrom(members.digest()));
     }
 

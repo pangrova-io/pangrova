@@ -508,7 +508,7 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyWorkerExecutionIdentity(task.getAttempt());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = files.verifyLanceOrdinary(seal, approval);
-        } else if (approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) {
+        } else if (SubmitTaskRequest.isPaimonWrite(approval)) {
             if (!(authority instanceof TaskAdmissionAuthority.PaimonWrite writes)
                     || request.copySourceRead() != null) {
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,

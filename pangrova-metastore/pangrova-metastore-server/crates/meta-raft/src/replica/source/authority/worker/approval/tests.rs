@@ -235,6 +235,7 @@ fn first_append_cannot_borrow_another_approval_or_an_incomplete_parent() {
     let intent = task();
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let mut prefix = vec![1; 64];
+    prefix.extend(0u64.to_be_bytes()); // Unpublished native parent, distinct from its ACL revision.
     prefix.extend(3u64.to_be_bytes());
     let push = |buf: &mut Vec<u8>, value: &[u8]| {
         buf.extend((value.len() as u32).to_be_bytes());
@@ -357,4 +358,36 @@ fn java_paimon_first_insert_binds_the_original_task_and_sdk_output() {
     }
     signed.raw[..4].copy_from_slice(b"\xffIWR");
     assert!(signed.verify(&intent, &provider).is_none());
+}
+
+#[test]
+fn matched_delete_binds_the_positive_writer_to_every_original_logical_member() {
+    let mut body=vec![1;64]; // original input plan / output handle
+    body.extend([3;32]); // complete original split roster
+    let mut members=b"PANGROVA-PAIMON-LOGICAL-MEMBERS-V1\0".to_vec();
+    members.extend(1u32.to_be_bytes());members.extend(2u32.to_be_bytes());members.extend([8;32]);members.extend([9;32]);
+    body.extend(meta_common::digest::sha256(&members));
+    body.extend([1,4]); let parent=body.len();
+    body.extend(7u64.to_be_bytes());body.extend(3u64.to_be_bytes());
+    let text=|buf:&mut Vec<u8>,s:&[u8]|{buf.extend((s.len() as u32).to_be_bytes());buf.extend(s);};
+    text(&mut body,b"catalog");text(&mut body,b"incarnation");body.extend(4u64.to_be_bytes());
+    text(&mut body,b"schema");text(&mut body,b"keys");body.extend([1;16]);body.extend(0u64.to_be_bytes());
+    body.extend(meta_protocol::managed::format::PaimonReferenceRevision::from_sequence(8).unwrap().0);
+    body.extend([2;128]);body.extend(13u64.to_be_bytes());body.extend([6;32]);body.extend(1u16.to_be_bytes());
+    body.extend(2u16.to_be_bytes());body.extend(2u32.to_be_bytes());body.extend([8;32]);let second=body.len();
+    body.extend(6u32.to_be_bytes());body.extend([9;32]);
+    let mut raw=body.as_slice();let writer=super::paimon_writer(&mut raw,true).unwrap();
+    assert!(raw.is_empty());assert!(writer.cohort.is_none());
+    let read=writer.mutation_read.as_deref().unwrap();assert_eq!(read.snapshot,writer.parent_snapshot);
+    assert_eq!(read.uuid,writer.uuid);assert_eq!(read.head_revision,13);assert_eq!(read.logical_groups,Some(vec![2]));
+    assert_eq!(read.members,[(2,[8;32]),(6,[9;32])]);
+    let mut newer=body.clone();newer[parent..parent+8].fill(0);
+    assert!(super::paimon_writer(&mut newer.as_slice(),true).is_none());
+    let mut confused=body.clone();confused[parent-1]=1;
+    assert!(super::paimon_writer(&mut confused.as_slice(),true).is_none());
+    let mut missing=body.clone();missing[second..second+4].copy_from_slice(&2u32.to_be_bytes());
+    assert!(super::paimon_writer(&mut missing.as_slice(),true).is_none());
+    let mut wrong=body.clone();*wrong.last_mut().unwrap()^=1;
+    assert!(super::paimon_writer(&mut wrong.as_slice(),true).is_none());
+    assert!(super::paimon_selection(&mut body.as_slice()).is_none());
 }

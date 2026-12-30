@@ -870,7 +870,11 @@ pub fn read_accepted_task_authority(
         }
     }
     if let Some(target) = &approval.paimon {
-        if !paimon::authorized(&mut selected, approval, target, &accepted.original_owner, source_route, now)? {
+        let allowed=if target.mutation_read.is_some() {
+            accepted.original_owner.execution_id==intent.execution &&
+                paimon::matched_delete(&mut selected,approval,target,&accepted.original_owner)?
+        } else {paimon::authorized(&mut selected, approval, target, &accepted.original_owner, source_route, now)?};
+        if !allowed {
             return Ok(None);
         }
     }

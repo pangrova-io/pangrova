@@ -185,6 +185,11 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
     /** Pure selected declaration from already-authorized accepted metadata, with unknown physical work statistics. */
     ConnectorReadSelection metadataSelection(PaimonRetainedPublication publication, PaimonInitialSchema seed);
 
+    /** Current, held fixed-PK native declaration for planning an existing mutation; grants no writer or storage access. */
+    default ConnectorReadSelection mutationMetadata(PaimonRetainedPublication publication, PaimonInitialSchema seed) {
+        throw new UnsupportedOperationException("Current fixed-PK mutation planning is not supported");
+    }
+
     /** Exact native schema plus zero rows at an authorized original observation, never a data-file selection. */
     ConnectorReadSelection emptySelection(PaimonServingCatalog.Initial initial);
 

@@ -930,6 +930,29 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
      * Registers an observer of exact retained drain evidence. Observers must tolerate exact-fact replay:
      * rejection by any observer retries the whole fanout, including observers that already succeeded.
      */
+    private volatile java.util.function.BiConsumer<SubmitTaskRequest,org.pangrova.protocol.rest.task.TaskStatusReport> paimonDeleteWinner;
+
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void bindOriginalPaimonDeleteWinner(
+            java.util.function.BiConsumer<SubmitTaskRequest,org.pangrova.protocol.rest.task.TaskStatusReport> original) {
+        if (paimonDeleteWinner!=null) throw new IllegalStateException("Original Paimon winner is already bound");
+        paimonDeleteWinner=java.util.Objects.requireNonNull(original);
+    }
+
+    /** After original writer election and receipt validation, before a synchronous DAG callback may publish REDO. */
+    @org.pangrova.common.api.annotation.Internal
+    public void completeOriginalPaimonDelete(SubmitTaskRequest expected,org.pangrova.protocol.rest.task.TaskStatusReport report) {
+        if (expected==null || !org.pangrova.protocol.catalog.PaimonMutationTaskContract.candidate(expected.taskRequest())) return;
+        var finish=paimonDeleteWinner;
+        if (finish!=null) finish.accept(expected,report);
+    }
+
+    @org.pangrova.common.api.annotation.Internal
+    public org.pangrova.protocol.rest.task.TaskStatusReport requireOriginalPaimonDeleteResult(
+            SubmitTaskRequest request,org.pangrova.protocol.rest.task.TaskStatusReport report) {
+        return taskIdentityStore.originalPaimonDelete(request,report);
+    }
+
     public void addExecutionDrainListener(java.util.function.Consumer<org.pangrova.protocol.v2.TaskReport> listener) {
         executionDrainListeners.add(java.util.Objects.requireNonNull(listener));
     }

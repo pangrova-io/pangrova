@@ -299,7 +299,7 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
 
     @Override
     public TaskAdmissionProof verifyPaimonWrite(TaskAdmissionSealRequest seal, ByteString approval) {
-        if (approval == null || !approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) {
+        if (approval == null || !SubmitTaskRequest.isPaimonWrite(approval)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Expected a Paimon INSERT approval");
         }
@@ -348,7 +348,7 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
                 || SubmitTaskRequest.isPaimonRead(approval)
                 || approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)
-                || approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
+                || SubmitTaskRequest.isPaimonWrite(approval)
                 || approval.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)

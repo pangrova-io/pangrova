@@ -382,6 +382,10 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         String tenant() { return evaluate(SourceCatalogAclView.Observation::tenant); }
         String principal() { return evaluate(SourceCatalogAclView.Observation::principal); }
 
+        void requirePaimonMutation(MetaPaimonMutationPolicy policy) {
+            evaluate(acl -> { policy.requirePrivileges(acl); return true; });
+        }
+
         boolean canChangeRegistration(String catalog, String schema, boolean register) {
             return evaluate(acl -> acl.canChangeRegistration(catalog, schema, register));
         }

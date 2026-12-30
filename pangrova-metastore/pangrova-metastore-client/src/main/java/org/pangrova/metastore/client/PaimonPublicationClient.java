@@ -44,16 +44,32 @@ public final class PaimonPublicationClient {
     private final PaimonCatalogClient.Schema parent;
     private final Instant deadline;
     private final MetaCallDeadline workflow;
+    private final ByteString mutationFragment;
 
     PaimonPublicationClient(Channel channel, ReadRoute route, PaimonCatalogClient.Schema parent,
             WriteQualityRules.Permit permit, Instant deadline,
             MetaCallDeadline workflow) {
+        this(channel,route,parent,permit,deadline,workflow,null);
+    }
+
+    private PaimonPublicationClient(Channel channel,ReadRoute route,PaimonCatalogClient.Schema parent,
+            WriteQualityRules.Permit permit,Instant deadline,MetaCallDeadline workflow,ByteString mutationFragment) {
+        this.mutationFragment=mutationFragment;
         this.channel = channel;
         this.route = route;
         this.permit = permit;
         this.parent = parent;
         this.deadline = deadline;
         this.workflow = workflow;
+    }
+
+    public PaimonPublicationClient forOriginalDelete(byte[] fragment) {
+        if (mutationFragment!=null || parent.parentSnapshot()<=0) throw new IllegalStateException("Missing original positive Paimon parent");
+        var fixed=org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(fragment);
+        if (fixed.mode()!=org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode.PRIMARY_KEY_DELETE
+                || !fixed.seedSha256().equals(parent.schemaSha256())) throw new SecurityException("Foreign original Paimon DELETE output");
+        return new PaimonPublicationClient(channel,route,parent,permit,deadline,workflow,
+                WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(fragment)));
     }
 
     public void reserve(PaimonStagedObject slot) {
@@ -108,7 +124,17 @@ public final class PaimonPublicationClient {
     /** Keep the elected zero-output receipt; no SDK object or snapshot is authored. */
     public void completeEmpty(List<byte[]> originals, Consumer<EncodedIntent> beforeCommit) {
         var parent = this.parent.currentReference();
-        byte[] bytes = PaimonEmptyAppendReceipt.cohort(originals, parent);
+        byte[] bytes;
+        if (mutationFragment==null) bytes=PaimonEmptyAppendReceipt.cohort(originals,parent);
+        else {
+            if (originals.size()!=1) throw new SecurityException("DELETE does not admit a writer cohort");
+            byte[] fixed=originals.get(0);
+            if(!org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(fixed).emptyDelete()
+                    || !mutationFragment.equals(WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(fixed))))
+                throw new SecurityException("Expected the exact elected zero-output DELETE");
+            bytes=encode(out->{out.writeBytes("PDZ1");out.writeLong(parent.getMostSignificantBits());
+                out.writeLong(parent.getLeastSignificantBits());out.write(fixed);});
+        }
         retain(bytes);
         var command = original(EMPTY, out -> {
             out.writeLong(parent.getMostSignificantBits());
@@ -165,6 +191,7 @@ public final class PaimonPublicationClient {
             out.write(digestBytes(source.commitFingerprint()));
             out.writeLong(permit.ruleRevision());
             out.writeLong(parent.parentSnapshot());
+            if (mutationFragment!=null) {out.writeByte(0xff);mutationFragment.writeTo(out);}
             out.writeByte(action);
             fields.write(out);
         });

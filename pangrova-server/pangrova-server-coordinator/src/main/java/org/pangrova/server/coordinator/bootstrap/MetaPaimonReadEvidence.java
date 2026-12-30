@@ -40,6 +40,22 @@ record MetaPaimonReadEvidence(CoordinatorMetaCatalogAuthority catalogs, Selected
         }
     }
 
+    List<List<Integer>> currentDelete(MetaPaimonInsert.Selected writer,TaskRequest task) {
+        var mutation=writer.lease().mutation().orElseThrow();
+        var access=catalogs.read(selection.tenant(),selection.principal());
+        var service=catalogs.paimon().orElseThrow();
+        service.requireOwner(access,selection,mutation.owner());
+        if (!mutation.policy().target().equals(selection.name()) || mutation.pin().request().snapshot()!=selection.snapshot()
+                || !mutation.pin().request().uuid().toString().equals(selection.identity().formatTableUuid())
+                || !selection.headSha256().equals(writer.parent().published().orElseThrow().requestDigest())
+                || !Sha256Digests.matchesSha256(task.getSubstraitPlan().toByteArray(),planSha256)
+                || !task.getSplitsList().equals(roster.stream().map(Member::split).toList())) {
+            throw new SecurityException("Changed complete original Paimon DELETE input");
+        }
+        writer.lease().confirmDeletePlan(task.getSubstraitPlan(),false);
+        return roster.stream().map(Member::ordinals).toList();
+    }
+
     ByteString approve(TaskRequest task, TaskAdmissionSealRequest seal) {
         if (!CanonicalTaskAdmissionSeals.create(task).equals(seal)
                 || !Sha256Digests.matchesSha256(task.getSubstraitPlan().toByteArray(), planSha256)

@@ -32,6 +32,11 @@ public final class SubmitTaskRequest {
     /** A reserved prefix outside the length range of a framed table-free tenant. */
     public static final ByteString PAIMON_READ_PREFIX =
             ByteString.copyFrom(new byte[] {(byte) 0xff, 'P', 'R', 'D'});
+    public static boolean isPaimonWrite(ByteString approval) {
+        return approval.startsWith(PAIMON_WRITE_PREFIX)
+                || approval.startsWith(org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER);
+    }
+
     public static boolean isPaimonRead(ByteString approval) {
         return approval.startsWith(PAIMON_READ_PREFIX)
                 || approval.startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER);
@@ -120,7 +125,7 @@ public final class SubmitTaskRequest {
                 || isPaimonRead(approval)
                 || approval.startsWith(EMBEDDING_PREFIX) || approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)
                 || isIcebergRead(approval) || approval.startsWith(QUALITY_READ_PREFIX)
-                || approval.startsWith(ICEBERG_WRITE_PREFIX) || approval.startsWith(PAIMON_WRITE_PREFIX)) {
+                || approval.startsWith(ICEBERG_WRITE_PREFIX) || isPaimonWrite(approval)) {
             throw new IllegalArgumentException("Conflicting task admission purposes");
         }
         approval = exclusive(approval, envelope.getIcebergReadApproval(),
@@ -147,7 +152,9 @@ public final class SubmitTaskRequest {
         approval = exclusive(approval, envelope.getPaimonReadApproval(),
                 envelope.getPaimonReadApproval().startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER)
                         ? org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER : PAIMON_READ_PREFIX);
-        approval = exclusive(approval, envelope.getPaimonWriteApproval(), PAIMON_WRITE_PREFIX);
+        approval = exclusive(approval, envelope.getPaimonWriteApproval(), envelope.getPaimonWriteApproval().startsWith(
+                org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER)
+                ? org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER : PAIMON_WRITE_PREFIX);
         approval = exclusive(approval, envelope.getOrdinaryLanceScalarApproval(), ORDINARY_LANCE_SCALAR_PREFIX);
         if(envelope.hasTask() && org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.candidate(envelope.getTask())
                 && !approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX))throw new IllegalArgumentException("Original scalar SQL approval is required");
@@ -279,7 +286,7 @@ public final class SubmitTaskRequest {
             }
             return;
         }
-        if (approval.startsWith(ICEBERG_WRITE_PREFIX) || approval.startsWith(PAIMON_WRITE_PREFIX)
+        if (approval.startsWith(ICEBERG_WRITE_PREFIX) || isPaimonWrite(approval)
                 || org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval)) {
             if (approval.size() > MAX_WRITE_APPROVAL_BYTES
                     || task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE) {
@@ -331,7 +338,7 @@ public final class SubmitTaskRequest {
                 envelope.setLanceOrdinaryApproval(approval);
             } else if (approval.startsWith(REMOTE_SHUFFLE_PREFIX)) {
                 envelope.setRemoteShuffleApproval(approval);
-            } else if (approval.startsWith(PAIMON_WRITE_PREFIX)) {
+            } else if (isPaimonWrite(approval)) {
                 envelope.setPaimonWriteApproval(approval);
             } else if (isPaimonRead(approval)) {
                 envelope.setPaimonReadApproval(approval);

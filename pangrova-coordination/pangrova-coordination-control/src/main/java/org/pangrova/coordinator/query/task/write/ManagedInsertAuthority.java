@@ -42,6 +42,12 @@ public interface ManagedInsertAuthority {
     Approval select(QuerySession session, ConnectorSession connector,
             QualifiedTableName target, WritePolicyObservation observation);
 
+    /** No ordinary INSERT, other format or maintenance role may be used for a fixed-PK source mutation. */
+    default Approval selectPaimonMutation(QuerySession session, ConnectorSession connector, QualifiedTableName target,
+            String sqlMode, WritePolicyObservation observation) {
+        throw new SecurityException("No qualified foreground Paimon mutation owner");
+    }
+
     /** Issue the ordinary authorization format only for the protected literal INSERT observation. */
     static WriteAuthorizationReceipt authorize(QualifiedTableName target, WritePolicyObservation observation) {
         return authorize(target, observation, List.of(), Optional.empty());
@@ -156,6 +162,15 @@ public interface ManagedInsertAuthority {
 
     /** A managed SDK writer binds allocations to the elected owner and the exact registered output. */
     interface OriginalSdk extends Approval {
+        /** Empty for all source-free append paths. A source mutation has its own original input AND output owner. */
+        default void bindPaimonDeletePlan(com.google.protobuf.ByteString authorizedPlan) {
+            throw new SecurityException("No original held fixed-PK DELETE");
+        }
+
+        default Optional<org.pangrova.protocol.catalog.PaimonMutationActions> paimonMutationActions() {
+            return Optional.empty();
+        }
+
         org.pangrova.execution.authority.OriginalSdkWritePlan prepare(
                 org.pangrova.execution.api.ownership.ExecutionAnchor owner, String tenant, byte[] output);
     }

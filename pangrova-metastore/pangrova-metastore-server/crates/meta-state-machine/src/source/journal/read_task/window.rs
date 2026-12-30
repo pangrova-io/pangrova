@@ -36,6 +36,7 @@ pub(super) enum Issued {
     Insert(u64),
     PartitionedInsert(u64, [u8; 32]),
     Paimon(u64),
+    PaimonMutation(u64,Option<meta_protocol::source::paimon::mutation::Binding>),
     PaimonWriters(u64, meta_protocol::source::paimon::PaimonWriterCohort, [u8;32]),
     Quality(u64, meta_protocol::task::window::QualityReadStage),
 }
@@ -51,6 +52,10 @@ impl Issued {
             return Self::Embedding(revision);
         }
         if let Some(t) = &approval.paimon {
+            if let Some(reader)=t.mutation_read.as_deref(){
+                return Self::PaimonMutation(revision,meta_protocol::source::paimon::mutation::Binding::signed(t,reader,
+                    &approval.tenant,&approval.principal,approval.acceptance_sha256).ok());
+            }
             if let Some(cohort) = t.cohort { return Self::PaimonWriters(revision,cohort,t.output_sha256); }
             return Self::Paimon(revision);
         }
@@ -106,6 +111,7 @@ impl Issued {
             Self::RealtimeEvent(r) => (r, b"realtime-event/v1/"),
             Self::PaimonWriters(r, ..) => (r, b"paimon-insert-cohort/v2"),
             Self::Paimon(r) => (r, b"paimon-insert-output/v1"),
+            Self::PaimonMutation(r,_) => (r,meta_protocol::source::paimon::mutation::WINDOW),
             Self::Materialization(r) => (r, b"materialization-output/v1"),
             Self::MaterializationDependency(r, ..) => (r, meta_protocol::source::materialization::DEPENDENCY_WINDOW_PREFIX),
             Self::MaterializationInterval(r,..)=>(r,meta_protocol::source::materialization::INTERVAL_WINDOW_PREFIX),
@@ -183,6 +189,7 @@ pub(super) fn select(
             | Issued::Insert(_)
             | Issued::PartitionedInsert(_, _)
             | Issued::Paimon(_)
+            | Issued::PaimonMutation(..)
             | Issued::Materialization(_)
             | Issued::MaterializationDependency(..)
             | Issued::MaterializationInterval(..)
@@ -208,6 +215,11 @@ pub(super) fn select(
         _ => None,
     };
     let full=match &issued{Issued::MaterializationFull(_,f)=>Some(f.clone()),_=>None};
+    let mutation=match &issued{
+        Issued::PaimonMutation(_,None)=>return Ok(None),
+        Issued::PaimonMutation(_,Some(binding))=>Some(*binding),
+        _=>None,
+    };
     let insert_inventory = match &issued {
         Issued::PartitionedInsert(_, digest) if *digest != [0;32] && *digest != intent.seal_sha256 => Some(*digest),
         Issued::PartitionedInsert(_, _) => return Ok(None),
@@ -222,6 +234,7 @@ pub(super) fn select(
     } else {prefix.to_vec()};
     let roster_sha256=insert_inventory.unwrap_or_else(|| full.as_ref().map_or_else(||
         dependency.map_or(intent.seal_sha256, |(_,_,_,_,roster)| roster),|f|f.signed_roster_sha256));
+    if let Some(binding)=mutation{window_id.extend(binding.suffix());}
     if let Some(hash) = suffix {
         window_id.extend(hash);
     }

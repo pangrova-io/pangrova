@@ -200,6 +200,23 @@ final class TaskIdentityRegistry {
         return pending;
     }
 
+    /** Reopen only the already validated original report while the elected winner owns its publication operation. */
+    synchronized org.pangrova.protocol.rest.task.TaskStatusReport originalPaimonDelete(
+            SubmitTaskRequest expected, org.pangrova.protocol.rest.task.TaskStatusReport elected) {
+        var seal=org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(expected.taskRequest());
+        var attempt=seal.getAttempt();
+        Scope scope=scopes.get(attempt.getQueryOrJobId());
+        Fact fact=scope==null?null:scope.publications.get(attempt.getTaskId());
+        if (fact==null || fact.operations==0 || fact.resourceOnly || fact.notificationsCompleted
+                || fact.request==null || fact.report==null || fact.writeResult==null || fact.terminalDrain==null
+                || !fact.matches(elected) || !elected.canonicalStatus().getAttempt().equals(attempt) || !"FINISHED".equals(fact.state)
+                || !fact.request.taskApproval().equals(expected.taskApproval())
+                || !org.pangrova.protocol.catalog.PaimonMutationTaskContract.candidate(fact.request.taskRequest())
+                || !org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(fact.request.taskRequest()).equals(seal))
+            throw new IllegalStateException("Missing original Paimon DELETE winner publication operation");
+        return fact.report;
+    }
+
     synchronized void finishDrainNotification(org.pangrova.protocol.v2.TaskReport receipt, boolean completed) {
         String taskId = receipt.getAttempt().getTaskId();
         Identity identity = identities.get(taskId);

@@ -61,7 +61,7 @@ final class TaskWindowIntentCodec {
                 }
                 case COMPLETE -> {
                     TaskWindowCompletion.requirePurpose(input);
-                    owner(out, input, input.getComplete().getOriginalMaterializationReport().isEmpty() ? 4 : 9,
+                    owner(out, input, !input.getComplete().getOriginalPaimonMutationReport().isEmpty() ? 10 : input.getComplete().getOriginalMaterializationReport().isEmpty() ? 4 : 9,
                             input.getComplete().getOwnerFence());
                     TaskWindowCompletion.append(out, input.getComplete());
                 }

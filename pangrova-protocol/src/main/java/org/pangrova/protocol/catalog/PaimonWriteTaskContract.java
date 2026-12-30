@@ -58,6 +58,9 @@ public final class PaimonWriteTaskContract {
             var selection = admission.selection();
             var root = selection.root();
             var catalog = task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog();
+            if (PaimonMutationTaskContract.candidate(task) && (!(admission.allocation() instanceof PaimonFixedIssuedOutputs fixed)
+                    || fixed.mode()!=org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode.PRIMARY_KEY_DELETE
+                    || !fixed.requiresExclusiveWriter() || parentSnapshot<=0)) throw denied();
             if (cohortAllocation != null && (admission.allocation().requiresExclusiveWriter()
                     || !cohortAllocation.equals(ByteString.copyFrom(HexFormat.of().parseHex(admission.allocation().allocationSha256()))))) throw denied();
             if (selection.snapshot() != parentSnapshot || selection.parent().isEmpty() != (parentSnapshot == 0)
@@ -74,11 +77,13 @@ public final class PaimonWriteTaskContract {
 
     /** Decode only the signed selection. The Worker sends the complete, unmodified envelope to Meta. */
     public static Target selected(TaskRequest task, ByteString approval) {
-        if (approval.size() > SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES || !approval.startsWith(prefix(task))) {
+        boolean mutation=approval.startsWith(PaimonMutationTaskContract.MARKER);
+        var checked=mutation ? PaimonMutationTaskContract.prefix(task) : prefix(task);
+        if (approval.size() > SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES || !approval.startsWith(checked)) {
             throw denied();
         }
         var bytes = approval.asReadOnlyByteBuffer();
-        bytes.position(PREFIX_BYTES);
+        bytes.position(checked.size());
         long parentSnapshot = number(bytes);
         long authorization = number(bytes);
         String catalog = text(bytes);
@@ -97,7 +102,8 @@ public final class PaimonWriteTaskContract {
         var write = task.getExecutionOptions().getWrite();
         var deployment = write.getOutputBinding().getConnector().getCatalog();
         ByteString cohortAllocation = null;
-        if (bytes.hasRemaining() && bytes.get(bytes.position()) == (byte)0xff) {
+        if(mutation) PaimonMutationTaskContract.checkOriginalSuffix(task,bytes,parentSnapshot);
+        if (!mutation && bytes.hasRemaining() && bytes.get(bytes.position()) == (byte)0xff) {
             if (bytes.remaining() < PaimonInsertRoster.EXTENT
                     || PaimonEmptyLiteralPlan.matches(task.getSubstraitPlan(),
                             write.getOutputBinding().getConnector().getOutputHandle().getWriteColumnNamesList())) {

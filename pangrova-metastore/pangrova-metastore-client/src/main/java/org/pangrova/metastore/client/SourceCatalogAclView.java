@@ -364,6 +364,19 @@ public final class SourceCatalogAclView {
             return schema != null && authorizedScope("ALTER", catalog, schema, null);
         }
 
+        /** A name-only grant must not follow a reused table UUID. The caller also verifies its exact native read pin. */
+        public boolean canPaimonMutationActions(String catalog, String schema,
+                org.pangrova.protocol.catalog.PaimonMutationActions actions) {
+            if (schema == null || actions == null) return false;
+            return authorizedScope("SELECT", catalog, schema, null)
+                    && (!actions.includes(org.pangrova.protocol.catalog.PaimonMutationActions.INSERT)
+                            || authorizedScope("INSERT", catalog, schema, null))
+                    && (!actions.includes(org.pangrova.protocol.catalog.PaimonMutationActions.UPDATE)
+                            || authorizedScope("UPDATE", catalog, schema, null))
+                    && (!actions.includes(org.pangrova.protocol.catalog.PaimonMutationActions.DELETE)
+                            || authorizedScope("DELETE", catalog, schema, null));
+        }
+
         public boolean canAlterTable(String catalog, String schema, String table) {
             return schema != null && table != null && authorizedScope("ALTER", catalog, schema, table);
         }

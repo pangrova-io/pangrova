@@ -190,7 +190,9 @@ final class MetaPlanningCatalog implements PlanningCatalog {
             return Optional.of(materializations.orElseThrow().selectPhysical(key, snapshot));
         }
         return authorized(access -> {
-            if (insert(key.catalog()).isPresent()) {
+            var writer = insert(key.catalog());
+            var mutation = writer.flatMap(MetaPaimonInsert::mutation);
+            if (writer.isPresent() && (mutation.isEmpty() || !mutation.orElseThrow().policy().target().equals(key))) {
                 throw new AccessDeniedException("Unpublished INSERT cannot authorize a physical read");
             }
             // Name-only grants cannot follow a drop and recreation under a different physical UUID.
@@ -206,8 +208,12 @@ final class MetaPlanningCatalog implements PlanningCatalog {
                             .filter(MetaCatalogDeploymentProjection::managedPaimon).isPresent()) {
                 var paimon = managed.paimon().orElseThrow();
                 var owner = session.getQueryAuthority();
+                if (mutation.isPresent()) {
+                    return Optional.of(paimon.reselectMutation(managed,access,key,snapshot,owner.orElseThrow(),
+                            mutation.orElseThrow()));
+                }
                 return Optional.of(owner.isPresent()
-                        ? paimon.select(managed, access, key, snapshot, owner.orElseThrow())
+                        ? paimon.select(managed, access, key, snapshot, owner.orElseThrow(), session)
                         : paimon.select(managed, access, key, snapshot));
             }
             if (authority instanceof CoordinatorMetaCatalogAuthority source

@@ -140,6 +140,7 @@ pub struct Intent {
     pub query: WriteQualityQuery,
     pub rule_revision: u64,
     pub parent_snapshot: u64,
+    pub mutation_fragment: Option<Hash>,
     pub action: Action,
 }
 impl Intent {
@@ -187,6 +188,11 @@ impl Intent {
             return Err(CodecError::Bounds);
         }
         p.extend(self.parent_snapshot.to_be_bytes());
+        if let Some(fragment)=self.mutation_fragment{
+            require_hash(&fragment)?;
+            if self.parent_snapshot==0{return Err(CodecError::Inconsistent)}
+            p.push(0xff);p.extend(fragment);
+        }
         match &self.action {
             Action::Transfer(target, action) => {
                 if matches!(action, OriginalAction::Commit(_)) {
@@ -246,7 +252,9 @@ impl Intent {
             expected_head_revision,
             commit_fingerprint,
         };
-        let action = match r.u8()? {
+        let mut tag=r.u8()?;
+        let mutation_fragment=if tag==0xff {let fragment=hash(r)?;tag=r.u8()?;Some(fragment)}else{None};
+        let action = match tag {
             tag @ (1..=4) => {
                 let t = ImmutableObjectTarget::read(r, LIMIT)?;
                 let act = match tag {
@@ -275,6 +283,7 @@ impl Intent {
             query,
             rule_revision,
             parent_snapshot,
+            mutation_fragment,
             action,
         };
         value.append(&mut Vec::new())?;

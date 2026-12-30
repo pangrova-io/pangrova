@@ -70,7 +70,18 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
 
     static MetaPaimonInsert open(MetaManagedInsert authority, SqlSessionAdmission admission, ConnectorSession session,
             QualifiedTableName name, CatalogDescriptor descriptor, Access access, MetaPaimonPrivateCreation.Original privateWriter) {
-        var target = new Target(authority, admission, session, name, descriptor, privateWriter);
+        return openTarget(authority, admission, session, name, descriptor, access, privateWriter, null);
+    }
+
+    static MetaPaimonInsert openMutation(MetaManagedInsert authority, SqlSessionAdmission admission, ConnectorSession session,
+            QualifiedTableName name, CatalogDescriptor descriptor, Access access, MetaPaimonMutationLease source) {
+        return openTarget(authority, admission, session, name, descriptor, access, null, java.util.Objects.requireNonNull(source));
+    }
+
+    private static MetaPaimonInsert openTarget(MetaManagedInsert authority, SqlSessionAdmission admission, ConnectorSession session,
+            QualifiedTableName name, CatalogDescriptor descriptor, Access access, MetaPaimonPrivateCreation.Original privateWriter,
+            MetaPaimonMutationLease mutation) {
+        var target = new Target(authority, admission, session, name, descriptor, privateWriter, mutation);
         var selected = target.select(access);
         var row = target.read(selected);
         var properties = new MetaPaimonTables(authority.catalogs(), authority.projection(),
@@ -86,7 +97,8 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             var accepted = row.published().map(head -> {
                 target.requireRole(row.tenant());
                 var deadline = selected.limit(CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission));
-                var original = privateWriter == null ? access.runtime().paimonCatalog().retained(row, deadline, access.workflow())
+                var original = mutation != null ? access.runtime().paimonCatalog().foregroundOriginal(mutation.pin(),row,deadline,access.workflow())
+                        : privateWriter == null ? access.runtime().paimonCatalog().retained(row, deadline, access.workflow())
                         : access.runtime().paimonCatalog().privateIssuerOriginal(row, admission.queryId(), deadline, access.workflow());
                 return new MetaPaimonParent(original.bind(head.bind(schema.root())), original.members());
             });
@@ -114,7 +126,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         if (pending == null || !(writes.managedApproval(query, pending) instanceof Selected selected)
                 || selected.admission() != writes.requireAdmission(query, pending)
                 || !pending.authorizationReceipt().equals(selected.receipt())
-                || !"INSERT".equals(pending.allocationIntent().sqlWriteMode())
+                || !selected.acceptedMode().equals(pending.allocationIntent().sqlWriteMode())
                 || pending.copyFile() != null || pending.cdcSource() != null) {
             throw new SecurityException("Missing original Paimon INSERT");
         }
@@ -135,8 +147,15 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
     }
 
     private record Target(MetaManagedInsert authority, SqlSessionAdmission admission, ConnectorSession session,
-            QualifiedTableName name, CatalogDescriptor descriptor, MetaPaimonPrivateCreation.Original privateWriter) {
+            QualifiedTableName name, CatalogDescriptor descriptor, MetaPaimonPrivateCreation.Original privateWriter,
+            MetaPaimonMutationLease mutation) {
         Access current() {
+            if (mutation != null) {
+                var access = authority.catalogs().managedTableAccess(admission.foregroundProof().orElseThrow().identity(),
+                        admission.tenantId(),name.catalog(),name.schema(),true);
+                access.requirePaimonMutation(mutation.policy());
+                return access;
+            }
             if (privateWriter == null) return authority.authorize(admission, name);
             privateWriter.requireWriter(admission, name);
             return authority.catalogs().read(admission.foregroundProof().orElseThrow().identity());
@@ -172,6 +191,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         }
 
         Schema read(MetaPaimonTables.Selection selection) {
+            if (mutation != null) return mutation.current(selection.access());
             var grant = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission);
             return privateWriter == null ? selection.read(SchemaPurpose.APPEND, selection.limit(grant))
                     : selection.readPrivateIssuer(admission.queryId(), selection.limit(grant));
@@ -224,6 +244,20 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
                 .orElseThrow();
     }
 
+    private String acceptedDeletePlanSha256;
+
+    synchronized void confirmDeletePlan(com.google.protobuf.ByteString plan,boolean bind) {
+        var mutation=mutation().orElseThrow();
+        if (!"DELETE".equals(mutation.policy().actions().statementMode()) || plan.isEmpty() || plan.size()>65536) {
+            throw new SecurityException("Missing bounded original matched DELETE plan");
+        }
+        var sha=org.pangrova.common.crypto.Sha256Digests.sha256Hex(plan.toByteArray());
+        if (bind && acceptedDeletePlanSha256==null) acceptedDeletePlanSha256=sha;
+        if (!sha.equals(acceptedDeletePlanSha256)) throw new SecurityException("Immutable SQL DELETE plan changed");
+    }
+
+    Optional<MetaPaimonMutationLease> mutation() { return Optional.ofNullable(target.mutation()); }
+
     boolean privateFirstWriter() { return target.privateWriter() != null; }
 
     /** Only the already-open INSERT owner may inspect its original write declaration; not a read handle. */
@@ -269,6 +303,10 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
                     lease.parent.parentSnapshot(), entry.commitFingerprint());
             var client = access.runtime().paimonCatalog().publication(lease.parent, journal.permit(),
                     deadline, access.workflow());
+            if (selected.paimonMutationActions().isPresent()) {
+                if (entry.fragments().size()!=1 || !"DELETE".equals(entry.writeMode())) throw new SecurityException("Unqualified original Paimon mutation");
+                client=client.forOriginalDelete(entry.fragments().get(0));
+            }
             var publication = new MetaPaimonPublication(plan, lease.accepted, entry.fragments(), client,
                     table::requireCurrent,
                     command -> journal.candidate(command, deadline, access.workflow()), journal::confirm);
@@ -312,6 +350,19 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         SqlSessionAdmission admission() { return lease.target.admission(); }
         Schema parent() { return lease.parent; }
         boolean privateFirstWriter() { return lease.privateFirstWriter(); }
+        @Override public void bindPaimonDeletePlan(com.google.protobuf.ByteString authorizedPlan) {
+            requireCurrent();
+            lease.confirmDeletePlan(authorizedPlan,true);
+        }
+
+        @Override public Optional<org.pangrova.protocol.catalog.PaimonMutationActions> paimonMutationActions() {
+            return lease.mutation().map(source -> source.policy().actions());
+        }
+
+        String acceptedMode() {
+            return paimonMutationActions().map(org.pangrova.protocol.catalog.PaimonMutationActions::statementMode)
+                    .orElse("INSERT");
+        }
 
         Access privateAccess() {
             if (!privateFirstWriter()) throw new SecurityException("Missing exact private Paimon writer");
@@ -344,6 +395,9 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
                     .orElseThrow()) {
                 // The native declaration, not a coordinator heuristic, selects exclusive PK/sequence writers.
                 boolean exclusive = sdk.call(format -> format.requiresSingleIssuedWriter(seed));
+                if (paimonMutationActions().isPresent() && (!exclusive || snapshotId() <= 0)) {
+                    throw new SecurityException("A fixed-PK mutation requires one exclusive positive parent");
+                }
                 return new OriginalSdkWritePlan(owner, tenant, com.google.protobuf.ByteString.copyFrom(output),
                         task -> lease.winners.issue(task, requireCurrent().allocation(task)), exclusive, 0,
                         org.pangrova.protocol.catalog.PaimonAppendWinner.MAX_ELECTED, exclusive ? null : (plan, workers) -> {
@@ -364,7 +418,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
         List<OriginalSdkWriteIssuance> requireJournal(WriteCommitEntry entry) {
             if (!entry.queryId().equals(admission().queryId()) || !receipt.equals(entry.authorizationReceipt())
                     || entry.fragments().isEmpty() || entry.cdcSource() != null || entry.copyFile() != null
-                    || !"INSERT".equals(entry.writeMode()) || entry.baseSnapshotId() != snapshotId()) {
+                    || !acceptedMode().equals(entry.writeMode()) || entry.baseSnapshotId() != snapshotId()) {
                 throw new SecurityException("Paimon journal differs from its original INSERT");
             }
             var initial = lease.context.original();
@@ -372,7 +426,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
                     entry.baseSnapshotId(), entry.writeOutputBinding(), entry.commitFingerprint(), true);
             var plan = new PaimonStagedObject.Plan(initial.root(), parent().currentReference(),
                     parent().parentSnapshot(), entry.commitFingerprint());
-            var issued = lease.winners.requireJournal(entry, plan, initial.seed().sha256());
+            var issued = lease.winners.requireJournal(entry, plan, initial.seed().sha256(), paimonMutationActions());
             var provider = initial.declaration().provider();
             try (var service = lease.factory.acquireService(provider, PaimonCatalogFormat.class).orElseThrow()) {
                 service.call(format -> {

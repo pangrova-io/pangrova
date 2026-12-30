@@ -55,6 +55,7 @@ pub(in crate::source) mod lance_read_control;
 pub(in crate::source) mod dataset_flight;
 pub(super) mod paimon;
 pub(super) mod paimon_publication;
+pub(in crate::source) mod paimon_mutation;
 pub(super) mod privilege;
 mod quality;
 mod quality_result;

@@ -678,6 +678,14 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 metadataSchema(publication.root(), seed, true));
     }
 
+    @Override public ConnectorReadSelection mutationMetadata(PaimonRetainedPublication publication, PaimonInitialSchema seed) {
+        var schema = metadataSchema(publication.root(), seed, true);
+        if (publication.snapshot() <= 0 || !PaimonFixedPrimaryKeyWriteEffect.supportsInsert(schema)) {
+            throw new IllegalArgumentException("The original current Paimon declaration is not a fixed primary-key table");
+        }
+        return PaimonRetainedReadSelection.forMutation(publication,schema);
+    }
+
     @Override public ConnectorReadSelection emptySelection(org.pangrova.protocol.catalog.PaimonServingCatalog.Initial initial) {
         return PaimonRetainedReadSelection.fromInitial(initial,
                 metadataSchema(initial.root(), initial.seed(), false));

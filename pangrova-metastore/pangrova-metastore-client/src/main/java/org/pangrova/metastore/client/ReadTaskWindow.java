@@ -54,6 +54,10 @@ public final class ReadTaskWindow {
         public static final Source EMBEDDING = new Source(null, "embedding-output/v1");
         public static final Source DATASET_BLOB_FLIGHT = new Source(null, "dataset-blob-flight/v1");
         public static final Source TABLE_FREE = new Source(null, "table-free-output/v1");
+        public static Source paimonDelete(PaimonCatalogClient.Schema row, String acceptance, TaskRequest task) {
+            return new Source(task.getSplitsList(), PaimonDeleteWindow.identity(row, acceptance, task), ByteString.EMPTY);
+        }
+        boolean originalPaimonMutation() { return PaimonDeleteWindow.matches(window); }
         private static final Source PAIMON_INSERT = new Source(null, "paimon-insert-output/v1");
         private static final Source INSERT = new Source(null, "iceberg-insert-output/v1");
 
@@ -178,7 +182,7 @@ public final class ReadTaskWindow {
 
         private boolean externalWrite() {
             return window.startsWith(ByteString.copyFromUtf8("lance-ordinary/v1/"))
-                    || originalMaterializationWriter() || remoteShuffle() || compaction || this == INSERT || partitionedIcebergInsert() || this == PAIMON_INSERT || event != null
+                    || originalMaterializationWriter() || remoteShuffle() || compaction || this == INSERT || partitionedIcebergInsert() || this == PAIMON_INSERT || originalPaimonMutation() || event != null
                     || (window.equals(ByteString.copyFromUtf8(MATERIALIZATION))
                     || window.equals(ByteString.copyFromUtf8("materialization-empty-output/v1")));
         }
@@ -582,6 +586,18 @@ public final class ReadTaskWindow {
     /** Commit one finished and drained output with the verified exact version of its full report. */
     public TaskWindowRecovery.Operation complete(ByteString operation, Instant deadline, TaskAdmissionSealRequest seal,
             TaskReport report, ExactObjectRevision outputManifest, String verifiedSha256) {
+        return complete(operation,deadline,seal,report,outputManifest,verifiedSha256,null);
+    }
+
+    public boolean originalPaimonMutation() { return source.originalPaimonMutation(); }
+
+    public void requireOriginalPaimonDelete(TaskAdmissionSealRequest seal, TaskReport report, byte[] fragment) {
+        require(source.originalPaimonMutation() && originalSeal.equals(seal), "Foreign original DELETE result");
+        PaimonDeleteWindow.encode(source.id(),seal,requireFinished(seal,report),fragment);
+    }
+
+    public TaskWindowRecovery.Operation complete(ByteString operation, Instant deadline, TaskAdmissionSealRequest seal,
+            TaskReport report, ExactObjectRevision outputManifest, String verifiedSha256, byte[] originalPaimon) {
         var actual = requireFinished(seal, report);
         var exact = new ObjectRef(outputManifest, verifiedSha256);
         require(outputManifest.sizeBytes() == actual.getSerializedSize()
@@ -593,6 +609,9 @@ public final class ReadTaskWindow {
                 .setDrainState(TaskWindowDrainState.TASK_WINDOW_DRAIN_STATE_DRAINED)
                 .setWinningAttemptNumber(1).setCanonicalOutputManifestRef(reference(exact))
                 .addCoverage(TaskWindowInterval.newBuilder().setStart(ordinal).setEnd(ordinal));
+        require(source.originalPaimonMutation()==(originalPaimon!=null),"Missing or foreign Paimon DELETE result");
+        if (source.originalPaimonMutation()) completion.setOriginalPaimonMutationReport(
+                PaimonDeleteWindow.encode(source.id(),seal,actual,originalPaimon));
         if (source.originalMaterializationWriter()) completion.setOriginalMaterializationReport(actual.toByteString());
         var draft = request(operation, deadline).setComplete(completion);
         var digest = TaskWindowCompletion.reportDigest(draft.build(), task);
@@ -622,7 +641,7 @@ public final class ReadTaskWindow {
     private TaskReport requireFinished(TaskAdmissionSealRequest seal, TaskReport report) {
         var actual = requireDrained(seal, report);
         require(actual.getState() == TaskState.TASK_STATE_FINISHED, "Expected a finished task");
-        if (source.originalMaterializationWriter())
+        if (source.originalMaterializationWriter() || source.originalPaimonMutation())
             require(actual.getSerializedSize() <= TaskWindowCompletion.MAX_DEPENDENCY_REPORT_BYTES,
                     "Original dependency completion exceeds bounded proof");
         if (source.event != null) return actual;

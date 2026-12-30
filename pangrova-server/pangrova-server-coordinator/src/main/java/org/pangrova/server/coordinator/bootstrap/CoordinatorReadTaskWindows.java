@@ -52,6 +52,7 @@ final class CoordinatorReadTaskWindows {
     private final Path admission;
 
     CoordinatorReadTaskWindows(TaskWindowObjects objects, Path admission, CoordinatorTaskTracker tasks) {
+        tasks.bindOriginalPaimonDeleteWinner((request,report)->originalPaimonDelete(tasks,request,report));
         this.objects = objects;
         this.admission = admission;
         tasks.addExecutionDrainListener(this::drain);
@@ -147,6 +148,20 @@ final class CoordinatorReadTaskWindows {
         required(event.queryId(), event.taskId()).requireDispatched(event);
     }
 
+    private void originalPaimonDelete(CoordinatorTaskTracker tasks,org.pangrova.protocol.rest.task.SubmitTaskRequest request,
+            org.pangrova.protocol.rest.task.TaskStatusReport report) {
+        Pending pending;
+        synchronized(outstanding){pending=outstanding.get(new Key(report.queryId(),report.taskId()));}
+        // External catalogs without a PMW window keep their original path. They cannot enter the PMW Meta publisher.
+        if(pending==null || !pending.window.originalPaimonMutation())return;
+        var publication=tasks.requireOriginalPaimonDeleteResult(request,report);
+        try {
+            pending.drain(publication.canonicalStatus(),publication.writeResult().commitMetadata());
+        } catch (IOException failure) {
+            throw new IllegalStateException("Cannot confirm original Paimon DELETE before query publication",failure);
+        }
+    }
+
     private void drain(TaskReport report) {
         Pending pending;
         synchronized (outstanding) {
@@ -155,7 +170,7 @@ final class CoordinatorReadTaskWindows {
         }
         if (pending == null) return;
         try {
-            pending.drain(report);
+            pending.drain(report,null);
         } catch (IOException failure) {
             throw new IllegalStateException("Cannot retain exact task window completion", failure);
         }
@@ -193,6 +208,7 @@ final class CoordinatorReadTaskWindows {
         private boolean dispatched;
         private TaskWindowMutationRequest terminal;
         private String terminalDigest;
+        private TaskReport originalPaimonDrain;
         private org.pangrova.filesystem.api.object.ReservedObjectTransfer.Verified verifiedReport;
         private final boolean remote;
         private final PaimonGroup group;
@@ -200,6 +216,8 @@ final class CoordinatorReadTaskWindows {
 
         private Pending(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, ReadTaskWindow window,
                 TaskAdmissionSealRequest seal, String tenant, TaskWindowCustody custody, Permit permit, PaimonGroup group) {
+            if (window.originalPaimonMutation()!=permit.approval().startsWith(org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER))
+                throw new SecurityException("Foreign signed DELETE window");
             this.group=group;
             this.permit = permit;
             this.remote = permit.event().issuance().drainIdentity().remoteShuffle();
@@ -316,10 +334,23 @@ final class CoordinatorReadTaskWindows {
             return status.getReceipt();
         }
 
-        synchronized void drain(TaskReport report) throws IOException {
+        synchronized void drain(TaskReport report,byte[] originalPaimon) throws IOException {
             if (!dispatched || !report.getAttempt().equals(seal.getAttempt())) {
                 throw new IllegalStateException("Drain does not name the original dispatched read");
             }
+            if (released) {
+                if (!report.getAttempt().equals(seal.getAttempt())) throw new IllegalStateException("Foreign retired task drain");
+                if (window.originalPaimonMutation() && report.getState()==TaskState.TASK_STATE_FINISHED) {
+                    if (!report.equals(originalPaimonDrain) && !Sha256Digests.sha256Hex(report.toByteArray()).equals(terminalDigest))
+                        throw new IllegalStateException("Conflicting original Paimon DELETE drain");
+                    return;
+                }
+            }
+            if (window.originalPaimonMutation() && report.getState()==TaskState.TASK_STATE_FINISHED) {
+                if (originalPaimon==null) throw new IllegalStateException("DELETE drain precedes its elected original result");
+                originalPaimonDrain=org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report);
+                window.requireOriginalPaimonDelete(seal,report,originalPaimon);
+            } else if (originalPaimon!=null) throw new IllegalStateException("Foreign Paimon original result");
             var bytes = report.toByteArray();
             String digest = Sha256Digests.sha256Hex(bytes);
             if (terminalDigest != null && !terminalDigest.equals(digest)) {
@@ -346,7 +377,7 @@ final class CoordinatorReadTaskWindows {
                 var output = verifiedReport;
                 var prepared = report.getState() == TaskState.TASK_STATE_FINISHED
                         ? window.complete(operation(), deadline, seal, report,
-                                output.revision(), output.sha256())
+                                output.revision(), output.sha256(), originalPaimon)
                         : window.cancel(operation(), deadline, seal, report);
                 terminal = prepared.original();
                 receipt = submit(prepared, deadline, workflow);

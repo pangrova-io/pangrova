@@ -98,10 +98,11 @@ impl SignedReadTaskApproval {
 
     const PAIMON_LOGICAL: &[u8] = b"\xffPLR";
     const PAIMON_READ: &[u8] = b"\xffPRD";
+    const PAIMON_MUTATION: &[u8] = b"\xffPMW";
     const PAIMON: &[u8] = b"\xffPWR";
 
     pub fn is_paimon(&self) -> bool {
-        self.raw.starts_with(Self::PAIMON)
+        self.raw.starts_with(Self::PAIMON) || self.raw.starts_with(Self::PAIMON_MUTATION)
     }
 
     pub fn is_insert(&self) -> bool {
@@ -249,8 +250,9 @@ impl SignedReadTaskApproval {
             paimon_read=Some(Box::new(selection));
             (None, None)
         } else if self.is_paimon() {
-            input = input.strip_prefix(Self::PAIMON)?;
-            paimon = Some(Box::new(paimon_selection(&mut input)?));
+            let mutation=input.starts_with(Self::PAIMON_MUTATION);
+            input = input.strip_prefix(if mutation {Self::PAIMON_MUTATION} else {Self::PAIMON})?;
+            paimon = Some(Box::new(if mutation { paimon_writer(&mut input,true)? } else { paimon_selection(&mut input)? }));
             (None, None)
         } else if self.is_materialization_reader() {
             input = input.strip_prefix(Self::MATERIALIZATION_READER)?;
@@ -474,6 +476,8 @@ impl SignedReadTaskApproval {
             b"pangrova.paimon-read-roster.v2\0".to_vec()
         } else if paimon_read.is_some() {
             b"pangrova.paimon-read-task.v1\0".to_vec()
+        } else if paimon.as_ref().is_some_and(|t|t.mutation_read.is_some()) {
+            b"pangrova.paimon-current-mutation.v1\0".to_vec()
         } else if paimon.as_ref().is_some_and(|t|t.cohort.is_some()) {
             b"pangrova.paimon-write-cohort.v2\0".to_vec()
         } else if paimon.is_some() {
@@ -618,10 +622,22 @@ fn quality_selection(
 fn paimon_selection(
     input: &mut &[u8],
 ) -> Option<meta_protocol::source::paimon::PaimonAppendTarget> {
-    // Worker independently checks the plan and the exact output handle against the same canonical seal.
+    paimon_writer(input,false)
+}
+
+fn paimon_writer(input: &mut &[u8], mutation: bool) -> Option<meta_protocol::source::paimon::PaimonAppendTarget> {
+    // The original Worker independently compares the signed plan, sink and complete bucket roster to its canonical task.
     digest(input)?;
     digest(input)?;
-    let target = meta_protocol::source::paimon::PaimonAppendTarget {
+    let source_binding=if mutation {
+        digest(input)?; // original ordered complete split digest
+        let binding=digest(input)?;
+        // v1 deliberately supports only fixed-PK DELETE with exactly the DELETE action.
+        if input.split_off(..2)? != [1,4] { return None; }
+        Some(binding)
+    } else {None};
+    let mut target = meta_protocol::source::paimon::PaimonAppendTarget {
+        mutation_read:None,
         parent_snapshot: u64::from_be_bytes(input.split_off(..8)?.try_into().ok()?),
         authorization_revision: number(input)?,
         catalog: text(input)?,
@@ -639,7 +655,7 @@ fn paimon_selection(
         schema_sha256: digest(input)?,
         output_sha256: digest(input)?,
         authorization_sha256: digest(input)?,
-        cohort: if input.first() == Some(&0xff) {
+        cohort: if !mutation && input.first() == Some(&0xff) {
             *input = input.strip_prefix(b"\xffPWC")?;
             let [count,ordinal] = input.split_off(..2)?.try_into().ok()?;
             if !(2..=16).contains(&count) || ordinal >= count { return None; }
@@ -647,6 +663,18 @@ fn paimon_selection(
         } else {None},
     };
     target.reference_revision.sequence().ok()??;
+    if let Some(binding)=source_binding {
+        if target.parent_snapshot==0 {return None;}
+        let head_revision=number(input)?;
+        let request_sha256=digest(input)?;
+        let (groups,members)=meta_protocol::source::paimon::logical_reader::decode(input,&binding)?;
+        target.mutation_read=Some(Box::new(meta_protocol::source::paimon::PaimonReadTarget {
+            logical_groups:Some(groups),authorization_revision:target.authorization_revision,
+            catalog:target.catalog.clone(),incarnation:target.incarnation.clone(),catalog_revision:target.catalog_revision,
+            schema:target.schema.clone(),table:target.table.clone(),uuid:target.uuid,head_revision,
+            snapshot:target.parent_snapshot,request_sha256,members
+        }));
+    }
     (target.uuid != [0; 16] && target.schema_id <= 1).then_some(target)
 }
 

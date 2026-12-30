@@ -47,6 +47,26 @@ public final class PaimonAppendWinner {
         return fixed;
     }
 
+    /**
+     * Unlike the source-free INSERT path, a DELETE/MERGE can only have one fixed writer on a
+     * positive original snapshot. Even a zero-effect mutation has a typed fixed receipt; an empty
+     * INSERT envelope must not be reinterpreted as that original.
+     */
+    public static PaimonFixedIssuedOutputs restoreMutation(PaimonStagedObject.Plan plan, String handleSha256,
+            String seedSha256, PaimonMutationActions actions, byte[] metadata) {
+        if (actions == null || plan.parentSnapshot() <= 0 || !Sha256Digests.isSha256Hex(seedSha256)
+                || metadata == null || !PaimonFixedWorkerWriteReceipt.isEnvelope(metadata)) {
+            throw new IllegalArgumentException("Missing original fixed-PK parent or mutation receipt");
+        }
+        var receipt = PaimonFixedWorkerWriteReceipt.decode(metadata);
+        if (receipt.mode() != actions.mode() || !seedSha256.equals(receipt.seedSha256())) {
+            throw new IllegalArgumentException("Fixed-PK mutation receipt differs from its SQL mode or original seed");
+        }
+        var issued = receipt.restoreAllocation(plan, handleSha256);
+        if (!issued.requiresExclusiveWriter()) throw new IllegalArgumentException("Mutation writer was not exclusive");
+        return issued;
+    }
+
     /** Allow an identical replay while rejecting replacement of the result after election. */
     public void requireSame(PaimonAppendWinner other) {
         if (other == null || !allocation.equals(other.allocation) || !receipt.equals(other.receipt)

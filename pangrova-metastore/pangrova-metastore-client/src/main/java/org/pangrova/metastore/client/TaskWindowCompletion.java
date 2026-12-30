@@ -47,6 +47,8 @@ public final class TaskWindowCompletion {
         action.getReportSha256().writeTo(out);
         if (!action.getOriginalMaterializationReport().isEmpty())
             frame(out, action.getOriginalMaterializationReport());
+        if (!action.getOriginalPaimonMutationReport().isEmpty())
+            frame(out, action.getOriginalPaimonMutationReport());
     }
 
     static void requirePurpose(TaskWindowMutationRequest input) {
@@ -61,6 +63,13 @@ public final class TaskWindowCompletion {
                     && action.getDrainState() == TaskWindowDrainState.TASK_WINDOW_DRAIN_STATE_DRAINED),
                 "Dependency completion must contain the exact original Native report");
         if(dependency)nativeFragment(action,sourceCount(input.getWindowId()));
+        boolean mutation=PaimonDeleteWindow.matches(input.getWindowId());
+        require(mutation==!action.getOriginalPaimonMutationReport().isEmpty() && (!mutation
+                || input.getWindowAttemptNumber()==1 && action.getSlotIndex()==0 && action.getAttemptNumber()==1
+                && action.getWinningAttemptNumber()==1 && action.getOutcome()==TaskWindowOutcome.TASK_WINDOW_OUTCOME_FINISHED
+                && action.getDrainState()==TaskWindowDrainState.TASK_WINDOW_DRAIN_STATE_DRAINED),
+                "Missing or foreign current Paimon mutation report");
+        if (mutation) currentDeleteFragment(input);
     }
 
     private static ByteString originalPrefix(ByteString id){
@@ -75,7 +84,28 @@ public final class TaskWindowCompletion {
     }
 
     private static ByteString nativeFragment(TaskWindowCompleteAction action,int sources) {
-        var raw = action.getOriginalMaterializationReport();
+        return nativeFragment(action, sources, action.getOriginalMaterializationReport());
+    }
+
+    private static ByteString currentDeleteFragment(TaskWindowMutationRequest input) {
+        var action=input.getComplete();
+        var raw=action.getOriginalPaimonMutationReport();
+        try {
+            var original=PaimonDeleteWindow.decode(input.getWindowId(),raw);
+            var digest=nativeFragment(action,1,original.report());
+            var report=org.pangrova.protocol.v2.TaskReport.parseFrom(original.report());
+            require(original.seal().getCanonicalRequestChecksum().getDigest().equals(action.getRequestChecksum()),
+                    "DELETE SDK fragment does not belong to the dispatched request");
+            require(report.getAttempt().getStageId()==0 && report.getAttempt().getPartitionId()==0,
+                    "Foreign original DELETE task output");
+            PaimonDeleteWindow.requireCoverage(input.getWindowId(),report.getCoverage());
+            return digest;
+        } catch (IOException malformed) {
+            throw new IllegalArgumentException("Malformed original DELETE report",malformed);
+        }
+    }
+
+    private static ByteString nativeFragment(TaskWindowCompleteAction action,int sources,ByteString raw) {
         require(raw.size() > 0 && raw.size() <= MAX_DEPENDENCY_REPORT_BYTES,
                 "Original dependency report exceeds bounded proof");
         try {
@@ -136,6 +166,9 @@ public final class TaskWindowCompletion {
             if (!action.getOriginalMaterializationReport().isEmpty()) {
                 out.writeByte(0x7d);
                 nativeFragment(action,sourceCount(draft.getWindowId())).writeTo(out);
+            } else if (!action.getOriginalPaimonMutationReport().isEmpty()) {
+                out.writeByte(0x7d);
+                currentDeleteFragment(draft).writeTo(out);
             }
         } catch (IOException impossible) {
             throw new AssertionError(impossible);

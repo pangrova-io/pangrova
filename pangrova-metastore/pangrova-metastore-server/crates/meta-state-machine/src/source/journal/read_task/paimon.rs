@@ -40,6 +40,32 @@ pub(super) fn authorized(
         && target.schema_sha256 == row.schema_sha256)
 }
 
+/// No implicit INSERT and no private issuer. The original live foreground reader and original
+/// current table must agree in the same read cut as this actor's actual SELECT/ALTER/DELETE rights.
+pub(super) fn matched_delete(
+    selected:&mut Selected<'_,'_>,approval:&ReadTaskApproval,target:&PaimonAppendTarget,
+    owner:&published::DdlExecutionOwner,
+)->io::Result<bool>{
+    let Some(input)=target.mutation_read.as_deref() else {return Ok(false);};
+    if target.cohort.is_some() || target.parent_snapshot==0 || target.output_sha256==[0;32] || target.authorization_sha256==[0;32]
+        || input.logical_groups.is_none() || input.snapshot!=target.parent_snapshot
+        || input.catalog!=target.catalog || input.incarnation!=target.incarnation || input.catalog_revision!=target.catalog_revision
+        || input.schema!=target.schema || input.table!=target.table || input.uuid!=target.uuid
+        || input.authorization_revision!=target.authorization_revision {return Ok(false);}
+    let Some(acl)=crate::source::load_acl(selected,&approval.tenant,&approval.principal)? else {return Ok(false);};
+    let refs=acl.refs();
+    let Ok(privileges)=acl.view(&refs).scope_privileges(&approval.principal,&approval.tenant) else {return Ok(false);};
+    if ["SELECT","ALTER","DELETE"].iter().any(|p|privileges.require(&target.catalog,Some(&target.schema),None,p).is_err()) {return Ok(false);}
+    let Some(row)=declaration::current_parent(selected,&approval.tenant,&approval.principal,&target.catalog,
+        &target.incarnation,target.catalog_revision,&target.schema,&target.table,
+        meta_protocol::managed::iceberg::PaimonSchemaPurpose::Describe)? else {return Ok(false);};
+    if target.authorization_revision!=row.authorization_revision || target.uuid!=row.declaration.uuid
+        || target.declaration_sha256!=row.declaration_sha256 || target.reference_revision!=row.current_reference()
+        || target.parent_snapshot!=row.parent_snapshot() || target.schema_id!=row.schema_id || target.schema_sha256!=row.schema_sha256
+        || !row.publication.as_ref().is_some_and(|h|h.applied==input.head_revision && h.request_sha256==input.request_sha256) {return Ok(false);}
+    read_allowed(selected,approval,input,owner)
+}
+
 /// Reconstruct the exact physical member selected by the Worker. A newer
 /// publication, changed policy, or foreign slot invalidates this approval.
 pub(super) fn read_allowed(

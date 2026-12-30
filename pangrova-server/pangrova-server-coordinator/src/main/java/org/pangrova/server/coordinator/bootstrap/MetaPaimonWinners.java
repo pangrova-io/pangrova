@@ -82,14 +82,20 @@ final class MetaPaimonWinners {
     }
 
     synchronized List<OriginalSdkWriteIssuance> requireJournal(WriteCommitEntry entry,
-            PaimonStagedObject.Plan plan, String seed) {
+            PaimonStagedObject.Plan plan, String seed,
+            java.util.Optional<org.pangrova.protocol.catalog.PaimonMutationActions> mutation) {
         var fragments = entry.fragments();
         if (!originalPieces.isEmpty() && originalPieces.size()!=planned.size() || fragments.isEmpty() || fragments.size() != byTask.size() || !planned.equals(byPartition.keySet())) throw denied();
+        if (mutation.isPresent() && (fragments.size() != 1 || byTask.size()!=1 || !originalPieces.isEmpty()
+                || !byTask.values().iterator().next().exclusive()
+                || !mutation.orElseThrow().statementMode().equals(entry.writeMode()))) throw denied();
         var handle = OriginalSdkWriteIssuance.originalOutputHandleSha256(entry.writeOutputBinding());
         var tasks = new HashSet<String>();
         var result = new ArrayList<OriginalSdkWriteIssuance>(fragments.size());
         for (var fragment : fragments) {
-            var issued = PaimonAppendWinner.restore(plan, handle, seed, fragment);
+            var issued = mutation.isPresent()
+                    ? PaimonAppendWinner.restoreMutation(plan, handle, seed, mutation.orElseThrow(), fragment)
+                    : PaimonAppendWinner.restore(plan, handle, seed, fragment);
             var selected = byTask.get(issued.taskId());
             if (selected == null || !tasks.add(issued.taskId()) || !entry.queryId().equals(issued.executionId())
                     || !issued.matchesOriginalOwner(entry.ownerId(), entry.ownerIncarnation(), entry.executionFencingToken())) {

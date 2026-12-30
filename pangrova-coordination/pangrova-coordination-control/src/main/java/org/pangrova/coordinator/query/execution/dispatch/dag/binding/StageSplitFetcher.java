@@ -126,6 +126,14 @@ public final class StageSplitFetcher {
                 sourcePlan.requireCurrent();
                 return new FetchedSplits(interval.splits(),sourcePlan,false,Optional.of(interval));
             }
+            if (sources.size()==1 && "DELETE".equals(writeMode) && materialization.isEmpty() && filter==null
+                    && overrides.isEmpty() && session.sourceSnapshots().isEmpty() && fileGranularity==FileGranularity.WHOLE_OBJECT
+                    && "PAIMON".equals(sources.get(0).relationAuthority().selected().orElseThrow().identity().format())) {
+                var admitted=splitSource.preparePaimonDelete(sources.get(0),session);
+                if (admitted.verifiedEmpty() || admitted.splits().isEmpty()) throw new SecurityException("Missing pinned Paimon inputs");
+                sourcePlan.requireCurrent();
+                return new FetchedSplits(admitted.splits(),sourcePlan,false,Optional.of(admitted));
+            }
             if (sources.size() != 1 || materialization.isPresent()
                     || writeMode != null && !"INSERT".equals(writeMode) || filter != null
                     || !overrides.equals(session.sourceSnapshots()) || fileGranularity == null) {

@@ -74,24 +74,14 @@ pub(in crate::source) fn authorize(
     } else if !journal::write::has_redo(selected, q)? {
         return Ok(None);
     }
-    use crate::source::table::declaration::private_writer;
-    let Some(parent) = private_writer::parent(
-        selected,
-        &t.tenant,
-        &scope.principal,
-        &t.catalog,
-        &t.catalog_incarnation,
-        scope.catalog_revision,
-        &t.schema,
-        &t.table, &q.owner.execution_id, private_writer::Issuer::Accepted(&q.owner, q.acceptance_sha256), route, now,
-    )?
+    let Some((parent,fragment)) = super::paimon_mutation::writer(selected,q,route,now)?
     else {
         return Ok(None);
     };
     let Some(roster) = selected.write_quality_rules(route, q, now, provider)? else {
         return Ok(None);
     };
-    if parent.head_revision() != q.expected_head_revision
+    if fragment!=intent.mutation_fragment || parent.head_revision() != q.expected_head_revision
         || parent.parent_snapshot() != intent.parent_snapshot
         || parent.authorization_revision != scope.authorization_revision
         || parent.declaration.uuid != t.table_uuid
@@ -152,6 +142,7 @@ pub(in crate::source) fn closure(
     };
     let same = |v: &Cell| {
         v.original.query == intent.query && v.original.rule_revision == intent.rule_revision
+            && v.original.mutation_fragment==intent.mutation_fragment
     };
     let mut digest = Sha256::new();
     if commit.membership.is_none() {
@@ -186,7 +177,10 @@ pub(in crate::source) fn closure(
     let Some(expected) = commit.membership else {
         // The SDK validated the elected seal and allocation before dispatch.
         // Recheck the stored envelope framing and exact parent in the authority.
-        return Ok(if empty.starts_with(b"PPC2") {
+        return Ok(if let Some(fragment)=intent.mutation_fragment {
+            if commit.parent_snapshot==0{return Ok(false);}
+            meta_protocol::source::paimon::mutation::empty(&empty,commit.parent.0,fragment)
+        } else if empty.starts_with(b"PPC2") {
             model::empty::cohort(&empty, &commit.parent.0, &intent.query.owner)
         } else {
             empty_receipt(&empty, &commit.parent.0)

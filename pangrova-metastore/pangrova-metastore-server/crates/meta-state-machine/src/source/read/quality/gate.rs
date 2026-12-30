@@ -45,11 +45,9 @@ impl Selected<'_, '_> {
             return Ok(None);
         }
         let t = &scope.target;
-        use crate::source::table::declaration::{append_parent, private_writer};
+        use crate::source::table::declaration::append_parent;
         let row = match issuer {
-            Some((query, route)) => private_writer::parent(self, &t.tenant, &scope.principal, &t.catalog,
-                &t.catalog_incarnation, scope.catalog_revision, &t.schema, &t.table, &query.owner.execution_id,
-                private_writer::Issuer::Accepted(&query.owner, query.acceptance_sha256), route, now)?,
+            Some((query, route)) => crate::source::apply::paimon_mutation::writer(self,query,route,now)?.map(|(row,_)|row),
             None => append_parent(self, &t.tenant, &scope.principal, &t.catalog, &t.catalog_incarnation,
                 scope.catalog_revision, &t.schema, &t.table)?,
         };

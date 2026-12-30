@@ -258,6 +258,8 @@ final class QuerySchedulingEngine {
         var admitted = ensureWriteContextRegistered(
                 session, write, materialization, originalInput,
                 statement instanceof MergeStatement || plannedQuery.usesStableRowUpdate()
+                        || statement instanceof DeleteStatement && write.deleteMutationMode() == DeleteMutationMode.MATCHED_ROWS
+                                && writeCommitTracker != null && writeCommitTracker.managedInserts().isPresent()
                         ? Optional.of(plannedQuery) : Optional.empty());
         var registered = writeCommitTracker.peekWriteState(session.queryId());
         if (registered == null) {
@@ -314,7 +316,10 @@ final class QuerySchedulingEngine {
             throw new IllegalStateException(
                     "Distributed write requires a catalog registry to create its commit context");
         }
-        if (managed.isPresent() && (deps.catalogRegistry() != null || !"INSERT".equals(dmlCtx.writeMode())
+        boolean fixedMutation = managed.isPresent() && mutation.isPresent()
+                && ("DELETE".equals(dmlCtx.writeMode()) || "MERGE".equals(dmlCtx.writeMode()))
+                && session.sqlSessionAdmission().isPresent() && session.stageImportWrite().isEmpty();
+        if (managed.isPresent() && (deps.catalogRegistry() != null || (!fixedMutation && !"INSERT".equals(dmlCtx.writeMode()))
                 || session.internalMaterializationExecution()
                 || materialization.isPresent() || originalInput.isPresent() || dmlCtx.realtimeCreate().isPresent()
                 || !dmlCtx.partitionSpec().isEmpty())) {
@@ -331,8 +336,14 @@ final class QuerySchedulingEngine {
                     .toConnectorSession(session, catalog, schema);
             var qualifiedName = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
                     catalog, schema, table);
-            var approval = managed.map(a -> a.select(session, connectorSession, qualifiedName, observation))
+            var approval = managed.map(a -> fixedMutation
+                    ? a.selectPaimonMutation(session, connectorSession, qualifiedName, dmlCtx.writeMode(), observation)
+                    : a.select(session, connectorSession, qualifiedName, observation))
                     .orElse(null);
+            if (fixedMutation && (!(approval instanceof ManagedInsertAuthority.OriginalSdk sdk)
+                    || sdk.paimonMutationActions().filter(actions -> actions.statementMode().equals(dmlCtx.writeMode())).isEmpty())) {
+                throw new SecurityException("Missing the original fixed-PK mutation authorization");
+            }
             if (managed.isPresent()) requireManagedStage(session, approval);
             var catalogHandle = approval == null ? deps.catalogRegistry().getCatalog(catalog) : approval.catalog();
             if (catalogHandle == null) {
@@ -347,7 +358,7 @@ final class QuerySchedulingEngine {
             var stableUpdate = mutation.filter(PlannedQuery::usesStableRowUpdate)
                     .map(plan -> StableRowUpdateAdmission.bind(plan, dmlCtx, tableHandle,
                             session.tenantId(), metadata, connectorSession));
-            if (stableUpdate.isEmpty()) {
+            if (stableUpdate.isEmpty() && !(fixedMutation && "DELETE".equals(dmlCtx.writeMode()))) {
                 mutation.ifPresent(compiled -> compiled.requireCurrentMergeTarget(tableHandle));
             }
             if (approval == null) {
@@ -380,7 +391,8 @@ final class QuerySchedulingEngine {
                         ? qualifiedOriginalWrite(session, dmlCtx, catalogHandle, metadata,
                                 connectorSession, tableHandle)
                         : approval instanceof ManagedInsertAuthority.OriginalSdk
-                            && metadata.supportsOriginalSdkInsert(connectorSession, tableHandle));
+                            && (fixedMutation ? qualifiedMutation(dmlCtx, metadata, connectorSession, tableHandle)
+                                    : metadata.supportsOriginalSdkInsert(connectorSession, tableHandle)));
             if (dmlCtx.realtimeCreate().isPresent()
                     && (sdkWrite || materialization.isPresent() || admittedInput.isPresent())) {
                 throw new IllegalStateException("Original realtime CREATE requires its ordinary Native sink");
@@ -507,6 +519,17 @@ final class QuerySchedulingEngine {
             case "MERGE" -> context.mergeMutationMode() == MergeMutationMode.ORDERED_ACTIONS
                     && table.mergeMutationMode() == context.mergeMutationMode()
                     && metadata.supportsOriginalSdkMerge(connectorSession, table);
+            default -> false;
+        };
+    }
+
+    private static boolean qualifiedMutation(DmlWriteContext context, ConnectorMetadata metadata,
+            ConnectorSession session, ConnectorTableHandle table) {
+        return switch (context.writeMode()) {
+            case "DELETE" -> context.deleteMutationMode() == DeleteMutationMode.MATCHED_ROWS
+                    && table.plannedDeleteMode() == DeleteMutationMode.MATCHED_ROWS && metadata.supportsOriginalSdkDelete(session, table);
+            case "MERGE" -> context.mergeMutationMode() == MergeMutationMode.ORDERED_ACTIONS
+                    && table.mergeMutationMode() == MergeMutationMode.ORDERED_ACTIONS && metadata.supportsOriginalSdkMerge(session, table);
             default -> false;
         };
     }
@@ -843,12 +866,34 @@ final class QuerySchedulingEngine {
 
     org.pangrova.planner.analysis.FragmentedPlan ordinaryFragments(QuerySession session, PlannedQuery plan,
             org.pangrova.planner.analysis.SqlCompiler compiler, int workerCount) {
+        var fixed = fixedPaimonDelete(session,plan,compiler);
+        if (fixed.isPresent()) return fixed.orElseThrow();
         boolean usesDefaultDrivers = !session.sessionProperties().containsKey("velox.max_drivers");
         int limit = deps.dagEngine().prefersSingleReadRoot(session, plan) ? 1 : clusterParallelismLimit(workerCount);
         return compiler.fragmentQueryForCluster(plan, limit,
                 parallelism -> usesDefaultDrivers
                         ? deps.workerSelector().estimateMaximumTaskDrivers(workerCount, parallelism) : 0,
                 deps.dagEngine().supportsBroadcastExchange());
+    }
+
+    private Optional<org.pangrova.planner.analysis.FragmentedPlan> fixedPaimonDelete(QuerySession session,PlannedQuery plan, org.pangrova.planner.analysis.SqlCompiler compiler) {
+        if (writeCommitTracker==null || plan.dmlWriteTarget().isEmpty()) return Optional.empty();
+        var entry=writeCommitTracker.peekWriteState(session.queryId());
+        if (entry==null || !"DELETE".equals(entry.allocationIntent().sqlWriteMode())
+                || !entry.outputHandle().requiresOriginalSdkPublication()) return Optional.empty();
+        var approval=writeCommitTracker.managedApproval(session.queryId(),entry);
+        if (!(approval instanceof org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.OriginalSdk sdk)
+                || sdk.paimonMutationActions().isEmpty()) return Optional.empty();
+        if (!"DELETE".equals(sdk.paimonMutationActions().orElseThrow().statementMode())
+                || !sdk.receipt().equals(entry.authorizationReceipt()) || session.internalMaterializationExecution()
+                || session.stageImportWrite().isPresent()
+                || writeCommitTracker.requireAdmission(session.queryId(),entry)!=session.sqlSessionAdmission().orElseThrow()) {
+            throw new SecurityException("Fixed-PK writer lost its original SQL admission");
+        }
+        var original=sdk.requireCurrent();
+        var graph=plan.fragmentCurrentPaimonDelete(original.receipt().declaration().table(),original.tableUuid(),original.snapshotId());
+        sdk.bindPaimonDeletePlan(com.google.protobuf.ByteString.copyFrom(plan.observeWriteInput(compiler).serialized().planBytes()));
+        return Optional.of(graph);
     }
 
     private static int clusterParallelismLimit(int workerCount) {

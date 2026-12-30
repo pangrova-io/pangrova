@@ -48,6 +48,11 @@ public interface StageSplitSource {
     }
 
     /** A selected native input may enter only the original private REFRESH writer. */
+    /** One complete original PK read/write owner. Ordinary reads or writers cannot borrow this selection. */
+    default SelectedSplit preparePaimonDelete(SplitSourceDescriptor source, QuerySession session) {
+        throw new SecurityException("No original fixed-PK DELETE source");
+    }
+
     default SelectedSplit prepareSelectedMaterialization(SplitSourceDescriptor source, QuerySession session) {
         throw new SecurityException("No original selected materialization INSERT authority");
     }

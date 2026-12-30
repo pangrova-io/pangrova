@@ -220,7 +220,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
                 ? org.pangrova.protocol.catalog.MaterializationTaskContract.selected(task, approval)
                 : insert ? IcebergWriteTaskContract.selected(task, approval) : null;
         bindTask(taskId, task, selected, head,
-                approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
+                SubmitTaskRequest.isPaimonWrite(approval)
                         ? PaimonWriteTaskContract.selected(task, approval) : null, materialization ? submission : null);
     }
 
