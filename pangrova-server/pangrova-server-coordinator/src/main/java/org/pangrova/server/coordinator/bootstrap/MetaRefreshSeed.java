@@ -7,6 +7,8 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.metastore.client.IcebergInputReader.Target;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.LoadTable;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Observation;
+import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ReadResult;
+import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ReadUnavailable;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Table;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Intent;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh;
@@ -51,12 +53,15 @@ record MetaRefreshSeed(Target target, QualifiedTableName source, Table head, Met
         var found = access.runtime().managedIcebergCatalogAuthority().read(target.tenant(), target.principal(),
                 target.catalog(), target.incarnation(), target.catalogRevision(),
                 new LoadTable(target.schema(), target.table()), access.deadline(), access.workflow());
-        if (!(found instanceof Observation observation)) {
-            throw new SecurityException("Refresh head unavailable");
-        }
+        var observation = observation(found);
         access.workflow().limit(observation.expiresAt());
         requireHead(observation);
         access.requireLive();
+    }
+
+    static Observation observation(ReadResult result) {
+        if (result instanceof ReadUnavailable rejection) throw MetaMaterializationRejection.classify(rejection.reason());
+        return (Observation) result;
     }
 
     void requireHead(Observation observation) {

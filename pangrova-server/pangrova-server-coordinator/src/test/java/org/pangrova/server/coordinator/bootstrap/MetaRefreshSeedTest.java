@@ -5,6 +5,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ManagedObservation;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Observation;
+import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ReadUnavailable;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Table;
 import org.pangrova.metastore.client.IcebergInputReader.Target;
 import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec;
@@ -155,6 +156,18 @@ class MetaRefreshSeedTest {
             assertThrows(IllegalStateException.class, admission::get);
             assertThrows(IllegalStateException.class, () -> admission.freeze(intent, () -> new Frozen(10)));
         });
+    }
+
+    @Test
+    void nativeCandidateReadDoesNotTurnTransportFailureIntoPermissionDenial() {
+        var lost = new ReadUnavailable(
+                SourceAuthorityUnavailable.Reason.NO_QUORUM);
+        var denied = new ReadUnavailable(
+                SourceAuthorityUnavailable.Reason.PERMISSION_DENIED);
+        assertEquals(PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE,
+                assertThrows(PangrovaException.class, () -> MetaRefreshSeed.observation(lost)).getErrorCode());
+        assertEquals(PangrovaErrorCode.ACCESS_DENIED,
+                assertThrows(PangrovaException.class, () -> MetaRefreshSeed.observation(denied)).getErrorCode());
     }
 
     private static Target target(String tenant, String principal, long revision, String table) {

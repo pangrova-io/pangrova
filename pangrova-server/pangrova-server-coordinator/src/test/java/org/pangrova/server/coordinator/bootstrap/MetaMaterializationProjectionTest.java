@@ -88,6 +88,24 @@ class MetaMaterializationProjectionTest {
         }
     }
 
+    @Test
+    void qualifiedFieldsMustNameTheSameBoundTableAndKeepTheirOriginalGrants() {
+        var parser = new AntlrSqlParser();
+        var roster = List.of(ID, PRICE);
+        for (var qualifier : List.of("orders", "sales.orders", "lake.sales.orders")) {
+            var query = (Query) parser.parse("SELECT " + qualifier + ".id FROM orders WHERE " + qualifier + ".price > 0");
+            var bound = MetaMaterializationProjection.bind(query, "lake", "sales");
+            assertEquals(List.of("id"), MetaMaterializationProjection.select(bound, SCHEMA, roster));
+            var masked = new IcebergInputReader.Column(2, "price", true, Optional.of("mask"), Map.of());
+            assertThrows(AccessDeniedException.class, () -> MetaMaterializationProjection.select(
+                    bound, SCHEMA, List.of(ID, masked)));
+        }
+        for (var qualifier : List.of("shadow", "other.orders", "other.sales.orders", "price")) {
+            var query = (Query) parser.parse("SELECT id FROM lake.sales.orders WHERE " + qualifier + ".price > 0");
+            assertThrows(PangrovaException.class, () -> MetaMaterializationProjection.select(query, SCHEMA, roster));
+        }
+    }
+
     private static List<String> select(String projection, List<IcebergInputReader.Column> fields) {
         var query = (Query) new AntlrSqlParser().parse("SELECT " + projection + " FROM lake.sales.orders");
         return MetaMaterializationProjection.select(query, SCHEMA, fields);

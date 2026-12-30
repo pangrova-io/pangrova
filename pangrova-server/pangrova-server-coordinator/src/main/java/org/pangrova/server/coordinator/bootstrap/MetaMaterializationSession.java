@@ -314,9 +314,15 @@ final class MetaMaterializationSession {
         var logical = name(MaterializationDeclarations.object(statement.name(), context));
         var row = directory().declarations().stream().filter(value -> value.name().equals(logical))
                 .findFirst().orElseThrow(MetaMaterializationSession::missing);
-        if (row.suspended() || row.dynamicTable() != statement.dynamic() || row.sources().size() != 1
-                || !access.canManage(ManagedDdl.CREATE_TABLE, logical.catalog(), logical.schema())
+        // Classify lifecycle state only after both required grants, never disclosing a protected target.
+        if (!access.canManage(ManagedDdl.CREATE_TABLE, logical.catalog(), logical.schema())
                 || !access.canManage(ManagedDdl.ALTER, logical.catalog(), logical.schema())) throw denied();
+        if (row.dynamicTable() != statement.dynamic()) throw missing();
+        if (row.suspended()) {
+            throw new PangrovaException(PangrovaErrorCode.MATERIALIZATION_INVALID_STATE_TRANSITION,
+                    "Resume the suspended materialization before requesting a refresh");
+        }
+        if (row.sources().size() != 1) throw unavailable();
         var definition = original(row);
         if (definition.mode() != null && definition.mode() != RefreshMode.FULL
                 && definition.mode() != RefreshMode.SNAPSHOT) throw unavailable();
