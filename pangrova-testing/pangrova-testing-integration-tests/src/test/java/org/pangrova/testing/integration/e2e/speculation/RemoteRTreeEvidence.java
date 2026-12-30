@@ -16,7 +16,10 @@ record RemoteRTreeEvidence(UUID index, int generation, long epoch, List<File> fi
             String data, String artifact, long rows, ExactObjectRevision original, String sha256) {}
 
     static Optional<RemoteRTreeEvidence> read(DataInputStream input) throws IOException {
-        if (!input.readBoolean()) return Optional.empty();
+        return input.readBoolean() ? Optional.of(readPresent(input)) : Optional.empty();
+    }
+
+    static RemoteRTreeEvidence readPresent(DataInputStream input) throws IOException {
         var id = UUID.fromString(input.readUTF());
         var generation = input.readInt();
         var epoch = input.readLong();
@@ -42,6 +45,6 @@ record RemoteRTreeEvidence(UUID index, int generation, long epoch, List<File> fi
                 throw new IOException("Changed index original");
             files.add(new File(data, artifact, rows, ref, sha));
         }
-        return Optional.of(new RemoteRTreeEvidence(id, generation, epoch, List.copyOf(files)));
+        return new RemoteRTreeEvidence(id, generation, epoch, List.copyOf(files));
     }
 }

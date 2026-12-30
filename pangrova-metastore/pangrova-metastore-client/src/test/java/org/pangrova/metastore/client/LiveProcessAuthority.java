@@ -190,6 +190,13 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     if(enrolled==null)throw new IOException("Missing authenticated original commit observer");
                     try(var client=new MetaClient(enrolled)){new LiveRemoteRTree(client,source).observeCommitDrivenBloom(requests,replies);}
                 }
+                case 89 -> {
+                    var enrolled = coordinators.get(requests.readUTF());
+                    if (enrolled == null) throw new IOException("Missing enrolled OSS hash observer");
+                    try (var client = new MetaClient(enrolled)) {
+                        new LiveRemoteRTree(client, source).observeOssHash(requests, replies);
+                    }
+                }
                 case 65 -> {
                     var enrolled = coordinators.get(requests.readUTF());
                     if (enrolled == null) throw new IOException("Missing original index observer");

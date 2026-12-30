@@ -8,10 +8,13 @@ pub(super) fn read(
     s: &mut Selected<'_, '_>, q: &Query, held: &DatasetOriginal,
     current: published::SourceHead, declaration: Declaration, expires: InstantValue, now: InstantValue,
 ) -> io::Result<Option<Observation>> {
-    if q.by_name() || q.original.is_some() || q.maintenance.is_some() { return Ok(None); }
+    if q.by_name() && (held.include_members || held.blob_read.is_some())
+        || q.original.is_some() || q.maintenance.is_some() { return Ok(None); }
     let Some((_, dataset)) = super::super::training::lookup(s, &held.key)? else { return Ok(None); };
     if dataset.control.stage > 1 { return Ok(None); }
-    exact(s,&q.table,q.table_uuid,&q.principal,q.authorization_revision,&dataset,held,current,declaration,expires,now,false)
+    let uuid = current.source.table_uuid().map_err(err)?;
+    if !q.by_name() && uuid != q.table_uuid { return Ok(None); }
+    exact(s,&q.table,uuid,&q.principal,q.authorization_revision,&dataset,held,current,declaration,expires,now,false)
 }
 
 // This internal selector cannot open the public historical Dataset reader at another lifecycle stage.

@@ -1122,6 +1122,7 @@ pub(super) fn check_first_original(
             .unwrap();
     assert_eq!(recovered.plan.reservation, sdk_id);
     recovered.require_verified(&journal.write).unwrap();
+    super::native_probe::verify_inventory(&journal, &custody, &wr, &obs, &mut provider, &recovered);
     let mut bytes = vec![];
     journal.append(&mut bytes).unwrap();
     let mut r = Cursor::new(&bytes);

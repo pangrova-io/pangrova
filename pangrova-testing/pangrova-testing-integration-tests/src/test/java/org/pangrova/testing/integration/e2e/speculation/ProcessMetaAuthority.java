@@ -448,6 +448,27 @@ final class ProcessMetaAuthority implements AutoCloseable {
         commands.flush();response();return RemoteRTreeEvidence.read(replies);
     }
 
+    record OssHashIndex(String manifest, String selectedHead, RemoteRTreeEvidence publication) {}
+
+    synchronized java.util.Optional<OssHashIndex> originalOssHash(String coordinator, String index, IcebergHead head)
+            throws IOException {
+        commands.write(89);
+        for (String part : List.of(coordinator, ProcessSecurityAuthority.USER, ProcessSecurityAuthority.TENANT,
+                head.deployment().catalog(), "db", "docs", index, head.deployment().incarnation(),
+                head.table().toString(), head.digest())) commands.writeUTF(part);
+        commands.writeLong(head.deployment().revision());
+        commands.writeLong(head.revision());
+        commands.writeLong(head.snapshot());
+        commands.flush();
+        response();
+        if (!replies.readBoolean()) return java.util.Optional.empty();
+        var manifest = replies.readUTF();
+        var digest = replies.readUTF();
+        if (!manifest.matches("[0-9a-f]{64}") || !digest.equals(head.digest()))
+            throw new IOException("Changed OSS hash publication");
+        return java.util.Optional.of(new OssHashIndex(manifest, digest, RemoteRTreeEvidence.readPresent(replies)));
+    }
+
     synchronized java.util.Optional<RemoteRTreeEvidence> remoteRTree(String coordinator, String index, IcebergHead head)
             throws IOException {
         commands.write(65);

@@ -15,13 +15,25 @@ import java.util.UUID;
 /** Original process test observer of a committed R-tree. It cannot create a declaration, slot or object. */
 record LiveRemoteRTree(MetaClient client, MetaRoute source) {
     void observe(DataInputStream request, DataOutputStream reply) throws IOException {
-        observe(request, reply, false);
+        observe(request, reply, Purpose.R_TREE);
     }
     /** Independently signed positive current generation: original F41 Bloom on user_id only. */
     void observeCommitDrivenBloom(DataInputStream request,DataOutputStream reply)throws IOException {
-        observe(request,reply,true);
+        observe(request,reply,Purpose.COMMIT_BLOOM);
     }
-    private void observe(DataInputStream request, DataOutputStream reply,boolean commitDriven) throws IOException {
+    /** The original OSS hash case has its own stable strategy, single column and exact immutable objects. */
+    void observeOssHash(DataInputStream request, DataOutputStream reply) throws IOException {
+        observe(request, reply, Purpose.OSS_HASH);
+    }
+    private enum Purpose {
+        R_TREE(9,List.of("x", "y")), COMMIT_BLOOM(3,List.of("user_id")), OSS_HASH(7,List.of("id"));
+        final int kind;
+        final List<String> columns;
+        Purpose(int kind,List<String> columns) { this.kind=kind; this.columns=columns; }
+    }
+    private void observe(DataInputStream request, DataOutputStream reply, Purpose selectedPurpose) throws IOException {
+        boolean commitDriven = selectedPurpose == Purpose.COMMIT_BLOOM;
+        boolean hash = selectedPurpose == Purpose.OSS_HASH;
         String principal = request.readUTF(),
                 tenant = request.readUTF(),
                 catalog = request.readUTF(),
@@ -51,8 +63,8 @@ record LiveRemoteRTree(MetaClient client, MetaRoute source) {
         if (!(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl current)
                 || !current.observation().authorized())
             throw new IOException("Unconfirmed index ACL");
-        if(commitDriven && !current.observation().canAlterAllTables(catalog,schema))
-            throw new IOException("Original Bloom observer lacks its table management authorization");
+        if((commitDriven || hash) && !current.observation().canAlterAllTables(catalog,schema))
+            throw new IOException("Original index observer lacks its table management authorization");
         var deployment = current.observation().findCatalog(catalog).orElseThrow();
         if (!deployment.incarnation().equals(incarnation)
                 || deployment.revision() != catalogRevision)
@@ -74,6 +86,8 @@ record LiveRemoteRTree(MetaClient client, MetaRoute source) {
         var matches =
                 directory.rows().stream().filter(r -> r.definition().name().equals(index)).toList();
         if (matches.isEmpty() || matches.size() == 1 && matches.get(0).activeRevision().isEmpty()) {
+            current.requireLive();
+            if (!Instant.now().isBefore(directory.expires())) throw new IOException("Expired index directory");
             reply.writeBoolean(false);
             return;
         }
@@ -82,8 +96,8 @@ record LiveRemoteRTree(MetaClient client, MetaRoute source) {
         var purpose = row.definition();
         if(commitDriven && purpose.type()==3 && purpose.columns().equals(List.of("user_id"))
                 && purpose.snapshot().headRevision()<headRevision){reply.writeBoolean(false);return;}
-        if (purpose.type() != (commitDriven?3:9)
-                || !purpose.columns().equals(commitDriven?List.of("user_id"):List.of("x", "y"))
+        if (purpose.type() != selectedPurpose.kind
+                || !purpose.columns().equals(selectedPurpose.columns)
                 || purpose.snapshot().headRevision() != headRevision
                 || purpose.snapshot().snapshotId() != snapshot
                 || !purpose.snapshot().headSha256().equals(headSha))
@@ -107,8 +121,17 @@ record LiveRemoteRTree(MetaClient client, MetaRoute source) {
                 || !purpose.snapshot().equals(body.snapshot())
                 || !Instant.now().isBefore(detail.expires()))
             throw new IOException("Changed original publication");
+        if (hash && (!body.snapshot().headSha256().equals(headSha)
+                || body.files().stream().anyMatch(f -> !f.snapshot().equals(Long.toString(snapshot))
+                        || f.original().filter(o -> o.provider() == org.pangrova.common.enums.StorageType.OSS
+                                && o.matchesLocation(f.artifact(), f.size())).isEmpty())))
+            throw new IOException("OSS HASH mapping is not bound to the selected snapshot and object versions");
         current.requireLive();
         reply.writeBoolean(true);
+        if (hash) {
+            reply.writeUTF(body.manifest());
+            reply.writeUTF(body.snapshot().headSha256());
+        }
         reply.writeUTF(body.id().toString());
         reply.writeInt(body.generation());
         reply.writeLong(published.revision());

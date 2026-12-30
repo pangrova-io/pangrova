@@ -1,0 +1,186 @@
+package org.pangrova.testing.integration.e2e.speculation;
+
+import com.google.protobuf.ByteString;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
+import org.pangrova.protocol.catalog.PaimonMutationTaskContract;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.PaimonWriteTaskContract;
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.E2ETest;
+import org.pangrova.worker.function.NativeFunctionConfig;
+
+import java.net.URI;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.OptionalLong;
+import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Fixed-PK F01 prefix: real checked SQL, actual native Worker bucket effects and the accepted SDK publication. */
+@E2ETest
+@Tag("native-runtime-owner")
+public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
+    private static final String TABLE = "lake.db.docs";
+    private static final SourceTableKey KEY = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
+    private static final String CREATE = "CREATE TABLE " + TABLE
+            + " (id BIGINT, payload BIGINT, PRIMARY KEY (id) NOT ENFORCED) WITH "
+            + "('file.format'='parquet','manifest.merge-min-count'='1000','bucket'='2')";
+    private static final String DELETE = "DELETE FROM " + TABLE + " WHERE id >= 4 AND id < 12";
+
+    @Test
+    void twoFixedGenerationsThenMatchedAndUnmatchedDelete(@TempDir Path reports) throws Exception {
+        try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
+                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
+            var destinations = List.of(new AtomicReference<URI>(), new AtomicReference<URI>());
+            try (var first = new ProcessWorkerHttpRelay(destinations.get(0)::get);
+                    var second = new ProcessWorkerHttpRelay(destinations.get(1)::get)) {
+                var relays = List.of(first, second);
+                processes.reports().mapWorkerHttpPorts(worker -> {
+                    int ordinal = switch (worker.workerId()) {
+                        case "local-worker-1" -> 0;
+                        case "local-worker-2" -> 1;
+                        default -> throw new IllegalArgumentException("Unobserved fixed writer");
+                    };
+                    destinations.get(ordinal).set(URI.create("http://" + worker.httpHost() + ":" + worker.httpPort()));
+                    return relays.get(ordinal).port();
+                });
+                processes.allowCatalog("lake","db");
+                processes.provisionPaimonFirstRead(PaimonQualificationCatalog.minio("lake","warehouse",endpoint),CREATE);
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.verifyProvisionedPaimon();
+                var report = PaimonSdkPreflight.unqualifiedCreate(processes,reports,"lake");
+                processes.enrollPaimonCompaction("lake",report);
+                processes.command(CREATE,ResultProtocol.GRPC_TLS);
+                exercise(processes,relays);
+            }
+        }
+    }
+
+    private static void exercise(IndependentLocalProcesses p,List<ProcessWorkerHttpRelay> relays) throws Exception {
+        var host = p.paimon("lake");
+        var initial = host.initial(KEY).orElseThrow();
+        var expected = new TreeMap<Long,Long>();
+        var originals = new LinkedHashMap<PaimonRetainedPublication,Map<Long,Long>>();
+        PaimonRetainedPublication parent = null;
+        for (int round = 0; round < 4; round++) {
+            boolean delete = round >= 2;
+            String sql = delete ? DELETE : inserts(round);
+            var done = p.command(sql,ResultProtocol.GRPC_TLS);
+            var task = originalTask(relays,done.queryId());
+            var request = task.taskRequest();
+            var approval = task.taskApproval();
+            assertThat(approval.startsWith(PaimonMutationTaskContract.MARKER)).isEqualTo(delete);
+            var authorized = PaimonWriteTaskContract.selected(request,approval);
+            assertThat(authorized.uuid()).isEqualTo(initial.root().tableUuid());
+            assertThat(authorized.parentSnapshot()).isEqualTo(parent == null ? 0 : parent.snapshot());
+            assertThat(authorized.reference()).isEqualTo(parent == null ? initial.revision() : parent.revision());
+            assertThat(authorized.schemaSha256()).isEqualTo(initial.seed().sha256());
+            assertThat(authorized.cohortAllocation()).isNull();
+            var fragment = elected(p,done.queryId(),request);
+            var receipt = PaimonFixedWorkerWriteReceipt.decode(fragment.toByteArray());
+            assertThat(receipt.mode()).isEqualTo(delete ? PaimonFixedWriteMode.PRIMARY_KEY_DELETE : PaimonFixedWriteMode.PRIMARY_KEY_INSERT);
+            assertThat(receipt.seedSha256()).isEqualTo(authorized.schemaSha256());
+            assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().inputRows()).sum())
+                    .isEqualTo(round == 3 ? 0 : delete ? 8 : 32);
+            assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().logicalRows()).sum())
+                    .isEqualTo(round == 3 ? 0 : delete ? 8 : 16);
+            final int generation = round;
+            assertThat(receipt.results()).allMatch(b -> generation == 0
+                    ? b.primaryKeyEffect().priorMaxSequence() == -1 : b.primaryKeyEffect().priorMaxSequence() >= 0);
+            var selected = host.select(KEY,OptionalLong.empty()).orElseThrow().publication();
+            if (round == 3) {
+                assertThat(receipt.emptyDelete()).isTrue();
+                assertThat(selected).isEqualTo(parent);
+                assertThat(p.originalWriteProgress(done.queryId()).phase()).isEqualTo(
+                        org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.SOURCE_COMMITTED);
+            } else {
+                assertThat(selected.root()).isEqualTo(initial.root());
+                assertThat(selected.snapshot()).isEqualTo(round + 1L);
+                assertThat(host.snapshot(selected).id()).isEqualTo(selected.snapshot());
+                var original = host.original(selected);
+                assertThat(original.request().original().parentSnapshot()).isEqualTo(authorized.parentSnapshot());
+                assertThat(original.request().original().parentRevision()).isEqualTo(authorized.reference());
+                for (var bucket : receipt.results()) {
+                    for (var output : bucket.outputs()) {
+                        assertThat(original.members()).contains(output.object().toMembershipReceipt(selected.root().scope()));
+                    }
+                }
+                if (delete) expected.subMap(4L,true,12L,false).clear();
+                else for (long id = round * 8L; id < round * 8L + 16; id++) expected.put(id,10 * id + round);
+                originals.put(selected,Map.copyOf(expected));
+                parent = selected;
+            }
+            // Independently reopen every prior exact SDK parent; a latest-table read would hide wrong tombstones.
+            for (var original : originals.entrySet()) {
+                assertThat(host.select(KEY,OptionalLong.of(original.getKey().snapshot())).orElseThrow().publication())
+                        .isEqualTo(original.getKey());
+                var visible = new TreeMap<Long,Long>();
+                for (var row : host.rows(original.getKey())) assertThat(visible.put(row.getLong("id"),row.getLong("payload"))).isNull();
+                assertThat(visible).containsExactlyInAnyOrderEntriesOf(original.getValue());
+            }
+        }
+    }
+
+    private static String inserts(int round) {
+        String batch = IntStream.range(round * 8,round * 8 + 16).mapToObj(id -> "(" + id + "," + (10 * id + round) + ")")
+                .collect(Collectors.joining(","));
+        return "INSERT INTO " + TABLE + " VALUES " + batch + "," + batch;
+    }
+
+    private static SubmitTaskRequest originalTask(List<ProcessWorkerHttpRelay> relays,String query) throws Exception {
+        var originals = new LinkedHashMap<ByteString,SubmitTaskRequest>();
+        for (var relay : relays) {
+            for (var entry : relay.transfers()) {
+                if (!entry.isTaskSubmission()) continue;
+                var task = entry.submittedTask();
+                if (query.equals(task.taskRequest().getAttempt().getQueryOrJobId())
+                        && PaimonWriteTaskContract.isPaimonWrite(task.taskRequest())) {
+                    assertThat(entry.response().get()).isNotNull();
+                    assertThat(entry.response().get().statusCode()).isEqualTo(200);
+                    originals.put(ByteString.copyFrom(entry.body()),task);
+                }
+            }
+            assertThat(relay.forwardingFailures()).isEmpty();
+        }
+        assertThat(originals).as("one signed fixed-key original, notwithstanding transport replay").hasSize(1);
+        return originals.values().iterator().next();
+    }
+
+    private static ByteString elected(IndependentLocalProcesses p,String query,org.pangrova.protocol.v2.TaskRequest task) {
+        var seal = CanonicalTaskAdmissionSeals.create(task);
+        var fragments = new java.util.HashSet<ByteString>();
+        for (var event : p.reports().deliveries()) {
+            var status = event.report();
+            if (!query.equals(status.queryId()) || status.writeResult() == null) continue;
+            var bytes = status.writeResult().commitMetadata();
+            if (!PaimonFixedWorkerWriteReceipt.isEnvelope(bytes)) continue;
+            assertThat(status.writeResult().commitFragments()).isEmpty();
+            assertThat(status.terminalEvidence()).isNotNull();
+            var report = status.terminalEvidence().report();
+            assertThat(report.getAttempt()).isEqualTo(seal.getAttempt());
+            assertThat(PaimonFixedWorkerWriteReceipt.decode(bytes).seal()).isEqualTo(seal);
+            assertThat(report.getOutputManifestChecksum().getDigest()).isEqualTo(
+                    org.pangrova.protocol.checksum.ProtocolChecksums.sha256(ByteString.copyFrom(bytes)).getDigest());
+            fragments.add(ByteString.copyFrom(bytes));
+        }
+        assertThat(fragments).as("original native metadata only").hasSize(1);
+        return fragments.iterator().next();
+    }
+}

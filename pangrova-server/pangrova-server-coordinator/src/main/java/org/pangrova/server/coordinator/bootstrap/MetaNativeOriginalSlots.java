@@ -6,6 +6,10 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.*;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
+import org.pangrova.protocol.catalog.IcebergOriginalWriteParent;
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.metastore.client.*;
 import org.pangrova.metastore.client.ManagedNativeSlotClient.*;
 import org.pangrova.metastore.client.SourcePublicationAuthorityClient.*;
@@ -118,6 +122,76 @@ final class MetaNativeOriginalSlots {
         var requested=v.reservation().orElseThrow();if(!requested.target().equals(target))throw denied();
         control(v,requested);var persisted=current(target);
         if(persisted.reservation().isPresent())throw new IOException("Original native SDK reservation has not committed");
+    }
+    /** Original SDK contract. The selected parent is the real elected write's source;
+     * its positive snapshot must never be inferred from a current catalog lookup. */
+    CatalogWriteObjectReservation.Authority authority(CatalogWriteObjectReservation.Plan plan,IcebergOriginalWriteParent originalParent){
+        Objects.requireNonNull(plan);Objects.requireNonNull(originalParent);
+        var identity=write.identity();var parent=originalParent.identity();var metadata=originalParent.metadata().revision();
+        if(write.format()!=Format.ICEBERG||!write.owner().anchor().executionId().equals(plan.executionId())
+                ||!write.fingerprint().equals(plan.fingerprint())||!plan.tenant().equals(identity.tenant())
+                ||!plan.deployment().catalog().equals(identity.catalog())||!plan.deployment().incarnation().equals(identity.deploymentIncarnation())
+                ||plan.deployment().revision()!=identity.deploymentRevision()||!plan.schema().equals(identity.schema())||!plan.table().equals(identity.table())
+                ||!plan.tableUuid().equals(identity.tableUuid())||!plan.controlTableId().equals(identity.tableUuid())||!parent.tableUuid().equals(plan.tableUuid())
+                ||!plan.scope().namespaceId().equals(identity.storageNamespaceSha256())||!metadata.scopeSha256().equals(plan.scope().namespaceId())
+                ||metadata.provider()!=plan.provider()||!identity.tableRoot().equals(plan.scope().tableRoot())||!parent.tableRoot().equals(identity.tableRoot())
+                ||parent.snapshot()!=plan.baseSnapshot()||originalParent.initial()!=(write.baseHeadRevision()==1))throw denied();
+        return new SdkAuthority(plan);
+    }
+    private final class SdkAuthority implements CatalogWriteObjectReservation.Authority {
+        private final CatalogWriteObjectReservation.Plan plan;
+        private final java.util.concurrent.atomic.AtomicReference<Permit> inFlight=new java.util.concurrent.atomic.AtomicReference<>();
+        SdkAuthority(CatalogWriteObjectReservation.Plan plan){this.plan=plan;}
+        @Override public CatalogWriteObjectReservation.Plan plan(){return plan;}
+        private ManagedNativeSlotClient.ProofPages pages(){return (o,n)->proofWriter.page(o,n,flow,live);}
+        private CatalogWriteObjectReservation.Recorded record(ManagedNativeSlotClient.InventoryRow row){
+            var t=row.target();if(t.provider()!=plan.provider()||!t.scopeSha256().equals(plan.scope().namespaceId()))throw denied();
+            var root=java.net.URI.create(plan.scope().tableRoot());
+            var uri=root.getScheme()+"://"+root.getRawAuthority()+"/"+t.objectKey();
+            var slot=new CatalogWriteObjectReservation(row.id(),plan,uri,t.sizeBytes(),t.contentSha256());
+            if(!slot.objectKey().equals(t.objectKey()))throw denied();
+            var phase=switch(row.phase()){
+                case RESERVED->CatalogWriteObjectState.RESERVED;case STARTED,ADMITTED->CatalogWriteObjectState.STARTED;
+                case ACKNOWLEDGED->CatalogWriteObjectState.ACKNOWLEDGED;case VERIFIED->CatalogWriteObjectState.VERIFIED;};
+            return new CatalogWriteObjectReservation.Recorded(slot,phase,row.original().map(TransferObject::revision));
+        }
+        private TransferTarget target(CatalogWriteObjectReservation slot){
+            if(!plan.equals(slot.plan()))throw denied();return new TransferTarget(plan.provider(),plan.scope().namespaceId(),slot.objectKey(),slot.bytes(),slot.sha256());
+        }
+        private CatalogWriteObjectReservation.Recorded exact(CatalogWriteObjectReservation slot)throws IOException{
+            live.run();flow.requireLive();var row=record(reads.approvedTarget(write,admission,target(slot),pages(),end,flow));
+            if(!row.slot().equals(slot))throw denied();return row;
+        }
+        @Override public List<CatalogWriteObjectReservation.Recorded> recoverPage(UUID after,int maximum)throws IOException{
+            live.run();flow.requireLive();
+            return reads.approvedInventory(write,admission,after,maximum,pages(),end,flow).stream().map(this::record).toList();
+        }
+        @Override public CatalogWriteObjectReservation reserve(String uri,long bytes,String sha)throws IOException{
+            var root=java.net.URI.create(plan.scope().tableRoot());var url=java.net.URI.create(uri);
+            if(!root.getScheme().equals(url.getScheme())||!root.getRawAuthority().equals(url.getRawAuthority())
+                    ||!uri.startsWith(plan.scope().tableRoot()+"/metadata/")||url.getRawQuery()!=null||url.getRawFragment()!=null)throw denied();
+            var t=new TransferTarget(plan.provider(),plan.scope().namespaceId(),url.getPath().substring(1),bytes,sha);
+            MetaNativeOriginalSlots.this.reserve(t);
+            var row=record(reads.approvedTarget(write,admission,t,pages(),end,flow));
+            if(!row.slot().uri().equals(uri))throw denied();return row.slot();
+        }
+        @Override public void start(CatalogWriteObjectReservation slot)throws IOException{
+            exact(slot);if(inFlight.get()!=null)throw new IOException("An original SDK object is already in flight");
+            var p=beforePut(target(slot));if(!inFlight.compareAndSet(null,p))throw new IOException("Concurrent original SDK submission");
+        }
+        @Override public void acknowledge(CatalogWriteObjectReservation slot,ExactObjectRevision original)throws IOException{
+            slot.requireRevision(original);var t=target(slot);var p=inFlight.get();if(p==null||!p.target().equals(t)
+                    ||!(p.slot.address() instanceof OriginalName name)||!slot.id().equals(name.reservation()))throw denied();
+            MetaNativeOriginalSlots.this.acknowledge(p,original);inFlight.compareAndSet(p,null);
+        }
+        @Override public ExactObjectRevision acknowledged(CatalogWriteObjectReservation slot)throws IOException{
+            return exact(slot).original().orElseThrow(()->new IOException("Missing original SDK acknowledgement"));
+        }
+        @Override public CatalogObjectMembership.Receipt confirm(CatalogWriteObjectReservation slot,ExactObjectRevision original,String sha)throws IOException{
+            var receipt=slot.verified(original,sha);if(!acknowledged(slot).equals(original))throw denied();
+            awaitVerified(target(slot),original);var r=exact(slot);
+            if(r.state()!=CatalogWriteObjectState.VERIFIED||!r.original().orElseThrow().equals(original))throw denied();return receipt;
+        }
     }
     /** May be called only for the actual SDK target; returns a fresh grant once or fails closed. */
     Permit beforePut(TransferTarget sdk)throws IOException{

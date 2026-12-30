@@ -384,7 +384,13 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
             var appended = current.ids().stream().filter(id -> !initial.ids().contains(id)).toList();
             assertThat(appended).containsExactlyInAnyOrder(22L, 33L);
             var expected = Map.of(initialFiles.get(0), initial.ids(), added, appended);
-            IcebergOssScalarAssertions.verify(processes, wire, stores, latest, members(db, latest),
+            var authority = processes.stageAuthority();
+            var indexed = authority.meta().iceberg(authority.coordinator(), "lake", "db", "docs");
+            assertThat(indexed.deployment()).isEqualTo(latest.declaration().deployment());
+            assertThat(indexed.table()).isEqualTo(latest.parent().identity().tableUuid());
+            assertThat(indexed.snapshot()).isEqualTo(latest.parent().identity().snapshot());
+            assertThat(indexed.metadata().sha256()).isEqualTo(latest.parent().metadata().sha256());
+            IcebergOssScalarAssertions.verify(processes, wire, stores, indexed, current.originals(),
                     WAREHOUSE + "/indexes", expected);
             assertThat(reads.parent(deployment, KEY, OptionalLong.empty())).isEqualTo(latest);
             assertThat(verifyOriginal(processes, db, wire, stores, latest, true, 11L, 22L, 33L, 44L))
@@ -462,7 +468,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
         }
     }
 
-    private record SdkRead(List<String> files, List<Long> ids) {}
+    private record SdkRead(List<String> files, List<Long> ids, Map<String, RetainedIcebergSnapshot.Member> originals) {}
 
     private static List<String> verifyOriginal(IndependentLocalProcesses processes, DataSource db,
             OssVersionedObjectFixture wire,
@@ -516,7 +522,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
             if (head.parent().initial()) {
                 assertThat(metadata.currentSnapshot()).isNull();
                 assertThat(expected).isEmpty();
-                return new SdkRead(List.of(), List.of());
+                return new SdkRead(List.of(), List.of(), Map.of());
             }
             assertThat(metadata.currentSnapshot().snapshotId()).isEqualTo(identity.snapshot());
             assertThat(selected).containsKey(metadata.currentSnapshot().manifestListLocation());
@@ -541,16 +547,15 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
                     "OSS Iceberg snapshot={} sequence={} membership={} metadata={} objects={}",
                     identity.snapshot(), identity.sequence(), identity.membershipDigest(),
                     head.parent().metadata().sha256(), selected.size());
-            return new SdkRead(List.copyOf(dataFiles), List.copyOf(found));
+            var originals = dataFiles.stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                    path -> path, selected::get));
+            return new SdkRead(List.copyOf(dataFiles), List.copyOf(found), originals);
         }
     }
 
-    private static void requireEmptyNamespace(IndependentLocalProcesses processes, String schema) throws Exception {
-        processes.command("CREATE SCHEMA IF NOT EXISTS lake." + schema, ResultProtocol.GRPC_TLS);
-        try (var connection = processes.openJdbc(); var sql = connection.createStatement();
-                var rows = sql.executeQuery("SHOW TABLES IN lake." + schema)) {
-            assertThat(rows.next()).isFalse();
-        }
+    static void requireEmptyNamespace(IndependentLocalProcesses processes, String catalog, String schema)
+            throws Exception {
+        ManagedDatasetCatalogFixture.requireEmptyNamespace(processes, catalog, schema);
     }
 
     private static void declareCatalog(IndependentLocalProcesses processes, String endpoint) throws Exception {

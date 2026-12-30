@@ -85,7 +85,10 @@ fn dataset_original(request: &wire::ReadLanceDeclarationRequest)
         if v == [0;32] { return Err(invalid("missing original Lance digest")); }
         Ok(v)
     };
-    if selection_id(request)? == [0;16] || request.original_version != 0 || !request.original_fingerprint.is_empty()
+    // Only the complete admitted ordinary hold can resolve its original physical identity;
+    // arbitrary data/Blob reads must still supply all three physical selectors.
+    if (selection_id(request)? == [0;16] && (v.include_members || v.original_blob_read.is_some()))
+        || request.original_version != 0 || !request.original_fingerprint.is_empty()
         || [&v.dataset_catalog, &v.dataset_schema, &v.dataset_name, &v.owner].iter()
             .any(|n| n.is_empty() || n.len() > 512 || n.as_str() == "*")
         || [v.dataset_version, v.source_version].iter().any(|n| *n == 0 || *n > i64::MAX as u64)
@@ -646,6 +649,32 @@ pub(super) async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admitted_dataset_logical_selector_only_resolves_its_metadata_not_members_or_blob() {
+        let mut request = wire::ReadLanceDeclarationRequest {
+            dataset_original: Some(wire::LanceDatasetOriginal {
+                dataset_catalog: "lake".into(), dataset_schema: "s".into(), dataset_name: "training".into(),
+                dataset_version: 2, owner: "held-source".into(), hold_sha256: vec![1;32], source_version: 1,
+                membership_sha256: vec![2;32], manifest_sha256: vec![3;32], ..Default::default()
+            }), ..Default::default()
+        };
+        assert!(dataset_original(&request).unwrap().is_some());
+        request.dataset_original.as_mut().unwrap().include_members = true;
+        assert!(dataset_original(&request).is_err());
+        request.table_uuid = vec![9;16];
+        request.physical_id = "physical".into();
+        request.dataset_uri = "oss://bucket/physical.lance".into();
+        assert!(dataset_original(&request).unwrap().is_some());
+        request.table_uuid.clear();
+        assert!(dataset_original(&request).is_err());
+        request.physical_id.clear();
+        request.dataset_uri.clear();
+        let original = request.dataset_original.as_mut().unwrap();
+        original.include_members = false;
+        original.original_blob_read = Some(Default::default());
+        assert!(dataset_original(&request).is_err());
+    }
 
     #[test]
     fn original_blob_reader_only_resolves_physical_root_of_stable_uuid() {

@@ -12,9 +12,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.ScanMode;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
-import org.pangrova.testing.testkit.MinioContainer;
 import org.pangrova.worker.function.NativeFunctionConfig;
-import software.amazon.awssdk.services.s3.S3Client;
 import org.pangrova.client.http.CatalogMetadataClient;
 import org.pangrova.client.http.CatalogMetadataCursor;
 import org.pangrova.client.http.CatalogMetadataRow;
@@ -171,29 +169,27 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
 
     @Test
     void publicClientsReadExactIcebergReferences() throws Exception {
-        try (var objects = MinioContainer.create().withExposedPorts(9000)
-                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
-                .withCommand("server", "/data");
+        try (var storage = IndependentStageStorage.retainedMedia();
                 var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
-            var endpoint = IndependentLancePartitionDatasetE2ETest.versionedBucket(objects);
-            try (var s3 = IndependentLancePartitionDatasetE2ETest.client(endpoint)) {
+            try {
                 processes.allowCatalog("spec_catalog", "default");
+                processes.configureStageStorage(storage);
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 processes.startSecondWorker();
                 processes.enrollOrdinaryWorkers();
-                IndependentIcebergWriteE2ETest.declareCatalog(processes, endpoint, "spec_catalog", "owned-references");
-                processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", GRPC_TLS);
+                ManagedDatasetCatalogFixture.declare(processes, storage, "spec_catalog", storage.sourceBucket(), "warehouse");
+                processes.enrollManagedDatasetSource(storage, "spec_catalog");
                 processes.command("CREATE TABLE " + TABLE + " (id BIGINT)", GRPC_TLS);
                 processes.command("INSERT INTO " + TABLE + " VALUES (1)", GRPC_TLS);
-                long pinned = metadata(processes, s3).currentSnapshot().snapshotId();
+                long pinned = metadata(processes, storage).currentSnapshot().snapshotId();
                 verifyCli(processes, "tags", List.of());
                 processes.command("ALTER TABLE " + TABLE + " CREATE TAG pinned_release", GRPC_TLS);
                 processes.command("INSERT INTO " + TABLE + " VALUES (2)", GRPC_TLS);
                 var created = processes.query("CREATE BRANCH historical ON " + TABLE
                         + " FROM TAG pinned_release", GRPC_TLS);
                 assertThat(created.output()).contains("BRANCH CREATED", TABLE, "historical");
-                var latest = metadata(processes, s3);
+                var latest = metadata(processes, storage);
                 long current = latest.currentSnapshot().snapshotId();
                 assertThat(current).isNotEqualTo(pinned);
                 assertThat(latest.refs().get("historical").snapshotId()).isEqualTo(pinned);
@@ -202,7 +198,7 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
                 LoggerFactory.getLogger(getClass()).info("Branch query={} pinned={} current={}",
                         created.queryId(), pinned, current);
                 verifyClients(processes, pinned, current);
-                verifySnapshotRetention(processes, s3, latest);
+                verifySnapshotRetention(processes, storage, latest);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Catalog diagnostics at " + processes.retainDiagnostics()));
                 throw failure;
@@ -245,7 +241,7 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifySnapshotRetention(IndependentLocalProcesses processes, S3Client s3, TableMetadata before)
+    private static void verifySnapshotRetention(IndependentLocalProcesses processes, IndependentStageStorage storage, TableMetadata before)
             throws Exception {
         try (var jdbc = processes.openJdbc(); var statement = jdbc.createStatement()) {
             long cutoff = System.currentTimeMillis() - Duration.ofDays(30).toMillis();
@@ -260,7 +256,7 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
                     assertThat(rows.getLong("deleted_file_count")).isZero();
                     assertThat(rows.next()).isFalse();
                 }
-                var after = metadata(processes, s3);
+                var after = metadata(processes, storage);
                 assertThat(after.uuid()).isEqualTo(before.uuid());
                 assertThat(after.refs()).isEqualTo(before.refs());
                 assertThat(after.snapshots()).extracting(org.apache.iceberg.Snapshot::snapshotId)
@@ -276,7 +272,7 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
                 "warehouse", processes.warehouse().toString()));
     }
 
-    private static TableMetadata metadata(IndependentLocalProcesses processes, S3Client s3) throws Exception {
+    private static TableMetadata metadata(IndependentLocalProcesses processes, IndependentStageStorage storage) throws Exception {
         var access = processes.stageAuthority();
         var head = access.meta().iceberg(access.coordinator(), "spec_catalog", "default", "version_probe");
         assertThat(head.deployment()).isEqualTo(processes.sourceDeclaration("spec_catalog").deployment());
@@ -291,11 +287,12 @@ class IndependentCatalogReferencesE2ETest extends ContainerTestBase {
         assertThat(revision.provider()).isEqualTo(org.pangrova.common.enums.StorageType.S3);
         var uri = URI.create(receipt.uri());
         assertThat(uri.getScheme()).isEqualTo("s3");
-        assertThat(uri.getHost()).isEqualTo("fixture-bucket");
+        assertThat(uri.getHost()).isEqualTo(storage.sourceBucket());
+        assertThat(head.root()).startsWith("s3://" + storage.sourceBucket() + "/warehouse/");
         assertThat(receipt.uri()).startsWith(head.root() + "/");
         assertThat(revision.matchesLocation(receipt.uri(), revision.sizeBytes())).isTrue();
         assertThat(revision.sizeBytes()).isBetween(1L, 16L << 20);
-        try (var stream = s3.getObject(r -> r.bucket(uri.getHost()).key(revision.objectKey())
+        try (var stream = storage.objects().getObject(r -> r.bucket(uri.getHost()).key(revision.objectKey())
                 .versionId(revision.versionId()))) {
             assertThat(stream.response().versionId()).isEqualTo(revision.versionId());
             byte[] bytes = stream.readNBytes(Math.toIntExact(revision.sizeBytes()) + 1);

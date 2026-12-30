@@ -107,6 +107,26 @@ public final class ManagedNativeSlotClient {
     }
     public Observation read(Write w,ByteString admission,TransferTarget target,boolean observer,boolean checkpoint,
                             ProofPages cold,Instant end,MetaCallDeadline flow)throws IOException{
+        return readInternal(w,admission,target,observer,checkpoint,0,null,0,cold,end,flow).observation();
+    }
+    /** Actual original per-write record. No effect address or token, no provider listing. */
+    public record InventoryRow(UUID id,TransferTarget target,Phase phase,Optional<TransferObject> original){}
+    private record Response(Observation observation,List<InventoryRow> rows){}
+    private static Response reply(Observation state){return new Response(state,List.of());}
+    private static void requireMinted(UUID id){
+        if((id.getMostSignificantBits() & ~3L)!=0x50414e47534c8000L
+            ||(id.getLeastSignificantBits() & 0xc000000000000000L)!=0x8000000000000000L
+            ||((id.getMostSignificantBits()&3L)==0 && (id.getLeastSignificantBits() & 0x3fffffffffffffffL)==0))throw bad();
+    }
+    public List<InventoryRow> approvedInventory(Write w,ByteString admission,UUID after,int maximum,ProofPages cold,Instant end,MetaCallDeadline flow)throws IOException{
+        if(maximum<1||maximum>256)throw bad();if(after!=null)requireMinted(after);
+        return readInternal(w,admission,null,false,false,4,after,maximum,cold,end,flow).rows();
+    }
+    public InventoryRow approvedTarget(Write w,ByteString admission,TransferTarget t,ProofPages cold,Instant end,MetaCallDeadline flow)throws IOException{
+        return readInternal(w,admission,Objects.requireNonNull(t),false,false,5,null,1,cold,end,flow).rows().get(0);
+    }
+    private Response readInternal(Write w,ByteString admission,TransferTarget target,boolean observer,boolean checkpoint,int mode,UUID after,int maximum,
+             ProofPages cold,Instant end,MetaCallDeadline flow)throws IOException{
         Objects.requireNonNull(cold);
         if (admission.size() != 32) throw bad();
         var pages = new ArrayList<Page>();
@@ -114,7 +134,7 @@ public final class ManagedNativeSlotClient {
         String j = null, c = null;
         flow.limit(end);
         for (int n = 0; n <= 32; n++) {
-            var raw = probe(w, admission, target, observer, checkpoint,j, c, pages);
+            var raw = probe(w,admission,target,observer,checkpoint,j,c,pages,mode,after,maximum);
             if (raw.length > PACKET) throw bad();
             var id = w.identity();
             var req =
@@ -175,6 +195,29 @@ public final class ManagedNativeSlotClient {
                     pages.add(new Page(original, actual.clone()));
                     continue;
                 }
+                if(mode==4 || mode==5){
+                    if(which!=7 || observer || checkpoint)throw bad();
+                    int flag=in.readUnsignedByte();if(flag!=(after==null?0:1))throw bad();
+                    byte[] lower=flag==1?bytes(in,32):null;
+                    int count=in.readUnsignedByte();
+                    if(count>Math.min(maximum,8) || mode==5 && count!=1)throw bad();
+                    var rows=new ArrayList<InventoryRow>();var ids=new HashSet<UUID>();
+                    for(int r=0;r<count;r++){
+                        UUID minted=new UUID(in.readLong(),in.readLong());requireMinted(minted);
+                        byte[] pos=bytes(in,32);
+                        if((pos[0]&128)!=0 || lower!=null && Arrays.compareUnsigned(lower,pos)>=0 || !ids.add(minted)||minted.equals(after))throw bad();lower=pos;
+                        var exact=ImmutableRootRefCodec.readBoundedTarget(in,Long.MAX_VALUE);
+                        var t=new TransferTarget(exact.target(),exact.contentSha256());
+                        if(mode==5 && !t.equals(target)||!t.scopeSha256().equals(w.identity().storageNamespaceSha256()))throw bad();
+                        int value=in.readUnsignedByte();if(value<1||value>5)throw bad();
+                        var phase=Phase.values()[value-1];TransferObject actual=null;
+                        if(phase==Phase.ACKNOWLEDGED||phase==Phase.VERIFIED){
+                            actual=TransferObject.read(in);t.requireMatches(actual,Long.MAX_VALUE);
+                        }
+                        rows.add(new InventoryRow(minted,t,phase,Optional.ofNullable(actual)));
+                    }
+                    if(in.read()!=-1)throw bad();return new Response(null,List.copyOf(rows));
+                }
                 ByteString path = ByteString.EMPTY, body = ByteString.EMPTY;
                 if(which==6 && checkpoint){
                     UUID source=new UUID(in.readLong(),in.readLong());int stage=in.readUnsignedByte();Optional<Slot> ss=Optional.empty();
@@ -190,7 +233,7 @@ public final class ManagedNativeSlotClient {
                              ||(!observer && (!ss.get().target().contentSha256().equals(Sha256Digests.sha256Hex(body.toByteArray()))
                                              ||ss.get().target().sizeBytes()!=body.size()))))throw bad();
                     if(in.read()!=-1)throw bad();
-                    return new Observation(j,c,actor,peer,false,path,body,ss,through,Optional.empty(),Optional.of(new Checkpoint(source,stage)));
+                    return reply(new Observation(j,c,actor,peer,false,path,body,ss,through,Optional.empty(),Optional.of(new Checkpoint(source,stage))));
                 }
                 if(checkpoint)throw bad();
                 if(which==5 && !observer){
@@ -199,8 +242,8 @@ public final class ManagedNativeSlotClient {
                     ArrayList<ByteString> paths=new ArrayList<>(4);int left=24576;
                     for(int i=0;i<4;i++){int size=in.readUnsignedShort();if(size>left)throw bad();left-=size;paths.add(ByteString.copyFrom(bytes(in,size)));}
                     if(!checked.equals(target)||in.read()!=-1)throw bad();
-                    return new Observation(j,c,actor,peer,false,ByteString.EMPTY,ByteString.EMPTY,Optional.empty(),through,
-                            Optional.of(new ReserveSdkTarget(serial,checked,paths)),Optional.empty());
+                    return reply(new Observation(j,c,actor,peer,false,ByteString.EMPTY,ByteString.EMPTY,Optional.empty(),through,
+                            Optional.of(new ReserveSdkTarget(serial,checked,paths)),Optional.empty()));
                 }
                 Optional<Slot> slot;
                 if (which == 2 && !observer) {
@@ -234,7 +277,7 @@ public final class ManagedNativeSlotClient {
                             || observer && found.phase() != Phase.ACKNOWLEDGED) throw bad();
                 } else throw bad();
                 if (in.read() != -1) throw bad();
-                return new Observation(j, c, actor, peer, which == 3, path, body, slot, through);
+                return reply(new Observation(j, c, actor, peer, which == 3, path, body, slot, through));
             }
         }
         throw bad();
@@ -248,13 +291,19 @@ public final class ManagedNativeSlotClient {
             String j,
             String c,
             List<Page> pages) {
+        return probe(w,a,target,observer,checkpoint,j,c,pages,0,null,0);
+    }
+    private static byte[] probe(Write w,ByteString a,TransferTarget target,boolean observer,boolean checkpoint,String j,String c,List<Page> pages,int mode,UUID after,int maximum){
         return encode(
                 out -> {
                     out.writeByte(1);
                     ManagedFormatIntentCodec.write(out, w);
                     a.writeTo(out);
-                    out.writeByte((observer?1:0)|(checkpoint?2:0));
-                    out.write(target.canonicalBytes(Long.MAX_VALUE));
+                    out.writeByte(mode!=0?mode:(observer?1:0)|(checkpoint?2:0));
+                    if(mode==4){
+                        out.writeShort(maximum);out.writeByte(after==null?0:1);
+                        if(after!=null){out.writeLong(after.getMostSignificantBits());out.writeLong(after.getLeastSignificantBits());}
+                    }else{out.write(target.canonicalBytes(Long.MAX_VALUE));}
                     if (j == null) {
                         if (c != null || !pages.isEmpty()) throw bad();
                         out.writeByte(0);

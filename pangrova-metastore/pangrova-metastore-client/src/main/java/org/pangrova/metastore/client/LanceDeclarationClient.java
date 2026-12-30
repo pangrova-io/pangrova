@@ -804,6 +804,20 @@ public final class LanceDeclarationClient {
         return result;
     }
 
+    /** Reopen a single admitted logical hold without requiring INSERT or revealing any DATA member. */
+    public Observed datasetDeclaration(SourceCoordinatorActor actor, Name name,
+            TrainingDatasetClient.Observed dataset, Instant deadline, MetaCallDeadline workflow) {
+        var request = held(actor, name, null, dataset, false, deadline);
+        var original = read(request, deadline, workflow);
+        requireDatasetOrigin(original, null, request);
+        var hold = dataset.row().holds().stream().filter(h -> h.source().equals(name.catalog() + "."
+                + name.schema() + "." + name.table())).findFirst().orElseThrow().lance().orElseThrow();
+        if (!hold.physicalId().equals(original.physicalId()) || !hold.schema().equals(original.schema())
+                || !original.uuid().equals(originalPhysicalUuid(name.tenant(), name.catalog(),
+                        name.catalogIncarnation(), original.physicalId(), original.generation()))) throw invalid(ERROR);
+        return original;
+    }
+
     /** Resolves only the admitted Dataset's historical metadata; an empty data list here is not a physical observation. */
     public Observed datasetDeclaration(SourceCoordinatorActor actor, Name name, Observed current,
             TrainingDatasetClient.Observed dataset, Instant deadline, MetaCallDeadline workflow) {
@@ -896,23 +910,25 @@ public final class LanceDeclarationClient {
         var selected = original.lance().orElseThrow();
         if (original.phase() == TrainingDatasetClient.Phase.ABSENT
                 || members && original.phase() != TrainingDatasetClient.Phase.PINNED
-                || !selected.physicalId().equals(current.physicalId()) || selected.snapshot() > current.version()
-                || !current.schema().equals(selected.schema())) throw invalid(ERROR);
+                || current == null && members
+                || current != null && (!selected.physicalId().equals(current.physicalId()) || selected.snapshot() > current.version()
+                        || !current.schema().equals(selected.schema()))) throw invalid(ERROR);
         var claim = org.pangrova.protocol.meta.v1.LanceDatasetOriginal.newBuilder()
                 .setDatasetCatalog(key.catalog()).setDatasetSchema(key.schema()).setDatasetName(key.dataset())
                 .setDatasetVersion(key.version()).setOwner(selected.owner()).setHoldSha256(original.identity())
                 .setSourceVersion(selected.snapshot()).setMembershipSha256(selected.membership())
                 .setManifestSha256(selected.manifest()).setIncludeMembers(members);
-        return request(actor, name, deadline).setTableUuid(id(current.uuid())).setPhysicalId(current.physicalId())
-                .setDatasetUri(current.uri()).setDatasetOriginal(claim).build();
+        var request = request(actor, name, deadline).setDatasetOriginal(claim);
+        if (current != null) request.setTableUuid(id(current.uuid())).setPhysicalId(current.physicalId()).setDatasetUri(current.uri());
+        return request.build();
     }
 
     private static void requireDatasetOrigin(Observed historical, Observed current, ReadLanceDeclarationRequest request) {
         var held = request.getDatasetOriginal();
         var parent = historical.parent().orElseThrow();
-        if (!historical.uuid().equals(current.uuid()) || historical.generation() != current.generation()
+        if (current != null && (!historical.uuid().equals(current.uuid()) || historical.generation() != current.generation()
                 || !historical.schema().equals(current.schema()) || !historical.document().equals(current.document())
-                || !historical.storageScope().equals(current.storageScope())
+                || !historical.storageScope().equals(current.storageScope()))
                 || historical.version() != held.getSourceVersion()
                 || !parent.fingerprint().equals(HexFormat.of().formatHex(held.getMembershipSha256().toByteArray()))
                 || !parent.manifest().sha256().equals(HexFormat.of().formatHex(held.getManifestSha256().toByteArray())))
