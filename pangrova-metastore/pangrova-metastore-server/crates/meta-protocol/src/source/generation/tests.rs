@@ -292,3 +292,54 @@ fn sparse_multipart_ledger_and_report_index_roundtrip() {
             .is_err()
     );
 }
+
+#[test]
+fn only_complete_original_generated_page_reports_seal_a_build() {
+    use super::evidence::{verify_reports, Evidence, Issue, Publication};
+    use crate::{command::InstantValue, worker::WorkerEndpoint};
+    let mut original = input();
+    original.execution_kind = "BUILD".into();
+    original.artifact_type = "GENERATED_COLUMN_VALUES".into();
+    let first = InstantValue {
+        epoch_second: 1,
+        nano: 0,
+    };
+    let bytes = vec![4, 7];
+    let mut transcript = b"PANGROVA-GENERATION-NATIVE-REPORTS-V1\0".to_vec();
+    transcript.extend(sha256(&bytes));
+    let published = Publication {
+        manifest: [4; 32],
+        reports: sha256(&transcript),
+        at: first,
+    };
+    let proof = Evidence {
+        position: 0,
+        acquired: first,
+        issued: first,
+        issue: Issue {
+            worker: WorkerEndpoint {
+                worker_id: "w".into(),
+                host: "worker".into(),
+                http_port: 8080,
+            },
+            attempt: vec![1],
+        },
+        completed: Some((first, bytes)),
+    };
+    let verify = |job: &Submission, evidence: Option<Evidence>| {
+        verify_reports(job, &published, |_| Ok(evidence.clone())).unwrap()
+    };
+    assert!(verify(&original, Some(proof.clone())));
+    assert!(!verify(&original, None));
+    let mut changed = proof.clone();
+    changed.completed.as_mut().unwrap().1.push(1);
+    assert!(!verify(&original, Some(changed)));
+    let mut foreign = original.clone();
+    foreign.artifact_type = "VECTOR_INDEX".into();
+    assert!(!verify(&foreign, Some(proof.clone())));
+    let mut next_stage = original.pages[0].clone();
+    next_stage.stage += 1;
+    next_stage.id = "reduce".into();
+    original.pages.push(next_stage);
+    assert!(!verify(&original, Some(proof)));
+}

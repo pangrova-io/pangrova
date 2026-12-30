@@ -181,8 +181,12 @@ pub fn verify_reports(
     publication: &Publication,
     mut select: impl FnMut(u16) -> std::io::Result<Option<Evidence>>,
 ) -> std::io::Result<bool> {
-    if input.execution_kind != "EXPORT"
-        || input.pages.is_empty()
+    // A single-stage native generated-values build has a fixed report per source page,
+    // like an export. Other builds and multi-stage graphs have a different publication owner.
+    if !matches!(
+        (input.execution_kind.as_str(), input.artifact_type.as_str()),
+        ("EXPORT", "TABULAR_EXPORT") | ("BUILD", "GENERATED_COLUMN_VALUES")
+    ) || input.pages.is_empty()
         || input.initial_pages().len() != input.pages.len()
     {
         return Ok(false);

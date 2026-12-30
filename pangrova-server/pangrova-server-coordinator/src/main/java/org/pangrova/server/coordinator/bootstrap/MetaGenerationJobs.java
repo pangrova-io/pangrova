@@ -237,7 +237,10 @@ final class MetaGenerationJobs implements GenerationExportRecovery, GenerationPa
         MetaGenerationMultipart.requireVerified(client, work, index, original, page, receipt, deadline, workflow);
         client.complete(work, owner, receipt.ownerEpoch(), index, receipt.fencingToken(), receipt.reportBytes(),
                 deadline, workflow);
-        if (original.job().executionKind() == GenerationExecutionKind.EXPORT && work.nextPage().isEmpty()) {
+        if (work.nextPage().isEmpty() && (original.job().executionKind() == GenerationExecutionKind.EXPORT
+                || original.job().executionKind() == GenerationExecutionKind.BUILD
+                && org.pangrova.generation.api.constants.GenerationOutputTypeIds.GENERATED_COLUMN_VALUES
+                        .equals(original.job().artifactType()))) {
             // Meta compares every accepted receipt again in the publication transaction.
             var cohort = MetaGenerationReceipts.read(client, work, Instant.EPOCH, deadline, workflow);
             if (cohort.isPresent()) {

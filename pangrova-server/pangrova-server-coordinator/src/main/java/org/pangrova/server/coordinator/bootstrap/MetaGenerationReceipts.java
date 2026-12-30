@@ -47,11 +47,14 @@ final class MetaGenerationReceipts {
             digest.update(HexFormat.of().parseHex(report.reportSha256()));
             if (latest.isBefore(report.completedAt())) latest = report.completedAt();
         }
-        var manifest = MetaTabularManifest.prepare(original, receipts, latest);
+        boolean generated = GenerationArtifactReportEvidence.requiresOriginalGeneratedOutput(original.job().artifactType());
+        var manifest = generated ? MetaGeneratedManifest.prepare(original.job(), original.pages(), receipts, latest)
+                : MetaTabularManifest.prepare(original, receipts, latest);
         var reports = receipts.stream().map(MetaTabularManifest.Completed::receipt).toList();
         var outputs = reports.stream().flatMap(r -> r.outputs().stream()).toList();
-        return Optional.of(new Cohort(new MetaGenerationJobs.Published(manifest,
-                TabularExportManifestCodec.verifyAndOrder(manifest, outputs), reports),
+        var orderedOutputs = generated ? MetaGeneratedManifest.ordered(outputs)
+                : TabularExportManifestCodec.verifyAndOrder(manifest, outputs);
+        return Optional.of(new Cohort(new MetaGenerationJobs.Published(manifest, orderedOutputs, reports),
                 HexFormat.of().formatHex(digest.digest())));
     }
 
