@@ -32,11 +32,15 @@ final class MetaBlobSourceElection {
     private record Registered(TaskRequest task, String worker, org.pangrova.metastore.client.TransferObject request,
             Instant deadline) {}
     private SourceTaskIntentCodec.Plan plan;
+    private record Elected(SourcePublicationIntentCodec.Write write,String cohort,String fragments,String authorization,
+            long rows,Instant deadline,List<OriginalSourceTaskSelection.Released> winners) {}
+    private Elected election;
     private MetaSourceObjects frames;
     private final Map<Partition, Registered> registrations = new HashMap<>();
     private final Map<Partition, OriginalSourceTaskSelection.Released> releases = new HashMap<>();
 
-    synchronized void register(SourceTaskIntentCodec.Owner owner, TaskRequest request, OriginalTaskRegistration registration, MetaSourceObjects objects) {
+    synchronized SourceTaskIntentCodec.Plan originalPlan(SourceTaskIntentCodec.Owner owner, TaskRequest request,
+            OriginalTaskRegistration registration) {
         var attempt = request.getAttempt();
         var original = request.getExecutionOptions().getWrite().getOutputBinding().getLance().getOriginalInputAllocation();
         var key = Partition.from(attempt);
@@ -53,9 +57,15 @@ final class MetaBlobSourceElection {
                 || !exact.contentSha256().equals(Sha256Digests.sha256Hex(registration.originalWriteBinding()))
                 || !registration.requestFrame().contentSha256().equals(Sha256Digests.sha256Hex(registration.taskRequest()))
                 || owner.baseVersion()!=request.getExecutionOptions().getWrite().getOutputBinding().getLance().getExpectedReadVersion()
-                || owner.baseHeadRevision()!=Math.addExact(owner.baseVersion(),1) || plan != null && (!plan.equals(next) || !frames.equals(objects))) {
+                || owner.baseHeadRevision()!=Math.addExact(owner.baseVersion(),1) || plan != null && !plan.equals(next)) {
             throw new SecurityException("Registration differs from the original elected source plan");
         }
+        return next;
+    }
+    synchronized void register(SourceTaskIntentCodec.Owner owner, TaskRequest request, OriginalTaskRegistration registration, MetaSourceObjects objects) {
+        var next = originalPlan(owner,request,registration);
+        var key = Partition.from(request.getAttempt());
+        if (frames != null && !frames.equals(objects)) throw new SecurityException("Original frame provider changed");
         var issued = new Registered(request, registration.workerId(), registration.requestFrame(), registration.absoluteDeadline());
         var old = registrations.putIfAbsent(key, issued);
         if (old != null && !old.equals(issued)) throw new SecurityException("Original partition already issued differently");
@@ -73,7 +83,7 @@ final class MetaBlobSourceElection {
         if (previous != null && !previous.same(release)) throw new SecurityException("Original Worker terminal changed");
     }
 
-    Allocated allocate(CoordinatorMetaRuntime runtime, QualifiedTableName target, SourceTableState empty,
+    void elect(CoordinatorMetaRuntime runtime, QualifiedTableName target, SourceTableState empty,
             WriteCommitEntry entry, Runnable requireCurrent) {
         SourceTaskIntentCodec.Plan frozen;
         List<OriginalSourceTaskSelection.Released> winners;
@@ -108,11 +118,30 @@ final class MetaBlobSourceElection {
         if (!(client.mutate(elect, workflow) instanceof SourcePublicationAuthorityClient.Known voted)
                 || voted.receipt().getTaskProgress().getAction() != 4) throw new IllegalStateException("Original election not confirmed");
         requireCurrent.run();
+        var actual = new Elected(write,elected.cohortSha256(),elected.fragmentsSha256(),elected.authorizationSha256(),
+                elected.rows(),deadline,winners);
+        synchronized(this){
+            if(election!=null && !election.equals(actual))throw new SecurityException("Original source election changed");
+            election=actual;
+        }
+    }
+    Allocated allocate(CoordinatorMetaRuntime runtime, QualifiedTableName target, SourceTableState source,
+            WriteCommitEntry entry,Runnable requireCurrent) {
+        final Elected actual;
+        synchronized(this){actual=election;}
+        if(actual==null || !actual.write().fingerprint().equals(entry.commitFingerprint())
+                || !actual.write().owner().anchor().executionId().equals(entry.queryId())
+                || actual.write().baseVersion()!=source.version() || !actual.write().source().table().equals(target.table())
+                || !actual.write().source().schema().equals(target.schema()) || !actual.write().source().catalog().equals(target.catalog()))
+            throw new SecurityException("No exact original election for this publication");
+        requireCurrent.run();
+        var write=actual.write();var deadline=actual.deadline();
+        var client=runtime.sourcePublicationAuthority();var workflow=MetaCallDeadline.start(deadline,Duration.ofSeconds(30));
         var allocate = client.originalPreparation(write, new SourcePublicationIntentCodec.Allocate(), deadline);
         if (!(client.mutate(allocate, workflow) instanceof SourcePublicationAuthorityClient.Known result)
                 || !result.receipt().hasAllocated()) throw new IllegalStateException("Original allocation not confirmed");
         requireCurrent.run();
         return new Allocated(write, HexFormat.of().formatHex(result.receipt().getAllocated().getAllocationSha256().toByteArray()),
-                elected.cohortSha256(), elected.fragmentsSha256(), elected.authorizationSha256(), elected.rows(), deadline, winners, frames);
+                actual.cohort(),actual.fragments(),actual.authorization(),actual.rows(),deadline,actual.winners(),frames);
     }
 }

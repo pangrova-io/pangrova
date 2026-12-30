@@ -194,7 +194,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 68 -> history(false, true);
                 case 31 -> securityEvents();
                 case 32 -> shuffle();
-                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 71, 67, 74 -> files(command);
+                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 71, 67, 74, 77 -> files(command);
                 default -> throw new IOException("Unexpected process command");
             }
             replies.flush();
@@ -432,6 +432,23 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     replies.writeUTF(origin.indexSha256()); replies.writeLong(origin.indexBytes());
                     return;
                 }
+                if (command == 77) {
+                    var deployment = requests.readUTF();
+                    long revision = requests.readLong();
+                    var uuid = java.util.UUID.fromString(requests.readUTF());
+                    var physical = requests.readUTF();
+                    var uri = requests.readUTF();
+                    if (!catalog.incarnation().equals(deployment) || catalog.revision()!=revision) {
+                        throw new IOException("Original Blob deployment changed");
+                    }
+                    var counts = declarations.blobCustodyCounts(actor,target,uuid,physical,uri,end,workflow);
+                    current.requireLive();
+                    workflow.requireLive();
+                    replies.writeLong(counts.declaredRevision());
+                    replies.writeLong(counts.allocated());
+                    replies.writeLong(counts.accepted());
+                    return;
+                }
                 if (command == 63) {
                     long version = requests.readLong();
                     String execution = requests.readUTF();
@@ -450,6 +467,8 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     replies.writeUTF(accepted.storageScope());
                     replies.writeBoolean(accepted.currentHead());
                     exact(accepted.manifest());
+                    var stage=accepted.originalStage().orElseThrow();
+                    replies.writeUTF(stage.stageRequest());replies.writeUTF(stage.retirement());replies.writeUTF(stage.candidateObservation());
                     return;
                 }
                 var head = declarations.read(actor, target, end, workflow);

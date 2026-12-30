@@ -17,15 +17,22 @@ pub(in crate::source) fn authorize(
     };
     if owner.anchor.query_tenant.as_deref() != Some(&intent.actor.tenant)
         || owner.anchor.coordinator_work.is_some()
-        || selected
-            .subject(intent.owner.execution_id.as_bytes())?
-            .is_some()
     {
         return Ok(None);
     }
     let Some(admitted) = selected.admission(intent.owner.execution_id.as_bytes())? else {
         return Ok(None);
     };
+    if selected.subject(intent.owner.execution_id.as_bytes())?.is_some() {
+        // Only the same foreground writer may also own its independently granted source read.
+        // A scheduled task/DDL subject or a SELECT for another operation cannot reuse this exception.
+        if intent.purpose != 2 {return Ok(None);}
+        let Some(signed) = load_subject(selected, intent.owner.execution_id.as_bytes())? else {return Ok(None)};
+        let issuer=signed.current(route,now)?;
+        if issuer.require(route,&signed.subject).is_err() || signed.admission!=admitted
+            || signed.subject.principal!=intent.actor.principal || signed.subject.tenant!=intent.actor.tenant
+            || signed.subject.original_query_admission_sha256!=admitted.commitment().map_err(err)? {return Ok(None);}
+    }
     if admitted.owner != intent.actor
         || admitted.expires_at <= now
         || !journal::permits_ddl_statement(
@@ -185,7 +192,7 @@ pub(in crate::source) fn raw_source(
 }
 
 /// Lookup the immutable origin index inserted by the same commit, never provider HEAD or a version guessed from a name.
-fn accepted(
+pub(in crate::source) fn accepted(
     selected: &mut Selected<'_, '_>,
     head: &published::SourceHead,
     version: u64,
@@ -340,10 +347,10 @@ pub(in crate::source) fn read(
     let Some((d, held, origin)) = raw_source(s, i, now)? else {
         return Ok(None);
     };
+    let resolve_root = who.exact.is_none() && q.physical_id.is_empty() && q.dataset_uri.is_empty();
     if d.declaration_sha256 != pin.declaration
         || d.schema_sha256 != pin.schema
-        || held.source.table_id != q.physical_id
-        || held.source.dataset_uri != q.dataset_uri
+        || !resolve_root && (held.source.table_id != q.physical_id || held.source.dataset_uri != q.dataset_uri)
         || origin.origin.fingerprint != pin.fingerprint
         || origin.origin.root != pin.root
         || origin.origin.accepted_revision != pin.accepted_at
@@ -367,7 +374,7 @@ pub(in crate::source) fn read(
         );
     }
     Ok(Some(lance::Observation {
-        protected_policy: None,
+        custody_counts: None, protected_policy: None,
         positive_blob: Some(origin),
         data: Vec::new(),
         head: held,

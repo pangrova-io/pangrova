@@ -820,6 +820,13 @@ pub(crate) fn stage(
     if plan.anchor.version == 1 && anchor.is_none() {
         plan.anchor.publication_revision = publication_revision;
     }
+    if matches!(&intent.action,ExecutionAction::ReplaceExpired{..}|ExecutionAction::Retire{..}|ExecutionAction::RecoverCoordinatorWork{..}) {
+        if let Some((_,old))=&anchor {
+            if old.query_tenant.is_some() && !crate::source::original_read_control_drained(view,g,before.index,&old.anchor.execution_id)? {
+                advance(batch)?;return Ok(reject(Reject::PermissionDenied));
+            }
+        }
+    }
     let charge = match slots.plan(
         &intent.action,
         anchor.as_ref().map(|(_, a)| a),
@@ -1579,6 +1586,7 @@ fn stage_claim(
             let raw = need(view, Family::State, &key)?;
             let (ar, anchor) = AnchorState::decode(&raw).map_err(err)?;
             prior(ar, previous)?;
+            if anchor.query_tenant.is_some() && !crate::source::original_read_control_drained(view,g,before.index,&expiry.execution_id)? {continue;}
             let pk = model::protection_key(g, &expiry.execution_id).map_err(err)?;
             let pv = need(view, Family::State, &pk)?;
             let (pr, protection) = ExecutionProtection::decode(&pv).map_err(err)?;

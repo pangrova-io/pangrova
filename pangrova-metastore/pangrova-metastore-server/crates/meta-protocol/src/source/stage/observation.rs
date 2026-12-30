@@ -323,6 +323,7 @@ pub fn verify_original_candidate_selection(
     a: &OriginalPublicationAllocation,
     head: &crate::source::publication::SourceHead,
     selected_catalog: &crate::source::catalog::CatalogDescriptor,
+    original_media: Option<&crate::source::task::retained::Media>,
     issue: &OriginalStageIssue,
     initial: &VerifiedInitial,
     terminal: &OriginalStageTerminal,
@@ -340,7 +341,12 @@ pub fn verify_original_candidate_selection(
     if v.encode_to_vec() != raw
         || raw_digest != observer.selection_sha256
         || v.closure_profile != 2
-        || v.retained_media.is_some()
+        || match (original_media, v.retained_media.as_ref()) {
+            (None,None) => false,
+            (Some(expected),Some(actual)) => crate::source::task::retained::Media::from_selection(
+                head,actual,&a.execution_id).as_ref()!=Ok(expected),
+            _ => true,
+        }
         || v.retained_file.is_some()
         || v.segment_manifest.is_some()
         || v.retirement_response_sha256 != retirement.response_sha256

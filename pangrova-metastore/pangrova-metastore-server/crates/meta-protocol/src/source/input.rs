@@ -248,7 +248,9 @@ pub fn verify_original_frame(
         )
         || !matches(alloc.logical_schema_sha256.as_ref(), &layout_digest)
         || alloc.retained_file.is_some()
-        || alloc.retained_media.is_some()
+        || alloc.retained_media.as_ref().is_some_and(|m|alloc.maximum_rows!=1
+            || !alloc.write_column_names.contains(&m.destination_column)
+            || crate::source::task::retained::Media::from_selection(head,m,&a.execution_id).is_err())
         || alloc.maximum_rows < a.elected_rows
         || alloc.maximum_rows > 4096
         || alloc.maximum_object_bytes == 0

@@ -72,6 +72,6 @@ pub(super) fn exact(s:&mut Selected<'_, '_>, table:&meta_protocol::source::acl::
     let Some(data) = lance_ordinary_slot::accepted_members(s, &head, Some((principal,authorization_revision)))?
         else { return Ok(None); };
     if s.exhausted { return Ok(None); }
-    Ok(Some(Observation { protected_policy:None, positive_blob:None, data: if held.include_members { data } else { Vec::new() },
+    Ok(Some(Observation { custody_counts: None, protected_policy:None, positive_blob:None, data: if held.include_members { data } else { Vec::new() },
         valid_through: expires.min(dataset.expires), declaration, head }))
 }

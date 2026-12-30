@@ -60,6 +60,7 @@ impl Transition<'_> {
             else {
                 return Err(PlanError::Denied);
             };
+            if !selected.original_retained_task(p,&head,clock)? { return Err(PlanError::Denied); }
             if matches!(p.source, meta_protocol::source::task::OriginalTaskSource::LanceGenesis(_))
                 && selected.original_lance_genesis(&head)?.is_none() { return Err(PlanError::Denied); }
             let Some(CatalogCell::Current(catalog)) = selected
@@ -82,6 +83,8 @@ impl Transition<'_> {
             {
                 return Err(PlanError::Denied);
             }
+            if (head.version==0 || selected.positive_sql_blob(&head,clock)?)
+                && subject.subject.statement_sha256!=p.commitment().map_err(err)? {return Err(PlanError::Denied);}
             if !matches!(i.action, SourceTaskAction::Finish { .. } | SourceTaskAction::FinishOriginal {..}) {
                 stage_import::require_parent(
                     selected, route, clock, &p.execution, lance, &p.principal, p.base_version,
@@ -423,6 +426,7 @@ impl Transition<'_> {
             else {
                 return Err(PlanError::Denied);
             };
+            if !selected.original_retained_task(p,&head,clock)? { return Err(PlanError::Denied); }
             if matches!(p.source, meta_protocol::source::task::OriginalTaskSource::LanceGenesis(_))
                 && selected.original_lance_genesis(&head)?.is_none() { return Err(PlanError::Denied); }
             let Some(CatalogCell::Current(catalog)) = selected

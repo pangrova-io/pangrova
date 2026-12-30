@@ -12,6 +12,7 @@ pub(super) fn read(
     cap: InstantValue,
     now: InstantValue,
     actor: &meta_protocol::source::transport::SourceTransportActor,
+    route: &MetaScopeRoute,
 ) -> io::Result<Option<Observation>> {
     let g = s.generation;
     let target_version = request.version;
@@ -46,7 +47,7 @@ pub(super) fn read(
         || j.principal != q.principal
         || j.owner_id != q.coordinator
         || j.owner_incarnation != q.incarnation
-        || !s.has_sql_blob_election(&head, &j)?
+        || !s.has_sql_blob_election(&head, &j,now)?
     {
         return Ok(None);
     }
@@ -76,11 +77,18 @@ pub(super) fn read(
         || anchor.anchor.acquired_at > now
         || anchor.query_tenant.as_deref() != Some(&q.table.tenant)
         || anchor.coordinator_work.is_some()
-        || s.subject(request.execution.as_bytes())?.is_some()
+        || admission.origin.maintenance_term().is_some()
     {
         return Ok(None);
     }
-    let expires = cap.min(anchor.anchor.expires_at).min(admission.expires_at);
+    // Registration required the one original issuer. Rejecting that same subject here used to make
+    // the real post-election parent lookup impossible. Neither another statement nor a role suffices.
+    let Some(signed)=load_subject(s,request.execution.as_bytes())? else{return Ok(None)};
+    let issuer=signed.current(route,now)?;
+    if issuer.require(route,&signed.subject).is_err() || signed.admission!=admission || signed.subject.statement_sha256!=plan.commitment().map_err(err)?
+        || signed.subject.original_query_admission_sha256!=plan.query_admission_sha256
+        || signed.subject.principal!=plan.principal || signed.subject.tenant!=q.table.tenant {return Ok(None);}
+    let expires = cap.min(anchor.anchor.expires_at).min(admission.expires_at).min(signed.subject.expires_at);
     exact(
         s,
         head,
@@ -170,7 +178,7 @@ pub(in crate::source) fn exact(
                 return Ok(None);
             }
             return Ok(Some(Observation {
-                protected_policy: None,
+                custody_counts: None, protected_policy: None,
                 positive_blob: Some(owner),
                 data: Vec::new(),
                 valid_through: expires,

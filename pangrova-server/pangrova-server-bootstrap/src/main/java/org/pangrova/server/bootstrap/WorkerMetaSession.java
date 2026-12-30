@@ -130,6 +130,9 @@ public final class WorkerMetaSession implements AutoCloseable {
         return membership.terminalClient(selected);
     }
 
+    public void advanceOriginalBlobReadControl(org.pangrova.protocol.catalog.OriginalBlobReadControlCommand c,ByteString ticket,ByteString joined){
+        membership.advanceOriginalBlobReadControl(c,ticket,joined);
+    }
     public void recordOriginalStageResult(String execution, ByteString fingerprint, String invocation, int action,
             Integer ordinal, ByteString bytes, Instant deadline) {
         membership.recordOriginalStageResult(execution, fingerprint, invocation, action, ordinal, bytes, deadline);

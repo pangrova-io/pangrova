@@ -40,6 +40,7 @@ fn rs(r: &mut Cursor<'_>) -> Result<String, CodecError> {
 pub const MAX_WINNER_FRAME_BYTES: u64 = 4 * 1024 * 1024;
 
 pub mod frames;
+pub mod retained;
 
 /// Inputs to the dedicated Worker terminal preflight, never replicated raw.
 pub struct OriginalTaskFinishRequest {
@@ -81,6 +82,7 @@ pub enum OriginalTaskEvidence {
     Issued(OriginalTaskSelectionRequest),
     Finished(OriginalTaskFinishRequest),
     StageResult(crate::source::stage::result::OriginalStageResult),
+    BlobReadControl(crate::source::lance::read_control::Advance),
 }
 
 /// Format discriminator on the SAME original task owner and partition journal.
@@ -90,6 +92,8 @@ pub enum OriginalTaskSource {
     Lance(SourceIdentity),
     /// Explicit CREATE writer following an original empty managed declaration, not APPEND.
     LanceGenesis(SourceIdentity),
+    /// A positive APPEND whose single input was planned by the original held SQL reader's Worker.
+    LanceRetainedMedia(Box<retained::Media>),
     ManagedNative {
         format: crate::managed::format::ManagedFormat,
         identity: Box<crate::managed::format::ManagedFormatIdentity>,
@@ -117,6 +121,10 @@ impl OriginalTaskSource {
                 p.push(3);
                 v.append(p)
             }
+            Self::LanceRetainedMedia(v) => {
+                p.push(4);
+                v.append(p)
+            }
             Self::ManagedNative {
                 format,
                 identity,
@@ -141,6 +149,7 @@ impl OriginalTaskSource {
         let v = match r.u8()? {
             1 => Self::Lance(SourceIdentity::read(r)?),
             3 => Self::LanceGenesis(SourceIdentity::read(r)?),
+            4 => Self::LanceRetainedMedia(Box::new(retained::Media::read(r)?)),
             2 => {
                 let format = match r.u8()? {
                     1 => crate::managed::format::ManagedFormat::Iceberg,
@@ -162,6 +171,7 @@ impl OriginalTaskSource {
     pub fn lance(&self) -> Result<&SourceIdentity, CodecError> {
         match self {
             Self::Lance(v) | Self::LanceGenesis(v) => Ok(v),
+            Self::LanceRetainedMedia(v) => Ok(&v.source),
             _ => Err(CodecError::Kind),
         }
     }
@@ -205,7 +215,7 @@ impl OriginalTaskOwner {
         if self.fence <= 0
             || self.coordinator_enrollment_revision == 0
             || self.base_head_revision == 0
-            || matches!(self.source, OriginalTaskSource::Lance(_)) && self.base_version == 0
+            || matches!(self.source, OriginalTaskSource::Lance(_) | OriginalTaskSource::LanceRetainedMedia(_)) && self.base_version == 0
             || matches!(self.source, OriginalTaskSource::LanceGenesis(_))
                 && (self.base_version != 0 || self.base_head_revision != 1)
         {
@@ -271,7 +281,7 @@ impl OriginalTaskOwner {
             || self.base_version != head.version
             || self.base_schema_sha256 != head.schema_sha256
             || head.ordinary.is_some()
-            || matches!(self.source, OriginalTaskSource::Lance(_)) && head.accepted.is_none()
+            || matches!(self.source, OriginalTaskSource::Lance(_) | OriginalTaskSource::LanceRetainedMedia(_)) && head.accepted.is_none()
             || matches!(self.source, OriginalTaskSource::LanceGenesis(_))
                 && (head.accepted.is_some()
                     || head.rows != 0
@@ -866,7 +876,7 @@ pub fn verify_original_task_issue(
                 && plan.base_head_revision == 1
                 && current.head.rows == 0
                 && current.head.ordinary.is_none() => {}
-        (OriginalTaskSource::Lance(_), Some(base), Some(accepted))
+        (OriginalTaskSource::Lance(_) | OriginalTaskSource::LanceRetainedMedia(_), Some(base), Some(accepted))
             if original.operation == 2
                 && base.closure_profile == 2
                 && base.dataset_uri == lance.dataset_uri
@@ -946,7 +956,7 @@ pub fn verify_original_task_issue(
             &sha(&allocation.logical_schema_ipc),
         )
         || sha(&allocation.encode_to_vec()) != plan.logical_allocation_sha256
-        || allocation.retained_media.is_some()
+        || !retained::matches_original(&plan.source, current.head, original, &plan.execution)
         || allocation.retained_file.is_some()
         || !(1..=4096).contains(&allocation.maximum_rows)
         || !(1..=256).contains(&allocation.maximum_objects)

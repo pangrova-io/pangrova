@@ -93,6 +93,13 @@ public final class NativeDatasetControlService implements AutoCloseable {
         if(protectedManifestVerifier!=null)throw new IllegalStateException("Protected manifest verifier already installed");
         protectedManifestVerifier=Objects.requireNonNull(verifier);
     }
+    @FunctionalInterface public interface BlobReadWitness{
+        void advance(org.pangrova.protocol.catalog.OriginalBlobReadControlCommand actual,com.google.protobuf.ByteString ticket,com.google.protobuf.ByteString joined);
+    }
+    private volatile BlobReadWitness originalBlobReadWitness;
+    public synchronized void installBlobReadWitness(BlobReadWitness value){
+        if(originalBlobReadWitness!=null)throw new IllegalStateException("Original read enrollment cannot be replaced");originalBlobReadWitness=Objects.requireNonNull(value);
+    }
     private volatile Optional<ExtentEnrollment> localExtentRole = Optional.empty();
 
     /** Creates the synchronous control service with the production catalog authority. */
@@ -326,6 +333,11 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         "Native dataset control body exceeds metadata limits");
             }
             RuntimeCommand command = parse(bytes);
+            if(command.hasOriginalBlobReadControlSha256()){
+                requireMetadataEnvelope(command);
+                if(originalBlobReadWitness==null || command.getOriginalBlobReadControlSha256().size()!=32 || !isTypedBlobRead(command))throw new SecurityException("Not original typed Blob read");
+                org.pangrova.protocol.catalog.OriginalBlobReadControlCommand.from(command);
+            }
             if (command.getCommandType()==RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS) {
                 var scan=command.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsRequest.class);
                 if(scan.hasProtectedManifestInput()){
@@ -613,14 +625,20 @@ public final class NativeDatasetControlService implements AutoCloseable {
         try {
             if (granted != requested) throw new org.pangrova.worker.exception.ControlAdmissionRejectedException();
             requireDeadline(deadline);
-            release = false;
-            byte[] result = NativeRuntime.nativeCommand(0, command.toBuilder()
+            var actual=command.hasOriginalBlobReadControlSha256()?org.pangrova.protocol.catalog.OriginalBlobReadControlCommand.from(command):null;
+            if(actual!=null)originalBlobReadWitness.advance(actual,command.getOriginalBlobReadControlSha256(),com.google.protobuf.ByteString.EMPTY);
+            release=false;
+            byte[] result = NativeRuntime.nativeCommand(0, command.toBuilder().clearOriginalBlobReadControlSha256()
                     .addWorkerLocalStorageBindings(catalog.storageBinding()).build().toByteArray());
             requireNativeResponse(result, command);
             // Success and the documented pre-open rejection outcomes joined their owners.
             // Any other failure keeps the reservation because drain is unproved.
             var response = RuntimeCommandResponse.parseFrom(result);
             release = response.getSuccess() || rejectedBeforeEntry(response);
+            if(actual!=null){
+                var joined=actual.joined(command,result);
+                originalBlobReadWitness.advance(actual,command.getOriginalBlobReadControlSha256(),joined);
+            }
             return result;
         } finally {
             if (granted > 0 && release) nativeAllocationListener.unreserve(granted);

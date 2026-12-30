@@ -15,9 +15,11 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
+pub mod dataset_blob;
 pub mod namespace;
 pub mod retention;
 pub mod reader;
+pub mod read_control;
 pub mod protected_task;
 pub mod preplan;
 
@@ -138,6 +140,7 @@ pub struct DatasetOriginal {
     pub membership: Hash,
     pub manifest: Hash,
     pub include_members: bool,
+    pub blob_read: Option<Box<dataset_blob::Read>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -148,6 +151,7 @@ pub struct AppendOriginal {
 pub enum AppendExact { Ancestor(Hash), Member {path:String,role:u8,version:u64,creator:Hash,proof:Vec<u8>} }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Query {
+    pub custody_counts: bool,
     pub append:Option<Box<AppendOriginal>>,
     pub reader:Option<Box<reader::Selection>>,
     pub original: Option<(u64, Hash)>,
@@ -180,6 +184,7 @@ pub struct PositiveBlobHead {
     pub origin:retention::Origin,
 }
 pub struct Observation {
+    pub custody_counts: Option<[u64;3]>,
     /// Only policy and schema are observable; the service withholds raw object receipts.
     pub protected_policy: Option<Vec<u8>>,
     pub positive_blob:Option<PositiveBlobHead>,
@@ -205,6 +210,7 @@ pub struct BlobQuery {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BlobAcceptance {
+    pub original_stage_proof: Option<[Hash;3]>,
     pub valid_through: InstantValue,
     pub fingerprint: Hash,
     pub execution_id: String,

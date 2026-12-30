@@ -12,6 +12,7 @@ mod materialization;
 mod iceberg_seed;
 mod paimon;
 mod lance_blob_reader;
+mod lance_read_control;
 mod quality;
 mod security_audit;
 mod semantic;
@@ -482,6 +483,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             return Err(err("managed native authority requires qualified original SDK and external recovery proof"));
         }
         match &record.value {
+            SourceRelativeValue::Source(SourceCell::LanceBlobReadControl(v))=>self.check_lance_read_control(record.revision,v)?,
             SourceRelativeValue::Source(SourceCell::LanceBlobReader(cell))=>{self.check_lance_blob_reader(record.revision,cell)?}
             SourceRelativeValue::Source(SourceCell::PaimonReader(cell)) => {
                 self.check_paimon_reader(record.revision, cell)?

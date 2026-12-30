@@ -446,6 +446,28 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
                 intent.owner().anchor().executionId(), intent.statementSha256(), expires, workflow);
     }
 
+    private record BlobPlan(org.pangrova.metastore.client.SourceTaskIntentCodec.Plan plan,java.util.UUID table,long acl){}
+    static void attestBlobTaskPlan(SqlSessionAdmission selection,CoordinatorMetaRuntime runtime,
+            org.pangrova.metastore.client.SourceTaskIntentCodec.Plan plan,java.util.UUID table,long acl,
+            Instant deadline,MetaCallDeadline workflow) {
+        var original=original(selection);
+        var frozen=new BlobPlan(plan,table,acl);
+        var owner=plan.owner();var actor=owner.source();
+        if(!owner.coordinator().equals(original.binding.owner()) || !owner.admissionSha256().equals(original.commitment)
+                || !actor.tenant().equals(original.binding.subject().tenant()) || !owner.principal().equals(original.binding.subject().principal())
+                || original.materialization.get()!=null || acl<=0)throw new SecurityException("Foreign Blob task plan");
+        synchronized(original.blobPlan) {
+            var prior=original.blobPlan.get();
+            if(prior!=null && !prior.equals(frozen))throw new SecurityException("Original Blob task plan changed");
+            if(prior==null){
+                attestDdl(selection,runtime.sourceIssuerAuthority(),owner.coordinator(),actor.tenant(),owner.principal(),
+                        selection.queryId(),plan.commitment(),deadline,workflow);
+                original.blobPlan.set(frozen);
+            }else verifiedAdmission(selection,runtime.sourceIssuerAuthority(),owner.coordinator(),actor.tenant(),owner.principal(),
+                    selection.queryId(),deadline,workflow,original.foreground);
+        }
+    }
+
     static SourceIssuerIntentCodec.Issuer attestWriteQuality(SqlSessionAdmission selection,
             CoordinatorMetaRuntime runtime, org.pangrova.metastore.client.WriteQualityRules.Original gate,
             Instant expires, MetaCallDeadline workflow) {
@@ -455,6 +477,20 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         }
         var scope = gate.scope();
         var current = publicationGuard(original, runtime, scope, expires, workflow);
+        var blob=original.blobPlan.get();
+        if(blob!=null){
+            var owner=blob.plan().owner();var source=owner.source();
+            if(!gate.owner().equals(owner.coordinator())||!scope.principal().equals(owner.principal())
+                    ||!scope.tableUuid().equals(blob.table())||scope.authorizationRevision()!=blob.acl()
+                    ||!scope.tenant().equals(source.tenant())||!scope.catalog().equals(source.catalog())
+                    ||!scope.schema().equals(source.schema())||!scope.table().equals(source.table())
+                    ||!scope.catalogIncarnation().equals(source.deploymentIncarnation())
+                    ||gate.catalogRevision()!=source.deploymentRevision()||gate.expectedHeadRevision()!=owner.baseHeadRevision())
+                throw new SecurityException("Original Blob quality owner changed");
+            verifiedAdmission(selection,runtime.sourceIssuerAuthority(),gate.owner(),scope.tenant(),scope.principal(),
+                    selection.queryId(),expires,workflow,current);
+            return original.request.issuer();
+        }
         if (original.materialization.get() != null) {
             // A refresh already owns this query's immutable subject. Revalidate its
             // original issuer and admission instead of trying to attest a second statement.
@@ -572,6 +608,7 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         private final Instant deadline;
         private final String commitment;
 
+        private final java.util.concurrent.atomic.AtomicReference<BlobPlan> blobPlan=new java.util.concurrent.atomic.AtomicReference<>();
         private final java.util.concurrent.atomic.AtomicReference<String> seed =
                 new java.util.concurrent.atomic.AtomicReference<>();
         private final MetaRefreshAdmission materialization = new MetaRefreshAdmission();

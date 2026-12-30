@@ -644,7 +644,7 @@ final class QueryPipelineExecutor {
                 resolved = admission.withResolvedFile(source.pin(binding));
             }
         } else {
-            var original = resolveRetainedMedia(session, admission);
+            var original = resolveRetainedMedia(sm, session, admission);
             resolved = admission.withResolvedMedia(original.input());
             permission = original.permission();
         }
@@ -658,6 +658,11 @@ final class QueryPipelineExecutor {
     private Optional<org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits> requireRetainedInputTarget(
             QuerySession session, QualifiedTableName target, boolean publicLimits) {
         var connector = SessionContextConverter.toConnectorSession(session, target.catalog(), target.schema());
+        var managed=schedulingEngine.originalManagedWriter().flatMap(writer->writer.originalMediaTarget(session,connector,target));
+        if(managed.isPresent()){
+            var limits=managed.orElseThrow().limits();
+            return publicLimits?Optional.of(limits):Optional.empty();
+        }
         var metadata = catalogRegistry.queryCatalog(target.catalog(), connector).metadata();
         var table = org.pangrova.metadata.resolution.ConnectorTableLookup.requireTableHandle(
                 metadata, connector, target);
@@ -743,7 +748,7 @@ final class QueryPipelineExecutor {
             org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput input,
             org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission permission) {}
 
-    private RetainedMedia resolveRetainedMedia(QuerySession session, OriginalInputInsertAdmission admission) {
+    private RetainedMedia resolveRetainedMedia(QueryStateMachine sm, QuerySession session, OriginalInputInsertAdmission admission) {
         var source = admission.target();
         var cell = admission.mediaCell().orElseThrow();
         if (!admission.executionId().equals(session.queryId()) || !admission.tenantId().equals(session.tenantId())
@@ -753,6 +758,13 @@ final class QueryPipelineExecutor {
         var table = new org.pangrova.connector.api.metadata.table.SchemaTableName(source.schema(), source.table());
         var connector = org.pangrova.coordinator.query.session.SessionContextConverter
                 .toConnectorSession(session, source.catalog(), source.schema());
+        var managed=schedulingEngine.originalManagedWriter().flatMap(writer->writer.originalMediaTarget(session,connector,source));
+        if(managed.isPresent()){
+            var exact=managed.orElseThrow();
+            var permission=authorizeBlobRead(session,source,exact.selection(),exact.version(),cell.column());
+            // Only after the real compiled column policy, acquire its independent Meta reader.
+            return new RetainedMedia(exact.read(sm,cell),retainedColumn(permission,cell.column()));
+        }
         // Retain the actual catalog metadata owner so its normal terminal
         // cleanup owns the original successfully joined media hold.
         var queryCatalog = catalogRegistry.queryCatalog(source.catalog(), connector);

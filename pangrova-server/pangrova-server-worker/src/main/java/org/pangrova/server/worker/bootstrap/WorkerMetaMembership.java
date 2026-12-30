@@ -33,6 +33,9 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
         TaskAdmissionAuthority.RealtimeEvent,
         TaskAdmissionAuthority.LanceOrdinary, TaskAdmissionAuthority.RemoteShuffle,
         org.pangrova.worker.task.OriginalSourceTerminal {
+    @Override public void advanceOriginalBlobReadControl(org.pangrova.protocol.catalog.OriginalBlobReadControlCommand c,ByteString ticket,ByteString joined){
+        membership.advanceOriginalBlobReadControl(c,ticket,joined);
+    }
     static final Duration LEASE = Duration.ofSeconds(30);
     static final Duration CALL_CAP = Duration.ofSeconds(5);
     static final Duration RENEWAL = Duration.ofSeconds(10);

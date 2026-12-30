@@ -48,6 +48,8 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
     private final java.util.concurrent.ConcurrentMap<String, Election> winners =
             new java.util.concurrent.ConcurrentHashMap<>();
     private final MetaBlobSourceElection sourceElection = new MetaBlobSourceElection();
+    private final java.util.concurrent.atomic.AtomicReference<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput>
+            retainedInput = new java.util.concurrent.atomic.AtomicReference<>();
     private volatile boolean released;
 
     private MetaLanceInsert(Target target, Observed parent, SourceTableState source,
@@ -230,6 +232,88 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
         return metadata.describeNamedTable(session, source.key().table()).orElseThrow();
     }
 
+    boolean hasOriginalMedia(){ return parent.blobParent().isPresent(); }
+
+    ManagedInsertAuthority.OriginalMediaTarget originalMediaTarget(QuerySession query, ConnectorSession connector) {
+        target.requireSession(connector);
+        if (released || target.query() != query || query.sqlSessionAdmission().isEmpty()
+                || query.stageImportWrite().isPresent() || parent.blobParent().isEmpty()) {
+            throw new SecurityException("Original retained media requires this foreground positive P2 writer");
+        }
+        var descriptor=target.descriptor();
+        var base=MetaBlobParent.from(descriptor,source,parent);
+        var table=metadata.getTableHandle(connector,source.key().table());
+        var controls=target.authority().blobGenesis().get();
+        Runnable current=()->{
+            requireCurrent();
+            org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.metaBlobAppendRole(
+                    descriptor,connector,base.reference(),controls.workers());
+        };
+        return new ManagedInsertAuthority.OriginalMediaTarget() {
+            @Override public org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits() {
+                current.run();
+                return metadata.sqlOriginalInputLimits(connector,table).orElseThrow();
+            }
+            @Override public long version(){return base.reference().version();}
+            @Override public org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection(){
+                current.run();
+                // This is only a declaration for SQL policy compilation. No bytes can be read with it.
+                return new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(table,
+                        metadata.getTableReadMetadata(connector,table),metadata.getTableStatistics(connector,table),
+                        org.pangrova.connector.api.enums.ReadSnapshotState.SNAPSHOT,java.util.OptionalLong.of(version()),
+                        "lance-v1:"+base.reference().membershipId()+":"+java.util.HexFormat.of().formatHex(base.reference().manifestSha256()),
+                        Optional.empty(),metadata.observeVersion(connector,table),Optional.empty());
+            }
+            @Override public org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput read(
+                    org.pangrova.query.lifecycle.QueryStateMachine state,org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.MediaSelection cell) {
+                current.run();
+                var key=target.table();
+                var declared=metadata.getTableMetadata(connector,table);
+                if(!declared.columns().contains(cell.column()) || cell instanceof org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobSlice slice
+                        && (slice.version()!=version() || slice.ordinal()>=declared.columns().size()
+                        || !declared.columns().get(slice.ordinal()).equals(cell.column())
+                        || !table.supportsBlobWindow(slice.column(),slice.stableRowId()))) throw new SecurityException("Changed original slice selection");
+                var catalogs=target.authority().catalogs();
+                catalogs.requireSourceReference(query.userIdentity(),query.tenantId(),key.catalog(),key.schema(),key.table());
+                var access=catalogs.read(query.tenantId(),query.userIdentity().principal());
+                if(access.revision()!=target.revision())throw new SecurityException("Changed SQL source ACL revision");
+                var reader=MetaBlobQueryRead.open(access,descriptor,key,connector,state,parent,parent.blobParent().orElseThrow().field(),2,
+                        controls.sourceFrames().get(),row->{
+                            try(var plugin=factory.acquireService(descriptor.provider(),LanceDeclarationFormat.class).orElseThrow()){
+                                var nativeState=plugin.call(format->format.project(descriptor.name(),declaration(source.key(),row),row.version(),row.rows()));
+                                return MetaBlobParent.from(descriptor,nativeState,row).held(nativeState);
+                            }
+                        },controls);
+                var input=reader.retainedInput(org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(query.queryId()),cell);
+                current.run();
+                if (!query.queryId().equals(input.getExecutionId()) || !cell.column().equals(input.getDestinationColumn())
+                        || input.getSelection().getFieldId() != parent.blobParent().orElseThrow().field()
+                        || !cell.column().equals(input.getSelection().getFieldName())
+                        || !org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(query.queryId())
+                                .id().equals(input.getSourceHoldId())) throw new SecurityException("Changed original retained source");
+                var prior = retainedInput.compareAndExchange(null, input);
+                if (prior != null && !prior.equals(input)) throw new SecurityException("Original retained source already selected");
+                return input;
+            }
+        };
+    }
+
+    Optional<Approval> selectOriginalMedia(org.pangrova.coordinator.query.execution.WritePolicyObservation observation) {
+        var input = retainedInput.get();
+        if (input == null) return Optional.empty();
+        requireCurrent();
+        return Optional.of(select(ManagedInsertAuthority.authorizeOriginalMedia(target.table(),
+                input.getDestinationColumn(), observation)));
+    }
+
+    private void requireRetainedAllocation(org.pangrova.protocol.v2.LanceWriteBinding binding) {
+        var actual = binding.getOriginalInputAllocation();
+        var selected = retainedInput.get();
+        if (actual.hasRetainedMedia() != (selected != null) || selected != null && !selected.equals(actual.getRetainedMedia())) {
+            throw new SecurityException("Original allocated Blob input differs from the authorized native selection");
+        }
+    }
+
     @Override public ConnectorMetadata metadata() { return metadata; }
 
     @Override public Approval select(WriteAuthorizationReceipt receipt) {
@@ -271,6 +355,7 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
                 org.pangrova.protocol.catalog.OriginalArrowInputReceiptCodec.require(task, fragment);
             } else if (this instanceof ExtentAppend append) {
                 var binding=task.getExecutionOptions().getWrite().getOutputBinding().getLance();
+                lease().requireRetainedAllocation(binding);
                 var base=append.originalParent();
                 if (binding.getOperation()!=org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
                         || !binding.hasBaseSnapshot() || binding.getExpectedReadVersion()!=base.version()
@@ -366,8 +451,8 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
         }
     }
 
-    void registeredGenesis(TaskRequest task, org.pangrova.metastore.client.SourcePublicationAuthorityClient.OriginalTaskRegistration registration,
-            MetaSourceObjects frames) {
+    private org.pangrova.metastore.client.SourceTaskIntentCodec.Owner sourceTaskOwner(TaskRequest task,
+            org.pangrova.metastore.client.SourcePublicationAuthorityClient.OriginalTaskRegistration registration) {
         if (!blobGenesis && parent.blobParent().isEmpty()) throw new SecurityException("Not the original P2 SQL source");
         requireCurrent();
         var session = target.query().sqlSessionAdmission().orElseThrow();
@@ -380,8 +465,31 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
         var owner = new org.pangrova.metastore.client.SourceTaskIntentCodec.Owner(id, binding.owner(),
                 binding.subject().principal(), CoordinatorMetaSqlSessionAdmission.sourceAdmission(session, binding.owner()),
                 HexFormat.of().formatHex(registration.authorizationReceiptSha256()), parent.revision(), parent.version(),
-                HexFormat.of().formatHex(source.schemaSha256()));
-        sourceElection.register(owner, task, registration, frames);
+                HexFormat.of().formatHex(source.schemaSha256()), Optional.ofNullable(retainedInput.get()).map(input -> {
+                    var response = org.pangrova.protocol.v2.RuntimeCommandResponse.newBuilder().setSuccess(true)
+                            .setPayload(com.google.protobuf.Any.pack(input.getOriginalPlan())).build();
+                    return new org.pangrova.metastore.client.SourceTaskIntentCodec.RetainedMedia(
+                            input.getSelection().getFieldId(), Sha256Digests.sha256Hex(input.toByteArray()),
+                            Sha256Digests.sha256Hex(response.toByteArray()));
+                }));
+        requireRetainedAllocation(task.getExecutionOptions().getWrite().getOutputBinding().getLance());
+        return owner;
+    }
+    void attestOriginalTaskPlan(CoordinatorMetaRuntime runtime,TaskRequest task,
+            org.pangrova.metastore.client.SourcePublicationAuthorityClient.OriginalTaskRegistration original,
+            org.pangrova.metastore.client.MetaCallDeadline workflow) {
+        var owner=sourceTaskOwner(task,original);
+        var plan=sourceElection.originalPlan(owner,task,original);
+        CoordinatorMetaSqlSessionAdmission.attestBlobTaskPlan(target.query().sqlSessionAdmission().orElseThrow(),
+                runtime,plan,parent.uuid(),target.revision(),original.absoluteDeadline(),workflow);
+    }
+    void registeredGenesis(TaskRequest task,
+            org.pangrova.metastore.client.SourcePublicationAuthorityClient.OriginalTaskRegistration original,MetaSourceObjects frames){
+        sourceElection.register(sourceTaskOwner(task,original), task, original, frames);
+    }
+    void electOriginalBeforeQuality(CoordinatorMetaRuntime runtime, org.pangrova.persistence.query.api.commit.WriteCommitEntry entry){
+        requireCurrent();
+        sourceElection.elect(runtime,target.table(),source,entry,this::requireCurrent);
     }
 
     MetaBlobSourceElection.Allocated allocateGenesis(CoordinatorMetaRuntime runtime,

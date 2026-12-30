@@ -29,6 +29,8 @@ mod semantic;
 mod statement;
 mod stream;
 mod table;
+pub use apply::lance_read_control::prepare_original_blob_read_control;
+pub(crate) use apply::lance_read_control::original_read_control_drained;
 mod original_stage_result;
 pub use original_stage_result::prepare_original_stage_result;
 mod task_terminal;
@@ -809,6 +811,8 @@ pub(crate) fn stage_source_authority(
             Ok(TypedResponse::IcebergCreateSeedEntered {receipt: mutation.receipt})
         } else if matches!(cmd.intent, SourceIntent::OrdinaryIcebergAppend(_)) {
             Ok(TypedResponse::OrdinaryIcebergAppendEntered {receipt: mutation.receipt})
+        } else if matches!(cmd.intent, SourceIntent::LanceBlobReadControl(_)) {
+            Ok(TypedResponse::LanceBlobReadControlEntered {receipt:mutation.receipt})
         } else if matches!(cmd.intent, SourceIntent::QualityResult(_)) {
             Ok(TypedResponse::QualityResultEntered {
                 receipt: mutation.receipt,

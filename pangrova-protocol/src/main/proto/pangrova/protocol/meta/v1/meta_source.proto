@@ -139,6 +139,8 @@ service SourceAuthorityService {
   rpc FinishOriginalSourceTask(FinishOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
   // Actual enrolled producer or independent observer result for one existing issued Native stage.
   rpc RecordOriginalStageResult(RecordOriginalStageResultRequest) returns (SourceAuthorityMutationResponse);
+  // Worker-only progression of one already admitted native Blob reader command.
+  rpc AdvanceOriginalBlobReadControl(AdvanceOriginalBlobReadControlRequest) returns (SourceAuthorityMutationResponse);
   rpc ReadEmbeddingModels(ReadEmbeddingModelsRequest) returns (ReadEmbeddingModelsResponse);
   rpc ReadRealtimeEventPublication(ReadRealtimeEventPublicationRequest) returns (ReadRealtimeEventPublicationResponse);
   rpc ReadRealtimeEventSlot(ReadRealtimeEventSlotRequest) returns (ReadRealtimeEventSlotResponse);
@@ -173,6 +175,18 @@ message OriginalTaskFrameReference {
 message OriginalTaskPartition {
   int32 stage = 1;
   int32 partition = 2;
+}
+
+message AdvanceOriginalBlobReadControlRequest {
+  ReadRoute route = 1;
+  string execution_id = 2;
+  bytes control_sha256 = 3;
+  bytes command_sha256 = 4;
+  uint32 operation = 5;
+  uint32 phase = 6; // ENTER or actual joined result only.
+  bytes joined_result_sha256 = 7;
+  AnchorInstant absolute_deadline = 8;
+  bytes original_read_scope_sha256 = 9; // Worker-recomputed same original source and owner scope.
 }
 
 message RecordOriginalStageResultRequest {
@@ -259,6 +273,7 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_PAIMON_READER = 99;
   SOURCE_INTENT_KIND_LANCE_PROTECTED_READ = 100;
   SOURCE_INTENT_KIND_LANCE_BLOB_READER = 101;
+  SOURCE_INTENT_KIND_LANCE_BLOB_READ_CONTROL = 102;
   SOURCE_INTENT_KIND_MATERIALIZATION_INTERVAL_PREPARATION = 103;
   SOURCE_INTENT_KIND_GENERATION = 78;
   SOURCE_INTENT_KIND_COMPACTION_PAGE = 70;
@@ -326,6 +341,7 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope paimon_reader = 79;
     IntentEnvelope lance_protected_read = 80;
     IntentEnvelope lance_blob_reader = 81;
+    IntentEnvelope lance_blob_read_control = 82;
     IntentEnvelope materialization_interval_preparation = 83;
     IntentEnvelope generation = 59;
     IntentEnvelope compaction_page = 51;
@@ -735,6 +751,7 @@ message SourceAuthorityMutationReceipt {
     bytes native_origin_observation_sha256 = 82;
     bytes lance_protected_read_sha256 = 83;
     bytes lance_blob_reader_sha256 = 84;
+    bytes lance_blob_read_control_sha256 = 85;
     bytes materialization_interval_preparation_sha256 = 86;
     bytes generation_sha256 = 61;
     bytes compaction_page_sha256 = 53;
@@ -764,6 +781,7 @@ message SourceAuthorityEntered {
     TRAINING_DATASET = 16;
     ICEBERG_CREATE_SEED = 17;
     ORDINARY_ICEBERG_APPEND = 18;
+    LANCE_BLOB_READ_CONTROL = 19; // Fresh Worker ENTER only, never a replay receipt.
     PAIMON_PUBLICATION = 15;
     GENERATED_PUBLICATION = 12;
     STREAM = 7;
@@ -3074,6 +3092,8 @@ message ReadLanceDeclarationRequest {
   LanceBlobAppendOriginal original_append = 20;
   // Original admitted SQL reader and its exact retained version pin, not a write allocation.
   LanceBlobReaderSelection original_blob_reader = 21;
+  // Metadata-only. Requires the exact physical deployment and current SELECT + ALTER.
+  bool original_blob_custody_counts = 22;
 }
 message LanceBlobReaderSelection {
   string execution_id = 1;
@@ -3132,6 +3152,19 @@ message LanceDatasetOriginal {
   bytes membership_sha256 = 8;
   bytes manifest_sha256 = 9;
   bool include_members = 10;
+  LanceDatasetBlobRead original_blob_read = 11; // Exact held Dataset read; never a SQL writer or reader grant.
+}
+message LanceDatasetBlobRead {
+  string read_lease_id = 1;
+  bytes read_lease_identity_sha256 = 2;
+  optional uint32 field_id = 3; // Required except exact retained-root lookup by the original authorized field name.
+  string field_name = 4;
+  oneof exact {
+    bool retained_root = 5;
+    LanceBlobReaderAncestor ancestor = 6;
+    LanceBlobAppendMember member = 7;
+  }
+  bool preparing_plan = 8; // Original private PREPARING lease plan only; public delivery requires ACTIVE.
 }
 message ReadLanceMaintenanceSourceRequest {
   ReadLanceDeclarationRequest selection = 1;
@@ -3170,6 +3203,12 @@ message LanceDeclarationObservation {
   LanceBlobDeclarationHead blob_head = 21;
   optional bytes protected_policy = 22; // Exact verified original policy under the selected SQL acceptance.
   OriginalTaskFrameReference original_extent_receipt_frame = 23; // Only the original verified receipt frame selected by append.
+  LanceBlobCustodyCounts blob_custody_counts = 24; // Exclusive business projection: no object receipts or declaration.
+}
+message LanceBlobCustodyCounts {
+  uint64 declared_revision = 1;
+  uint64 allocated = 2;
+  uint64 accepted = 3;
 }
 message LanceBlobDeclarationHead {
   string execution_id = 1;
@@ -3232,6 +3271,13 @@ message LanceBlobAcceptance {
   LanceClosedDataFile manifest = 13;
   LanceBlobRetentionOrigin retention_origin = 14;
   LanceBlobRetentionHead retention_head = 15;
+  // Only for the issuing foreground execution/fingerprint, not a version-only lookup.
+  LanceOriginalStageProof original_stage_proof = 16;
+}
+message LanceOriginalStageProof {
+  bytes stage_request_sha256 = 1;
+  bytes verified_retirement_sha256 = 2;
+  bytes candidate_observation_sha256 = 3;
 }
 message ReadLanceBlobAcceptanceResponse {
   oneof result {

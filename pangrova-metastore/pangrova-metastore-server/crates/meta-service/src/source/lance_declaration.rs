@@ -21,8 +21,12 @@ fn selection_id(request: &wire::ReadLanceDeclarationRequest) -> Result<[u8; 16],
         .as_slice()
         .try_into()
         .map_err(|_| invalid("Lance UUID"))?;
+    // Only a previously acquired original SQL reader can resolve its own physical root by stable UUID.
+    let pinned_root = request.original_blob_reader.as_ref().is_some_and(|r|
+        matches!(r.exact, Some(wire::lance_blob_reader_selection::Exact::RetainedRoot(true))))
+        && request.physical_id.is_empty() && request.dataset_uri.is_empty();
     if uuid == [0; 16]
-        || [&request.physical_id, &request.dataset_uri]
+        || !pinned_root && [&request.physical_id, &request.dataset_uri]
             .iter()
             .any(|v| v.is_empty() || v.len() > 4096 || v.as_str() == "*")
     {
@@ -45,6 +49,33 @@ fn original_members(request: &wire::ReadLanceDeclarationRequest) -> Result<Optio
     Ok(Some((request.original_version, hash)))
 }
 
+fn dataset_blob(request: &wire::LanceDatasetOriginal) -> Result<Option<Box<meta_protocol::source::lance::dataset_blob::Read>>,Status>{
+    use meta_protocol::source::lance::{dataset_blob::Read,AppendExact};
+    use wire::lance_dataset_blob_read::Exact;
+    let Some(r)=request.original_blob_read.as_ref() else{return Ok(None);};
+    let h=|b:&[u8]|->Result<[u8;32],Status>{
+        let a:[u8;32]=b.try_into().map_err(|_|invalid("invalid Dataset Blob digest"))?;
+        if a==[0;32]{return Err(invalid("empty Dataset Blob digest"));}Ok(a)
+    };
+    if request.include_members || meta_protocol::state::execution_owner_scope(&r.read_lease_id).is_err()
+        || r.field_id.is_some_and(|f|f==0 || f>i32::MAX as u32) || r.field_id.is_none() && !matches!(r.exact,Some(Exact::RetainedRoot(true))) || r.field_name.is_empty() || r.field_name.len()>256 || r.field_name=="*"
+    {return Err(invalid("invalid typed Dataset Blob reader"));}
+    let exact=match &r.exact{
+        Some(Exact::RetainedRoot(true))=>None,
+        Some(Exact::Ancestor(a)) if a.source_version>0 && a.source_version<request.source_version=>
+            Some((a.source_version,AppendExact::Ancestor(h(&a.expected_pack_receipt_sha256)?))),
+        Some(Exact::Member(m)) if m.created_version>0 && m.created_version<=request.source_version
+            && (m.role==3 && m.relative_path.starts_with("data/") || m.role==4 && m.relative_path.starts_with("_blobs/"))
+            && m.relative_path.len()<=1024 && !m.relative_path.split('/').any(|v|v.is_empty()||v=="."||v=="..")
+            && m.relative_path.bytes().all(|c|c.is_ascii_alphanumeric()||b"_./-".contains(&c)) && m.sparse_proof.len()<=16*1024=>
+                Some((m.created_version,AppendExact::Member{creator:h(&m.created_fingerprint)?,version:m.created_version,
+                    path:m.relative_path.clone(),role:m.role as u8,proof:m.sparse_proof.clone()})),
+        _=>return Err(invalid("missing exact Dataset Blob selection")),
+    };
+    Ok(Some(Box::new(Read{lease:r.read_lease_id.clone(),identity:h(&r.read_lease_identity_sha256)?,
+        field:r.field_id,name:r.field_name.clone(),preparing_plan:r.preparing_plan,exact})))
+}
+
 fn dataset_original(request: &wire::ReadLanceDeclarationRequest)
     -> Result<Option<meta_protocol::source::lance::DatasetOriginal>, Status>
 {
@@ -65,7 +96,7 @@ fn dataset_original(request: &wire::ReadLanceDeclarationRequest)
             dataset: v.dataset_name.clone(), version: v.dataset_version },
         owner: v.owner.clone(), hold: read(&v.hold_sha256)?, version: v.source_version,
         membership: read(&v.membership_sha256)?, manifest: read(&v.manifest_sha256)?,
-        include_members: v.include_members,
+        include_members: v.include_members, blob_read:dataset_blob(v)?,
     }))
 }
 
@@ -173,8 +204,13 @@ fn selection(
         Some(Box::new(Selection{execution:a.execution_id.clone(),acceptance:h(&a.original_acceptance_sha256)?,
             pin:h(&a.pin_sha256)?,version:a.retained_version,field:a.field_id,exact}))
     }else{None};
+    if request.original_blob_custody_counts && (schema_only || maintenance.is_some() || selection_id(request)? == [0;16]
+        || reader.is_some() || append.is_some() || request.dataset_original.is_some() || request.protected_selection.is_some()
+        || request.original_version!=0 || !request.original_fingerprint.is_empty()) {
+        return Err(invalid("custody counts require an exclusive exact physical selection"));
+    }
     let query = Query {
-        reader,append,
+        custody_counts:request.original_blob_custody_counts, reader,append,
         original: original_members(request)?,
         dataset: dataset_original(request)?,
         protected: request.protected_selection.as_ref().map(|v| {
@@ -261,7 +297,7 @@ pub(super) async fn accepted(
     use meta_protocol::source::lance::{BlobOriginal, BlobQuery};
 
     let selected = request.selection.as_ref().ok_or_else(|| invalid("missing Lance selection"))?;
-    if selected.protected_selection.is_some() { return Err(invalid("protected SQL is not a Blob acceptance authority")); }
+    if selected.original_blob_custody_counts || selected.protected_selection.is_some() { return Err(invalid("Not a Blob acceptance authority")); }
     let (target, absolute, query) = selection(selected, None, false)?;
     if query.append.is_some() || !query.by_name() || (request.version == 0) != matches!(request.original, Some(Original::AcceptedCurrent(true))) || request.version > i64::MAX as u64 {
         return Err(invalid("invalid Lance Blob acceptance selection"));
@@ -301,6 +337,8 @@ pub(super) async fn accepted(
             None => None,
         };
         let response = wire::LanceBlobAcceptance {
+            original_stage_proof:value.original_stage_proof.map(|[s,r,o]|wire::LanceOriginalStageProof{
+                stage_request_sha256:s.to_vec(),verified_retirement_sha256:r.to_vec(),candidate_observation_sha256:o.to_vec()}),
             retention_origin, retention_head,
             original: Some(request),
             fingerprint: value.fingerprint.to_vec(),
@@ -370,6 +408,15 @@ pub(super) async fn read(
             .root
             .read_lance_declaration(target, query, worker, certificate, d, service.clock.clone())
             .await?;
+        if request.original_blob_custody_counts {
+            let [declared_revision,allocated,accepted]=v.value.custody_counts.ok_or(ReadFailure::Unavailable)?;
+            let observation=wire::LanceDeclarationObservation{selection:Some(request),applied:Some(wire_log(v.applied)),
+                observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
+                blob_custody_counts:Some(wire::LanceBlobCustodyCounts{declared_revision,allocated,accepted}),..Default::default()};
+            v.publication.check(service.clock.as_ref())?;
+            return Ok(R::Observation(observation));
+        }
+        if v.value.custody_counts.is_some(){return Err(ReadFailure::Unavailable);}
         let source = v.value.head.source;
         let protected=v.value.protected_policy.is_some();
         let frame=v.value.positive_blob.as_ref().and_then(|b|b.selected_frame.as_deref()).map(|r|wire::OriginalTaskFrameReference{
@@ -428,7 +475,7 @@ pub(super) async fn read(
                 sha256: file.content_sha256.to_vec(),
             }).collect(),
             original_extent_receipt_frame:frame,
-            protected_policy:v.value.protected_policy,
+            blob_custody_counts:None, protected_policy:v.value.protected_policy,
             blob_head,
             manifest,
             commit_fingerprint,

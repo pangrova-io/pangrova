@@ -37,9 +37,25 @@ public final class SourceTaskIntentCodec {
     private SourceTaskIntentCodec() {}
 
     /** The exact same selected original native table, foreground admission and Coordinator anchor. */
+    /** Reference to the one same-execution, same-parent Native media handoff. */
+    public record RetainedMedia(int field, String inputSha256, String nativePlanJoinSha256) {
+        public RetainedMedia {
+            if (field <= 0) throw invalid();
+            digestBytes(inputSha256);
+            digestBytes(nativePlanJoinSha256);
+        }
+    }
     public record Owner(SourceIdentity source, DdlOwner coordinator, String principal, String admissionSha256,
-            String authorizationSha256, long baseHeadRevision, long baseVersion, String schemaSha256) {
+            String authorizationSha256, long baseHeadRevision, long baseVersion, String schemaSha256,
+            java.util.Optional<RetainedMedia> retainedMedia) {
+        public Owner(SourceIdentity source, DdlOwner coordinator, String principal, String admissionSha256,
+                String authorizationSha256, long baseHeadRevision, long baseVersion, String schemaSha256) {
+            this(source, coordinator, principal, admissionSha256, authorizationSha256, baseHeadRevision,
+                    baseVersion, schemaSha256, java.util.Optional.empty());
+        }
         public Owner {
+            Objects.requireNonNull(retainedMedia);
+            if (retainedMedia.isPresent() && baseVersion <= 0) throw invalid();
             Objects.requireNonNull(source);
             Objects.requireNonNull(coordinator);
             if (baseHeadRevision <= 0 || baseVersion < 0 || baseVersion == 0 && baseHeadRevision != 1) {
@@ -215,7 +231,13 @@ public final class SourceTaskIntentCodec {
         // The sole current task authority encodes explicit original Lance
         // ownership. Native SDK ownership is a separate typed variant, not
         // an alias of this SourceIdentity or an untagged compatibility path.
-        out.writeByte(owner.baseVersion() == 0 ? 3 : 1);
+        out.writeByte(owner.retainedMedia().isPresent() ? 4 : owner.baseVersion() == 0 ? 3 : 1);
+        if (owner.retainedMedia().isPresent()) {
+            var media = owner.retainedMedia().orElseThrow();
+            out.writeInt(media.field());
+            out.write(digestBytes(media.inputSha256()));
+            out.write(digestBytes(media.nativePlanJoinSha256()));
+        }
         SourcePublicationIntentCodec.writeSourceSubject(out, owner.source(), owner.coordinator(), owner.principal());
         out.writeLong(owner.coordinator().anchor().fencingToken());
         out.writeLong(owner.coordinator().enrollmentRevision());

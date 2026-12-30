@@ -604,7 +604,7 @@ fn terminal_source_receipt(r: &crate::source::publication::SourceAuthorityReceip
   |O::MaterializationRefresh(_)
   |O::IcebergCreateSeed(_)
   |O::OrdinaryIcebergAppend(_)
-  |O::LanceProtectedRead(_)|O::PaimonReader(_)|O::LanceBlobReader(_)
+  |O::LanceProtectedRead(_)|O::PaimonReader(_)|O::LanceBlobReader(_)|O::LanceBlobReadControl(_)
   |O::MaterializationReader(_)
   |O::Materialization(_)
   |O::Stream(_)

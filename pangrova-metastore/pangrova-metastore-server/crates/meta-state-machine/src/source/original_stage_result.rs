@@ -59,7 +59,8 @@ pub fn prepare_original_stage_result(
     let sql_parent=if a.base_version==0 {
         matches!(&plan.source,OriginalTaskSource::LanceGenesis(id) if id==&a.source) && s.original_lance_genesis(&head)?.is_some()
     } else {
-        matches!(&plan.source,OriginalTaskSource::Lance(id) if id==&a.source) && s.positive_sql_blob(&head,now)?
+        plan.source.lance().ok()==Some(&a.source) && !matches!(&plan.source,OriginalTaskSource::LanceGenesis(_))
+            && s.original_retained_task(&plan.authority,&head,now)? && s.positive_sql_blob(&head,now)?
     };
     if !sql_parent || head.version!=a.base_version || head.head_revision!=a.base_head_revision
         || a.execution_id != r.execution_id

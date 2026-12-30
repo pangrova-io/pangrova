@@ -368,6 +368,7 @@ public final class WorkerHttpBootstrap {
         refs.retainedBlobExtentEnrollment().ifPresent(control::installQualifiedExtentRead);
         if (refs.metaMembership() != null) {
             control.installProtectedManifestVerifier(refs.metaMembership()::verifyProtectedManifest);
+            control.installBlobReadWitness(refs.metaMembership()::advanceOriginalBlobReadControl);
         }
         return control;
     }

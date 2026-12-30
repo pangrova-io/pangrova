@@ -511,6 +511,26 @@ public final class SourcePublicationAuthorityClient {
     }
 
     /** The server derives the mutation from its own allocated stage and the actual TLS caller. */
+    public void advanceOriginalBlobReadControl(org.pangrova.protocol.catalog.OriginalBlobReadControlCommand c,ByteString ticket,
+            ByteString joined,Instant reportingDeadline,MetaCallDeadline workflow){
+        SourceAuthorityChecks.digest(ticket);int phase=joined.isEmpty()?1:2;
+        if(phase==2)SourceAuthorityChecks.digest(joined);
+        else if(!c.deadline().equals(reportingDeadline))throw invalid("ENTER cannot extend original deadline");
+        var q=org.pangrova.protocol.meta.v1.AdvanceOriginalBlobReadControlRequest.newBuilder().setRoute(route)
+           .setExecutionId(c.execution()).setControlSha256(ticket).setCommandSha256(c.commandSha256()).setOriginalReadScopeSha256(c.scopeSha256())
+           .setOperation(c.operation()).setPhase(phase).setJoinedResultSha256(joined).setAbsoluteDeadline(MetaWireCodec.encodeInstant(reportingDeadline)).build();
+        var method=MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getAdvanceOriginalBlobReadControlMethod(),SourceAuthorityMutationResponse.parser(),8192);
+        workflow.limit(reportingDeadline);var result=MetaClient.unary(channel,method,q,8192,workflow);
+        // A historical receipt for ENTER is not permission to perform the I/O a second time.
+        if(phase==1? !result.hasEntered() || result.getEntered().getKindValue()!=19 || !result.getEntered().hasReceipt() :!result.hasReceipt())
+            throw invalid("Original read ENTER/JOIN not confirmed");
+        var receipt=phase==1?result.getEntered().getReceipt():result.getReceipt();
+        if(!receipt.getOperationId().equals(LanceBlobReaderClient.operation(ticket,phase))||!receipt.hasOriginalDeadline()
+            || !receipt.getOriginalDeadline().equals(q.getAbsoluteDeadline()) || !receipt.hasAppliedRevision()
+            || Long.compareUnsigned(receipt.getAppliedRevision(),route.getDirectoryRevision())<=0 || !receipt.hasLanceBlobReadControlSha256()
+            || !receipt.getLanceBlobReadControlSha256().equals(ticket))throw invalid("Foreign read control receipt");
+        SourceAuthorityChecks.digest(receipt.getIntentSha256());
+    }
     public void recordOriginalStageResult(String execution, ByteString fingerprint, String invocation, int action,
             Integer ordinal, ByteString nativeResponse, Instant deadline, MetaCallDeadline workflow) {
         AnchorIdentity.requireOrdinaryExecution(execution);

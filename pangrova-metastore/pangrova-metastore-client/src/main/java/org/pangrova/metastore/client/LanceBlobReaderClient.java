@@ -98,6 +98,42 @@ public final class LanceBlobReaderClient {
         }
     }
 
+    public record DatasetGrant(TrainingDatasetClient.Key key,ByteString hold,ByteString lease,String field,boolean preparing) {}
+    /** One original control, not a retry token. No second command may replace an unjoined first command. */
+    public ByteString issue(RuntimeGrant request,SourcePublicationIntentCodec.StageWorker worker,
+            org.pangrova.protocol.catalog.OriginalBlobReadControlCommand c,MetaCallDeadline workflow) {
+        var r=request.reader;
+        if(!r.owner().anchor().executionId().equals(c.execution())||!r.tenant().equals(c.tenant())||!r.actor().equals(c.principal())
+            || !r.owner().anchor().ownerId().equals(c.owner().getOwnerId()) || !r.owner().anchor().ownerIncarnation().equals(c.owner().getOwnerIncarnation())
+            || r.owner().anchor().fencingToken()!=c.owner().getFencingToken())throw new SecurityException("Not original control owner");
+        var nonce=UUID.randomUUID();
+        byte[] ticket=encode(out->{out.write(r.body());if(request.pin!=null){out.writeByte(1);out.write(digestBytes(request.pin.sha256()));}
+            else{var ds=request.dataset;var k=ds.key();out.writeByte(2);
+                for(var v:java.util.List.of(k.tenant(),k.catalog(),k.schema(),k.dataset()))text(out,v,1024);out.writeLong(k.version());
+                SourceAuthorityChecks.digest(ds.hold());SourceAuthorityChecks.digest(ds.lease());
+                out.write(ds.hold().toByteArray());out.write(ds.lease().toByteArray());text(out,ds.field(),256);out.writeBoolean(ds.preparing());}
+            SourcePublicationIntentCodec.writeWorker(out,worker);out.writeLong(c.epoch());out.writeLong(nonce.getMostSignificantBits());
+            out.writeLong(nonce.getLeastSignificantBits());out.write(c.commandSha256().toByteArray());out.write(c.scopeSha256().toByteArray());
+            out.writeByte(c.operation());out.writeLong(c.deadline().getEpochSecond());out.writeInt(c.deadline().getNano());});
+        var fingerprint=ByteString.copyFrom(hash(ascii("PANGROVA-LANCE-ORIGINAL-BLOB-READ-TICKET-V17\0"),ticket));
+        var id=operation(fingerprint,0);
+        var encoded=SourcePublicationIntentCodec.command(SourceIntentKind.SOURCE_INTENT_KIND_LANCE_BLOB_READ_CONTROL_VALUE,id,
+            encode(out->{out.write(ticket);out.writeByte(0);}),c.deadline());
+        var m=SourceAuthorityChecks.original(route,id,encoded.intentSha256(),c.deadline()).setLanceBlobReadControl(encoded.envelope()).build();
+        var issued=new SourceMutationCall<ByteString>(channel,m,receipt->{
+            SourceAuthorityChecks.requireReceipt(m,receipt);
+            if(!receipt.hasLanceBlobReadControlSha256()||!receipt.getLanceBlobReadControlSha256().equals(fingerprint))throw new SecurityException("Not original control ticket");
+            return fingerprint;},why->{throw new SecurityException("Original read cannot be issued: "+why);},null).mutate(c.deadline(),workflow);
+        if(!fingerprint.equals(issued))throw new IllegalStateException("Original read issue unknown");return issued;
+    }
+    public static final class RuntimeGrant{
+        private final Request reader;private final Pin pin;private final DatasetGrant dataset;
+        private RuntimeGrant(Request reader,Pin pin,DatasetGrant dataset){this.reader=Objects.requireNonNull(reader);this.pin=pin;this.dataset=dataset;}
+        public static RuntimeGrant query(Pin pin){return new RuntimeGrant(pin.request(),pin,null);}
+        public static RuntimeGrant dataset(Request request,DatasetGrant lease){return new RuntimeGrant(request,null,Objects.requireNonNull(lease));}
+    }
+    static ByteString operation(ByteString ticket,int phase){return ByteString.copyFrom(hash(ascii("PANGROVA-LANCE-BLOB-READ-CONTROL-OP-V17\0"),
+        encode(out->{out.write(ticket.toByteArray());out.writeByte(phase);})));}
     public Pin acquire(Request original, Instant deadline, MetaCallDeadline workflow) {
         var id = ByteString.copyFrom(original.operation());
         var command = SourcePublicationIntentCodec.command(SourceIntentKind.SOURCE_INTENT_KIND_LANCE_BLOB_READER_VALUE,

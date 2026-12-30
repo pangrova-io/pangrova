@@ -50,16 +50,31 @@ final class OriginalSourceTaskEvidence {
     private OriginalSourceTaskEvidence() {}
 
     static String eagerInsertReceipt(WriteAuthorizationReceipt receipt, QualifiedTableName target) {
+        return eagerInsertReceipt(receipt, target, null);
+    }
+
+    static String eagerInsertReceipt(WriteAuthorizationReceipt receipt, QualifiedTableName target, LanceWriteBinding original) {
+        var selected = original == null || !original.getOriginalInputAllocation().hasRetainedMedia() ? null
+                : original.getOriginalInputAllocation().getRetainedMedia();
+        if (selected != null) org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalInput(selected, original);
         var exact = DeferredAuthorizationScopeCodec.decodeWriteReceipt(receipt.authorizationScope());
         var scope = DeferredAuthorizationScopeCodec.decode(exact.authorizationScope());
         var definition = scope.definitionSnapshot().orElseThrow();
         if (!exact.equals(receipt) || !definition.declaration().table().equals(target)
                 || definition.declaration().hasGeneratedColumns() || !definition.models().isEmpty()
                 || definition.synchronousWrite().isPresent() || scope.originalRealtimeCreate().isPresent()
-                || scope.permissions().size() != 1) {
+                || scope.permissions().size() != (selected == null ? 1 : 2)) {
             throw new IllegalArgumentException("Typed source requires its exact eager original INSERT authority");
         }
-        var permission = scope.permissions().get(0);
+        var inserts = scope.permissions().stream().filter(p -> p.privilege() == Privilege.INSERT).toList();
+        if (inserts.size() != 1) throw new IllegalArgumentException("Missing single original INSERT");
+        if (selected != null) {
+            var reads = scope.permissions().stream().filter(p -> p.privilege() == Privilege.SELECT).toList();
+            if (reads.size() != 1) throw new IllegalArgumentException("Missing original media SELECT");
+            org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.requireOriginalMediaRead(
+                    target, selected.getDestinationColumn(), reads.get(0));
+        }
+        var permission = inserts.get(0);
         if (!permission.table().equals(target) || permission.privilege() != Privilege.INSERT
                 || permission.readMode() != AuthorizedReadMode.NONE || !permission.columns().isEmpty()
                 || !permission.observedPolicy().equals(DeferredAuthorizationScope.PolicySnapshot.empty())) {
@@ -96,8 +111,17 @@ final class OriginalSourceTaskEvidence {
                     || source.getExpectedReadVersion() != expectedVersion
                     || source.getWriteId().isBlank()
                     || !source.getCatalog().getCatalogName().equals(target.catalog())
-                    || allocation.hasRetainedMedia() || allocation.hasRetainedFile()) {
+                    || empty != null && allocation.hasRetainedMedia() || allocation.hasRetainedFile()) {
                 throw new IllegalArgumentException("Typed source requires its original eager P2 append allocation");
+            }
+            if (allocation.hasRetainedMedia()) {
+                var retained = allocation.getRetainedMedia();
+                if (!retained.getExecutionId().equals(queryId)
+                        || !org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(queryId)
+                                .id().equals(retained.getSourceHoldId())) {
+                    throw new IllegalArgumentException("Retained allocation belongs to another source reader");
+                }
+                org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalInput(retained, source);
             }
             OriginalArrowInputTaskPlan.requireUnissuedAllocation(source);
             return source;
@@ -172,9 +196,9 @@ final class OriginalSourceTaskEvidence {
                 || selectedCompleted.size() != selectedPlan.size()) {
             throw new IllegalArgumentException("Typed source requires the complete original eager PENDING write");
         }
-        String authority = eagerInsertReceipt(entry.authorizationReceipt(), target);
         var original = logicalInput(entry.writeOutputBinding(), entry.queryId(), entry.tenantId(),
                 target, entry.baseSnapshotId(), empty);
+        String authority = eagerInsertReceipt(entry.authorizationReceipt(), target, original);
         String allocation = Sha256Digests.sha256Hex(original.getOriginalInputAllocation().toByteArray());
         var ordered = selectedCompleted.stream().sorted(Comparator.comparing(Completed::partition)).toList();
         var expected = selectedPlan.stream().sorted().toList();

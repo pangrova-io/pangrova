@@ -759,6 +759,7 @@ pub enum TypedResponse {
         intent_sha256: [u8; 32],
         applied_revision: u64,
     },
+    LanceBlobReadControlEntered { receipt: crate::source::publication::SourceAuthorityReceipt },
     #[cfg(test)]
     RenewOwned {
         operation_id: Vec<u8>,

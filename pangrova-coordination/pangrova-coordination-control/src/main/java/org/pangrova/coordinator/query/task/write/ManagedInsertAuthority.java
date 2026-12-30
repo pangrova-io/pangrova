@@ -20,6 +20,20 @@ import java.util.Set;
 public interface ManagedInsertAuthority {
     ConnectorMetadata metadata(QuerySession session, ConnectorSession connector, QualifiedTableName target);
 
+    /** A separately authorized retained-media write. The target alone never licenses a read. */
+    interface OriginalMediaTarget {
+        org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits limits();
+        long version();
+        org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection();
+        org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput read(
+                org.pangrova.query.lifecycle.QueryStateMachine state,
+                org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.MediaSelection cell);
+    }
+
+    default Optional<OriginalMediaTarget> originalMediaTarget(QuerySession session, ConnectorSession connector, QualifiedTableName target) {
+        return Optional.empty();
+    }
+
     /** Verify the selected declaration, exact model deployments and Native artifact writer together. */
     void requireGeneratedPreflight(QuerySession session, ConnectorSession connector, QualifiedTableName target,
             org.pangrova.protocol.v2.GeneratedColumnSet definitions,
@@ -62,6 +76,30 @@ public interface ManagedInsertAuthority {
         var scope = new DeferredAuthorizationScope(permissions,
                 Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, models)));
         return DeferredAuthorizationScopeCodec.encodeWriteReceipt(scope);
+    }
+
+    /** The SQL policy compiler must have observed exactly this unmasked original field on the same target. */
+    static void requireOriginalMediaRead(QualifiedTableName target, String field,
+            DeferredAuthorizationScope.TablePermission read) {
+        if (field == null || field.isBlank() || !read.table().equals(target)
+                || read.privilege() != Privilege.SELECT || read.readMode() != AuthorizedReadMode.SECURITY_TRANSFORMED
+                || !read.columns().equals(Set.of(field)) || read.observedPolicy().rowFilter().isPresent()
+                || !read.observedPolicy().columnMasks().equals(java.util.Map.of(field, Optional.empty()))) {
+            throw new SecurityException("Original retained media requires its exact unmasked SELECT field");
+        }
+    }
+
+    static WriteAuthorizationReceipt authorizeOriginalMedia(QualifiedTableName target, String field,
+            WritePolicyObservation observation) {
+        var declaration = observation.declaration();
+        if (!target.equals(declaration.table()) || !observation.writePrivileges().equals(Set.of(Privilege.INSERT))
+                || observation.reads().size() != 1 || declaration.hasGeneratedColumns()
+                || observation.synchronousInsert().isPresent()) {
+            throw new SecurityException("Original retained media requires its own foreground INSERT and SELECT");
+        }
+        var read = observation.reads().get(0);
+        requireOriginalMediaRead(target, field, read);
+        return receipt(target, declaration, List.of(), Optional.of(read));
     }
 
     /** Bind a full refresh to its sole, unmasked, exact source and the frozen output field roster. */

@@ -116,8 +116,8 @@ impl Transition<'_> {
                 if let Some(sql) = &i.genesis_sql {
                     let q=i.genesis_query().map_err(err)?;
                     if !selected.permits_quality_commit(route,&q,sql.rule_revision,sql.quality.as_ref(),clock,self.provider)?
-                        || !(if head.version==0 {selected.elected_lance_genesis(&head,&journal)?.is_some()}
-                        else {selected.positive_sql_blob(&head,clock)? && selected.has_sql_blob_election(&head,&journal)?}) {
+                        || !(if head.version==0 {selected.elected_lance_genesis(&head,&journal,clock)?.is_some()}
+                        else {selected.positive_sql_blob(&head,clock)? && selected.has_sql_blob_election(&head,&journal,clock)?}) {
                         return Err(PlanError::Denied);
                     }
                 } else if i.expected_base_version == 0 || selected.positive_sql_blob(&head,clock)? || !selected.lance_rules_absent(&i.source)? {
@@ -234,14 +234,14 @@ impl Transition<'_> {
             // Only the actual elected-input stage lifecycle can create ObservedStage.
             // SourcePrepare contains no provider or worker receipt body to manufacture it.
             let genesis_stage=if matches!(&i.action,meta_protocol::source::prepare::SourcePrepareAction::SealGenesisObservation{..}){
-                if head.version>0 && !(selected.positive_sql_blob(&head,clock)? && selected.has_sql_blob_election(&head,&journal)?) {
+                if head.version>0 && !(selected.positive_sql_blob(&head,clock)? && selected.has_sql_blob_election(&head,&journal,clock)?) {
                     return Err(PlanError::Denied);
                 }
                 let Some(SourceCell::Stage(stage))=selected.source(published::original_stage_key(g,&i.fingerprint).map_err(err)?)? else{return Err(PlanError::Denied);};Some(stage)
             }else{None};
             let current = CurrentSourcePrepare {
                 observed_genesis_stage: genesis_stage.as_ref(),
-                empty_declaration: if head.version == 0 { selected.elected_lance_genesis(&head,&journal)? } else { None },
+                empty_declaration: if head.version == 0 { selected.elected_lance_genesis(&head,&journal,clock)? } else { None },
                 route: route,
                 execution_route: &execution_route,
                 effective_at: clock,
@@ -378,8 +378,18 @@ impl Transition<'_> {
                 _ => return Err(err("source stage observation key wrong kind").into()),
             };
             let nominated=selected.original_stage_verifier(&w.fingerprint,&i.action)?;
+            let retained_media = if head.version > 0 {
+                match selected.source(published::original_task_plan_key(g,&w.execution_id).map_err(err)?)? {
+                    Some(SourceCell::TaskPlan(p)) => match p.authority.source {
+                        meta_protocol::source::task::OriginalTaskSource::LanceRetainedMedia(media) => Some(media),
+                        _ => None,
+                    },
+                    None => None,
+                    _ => return Err(PlanError::Denied),
+                }
+            } else {None};
             let sql_extent_parent=head.version>0 && selected.positive_sql_blob(&head,clock)?;
-            if sql_extent_parent && !selected.has_sql_blob_election(&head,&journal)? {return Err(PlanError::Denied);}
+            if sql_extent_parent && !selected.has_sql_blob_election(&head,&journal,clock)? {return Err(PlanError::Denied);}
             if matches!(&i.action,SourceStageAction::Start{..}|SourceStageAction::Verify{..})
                 && nominated.is_some()!=(head.version==0 || sql_extent_parent) {return Err(PlanError::Denied);}
             let expected = match &i.action {
@@ -423,7 +433,7 @@ impl Transition<'_> {
             }
             let original = CurrentSourcePrepare {
                 observed_genesis_stage:None,
-                empty_declaration: if head.version == 0 { selected.elected_lance_genesis(&head,&journal)? } else { None },
+                empty_declaration: if head.version == 0 { selected.elected_lance_genesis(&head,&journal,clock)? } else { None },
                 route: route,
                 execution_route: &execution_route,
                 effective_at: clock,
@@ -480,6 +490,7 @@ impl Transition<'_> {
                 let mut slots = Vec::new();
                 let current = CurrentSourceStage {
                     nominated_verifier:nominated.as_deref(),
+                    retained_media:retained_media.as_deref(),
                     original: &original,
                     current_worker: worker.current(route, clock),
                     stage: stage.as_ref(),
@@ -533,6 +544,7 @@ impl Transition<'_> {
                 }
                 let current = CurrentSourceStage {
                     nominated_verifier:nominated.as_deref(),
+                    retained_media:retained_media.as_deref(),
                     original: &original,
                     current_worker: worker.current(route, clock),
                     stage: stage.as_ref(),

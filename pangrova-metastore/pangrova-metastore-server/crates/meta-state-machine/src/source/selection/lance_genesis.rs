@@ -58,10 +58,10 @@ impl Selected<'_, '_> {
     pub(in crate::source) fn elected_lance_genesis(
         &mut self,
         head: &published::SourceHead,
-        journal: &published::OriginalWriteJournal,
+        journal: &published::OriginalWriteJournal, now:meta_protocol::command::InstantValue,
     ) -> io::Result<Option<meta_protocol::index::Hash>> {
         let Some(declaration)=self.original_lance_genesis(head)? else{return Ok(None);};
-        Ok(self.has_sql_blob_election(head,journal)?.then_some(declaration))
+        Ok(self.has_sql_blob_election(head,journal,now)?.then_some(declaration))
     }
 
     pub(in crate::source) fn positive_sql_blob(&mut self, head:&published::SourceHead,
@@ -71,7 +71,7 @@ impl Selected<'_, '_> {
 
     /// A positive successor never borrows the old eager task's vote or an ordinary SDK head.
     pub(in crate::source) fn has_sql_blob_election(&mut self, head:&published::SourceHead,
-            journal:&published::OriginalWriteJournal)->io::Result<bool>{
+            journal:&published::OriginalWriteJournal,now:meta_protocol::command::InstantValue)->io::Result<bool>{
         use meta_protocol::source::task::{elect_original_cohort, OriginalTaskSource};
         let g = self.generation;
         let exec = &journal.execution_id;
@@ -81,7 +81,8 @@ impl Selected<'_, '_> {
             return Ok(false);
         };
         if !(matches!(&plan.source,OriginalTaskSource::LanceGenesis(source) if source==&head.source && head.version==0)
-                || matches!(&plan.source,OriginalTaskSource::Lance(source) if source==&head.source && head.version>0))
+                || plan.source.lance().ok()==Some(&head.source) && !matches!(&plan.source,OriginalTaskSource::LanceGenesis(_)) && head.version>0)
+            || !self.original_retained_task(&plan.authority,head,now)?
             || journal.source != head.source
             || plan.execution != *exec
             || plan.principal != journal.principal

@@ -19,6 +19,7 @@ pub(super) fn checked_acl(raw: &[u8], id: AclIdentity, previous: u64) -> io::Res
 }
 
 mod lance_genesis;
+mod retained_media;
 
 impl<'a, 'b> Selected<'a, 'b> {
     pub(super) fn at_prior(

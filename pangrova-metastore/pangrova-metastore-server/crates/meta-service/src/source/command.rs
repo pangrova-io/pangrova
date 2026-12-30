@@ -27,6 +27,7 @@ pub(super) async fn mutate(
             .await?;
         let reply = match outcome {
             TypedResponse::SourceAuthority(r) => Ok(R::Receipt(receipt(r)?)),
+            TypedResponse::LanceBlobReadControlEntered{receipt:r}=>Ok(R::Entered(wire::SourceAuthorityEntered{kind:wire::source_authority_entered::Kind::LanceBlobReadControl as i32,receipt:Some(receipt(r)?)})),
             TypedResponse::SourceStageEntered { receipt: r } => {
                 Ok(R::Entered(wire::SourceAuthorityEntered {
                     kind: 1,

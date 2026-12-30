@@ -61,6 +61,13 @@ public final class WorkerMetaMembershipDeployment implements AutoCloseable {
     }
 
     /** Fresh route discovery on this original enrolled Worker channel; server selects the exact producer/observer. */
+    public void advanceOriginalBlobReadControl(org.pangrova.protocol.catalog.OriginalBlobReadControlCommand c,ByteString ticket,ByteString joined){
+        var lease=currentReadyLease();var report=joined.isEmpty()?c.deadline():Instant.now().plus(cap).truncatedTo(ChronoUnit.MILLIS);
+        var workflow=MetaCallDeadline.start(report,cap);
+        var route=client.resolveScopeRoute(root,ByteString.copyFromUtf8("system/security-source-publication/v1"),
+            Instant.now().plusNanos(workflow.remainingNanos()).truncatedTo(ChronoUnit.MICROS));
+        requireSameMembership(lease);client.sourcePublicationAuthority(route).advanceOriginalBlobReadControl(c,ticket,joined,report,workflow);requireSameMembership(lease);
+    }
     public void recordOriginalStageResult(String execution, ByteString fingerprint, String invocation, int action,
             Integer ordinal, ByteString bytes, Instant deadline) {
         var lease = currentReadyLease();

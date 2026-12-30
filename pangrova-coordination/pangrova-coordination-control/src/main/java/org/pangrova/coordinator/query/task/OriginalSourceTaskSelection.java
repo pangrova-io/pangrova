@@ -105,6 +105,14 @@ public final class OriginalSourceTaskSelection {
                 throw new SecurityException("No original empty-source approval for this exact Native task");
             }
             empty = genesis.source();
+        } else if (writeTracker.managedInserts().isPresent()) {
+            // A foreground typed Blob task may only use the receipt its own live reservation issued.
+            var approval = writeTracker.managedApproval(executionId, state);
+            if (approval instanceof org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.BlobExtentApproval blob
+                    && (!(blob instanceof org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.BlobAppendApproval append)
+                    || append.originalParent().version() != baseVersion || !blob.receipt().equals(state.authorizationReceipt()))) {
+                throw new SecurityException("Source task receipt differs from its original managed Blob approval");
+            }
         }
         LanceWriteBinding original = OriginalSourceTaskEvidence.logicalInput(
                 bindingBytes, executionId, tenant, target, baseVersion, empty);
@@ -116,7 +124,7 @@ public final class OriginalSourceTaskSelection {
                     "Original source task differs from its exact original write binding allocation");
         }
         String authority = OriginalSourceTaskEvidence.eagerInsertReceipt(
-                state.authorizationReceipt(), target);
+                state.authorizationReceipt(), target, original);
         byte[] authorizationReceiptSha256 = HexFormat.of().parseHex(authority);
         List<Partition> partitions = partitions(executionId, task, allocation, target, tenant,
                 principal, taskTracker);

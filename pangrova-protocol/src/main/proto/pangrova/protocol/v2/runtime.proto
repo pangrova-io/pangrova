@@ -684,6 +684,7 @@ message RuntimeCommand {
   google.protobuf.Any payload = 4;
   // Worker -> JNI only. HTTP control admission rejects client-supplied values.
   repeated ObjectStoreExecutionBinding worker_local_storage_bindings = 5;
+  optional bytes original_blob_read_control_sha256 = 6; // Only the already-admitted exact Blob read-control command.
 }
 
 message RuntimeCommandResponse {

@@ -508,13 +508,15 @@ pub(crate) fn plan_reader_retirement(
     }
     let (blob_rows,blob_intents)=super::lance_blob_reader::retire(view,generation,applied,original)?;
     rows.extend(blob_rows);
+    let controls=super::lance_read_control::retire(view,generation,applied.index,original)?;
+    let had_controls=!controls.is_empty();rows.extend(controls);
     let (paimon_rows, paimon_intents) = super::paimon_reader::retire(view, generation, applied, original)?;
     rows.extend(paimon_rows);
     let (generated_rows, generated_intents) = super::generation::reader::retire(view, generation, applied, original)?;
     rows.extend(generated_rows);
     let (index_rows,index_intents)=super::generation::native_reader::retire(view,generation,applied,original)?;
     rows.extend(index_rows);
-    let terminal_preimage = if intents.is_empty() && blob_intents.is_empty() && paimon_intents.is_empty() && generated_intents.is_empty() && index_intents.is_empty() {
+    let terminal_preimage = if !had_controls && intents.is_empty() && blob_intents.is_empty() && paimon_intents.is_empty() && generated_intents.is_empty() && index_intents.is_empty() {
         None
     } else {
         let Some((_, journal)) = journal::execution_journal(

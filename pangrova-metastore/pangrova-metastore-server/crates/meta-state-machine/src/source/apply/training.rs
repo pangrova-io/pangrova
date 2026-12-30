@@ -349,7 +349,7 @@ fn stages_authorized(
     Ok(!selected.exhausted)
 }
 
-fn read_authorized(
+pub(in crate::source) fn read_authorized(
     selected: &mut Selected<'_, '_>,
     new: &Row,
     value: &training::Lease,
@@ -442,6 +442,7 @@ fn leases(
             return Ok(false);
         }
         if value.status == 3 {
+            if !super::lance_read_control::original_read_control_drained(selected.view,selected.generation,selected.previous,&value.id)? {return Ok(false);}
             if value.worker.is_empty() {
                 if !selected
                     .execution_anchor(&value.id, |_| true)?

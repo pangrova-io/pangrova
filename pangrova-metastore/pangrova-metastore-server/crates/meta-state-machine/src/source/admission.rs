@@ -786,6 +786,9 @@ pub fn qualify_source_transport(
             let Some(auth)=apply::lance_protected::authorize(&mut selected,i,target,now,provider)? else {no!()};
             auth
         }
+        SourceIntent::LanceBlobReadControl(i) => {
+            let Some(auth)=apply::lance_read_control::authorize(&mut selected,i,target,now,provider)? else {no!()};auth
+        }
         SourceIntent::LanceBlobReader(i) => {
             let Some(auth)=apply::lance_blob_reader::authorize(&mut selected,i,target,now,provider)? else {no!()};auth
         }
@@ -1202,6 +1205,7 @@ pub fn prepare_original_task_selection(
         base_version: head.version,
         base_schema_sha256: head.schema_sha256,
     };
+    if !selected.original_retained_task(&authority,&head,now)?{no!();}
     qualification
         .frame_provider
         .require_task_target(&authority, &request_role, &request_target)
@@ -1220,6 +1224,9 @@ pub fn prepare_original_task_selection(
         original_write_binding: request.write_binding_frame.clone(),
         partitions: request.partitions.clone(),
     };
+    // Native foreground writes from managed declared Blob sources use one original issuer statement.
+    if (head.version==0 || selected.positive_sql_blob(&head,now)?)
+        && subject.subject.statement_sha256!=plan.commitment().map_err(err)? {no!();}
     let current = CurrentSourceTask {
         head: &head,
         route,

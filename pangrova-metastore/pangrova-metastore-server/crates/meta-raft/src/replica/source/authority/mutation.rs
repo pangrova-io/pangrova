@@ -47,6 +47,9 @@ impl SourceMutation {
         let Self::Command(original) = self else {
             return Ok(());
         };
+        if matches!(&original.intent,SourceIntent::LanceBlobReadControl(i) if !matches!(i.phase,meta_protocol::source::lance::read_control::Phase::Issue)){
+            return Err(ReadFailure::PermissionDenied);
+        }
         if let SourceIntent::Task(task) = &original.intent {
             if matches!(
                 task.action,
@@ -56,6 +59,7 @@ impl SourceMutation {
             ) || matches!(
                 task.plan.source,
                 meta_protocol::source::task::OriginalTaskSource::LanceGenesis(_)
+                    | meta_protocol::source::task::OriginalTaskSource::LanceRetainedMedia(_)
             ) && matches!(
                 task.action,
                 SourceTaskAction::FreezePlan | SourceTaskAction::Issue { .. }
@@ -131,7 +135,7 @@ pub(crate) async fn prepare(
                         &match &request {
                             OriginalTaskEvidence::Issued(_) => RootActorRole::Coordinator,
                             OriginalTaskEvidence::Finished(_)
-                            | OriginalTaskEvidence::StageResult(_) => RootActorRole::Worker,
+                            | OriginalTaskEvidence::StageResult(_) | OriginalTaskEvidence::BlobReadControl(_) => RootActorRole::Worker,
                         },
                         caller.certificate,
                         None,
@@ -141,6 +145,12 @@ pub(crate) async fn prepare(
                     };
                     let membership = crate::codec::stored_from_library(&selected.applied.1);
                     let (operation_id, intent) = match &request {
+                        OriginalTaskEvidence::BlobReadControl(input) => {
+                            let Some(intent)=meta_state_machine::source::prepare_original_blob_read_control(
+                                view,selected.generation,applied,&transport_actor,input,observed,membership,inner.apply_limits)?
+                                else{return Ok(Err(ReadFailure::PermissionDenied));};
+                            (intent.operation_id().map_err(std::io::Error::other)?,SourceIntent::LanceBlobReadControl(Box::new(intent)))
+                        }
                         OriginalTaskEvidence::StageResult(input) => {
                             let Some(intent) =
                                 meta_state_machine::source::prepare_original_stage_result(

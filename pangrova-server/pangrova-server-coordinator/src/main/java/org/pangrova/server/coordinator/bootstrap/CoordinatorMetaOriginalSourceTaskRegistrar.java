@@ -143,6 +143,10 @@ final class CoordinatorMetaOriginalSourceTaskRegistrar implements CoordinatorMet
                     executionId, taskId, worker.workerId(), taskBytes, sealBytes,
                     writeBytes, selection.authorizationReceiptSha256(),
                     writeFrame, requestFrame, partitions, deadline);
+            var selected=writeTracker.managedApproval(executionId,writeTracker.peekWriteState(executionId));
+            if (selected instanceof org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.BlobExtentApproval sql) {
+                MetaLanceInsert.accepted(sql).attestOriginalTaskPlan(runtime,task,registration,workflow);
+            }
             var result = sourceClient.registerOriginalTask(registration, workflow);
             if (result instanceof SourcePublicationAuthorityClient.Unavailable unavailable) {
                 throw new IllegalStateException(
@@ -155,7 +159,6 @@ final class CoordinatorMetaOriginalSourceTaskRegistrar implements CoordinatorMet
                         "Meta original SourceAuthority task registration returned a different receipt");
             }
             live.run();
-            var selected=writeTracker.managedApproval(executionId,writeTracker.peekWriteState(executionId));
             if (selected instanceof org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.BlobExtentApproval sql) {
                 MetaLanceInsert.accepted(sql).registeredGenesis(task,registration,new MetaSourceObjects(frameLocation,frameAccessor));
             } else if (task.getExecutionOptions().getWrite().getOutputBinding().getLance().getExpectedReadVersion()==0) {

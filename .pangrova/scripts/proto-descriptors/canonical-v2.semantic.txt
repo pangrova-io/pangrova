@@ -5873,6 +5873,8 @@ file {
     field { name: "command_type" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.RuntimeCommandType" json_name: "commandType" }
     field { name: "payload" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".google.protobuf.Any" json_name: "payload" }
     field { name: "worker_local_storage_bindings" number: 5 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ObjectStoreExecutionBinding" json_name: "workerLocalStorageBindings" }
+    field { name: "original_blob_read_control_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "originalBlobReadControlSha256" proto3_optional: true }
+    oneof_decl { name: "_original_blob_read_control_sha256" }
   }
   message_type {
     name: "RuntimeCommandResponse"

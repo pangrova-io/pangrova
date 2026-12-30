@@ -114,6 +114,7 @@ pub fn prepare_original_task_terminal(
     else {
         return Ok(None);
     };
+    if !s.original_retained_task(&plan.authority,&head,now)? {return Ok(None);}
     if matches!(plan.source, OriginalTaskSource::LanceGenesis(_))
         && s.original_lance_genesis(&head)?.is_none()
     {

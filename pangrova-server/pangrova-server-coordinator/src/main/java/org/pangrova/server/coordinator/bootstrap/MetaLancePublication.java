@@ -78,6 +78,16 @@ final class MetaLancePublication implements OrdinaryFileCustodyExchange.Publicat
         return selected != null && selected.equals(expected) && !selected.peers().isEmpty();
     }
 
+    org.pangrova.metastore.client.SourcePublicationIntentCodec.StageWorker originalReaderWorker(WorkerInfo actual,
+            org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.GenesisRole role,java.time.Instant deadline){
+        var peers=java.util.Objects.requireNonNull(roster,"No enrolled original Native dataset Workers");
+        var candidates=peers.peers().entrySet().stream().filter(e->NativeDatasetControlBootstrap.matchesRegisteredPeer(e.getValue(),actual)).toList();
+        if(candidates.size()!=1 || role.workers().stream().noneMatch(w->w.workerExecutionIdentity().equals(actual.workerExecutionIdentity())))
+            throw new SecurityException("No unique enrolled original Blob reader Worker");
+        var e=candidates.get(0);return runtime.workerRegistry().existingNativeStage(
+            com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of().parseHex(e.getKey())),e.getValue(),
+            com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of().parseHex(role.release().inventorySha256())),deadline);
+    }
     synchronized void enroll(OrdinaryFileDeployment.Roster peers) {
         if (roster != null) throw new IllegalStateException("Private Lance enrollment cannot be replaced");
         roster = Objects.requireNonNull(peers);

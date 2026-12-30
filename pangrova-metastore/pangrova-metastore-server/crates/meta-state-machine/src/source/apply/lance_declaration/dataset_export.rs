@@ -35,7 +35,7 @@ pub(in crate::source) fn grant(s:&mut Selected<'_, '_>,input:&Submission,read:&A
         || s.source(reverse.key(s.generation).map_err(err)?)?!=Some(SourceCell::LanceDeclaration(Box::new(reverse)))
     {return Ok(None);}
     let held=DatasetOriginal{key:key.clone(),owner:physical.owner.clone(),hold:hold.identity,version:physical.snapshot,
-        membership:physical.membership,manifest:physical.manifest,include_members:true};
+        membership:physical.membership,manifest:physical.manifest,include_members:true,blob_read:None};
     let Some(original)=super::dataset::exact(s,&table,table_uuid,&input.principal,revision,&row,&held,head,decl,row.expires,now,true)?
         else{return Ok(None)};
     // Exact SDK object records (including a legitimate zero-object snapshot) were read and checked above.

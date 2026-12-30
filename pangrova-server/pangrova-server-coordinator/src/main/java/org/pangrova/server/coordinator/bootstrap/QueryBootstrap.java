@@ -352,9 +352,10 @@ final class QueryBootstrap {
 
     MetaPaimonPrivateCreation paimonPrivateCreation() { return paimonPrivateCreation; }
     private java.util.function.Supplier<MetaBlobGenesis> blobGenesis;
-    synchronized void bindMetaBlobGenesis(NativeDatasetControlBootstrap controls) {
+    synchronized void bindMetaBlobGenesis(NativeDatasetControlBootstrap controls, java.util.function.Supplier<MetaSourceObjects> sourceFrames) {
         if (blobGenesis != null || managedInserts != null) throw new IllegalStateException("Blob GENESIS already bound");
-        blobGenesis = java.util.Objects.requireNonNull(controls)::metaBlobGenesis;
+        java.util.Objects.requireNonNull(controls);java.util.Objects.requireNonNull(sourceFrames);
+        blobGenesis = () -> controls.metaBlobGenesis(sourceFrames);
     }
     private MetaWriteQualityGate managedQuality;
     private MetaWriteJournal managedJournal;
@@ -856,6 +857,8 @@ final class QueryBootstrap {
                     },
                     java.util.Optional.ofNullable(blobFlightRole), java.util.Optional.ofNullable(ossBlobRestRole),
                     java.util.Optional.ofNullable(ossBlobFlightRole));
+            if(blobGenesis!=null) trainingDatasetReads.bindOriginalDatasetBlob(new MetaDatasetBlobRead(
+                    source,blobGenesis,secretResolver,config.core().pluginDirectory()));
         }
         startTimeoutScheduler();
         terminalCleanupExecutor = ManagedExecutorFactory.newBoundedThreadPool(

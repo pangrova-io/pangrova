@@ -127,6 +127,14 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
     }
 
     @Override
+    public Optional<OriginalMediaTarget> originalMediaTarget(QuerySession session, ConnectorSession connector, QualifiedTableName target) {
+        if (!(borrow(session, connector, target) instanceof MetaLanceInsert lance)) {
+            return Optional.empty();
+        }
+        return lance.hasOriginalMedia() ? Optional.of(lance.originalMediaTarget(session,connector)) : Optional.empty();
+    }
+
+    @Override
     public void requireGeneratedPreflight(QuerySession session, ConnectorSession connector, QualifiedTableName target,
             org.pangrova.protocol.v2.GeneratedColumnSet definitions,
             org.pangrova.security.api.identity.UserIdentity principal) {
@@ -160,6 +168,10 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             }
             return lease.select(ManagedInsertAuthority.authorize(target, observation, selected.models(),
                     Optional.of(selected.source())));
+        }
+        if (lease instanceof MetaLanceInsert lance) {
+            var retained = lance.selectOriginalMedia(observation);
+            if (retained.isPresent()) return retained.orElseThrow();
         }
         return lease.select(ManagedInsertAuthority.authorize(target, observation));
     }

@@ -199,6 +199,10 @@ impl SourceRpc for Probe {
             result: None,
         }))
     }
+    async fn advance_original_blob_read_control(&self,_:Request<wire::AdvanceOriginalBlobReadControlRequest>)
+        ->Result<Response<wire::SourceAuthorityMutationResponse>,Status>{
+        Err(Status::unimplemented("transport only"))
+    }
     async fn record_original_stage_result(
         &self,
         _: Request<wire::RecordOriginalStageResultRequest>,

@@ -17,6 +17,7 @@ use crate::storage::CodecError;
 pub struct CurrentSourceStage<'a> {
     pub original: &'a crate::source::prepare::CurrentSourcePrepare<'a>,
     pub nominated_verifier: Option<&'a super::StageWorker>,
+    pub retained_media: Option<&'a crate::source::task::retained::Media>,
     pub current_worker: CurrentStageWorker<'a>,
     pub stage: Option<&'a SourceStageState>,
     pub selected_input_frame: &'a crate::source::input::OriginalStageInputFrame,
@@ -268,6 +269,7 @@ impl SourceStageIntent {
                             a,
                             current.original.head,
                             current.original.catalog,
+                            current.retained_media,
                             &state.issue,
                             initial,
                             terminal,

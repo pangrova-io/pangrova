@@ -45,6 +45,7 @@ pub(super) mod lance_protected;
 pub(in crate::source) mod protected_lance_task;
 pub(super) mod paimon_reader;
 pub(in crate::source) mod lance_blob_reader;
+pub(in crate::source) mod lance_read_control;
 pub(super) mod paimon;
 pub(super) mod paimon_publication;
 pub(super) mod privilege;
@@ -233,6 +234,7 @@ impl Transition<'_> {
             SourceIntent::MaterializationRefresh(i) => self.freeze_refresh(selected, i),
             SourceIntent::LanceProtectedRead(i) => self.lance_protected(selected,i),
             SourceIntent::LanceBlobReader(i) => self.lance_blob_reader(selected,i),
+            SourceIntent::LanceBlobReadControl(i) => self.lance_read_control(selected,i),
             SourceIntent::PaimonReader(i) => self.paimon_reader(selected, i),
             SourceIntent::MaterializationIntervalPreparation(i)=>self.materialization_interval_preparation(selected,i),
             SourceIntent::MaterializationReader(i) => {

@@ -233,6 +233,17 @@ pub(super) async fn stage_result(
     )
     .await
 }
+pub(super) async fn blob_read_control(service:&SourceAuthorityService,certificate:[u8;32],w:wire::AdvanceOriginalBlobReadControlRequest)
+    ->Result<Response<wire::SourceAuthorityMutationResponse>,Status>{
+    use meta_protocol::source::lance::read_control::{Advance,Phase};
+    let route=route(required(w.route,"original read route")?)?;let deadline=time(required(w.absolute_deadline,"original read deadline")?)?;
+    let phase=match w.phase{1 if w.joined_result_sha256.is_empty()=>Phase::Enter,2=>Phase::Joined(require_sha256_bytes(w.joined_result_sha256)?),
+       _=>return Err(invalid("original Native read phase"))};
+    let a=Advance{execution:w.execution_id,ticket:require_sha256_bytes(w.control_sha256)?,command:require_sha256_bytes(w.command_sha256)?,scope:require_sha256_bytes(w.original_read_scope_sha256)?,
+        opcode:u8::try_from(w.operation).map_err(|_|invalid("original Native read opcode"))?,phase,deadline};
+    a.validate().map_err(|_|invalid("original Native read selection"))?;
+    submit(service,certificate,route,deadline,meta_protocol::source::task::OriginalTaskEvidence::BlobReadControl(a)).await
+}
 async fn submit(
     service: &SourceAuthorityService,
     certificate: [u8; 32],
@@ -258,6 +269,7 @@ async fn submit(
                     )
                     .await
             }
+            OriginalTaskEvidence::BlobReadControl(input) =>service.root.advance_original_blob_read_control(route,input,None,certificate,d,service.clock.clone()).await,
             OriginalTaskEvidence::StageResult(input) => {
                 service
                     .root
@@ -286,6 +298,7 @@ async fn submit(
             }
         }?;
         let reply = match outcome {
+            TypedResponse::LanceBlobReadControlEntered{receipt:r}=>Ok(R::Entered(wire::SourceAuthorityEntered{kind:wire::source_authority_entered::Kind::LanceBlobReadControl as i32,receipt:Some(receipt(r)?)})),
             TypedResponse::SourceAuthority(r) => Ok(R::Receipt(receipt(r)?)),
             TypedResponse::SourceAuthorityRejected { reason, .. } => {
                 Ok(R::Unavailable(rejected(reason)))

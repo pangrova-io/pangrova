@@ -742,6 +742,7 @@ dependencies = [
  "prost",
  "rustls",
  "serde",
+ "serde_json",
  "sha2",
  "tonic",
  "tonic-prost-build",

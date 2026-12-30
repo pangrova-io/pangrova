@@ -711,6 +711,12 @@ final class ProcessMetaAuthority implements AutoCloseable {
 
     synchronized AcceptedBlob acceptedBlob(String coordinator, String catalog, String schema, String table,
             long version, String execution, String fingerprint) throws IOException {
+        return originalBlobStage(coordinator,catalog,schema,table,version,execution,fingerprint).acceptance();
+    }
+
+    record OriginalBlobStage(AcceptedBlob acceptance,String stageRequest,String retirement,String candidateObservation) {}
+    synchronized OriginalBlobStage originalBlobStage(String coordinator,String catalog,String schema,String table,
+            long version,String execution,String fingerprint) throws IOException {
         commands.write(63);
         commands.writeUTF(coordinator);
         commands.writeUTF(ProcessSecurityAuthority.USER);
@@ -737,7 +743,28 @@ final class ProcessMetaAuthority implements AutoCloseable {
                 || !manifest.uri().equals(uri + "/_pangrova/prepared/" + fingerprint + ".manifest")) {
             throw new IOException("Invalid exact original Blob receipt");
         }
-        return new AcceptedBlob(owner, membership, selected, rows, fieldId, uri, current, manifest);
+        var request=replies.readUTF();var retirement=replies.readUTF();var observation=replies.readUTF();
+        if (!java.util.stream.Stream.of(request,retirement,observation).allMatch(org.pangrova.common.crypto.Sha256Digests::isSha256Hex))
+            throw new IOException("Invalid original Stage receipt");
+        return new OriginalBlobStage(new AcceptedBlob(owner, membership, selected, rows, fieldId, uri, current, manifest),
+                request,retirement,observation);
+    }
+
+
+    record BlobCustodyCounts(long declaredRevision, long allocated, long accepted) {}
+
+    synchronized BlobCustodyCounts blobCustodyCounts(String coordinator, SourceCatalogDeployment deployment,
+            String schema, String table, java.util.UUID uuid, String physical, String datasetUri) throws IOException {
+        commands.write(77); commands.writeUTF(coordinator); commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT); commands.writeUTF(deployment.catalog());
+        commands.writeUTF(schema); commands.writeUTF(table); commands.writeUTF(deployment.incarnation());
+        commands.writeLong(deployment.revision()); commands.writeUTF(uuid.toString()); commands.writeUTF(physical);
+        commands.writeUTF(datasetUri); commands.flush(); response();
+        var value=new BlobCustodyCounts(replies.readLong(),replies.readLong(),replies.readLong());
+        if (value.declaredRevision()<=0 || value.accepted()<0 || value.allocated()<value.accepted()) {
+            throw new IOException("Invalid original Blob custody coverage");
+        }
+        return value;
     }
 
     record RetainedBlob(AcceptedBlob acceptance, ExactReceipt pack, java.time.Instant acceptedAt,

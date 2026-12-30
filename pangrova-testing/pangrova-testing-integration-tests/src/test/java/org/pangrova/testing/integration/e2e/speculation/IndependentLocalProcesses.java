@@ -639,7 +639,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return enableCoordinatorQualification(
                 org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain.class,
                 org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain.DIRECTORY_PROPERTY,
-                "original-oss-blob", org.pangrova.coordinator.metadata.ManagedBlobRetainedQualification.class);
+                "original-oss-blob", org.pangrova.coordinator.metadata.ManagedBlobRetainedQualification.class,
+                org.pangrova.server.coordinator.bootstrap.ManagedBlobConfirmationFixture.class);
     }
 
     void configureOrdinaryOssCompactionTls(Path ca, Path trustStore) throws IOException {

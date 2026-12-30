@@ -511,6 +511,10 @@ final class QuerySchedulingEngine {
         };
     }
 
+    Optional<ManagedInsertAuthority> originalManagedWriter() {
+        return writeCommitTracker == null ? Optional.empty() : writeCommitTracker.managedInserts();
+    }
+
     private record WriteAdmission(String queryId, String catalogName, ConnectorSession session,
             ConnectorMetadata metadata, ConnectorTableHandle table, DmlWriteContext context,
             org.pangrova.metadata.api.catalog.CatalogHandle catalogHandle,

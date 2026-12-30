@@ -112,6 +112,21 @@ public final class TrainingDatasetReadService {
     private final Optional<BlobFlightRole> ossBlobFlightRole;
     private final Optional<OssBlobRestRole> ossBlobRestRole;
     private final HistoryReceipts originalHistoryReceipts;
+    /** Typed concrete Dataset ownership, distinct from a primary SQL read or writer. */
+    public interface OriginalDatasetBlob {
+        org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.OriginalExtentReader open(
+                QueryStateMachine state,org.pangrova.connector.api.session.ConnectorSession session,
+                org.pangrova.metadata.api.catalog.CatalogDescriptor descriptor,
+                org.pangrova.connector.api.metadata.table.QualifiedTableName table,
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot original,ReadRequest lease,
+                String field,java.util.OptionalInt fieldId,org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker worker,boolean preparing);
+    }
+    private volatile OriginalDatasetBlob originalDatasetBlob;
+    public synchronized void bindOriginalDatasetBlob(OriginalDatasetBlob authority){
+        if(originalDatasetBlob!=null)throw new IllegalStateException("Dataset Blob reader already installed");
+        originalDatasetBlob=Objects.requireNonNull(authority);
+    }
+
     private final ConcurrentSkipListMap<String, PendingRead> localReads = new ConcurrentSkipListMap<>();
     private final TrainingDatasetReadReconciler readReconciler = new TrainingDatasetReadReconciler();
 
@@ -864,7 +879,7 @@ public final class TrainingDatasetReadService {
                         ? statements.publicOssBlobSnapshotRead(key, session, manifestSha256)
                         : statements.snapshotRead(key, session, manifestSha256),
                 (state, read, lease) -> dispatchRetainedBlobFlight(state, read, lease, window),
-                (opened, request) -> opened);
+                (opened, request) -> opened, Optional.of(window.column()));
     }
 
     private CompletionStage<QueryDispatchOutcome> dispatchRetainedBlobFlight(QueryStateMachine state,
@@ -903,15 +918,22 @@ public final class TrainingDatasetReadService {
         var target = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
                 worker.workerId(), incarnation.admissionDomainId(), incarnation.incarnationId(),
                 release.nativeInventorySha256());
-        var port = nativeReadReceipts.apply(context.deployment().descriptor()).orElseThrow();
-        var metadata = context.deployment().queryCatalog(context.connector()).metadata();
         state.bindOriginalInputDefinition(new OriginalInputDefinitionScope(session.queryId(),
                 session.tenantId(), source));
         var key = new SourceTableKey(session.tenantId(), new SchemaTableName(source.schema(), source.table()));
         var digest = com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of().parseHex(lease.manifestSha256()));
-        var planned = org.pangrova.coordinator.metadata.RetainedBlobReads.planHeldDataset(port, metadata,
-                context.connector(), source, key, selected.publication(), window, identity, target, digest,
-                org.pangrova.connector.api.index.SnapshotPinOwner.fromId(held.owner()).requireTrainingDataset());
+        var original=originalDatasetBlob;
+        org.pangrova.protocol.v2.RetainedBlobReadDetail planned;
+        if(original!=null){
+            planned=original.open(state,context.connector(),context.deployment().descriptor(),source,selected.publication(),lease,
+                    window.column(),originalField(binding,window.column()),target,true).datasetFlightPlan(window,digest);
+        }else{
+            var port=nativeReadReceipts.apply(context.deployment().descriptor()).orElseThrow();
+            var metadata=context.deployment().queryCatalog(context.connector()).metadata();
+            planned=org.pangrova.coordinator.metadata.RetainedBlobReads.planHeldDataset(port,metadata,
+                    context.connector(),source,key,selected.publication(),window,identity,target,digest,
+                    org.pangrova.connector.api.index.SnapshotPinOwner.fromId(held.owner()).requireTrainingDataset());
+        }
         selected.requireReadableAt(clock.instant());
         var task = DatasetReadPageTasks.retainedBlob(session, planned, placement.grant(), lease, clock.instant());
         var pending = Objects.requireNonNull(localReads.get(lease.readId()));
@@ -974,14 +996,16 @@ public final class TrainingDatasetReadService {
                     }
                     var identity = binding.schemaIdentity().map(field -> field.tableIdentity())
                             .or(binding.handle()::tableIdentity).orElseThrow();
-                    var port = nativeReadReceipts.apply(context.deployment().descriptor()).orElseThrow();
                     state.bindOriginalInputDefinition(new OriginalInputDefinitionScope(session.queryId(),
                             session.tenantId(), source));
-                    var page = admission.isPresent()
-                            ? readPublicBlobPage(port, selected, target, window, identity,
-                                    admission.orElseThrow().heldOwner())
-                            : port.readOriginalBlobWindow(context.connector(), target, selected.publication(),
-                                    window, identity);
+                    Optional<NativeDatasetReadReceiptPort.BlobPage> page;
+                    if (admission.isPresent() && originalDatasetBlob!=null) {
+                        page=readActiveOriginalDataset(state,session,key,manifestSha256,window,admission.orElseThrow());
+                    }else{
+                        var port=nativeReadReceipts.apply(context.deployment().descriptor()).orElseThrow();
+                        page=admission.isPresent()?readPublicBlobPage(port,selected,target,window,identity,admission.orElseThrow().heldOwner()):
+                                port.readOriginalBlobWindow(context.connector(),target,selected.publication(),window,identity);
+                    }
                     selected.requireReadableAt(clock.instant());
                     var joined = window.response(
                             java.util.HexFormat.of().formatHex(selected.publication().manifestSha256()), page);
@@ -989,8 +1013,58 @@ public final class TrainingDatasetReadService {
                 });
     }
 
+    private static java.util.OptionalInt originalField(org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding,String column){
+        var declared=binding.declaration().metadata().typedColumns().stream().filter(c->c.name().equals(column)).toList();
+        if(declared.size()!=1 || !binding.handle().supportsBlobWindow(column,0))throw new SecurityException("Missing original physical Blob field ID");
+        return declared.get(0).fieldId();
+    }
+
     private record BlobWindowAdmission(TrainingDatasetSourceRetention.RetainedBlobSource selected,
-            org.pangrova.connector.api.index.SnapshotPinOwner heldOwner) {}
+            org.pangrova.connector.api.index.SnapshotPinOwner heldOwner,TrainingDatasetStatementService.SnapshotRead read) {}
+
+    private Optional<NativeDatasetReadReceiptPort.BlobPage> readActiveOriginalDataset(QueryStateMachine state,
+            QuerySession session,Key key,String manifest,NativeDatasetReadReceiptPort.BlobWindow window,BlobWindowAdmission admission) {
+        var read=admission.read();var selected=admission.selected();var context=selected.context();
+        var source=context.selector().name();var anchor=state.journalGrant();var now=clock.instant();
+        if(!state.hasJournalOwnership() || !anchor.executionId().equals(session.queryId())||state.isTerminal()
+                || !read.version().definition().columns().contains(window.column())||read.derivedAuthority().isPresent())
+            throw new SecurityException("Missing public original Dataset field and execution");
+        var end=Instant.ofEpochMilli(Math.min(now.plus(timeout).toEpochMilli(),Math.min(anchor.expiresAt().toEpochMilli(),
+                read.version().definition().retentionUntil().toEpochMilli())));
+        var request=ReadRequest.snapshot(key,manifest,session.userIdentity().principal(),session.queryId(),List.of(window.column()),
+                anchor.ownerId(),anchor.ownerIncarnation(),anchor.fencingToken(),end);
+        if(localReads.putIfAbsent(request.readId(),new PendingRead(request))!=null)throw new IllegalStateException("Duplicate Dataset Blob read");
+        var prepared=statements.prepareReadLease(request,read.intent(),now);
+        if(!prepared.request().equals(request) || prepared.state()!=TrainingDatasetReadState.PREPARING
+                || !statements.activateReadLease(request,clock.instant()))throw new SecurityException("Dataset Blob activation was not confirmed");
+        var oss=DatasetBlobStorage.OSS.matches(selected.publication().datasetUri());
+        WorkerInfo actual;
+        String expected;
+        if(oss){
+            var role=ossBlobRestRole.orElseThrow();
+            actual=workerPlacement.get().selectMatching(session.tenantId(),role::supports);expected=role.nativeInventorySha256();
+        }else{
+            var policy=statements.servingPolicy();
+            actual=workerPlacement.get().selectMatching(session.tenantId(),w->w.workerExecutionIdentity()!=null
+                    &&policy.supportsPublicS3BlobRead(w.capabilityInventory()));
+            expected=Sha256Digests.sha256Hex(actual.capabilityInventory().toByteArray());
+        }
+        var id=actual.workerExecutionIdentity();
+        var target=new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(actual.workerId(),
+                id.admissionDomainId(),id.incarnationId(),expected);
+        var reader=originalDatasetBlob.open(state,context.connector(),context.deployment().descriptor(),source,selected.publication(),
+                request,window.column(),originalField(selected.selection(),window.column()),target,false);
+        // An uncertain physical result leaves the lease intact; only a returned joined result can enter closing below.
+        var page=reader.window(window);
+        selected.requireReadableAt(clock.instant());
+        var confirmed=statements.readLeaseByExecution(request.readId()).orElseThrow();
+        if(!confirmed.request().equals(request) || confirmed.state()!=TrainingDatasetReadState.ACTIVE)
+            throw new SecurityException("Dataset read was revoked before publishing the result");
+        // No normal-DAG cancellation here: closing is durable; the exact original physical and query drains are independent.
+        var closing=statements.closeReadLease(session.tenantId(),request.readId(),request.principal(),clock.instant()).orElseThrow();
+        if(!closing.request().equals(request) || closing.state()!=TrainingDatasetReadState.CLOSING)throw new SecurityException("Dataset close changed");
+        return page;
+    }
 
     private BlobWindowAdmission authorizePublicBlobWindow(Key key,
             String manifestSha256, NativeDatasetReadReceiptPort.BlobWindow window, QuerySession session) {
@@ -1004,11 +1078,11 @@ public final class TrainingDatasetReadService {
                     key, session, manifestSha256, window.column(),
                     DatasetBlobStorage.OSS,
                     authorized -> workerPlacement.get().selectMatching(authorized.session().tenantId(),
-                            role::supports)), heldOwner);
+                            role::supports)), heldOwner,read);
         }
         return new BlobWindowAdmission(statements.publicRetainedBlobSource(
                     key, session, manifestSha256, window.column(),
-                DatasetBlobStorage.S3, this::requirePublicPhysical), heldOwner);
+                DatasetBlobStorage.S3, this::requirePublicPhysical), heldOwner,read);
     }
 
     private Optional<NativeDatasetReadReceiptPort.BlobPage> readPublicBlobPage(
@@ -1559,10 +1633,16 @@ public final class TrainingDatasetReadService {
             Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind,
             RetainedReadDispatch dispatch,
             BiFunction<OpenedSnapshot, ReadRequest, T> receipt) {
+        return openRetainedSnapshot(key,manifestSha256,caller,label,bind,dispatch,receipt,Optional.empty());
+    }
+
+    private <T> CompletionStage<T> openRetainedSnapshot(Key key,String manifestSha256,QuerySession caller,String label,
+            Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind,RetainedReadDispatch dispatch,
+            BiFunction<OpenedSnapshot,ReadRequest,T> receipt,Optional<String> selectedField) {
         requireSnapshotIdentity(key, manifestSha256, caller);
         String readId = UUID.randomUUID().toString();
         return submitRead.submit(readId, label, caller.withQueryId(readId),
-                (state, session) -> dispatchRetainedSnapshot(key, manifestSha256, state, session, bind, dispatch))
+                (state, session) -> dispatchRetainedSnapshot(key, manifestSha256, state, session, bind, dispatch,selectedField))
                 .thenApply(result -> {
                     if (!readId.equals(result.queryId()) || result.resultDisposition() != ResultDisposition.STREAM
                             || result.resultEndpoint() == null || result.state() == QueryState.FAILED
@@ -1599,7 +1679,7 @@ public final class TrainingDatasetReadService {
 
     private CompletionStage<QueryDispatchOutcome> dispatchRetainedSnapshot(Key key, String manifestSha256,
             QueryStateMachine state, QuerySession session,
-            Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind, RetainedReadDispatch dispatch) {
+            Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind, RetainedReadDispatch dispatch, Optional<String> selectedField) {
         var operation = enterReadOperation.apply(session.queryId());
         try {
             var anchor = state.journalGrant();
@@ -1617,8 +1697,13 @@ public final class TrainingDatasetReadService {
             Instant expires = Instant.ofEpochMilli(Math.min(now.plus(timeout).toEpochMilli(),
                     Math.min(anchor.expiresAt().toEpochMilli(),
                             read.version().definition().retentionUntil().toEpochMilli())));
+            var columns=read.version().definition().columns();
+            if(selectedField.isPresent()){
+                if(!columns.contains(selectedField.orElseThrow()))throw new SecurityException("Field is outside the original Dataset projection");
+                columns=List.of(selectedField.orElseThrow());
+            }
             var originalRequest = ReadRequest.snapshot(key, manifestSha256, session.userIdentity().principal(),
-                    session.queryId(), read.version().definition().columns(), anchor.ownerId(),
+                    session.queryId(), columns, anchor.ownerId(),
                     anchor.ownerIncarnation(), anchor.fencingToken(), expires);
             var request = ancestry.map(originalRequest::withDerivedReadBinding).orElse(originalRequest);
             var pending = new PendingRead(request);

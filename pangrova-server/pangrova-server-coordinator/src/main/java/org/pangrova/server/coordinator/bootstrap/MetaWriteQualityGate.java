@@ -234,6 +234,9 @@ record MetaWriteQualityGate(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
                     || !catalog.matches(selected.catalog().getDescriptor())) {
                 throw new SecurityException("Lance writer differs from the elected declaration");
             }
+            if (selected instanceof org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.BlobExtentApproval blob) {
+                MetaLanceInsert.accepted(blob).electOriginalBeforeQuality(runtime,intent);
+            }
             uuid = MetaLanceInsert.stableId(selected);
             revision = parent.revision();
         } else if (approval instanceof MetaPaimonInsert.Selected selected) {

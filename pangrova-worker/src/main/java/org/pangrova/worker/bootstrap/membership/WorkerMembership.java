@@ -37,6 +37,11 @@ public interface WorkerMembership extends TaskAdmissionAuthority, AutoCloseable 
         throw new SecurityException("Original protected Lance manifest verification is not installed");
     }
 
+    default void advanceOriginalBlobReadControl(org.pangrova.protocol.catalog.OriginalBlobReadControlCommand c,
+            com.google.protobuf.ByteString ticket,com.google.protobuf.ByteString joined){
+        throw new SecurityException("No enrolled original Native read authority");
+    }
+
     void beginDrain();
 
     void unregisterAfterDrain();

@@ -358,6 +358,11 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
         let (certificate, _permit) = self.admit(&request)?;
         task::finish(self, certificate, request.into_inner()).await
     }
+    async fn advance_original_blob_read_control(&self,request:Request<wire::AdvanceOriginalBlobReadControlRequest>)
+        ->Result<Response<wire::SourceAuthorityMutationResponse>,Status>{
+        let(certificate,_permit)=self.admit(&request)?;
+        task::blob_read_control(self,certificate,request.into_inner()).await
+    }
     async fn record_original_stage_result(
         &self,
         request: Request<wire::RecordOriginalStageResultRequest>,

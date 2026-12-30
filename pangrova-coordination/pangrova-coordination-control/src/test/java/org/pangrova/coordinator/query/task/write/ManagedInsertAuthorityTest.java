@@ -86,6 +86,23 @@ final class ManagedInsertAuthorityTest {
     }
 
     @Test
+    void retainedMediaSelectMustBeTheOneCompiledUnmaskedField() {
+        var read = new TablePermission(TARGET, Set.of("payload"), Privilege.SELECT, AuthorizedReadMode.SECURITY_TRANSFORMED,
+                new PolicySnapshot(Optional.empty(), java.util.Map.of("payload",Optional.empty())));
+        var observed = new WritePolicyObservation(List.of(read), Set.of(Privilege.INSERT), PLAIN);
+        var receipt=ManagedInsertAuthority.authorizeOriginalMedia(TARGET,"payload",observed);
+        var decoded=DeferredAuthorizationScopeCodec.decode(receipt.authorizationScope());
+        assertEquals(2,decoded.permissions().size());
+        assertEquals(1,decoded.permissions().stream().filter(read::equals).count());
+        assertThrows(SecurityException.class,()->ManagedInsertAuthority.authorize(TARGET,observed));
+        assertThrows(SecurityException.class,()->ManagedInsertAuthority.authorizeOriginalMedia(TARGET,"other",observed));
+        var masked = new TablePermission(TARGET,Set.of("payload"),Privilege.SELECT,AuthorizedReadMode.SECURITY_TRANSFORMED,
+                new PolicySnapshot(Optional.empty(),java.util.Map.of("payload",Optional.of("NULL"))));
+        assertThrows(SecurityException.class,()->ManagedInsertAuthority.authorizeOriginalMedia(TARGET,"payload",
+                new WritePolicyObservation(List.of(masked),Set.of(Privilege.INSERT),PLAIN)));
+    }
+
+    @Test
     void noOtherWriteOrSourceReadsCanBorrowTheApproval() {
         var source = new TablePermission(TARGET, Set.of("id"), Privilege.SELECT,
                 AuthorizedReadMode.RAW_READ, PolicySnapshot.empty());

@@ -72,9 +72,9 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     /** This capability does not expose the legacy private source or its repositories. */
-    synchronized MetaBlobGenesis metaBlobGenesis() {
+    synchronized MetaBlobGenesis metaBlobGenesis(java.util.function.Supplier<MetaSourceObjects> sourceFrames) {
         if (closed || meta.isEmpty()) throw new IllegalStateException("Missing current Meta dataset authority");
-        return new MetaBlobGenesis(dependencies, client,this::currentOriginalOssBlobReadRelease);
+        return new MetaBlobGenesis(dependencies, client,this::currentOriginalOssBlobReadRelease, sourceFrames);
     }
 
     synchronized MetaNativeDatasetAuthorities meta() {

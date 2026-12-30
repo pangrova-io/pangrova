@@ -273,6 +273,11 @@ final class MetaBlobNativeStage {
         if (!committed && !(authority.resolve(accept,allocated.deadline(),workflow) instanceof SourcePublicationAuthorityClient.Known))
             throw new IOException("Original SQL source final CAS remains unknown");
         journal.confirmExtent(genesis,proposal,allocated.write().fingerprint(),allocated.write().baseHeadRevision(),allocated.deadline(),workflow);
+        OriginalBlobConfirmationObservation.confirmed(reservation.executionId(), () ->
+                new OriginalBlobConfirmationObservation.Confirmed(reservation.fingerprint(),producer.endpoint().toString(),
+                        producer.live().workerExecutionIdentity().toProto(),verifier.endpoint().toString(),
+                        verifier.live().workerExecutionIdentity().toProto(),issue.invocationId(),id,requestSha,
+                        selectionSha,retired,selection,witness));
         return org.pangrova.connector.api.write.CommittedWrite.append(allocated.rows());
     }
 

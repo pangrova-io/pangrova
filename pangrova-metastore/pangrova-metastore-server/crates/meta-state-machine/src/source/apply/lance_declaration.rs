@@ -2,6 +2,7 @@
 //! A declared table, its physical root and its ordered name must be reserved
 //! together. The published head starts empty. No manifest is synthesized.
 mod dataset;
+pub(in crate::source) mod dataset_blob;
 pub(in crate::source) mod append;
 mod dataset_export;
 pub(in crate::source) use dataset_export::grant as dataset_export_grant;
@@ -297,6 +298,9 @@ pub fn read_lance_blob_acceptance(
             index: root.pack_index_sha256, index_bytes: root.pack_index_bytes })
     } else { None };
     Ok(Some(lance::BlobAcceptance {
+        original_stage_proof:matches!(&request.original,BlobOriginal::Execution(_)|BlobOriginal::Fingerprint(_))
+            .then_some([stage.original_stage_request_sha256,stage.original_verified_retirement_sha256,
+                stage.original_candidate_observation_sha256]),
         valid_through,
         retention, retention_head,
         fingerprint,
@@ -341,6 +345,9 @@ pub fn read_lance_declaration(
     {
         return Ok(None);
     }
+    if q.custody_counts && (q.by_name() || q.table_uuid == [0;16] || q.reader.is_some()
+        || q.maintenance.is_some() || q.protected.is_some() || q.append.is_some() || q.original.is_some()
+        || q.dataset.is_some()) { return Ok(None); }
     if let Some(who)=&q.reader{return super::lance_blob_reader::read(&mut selected,q,who,target,valid_through,now,provider,transport);}
     let Some(owned) = load_acl(&mut selected, &q.table.tenant, &q.principal)? else {
         return Ok(None);
@@ -369,6 +376,10 @@ pub fn read_lance_declaration(
             return Ok(None);
         };
         expires.min(valid_through)
+    } else if q.custody_counts {
+        if ["SELECT","ALTER"].iter().any(|p| acl.require_scope_privilege(&q.principal,&q.table.tenant,
+            &q.table.catalog,Some(&q.table.schema),Some(&q.table.table),p).is_err()) { return Ok(None); }
+        valid_through
     } else if q.dataset.is_some() || q.protected.is_some() {
         if acl.require_scope_privilege(&q.principal,&q.table.tenant,&q.table.catalog,Some(&q.table.schema),Some(&q.table.table),"SELECT").is_err() {
             return Ok(None);
@@ -423,10 +434,26 @@ pub fn read_lance_declaration(
     if declaration.source != *s
         || declaration.schema_sha256 != head.schema_sha256
         || selected.source(claim.key(generation).map_err(err)?)?
-            != Some(SourceCell::LanceDeclaration(Box::new(claim)))
+            != Some(SourceCell::LanceDeclaration(Box::new(claim.clone())))
         || selected.exhausted
     {
         return Ok(None);
+    }
+    if q.custody_counts {
+        use lance::retention::Coverage;
+        // The counter must have been created with this exact physical declaration. Absence is unknown.
+        let Some((born, SourceCell::LanceDeclaration(row))) = selected.table_cell::<SourceCell>(
+            lance::declaration_key(generation,id).map_err(err)?)? else {return Ok(None);};
+        let Some((physical_revision,SourceCell::LanceDeclaration(physical)))=selected.table_cell::<SourceCell>(
+            claim.key(generation).map_err(err)?)? else{return Ok(None);};
+        let Some(SourceCell::BlobRetentionCoverage(c))=selected.source(Coverage::key_for(generation,id).map_err(err)?)?
+            else{return Ok(None);};
+        if born!=physical_revision || *physical!=claim || *row!=Slot::Document(declaration.clone()) || selected.exhausted
+            || c.table!=id || c.declaration!=declaration.declaration_sha256 || c.declared_revision!=born
+            || head.ordinary.is_some() || c.accepted!=head.version || c.allocated<c.accepted
+            || head.version==0 && head!=declaration.initial() {return Ok(None);}
+        return Ok(Some(Observation{custody_counts:Some([born,c.allocated,c.accepted]),protected_policy:None,
+            positive_blob:None,data:Vec::new(),head,declaration,valid_through}));
     }
     let restricted=selected.acl(AclIdentity::LanceProtectedRead(q.table.clone(),q.catalog_incarnation.clone()))?;
     if let Some(AclCell::LanceProtectedRead(policy))=restricted {
@@ -471,14 +498,19 @@ pub fn read_lance_declaration(
         let sealed=policy.canonical().map_err(err)?;
         evidence.extend(u16::try_from(sealed.len()).map_err(err)?.to_be_bytes());evidence.extend(sealed);
         evidence.extend(fingerprint);evidence.extend(native_manifest);
-        return Ok(Some(Observation{protected_policy:Some(evidence),positive_blob:None,data:Vec::new(),head:selected_head,
+        return Ok(Some(Observation{custody_counts: None, protected_policy:Some(evidence),positive_blob:None,data:Vec::new(),head:selected_head,
             declaration,valid_through:valid_through.min(admitted.expires_at).min(lease.member_expires_at).min(lease.anchor.anchor.expires_at)}));
     }
     if q.protected.is_some() || restricted.is_some() {return Ok(None);}
     if let Some(a)=q.append.as_deref() {
         if q.by_name() || q.protected.is_some() || q.original.is_some() || q.dataset.is_some() || q.maintenance.is_some() ||
              acl.require_insert(&q.principal,&q.table).is_err() || !selected.lance_rules_absent(s)? {return Ok(None);}
-        return append::read(&mut selected,q,a,head,declaration,valid_through,now,transport);
+        return append::read(&mut selected,q,a,head,declaration,valid_through,now,transport,target);
+    }
+    if let Some((held,r))=q.dataset.as_ref().and_then(|h|h.blob_read.as_deref().map(|r|(h,r))) {
+        if q.original.is_some() || q.maintenance.is_some() || q.append.is_some() || q.reader.is_some()
+            || head.accepted.is_none() || head.ordinary.is_some() { return Ok(None); }
+        return dataset_blob::read(&mut selected,q,held,r,head,declaration,valid_through,now);
     }
     let mut positive_blob=None;
     if head.version == 0 {
@@ -553,7 +585,7 @@ pub fn read_lance_declaration(
         Vec::new()
     };
     Ok(Some(Observation {
-        protected_policy:None,
+        custody_counts: None, protected_policy:None,
         positive_blob,
         data,
         valid_through,

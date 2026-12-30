@@ -92,6 +92,10 @@ public final class ManagedBlobQualificationMain {
         }
     }
 
+    /** Emitted by the isolated SQL owner after its real, provider-qualified empty declaration was selected. */
+    public record GenesisCut(GenesisDefinition definition, java.util.UUID uuid, String exactProviderScope,
+            String cohort) {}
+
     public record OssHeldGenerations(InitialOss initial, InitialOss appended, InitialOss referenced) {}
 
     public static final long HELD_OSS_OFFSET = 17;
@@ -155,7 +159,9 @@ public final class ManagedBlobQualificationMain {
                 throw new IllegalArgumentException("Original genesis setup must be metadata-only");
             }
             createDefinition(bootstrap, caller, true);
-            Path ready = Files.writeString(directory.resolve("definition-ready.staging"), "original definition allocated");
+            var cut = originalGenesisCut(bootstrap,input);
+            Path ready = directory.resolve("definition-ready.staging");
+            JsonMapperFactory.shared().writeValue(ready.toFile(),cut);
             Files.move(ready, directory.resolve("definition-ready"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
             return;
         }
@@ -236,13 +242,24 @@ public final class ManagedBlobQualificationMain {
                 || !expected.tenant().equals(input.tenant())) {
             throw new IllegalArgumentException("Original genesis continuation requires its actual private definition");
         }
-        var original = selectedHead(bootstrap, input);
-        var head = original.head();
-        var actual = new GenesisDefinition(original.catalog(), original.revision(), input.tenant(), head.physicalId(),
-                head.generation(), head.revision(), head.uri(), HexFormat.of().formatHex(head.schema().toByteArray()));
-        if (!expected.equals(actual) || head.version() != 0 || head.rows() != 0 || head.parent().isPresent()) {
+        if (!expected.equals(originalGenesisCut(bootstrap,input).definition())) {
             throw new IllegalStateException("Original genesis continuation differs from its exact empty head");
         }
+    }
+
+    private static GenesisCut originalGenesisCut(CoordinatorBootstrap bootstrap, Input input) {
+        var original = selectedHead(bootstrap, input);
+        var head = original.head();
+        if (head.version()!=0 || head.rows()!=0 || head.revision()!=1 || head.parent().isPresent()
+                || head.blobParent().isPresent()) throw new IllegalStateException("Expected the untouched original CREATE");
+        var definition = new GenesisDefinition(original.catalog(), original.revision(), input.tenant(), head.physicalId(),
+                head.generation(), head.revision(), head.uri(), HexFormat.of().formatHex(head.schema().toByteArray()));
+        var key=new SourceTableKey(input.tenant(),new SchemaTableName(SCHEMA,TABLE));
+        var exact=new org.pangrova.connector.api.metadata.OriginalBlobCreateScope(MetaLanceInsert.declaration(key,head),
+                new org.pangrova.connector.api.metadata.SourceCatalogDeployment(CATALOG,original.catalog(),original.revision()),
+                head.storageScope());
+        return new GenesisCut(definition,head.uuid(),head.storageScope(),"LANCE:OSS:BLOB_EXTENT_ABI49_V1:"
+                +HexFormat.of().formatHex(org.pangrova.protocol.catalog.LanceBlobExtentProfile.sourceScope(exact)));
     }
 
     private record Selected(String catalog, long revision, org.pangrova.metastore.client.LanceDeclarationClient.Observed head) {}
@@ -308,6 +325,7 @@ public final class ManagedBlobQualificationMain {
                 .orElseGet(() -> new OriginalInputInsertAdmission(queryId, tenant, target, LIMITS));
         var queries = bootstrap.getQueryManager();
         var dispatcher = bootstrap.originalInputQualificationDispatcher();
+        try (var observation=OriginalBlobConfirmationObservation.watch(queryId)) {
         var submitted = queries.submitAdmittedWrite(queryId, sql, caller.withQueryId(queryId),
                 (state, admitted) -> dispatcher.startOriginalInputInsert(state, statement, admitted, admission))
                 .toCompletableFuture().get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
@@ -318,7 +336,11 @@ public final class ManagedBlobQualificationMain {
         if (queries.getQueryStateWithJournalFallback(queryId).orElseThrow() != QueryState.FINISHED) {
             throw new IllegalStateException("Original Blob write failed: " + queryId);
         }
-        return acceptance(bootstrap, caller, version, Optional.of(queryId), Optional.empty());
+        var accepted=acceptance(bootstrap, caller, version, Optional.of(queryId), Optional.empty());
+        ManagedBlobConfirmationFixture.persist(Path.of(System.getProperty(DIRECTORY_PROPERTY)).toRealPath(),
+                queryId,accepted,observation.original());
+        return accepted;
+        }
     }
 
     private static Receipt receipt(CoordinatorBootstrap bootstrap, QuerySession caller, BlobAcceptance entry,

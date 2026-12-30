@@ -199,6 +199,7 @@ pub fn read_worker_execution_authority(
     else {
         return Ok(None);
     };
+    if !s.original_retained_task(p,&head,now)? {return Ok(None);}
     if matches!(p.source, meta_protocol::source::task::OriginalTaskSource::LanceGenesis(_))
         && s.original_lance_genesis(&head)?.is_none() {return Ok(None);}
     let Some(CatalogCell::Current(catalog)) =
