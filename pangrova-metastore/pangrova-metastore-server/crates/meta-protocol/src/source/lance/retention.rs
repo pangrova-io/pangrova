@@ -9,6 +9,8 @@ use crate::source::publication::{OriginalPublicationReservation, SourceHead, Wri
 
 mod custody;
 mod coverage;
+mod lifecycle;
+pub use lifecycle::Live;
 pub use coverage::Coverage;
 mod window;
 pub use window::Window;

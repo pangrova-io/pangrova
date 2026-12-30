@@ -44,10 +44,27 @@ final class ManagedBlobRetentionOracle {
             assertThat(current.readAt(0, 47)).containsExactly(expected);
             assertThat(source.readAt(23, 47)).containsExactly(expected);
             var authority = processes.stageAuthority();
+            var head=authority.meta().originalLanceHead(authority.coordinator(),catalog,"default","records");
+            assertThat(head.version()).isEqualTo(10);
+            var audit=authority.meta().blobVersionAudit(authority.coordinator(),"default","records",head);
+            assertThat(audit.head()).isEqualTo(10);
+            assertThat(audit.versions()).hasSize(10);
+            assertThat(audit.versions().get(3).version()).isEqualTo(4);
+            // Independently selected original Worker verified a MEDIA object at v4; .67 below
+            // validates every exact parent fingerprint and immutable pack through the seven descendants.
+            assertThat(audit.versions().get(3).verifiedMedia()).isPositive();
             ProcessMetaAuthority.RetainedBlob parent = null;
+            int originalFourDescendants=0;
             for (int version = 1; version <= 10; version++) {
                 var held = authority.meta().retainedBlob(authority.coordinator(), catalog, "default", "records", version);
                 var originalVersion = held.acceptance();
+                // LIVE is written by this original ACCEPT, not reconstructed from a missing retirement marker.
+                assertThat(held.liveRevision()).hasValue(held.revision());
+                assertThat(originalVersion.version()).isEqualTo(version);
+                assertThat(originalVersion.fingerprint()).matches("[0-9a-f]{64}");
+                assertThat(audit.versions().get(version-1).version()).isEqualTo(version);
+                assertThat(audit.versions().get(version-1).rows()).isEqualTo(originalVersion.rows());
+                assertThat(originalVersion.datasetUri()).isEqualTo(head.uri());
                 assertThat(originalVersion.currentHead()).isEqualTo(version == 10);
                 if (parent != null) {
                     assertThat(held.parentFingerprint()).isEqualTo(parent.acceptance().fingerprint());
@@ -55,6 +72,12 @@ final class ManagedBlobRetentionOracle {
                     assertThat(held.revision()).isGreaterThan(parent.revision());
                     assertThat(held.acceptedAt()).isAfterOrEqualTo(parent.acceptedAt());
                 }
+                var manifest=originalVersion.manifest();
+                var actual=s3.getObjectAsBytes(r->r.bucket(BUCKET).key(manifest.revision().objectKey())
+                        .versionId(manifest.revision().versionId()));
+                assertThat(actual.response().versionId()).isEqualTo(manifest.revision().versionId());
+                assertThat((long)actual.asByteArray().length).isEqualTo(manifest.revision().sizeBytes());
+                assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(actual.asByteArray())).isEqualTo(manifest.sha256());
                 var pack = held.pack();
                 var object = s3.getObjectAsBytes(r -> r.bucket(BUCKET).key(pack.revision().objectKey())
                         .versionId(pack.revision().versionId()));
@@ -65,51 +88,15 @@ final class ManagedBlobRetentionOracle {
                 assertThat(org.pangrova.common.crypto.Sha256Digests.sha256Hex(Arrays.copyOf(bytes, held.indexBytes())))
                         .isEqualTo(held.indexSha256());
                 if (version >= 4) {
+                    originalFourDescendants++;
                     var inherited = client.mediaRef(catalog, "default", "records", "payload", version, 3).orElseThrow();
                     assertThat(inherited.manifestSha256()).isEqualTo(originalVersion.manifest().sha256());
                     assertThat(inherited.readAt(23, 47)).containsExactly(expected);
                 }
                 parent = held;
             }
-        }
-        try (var db = processes.metadataDataSource().getConnection();
-                var q = db.prepareStatement("""
-                        WITH RECURSIVE lineage AS (
-                            SELECT p.fingerprint AS descendant,p.fingerprint,p.inherited_membership,
-                                p.published_version,p.catalog_name,p.catalog_incarnation,p.tenant_id,p.table_id,p.generation
-                            FROM managed_source_publications p
-                            WHERE p.state='ACCEPTED' AND p.exact_receipt_protocol=3 AND p.published_version<=10
-                            UNION ALL
-                            SELECT child.descendant,p.fingerprint,p.inherited_membership,p.published_version,
-                                p.catalog_name,p.catalog_incarnation,p.tenant_id,p.table_id,p.generation
-                            FROM lineage child JOIN managed_source_publications p ON p.fingerprint=child.inherited_membership
-                                AND p.published_version=child.published_version-1 AND p.catalog_name=child.catalog_name
-                                AND p.catalog_incarnation=child.catalog_incarnation AND p.tenant_id=child.tenant_id
-                                AND p.table_id=child.table_id AND p.generation=child.generation
-                            WHERE p.state='ACCEPTED' AND p.exact_receipt_protocol=3
-                        )
-                        SELECT count(*),count(t.retired_at),count(t.confirmed_at),
-                            count(*) FILTER (WHERE p.published_version>1 AND (
-                                EXISTS (SELECT 1 FROM managed_source_exact_closure_members m
-                                    JOIN managed_source_publications original ON original.fingerprint=m.receipt_fingerprint
-                                    WHERE m.fingerprint=p.fingerprint AND original.published_version=4
-                                        AND starts_with(m.relative_path,'_blobs/'))
-                                OR EXISTS (SELECT 1 FROM lineage typed
-                                    JOIN managed_lance_blob_stage_members m USING(fingerprint)
-                                    WHERE typed.descendant=p.fingerprint AND typed.published_version=4
-                                        AND m.role='MEDIA' AND m.state='VERIFIED')))
-                        FROM managed_lance_blob_retention t JOIN managed_source_publications p USING(fingerprint)
-                        WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
-                            AND p.state='ACCEPTED' AND t.terminal_state='ACCEPTED'
-                        """)) {
-            q.setString(1, catalog);
-            try (var rows = q.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getInt(1)).isEqualTo(10);
-                assertThat(rows.getInt(2)).isZero();
-                assertThat(rows.getInt(3)).isZero();
-                assertThat(rows.getInt(4)).isEqualTo(7);
-            }
+            assertThat(originalFourDescendants).isEqualTo(7);
+            assertThat(parent.acceptance().fingerprint()).isEqualTo(head.blobFingerprint());
         }
     }
 

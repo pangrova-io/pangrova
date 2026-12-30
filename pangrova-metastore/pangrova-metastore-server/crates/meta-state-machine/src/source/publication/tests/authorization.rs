@@ -96,7 +96,10 @@ fn publication_before_revoke_keeps_exact_prior_result_but_public_replay_denied()
     let cmd = command(SourceIntent::Accept(original.intent()), b"publish");
     let roles = [&security.writer_grants];
     let plan = plan_accept(&cmd, &original.current(&cmd, &security, &roles), None, 9).unwrap();
-    assert_eq!(plan.source_changes.len(), 4);
+    assert_eq!(plan.source_changes.len(), 5);
+    let SourceCell::BlobRetentionLive(live)=&plan.source_changes[4] else{panic!("missing positive custody");};
+    assert_eq!(live.accepted_revision,9);
+    assert_eq!(live.fingerprint,original.reservation.fingerprint);
     let SourceCell::BlobRetentionOrigin(origin) = &plan.source_changes[3] else {
         panic!("missing acceptance-time Blob retention origin");
     };

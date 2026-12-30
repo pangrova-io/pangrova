@@ -345,6 +345,7 @@ pub(super) async fn accepted(
         let v = service.root.read_lance_blob_acceptance(target, claim, certificate, d, service.clock.clone()).await?;
         let value = v.value;
         let retention_origin = value.retention.map(|proof| wire::LanceBlobRetentionOrigin {
+            original_live_revision:proof.live_revision,
             accepted_at: Some(wire_time(proof.origin.accepted_at)), accepted_revision: proof.origin.accepted_revision,
             parent_fingerprint: proof.origin.parent_fingerprint.map_or_else(Vec::new, |v| v.to_vec()),
             parent_pack_sha256: proof.parent_pack.map_or_else(Vec::new, |v| v.to_vec()),
@@ -495,7 +496,7 @@ pub(super) async fn read(
                     sha256:r.content_sha256.to_vec(),
                 };
                 Some(wire::LanceBlobDeclarationHead{execution_id:owner.execution,fingerprint:root.membership_id.to_vec(),
-                    manifest:Some(object(&root.manifest)),origin:Some(wire::LanceBlobRetentionOrigin{
+                    manifest:Some(object(&root.manifest)),origin:Some(wire::LanceBlobRetentionOrigin{original_live_revision:None,
                         accepted_at:Some(wire_time(owner.origin.accepted_at)),accepted_revision:owner.origin.accepted_revision,
                         parent_fingerprint:owner.origin.parent_fingerprint.map_or_else(Vec::new,|h|h.to_vec()),
                         parent_pack_sha256:root.parent_pack_sha256.map_or_else(Vec::new,|h|h.to_vec()),

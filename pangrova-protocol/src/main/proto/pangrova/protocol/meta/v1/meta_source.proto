@@ -3295,6 +3295,7 @@ message LanceBlobRetentionOrigin {
   bytes parent_pack_sha256 = 5;
   bytes pack_index_sha256 = 6;
   uint64 pack_index_bytes = 7;
+  optional uint64 original_live_revision = 8; // Positive, original ACCEPT custody only. No deletion right.
 }
 message LanceBlobRetentionHead {
   bytes table_uuid = 1;

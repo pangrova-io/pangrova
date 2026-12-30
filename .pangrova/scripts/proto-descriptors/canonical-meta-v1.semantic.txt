@@ -6088,6 +6088,8 @@ file {
     field { name: "parent_pack_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "parentPackSha256" }
     field { name: "pack_index_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "packIndexSha256" }
     field { name: "pack_index_bytes" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "packIndexBytes" }
+    field { name: "original_live_revision" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "originalLiveRevision" proto3_optional: true }
+    oneof_decl { name: "_original_live_revision" }
   }
   message_type {
     name: "LanceBlobRetentionHead"

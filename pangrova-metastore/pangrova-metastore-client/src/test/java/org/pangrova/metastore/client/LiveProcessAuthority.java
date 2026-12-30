@@ -439,6 +439,8 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     replies.writeLong(origin.acceptedRevision());
                     replies.writeUTF(origin.parentFingerprint().orElse("")); replies.writeUTF(origin.parentPackSha256().orElse(""));
                     replies.writeUTF(origin.indexSha256()); replies.writeLong(origin.indexBytes());
+                    replies.writeBoolean(origin.liveRevision().isPresent());
+                    if(origin.liveRevision().isPresent())replies.writeLong(origin.liveRevision().getAsLong());
                     return;
                 }
                 if (command == 77 || command == 78) {

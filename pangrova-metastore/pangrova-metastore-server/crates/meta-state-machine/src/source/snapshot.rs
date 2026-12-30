@@ -1446,6 +1446,16 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     return Err(err("metadata custody is not the original observed transaction"));
                 }
             }
+            SourceRelativeValue::Source(SourceCell::BlobRetentionLive(live)) => {
+                let key=meta_protocol::source::lance::retention::Origin::key_for(self.generation,live.table,live.version).map_err(err)?;
+                let original=self.optional_record(key)?.ok_or_else(||err("LIVE lacks original acceptance"))?;
+                let SourceRelativeValue::Source(SourceCell::BlobRetentionOrigin(origin))=original.value else{return Err(err("wrong Blob LIVE origin"));};
+                let SourceCell::Reservation(r)=self.source(source::original_reservation_key(self.generation,&origin.fingerprint).map_err(err)?)?
+                    else{return Err(err("missing original Blob reservation"));};
+                if record.revision!=original.revision || record.revision!=origin.accepted_revision || !live.matches(&origin,&r).map_err(err)? {
+                    return Err(err("Blob LIVE is not the original acceptance"));
+                }
+            }
             SourceRelativeValue::Source(SourceCell::BlobRetentionOrigin(origin)) => {
                 let key = source::original_reservation_key(self.generation, &origin.fingerprint).map_err(err)?;
                 let record = self.optional_record(key)?.ok_or_else(|| err("missing accepted Blob origin"))?;

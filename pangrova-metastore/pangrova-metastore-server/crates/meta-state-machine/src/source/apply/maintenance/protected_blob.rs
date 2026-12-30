@@ -115,6 +115,12 @@ pub(super) fn require_all_protected(
         else {
             return Err(PlanError::Denied);
         };
+        let Some((live_at,SourceCell::BlobRetentionLive(live)))=selected.table_cell::<SourceCell>(
+            meta_protocol::source::lance::retention::Live::key_for(g,table_id,v).map_err(err)?)?
+            else{return Err(PlanError::Denied);};
+        let Some(SourceCell::Reservation(reservation))=selected.source(
+            published::original_reservation_key(g,&origin.fingerprint).map_err(err)?)? else{return Err(PlanError::Denied);};
+        if live_at!=revision || !live.matches(&origin,&reservation).map_err(err)? {return Err(PlanError::Denied);}
         if revision != origin.accepted_revision
             || origin.version != v
             || origin.parent_fingerprint != prior

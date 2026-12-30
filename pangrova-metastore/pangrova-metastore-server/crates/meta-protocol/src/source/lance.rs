@@ -242,6 +242,7 @@ pub struct BlobAcceptance {
 /// Only an exact-version retention request selects the original Native pack index.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BlobOrigin {
+    pub live_revision: Option<u64>,
     pub origin: retention::Origin,
     pub pack: crate::object::ImmutableObjectRef,
     pub parent_pack: Option<Hash>,

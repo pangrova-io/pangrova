@@ -502,7 +502,7 @@ public final class LanceDeclarationClient {
 
     /** Exact Raft acceptance time and Native pack pointer. This metadata cannot authorize provider I/O. */
     public record RetentionOrigin(Instant acceptedAt, long acceptedRevision, Optional<String> parentFingerprint,
-            ExactReceipt pack, Optional<String> parentPackSha256, String indexSha256, long indexBytes) {}
+            ExactReceipt pack, Optional<String> parentPackSha256, String indexSha256, long indexBytes, java.util.OptionalLong liveRevision) {}
 
     /** Resolve a single accepted original in its current catalog generation, without disclosing other publications. */
     public BlobAcceptance acceptedBlob(SourceCoordinatorActor actor, Name name, long version,
@@ -612,8 +612,10 @@ public final class LanceDeclarationClient {
         var revision = new ExactObjectRevision(StorageObjectScope.requireRemoteProvider(uri), scope,
                 pack.getObjectKey(), pack.getVersionId(), pack.getSizeBytes());
         if (!revision.matchesLocation(uri, pack.getSizeBytes())) throw invalid(ERROR);
+        if(proof.hasOriginalLiveRevision() && proof.getOriginalLiveRevision()!=proof.getAcceptedRevision())throw invalid(ERROR);
+        var live=proof.hasOriginalLiveRevision()?java.util.OptionalLong.of(proof.getOriginalLiveRevision()):java.util.OptionalLong.empty();
         return new RetentionOrigin(accepted, proof.getAcceptedRevision(), parent,
-                new ExactReceipt(uri, revision, packSha), parentPack, indexSha, indexBytes);
+                new ExactReceipt(uri, revision, packSha), parentPack, indexSha, indexBytes,live);
     }
 
     private static Optional<String> optionalSha(ByteString bytes) {

@@ -267,12 +267,14 @@ pub(super) fn plan_accept(
     let origin = meta_protocol::source::lance::retention::Origin::accepted(
         h, &next_reservation, current.effective_at, applied_revision,
     )?;
+    let live=meta_protocol::source::lance::retention::Live::from_accept(&origin,&next_reservation)?;
     let plan = SourceAcceptPlan {
         source_changes: vec![
             SourceCell::Head(next_head.clone()),
             SourceCell::Reservation(next_reservation),
             SourceCell::Journal(next_journal),
             SourceCell::BlobRetentionOrigin(origin),
+            SourceCell::BlobRetentionLive(live),
         ],
         receipt: SourceAuthorityReceipt {
             operation_id: cmd.operation_id.clone(),

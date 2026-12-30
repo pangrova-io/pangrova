@@ -83,6 +83,7 @@ record MetaOriginalSqlBlobRead(CoordinatorMetaCatalogAuthority catalogs,MetaCata
         dispatcher.authorizeBlobRead(sql,table,policy,version,window.column());
         Runnable current=()->{projection.requireCurrent(access.tenant(),List.of(catalog));claimed.local().run();};
         current.run();
+        OriginalSqlBlobQualificationObservation.acquired(claimed.pin(),snapshot.reference());
         return Optional.of(new Selected(snapshot.reference(),logical.field(),claimed.pin(),current,()->{
             current.run();var enrolled=controls.get();
             var reader=MetaBlobQueryRead.openHeld(access,descriptor,table,connector,original,claimed,base,1,
@@ -90,15 +91,20 @@ record MetaOriginalSqlBlobRead(CoordinatorMetaCatalogAuthority catalogs,MetaCata
             current.run();return new Held(reader,snapshot.reference(),logical.field(),claimed.pin(),current);
         }));
     }
+    record ReleaseKey(org.pangrova.metastore.client.LanceBlobReaderClient.Pin pin,String physical,String uri,String fingerprint) {}
     Optional<LanceDeclarationClient.ReleasedInput> release(Held held) {
-        var q=held.pin().request();var access=catalogs.read(q.tenant(),q.actor());var runtime=access.runtime();
+        var src=held.snapshot();
+        return release(new ReleaseKey(held.pin(),src.tableId(),src.datasetUri(),src.membershipId()));
+    }
+    Optional<LanceDeclarationClient.ReleasedInput> release(ReleaseKey original) {
+        var q=original.pin().request();var access=catalogs.read(q.tenant(),q.actor());var runtime=access.runtime();
         var descriptor=projection.getCatalogDescriptor(q.catalog()).orElseThrow(MetaOriginalSqlBlobRead::denied);
         if(!descriptor.incarnationId().equals(q.incarnation()) || descriptor.revision()!=q.catalogRevision()
                 || !access.canSelectTable(q.catalog(),q.schema(),q.table()))throw denied();
-        var issuer=runtime.sourceActor(access.deadline());var src=held.snapshot();
+        var issuer=runtime.sourceActor(access.deadline());
         var name=new LanceDeclarationClient.Name(q.tenant(),q.actor(),access.revision(),q.catalog(),q.incarnation(),q.catalogRevision(),q.schema(),q.table());
-        return runtime.sourcePublicationAuthority().lanceDeclarations().releasedBlob(issuer,name,held.pin(),src.tableId(),src.datasetUri(),
-                src.membershipId(),access.deadline(),access.workflow());
+        return runtime.sourcePublicationAuthority().lanceDeclarations().releasedBlob(issuer,name,original.pin(),original.physical(),original.uri(),
+                original.fingerprint(),access.deadline(),access.workflow());
     }
     private static SecurityException denied(){return new SecurityException("Missing original SQL, current SELECT or exact managed Blob identity");}
 }

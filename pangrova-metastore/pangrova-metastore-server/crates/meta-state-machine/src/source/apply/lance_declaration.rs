@@ -296,7 +296,18 @@ pub fn read_lance_blob_acceptance(
             }
         }
         if selected.exhausted { return Ok(None); }
-        Some(lance::BlobOrigin { origin, pack: root.extent_pack.clone(), parent_pack: root.parent_pack_sha256,
+        let live_revision=match selected.table_cell::<SourceCell>(lance::retention::Live::key_for(
+            generation,origin.table,origin.version).map_err(err)?)? {
+            None if !selected.exhausted=>None, // No retroactive LIVE proof for an earlier accepted candidate.
+            Some((at,SourceCell::BlobRetentionLive(l))) if at==origin.accepted_revision && l.matches(&origin,&r).map_err(err)?=>{
+                let Some(SourceCell::BlobMetadataCustody(custody))=selected.source(lance::retention::Custody::key_for(
+                    generation,&origin.fingerprint).map_err(err)?)? else{return Ok(None);};
+                if custody.sealed!=l.sealed || custody.manifest!=root.manifest || custody.fingerprint!=origin.fingerprint || selected.exhausted{return Ok(None);}
+                Some(at)
+            }
+            _=>return Ok(None),
+        };
+        Some(lance::BlobOrigin { live_revision, origin, pack: root.extent_pack.clone(), parent_pack: root.parent_pack_sha256,
             index: root.pack_index_sha256, index_bytes: root.pack_index_bytes })
     } else { None };
     Ok(Some(lance::BlobAcceptance {

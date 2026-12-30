@@ -819,7 +819,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
     }
 
     record RetainedBlob(AcceptedBlob acceptance, ExactReceipt pack, java.time.Instant acceptedAt,
-            long revision, String parentFingerprint, String parentPack, String indexSha256, int indexBytes) {}
+            long revision, String parentFingerprint, String parentPack, String indexSha256, int indexBytes,java.util.OptionalLong liveRevision) {}
 
     synchronized RetainedBlob retainedBlob(String coordinator, String catalog, String schema, String table,
             long version) throws IOException {
@@ -834,6 +834,8 @@ final class ProcessMetaAuthority implements AutoCloseable {
         var time = java.time.Instant.parse(replies.readUTF()); long revision = replies.readLong();
         var parent = replies.readUTF(); var parentPack = replies.readUTF(); var index = replies.readUTF();
         long bytes = replies.readLong();
+        var live=replies.readBoolean()?java.util.OptionalLong.of(replies.readLong()):java.util.OptionalLong.empty();
+        if(live.isPresent() && live.getAsLong()!=revision)throw new IOException("Invalid positive custody");
         if (selected != version || version <= 0 || rows <= 0 || field < 0 || id.isBlank() || revision <= 0
                 || !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(fp)
                 || (selected == 1) != parent.isEmpty() || parent.isEmpty() != parentPack.isEmpty()
@@ -845,7 +847,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
             throw new IOException("Foreign or incomplete retained Blob history");
         }
         return new RetainedBlob(new AcceptedBlob(id, fp, selected, rows, field, uri, current, manifest), pack,
-                time, revision, parent, parentPack, index, Math.toIntExact(bytes));
+                time, revision, parent, parentPack, index, Math.toIntExact(bytes),live);
     }
 
     synchronized java.util.Optional<OriginalWriteReceipt> originalWriteReceipt(String coordinator, String id)

@@ -647,6 +647,7 @@ pub enum SourceCell {
     LancePublication(Box<crate::source::ordinary::PublicationState>),
     LanceVersion(crate::source::ordinary::Version),
     BlobRetentionOrigin(crate::source::lance::retention::Origin),
+    BlobRetentionLive(crate::source::lance::retention::Live),
     BlobRetentionCoverage(crate::source::lance::retention::Coverage),
     BlobMetadataCustody(Box<crate::source::lance::retention::Custody>),
     LanceDeclaration(Box<crate::source::lance::Slot>),
@@ -1001,6 +1002,7 @@ impl SourceCell {
                 p.push(29);
                 v.append(&mut p)?;
             }
+            Self::BlobRetentionLive(v) => {p.extend([120,2]);v.append(&mut p,revision)?;}
             Self::BlobRetentionCoverage(v) => { p.push(120); p.push(1); v.append(&mut p, revision)?; }
             Self::BlobMetadataCustody(v) => { p.push(119); v.append(&mut p)?; }
             Self::BlobRetentionOrigin(v) => { p.push(117); v.append(&mut p, revision)?; }
@@ -1193,7 +1195,11 @@ impl SourceCell {
             91 => Self::IndexHead(crate::source::indexing::publication::Head::read(&mut r)?),
             69 => Self::Generation(Box::new(crate::source::generation::Cell::read(&mut r)?)),
             55 => Self::CompactionPage(Box::new(crate::source::compaction::Cell::read(&mut r)?)),
-            120 if r.u8()? == 1 => Self::BlobRetentionCoverage(crate::source::lance::retention::Coverage::read(&mut r)?),
+            120 => match r.u8()? {
+                1=>Self::BlobRetentionCoverage(crate::source::lance::retention::Coverage::read(&mut r)?),
+                2=>Self::BlobRetentionLive(crate::source::lance::retention::Live::read(&mut r)?),
+                _=>return Err(CodecError::Kind),
+            },
             119 => Self::BlobMetadataCustody(Box::new(crate::source::lance::retention::Custody::read(&mut r)?)),
             117 => Self::BlobRetentionOrigin(crate::source::lance::retention::Origin::read(&mut r)?),
             71 => Self::LanceVersion(crate::source::ordinary::Version::read(&mut r)?),
@@ -1485,6 +1491,7 @@ impl SourceCell {
             Self::EventSlot(v) => v.key(generation),
             Self::LancePublication(v) => v.key(generation),
             Self::LanceVersion(v) => v.key(generation),
+            Self::BlobRetentionLive(v) => v.key(generation),
             Self::BlobRetentionOrigin(v) => v.key(generation),
             Self::BlobMetadataCustody(v) => v.key(generation),
             Self::BlobRetentionCoverage(v) => v.key(generation),

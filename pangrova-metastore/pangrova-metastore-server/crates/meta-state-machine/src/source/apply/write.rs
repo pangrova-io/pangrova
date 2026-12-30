@@ -130,6 +130,15 @@ impl Transition<'_> {
                 g, i.source.table_uuid().map_err(err)?, reservation.candidate.version,
             ).map_err(err)?;
             let index = selected.table_cell::<SourceCell>(version_key)?;
+            let life=selected.table_cell::<SourceCell>(meta_protocol::source::lance::retention::Live::key_for(
+                g,i.source.table_uuid().map_err(err)?,reservation.candidate.version).map_err(err)?)?;
+            if life.is_some() && replay.is_none() {return Err(PlanError::Denied);}
+            // An older accepted reservation never acquires new LIVE evidence on a replay.
+            if let Some((at,cell))=&life {
+                let Some((revision,SourceCell::BlobRetentionOrigin(origin)))=&index else{return Err(PlanError::Denied);};
+                if !matches!(cell,SourceCell::BlobRetentionLive(l) if l.matches(origin,&reservation).map_err(err)?)
+                    || revision!=at || replay.as_ref().is_none_or(|r|r.applied_revision!=*at){return Err(PlanError::Denied);}
+            }
             if replay.is_none() && index.is_some() || replay.is_some() && index.as_ref().is_some_and(|(row_revision, stored)|
                 !matches!(stored, SourceCell::BlobRetentionOrigin(v) if v.matches(&reservation).is_ok_and(|same| same)
                     && v.accepted_revision == *row_revision && replay.as_ref().is_some_and(|r| r.applied_revision == *row_revision))) {

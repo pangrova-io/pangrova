@@ -437,6 +437,11 @@ impl OriginalSource {
                     assert!(origin.matches(&self.reservation).unwrap());
                     assert_eq!(origin.accepted_revision, plan.receipt.applied_revision);
                 }
+                SourceCell::BlobRetentionLive(live) => {
+                    assert_eq!(live.accepted_revision,plan.receipt.applied_revision);
+                    assert_eq!(live.fingerprint,self.reservation.fingerprint);
+                    assert_eq!(live.manifest,self.reservation.candidate.manifest.content_sha256);
+                }
                 _ => panic!("unexpected accept change"),
             }
         }

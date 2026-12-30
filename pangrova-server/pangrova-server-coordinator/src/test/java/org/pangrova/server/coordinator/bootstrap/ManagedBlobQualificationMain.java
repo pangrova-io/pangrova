@@ -291,7 +291,8 @@ public final class ManagedBlobQualificationMain {
         Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell> media =
                 continuation.heldMedia()
                         ? Optional.of(new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell(
-                                "payload", 0, 0, 0,
+                                "payload", readRetainedBlob(bootstrap,caller,head.commitFingerprint(),
+                                        continuation.parentVersion(),0).payload().partitionId(), 0, 0,
                                 head.fieldId(),
                                 HELD_OSS_OFFSET, HELD_OSS_BYTES))
                         : Optional.empty();
@@ -300,6 +301,44 @@ public final class ManagedBlobQualificationMain {
         JsonMapperFactory.shared().writeValue(staged.toFile(),
                 new InitialOss(next.queryId(), next.commitFingerprint()));
         Files.move(staged, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        if (continuation.parentVersion() == 2 && Files.isRegularFile(directory.resolve("observe-v3-readers"))) {
+            observePublicV3(bootstrap,directory,input,next);
+        }
+    }
+
+    public record PublicReadCut(UUID source,String fingerprint) {}
+    public record PublicReadRelease(String query,long acquired,long retired,long terminal) {}
+    public record PublicReadReleases(UUID source,String fingerprint,List<PublicReadRelease> originals) {}
+
+    private static void observePublicV3(CoordinatorBootstrap bootstrap,Path directory,Input input,BlobAcceptance committed)
+            throws Exception {
+        Path start=directory.resolve("public-read-cut.json");
+        await(()->Files.isRegularFile(start),"actual OSS public-read cohort");
+        var requested=JsonMapperFactory.shared().readValue(start.toFile(),PublicReadCut.class);
+        var head=selectedHead(bootstrap,input).head();
+        if(head.version()!=3 || committed.version()!=3 || !requested.fingerprint().equals(committed.commitFingerprint())
+                || !requested.source().equals(head.uuid()) || !head.uri().startsWith("oss://"))
+            throw new IllegalStateException("OSS window cohort changed");
+        try(var watch=OriginalSqlBlobQualificationObservation.watch(head.uuid(),committed.commitFingerprint(),
+                input.tenant(),input.actor().principal())) {
+            Files.writeString(directory.resolve("public-read-cut-ready"),"ready",java.nio.file.StandardOpenOption.CREATE_NEW);
+            await(()->Files.isRegularFile(directory.resolve("public-read-cut-end")),"public clients to finish");
+            var keys=watch.seal();
+            var releases=new java.util.LinkedHashMap<String,PublicReadRelease>();
+            await(()->{
+                for(var key:keys) {
+                    String query=key.pin().request().owner().anchor().executionId();
+                    if(releases.containsKey(query))continue;
+                    bootstrap.runningQuery().originalSqlBlob().release(key).ifPresent(p->
+                        releases.put(query,new PublicReadRelease(query,p.acquiredRevision(),p.retiredAnchorRevision(),p.terminalTimestampMillis())));
+                }
+                return releases.size()==keys.size();
+            },"all original public OSS SQL owners to reach retirement");
+            var tmp=directory.resolve("public-read-result.staging");
+            JsonMapperFactory.shared().writeValue(tmp.toFile(),new PublicReadReleases(head.uuid(),committed.commitFingerprint(),
+                    List.copyOf(releases.values())));
+            Files.move(tmp,directory.resolve("public-read-result.json"),java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        }
     }
 
     private static BlobAcceptance submitWrite(CoordinatorBootstrap bootstrap, QuerySession caller,
