@@ -37,7 +37,10 @@ dependencies. Payload bytes remain in object storage.
   `v3/{catalog}/{schema}/{table}/{indexId}/g{generation}/{attemptId}/{hash}.idx`.
   The Coordinator assigns each successful file a zero-based position within
   its build attempt. Flushing a batch preserves those positions. A batch
-  spanning multiple indexes or attempts is rejected.
+  spanning multiple indexes or attempts is rejected. A queued cancellation
+  completes without claiming files. Once dispatch wins, the builder drains
+  its active work before reporting the cancellation. Interrupting the
+  dispatcher does not discard other queued builds.
   The Coordinator JVM builds them. A successful build records artifact coverage
   for a generation. Establishing that a query used an artifact also requires a
   scan plan and a Worker that can open that exact artifact.

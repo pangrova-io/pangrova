@@ -146,8 +146,9 @@ public final class IndexBuildCoordinator implements AutoCloseable {
                 LOG.info("event=index_build_deferred indexId={} tenant={} reason=paused_or_at_capacity",
                         descriptor.indexId(), descriptor.tenantId());
             } else {
-                attempt.markStarted();
-                attempt.markCapacityReserved();
+                if (!attempt.tryStart()) {
+                    throw new IllegalStateException("New build cannot already be cancelled");
+                }
                 reserveCapacity(attempt.request.descriptor().tenantId());
                 dispatch(attempt);
             }
@@ -203,7 +204,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     }
 
     private void releaseCapacity(BuildAttempt attempt) {
-        synchronized (attempt.lifecycleLock) {
+        synchronized (attempt) {
             if (!attempt.capacityReserved) {
                 return;
             }
@@ -269,19 +270,21 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     private void dispatchPendingBuilds() {
         List<BuildAttempt> ready = new ArrayList<>();
         synchronized (lifecycleLock) {
+            if (closed || paused) return;
             int pending = pendingBuilds.size();
             for (int index = 0; index < pending; index++) {
                 BuildAttempt attempt = pendingBuilds.poll();
                 if (attempt == null) break;
-                if (attempt.future.isDone() || attempt.stopped()) {
+                // This thread may be leaving another build. Its interrupt does not cancel the queue.
+                if (attempt.future.isDone()) {
                     forget(attempt);
-                } else if (!paused && hasCapacity(attempt.request.descriptor().tenantId())) {
-                    attempt.markStarted();
-                    attempt.markCapacityReserved();
+                } else if (!hasCapacity(attempt.request.descriptor().tenantId())) {
+                    pendingBuilds.add(attempt);
+                } else if (attempt.tryStart()) {
                     reserveCapacity(attempt.request.descriptor().tenantId());
                     ready.add(attempt);
                 } else {
-                    pendingBuilds.add(attempt);
+                    forget(attempt);
                 }
             }
         }
@@ -314,15 +317,11 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     }
 
     private void cancelAttempt(BuildAttempt attempt) {
-        if (attempt.cancel()) {
-            if (attempt.waiting()) {
-                releaseCapacity(attempt);
-                forget(attempt);
-            }
+        if (attempt.requestCancellation()) {
+            forget(attempt);
+            attempt.future.complete(IndexBuildResult.cancelled());
         }
-        if (!closed) {
-            dispatchPendingBuilds();
-        }
+        dispatchPendingBuilds();
     }
 
     private void forget(BuildAttempt attempt) {
@@ -678,7 +677,6 @@ public final class IndexBuildCoordinator implements AutoCloseable {
         private final UUID attemptId = UUID.randomUUID();
         private final String ownerId = attemptId.toString();
         private final CompletableFuture<IndexBuildResult> future = new CompletableFuture<>();
-        private final Object lifecycleLock = new Object();
         private boolean started;
         private boolean cancelled;
         private boolean terminalChosen;
@@ -688,38 +686,20 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             this.request = request;
         }
 
-        void markStarted() {
-            synchronized (lifecycleLock) {
-                started = true;
-            }
-        }
-
-        boolean cancel() {
-            synchronized (this) {
-                if (cancelled || future.isDone()) {
-                    return false;
-                }
-                cancelled = true;
-                if (!started) {
-                    terminalChosen = true;
-                }
-            }
-            if (!started) {
-                future.complete(IndexBuildResult.cancelled());
-            }
+        synchronized boolean tryStart() {
+            if (cancelled || future.isDone()) return false;
+            started = true;
+            capacityReserved = true;
             return true;
         }
 
-        void markCapacityReserved() {
-            synchronized (lifecycleLock) {
-                capacityReserved = true;
-            }
-        }
-
-        boolean waiting() {
-            synchronized (lifecycleLock) {
-                return !started;
-            }
+        /** Only the winner of queued cancellation settles the future here. A running build drains first. */
+        synchronized boolean requestCancellation() {
+            if (cancelled || terminalChosen) return false;
+            cancelled = true;
+            if (started) return false;
+            terminalChosen = true;
+            return true;
         }
 
         synchronized boolean stopped() {
