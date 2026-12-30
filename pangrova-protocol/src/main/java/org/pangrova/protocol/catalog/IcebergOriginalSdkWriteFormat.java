@@ -181,6 +181,11 @@ public interface IcebergOriginalSdkWriteFormat {
     /** Called only after the original catalog CAS has accepted this elected SDK inventory. */
     org.pangrova.connector.api.write.CommittedWrite committedWrite(IcebergOriginalWriteIntent intent);
 
+    /** No writer handle, external catalog, SQL or task replay. Only independently granted exact original members. */
+    default IcebergCatalogPublication.Evidence reopenOriginalSdk(IcebergSdkReopen.Input source,IcebergSdkReopen.Reader reader,Runnable current) throws java.io.IOException{
+        throw new UnsupportedOperationException("Independent Iceberg SDK verifier is not installed");
+    }
+
     void recoverAcknowledged(SourceCatalogDeclaration declaration, Map<String, String> resolvedCatalog,
             CatalogWriteObjectReservation.Authority authority, CatalogWriteObjectReservation original)
             throws java.io.IOException;

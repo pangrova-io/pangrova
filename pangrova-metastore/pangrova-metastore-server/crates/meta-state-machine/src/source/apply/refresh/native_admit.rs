@@ -98,7 +98,7 @@ pub(in crate::source) fn authorize(s:&mut Selected<'_, '_>,i:&ManagedFormatInten
 /// The typed private admission must exist; a schema string is only a guard,
 /// not authority. No ordinary grant may be used here.
 pub(in crate::source) fn authorize_existing(s:&mut Selected<'_, '_>,a:&PrivateNativeAdmission,j:&ManagedFormatJournal,
-    route:&MetaScopeRoute,now:InstantValue,provider:&rustls::crypto::CryptoProvider)->io::Result<Option<SourceAuthorization>>{
+    route:&MetaScopeRoute,now:InstantValue,provider:&rustls::crypto::CryptoProvider)->io::Result<Option<(SourceAuthorization,IcebergHead)>>{
     if a.require_journal(j).is_err()||!j.created.at_or_before(s.applied){return Ok(None)}
     let execution=&a.request.original.owner.execution_id;
     if s.get(published::ordinary_native_admission_key(s.generation,execution).map_err(err)?)?.is_some(){return Ok(None)}
@@ -110,7 +110,7 @@ pub(in crate::source) fn authorize_existing(s:&mut Selected<'_, '_>,a:&PrivateNa
     if super::dependency_terminal::capture(s,&o.refresh,&a.request,&j.write,route,now,provider)?!=Some(a.terminal.clone()){
         return Ok(None)
     }
-    Ok((!s.exhausted).then_some(SourceAuthorization{expires_at:Some(o.through)}))
+    Ok((!s.exhausted).then_some((SourceAuthorization{expires_at:Some(o.through)},o.base)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -152,7 +152,7 @@ pub fn read_private_native_prepared(view:&ReadView<'_>,g:u64,applied:PersistedLo
     if admitted!=j.created.index||at!=prep.prepared_at.index||!prep.prepared_at.at_or_before(applied)
         ||a.request.original!=q.original||j.write.principal!=principal||j.write.identity.table.tenant!=tenant
         ||j.write.identity.table.catalog!=catalog{return Ok(None)}
-    let Some(auth)=authorize_existing(&mut s,&a,&j,target,now,provider)? else{return Ok(None)};
+    let Some((auth,_original_head))=authorize_existing(&mut s,&a,&j,target,now,provider)? else{return Ok(None)};
     let Some(until)=auth.expires_at else{return Ok(None)};
     let Some(policy)=super::super::native_origin::current_for_identity(&mut s,target,now,provider,&j.write.identity)? else{return Ok(None)};
     if !super::super::iceberg_append::verified_archive(&mut s,&j,&policy)?||prep.producer!=policy.body.writer

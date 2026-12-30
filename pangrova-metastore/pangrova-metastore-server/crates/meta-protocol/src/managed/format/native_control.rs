@@ -30,6 +30,14 @@ pub struct NativeSlotControl {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NativeControlStep {
     ReserveOriginal(NativeOriginalReservation),
+    ProposeIcebergSdk {
+        archive_slot: Hash,
+        candidate: IcebergSdkCandidate,
+    },
+    AttestIcebergSdk {
+        writer_vote: Hash,
+        reopened: IcebergSdkCandidate,
+    },
     ReserveArchive {
         checkpoint: Hash,
         target: ImmutableObjectTarget,
@@ -66,7 +74,10 @@ pub enum NativeControlStep {
 }
 impl NativeSlotControl {
     pub fn is_observer(&self) -> bool {
-        matches!(self.step, NativeControlStep::Verify { .. })
+        matches!(
+            self.step,
+            NativeControlStep::Verify { .. } | NativeControlStep::AttestIcebergSdk { .. }
+        )
     }
     pub fn newly_issued(&self) -> bool {
         matches!(
@@ -84,6 +95,24 @@ impl NativeSlotControl {
         b.extend(self.expected_custody);
         self.actor.append(b)?;
         match &self.step {
+            NativeControlStep::ProposeIcebergSdk {
+                archive_slot,
+                candidate,
+            } => {
+                nonzero(archive_slot)?;
+                b.push(11);
+                b.extend(archive_slot);
+                candidate.append(b)?;
+            }
+            NativeControlStep::AttestIcebergSdk {
+                writer_vote,
+                reopened,
+            } => {
+                nonzero(writer_vote)?;
+                b.push(12);
+                b.extend(writer_vote);
+                reopened.append(b)?;
+            }
             NativeControlStep::ReserveArchive { checkpoint, target } => {
                 nonzero(checkpoint)?;
                 b.push(10);
@@ -163,6 +192,14 @@ impl NativeSlotControl {
         let expected_custody = hash(r)?;
         let actor = NativeSlotActor::read(r)?;
         let step = match r.u8()? {
+            11 => NativeControlStep::ProposeIcebergSdk {
+                archive_slot: hash(r)?,
+                candidate: IcebergSdkCandidate::read(r)?,
+            },
+            12 => NativeControlStep::AttestIcebergSdk {
+                writer_vote: hash(r)?,
+                reopened: IcebergSdkCandidate::read(r)?,
+            },
             10 => NativeControlStep::ReserveArchive {
                 checkpoint: hash(r)?,
                 target: ImmutableObjectTarget::read_native_slot(r, MAX_NATIVE_MEMBERSHIP_BYTES)?,
@@ -562,7 +599,9 @@ impl<'a> SelectedNativePages<'a> {
         let d = &self.c.domain;
         let root = &self.c.published;
         match &i.step {
-            NativeControlStep::ReserveArchive { .. } => Err(CodecError::Kind), // separate physical source custody
+            NativeControlStep::ReserveArchive { .. }
+            | NativeControlStep::ProposeIcebergSdk { .. }
+            | NativeControlStep::AttestIcebergSdk { .. } => Err(CodecError::Kind), // separate physical source custody
 
             NativeControlStep::BeginCheckpoint { .. }
             | NativeControlStep::CompleteCheckpoint { .. }
@@ -730,6 +769,7 @@ impl<'a> SelectedNativePages<'a> {
 pub(super) fn check_first_original(
     mut journal: ManagedFormatJournal,
     mut custody: NativeNameCustody,
+    base:&IcebergHead,
 ) {
     use crate::{
         index::pages::{read_path, OriginalIndexReader, PathReadLimits},
@@ -1139,6 +1179,7 @@ pub(super) fn check_first_original(
             .unwrap();
     assert_eq!(recovered.plan.reservation, sdk_id);
     recovered.require_verified(&journal.write).unwrap();
+    super::iceberg_prepare::check_two_votes(&journal,base,&wr,&obs,tick);
     super::native_probe::verify_inventory(&journal, &custody, &wr, &obs, &mut provider, &recovered);
     let mut bytes = vec![];
     journal.append(&mut bytes).unwrap();

@@ -4,6 +4,8 @@
 //! never one authoritative row per file/snapshot or external writable catalog.
 mod iceberg;
 mod membership_archive;
+mod iceberg_prepare;
+pub use iceberg_prepare::{IcebergSdkCandidate,IcebergWriterVote};
 mod ordinary_admit;
 mod native_control;
 mod native_probe;

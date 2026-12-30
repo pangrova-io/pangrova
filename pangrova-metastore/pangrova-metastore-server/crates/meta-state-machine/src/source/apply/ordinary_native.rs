@@ -203,7 +203,7 @@ pub(in crate::source) fn authorize_existing(
     route: &MetaScopeRoute,
     now: InstantValue,
     p: &rustls::crypto::CryptoProvider,
-) -> io::Result<Option<SourceAuthorization>> {
+) -> io::Result<Option<(SourceAuthorization, IcebergHead)>> {
     if a.require_journal(j).is_err() || !j.created.at_or_before(s.applied) {
         return Ok(None);
     }
@@ -216,12 +216,12 @@ pub(in crate::source) fn authorize_existing(
         || w.proof_namespace != o.proof
         || w.subject_attestation_sha256 != o.subject
         || w.query_admission_sha256 != o.admission
-        || w.require_head(&ManagedFormatHead::Iceberg(o.base)).is_err()
+        || w.require_head(&ManagedFormatHead::Iceberg(o.base.clone())).is_err()
         || s.exhausted
     {
         return Ok(None);
     }
-    Ok(Some(o.authority))
+    Ok(Some((o.authority,o.base)))
 }
 
 #[allow(clippy::too_many_arguments)]

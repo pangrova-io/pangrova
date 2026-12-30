@@ -115,7 +115,17 @@ public final class ManagedNativeSlotClient {
     }
     /** Actual original per-write record. No effect address or token, no provider listing. */
     public record InventoryRow(UUID id,TransferTarget target,Phase phase,Optional<TransferObject> original){}
-    private record Response(Observation observation,List<InventoryRow> rows){}
+    private record Response(Observation observation,List<InventoryRow> rows,Optional<SdkSelection> sdk){
+        Response(Observation observation,List<InventoryRow> rows){this(observation,rows,Optional.empty());}
+    }
+    public record ParentArchive(String fingerprint,long snapshot,long sequence,long members,String membership,TransferObject proof){}
+    public record Proposed(String commitment,SdkCandidate candidate){}
+    /** Two exact versions of TABLE metadata and only the qualified immutable membership stream(s). No URI or token from the request. */
+    public record SdkSelection(Observation source,boolean privateRefresh,boolean prepared,String stableTable,String checkpoint,String archiveSlot,TransferObject base,
+             Optional<ParentArchive> parent,TransferObject next,TransferObject archive,Optional<Proposed> proposed){}
+    public SdkSelection sdkSelection(Write w,ByteString admission,boolean observer,Instant end,MetaCallDeadline flow)throws IOException{
+        return readInternal(w,admission,null,observer,false,observer?10:9,null,0,(o,n)->{throw new IOException("Unexpected SDK lookup page");},end,flow).sdk().orElseThrow();
+    }
     private static Response reply(Observation state){return new Response(state,List.of());}
     private static void requireMinted(UUID id){
         if((id.getMostSignificantBits() & ~3L)!=0x50414e47534c8000L
@@ -181,6 +191,30 @@ public final class ManagedNativeSlotClient {
                 j = j2;
                 c = c2;
                 int which = in.readUnsignedByte();
+                if(mode==9||mode==10){
+                    if(which!=9||checkpoint||target!=null||n!=0)throw bad();
+                    int privateRole=in.readUnsignedByte();int done=in.readUnsignedByte();if(privateRole>1||done>1||observer&&done!=0)throw bad();var stable=hash(in);var cp=hash(in);var archiveSlot=hash(in);
+                    if(!stable.equals(ManagedFormatIntentCodec.stableTable(w)))throw bad();
+                    var base=TransferObject.read(in);int old=in.readUnsignedByte();if(old>1)throw bad();
+                    Optional<ParentArchive> parent=Optional.empty();
+                    if(old==1){var orig=new ParentArchive(hash(in),in.readLong(),in.readLong(),in.readLong(),hash(in),TransferObject.read(in));
+                        if(orig.snapshot()<=0||orig.sequence()<=0||orig.members()<=0||orig.members()>100000||orig.fingerprint().equals(w.fingerprint()))throw bad();
+                        requireArchive(w,stable,orig.fingerprint(),orig.proof());parent=Optional.of(orig);}
+                    var next=TransferObject.read(in);var archive=TransferObject.read(in);
+                    var root=java.net.URI.create(w.identity().tableRoot()).getRawPath().substring(1)+"/";
+                    for(var o:List.of(base,next))if(!o.revision().scopeSha256().equals(w.identity().storageNamespaceSha256())||
+                        !o.revision().objectKey().startsWith(root)||o.revision().sizeBytes()<=0)throw bad();
+                    if(base.revision().objectKey().equals(next.revision().objectKey()))throw bad();
+                    requireArchive(w,stable,w.fingerprint(),archive);
+                    int voted=in.readUnsignedByte();if(voted>1||observer&&voted==0)throw bad();
+                    Optional<Proposed> proposed=Optional.empty();
+                    if(voted==1){var vote=new Proposed(hash(in),new SdkCandidate(in.readLong(),in.readLong(),in.readLong(),hash(in),hash(in),hash(in)));
+                        if(!vote.candidate().metadata().equals(next.contentSha256())||vote.candidate().sequence()!=Math.addExact(parent.map(ParentArchive::sequence).orElse(0L),1))throw bad();
+                        proposed=Optional.of(vote);}
+                    if(in.read()!=-1)throw bad();
+                    var ob=new Observation(j,c,actor,peer,false,ByteString.EMPTY,ByteString.EMPTY,Optional.empty(),through);
+                    return new Response(ob,List.of(),Optional.of(new SdkSelection(ob,privateRole==1,done==1,stable,cp,archiveSlot,base,parent,next,archive,proposed)));
+                }
                 if (which == 1) {
                     var original = TransferObject.read(in);
                     var r = original.revision();
@@ -315,6 +349,11 @@ public final class ManagedNativeSlotClient {
             List<Page> pages) {
         return probe(w,a,target,observer,checkpoint,j,c,pages,0,null,0);
     }
+    private static void requireArchive(Write w,String stable,String fingerprint,TransferObject o){
+        var uri=w.proofNamespace().rootUri()+"/native-membership/"+stable+"/"+fingerprint+".bin";
+        var r=o.revision();if(!r.scopeSha256().equals(w.proofNamespace().providerScopeSha256())||r.sizeBytes()<=0||r.sizeBytes()>64L*1024*1024*1024||
+            !r.matchesLocation(uri,r.sizeBytes()))throw bad();
+    }
     private static byte[] probe(Write w,ByteString a,TransferTarget target,boolean observer,boolean checkpoint,String j,String c,List<Page> pages,int mode,UUID after,int maximum){
         return encode(
                 out -> {
@@ -325,7 +364,7 @@ public final class ManagedNativeSlotClient {
                     if(mode==4){
                         out.writeShort(maximum);out.writeByte(after==null?0:1);
                         if(after!=null){out.writeLong(after.getMostSignificantBits());out.writeLong(after.getLeastSignificantBits());}
-                    }else if(mode!=6){out.write(target.canonicalBytes(Long.MAX_VALUE));}
+                    }else if(mode!=6&&mode!=9&&mode!=10){out.write(target.canonicalBytes(Long.MAX_VALUE));}
                     if (j == null) {
                         if (c != null || !pages.isEmpty()) throw bad();
                         out.writeByte(0);

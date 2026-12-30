@@ -12,6 +12,7 @@ pub struct IcebergMembershipArchive {
     pub write: ManagedFormatWrite,
     pub checkpoint: NativeSlotCheckpoint,
     pub slot: NativeSlot,
+    pub proposal: Option<IcebergWriterVote>,
 }
 
 impl IcebergMembershipArchive {
@@ -49,6 +50,7 @@ impl IcebergMembershipArchive {
             at,
         )?;
         let state = Self {
+            proposal: None,
             write: journal.write.clone(),
             checkpoint: checkpoint.clone(),
             slot,
@@ -90,25 +92,35 @@ impl IcebergMembershipArchive {
             || self.slot.plan.ordinal != sequence
             || !sealed.at_or_before(self.slot.reserved_at)
             || sealed.index >= self.slot.reserved_at.index
-            || self.slot.current_applied().index != revision
+            || self.current_applied().index != revision
         {
             return Err(CodecError::Inconsistent);
         }
         self.write.append(out)?;
         self.checkpoint.append(out, &self.write)?;
-        self.slot.append(out, &self.write)
+        self.slot.append(out, &self.write)?;
+        if let Some(v) = &self.proposal {
+            v.append(out, self)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn read(input: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let write = ManagedFormatWrite::read(input)?;
         let checkpoint = NativeSlotCheckpoint::read(input, &write)?;
         let slot = NativeSlot::read(input, &write)?;
+        let proposal = if input.rest.is_empty() {
+            None
+        } else {
+            Some(IcebergWriterVote::read(input)?)
+        };
         let state = Self {
+            proposal,
             write,
             checkpoint,
             slot,
         };
-        state.append(&mut Vec::new(), state.slot.current_applied().index)?;
+        state.append(&mut Vec::new(), state.current_applied().index)?;
         Ok(state)
     }
 
@@ -118,7 +130,7 @@ impl IcebergMembershipArchive {
 
     /// Recovery checks the one original journal, not an execution inferred from a filename.
     pub fn require_journal(&self, journal: &ManagedFormatJournal) -> Result<(), CodecError> {
-        self.append(&mut Vec::new(), self.slot.current_applied().index)?;
+        self.append(&mut Vec::new(), self.current_applied().index)?;
         if journal.write != self.write {
             return Err(CodecError::Inconsistent);
         }
@@ -148,9 +160,33 @@ impl IcebergMembershipArchive {
         preparation: &NativeFormatPreparation,
     ) -> Result<(), CodecError> {
         let verified = self.slot.require_verified(&self.write)?;
-        let NativePreparedCandidate::Iceberg { accepted, .. } = &preparation.candidate else {
+        let NativePreparedCandidate::Iceberg { accepted, next, .. } = &preparation.candidate else {
             return Err(CodecError::Kind);
         };
+        let vote = self.proposal.as_ref().ok_or(CodecError::Inconsistent)?;
+        let original = vote.commitment(self)?;
+        let mut observable = original.to_vec();
+        verified.observer.append(&mut observable)?;
+        vote.candidate.append(&mut observable)?;
+        if vote.at.index >= preparation.prepared_at.index
+            || !vote.at.at_or_before(preparation.prepared_at)
+            || preparation.producer != verified.ack.admission.start.actor
+            || preparation.observer != verified.observer
+            || preparation.original_sdk_preparation_sha256 != original
+            || preparation.independent_observation_sha256
+                != digest(
+                    b"PANGROVA-META-ICEBERG-ORIGINAL-SDK-OBSERVER-V17\0",
+                    &observable,
+                )
+            || next.content_sha256 != vote.candidate.metadata
+            || accepted.snapshot_id != vote.candidate.snapshot
+            || accepted.sequence_number != vote.candidate.sequence
+            || accepted.membership.root.member_count != vote.candidate.members
+            || accepted.membership.root.semantic_root_sha256 != vote.candidate.membership
+            || accepted.membership.original_sdk_closure_sha256 != vote.candidate.closure
+        {
+            return Err(CodecError::Inconsistent);
+        }
         if preparation.verified_slots != self.checkpoint
             || preparation.original_write_sha256 != self.write.commitment()?
             || !verified.at.at_or_before(preparation.prepared_at)
@@ -173,11 +209,17 @@ impl IcebergMembershipArchive {
             self.slot.phase,
             crate::managed::slots::NativeSlotPhase::Verified(_)
         ) {
-            return Ok(0);
+            return Ok(if self.proposal.is_none() {
+                IcebergWriterVote::BYTES
+            } else {
+                0
+            });
         }
         let mut b = Vec::new();
         self.slot.append(&mut b, &self.write)?;
         crate::managed::slots::NativeSlotWindow::slot_reserved_bytes(&self.slot.plan)?
+            .checked_add(IcebergWriterVote::BYTES)
+            .ok_or(CodecError::Bounds)?
             .checked_sub(b.len() as u64)
             .ok_or(CodecError::Bounds)
     }
@@ -275,7 +317,9 @@ impl IcebergMembershipArchive {
         )
     }
     pub fn current_applied(&self) -> PersistedLogId {
-        self.slot.current_applied()
+        self.proposal
+            .as_ref()
+            .map_or_else(|| self.slot.current_applied(), |v| v.at)
     }
 }
 
@@ -479,7 +523,10 @@ mod tests {
         let verified = acked
             .apply_control(&journal, &ctrl(&reader, verify), now, at(4))
             .unwrap();
-        assert_eq!(verified.remaining_bytes().unwrap(), 0);
+        assert_eq!(
+            verified.remaining_bytes().unwrap(),
+            IcebergWriterVote::BYTES
+        );
         verified.require_journal(&journal).unwrap();
         // This remains a verified archive; it did not publish or make the SQL journal Prepared.
         assert!(matches!(

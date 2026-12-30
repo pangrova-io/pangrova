@@ -47,6 +47,12 @@ final class IcebergWriteFiles {
             IcebergPublicationOperation operation,boolean privateRefresh) {
         var fragments = intent.fragments();
         verifyOriginal(intent, handle, fragments, operation);
+        return reopenedFiles(handle,base,operation,privateRefresh,fragments);
+    }
+
+    /** The independent verifier already authenticated the bounded fragments against the original elected journal hash. */
+    static List<DataFile> reopenedFiles(IcebergOutputTableHandle handle,Table base,IcebergPublicationOperation operation,
+            boolean privateRefresh,List<byte[]> fragments){
         if(privateRefresh && fragments.stream().anyMatch(raw->!issued(raw))){
             throw new IllegalArgumentException("Private refresh requires actual original issued Worker receipts");
         }

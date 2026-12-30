@@ -158,7 +158,7 @@ public final class IcebergPublicationProof {
         }
     }
 
-    private static void requireExactWinners(TableMetadata base, java.util.List<org.apache.iceberg.DataFile> expected,
+    static void requireExactWinners(TableMetadata base, java.util.List<org.apache.iceberg.DataFile> expected,
             Map<String, String> inherited, Map<String, String> live, IcebergPublicationOperation operation) {
         int oldFiles = operation == IcebergPublicationOperation.APPEND ? inherited.size() : 0;
         if (operation == IcebergPublicationOperation.WHOLE_TABLE_OVERWRITE && inherited.isEmpty()) {
@@ -208,7 +208,7 @@ public final class IcebergPublicationProof {
                 io, selected, ignored -> {}, content);
     }
 
-    private static void addDescriptor(TableMetadata metadata, Map<String, String> map, ContentFile<?> file) {
+    static void addDescriptor(TableMetadata metadata, Map<String, String> map, ContentFile<?> file) {
         String descriptor = IcebergWriteFiles.descriptor(file, metadata.spec(file.specId()));
         if (map.putIfAbsent(file.location(), descriptor) != null) {
             throw new IllegalArgumentException("Iceberg snapshot repeats a live object");
@@ -234,7 +234,7 @@ public final class IcebergPublicationProof {
         }
     }
 
-    private static void requireSnapshotParent(CatalogWriteObjectReservation.Plan plan,
+    static void requireSnapshotParent(CatalogWriteObjectReservation.Plan plan,
             IcebergCatalogPublication.Request r, TableMetadata base, TableMetadata next, String expected) {
         var parent = base.currentSnapshot();
         var snapshot = next.currentSnapshot();
@@ -292,7 +292,7 @@ public final class IcebergPublicationProof {
                 && metadata.encryptionKeys().isEmpty();
     }
 
-    private static void requireDeclaration(IcebergOutputTableHandle handle, TableMetadata metadata) {
+    static void requireDeclaration(IcebergOutputTableHandle handle, TableMetadata metadata) {
         if (metadata.formatVersion() != handle.formatVersion()
                 || !handle.tableUuid().equals(metadata.uuid()) || !handle.tableLocation().equals(metadata.location())
                 || !handle.schemaJson().equals(SchemaParser.toJson(metadata.schema()))

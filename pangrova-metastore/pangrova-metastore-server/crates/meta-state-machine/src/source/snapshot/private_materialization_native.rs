@@ -16,7 +16,7 @@ use meta_protocol::{
 use sha2::{Digest,Sha256};
 
 impl SourceSnapshotContext<'_, '_>{
-    pub(super) fn check_private_native(&mut self,a:&PrivateNativeAdmission,j:&ManagedFormatJournal,revision:u64)->io::Result<()>{
+    pub(super) fn check_private_native(&mut self,a:&PrivateNativeAdmission,j:&ManagedFormatJournal,revision:u64)->io::Result<ManagedFormatHead>{
         a.require_journal(j).map_err(err)?;
         if revision!=j.created.index||!j.created.at_or_before(self.applied_log)||!j.current_applied().at_or_before(self.applied_log){
             return Err(err("invalid private native original admission cut"))
@@ -228,6 +228,6 @@ impl SourceSnapshotContext<'_, '_>{
         }else if absent{return Err(err("private original task preimages absent before proven retirement"))}
         self.native_historical_actor(&policy.body.writer,j.created)?;
         self.native_historical_actor(&policy.body.observer,j.created)?;
-        Ok(())
+        Ok(base)
     }
 }

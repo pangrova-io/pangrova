@@ -29,6 +29,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class MetaNativeOriginalSlots {
     private static final int PAGE_BYTES=128*1024;
     interface Peer {
+        default void sdk(Write w,ByteString a,TransferTarget t,ManagedNativeSlotClient.SdkSelection s,
+                org.pangrova.protocol.catalog.IcebergSdkReopen.Elected original,Instant end,MetaCallDeadline flow)throws IOException{
+            throw new IOException("Independent SDK observer is not installed");
+        }
         /** Notification only. The next read from Meta, never the HTTP result, proves verification. */
         void verify(Write write, ByteString admission,TransferTarget sdk,Observation acknowledged,Instant end,MetaCallDeadline flow) throws IOException;
     }
@@ -43,7 +47,7 @@ final class MetaNativeOriginalSlots {
             if(!t.objectKey().startsWith(prefix))return false;
             return location.exactTarget(t.objectKey().substring(prefix.length()),t.sizeBytes()).equals(t.target());
         }
-        private String original(TransferObject o,OutputStream output,MetaCallDeadline flow,Runnable current,ExactObjectRangeTransfer.StreamCheckpoint authorizeRange)throws IOException{
+        String original(TransferObject o,OutputStream output,MetaCallDeadline flow,Runnable current,ExactObjectRangeTransfer.StreamCheckpoint authorizeRange)throws IOException{
             var r=o.revision();var path=location.requireRevisionPath(provider.storageType(),r);
             current.run();authorizeRange.run();var stat=provider.statReservedRevision(location,r,Duration.ofNanos(flow.remainingNanos()));
             if(!path.equals(stat.path())||stat.size()!=r.sizeBytes()||!r.versionId().equals(stat.immutableVersionId()))throw denied();
@@ -91,7 +95,7 @@ final class MetaNativeOriginalSlots {
     private static OriginalCall call(SourcePublicationAuthorityClient state,Write w,Action act,Instant end){
         return state.originalManagedFormat(w,act,nativeOperation(w,act),end);
     }
-    private static void persist(SourcePublicationAuthorityClient state,Write w,Action act,Instant end,MetaCallDeadline flow)throws IOException{
+    static void persist(SourcePublicationAuthorityClient state,Write w,Action act,Instant end,MetaCallDeadline flow)throws IOException{
         var c=call(state,w,act,end);var v=state.mutate(c,flow);
         if(v instanceof Known)return;
         if(!(state.resolve(c,end,flow) instanceof Known))throw new IOException("Original native state transition was not confirmed");
@@ -340,6 +344,29 @@ final class MetaNativeOriginalSlots {
             throw new IOException("Original membership upload has not reached independent verification");
         }finally{java.nio.file.Files.deleteIfExists(file);}
     }
+    void finish(IcebergCatalogPublication.Retained retained,IcebergOriginalWriteParent parent,
+            org.pangrova.protocol.catalog.IcebergOriginalWriteIntent intent,java.nio.file.Path drafts,long spoolLimit)throws IOException{
+        var input=new org.pangrova.protocol.catalog.IcebergSdkReopen.Elected(ByteString.copyFrom(intent.writeOutputBinding()),intent.winners());
+        input.require(write.writeOutputBindingSha256(),write.electedFragmentsSha256());
+        var archived=archive(retained,parent,drafts,spoolLimit);
+        var verified=reads.sdkSelection(write,admission,false,end,flow);var meta=retained.members().get(retained.metadataUri());
+        if(!parent.metadata().revision().equals(verified.base().revision())||!parent.metadata().sha256().equals(verified.base().contentSha256())||meta==null||
+            !verified.checkpoint().equals(archived.checkpoint())||!verified.archive().revision().equals(archived.original().proofObject())||
+            !verified.archive().contentSha256().equals(archived.original().objectSha256())||!verified.next().revision().matchesLocation(retained.metadataUri(),meta.bytes())||
+            !verified.next().revision().versionId().equals(meta.version())||!verified.next().contentSha256().equals(meta.sha256()))throw denied();
+        var sdk=new SdkCandidate(retained.snapshot(),retained.sequence(),retained.members().size(),retained.digest(),meta.sha256(),
+            org.pangrova.protocol.catalog.IcebergSdkReopen.closure(verified.archiveSlot(),write.electedFragmentsSha256(),write.writeOutputBindingSha256(),
+                retained.snapshot(),retained.sequence(),retained.members().size(),retained.digest(),meta.sha256()));
+        if(verified.proposed().isEmpty()){control(verified.source(),new SdkPreparationVote(false,verified.archiveSlot(),sdk));
+            verified=reads.sdkSelection(write,admission,false,end,flow);}
+        if(!verified.proposed().orElseThrow().candidate().equals(sdk))throw denied();if(verified.prepared())return;
+        var r=verified.archive().revision();var target=new TransferTarget(r.provider(),r.scopeSha256(),r.objectKey(),r.sizeBytes(),verified.archive().contentSha256());
+        IOException lost=null;try{peer.sdk(write,admission,target,verified,input,end,flow);}catch(IOException e){lost=e;}
+        var observed=reads.sdkSelection(write,admission,false,end,flow);
+        if(!observed.prepared()||!observed.proposed().equals(verified.proposed())||!observed.archive().equals(verified.archive())){
+            if(lost!=null)throw lost;throw new IOException("Independent SDK preparation not observed in Meta");}
+    }
+
     /** Installed on the separate proof observer only. No writer client or write capability is accepted here. */
     static void verify(Write w,ByteString admission,TransferTarget sdk,SourcePublicationAuthorityClient state,
            ManagedNativeSlotClient reads,Store proofRead,List<Store> dataRead,String incomingWriter,boolean checkpoint,boolean archive,Instant end,MetaCallDeadline flow,Runnable current)throws IOException{

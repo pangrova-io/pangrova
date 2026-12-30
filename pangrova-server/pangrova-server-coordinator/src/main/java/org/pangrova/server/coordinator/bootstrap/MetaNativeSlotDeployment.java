@@ -40,10 +40,14 @@ final class MetaNativeSlotDeployment implements AutoCloseable {
         }
         @Override public String toString(){return "NativeSlotSettings[redacted]";}
     }
+    private final java.util.function.Supplier<org.pangrova.coordinator.metadata.PluginConnectorHandleFactory> plugins;
     private final CoordinatorMetaRuntime runtime;private final MetaNativeOriginalSlots.Store proof;
     private final List<MetaNativeOriginalSlots.Store> data;private final Optional<MetaNativeSlotPeer> peer;
     private final ArrayList<ObjectStoreAccessorProvider> owners=new ArrayList<>();
-    MetaNativeSlotDeployment(Settings cfg,CoordinatorMetaRuntime runtime,ShuffleTlsConfig tls,String bearer){
+    MetaNativeSlotDeployment(Settings cfg,CoordinatorMetaRuntime runtime,ShuffleTlsConfig tls,String bearer){this(cfg,runtime,tls,bearer,()->null);}
+    MetaNativeSlotDeployment(Settings cfg,CoordinatorMetaRuntime runtime,ShuffleTlsConfig tls,String bearer,
+            java.util.function.Supplier<org.pangrova.coordinator.metadata.PluginConnectorHandleFactory> plugins){
+        this.plugins=Objects.requireNonNull(plugins);
         this.runtime=Objects.requireNonNull(runtime);
         Objects.requireNonNull(tls);
         peer=cfg.observer.map(u->new MetaNativeSlotPeer(u,tls,bearer));
@@ -59,11 +63,18 @@ final class MetaNativeSlotDeployment implements AutoCloseable {
     }
     Optional<ManagedNativeSlotResource.Verify> observer(){
         if(peer.isPresent())return Optional.empty();
-        return Optional.of((writer,locator)->{
+        return Optional.of(new ManagedNativeSlotResource.Verify(){
+            @Override public void sdk(String writer,org.pangrova.metastore.client.ManagedNativeSlotLocator locator,java.io.DataInputStream elected)throws java.io.IOException{
+                var cap=Duration.ofMinutes(2);var max=MetaCallDeadline.absoluteAfter(cap);var end=locator.deadline().isBefore(max)?locator.deadline():max;
+                var flow=MetaCallDeadline.start(end,cap);runtime.requireConfirmedReady(flow);
+                MetaNativeSdkObserver.verify(locator,writer,elected,runtime,proof,data,plugins.get(),end,flow);
+            }
+            @Override public void verify(String writer,org.pangrova.metastore.client.ManagedNativeSlotLocator locator)throws java.io.IOException{
             var cap=Duration.ofSeconds(20);var end=locator.deadline();var bounded=MetaCallDeadline.absoluteAfter(cap);if(end.isAfter(bounded))end=bounded;
             var flow=MetaCallDeadline.start(end,cap);runtime.requireConfirmedReady(flow);
             MetaNativeOriginalSlots.verify(locator.write(),locator.admission(),locator.sdk(),runtime.sourcePublicationAuthority(),runtime.metadataScope().nativeSlots(),
                     proof,data,writer,locator.checkpoint(),locator.archive(),end,flow,()->{runtime.requireLive();flow.requireLive();});
+            }
         });
     }
     @Override public void close(){

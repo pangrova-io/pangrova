@@ -230,6 +230,9 @@ mod tests {
             version_id: "v1".into(),
             content_sha256: [82; 32],
         };
+        let initial=IcebergHead{identity:t.clone(),head_revision:w.base_head_revision,metadata:base.clone(),previous_metadata:None,
+            declaration_sha256:w.declaration_sha256,accepted:None};
+        w.base_head_sha256=initial.commitment().unwrap();
         let o = OrdinaryAppendOwner {
             write: WriteQualityQuery {
                 owner: w.owner.clone(),
@@ -314,7 +317,7 @@ mod tests {
             active: None,
             changed_at: at(2),
         };
-        let uri = "s3://bucket/db/t/metadata/manifest.avro";
+        let uri = "s3://bucket/db/t/metadata/first.metadata.json";
         let slot = OrdinaryAppendObject {
             owner: o,
             id: Sha256::digest(uri.as_bytes())[..16].try_into().unwrap(),
@@ -322,7 +325,7 @@ mod tests {
             target: ImmutableObjectTarget {
                 provider: ObjectProvider::S3,
                 scope_sha256: t.storage_namespace_sha256,
-                object_key: "db/t/metadata/manifest.avro".into(),
+                object_key: "db/t/metadata/first.metadata.json".into(),
                 size_bytes: 25,
                 content_sha256: Sha256::digest([34; 25]).into(),
             },
@@ -350,7 +353,7 @@ mod tests {
         assert!(custody.published.node(&custody.domain).unwrap().is_none());
         assert!(reserve_first_original(&j, &custody, &slot, id, at(6)).is_err());
         assert!(reserve_first_original(&staging, &new, &slot, id, at(6)).is_err());
-        super::super::native_control::check_first_original(staging.clone(), custody.clone());
+        super::super::native_control::check_first_original(staging.clone(), custody.clone(),&initial);
         let mut foreign = slot;
         foreign.owner.write.commit_fingerprint = [59; 32];
         assert!(reserve_first_original(&j, &new, &foreign, id, at(5)).is_err());

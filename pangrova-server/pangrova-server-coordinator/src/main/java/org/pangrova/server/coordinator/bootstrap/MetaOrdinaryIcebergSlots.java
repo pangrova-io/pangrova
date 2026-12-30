@@ -70,7 +70,7 @@ record MetaOrdinaryIcebergSlots(CatalogWriteObjectReservation.Plan plan, Ordinar
     void bindNative(MetaNativeOriginalSlots value) {
         if(!nativeOwner.compareAndSet(null,java.util.Objects.requireNonNull(value)))throw new IllegalStateException("Original native producer already bound");
     }
-    private MetaNativeOriginalSlots nativeSlots()throws IOException{
+    MetaNativeOriginalSlots nativeSlots()throws IOException{
         var actual=nativeOwner.get();if(actual==null)throw new IOException("Original native SDK owner has not been admitted");return actual;
     }
     @Override public void start(CatalogWriteObjectReservation slot)throws IOException{

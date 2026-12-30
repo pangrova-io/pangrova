@@ -163,6 +163,7 @@ record MetaOrdinaryIcebergCommit(
                                                     .substring(1),
                                             meta.version(),
                                             meta.bytes());
+                            authority.nativeSlots().finish(retained,parent,original,drafts,deployment.spoolLimit());
                             var proof =
                                     slotsClient.prepared(
                                             owner,

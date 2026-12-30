@@ -657,9 +657,11 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
     }
 
     private MetaNativeSlotDeployment nativeSlotDeployment;
-    synchronized void installNativeSlots(MetaNativeSlotDeployment.Settings settings,org.pangrova.coordinator.transport.ShuffleTlsConfig tls,String secret){
+    synchronized void installNativeSlots(MetaNativeSlotDeployment.Settings settings,org.pangrova.coordinator.transport.ShuffleTlsConfig tls,String secret){installNativeSlots(settings,tls,secret,()->null);}
+    synchronized void installNativeSlots(MetaNativeSlotDeployment.Settings settings,org.pangrova.coordinator.transport.ShuffleTlsConfig tls,String secret,
+            java.util.function.Supplier<org.pangrova.coordinator.metadata.PluginConnectorHandleFactory> plugins){
         if(started||closed||retired||nativeSlotDeployment!=null)throw new IllegalStateException("Native provider role is startup-only");
-        nativeSlotDeployment=new MetaNativeSlotDeployment(settings,this,tls,secret);
+        nativeSlotDeployment=new MetaNativeSlotDeployment(settings,this,tls,secret,plugins);
     }
     synchronized MetaNativeOriginalSlots nativeOriginalSlots(org.pangrova.metastore.client.ManagedFormatIntentCodec.Write write,com.google.protobuf.ByteString admission,
             java.time.Instant end,MetaCallDeadline flow,Runnable current){

@@ -113,9 +113,23 @@ public final class ManagedFormatIntentCodec {
     }
 
     /** Only the currently signed original actor can use these private native steps. */
-    public sealed interface Step permits ReserveArchive,ReserveNamePage, StartSlot, VerifySlot, ConfirmNamePage, ReserveSdkTarget, CheckpointBoundary, CheckpointPage {}
+    public sealed interface Step permits SdkPreparationVote,ReserveArchive,ReserveNamePage, StartSlot, VerifySlot, ConfirmNamePage, ReserveSdkTarget, CheckpointBoundary, CheckpointPage {}
     /** The original four absence paths: physical scope/key and URI, then write serial and SDK key.
      * A zero-length path is permitted only for the corresponding genuinely empty root. */
+    /** Reproducible selection from the original SDK metadata, exact versioned PIM1 and original elected input. */
+    public record SdkCandidate(long snapshot,long sequence,long members,String membership,String metadata,String closure){
+        public SdkCandidate{
+            if(snapshot<=0||sequence<=0||members<1||members>100000)throw invalid();
+            for(var h:List.of(membership,metadata,closure))digestBytes(h);
+        }
+        void append(DataOutputStream out)throws IOException{
+            out.writeLong(snapshot);out.writeLong(sequence);out.writeLong(members);
+            for(var h:List.of(membership,metadata,closure))out.write(digestBytes(h));
+        }
+    }
+    public record SdkPreparationVote(boolean independent,String original,SdkCandidate result) implements Step{
+        public SdkPreparationVote{digestBytes(original);Objects.requireNonNull(result);}
+    }
     public record ReserveArchive(String checkpoint,TransferTarget target) implements Step{
         public ReserveArchive{digestBytes(checkpoint);Objects.requireNonNull(target);target.requireLimit(64L*1024*1024*1024);}
     }
@@ -151,6 +165,7 @@ public final class ManagedFormatIntentCodec {
             out.write(digestBytes(actor.permanentProcessSha256()));out.writeLong(actor.enrollmentRevision());
             if(step instanceof CheckpointBoundary c){out.writeByte(c.complete()?9:6);uuid(out,c.reservation());}
             else if(step instanceof CheckpointPage page){out.writeByte(page.confirm()?8:7);out.writeShort(page.path().size());page.path().writeTo(out);}
+            else if(step instanceof SdkPreparationVote a){out.writeByte(a.independent()?12:11);out.write(digestBytes(a.original()));a.result().append(out);}
             else if(step instanceof ReserveArchive a){out.writeByte(10);out.write(digestBytes(a.checkpoint()));out.write(a.target().canonicalBytes(64L*1024*1024*1024));}
             else if(step instanceof ReserveSdkTarget original){out.writeByte(5);original.append(out);}
             else if(step instanceof ReserveNamePage pg){out.writeByte(1);out.writeShort(pg.path().size());pg.path().writeTo(out);}

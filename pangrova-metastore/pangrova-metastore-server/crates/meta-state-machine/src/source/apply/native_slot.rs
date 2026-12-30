@@ -14,6 +14,8 @@ use meta_protocol::{
 
 pub(super) struct Selection {
     pub(super) original_admission: [u8; 32],
+    // None is reserved for a late immutable ACK deposit, which never authorizes reads.
+    base: Option<meta_protocol::managed::format::IcebergHead>,
     archive: Option<Box<meta_protocol::managed::format::IcebergMembershipArchive>>,
     ordinary_owner: Option<meta_protocol::managed::iceberg::OrdinaryAppendOwner>,
     pub(super) journal: Box<ManagedFormatJournal>,
@@ -70,9 +72,10 @@ fn select_for(
             if r == journal.created.index && a.require_journal(&journal).is_ok() =>
         {
             let auth = if deposit.is_some() {
-                Some(SourceAuthorization { expires_at: None })
+                Some((SourceAuthorization { expires_at: None }, None))
             } else {
                 super::ordinary_native::authorize_existing(s, &a, &journal, route, now, p)?
+                    .map(|(auth, base)| (auth, Some(base)))
             };
             (
                 auth,
@@ -84,9 +87,10 @@ fn select_for(
             if r == journal.created.index && a.require_journal(&journal).is_ok() =>
         {
             let auth = if deposit.is_some() {
-                Some(SourceAuthorization { expires_at: None })
+                Some((SourceAuthorization { expires_at: None }, None))
             } else {
                 super::refresh::native_admit::authorize_existing(s, &a, &journal, route, now, p)?
+                    .map(|(auth, base)| (auth, Some(base)))
             };
             (
                 auth,
@@ -96,7 +100,7 @@ fn select_for(
         }
         _ => return Ok(None),
     };
-    let Some(authority) = authorized else {
+    let Some((authority, base)) = authorized else {
         return Ok(None);
     };
     let Some(policy) =
@@ -166,6 +170,7 @@ fn select_for(
         }
     }
     Ok(Some(Selection {
+        base,
         archive,
         ordinary_owner,
         original_admission,
@@ -235,6 +240,8 @@ fn is_archive(i: &ManagedFormatIntent) -> bool {
         Action::Control(c) => matches!(
             c.step,
             NativeControlStep::ReserveArchive { .. }
+                | NativeControlStep::ProposeIcebergSdk { .. }
+                | NativeControlStep::AttestIcebergSdk { .. }
                 | NativeControlStep::Start {
                     address: Archive { .. },
                     ..
@@ -289,7 +296,71 @@ impl Transition<'_> {
                 {
                     return Err(conflict());
                 }
-                if let NativeControlStep::ReserveArchive { checkpoint, target } = &c.step {
+                if let NativeControlStep::ProposeIcebergSdk {
+                    archive_slot,
+                    candidate,
+                } = &c.step
+                {
+                    let old = old.ok_or_else(conflict)?;
+                    if old.slot.commitment(&j.write).map_err(err)? != *archive_slot {
+                        return Err(conflict());
+                    }
+                    old.propose(
+                        j,
+                        sel.base.as_ref().ok_or(PlanError::Denied)?,
+                        candidate.clone(),
+                        &sel.actor,
+                        &sel.peer,
+                        at,
+                    )
+                    .map_err(|_| conflict())?
+                } else if let NativeControlStep::AttestIcebergSdk {
+                    writer_vote,
+                    reopened,
+                } = &c.step
+                {
+                    let old = old.ok_or_else(conflict)?;
+                    let after = old
+                        .attest(
+                            j,
+                            sel.base.as_ref().ok_or(PlanError::Denied)?,
+                            *writer_vote,
+                            reopened,
+                            &sel.peer,
+                            &sel.actor,
+                            at,
+                        )
+                        .map_err(|_| conflict())?;
+                    if s.exhausted {
+                        return Err(conflict());
+                    }
+                    self.native_reserve = Some((
+                        j.future_domain_reserve().map_err(err)?,
+                        after.future_domain_reserve().map_err(err)?,
+                    ));
+                    let journal_sha256 = after.commitment().map_err(err)?;
+                    let cell = SourceCell::ManagedFormatJournal(Box::new(after));
+                    return Ok(Mutation {
+                        changes: vec![Change::Put(
+                            cell.key(s.generation).map_err(err)?,
+                            cell.encode(at.index).map_err(err)?,
+                        )],
+                        entered_now: false,
+                        receipt: SourceAuthorityReceipt {
+                            operation_id: cmd.operation_id.clone(),
+                            intent_sha256: cmd.intent_sha256,
+                            absolute_deadline: cmd.absolute_deadline,
+                            applied_revision: at.index,
+                            outcome: SourceOutcome::ManagedFormat {
+                                format: i.write.format,
+                                action: i.action_tag(),
+                                journal_sha256,
+                                head_sha256: i.write.base_head_sha256,
+                                effect_state_sha256: None,
+                            },
+                        },
+                    });
+                } else if let NativeControlStep::ReserveArchive { checkpoint, target } = &c.step {
                     if old.is_some() {
                         return Err(conflict());
                     }
@@ -732,6 +803,7 @@ pub fn read_managed_native_slot(
         &sel.peer,
         next_id,
         sel.archive.as_deref(),
+        sel.base.as_ref(),sel.ordinary_owner.is_none(),
     ) else {
         return Ok(None);
     };

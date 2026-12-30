@@ -36,6 +36,7 @@ enum Selection {
     // Pure selected original row, no START/claim/token or membership for another write.
     Exact(ImmutableObjectTarget),
     Archive(Option<ImmutableObjectTarget>),
+    SdkPrepare,
 }
 impl ManagedNativeSlotQuery {
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
@@ -64,6 +65,11 @@ impl ManagedNativeSlotQuery {
                 } else {
                     b.push(0)
                 }
+            }
+            Selection::SdkPrepare
+                if !self.checkpoint && self.pages.is_empty() && self.cut.is_none() =>
+            {
+                b.push(if self.observer { 10 } else { 9 })
             }
             Selection::Archive(None) if !self.observer && !self.checkpoint => b.push(6),
             Selection::Archive(Some(t)) if !self.checkpoint => {
@@ -116,7 +122,7 @@ impl ManagedNativeSlotQuery {
         let write = ManagedFormatWrite::read(&mut r)?;
         let admission = hash(&mut r)?;
         let mode = r.u8()?;
-        let observer = mode == 8 || mode <= 3 && mode & 1 != 0;
+        let observer = mode == 10 || mode == 8 || mode <= 3 && mode & 1 != 0;
         let checkpoint = mode <= 3 && mode & 2 != 0;
         let selection = match mode {
             0..=3 => Selection::Slot(ImmutableObjectTarget::read_native_slot(
@@ -134,6 +140,7 @@ impl ManagedNativeSlotQuery {
                 },
             },
             6 => Selection::Archive(None),
+            9 | 10 => Selection::SdkPrepare,
             7 | 8 => Selection::Archive(Some(ImmutableObjectTarget::read_native_slot(
                 &mut r,
                 MAX_NATIVE_MEMBERSHIP_BYTES,
@@ -183,7 +190,7 @@ impl ManagedNativeSlotQuery {
         peer: &NativeSlotActor,
         next_id: Option<crate::managed::slots::NativeSlotId>,
     ) -> Result<Vec<u8>, CodecError> {
-        self.observe_archive(j, c, actor, peer, next_id, None)
+        self.observe_archive(j, c, actor, peer, next_id, None, None, false)
     }
     pub fn observe_archive(
         &self,
@@ -193,6 +200,8 @@ impl ManagedNativeSlotQuery {
         peer: &NativeSlotActor,
         next_id: Option<crate::managed::slots::NativeSlotId>,
         archive: Option<&IcebergMembershipArchive>,
+        base: Option<&IcebergHead>,
+        private:bool,
     ) -> Result<Vec<u8>, CodecError> {
         let packet = self.encode()?;
         if self.write != j.write {
@@ -227,6 +236,23 @@ impl ManagedNativeSlotQuery {
         };
         let result = (|| -> Result<(), CodecError> {
             let target = match &self.selection {
+                Selection::SdkPrepare => {
+                    let a = archive.ok_or(CodecError::Inconsistent)?;
+                    let base = base.ok_or(CodecError::Inconsistent)?;
+                    let (writer, observer) = if self.observer {
+                        (peer, actor)
+                    } else {
+                        (actor, peer)
+                    };
+                    return a.observe_sdk_selection(
+                        j,
+                        base,
+                        writer,
+                        observer,
+                        self.observer,private,
+                        &mut b,
+                    );
+                }
                 Selection::Archive(t) => {
                     return archive_probe(self.observer, t.as_ref(), j, archive, actor, &mut b)
                 }

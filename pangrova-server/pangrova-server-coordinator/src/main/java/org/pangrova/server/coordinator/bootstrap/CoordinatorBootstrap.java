@@ -529,7 +529,7 @@ public final class CoordinatorBootstrap {
 
     private void startQueryAndHttp(MetaStartup meta) {
         metaRuntime = openMetaRuntime(meta);
-        if(nativeSlotRole!=null)metaRuntime.installNativeSlots(nativeSlotRole,config.shuffleTlsConfig(),config.internalAuthSecret());
+        if(nativeSlotRole!=null)metaRuntime.installNativeSlots(nativeSlotRole,config.shuffleTlsConfig(),config.internalAuthSecret(),()->connectorHandleFactory);
         ha = new HighAvailabilityBootstrap(config, executionAuthority, metaRuntime, observability.metricsProvider());
         startCatalogs(meta);
         if (config.indexingEnabled() && config.role().isMaintenance()) {

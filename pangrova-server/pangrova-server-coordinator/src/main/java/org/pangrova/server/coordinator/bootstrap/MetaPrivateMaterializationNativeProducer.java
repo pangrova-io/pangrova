@@ -42,10 +42,9 @@ record MetaPrivateMaterializationNativeProducer(MetaManagedInsert.RefreshSelecte
 
     CommittedWrite commit(MetaWriteJournal.Selected selected,WriteCommitEntry entry) {
         try {
-            plan(admit(selected,entry),entry);
-            // Pending is durable original custody, not permission to call TableOperations or PUT.
-            // Only the common qualified SDK slot producer may continue this exact journal.
-            throw new IllegalStateException("Private native preparation has not produced a verified original provider receipt");
+            var planned=plan(admit(selected,entry),entry);
+            var retained=prepareOriginal(planned);
+            return publish(selected,entry,planned,retained);
         } catch (java.io.IOException failure) {
             throw new java.io.UncheckedIOException("Original private materialization native admission remains unconfirmed",failure);
         }
@@ -84,6 +83,20 @@ record MetaPrivateMaterializationNativeProducer(MetaManagedInsert.RefreshSelecte
                 catch(java.io.IOException failure){throw new java.io.UncheckedIOException(failure);}
             });
         }catch(java.io.UncheckedIOException failure){throw failure.getCause();}
+    }
+
+    /** Common native slot custodian, bound to this exact independently
+     * admitted private writer and its original empty SDK parent. */
+    IcebergCatalogPublication.Retained prepareOriginal(Planned planned)throws java.io.IOException{
+        var access=current.get();approval.requireCurrent();access.requireLive();
+        var write=planned.admitted().write();
+        var admission=ManagedFormatIntentCodec.privateMaterializationOperation(write,planned.admitted().pending());
+        Runnable live=()->{approval.requireCurrent();current.get().requireLive();access.workflow().requireLive();};
+        var slots=access.runtime().nativeOriginalSlots(write,admission,access.deadline(),access.workflow(),live);
+        var original=prepare(planned,slots.authority(planned.plan(),planned.parent()));
+        live.run();
+        slots.finish(original,planned.parent(),planned.original(),deployment.requireDrafts(),deployment.spoolLimit());
+        live.run();return original;
     }
 
     /** The only private catalog publisher; its preparation is re-read from actual durable Meta after

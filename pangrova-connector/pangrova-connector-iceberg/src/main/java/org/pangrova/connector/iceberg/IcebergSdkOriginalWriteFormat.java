@@ -31,6 +31,11 @@ import java.util.UUID;
 /** Actual SDK implementation of the independent private issued APPEND/OVERWRITE role. */
 @Internal
 public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWriteFormat {
+    @Override public IcebergCatalogPublication.Evidence reopenOriginalSdk(org.pangrova.protocol.catalog.IcebergSdkReopen.Input source,
+            org.pangrova.protocol.catalog.IcebergSdkReopen.Reader reader,Runnable current)throws java.io.IOException{
+        return IcebergIndependentSdkReopen.verify(source,reader,current);
+    }
+
     @Override public long requiredWorkerHeapBytes() {
         return IcebergIssuedWorkerResources.requiredHeapBytes();
     }

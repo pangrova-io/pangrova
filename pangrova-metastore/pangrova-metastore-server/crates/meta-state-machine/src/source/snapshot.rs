@@ -1160,7 +1160,20 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             SourceRelativeValue::Source(SourceCell::ManagedFormatJournal(j)) => {
                 let w = &j.write;
                 self.managed_identity(&w.identity, w.format)?;
-                let head = self.managed_head(&w.identity, w.format)?;
+                // A private Prepared output is not a directory publication.
+                // Its base is the verified original frozen SDK creation object,
+                // retained by the exact same typed private REDO/owner admission.
+                // No ordinary write or missing NativeHead can use this branch.
+                let key=source::materialization_native_admission_key(self.generation,&w.owner.execution_id).map_err(err)?;
+                let private=self.optional_record(key)?;
+                let head=match (private,&j.phase){
+                    (Some(row),ManagedFormatJournalPhase::Prepared(_))=>{
+                        let SourceRelativeValue::Source(SourceCell::PrivateNativeAdmission(a))=row.value else{
+                            return Err(err("foreign private native authority"))};
+                        self.check_private_native(&a,j,row.revision)?
+                    }
+                    _=> self.managed_head(&w.identity,w.format)?,
+                };
                 if j.current_applied().index != record.revision
                     || w.base_head_revision > head.revision()
                 {
@@ -2600,6 +2613,10 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 }
                 custody.require_journal(&journal).map_err(err)?;
                 self.native_slot_actor_history(&custody.write, &custody.slot)?;
+                if let Some(v)=&custody.proposal{
+                    let exact=custody.slot.require_verified(&custody.write).map_err(err)?;
+                    self.native_historical_actor(&exact.ack.admission.start.actor,v.at)?;
+                }
             }
             SourceRelativeValue::Source(SourceCell::NativeFreshOrigin(row)) => {
                 let SourceCell::NativeOriginInspection(origin) = self.source(meta_protocol::source::publication::native_origin_inspection_key(self.generation).map_err(err)?)? else {

@@ -217,6 +217,16 @@ impl NativeWindowWitness {
                     _ => return Err(CodecError::Inconsistent),
                 }
             }
+            ManagedFormatJournalPhase::Prepared(p)
+            | ManagedFormatJournalPhase::Accepted { preparation: p, .. } => {
+                if self.active.is_some() || self.name.is_some() {
+                    return Err(CodecError::Inconsistent);
+                }
+                self.latest
+                    .as_ref()
+                    .ok_or(CodecError::Inconsistent)?
+                    .require(w, &p.verified_slots)?;
+            }
             _ => return Err(CodecError::Kind),
         }
         Ok(())
