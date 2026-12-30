@@ -49,6 +49,22 @@ record MetaFreshNativeObserver(
             Instant deadline,
             MetaCallDeadline flow)
             throws IOException {
+        return observe(reservation, reservedAt, previousPhysical, deadline, flow, false);
+    }
+
+    /**
+     * A physical-only invocation reports its own committed revision before a later, separately
+     * requested semantic witness can depend on it.
+     */
+    SourcePublicationAuthorityClient.Mutation observe(
+            ManagedFormatIntentCodec.PolicyInstall reservation,
+            long reservedAt,
+            OptionalLong previousPhysical,
+            Instant deadline,
+            MetaCallDeadline flow,
+            boolean physicalOnly)
+            throws IOException {
+        if (physicalOnly && previousPhysical.isPresent()) throw denied();
         var plan =
                 client.readNativeOrigin(reservation, reservedAt, previousPhysical, deadline, flow);
         var exact = plan.exactObjects();
@@ -142,7 +158,8 @@ record MetaFreshNativeObserver(
                                 physical,
                                 ManagedFormatIntentCodec.inspectionOperation(physical),
                                 deadline);
-                var result = client.mutate(call, flow);
+                var result = mutateOriginal(client, call, deadline, flow);
+                if (physicalOnly) return result;
                 if (!(result instanceof SourcePublicationAuthorityClient.Known known))
                     return result;
                 at = known.receipt().getAppliedRevision();
@@ -162,15 +179,30 @@ record MetaFreshNativeObserver(
                             reservation.exclusiveNamespaceSha256(),
                             new ManagedFormatIntentCodec.WitnessFreshAllocation(
                                     digest, at, sources.canonical()));
-            return client.mutate(
+            return mutateOriginal(
+                    client,
                     client.originalNativePolicy(
                             semantic,
                             ManagedFormatIntentCodec.inspectionOperation(semantic),
                             deadline),
+                    deadline,
                     flow);
         } catch (UncheckedIOException ex) {
             throw ex.getCause();
         }
+    }
+
+    static SourcePublicationAuthorityClient.Mutation mutateOriginal(
+            SourcePublicationAuthorityClient client,
+            SourcePublicationAuthorityClient.OriginalCall call,
+            Instant end,
+            MetaCallDeadline flow) {
+        var result = client.mutate(call, flow);
+        if (result instanceof SourcePublicationAuthorityClient.Known) return result;
+        // A lost reply is never a fresh grant. Resolve the identical immutable
+        // operation once, under this original deadline, without a second mutation.
+        var resolved = client.resolve(call, end, flow);
+        return resolved instanceof SourcePublicationAuthorityClient.Known known ? known : result;
     }
 
     private Store select(String root, String scope) {
@@ -182,6 +214,6 @@ record MetaFreshNativeObserver(
     private static SecurityException denied() {
         return new SecurityException(
                 "Fresh native proof must match original roles, physical routes and provider"
-                    + " witnesses");
+                        + " witnesses");
     }
 }

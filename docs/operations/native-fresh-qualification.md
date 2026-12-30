@@ -1,0 +1,60 @@
+# Qualifying a fresh managed-native S3 allocation
+
+This command is for a **new, independently provisioned** allocation. It does not
+sign a release, enroll a process, initialize a bucket, change IAM, repair an
+existing allocation, or grant a SQL write. It does not qualify MinIO, OSS, or a
+previously used data namespace.
+
+Use the packaged coordinator classpath and its own release artifact. Invoke one
+stage at a time, explicitly, using the configuration for the indicated actor:
+
+```sh
+java -cp "$COORDINATOR_CLASSPATH" org.pangrova.server.coordinator.bootstrap.NativeFreshQualificationMain \
+  --config "$ABSOLUTE_ROLE_YAML" --native-fresh-request "$ABSOLUTE_REQUEST_JSON"
+```
+
+| Stage | Acting process | Required previous result |
+|---|---|---|
+| `RESERVE` | Already enrolled administrator | Original dual-signed policy and origin artifacts |
+| `WITNESS_PHYSICAL` | Separately enrolled observer | `reservedAt` from this original reservation |
+| `WITNESS_ALLOCATION` | Same original observer | Same `reservedAt` plus `physicalAt` returned by the previous stage |
+| `INSTALL` | Original administrator | The exact fresh allocation must already have both committed witnesses |
+
+The output `<STEP> revision=<n>` refers only to this stage. Keep all four outputs
+with the source, exact pre-provisioned object versions, and role deployment
+evidence. Never interpret a missing/uncertain result, a newer key version, or an
+observation on a different allocation as success. Preserve the original request
+and deadline for resolution; do not create a new reservation to retry an unknown
+outcome. Installing the policy still does not publish any table or make an SDK
+write test pass.
+
+## Request and role inputs
+
+The input is a strict JSON object (maximum 16 KiB, no extra/repeated fields):
+
+| Field | Value |
+|---|---|
+| `version`, `step`, `deadline` | `1`, a stage from the table, and an absolute UTC instant at microsecond precision |
+| `localCertificateSha256` | Current mTLS leaf on this process (distinct from the administrator for observer stages) |
+| `administratorCertificateSha256`, `administratorEnrollmentRevision` | Exact original enrollment, not the observer's identity |
+| `policySha256`, `exclusiveNamespaceSha256` | Digests of the originally qualified policy and exclusive allocation |
+| `policy`, `origin` | Each contains **all** of `file`, `scope`, `key`, `version`, `length`, `sha256`: the absolute local non-symlink original signed file, its real storage scope, object key, immutable S3 version, byte length, and SHA-256. Signed wire limits are 8 KiB and 64 KiB respectively. |
+| `reservedAt`, `physicalAt` | Original committed cuts as above; use `0` for a cut not consumed by this stage. Install rechecks both authoritative witnesses server-side. |
+| `bytes`, `dataAliases` | Administrator: `0`, `[]`. Observer: maximum total bytes for the signed evidence objects (1–134217728) and the 1–8 distinct pre-provisioned data-route aliases. |
+
+For each **observer** invocation, provide the existing independent release
+arguments for both roles: `--iceberg-write-trust-key`, `--iceberg-write-release`,
+`--iceberg-write-drafts`, and the corresponding `--paimon-write-*` arguments,
+each followed by its actual absolute path. The coordinator running artifact and
+the deployed worker recorded in its release evidence must match. This command
+does not create trust anchors or attest to a worker on the operator's behalf.
+
+Use the ordinary private Meta mTLS settings in each role's YAML. On the
+observer only, configure its own `meta.native-proof-reader.storage.*` for the
+proof root and one `meta.native-fresh-observer.data.<alias>.storage.*` for each
+signed data root. Use the normal explicit S3 private route settings, including
+the canonical scope name, root URI, HTTPS endpoint, region, expected bucket
+owner, path style, exact encryption settings, and the observer's own credentials.
+**Do not copy the producer's credential into an observer route.** The observer
+checks the actual AWS controls and immutable versions before attesting; arbitrary
+prefixes or an S3-compatible server are not substitutes.

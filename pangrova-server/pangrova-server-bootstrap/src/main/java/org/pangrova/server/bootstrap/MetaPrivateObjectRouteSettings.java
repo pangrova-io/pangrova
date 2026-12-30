@@ -41,6 +41,15 @@ public final class MetaPrivateObjectRouteSettings {
         return read(config, "meta.backup-provider.captured." + alias + ".storage.");
     }
 
+    /** One explicitly provisioned S3 data root for the independent fresh-origin observer.
+     * Never use a writer, backup or query-journal credential as fallback. */
+    public static ObjectLocation readNativeFreshObserverData(PangrovaConfiguration config, String alias) {
+        if (alias == null || !alias.matches("[a-z0-9][a-z0-9-]{0,31}")) {
+            throw new IllegalArgumentException("Invalid independent native observer alias");
+        }
+        return read(config, "meta.native-fresh-observer.data." + alias + ".storage.");
+    }
+
     private static ObjectLocation read(PangrovaConfiguration config, String prefix) {
         StorageType type = StorageType.valueOf(required(config, prefix + "provider"));
         if (type != StorageType.S3 && type != StorageType.OSS) {

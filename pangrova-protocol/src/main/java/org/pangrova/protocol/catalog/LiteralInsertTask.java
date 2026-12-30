@@ -29,7 +29,10 @@ final class LiteralInsertTask {
         var expected = envelope(task, provider,paimonPartitions);
         var handle = task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getOutputHandle();
         var plan = task.getSubstraitPlan();
-        if (!task.equals(expected) || InsertLiteralRows.decode(plan, handle.getWriteColumnNamesList()).isEmpty()) {
+        var columns = handle.getWriteColumnNamesList();
+        if (!task.equals(expected) || InsertLiteralRows.decode(plan, columns).isEmpty()
+                && !(paimonPartitions && task.getAttempt().getPartitionId() == 0
+                        && PaimonEmptyLiteralPlan.matches(plan, columns))) {
             throw denied();
         }
         return purpose.concat(expected.getSubstraitPlanChecksum().getDigest())

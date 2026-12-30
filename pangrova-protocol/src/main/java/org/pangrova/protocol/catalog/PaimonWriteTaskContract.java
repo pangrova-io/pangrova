@@ -98,7 +98,11 @@ public final class PaimonWriteTaskContract {
         var deployment = write.getOutputBinding().getConnector().getCatalog();
         ByteString cohortAllocation = null;
         if (bytes.hasRemaining() && bytes.get(bytes.position()) == (byte)0xff) {
-            if (bytes.remaining() < PaimonInsertRoster.EXTENT) throw denied();
+            if (bytes.remaining() < PaimonInsertRoster.EXTENT
+                    || PaimonEmptyLiteralPlan.matches(task.getSubstraitPlan(),
+                            write.getOutputBinding().getConnector().getOutputHandle().getWriteColumnNamesList())) {
+                throw denied();
+            }
             for (byte b : PaimonInsertRoster.TAG.toByteArray()) if (bytes.get() != b) throw denied();
             int count = Byte.toUnsignedInt(bytes.get()), ordinal = Byte.toUnsignedInt(bytes.get());
             if (count < 2 || count > PaimonAppendWinner.MAX_ELECTED || ordinal >= count
