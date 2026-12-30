@@ -335,6 +335,19 @@ class StageExactJoinedTaskIntegrationTest {
                 var recoveredIntent = recoveredStore.requireFrozenExactIntent(attempt.manifest().importId(),
                         attempt.manifest().sha256(), USER, recovered);
                 assertThat(recoveredIntent).isEqualTo(intent);
+                var manifest = attempt.manifest();
+                var roster = recoveredStore.requireFrozenExactRoster(manifest.importId(), manifest.sha256(),
+                        USER, recovered);
+                assertThat(roster).extracting(file -> file.sourceSha256())
+                        .containsExactlyElementsOf(manifest.sources().stream().map(s -> s.sha256()).toList());
+                var member = recoveredStore.requireFrozenExactFile(manifest.importId(), manifest.sha256(),
+                        attempt.request().sourceSha256(), USER, recovered);
+                assertThat(roster).contains(member);
+                assertThat(member.locator()).isEqualTo(decoded);
+                assertThat(member.revision()).isEqualTo(selected);
+                assertThat(member.rowManifestSha256()).isEqualTo(intent.write().rowManifestSha256());
+                assertThatThrownBy(() -> recoveredStore.requireFrozenExactRoster(manifest.importId(),
+                        manifest.sha256(), USER, attempt.owner())).isInstanceOf(RuntimeException.class);
                 var recoveredCopies = recoveredStore.requireJoinedExactFiles(attempt.manifest().importId(),
                         attempt.manifest().sha256(), USER, recovered);
                 var recoveredPlan = StageImportRows.replayExactPlan(attempt.manifest(), recoveredCopies,

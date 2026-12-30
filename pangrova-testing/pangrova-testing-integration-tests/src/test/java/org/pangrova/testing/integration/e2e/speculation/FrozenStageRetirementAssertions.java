@@ -12,9 +12,6 @@ import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
-import org.pangrova.security.api.enums.Privilege;
-import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.testing.integration.control.file.FrozenStagePublicationAssertions;
 import software.amazon.awssdk.core.sync.RequestBody;
 
@@ -80,15 +77,13 @@ final class FrozenStageRetirementAssertions {
                 var other = peer.unwrap(PangrovaConnection.class).stageImports();
                 denied(() -> other.retireDisplaced(published.importId(), published.manifestSha256(), source));
             }
-            var grants = new JdbcGrantStore(db);
+            String privilege = "READ_STORAGE_PROFILE ON STORAGE PROFILE " + IndependentStageStorage.PROFILE;
             String role = "spec_process_operator";
-            assertThat(grants.revokeGrants(role, Privilege.READ_STORAGE_PROFILE, IndependentStageStorage.PROFILE,
-                    null, null)).isOne();
+            processes.stagePrivilege("REVOKE " + privilege + " FROM ROLE " + role);
             try {
                 denied(() -> imports.retireDisplaced(published.importId(), published.manifestSha256(), source));
             } finally {
-                grants.addGrant(PrivilegeGrant.of(role, Privilege.READ_STORAGE_PROFILE, "STORAGE_PROFILE",
-                        IndependentStageStorage.PROFILE, null, null, null));
+                processes.stagePrivilege("GRANT " + privilege + " TO ROLE " + role);
             }
             assertThat(storage.objects().getObjectAsBytes(builder -> builder.bucket(storage.managedBucket())
                     .key(candidate.key()).versionId(candidate.version())).asByteArray()).containsExactly(bytes);

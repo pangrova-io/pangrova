@@ -67,17 +67,6 @@ public interface StageImportStore extends ExactStagePreparation {
     Optional<SnapshotPublication> observeCommittedFrozenWrite(UUID id, String manifestSha256,
             UserIdentity identity, ExecutionAnchor anchor);
 
-    /**
-     * Private selected FILE evidence from the frozen rows under the current Stage owner.
-     * It confers neither Worker admission nor a storage credential or child write permit.
-     */
-    FrozenStageFile requireFrozenExactFile(UUID id, String manifestSha256, String sourceSha256,
-            UserIdentity identity, ExecutionAnchor anchor);
-
-    /** Returns the complete, manifest-ordered FILE selection; not a Worker admission. */
-    List<FrozenStageFile> requireFrozenExactRoster(UUID id, String manifestSha256,
-            UserIdentity identity, ExecutionAnchor anchor);
-
     /** Reconciles the current frozen roster with its distinct originally scheduled read. */
     List<FrozenStageFile> requireIssuedFrozenExactRoster(UUID id, String manifestSha256,
             StageImportAccess.FrozenReadIssue issue, UserIdentity identity, ExecutionAnchor anchor);

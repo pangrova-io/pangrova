@@ -28,7 +28,7 @@ public final class FrozenStagePublicationAssertions {
             String contentSha256, long bytes, String locatorSha256) {}
 
     public record Published(String childId, String fingerprint, long version, String manifestSha256,
-            StageImportStore.FrozenNativeClaim nativeClaim, List<RetainedSource> sources) {}
+            String sourceManifestSha256, StageImportStore.FrozenNativeClaim nativeClaim, List<RetainedSource> sources) {}
 
     /** The real embedded Coordinator authenticates the original request; assertions cannot submit SQL themselves. */
     static void submitAndAwait(EmbeddedCoordinator coordinator, TrustedExactStageRelease role,
@@ -155,6 +155,6 @@ public final class FrozenStagePublicationAssertions {
         }
         roots.sort(java.util.Comparator.comparing(RetainedSource::sourceSha256));
         return new Published(child, row.committed().commitFingerprint(), row.committed().snapshotVersion(),
-                row.committed().snapshotManifestSha256(), claim, List.copyOf(roots));
+                row.committed().snapshotManifestSha256(), original.sha256(), claim, List.copyOf(roots));
     }
 }

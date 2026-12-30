@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
+import org.pangrova.file.api.importing.FrozenStageFile;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
@@ -66,6 +67,17 @@ public interface ExactStagePreparation extends StageImportPublication {
     /** Freezes a private exact row intent in the original child authority; never admits the child. */
     FrozenExactIntent freezeExactIntent(UUID id, String manifestSha256, FrozenExactIntent intent,
             UserIdentity identity, ExecutionAnchor anchor);
+    /**
+     * Private selected FILE evidence from the frozen rows under the current Stage owner.
+     * It confers neither Worker admission nor a storage credential or child write permit.
+     */
+    FrozenStageFile requireFrozenExactFile(UUID id, String manifestSha256, String sourceSha256,
+            UserIdentity identity, ExecutionAnchor anchor);
+
+    /** Returns the complete, manifest-ordered FILE selection; not a Worker admission. */
+    List<FrozenStageFile> requireFrozenExactRoster(UUID id, String manifestSha256,
+            UserIdentity identity, ExecutionAnchor anchor);
+
     /** Observe only an actual frozen exact intent; absent immutable binding is not completed work. */
     Optional<FrozenExactIntent> observeFrozenExactIntent(StageImportManifest manifest,
             UserIdentity identity, ExecutionAnchor anchor);

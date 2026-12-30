@@ -3,10 +3,12 @@ package org.pangrova.server.coordinator.bootstrap;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.file.api.importing.FrozenStageFile;
 import org.pangrova.file.api.importing.StageImportAccess.Request;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportManifest.JoinedExactCopy;
 import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.filesystem.api.blob.ManagedFileRevision;
@@ -169,18 +171,24 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
         return copies;
     }
 
-    private void validate(MetaStageImportIntents.Request row, FrozenExactIntent frozen, ExecutionAnchor anchor) {
+    private void validate(MetaStageImportIntents.Request row, FrozenExactIntent frozen, List<JoinedExactCopy> copies) {
         var manifest = row.job().manifest().orElseThrow();
         var d = row.job().submission().destination();
         var t = d.target();
-        var plan = StageImportRows.replayExactPlan(manifest, joined(row, anchor), frozen.rows(), keys, t);
+        var plan = StageImportRows.replayExactPlan(manifest, copies, frozen.rows(), keys, t);
         var expected = new StageWriteIntent(plan.childExecutionId(), d.tableId(), t.catalog(), t.schema(), t.table(),
                 t.fileColumn(), d.physicalTableId(), d.catalogIncarnation(), d.catalogRevision(),
                 frozen.write().baseVersion(), plan.rowManifestSha256(), plan.sqlSha256(), plan.expectedRows());
         if (!expected.equals(frozen.write())) throw changed();
     }
 
+    private record Replayed(FrozenExactIntent intent, List<JoinedExactCopy> copies) {}
+
     private Optional<FrozenExactIntent> retained(MetaStageImportIntents.Request row, ExecutionAnchor anchor) {
+        return replay(row, anchor).map(Replayed::intent);
+    }
+
+    private Optional<Replayed> replay(MetaStageImportIntents.Request row, ExecutionAnchor anchor) {
         var body = row.stored().publication().frozen();
         var binding = MetaStageChildCommits.binding(row);
         if (body.isEmpty() && binding.isEmpty()) return Optional.empty();
@@ -197,8 +205,9 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
             }
             if (in.read() != -1) throw changed();
             var frozen = new FrozenExactIntent(b, new StageImportRows.FrozenExactRows(generation, locators));
-            validate(row, frozen, anchor);
-            return Optional.of(frozen);
+            var copies = joined(row, anchor);
+            validate(row, frozen, copies);
+            return Optional.of(new Replayed(frozen, copies));
         } catch (IOException malformed) {
             throw new IllegalStateException("Invalid frozen Stage reference", malformed);
         }
@@ -217,7 +226,7 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
         var previous = retained(row, anchor);
         if (previous.isPresent()) return previous.filter(intent::equals).orElseThrow(MetaStageReservation::changed);
         if (!keys.activeGeneration().equals(intent.rows().keyGeneration())) throw changed();
-        validate(row, intent, anchor);
+        validate(row, intent, joined(row, anchor));
         var body = ByteString.newOutput();
         var binding = intent.write();
         try (var out = new DataOutputStream(body)) {
@@ -234,6 +243,40 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
         }
         requests.publication(row, anchor, Phase.FREEZE, body.toByteString());
         return intent;
+    }
+
+    // Project only the originally verified locators. A new active key or later version is not the frozen file.
+    private static FrozenStageFile file(StageImportManifest manifest, Replayed original, int ordinal) {
+        var frozen = original.intent();
+        var locator = frozen.rows().locators().get(ordinal);
+        var copy = original.copies().get(ordinal);
+        var receipt = copy.receipt();
+        var source = manifest.sources().get(ordinal).sha256();
+        if (!source.equals(receipt.sourceSha256()) || !source.equals(locator.sourceSha256())) throw changed();
+        var reference = ExactManagedFileReference.parse(locator.uri(), receipt.mimeType(),
+                receipt.object().size(), receipt.object().checksum());
+        return new FrozenStageFile(manifest.importId(), manifest.sha256(), frozen.write().childExecutionId(),
+                frozen.write().rowManifestSha256(), source, reference, copy.revision());
+    }
+
+    @Override
+    public List<FrozenStageFile> requireFrozenExactRoster(UUID id, String hash, UserIdentity actor,
+            ExecutionAnchor anchor) {
+        var row = owned(id, hash, actor, anchor);
+        var manifest = row.job().manifest().orElseThrow();
+        var original = replay(row, anchor).orElseThrow(MetaStageReservation::changed);
+        var roster = new ArrayList<FrozenStageFile>(manifest.sources().size());
+        for (int i = 0; i < manifest.sources().size(); i++) roster.add(file(manifest, original, i));
+        return List.copyOf(roster);
+    }
+
+    @Override
+    public FrozenStageFile requireFrozenExactFile(UUID id, String hash, String source, UserIdentity actor,
+            ExecutionAnchor anchor) {
+        var row = owned(id, hash, actor, anchor);
+        var manifest = row.job().manifest().orElseThrow();
+        int ordinal = manifest.sources().indexOf(manifest.requireSource(source));
+        return file(manifest, replay(row, anchor).orElseThrow(MetaStageReservation::changed), ordinal);
     }
 
     @Override

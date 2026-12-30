@@ -13,9 +13,6 @@ import org.pangrova.file.api.FileCapabilityKeys;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.BlobStorageFactory;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
-import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
-import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
-import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
 import org.pangrova.security.api.secret.SecretReference;
 import org.pangrova.server.coordinator.bootstrap.TrustedExactStageRelease;
 import org.pangrova.testing.integration.control.file.FrozenStagePublicationAssertions;
@@ -114,24 +111,19 @@ final class IndependentFrozenStageNativePublication {
             assertThat(processes.coordinatorPid()).isNotEqualTo(crashedCoordinator);
             awaitSubmission(processes, root);
         }
-        var jobs = new JdbcStageImportJobStore(db,
-                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
-        Awaitility.await("original private Native FILE publication").atMost(TIMEOUT).until(() ->
-                jobs.find(request.importId(), ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER)
-                        .flatMap(StageImportJobStore.Job::terminal).isPresent());
-        var job = jobs.find(request.importId(), ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
-        assertThat(job.orElseThrow().terminal()).contains(StageImportTerminal.PUBLISHED);
-        // The client exposes the admitted source manifest. The Native child publishes a
-        // separate output manifest, verified against the SDK snapshot and PG below.
-        var admitted = job.orElseThrow().manifest().orElseThrow();
-        var source = admitted.sources().get(0);
-        assertThat(source.immutableVersion()).isEqualTo(uploaded.versionId());
+        // Keep the source observation independent of the publication reader: a mutable HEAD must not
+        // stand in for the uploaded immutable version, even when it has the same logical path.
+        var originalHead = storage.objects().headObject(builder -> builder.bucket(storage.sourceBucket())
+                .key("input/" + key).versionId(uploaded.versionId()));
+        assertThat(originalHead.versionId()).isEqualTo(uploaded.versionId());
+        var source = new org.pangrova.file.api.importing.StageImportManifest.Source(key, originalHead.versionId(),
+                originalHead.eTag(), originalHead.contentLength());
         StageImportStatus observed;
         try (var connection = processes.openJdbc()) {
             var imports = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).stageImports();
-            observed = imports.status(request.importId());
+            observed = imports.await(request.importId(), TIMEOUT);
             assertThat(observed.state()).isEqualTo(StageImportState.PUBLISHED);
-            assertThat(observed.manifestSha256()).isEqualTo(admitted.sha256());
+            assertThat(imports.statusFor(request)).isEqualTo(observed);
             assertThat(imports.submitImport(request)).isEqualTo(observed);
             assertThat(imports.sources(request.importId(), 1)).singleElement().satisfies(row -> {
                 assertThat(row.relativePath()).isEqualTo(key);
@@ -142,6 +134,7 @@ final class IndependentFrozenStageNativePublication {
         }
         var first = FrozenStagePublicationAssertions.observePublished(db, request.importId(),
                 ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
+        assertThat(first.sourceManifestSha256()).isEqualTo(observed.manifestSha256());
         assertThat(first.version()).isEqualTo(beforeTerminal.version());
         assertThat(first.manifestSha256()).isEqualTo(beforeTerminal.manifestSha256());
         assertThat(first.fingerprint()).isEqualTo(beforeTerminal.fingerprint());
@@ -198,7 +191,7 @@ final class IndependentFrozenStageNativePublication {
                 assertThat(row.sizeBytes()).isEqualTo((long) input.length);
             });
         }
-        processes.verifyInstalledStagePublication(request.importId(), admitted.sha256(), key,
+        processes.verifyInstalledStagePublication(request.importId(), first.sourceManifestSha256(), key,
                 source.sha256(), Sha256Digests.sha256Hex(input), input.length);
         assertThat(FrozenStagePublicationAssertions.observePublished(db, request.importId(),
                 ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER)).isEqualTo(first);
@@ -461,8 +454,7 @@ final class IndependentFrozenStageNativePublication {
     private static void rejectUnauthorizedCopies(IndependentLocalProcesses processes, String sql,
             UUID publication, String fingerprint) throws Exception {
         var db = processes.metadataDataSource();
-        var tables = new JdbcTableControlStore(db);
-        var table = tables.find(CATALOG, "default", TABLE).orElseThrow().tableId();
+        var table = processes.lance(CATALOG, "default", TABLE).table();
         var filters = new org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore(db);
         var masks = new org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore(db);
         long held = filePins(db, fingerprint);
