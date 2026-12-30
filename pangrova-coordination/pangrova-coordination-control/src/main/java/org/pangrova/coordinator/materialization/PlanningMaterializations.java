@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.materialization.api.domain.TenantId;
+import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.persistence.materialization.api.publication.MaterializationCatalog;
 import org.pangrova.persistence.materialization.api.publication.MaterializationPublicationSnapshot;
 
@@ -25,6 +26,9 @@ public final class PlanningMaterializations {
         this.catalog = Objects.requireNonNull(catalog, "catalog");
         this.tenant = new TenantId(tenant);
         this.admissionRevision = Objects.requireNonNull(admissionRevision, "admissionRevision");
+        if (admissionRevision.isPresent() && admissionRevision.getAsLong() < 0) {
+            throw new IllegalArgumentException("Invalid publication admission revision");
+        }
     }
 
     /** Binds the directory to the authenticated tenant and its query admission revision. */
@@ -38,7 +42,12 @@ public final class PlanningMaterializations {
     public MaterializationPublicationSnapshot snapshot() {
         if (started.compareAndSet(false, true)) {
             try {
-                snapshot.complete(catalog.snapshot(tenant, admissionRevision));
+                var observed = catalog.snapshot(tenant, admissionRevision);
+                if (!tenant.equals(observed.tenant())
+                        || admissionRevision.isPresent() && observed.revision() < admissionRevision.getAsLong()) {
+                    throw MaterializationException.fenceRejected("Publication directory differs from the admitted tenant");
+                }
+                snapshot.complete(observed);
             } catch (RuntimeException | Error failure) {
                 snapshot.completeExceptionally(failure);
                 throw failure;

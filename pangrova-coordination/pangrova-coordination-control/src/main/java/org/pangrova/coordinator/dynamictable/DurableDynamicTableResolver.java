@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.dynamictable;
 
 import org.pangrova.materialization.api.domain.QualifiedName;
+import org.pangrova.coordinator.materialization.MaterializationReadPins;
 import org.pangrova.coordinator.materialization.PlanningMaterializations;
 import org.pangrova.planner.mv.DynamicTableRewriter;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -17,11 +18,9 @@ public final class DurableDynamicTableResolver implements DynamicTableRewriter.P
 
     private static final Pattern NAME_PART = Pattern.compile("[A-Za-z_][A-Za-z_0-9]*");
 
-    private final PlanningMaterializations publications;
     private final String defaultCatalog;
     private final String defaultSchema;
-    private final java.util.function.Consumer<
-            org.pangrova.materialization.api.port.PublishedMaterialization> readerPins;
+    private final java.util.function.Function<QualifiedTableName, Optional<QualifiedTableName>> pinnedSelection;
 
     /**
      * Creates a resolver that leases every published generation it exposes to planning.
@@ -38,10 +37,23 @@ public final class DurableDynamicTableResolver implements DynamicTableRewriter.P
             String defaultCatalog, String defaultSchema,
             java.util.function.Consumer<org.pangrova.materialization.api.port.PublishedMaterialization>
                     readerPins) {
-        this.publications = Objects.requireNonNull(publications, "publications");
+        Objects.requireNonNull(publications, "publications");
+        Objects.requireNonNull(readerPins, "readerPins");
         this.defaultCatalog = defaultCatalog;
         this.defaultSchema = defaultSchema;
-        this.readerPins = Objects.requireNonNull(readerPins, "readerPins");
+        this.pinnedSelection = logical -> publications.snapshot().find(QualifiedName.parse(logical.toString()))
+                .map(published -> {
+                    var physical = parsePublishedTable(published.physicalTable().qualifiedName());
+                    readerPins.accept(published);
+                    return physical;
+                });
+    }
+
+    /** Production Meta path. No plain catalog snapshot may stand in for a confirmed query-owner pin. */
+    public DurableDynamicTableResolver(MaterializationReadPins pins, String defaultCatalog, String defaultSchema) {
+        this.defaultCatalog = defaultCatalog;
+        this.defaultSchema = defaultSchema;
+        this.pinnedSelection = Objects.requireNonNull(pins, "pins")::resolve;
     }
 
     @Override
@@ -50,12 +62,8 @@ public final class DurableDynamicTableResolver implements DynamicTableRewriter.P
         if (logical == null) {
             return Optional.empty();
         }
-        return publications.snapshot().find(QualifiedName.parse(logical.toString()))
-                .map(published -> {
-                    readerPins.accept(published);
-                    return new DynamicTableRewriter.PublishedTarget(logical,
-                            parsePublishedTable(published.physicalTable().qualifiedName()));
-                });
+        return pinnedSelection.apply(logical).map(physical -> new DynamicTableRewriter.PublishedTarget(logical,
+                physical));
     }
 
     @Override
