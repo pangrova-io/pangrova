@@ -607,6 +607,26 @@ final class FileRegistryAuthorityClientTlsTest {
         }
     }
 
+    @Test
+    void lostStageExpirationAckUsesOriginalReceiptNotTheExpirationWireTag() throws Exception {
+        try (var f = new Fixture()) {
+            var deadline = Instant.now().plusSeconds(30);
+            f.service.transportFailure = Status.UNAVAILABLE;
+            var stages = f.client.fileRegistryAuthority(ROUTE).stageImports();
+            assertEquals(new Applied<>(2L, true), stages.expire(ACTOR, SPACE_ID, deadline, workflow(deadline)));
+            var request = f.service.lastMutation;
+            var body = request.getStageImport().getCanonicalOriginalBody().asReadOnlyByteBuffer();
+            body.position(body.limit() - Long.BYTES - Short.BYTES - 16);
+            assertEquals(-1L, body.getLong());
+            assertEquals(0, body.getShort());
+            assertEquals(SPACE_ID, new UUID(body.getLong(), body.getLong()));
+            assertFalse(body.hasRemaining());
+            assertEquals(1, f.service.mutations.get());
+            assertEquals(1, f.service.resolutions.get());
+            assertEquals(request.getOperationId(), f.service.lastResolve.getOperationId());
+        }
+    }
+
     private enum Resolution { RECEIPT, MISSING, UNAVAILABLE, FOREIGN }
 
     private static final class FixtureService extends SourceAuthorityServiceGrpc.SourceAuthorityServiceImplBase {
@@ -649,6 +669,11 @@ final class FileRegistryAuthorityClientTlsTest {
                 receipt.setFileSpace(fileOutcome);
             } else if (request.hasStorageProfile() && profileOutcome != null) {
                 receipt.setStorageProfile(profileOutcome);
+            } else if (request.hasStageImport()) {
+                var digest = Sha256Digests.sha256();
+                digest.update("PANGROVA-STAGE-IMPORT-V17\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                digest.update(request.getStageImport().getCanonicalOriginalBody().asReadOnlyByteBuffer());
+                receipt.setStageImportSha256(ByteString.copyFrom(digest.digest()));
             } else if (request.hasFileSpace()) {
                 var space = fileSpace();
                 var outcome = SourceFileSpaceOutcome.newBuilder();

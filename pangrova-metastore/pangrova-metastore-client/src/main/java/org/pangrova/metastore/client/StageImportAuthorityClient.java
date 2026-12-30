@@ -318,8 +318,15 @@ public final class StageImportAuthorityClient {
 
     public MutationOutcome<Long> expire(SourceCoordinatorActor actor, UUID id, Instant deadline,
             MetaCallDeadline workflow) {
-        var bytes = ByteBuffer.allocate(16).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits());
-        return commit(actor, ByteString.EMPTY, Long.MAX_VALUE, ByteString.copyFrom(bytes.array()), deadline, workflow);
+        // The wire tag selects expiration by ID, not a CAS against a caller-supplied row revision.
+        byte[] body = encode(out -> {
+            actor.write(out);
+            out.writeLong(-1L);
+            out.writeShort(0);
+            out.writeLong(id.getMostSignificantBits());
+            out.writeLong(id.getLeastSignificantBits());
+        });
+        return commit(body, 0, deadline, workflow);
     }
 
     public enum Phase {
@@ -350,17 +357,21 @@ public final class StageImportAuthorityClient {
         byte[] body = encode(out -> {
             actor.write(out);
             out.writeLong(change.isEmpty() ? expected : expected | Long.MIN_VALUE);
-            if (original.isEmpty() && expected == Long.MAX_VALUE) out.writeShort(0);
-            else frame(out, original.toByteArray());
+            frame(out, original.toByteArray());
             change.writeTo(out);
         });
+        return commit(body, expected, deadline, workflow);
+    }
+
+    private MutationOutcome<Long> commit(byte[] body, long previousRevision, Instant deadline,
+            MetaCallDeadline workflow) {
         var encoded = SourcePublicationIntentCodec.command(SourceIntentKind.SOURCE_INTENT_KIND_STAGE_IMPORT_VALUE,
                 SourceFileRegistryIntentCodec.newOperationId(), body, deadline);
         var request = SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(), deadline)
                 .setStageImport(encoded.envelope()).build();
         return authority.mutate(request, workflow, receipt -> {
             if (!receipt.getStageImportSha256().equals(ByteString.copyFrom(hash(DOMAIN, body)))
-                    || receipt.getAppliedRevision() <= expected) {
+                    || receipt.getAppliedRevision() <= previousRevision) {
                 throw invalid("Stage import receipt differs from the original change");
             }
             return new Applied<>(receipt.getAppliedRevision(), true);
