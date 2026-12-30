@@ -410,22 +410,21 @@ public final class IndexBuildCoordinator implements AutoCloseable {
         Throwable failure = null;
         try {
             if (attempt.stopped()) {
-                return IndexBuildResult.cancelled();
-            }
-            if (!isGenerationCurrent(descriptor)) {
+                result = IndexBuildResult.cancelled();
+            } else if (!isGenerationCurrent(descriptor)) {
                 LOG.info(
                         "event=index_build_stale_generation indexId={} generation={}",
                         descriptor.indexId(),
                         descriptor.generation());
-                recordError(System.currentTimeMillis() - startedAt, IndexBuildError.STALE_GENERATION);
-                return IndexBuildResult.staleGeneration();
+                result = IndexBuildResult.staleGeneration();
+            } else {
+                pinOwner = snapshotPinOwner(attempt);
+                if (pinOwner != null) {
+                    pinBuildSnapshot(attempt, pinOwner);
+                    pinned = true;
+                }
+                result = buildFiles(attempt, readDrain);
             }
-            pinOwner = snapshotPinOwner(attempt);
-            if (pinOwner != null) {
-                pinBuildSnapshot(attempt, pinOwner);
-                pinned = true;
-            }
-            result = buildFiles(attempt, readDrain);
         } catch (RuntimeException | Error buildFailure) {
             failure = buildFailure;
         } finally {
@@ -453,6 +452,9 @@ public final class IndexBuildCoordinator implements AutoCloseable {
         }
         if (failure instanceof Error error) {
             throw error;
+        }
+        if (result.outcome() == IndexBuildOutcome.STALE_GENERATION) {
+            recordError(System.currentTimeMillis() - startedAt, IndexBuildError.STALE_GENERATION);
         }
         return result;
     }
@@ -719,19 +721,14 @@ public final class IndexBuildCoordinator implements AutoCloseable {
         }
 
         void fail(RuntimeException failure) {
-            boolean cancellation;
             synchronized (this) {
                 if (terminalChosen) {
                     return;
                 }
                 terminalChosen = true;
-                cancellation = cancelled;
             }
-            if (cancellation) {
-                future.complete(IndexBuildResult.cancelled());
-            } else {
-                future.completeExceptionally(failure);
-            }
+            // A cancellation request cannot confirm release of a running attempt's claim.
+            future.completeExceptionally(failure);
         }
     }
 

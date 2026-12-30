@@ -188,6 +188,25 @@ class IndexBuildClaimLifecycleTest {
                 reader, mappings).get(5, TimeUnit.SECONDS), ExecutionException.class);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void failedReleaseOverridesStaleGenerationOrCancellationDuringAcquisition(boolean cancel) {
+        var claims = new Claims();
+        claims.releaseFailure = new IllegalStateException("release unconfirmed");
+        var metrics = new RecordingMetrics();
+        try (var builder = builder(claims, new IndexBuildMetrics(metrics), (index, generation) -> false)) {
+            if (cancel) claims.afterAcquire = () -> builder.cancelBuild("index");
+            var failure = catchThrowableOfType(() -> builder.submitBuildTask(descriptor(), List.of(), null, null)
+                    .get(5, TimeUnit.SECONDS), ExecutionException.class);
+            assertThat(failure.getCause()).isSameAs(claims.releaseFailure);
+        }
+        assertThat(claims.acquired).hasSize(1);
+        assertThat(claims.released).containsExactlyElementsOf(claims.acquired);
+        assertThat(claims.renewed).isEmpty();
+        assertThat(metrics.failures.get()).isEqualTo(1);
+        assertThat(metrics.durations.get()).isEqualTo(1);
+    }
+
     @Test
     void failedReleaseRecordsOneFailureDurationWithoutPrematureCompletion() {
         var claims = new Claims();
@@ -207,13 +226,17 @@ class IndexBuildClaimLifecycleTest {
     }
 
     private IndexBuildCoordinator builder(Claims claims, IndexBuildMetrics metrics) {
+        return builder(claims, metrics, null);
+    }
+
+    private IndexBuildCoordinator builder(Claims claims, IndexBuildMetrics metrics, GenerationChecker checker) {
         var config = new IndexingConfig(root.toString(), true,
                 new RuntimeConfig(new BuildConfig(1, 1, 1, 2, 64), null, null), null);
         var serializer = new IndexSerializer(TypeSerializerRegistry.builder()
                 .register(IndexType.HASH, new HashSerializer()).build(), true);
         return new IndexBuildCoordinator(new IndexBuildContext(config,
                 new IndexEngineRegistry(List.of(new HashStrategyProvider())), new IndexStorageManager(),
-                serializer, claims, null, null, null), metrics);
+                serializer, claims, checker, null, null), metrics);
     }
 
     private static IndexDescriptor descriptor() {
@@ -250,6 +273,7 @@ class IndexBuildClaimLifecycleTest {
         private final List<String> acquired = new ArrayList<>();
         private final List<String> renewed = new ArrayList<>();
         private final List<String> released = new ArrayList<>();
+        private Runnable afterAcquire;
         private boolean acceptClaim = true;
         private boolean acceptHeartbeat = true;
         private boolean acceptRelease = true;
@@ -258,6 +282,7 @@ class IndexBuildClaimLifecycleTest {
 
         @Override public boolean tryClaim(String index, int generation, String owner, Instant now) {
             acquired.add(owner);
+            if (acceptClaim && afterAcquire != null) afterAcquire.run();
             return acceptClaim;
         }
         @Override public boolean heartbeat(String index, int generation, String owner, Instant now) {
