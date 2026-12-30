@@ -73,14 +73,15 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
         try (var objects = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
                 var processes = new IndependentSpeculationProcesses()) {
             try {
-                var endpoint = target != Target.ICEBERG
-                        ? IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(objects) : null;
+                var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(objects);
                 processes.allowCatalog(target.catalog(), "default", "db");
+                if (target == Target.ICEBERG) processes.enableOriginalIcebergWriters();
                 if (target == Target.LANCE) processes.enableOriginalLanceWriters();
                 if (target == Target.PAIMON) processes.provisionOriginalPaimonWriter(
                         PaimonQualificationCatalog.minio(target.catalog(), "warehouse", endpoint),
                         "CREATE TABLE " + target.catalog() + ".default.recovered_output (id BIGINT, payload VARCHAR)");
                 processes.start();
+                if (target == Target.ICEBERG) processes.enrollOriginalIcebergWriters(target.catalog(), endpoint, reports);
                 if (target == Target.LANCE) processes.enrollOriginalLanceWriters();
                 if (target == Target.PAIMON) processes.enrollOriginalPaimonWriter(target.catalog(), reports);
                 verifyWriteRecovery(processes, target, endpoint);
@@ -354,6 +355,8 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
         }
         String destination = catalog + ".default." + table;
         execute(processes, "CREATE TABLE " + destination + " (id BIGINT, payload VARCHAR)");
+        var emptyIceberg = target == Target.ICEBERG
+                ? processes.rememberEmptyOriginalIceberg(catalog, table) : null;
 
         String sql = "INSERT INTO " + destination + " SELECT id, payload FROM spec_catalog.default.input";
         try (var scenario = new SpeculativeProcessScenario(
@@ -368,17 +371,17 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
             var copyAttempt = copy.request().taskRequest().getAttempt();
             var copyReport = scenario.report(copyAttempt.getTaskId(), "FINISHED");
             assertThat(copyReport.report().writeResult().commitMetadata()).isNotEmpty();
-            assertThat(publishedRows(processes, target, table)).isZero();
+            assertThat(publishedRows(processes, target, table, emptyIceberg)).isZero();
             scenario.releaseCopy();
             await("surviving Worker publishes before original receipt is delivered").atMost(Duration.ofMinutes(2))
-                    .untilAsserted(() -> assertThat(publishedRows(processes, target, table))
+                    .untilAsserted(() -> assertThat(publishedRows(processes, target, table, emptyIceberg))
                             .isEqualTo(ProcessInputSnapshot.ROW_COUNT));
             assertThat(originalReport.response().get()).isNull();
             if (target == Target.LANCE) {
                 assertThat(preparedOnWinner(processes, copy.workerId(), copyAttempt.getQueryOrJobId())).isTrue();
             }
             scenario.complete(true);
-            assertThat(publishedRows(processes, target, table)).isEqualTo(ProcessInputSnapshot.ROW_COUNT);
+            assertThat(publishedRows(processes, target, table, emptyIceberg)).isEqualTo(ProcessInputSnapshot.ROW_COUNT);
         }
     }
 
@@ -403,10 +406,11 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
         assertThat(result.succeeded()).as(result.output() + result.errors()).isTrue();
     }
 
-    private static long publishedRows(IndependentSpeculationProcesses processes, Target target, String table)
-            throws Exception {
+    private static long publishedRows(IndependentSpeculationProcesses processes, Target target, String table,
+            ProcessMetaAuthority.IcebergCatalogPointer emptyIceberg) throws Exception {
         return switch (target) {
-            case ICEBERG -> processes.input().committedRows(table);
+            case ICEBERG -> processes.originalIcebergRows(target.catalog(), table,
+                    java.util.Objects.requireNonNull(emptyIceberg));
             case PAIMON -> paimonRows(processes, table);
             case LANCE -> lanceRows(processes, table);
         };
@@ -438,7 +442,7 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
 
         String connector() { return name().toLowerCase(java.util.Locale.ROOT); }
 
-        String catalog() { return this == ICEBERG ? "spec_catalog" : "recovery_" + connector(); }
+        String catalog() { return "recovery_" + connector(); }
 
     }
 }

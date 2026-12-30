@@ -579,7 +579,7 @@ async fn native_origin_read_is_bounded_before_dispatch_and_is_not_an_installed_r
     let status = client.read_native_origin_observation(oversized).await.unwrap_err();
     assert!(matches!(status.code(), tonic::Code::OutOfRange | tonic::Code::ResourceExhausted));
     assert_eq!(entered.load(Ordering::SeqCst), 0);
-    let reply = client.read_native_origin_observation(Default::default()).await.unwrap().into_inner();
+    let reply = client.read_native_origin_observation(wire::ReadNativeOriginObservationRequest::default()).await.unwrap().into_inner();
     assert!(reply.result.is_none()); // This probe is not capable of authorizing any observation.
     assert_eq!(entered.load(Ordering::SeqCst), 1);
     drop(client);

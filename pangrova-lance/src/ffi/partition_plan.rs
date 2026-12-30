@@ -55,7 +55,8 @@ fn require_projection(columns: &[String]) -> Result<(), String> {
 
 fn require_selection(request: &Request) -> Result<(), String> {
     if request.manifest_partition.as_ref().is_some_and(|p|
-        !p.protected_lance_sql_pin.is_empty() || p.protected_lance_scalar_read.is_some() || !p.ordinary_lance_scalar_pin.is_empty() || p.ordinary_lance_scalar_read.is_some()) {
+        !p.protected_lance_sql_pin.is_empty() || p.protected_lance_scalar_read.is_some() || !p.ordinary_lance_scalar_pin.is_empty()
+        || p.ordinary_lance_scalar_read.is_some() || !p.lance_quality_pin.is_empty() || p.lance_quality_read.is_some()) {
         return Err("Protected SQL task is not a partition read-planning owner".into());
     }
     match request.blob_field_id {
@@ -523,6 +524,14 @@ mod tests {
         let partition = request.manifest_partition.as_mut().unwrap();
         partition.protected_lance_sql_pin.clear();
         partition.protected_lance_scalar_read = Some(Default::default());
+        assert!(require_selection(&request).is_err());
+        let partition = request.manifest_partition.as_mut().unwrap();
+        partition.protected_lance_scalar_read = None;
+        partition.lance_quality_pin = vec![1;125];
+        assert!(require_selection(&request).is_err());
+        let partition = request.manifest_partition.as_mut().unwrap();
+        partition.lance_quality_pin.clear();
+        partition.lance_quality_read = Some(Default::default());
         assert!(require_selection(&request).is_err());
     }
 

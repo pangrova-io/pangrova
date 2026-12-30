@@ -260,7 +260,7 @@ struct Selection {
     projection: Vec<String>,
     typed_extent: bool,
     protected_fields: Option<Vec<(String,i32)>>,
-    ordinary_scalar: bool,
+    primitive_scalar: bool,
 }
 
 #[no_mangle]
@@ -320,13 +320,19 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8], provider: Provi
     if partition.encode_to_vec().as_slice() != bytes {
         return Err("Selected partition bytes are not canonical".into());
     }
-    if partition.ordinary_lance_scalar_read.is_some() || !partition.ordinary_lance_scalar_pin.is_empty() {
-        if partition.protected_lance_scalar_read.is_some() || !partition.protected_lance_sql_pin.is_empty(){
-            return Err("Mixed SQL read purposes".into());
-        }
+    let ordinary = partition.ordinary_lance_scalar_read.is_some() || !partition.ordinary_lance_scalar_pin.is_empty();
+    let protected = partition.protected_lance_scalar_read.is_some() || !partition.protected_lance_sql_pin.is_empty();
+    let quality = partition.lance_quality_read.is_some() || !partition.lance_quality_pin.is_empty();
+    if u8::from(ordinary) + u8::from(protected) + u8::from(quality) > 1 {
+        return Err("Mixed SQL read purposes".into());
+    }
+    if quality {
+        return ordinary_scalar::quality_selection(task, &partition, provider);
+    }
+    if ordinary {
         return ordinary_scalar::selection(task,&partition,provider);
     }
-    if partition.protected_lance_scalar_read.is_some() || !partition.protected_lance_sql_pin.is_empty() {
+    if protected {
         return protected_scalar::selection(task,&partition,provider);
     }
     if let Some(external) = &partition.external_lance {
@@ -361,7 +367,7 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8], provider: Provi
             membership: ReadMembership::Observed { id: external.registration_id.clone(),
                 version: external.version, schema_sha256: digest32(partition.physical_schema_sha256.as_ref())? },
             physical_rows: partition.physical_rows, partition_id: partition.partition_id,
-            objects: vec![object], projection: receipts.physical_projection.clone(), protected_fields:None, ordinary_scalar:false, typed_extent:false });
+            objects: vec![object], projection: receipts.physical_projection.clone(), protected_fields:None, primitive_scalar:false, typed_extent:false });
     }
     let accepted = partition.accepted_snapshot.as_ref().ok_or("Missing original accepted snapshot")?;
     let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing original selected receipts")?;
@@ -420,7 +426,7 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8], provider: Provi
             schema_sha256: digest32(accepted.physical_schema_sha256.as_ref())? }, version: accepted.version,
         physical_rows: partition.physical_rows, partition_id: partition.partition_id, manifest,
         objects,
-        projection: receipts.physical_projection.clone(),protected_fields:None,ordinary_scalar:false,typed_extent })
+        projection: receipts.physical_projection.clone(),protected_fields:None,primitive_scalar:false,typed_extent })
 }
 
 async fn open_owned(task: &LanceCSelectedReadTask, original: OriginalObject,
@@ -433,7 +439,7 @@ async fn open_owned(task: &LanceCSelectedReadTask, original: OriginalObject,
 async fn open_partition(task: &LanceCSelectedReadTask, selected: Selection, provider: Provider,
     owners: &mut [LanceCJoinedReadOwner]) -> Result<JoinedPartitionReader> {
     let Selection { root, membership, version, physical_rows, partition_id, manifest,
-        objects, projection,typed_extent,protected_fields,ordinary_scalar } = selected;
+        objects, projection,typed_extent,protected_fields,primitive_scalar } = selected;
     let manifest_sha256 = manifest.sha256;
     let manifest = open_owned(task, manifest, &mut owners[0]).await?;
     let mut reader = SnapshotReadSession::open_projection(SnapshotReadInput {
@@ -443,8 +449,8 @@ async fn open_partition(task: &LanceCSelectedReadTask, selected: Selection, prov
     }, Some(&task.task), provider == Provider::S3, task.row_bound, task.metadata_bytes,
         task.decoded_bytes, partition_id, physical_rows).await.map_err(|error| error.to_string())?;
     let columns = projection.iter().map(String::as_str).collect::<Vec<_>>();
-    let private_sql=ordinary_scalar || protected_fields.is_some();
-    if ordinary_scalar { reader.require_ordinary_scalar_fields(&columns).map_err(|e|e.to_string())?; }
+    let private_sql=primitive_scalar || protected_fields.is_some();
+    if primitive_scalar { reader.require_ordinary_scalar_fields(&columns).map_err(|e|e.to_string())?; }
     if let Some(fields)=protected_fields.as_deref(){
         reader.require_protected_original_fields(fields,typed_extent).map_err(|e|e.to_string())?;
     }

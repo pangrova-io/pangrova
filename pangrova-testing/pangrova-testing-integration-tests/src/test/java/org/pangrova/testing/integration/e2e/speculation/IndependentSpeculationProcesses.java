@@ -87,6 +87,62 @@ final class IndependentSpeculationProcesses implements AutoCloseable {
         return local.paimon(catalog);
     }
 
+    void enableOriginalIcebergWriters() throws IOException { local.enableOrdinaryWriteReceipts(); }
+
+    void enrollOriginalIcebergWriters(String catalog, URI endpoint, java.nio.file.Path reports) throws Exception {
+        IndependentIcebergWriteE2ETest.declareCatalog(local, endpoint, catalog, "recovery-warehouse");
+        local.command("CREATE SCHEMA IF NOT EXISTS " + catalog + ".default", ResultProtocol.GRPC_TLS);
+        java.nio.file.Path evidence;
+        try (var connection = local.openJdbc(); var sql = connection.createStatement()) {
+            String probe = catalog + ".default.recovery_probe";
+            sql.execute("CREATE TABLE " + probe + " (id BIGINT) WITH ('format-version'='2')");
+            var refusal = org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
+                    () -> sql.execute("INSERT INTO " + probe + " VALUES (1)"));
+            evidence = java.nio.file.Files.writeString(reports.resolve("iceberg-recovery-refusal.txt"), refusal.getMessage());
+        }
+        local.enrollIcebergWrites(catalog, evidence);
+        awaitSchedulableWorkers();
+    }
+
+    ProcessMetaAuthority.IcebergCatalogPointer originalIcebergPointer(String catalog, String table) throws IOException {
+        var authority = local.stageAuthority();
+        return authority.meta().icebergCatalogPointer(authority.coordinator(), catalog, "default", table);
+    }
+
+    ProcessMetaAuthority.IcebergCatalogPointer rememberEmptyOriginalIceberg(String catalog, String table) throws Exception {
+        var original = originalIcebergPointer(catalog, table);
+        try (var connection = local.openJdbc(); var sql = connection.createStatement();
+                var rows = sql.executeQuery("SELECT COUNT(*) FROM " + catalog + ".default." + table)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isZero();
+            assertThat(rows.next()).isFalse();
+        }
+        assertThat(originalIcebergPointer(catalog, table)).isEqualTo(original);
+        return original;
+    }
+
+    long originalIcebergRows(String catalog, String table, ProcessMetaAuthority.IcebergCatalogPointer empty)
+            throws Exception {
+        var current = originalIcebergPointer(catalog, table);
+        if (!current.deployment().equals(empty.deployment()) || !current.table().equals(empty.table())
+                || !current.root().equals(empty.root())) {
+            throw new IllegalStateException("Managed recovery replaced the original table identity");
+        }
+        // This exact unchanged accepted CREATE pointer was independently checked with real SQL.
+        if (current.equals(empty)) return 0L;
+        if (current.headRevision() <= empty.headRevision() || current.metadataUri().equals(empty.metadataUri())) {
+            throw new IllegalStateException("Managed recovery did not advance the original immutable metadata");
+        }
+        try (var opened = ProcessManagedIcebergOracle.open(local, catalog + ".default." + table);
+                var tasks = opened.table().newScan().useSnapshot(opened.snapshot()).planFiles()) {
+            long count = 0;
+            for (var task : tasks) count = Math.addExact(count, task.file().recordCount());
+            assertThat(opened.table().currentSnapshot().summary().get("total-records")).isEqualTo(Long.toString(count));
+            assertThat(originalIcebergPointer(catalog, table)).isEqualTo(current);
+            return count;
+        }
+    }
+
     void enableOriginalLanceWriters() throws IOException { local.enableOrdinaryWriteReceipts(); }
     void enrollOriginalLanceWriters() throws Exception { local.enrollOrdinaryWorkers(); }
 

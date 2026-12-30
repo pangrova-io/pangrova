@@ -138,7 +138,7 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
         .filter(|bytes| *bytes >= reference.size_bytes)
         .ok_or("Joined retained manifest read did not account for its complete original bytes")?;
     let manifest = Some(checksum(&page.manifest_sha256));
-    let partitions = page.partitions.into_iter().map(|entry| Partition { protected_lance_scalar_read: None, protected_lance_sql_pin: Vec::new(),
+    let partitions = page.partitions.into_iter().map(|entry| Partition { protected_lance_scalar_read: None, protected_lance_sql_pin: Vec::new(), ordinary_lance_scalar_read:None, ordinary_lance_scalar_pin:Vec::new(), lance_quality_read:None, lance_quality_pin:Vec::new(),
         partition_id: entry.partition_id, physical_rows: entry.physical_rows,
         manifest_sha256: manifest.clone(), physical_schema_sha256: reference.physical_schema_sha256.clone(),
         accepted_snapshot: Some(reference.clone()), exact_read_receipts: None, external_lance: None,
@@ -230,7 +230,7 @@ async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Ve
     let partitions: Result<Vec<_>, String> = selected
         .iter()
         .map(|fragment| {
-            Ok(Partition { protected_lance_scalar_read: None, protected_lance_sql_pin: Vec::new(),
+            Ok(Partition { protected_lance_scalar_read: None, protected_lance_sql_pin: Vec::new(), ordinary_lance_scalar_read:None, ordinary_lance_scalar_pin:Vec::new(), lance_quality_read:None, lance_quality_pin:Vec::new(),
                 partition_id: fragment.id,
                 physical_rows: fragment
                     .physical_rows

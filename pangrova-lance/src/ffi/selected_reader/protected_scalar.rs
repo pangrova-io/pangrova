@@ -10,6 +10,8 @@ pub(super) fn selection(task:&LanceCSelectedReadTask,p:&ScanPartitionDetail,prov
     let s=p.accepted_snapshot.as_ref().ok_or("No original selected positive snapshot")?;
     let pin=p.protected_lance_sql_pin.as_slice();
     if provider!=Provider::S3 || pin.len()!=125 || &pin[..4]!=b"LPN1" || !matches!(pin[4],1|2)
+        || p.ordinary_lance_scalar_read.is_some() || !p.ordinary_lance_scalar_pin.is_empty()
+        || p.lance_quality_read.is_some() || !p.lance_quality_pin.is_empty()
         || p.external_lance.is_some() || p.exact_read_receipts.is_some() || proof.generation!=s.table_generation
         || proof.version!=s.version || proof.physical_id!=s.table_id || proof.dataset_uri!=s.dataset_uri
         || !s.dataset_uri.starts_with("s3://") || !s.dataset_uri.ends_with(&format!("/{}.lance",s.table_id))
@@ -47,7 +49,7 @@ pub(super) fn selection(task:&LanceCSelectedReadTask,p:&ScanPartitionDetail,prov
         return Err("Protected task is not its original scalar or stable-ID projection".into());}
     Ok(Selection{root,membership:ReadMembership::CatalogV1{id:s.membership_id.clone(),schema_sha256:digest32(s.physical_schema_sha256.as_ref())?},
         version:s.version,physical_rows:p.physical_rows,partition_id:p.partition_id,manifest,objects,projection:proof.physical_projection.clone(),
-        typed_extent:pin[4]==2,ordinary_scalar:false,protected_fields:Some(fields)})
+        typed_extent:pin[4]==2,primitive_scalar:false,protected_fields:Some(fields)})
 }
 
 pub(super) async fn verify(object:&ExactObject,expected:[u8;32])->Result<()>{

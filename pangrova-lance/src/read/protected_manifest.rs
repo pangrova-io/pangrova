@@ -331,6 +331,25 @@ mod tests {
             assert_eq!(plain.original_fields[0].field_id,Some(sdk.manifest().schema.fields[0].id));
             assert_eq!(plain.partitions[0].ordinary_lance_scalar_pin,scalar_pin);
             assert!(plain.partitions[0].protected_lance_sql_pin.is_empty() && plain.partitions[0].exact_read_receipts.is_none());
+            let mut quality=q.clone();
+            let original=quality.protected_manifest_input.take().unwrap();
+            let mut quality_pin=original.original_policy_pin;
+            quality_pin[..4].copy_from_slice(b"LQN1");quality_pin[4]=4;
+            quality.quality_manifest=Some(crate::canonical::pangrova::protocol::v2::LanceQualityManifestInput {
+                original_child_id:"quality-child".into(),original_parent_acceptance_sha256:original.original_acceptance_sha256,
+                original_quality_pin:quality_pin.clone(),manifest_document:original.manifest_document,
+                coordinator_approval:original.coordinator_approval,
+            });
+            let typed=page(quality.clone()).await.unwrap();
+            assert_eq!(typed.total_partitions,2);
+            assert_eq!(typed.partitions[0].lance_quality_pin,quality_pin);
+            assert!(typed.partitions[0].ordinary_lance_scalar_pin.is_empty()
+                && typed.partitions[0].protected_lance_sql_pin.is_empty()
+                && typed.partitions[0].lance_quality_read.is_none());
+            let mut wrong=quality.clone();wrong.quality_manifest.as_mut().unwrap().original_quality_pin[4]=3;
+            assert!(page(wrong).await.is_err());
+            quality.ordinary_scalar_manifest=ordinary.ordinary_scalar_manifest.clone();
+            assert!(page(quality).await.is_err());
             ordinary.protected_manifest_input=q.protected_manifest_input.clone();
             assert!(page(ordinary).await.is_err());
             let first = page(q.clone()).await.unwrap();
