@@ -4,7 +4,20 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.commit.WriteCommitFingerprint;
 import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority;
+import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+import org.pangrova.protocol.catalog.IcebergOriginalSdkWriteFormat;
+import org.pangrova.protocol.catalog.IcebergOriginalWriteIntent;
+import org.pangrova.protocol.catalog.IcebergOriginalWriteParent;
+import java.util.Map;
 import org.pangrova.metastore.client.ManagedFormatIntentCodec;
+import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient;
+import org.pangrova.metastore.client.ManagedIcebergCatalogIntentCodec;
+import org.pangrova.metastore.client.TransferObject;
+import java.util.Optional;
 import org.pangrova.metastore.client.MaterializationDefinitionClient;
 import org.pangrova.metastore.client.PrivateMaterializationNativeClient;
 import org.pangrova.metastore.client.SourcePublicationAuthorityClient;
@@ -18,19 +31,108 @@ import java.util.function.Supplier;
 
 /** The original accepted refresh may create one durable Pending SDK journal, not a provider grant. */
 record MetaPrivateMaterializationNativeProducer(MetaManagedInsert.RefreshSelected approval,
-        MaterializationDefinitionClient.Intent refresh,Supplier<CoordinatorMetaCatalogAuthority.Access> current) {
+        MaterializationDefinitionClient.Intent refresh,Supplier<CoordinatorMetaCatalogAuthority.Access> current,
+        CatalogDescriptor descriptor,PluginConnectorHandleFactory factory,IcebergOriginalSdkWriteDeployment deployment,
+        Map<String,String> resolvedCatalog) {
     MetaPrivateMaterializationNativeProducer {
         Objects.requireNonNull(approval);Objects.requireNonNull(refresh);Objects.requireNonNull(current);
+        Objects.requireNonNull(descriptor);Objects.requireNonNull(factory);Objects.requireNonNull(deployment);
+        resolvedCatalog=Map.copyOf(resolvedCatalog);
     }
 
     CommittedWrite commit(MetaWriteJournal.Selected selected,WriteCommitEntry entry) {
         try {
-            var frozen=admit(selected,entry);
+            plan(admit(selected,entry),entry);
             // Pending is durable original custody, not permission to call TableOperations or PUT.
             // Only the common qualified SDK slot producer may continue this exact journal.
             throw new IllegalStateException("Private native preparation has not produced a verified original provider receipt");
         } catch (java.io.IOException failure) {
             throw new java.io.UncheckedIOException("Original private materialization native admission remains unconfirmed",failure);
+        }
+    }
+
+    /** The exact physical SDK plan comes from the original elected output and committed private admission.
+     * It is never constructed from a provider listing, caller-supplied candidate or the ordinary seed role. */
+    record Planned(PrivateMaterializationNativeClient.Original admitted,CatalogWriteObjectReservation.Plan plan,
+            IcebergOriginalWriteIntent original,IcebergOriginalWriteParent parent) {}
+
+    Planned plan(PrivateMaterializationNativeClient.Original admitted,WriteCommitEntry entry) {
+        var write=admitted.write();var id=write.identity();var parent=approval.parent();
+        var declaration=descriptor.sourceDeclaration();
+        var plan=new CatalogWriteObjectReservation.Plan(entry.queryId(),entry.commitFingerprint(),declaration.deployment(),
+                entry.tenantId(),id.schema(),id.table(),id.tableUuid(),id.tableUuid(),entry.baseSnapshotId(),
+                parent.metadata().revision().provider(),new CatalogObjectMembership.Scope(id.storageNamespaceSha256(),id.tableRoot()));
+        if(!id.tableUuid().equals(parent.identity().tableUuid())||!id.tableRoot().equals(parent.identity().tableRoot())
+                ||!parent.initial()||!id.storageNamespaceSha256().equals(parent.metadata().revision().scopeSha256())
+                ||!id.catalog().equals(declaration.deployment().catalog())||!id.deploymentIncarnation().equals(declaration.deployment().incarnation())
+                ||id.deploymentRevision()!=declaration.deployment().revision()||!write.fingerprint().equals(plan.fingerprint())){
+            throw new SecurityException("Private SDK plan differs from its original admitted native output");
+        }
+        var original=IcebergOriginalWriteIntent.of(entry.catalogName(),entry.tableName(),entry.writeMode(),entry.commitContext(),entry.fragments());
+        return new Planned(admitted,plan,original,parent);
+    }
+
+    IcebergCatalogPublication.Retained prepare(Planned planned,CatalogWriteObjectReservation.Authority authority)
+            throws java.io.IOException {
+        if(!planned.plan().equals(authority.plan()))throw new SecurityException("Native slot owner changed private SDK plan");
+        deployment.requireQualified(descriptor,planned.plan().tenant());var drafts=deployment.requireDrafts();
+        Runnable live=()->{approval.requireCurrent();current.get().requireLive();};
+        try(var service=factory.acquireService(descriptor.provider(),IcebergOriginalSdkWriteFormat.class).orElseThrow()){
+            return service.call(format->{
+                try{return MetaOrdinaryIcebergPublication.preparePrivateMaterialization(format,descriptor.sourceDeclaration(),authority,
+                        planned.parent(),planned.original(),resolvedCatalog,drafts,deployment.spoolLimit(),live);}
+                catch(java.io.IOException failure){throw new java.io.UncheckedIOException(failure);}
+            });
+        }catch(java.io.UncheckedIOException failure){throw failure.getCause();}
+    }
+
+    /** The only private catalog publisher; its preparation is re-read from actual durable Meta after
+     * the independent Native observer verified the original complete SDK membership archive. */
+    CommittedWrite publish(MetaWriteJournal.Selected journal,WriteCommitEntry entry,Planned planned,
+            IcebergCatalogPublication.Retained retained) throws java.io.IOException {
+        if(!retained.plan().equals(planned.plan())||retained.snapshot()<=0||retained.sequence()!=1){
+            throw new SecurityException("Changed original positive private SDK publication");
+        }
+        var exact=retained.members().get(retained.metadataUri());
+        if(exact==null||!exact.namespaceId().equals(planned.plan().scope().namespaceId())||!exact.uri().equals(retained.metadataUri())){
+            throw new SecurityException("Original private SDK metadata not retained");
+        }
+        var revision=new org.pangrova.common.file.ExactObjectRevision(planned.plan().provider(),exact.namespaceId(),
+                java.net.URI.create(exact.uri()).getRawPath().substring(1),exact.version(),exact.bytes());
+        var access=current.get();approval.requireCurrent();access.requireLive();
+        var proof=access.runtime().privateMaterializationNative().prepared(planned.admitted(),retained.metadataUri(),
+                new TransferObject(revision,exact.sha256()),retained.snapshot(),retained.sequence(),retained.digest(),
+                access.deadline(),access.workflow());
+        var permit=journal.permit();var write=permit.original();var scope=write.scope();
+        if(!proof.original().equals(planned.admitted())||!scope.tableUuid().equals(planned.plan().tableUuid())
+                ||!scope.tenant().equals(planned.plan().tenant())||!write.commitFingerprint().equals(entry.commitFingerprint())
+                ||write.expectedHeadRevision()!=1)throw new SecurityException("Private native publication differs from original authorized write");
+        var action=new ManagedIcebergCatalogIntentCodec.CommitTable(scope.schema(),scope.table(),scope.tableUuid(),1,
+                planned.parent().metadata().uri(),2,retained.metadataUri(),Optional.of(permit),Optional.empty(),Optional.empty(),Optional.of(proof.commitment()));
+        var client=access.runtime().managedIcebergCatalogAuthority();
+        var proposal=client.intent(scope.tenant(),scope.principal(),scope.catalog(),scope.catalogIncarnation(),write.catalogRevision(),action);
+        var operation=ManagedIcebergCatalogAuthorityClient.newOperation();
+        journal.bindPrivatePreparation(this,entry,proof);
+        journal.candidate(proposal,operation,access.deadline(),access.workflow());
+        var response=client.mutate(proposal,operation,access.deadline(),access.workflow());
+        if(response instanceof ManagedIcebergCatalogAuthorityClient.Committed committed){
+            if(committed.receipt().headRevision()!=2||!retained.metadataUri().equals(committed.receipt().metadataLocation())){
+                throw new SecurityException("Private actual SDK commit receipt changed");
+            }
+            journal.confirm();
+        }else if(response instanceof ManagedIcebergCatalogAuthorityClient.Unavailable unavailable&&unavailable.mayHaveCommitted()){
+            var receipt=journal.resolve(proposal,operation,access.deadline(),access.workflow());
+            if(receipt.outcome()!=org.pangrova.connector.api.metadata.ManagedTableCatalogAuthority.Outcome.APPLIED
+                    ||receipt.headRevision()!=2||!retained.metadataUri().equals(receipt.metadataLocation())){
+                throw new java.io.IOException("Original private generation proposal remains unresolved");
+            }
+            journal.confirm();
+        }else throw new java.io.IOException("Original private generation CAS not confirmed");
+        journal.requireCommitted();
+        // A now-successful new generation no longer has an empty base. Do not
+        // reacquire or re-run the old writer after its committed receipt.
+        try(var service=factory.acquireService(descriptor.provider(),IcebergOriginalSdkWriteFormat.class).orElseThrow()){
+            return service.call(format->format.committedPrivateMaterialization(planned.original(),descriptor.sourceDeclaration(),planned.plan()));
         }
     }
 

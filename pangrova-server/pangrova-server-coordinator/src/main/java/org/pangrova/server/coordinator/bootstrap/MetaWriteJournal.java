@@ -128,6 +128,15 @@ final class MetaWriteJournal implements ManagedWriteJournal {
             }
         }
 
+        private String privatePreparation;
+        synchronized void bindPrivatePreparation(MetaPrivateMaterializationNativeProducer source,WriteCommitEntry entry,
+                org.pangrova.metastore.client.PrivateMaterializationNativeClient.Prepared prepared) {
+            requirePrivateMaterializationRedo(source,entry,prepared.original());
+            if(privatePreparation!=null)throw new SecurityException("Original private native preparation already selected");
+            org.pangrova.common.crypto.Sha256Digests.requireSha256(prepared.commitment(),"private SDK preparation");
+            privatePreparation=prepared.commitment();
+        }
+
         private String ordinaryPreparation;
         synchronized void bindOrdinaryPreparation(MetaOrdinaryIcebergCommit selected, String preparation) {
             if (!originalStarted.get() || authorization.ordinary().orElseThrow()!=selected || ordinaryPreparation!=null
@@ -254,7 +263,9 @@ final class MetaWriteJournal implements ManagedWriteJournal {
                         || !write.nativePreparationSha256().equals(Optional.of(ordinaryPreparation)))) {
                 throw new SecurityException("Original stream projection changed during publication");
             }
-            if (authorization.privateNative().isPresent()) {
+            if (authorization.privateNative().isPresent()
+                    && (privatePreparation==null || !originalStarted.get()
+                        || !write.nativePreparationSha256().equals(Optional.of(privatePreparation)))) {
                 throw new SecurityException("Private refresh cannot publish via an unqualified direct SDK callback");
             }
             if (authorization.paimon().isPresent() || authorization.lance().isPresent()) {

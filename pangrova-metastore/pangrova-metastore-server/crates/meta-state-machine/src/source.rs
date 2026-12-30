@@ -49,7 +49,7 @@ pub use apply::lance_declaration::{read_lance_blob_acceptance, read_lance_declar
 pub use apply::training::read_training_dataset;
 pub use apply::ordinary_native::read_ordinary_native_original;
 pub use apply::native_slot::read_managed_native_slot;
-pub use apply::refresh::native_admit::read_private_native_original;
+pub use apply::refresh::native_admit::{read_private_native_original,read_private_native_prepared};
 pub use apply::iceberg_append::{read_ordinary_iceberg_append,read_ordinary_iceberg_preparation};
 pub use apply::native_origin::read_native_origin_observation;
 pub use apply::feature::read_feature_catalog;

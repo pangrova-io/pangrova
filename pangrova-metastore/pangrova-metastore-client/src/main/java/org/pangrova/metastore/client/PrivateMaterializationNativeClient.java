@@ -112,6 +112,58 @@ public final class PrivateMaterializationNativeClient {
         }
     }
 
+    /** Can only be constructed from the exact private Prepared observation on this selected channel. */
+    public static final class Prepared {
+        private final Original original;
+        private final String uri;
+        private final TransferObject metadata;
+        private final long snapshot;
+        private final String membership;
+        private final String commitment;
+        private Prepared(Original original,String uri,TransferObject metadata,long snapshot,String membership,String commitment){
+            this.original=original;this.uri=uri;this.metadata=metadata;this.snapshot=snapshot;this.membership=membership;this.commitment=commitment;
+        }
+        public Original original(){return original;}
+        public String uri(){return uri;}
+        public TransferObject metadata(){return metadata;}
+        public long snapshot(){return snapshot;}
+        public String membership(){return membership;}
+        public String commitment(){return commitment;}
+    }
+
+    public Prepared prepared(Original original,String uri,TransferObject metadata,long snapshot,long sequence,
+            String membership,Instant deadline,MetaCallDeadline workflow) {
+        var q=original.query();var refresh=(MaterializationDefinitionClient.Refresh)q.original().operation();
+        var table=refresh.prepared();var provider=metadata.revision().provider();
+        if(snapshot<=0||sequence!=1||provider!=refresh.metadata().revision().provider()
+                ||!metadata.revision().scopeSha256().equals(refresh.metadata().revision().scopeSha256())
+                ||!metadata.revision().matchesLocation(uri,metadata.revision().sizeBytes())
+                ||uri.equals(table.metadataLocation())){
+            throw invalid();
+        }
+        org.pangrova.common.file.StorageObjectScope.object(provider.name().toLowerCase(java.util.Locale.ROOT),
+                table.location()+"/metadata",uri);
+        var raw=SourceCatalogIntentCodec.encode(out->{out.writeByte(2);out.write(q.body());
+            SourceCatalogIntentCodec.text(out,uri,4096);metadata.encodeTo(out);out.writeLong(snapshot);
+            out.writeLong(sequence);out.write(digestBytes(membership));
+        });
+        var scope=q.original().scope();workflow.limit(deadline);
+        var request=ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route).setTenant(scope.tenant()).setPrincipal(scope.principal())
+                .setCatalog(q.original().name().catalog()).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
+                .setMaterializationNativeOriginal(ByteString.copyFrom(raw)).build();
+        var reply=MetaClient.unary(channel,READ,request,48*1024,workflow);
+        workflow.limit(ManagedCatalogObservation.requirePrivate(route,reply,q.original().name().catalog(),q.original().catalogIncarnation(),
+                q.original().catalogRevision(),deadline));
+        var bytes=reply.getObservation().getMaterializationNativeOriginal();
+        if(bytes.size()!=64||reply.getObservation().getApplied().getIndex()<=original.recordedAt()
+                ||!java.security.MessageDigest.isEqual(bytes.substring(0,32).toByteArray(),Sha256Digests.sha256().digest(raw))){
+            throw invalid();
+        }
+        var proof=HexFormat.of().formatHex(bytes.substring(32).toByteArray());digestBytes(proof);
+        if(proof.equals("00".repeat(32)))throw invalid();
+        workflow.requireLive();return new Prepared(original,uri,metadata,snapshot,membership,proof);
+    }
+
     private static String declaration(Query q){
         var refresh=(MaterializationDefinitionClient.Refresh)q.original().operation();
         var raw=SourceCatalogIntentCodec.encode(out->{

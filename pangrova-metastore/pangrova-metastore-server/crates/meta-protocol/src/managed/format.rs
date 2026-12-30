@@ -11,7 +11,7 @@ pub use native_probe::ManagedNativeSlotQuery;
 pub use native_control::{NativeSlotControl, NativeControlStep, SelectedNativePages, native_effect_operation};
 pub use ordinary_admit::{OrdinaryNativeAdmission,OrdinaryNativeRequest,OrdinaryNativeQuery,reserve_first_original};
 mod private_materialization_admit;
-pub use private_materialization_admit::{PrivateNativeAdmission,PrivateNativeRequest,PrivateNativeQuery,PrivateNativeObservation,private_native_declaration};
+pub use private_materialization_admit::{PrivateNativeAdmission,PrivateNativeRequest,PrivateNativeQuery,PrivateNativeObservation,PrivateNativePreparedQuery,PrivateNativeTerminal,private_native_declaration};
 
 pub use membership_archive::IcebergMembershipArchive;
 mod paimon;

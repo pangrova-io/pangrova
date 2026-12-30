@@ -943,6 +943,13 @@ impl RunningGroup {
             .await
     }
 
+    pub async fn read_private_native_prepared(&self,route:MetaScopeRoute,
+        query:meta_protocol::managed::format::PrivateNativePreparedQuery,tenant:String,principal:String,catalog:String,
+        certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)
+        ->Result<authority::CoordinatorMetadataRead<meta_protocol::managed::format::PrivateNativeObservation>,ReadFailure>{
+        authority::read_private_native_prepared(&self.raft,route,query,tenant,principal,catalog,certificate,deadline,clock).await
+    }
+
     pub async fn read_private_native_original(&self,route:MetaScopeRoute,
         query:meta_protocol::managed::format::PrivateNativeQuery,tenant:String,principal:String,catalog:String,
         certificate:[u8;32],deadline:ReadDeadline,clock:Arc<dyn TrustedReadClock>)

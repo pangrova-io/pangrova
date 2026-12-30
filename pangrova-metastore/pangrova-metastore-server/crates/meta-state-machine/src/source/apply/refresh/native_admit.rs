@@ -7,7 +7,7 @@ use meta_protocol::{
     managed::format::{IcebergHead,ManagedFormat,ManagedFormatAction,ManagedFormatHead,ManagedFormatIdentity,
         ManagedFormatIntent,ManagedFormatJournal,ManagedFormatJournalPhase,ManagedNativeAuthority,NativeNameIndex,
         NativeProofNamespace,PrivateNativeAdmission,PrivateNativeObservation,PrivateNativeQuery,PrivateNativeRequest,
-        private_native_declaration},
+        PrivateNativeTerminal,PrivateNativePreparedQuery,private_native_declaration},
     source::transport::SourceTransportActor,
     storage::PersistedStoredMembership,
 };
@@ -80,11 +80,18 @@ fn matches(request:&PrivateNativeRequest,write:&meta_protocol::managed::format::
         &&write.require_head(&ManagedFormatHead::Iceberg(original.base.clone())).is_ok())
 }
 
-pub(in crate::source) fn authorize(s:&mut Selected<'_, '_>,i:&ManagedFormatIntent,route:&MetaScopeRoute,now:InstantValue,
-    provider:&rustls::crypto::CryptoProvider)->io::Result<Option<SourceAuthorization>>{
+fn qualified(s:&mut Selected<'_, '_>,i:&ManagedFormatIntent,route:&MetaScopeRoute,now:InstantValue,
+    provider:&rustls::crypto::CryptoProvider)->io::Result<Option<(SourceAuthorization,PrivateNativeTerminal)>>{
     let ManagedFormatAction::AdmitMaterialization(request)=&i.action else{return Ok(None)};
     let Some(o)=original(s,&request.original,route,now,provider)? else{return Ok(None)};
-    Ok(matches(request,&i.write,&o)?.then_some(SourceAuthorization{expires_at:Some(o.through)}))
+    if !matches(request,&i.write,&o)?{return Ok(None)}
+    let Some(terminal)=super::dependency_terminal::capture(s,&o.refresh,request,&i.write,route,now,provider)? else{return Ok(None)};
+    Ok(Some((SourceAuthorization{expires_at:Some(o.through)},terminal)))
+}
+
+pub(in crate::source) fn authorize(s:&mut Selected<'_, '_>,i:&ManagedFormatIntent,route:&MetaScopeRoute,now:InstantValue,
+    provider:&rustls::crypto::CryptoProvider)->io::Result<Option<SourceAuthorization>>{
+    Ok(qualified(s,i,route,now,provider)?.map(|(a,_)|a))
 }
 
 /// Existing private journal reauthorization for common Native slot effects.
@@ -100,7 +107,9 @@ pub(in crate::source) fn authorize_existing(s:&mut Selected<'_, '_>,a:&PrivateNa
     // Before the shared Native layer dispatches any provider side effect,
     // the exact accepted task/window terminal output must be present. This
     // check is intentionally independent of Pending admission.
-    if !super::dependency_terminal::matches(s,&o.refresh,j,route,now,provider)?{return Ok(None)}
+    if super::dependency_terminal::capture(s,&o.refresh,&a.request,&j.write,route,now,provider)?!=Some(a.terminal.clone()){
+        return Ok(None)
+    }
     Ok((!s.exhausted).then_some(SourceAuthorization{expires_at:Some(o.through)}))
 }
 
@@ -121,14 +130,46 @@ pub fn read_private_native_original(view:&ReadView<'_>,g:u64,applied:PersistedLo
         catalog_incarnation:o.base.identity.deployment_incarnation,catalog_revision:o.base.identity.deployment_revision}))
 }
 
+/// Same original private prepared output only after independently verified
+/// native archive and exact original typed admission. No publication or
+/// second SDK writer is authorized by this observation.
+#[allow(clippy::too_many_arguments)]
+pub fn read_private_native_prepared(view:&ReadView<'_>,g:u64,applied:PersistedLogId,target:&MetaScopeRoute,
+    q:&PrivateNativePreparedQuery,tenant:&str,principal:&str,catalog:&str,actor:&SourceTransportActor,now:InstantValue,
+    membership:PersistedStoredMembership,limits:crate::ApplyLimits,provider:&rustls::crypto::CryptoProvider)
+    ->io::Result<Option<PrivateNativeObservation>>{
+    let owner=&q.original.owner;
+    if owner.coordinator_certificate_sha256!=actor.certificate_sha256||owner.coordinator_enrollment_revision!=actor.enrollment_revision{
+        return Ok(None);
+    }
+    let mut s=Selected::at_prior(view,g,applied,membership,limits);
+    let Some(ready)=crate::source::read::selected_reader_deadline(&mut s,target,actor,now)? else{return Ok(None)};
+    let Some((admitted,SourceCell::PrivateNativeAdmission(a)))=s.table_cell::<SourceCell>(
+        published::materialization_native_admission_key(g,&owner.execution_id).map_err(err)?)? else{return Ok(None)};
+    let Some((at,SourceCell::ManagedFormatJournal(j)))=s.table_cell::<SourceCell>(
+        published::original_journal_key(g,&owner.execution_id).map_err(err)?)? else{return Ok(None)};
+    let ManagedFormatJournalPhase::Prepared(prep)=&j.phase else{return Ok(None)};
+    if admitted!=j.created.index||at!=prep.prepared_at.index||!prep.prepared_at.at_or_before(applied)
+        ||a.request.original!=q.original||j.write.principal!=principal||j.write.identity.table.tenant!=tenant
+        ||j.write.identity.table.catalog!=catalog{return Ok(None)}
+    let Some(auth)=authorize_existing(&mut s,&a,&j,target,now,provider)? else{return Ok(None)};
+    let Some(until)=auth.expires_at else{return Ok(None)};
+    let Some(policy)=super::super::native_origin::current_for_identity(&mut s,target,now,provider,&j.write.identity)? else{return Ok(None)};
+    if !super::super::iceberg_append::verified_archive(&mut s,&j,&policy)?||prep.producer!=policy.body.writer
+        ||prep.observer!=policy.body.observer||s.exhausted{return Ok(None)}
+    let exact=match q.prepared_observation(&a,&j){Ok(v)=>v,Err(_)=>return Ok(None)};
+    Ok(Some(PrivateNativeObservation{exact,valid_through:ready.min(until),
+        catalog_incarnation:j.write.identity.deployment_incarnation.clone(),catalog_revision:j.write.identity.deployment_revision}))
+}
+
 impl Transition<'_>{
     pub(in crate::source) fn admit_private_native(&mut self,s:&mut Selected<'_, '_>,i:&ManagedFormatIntent,request:&PrivateNativeRequest)
         ->Result<Mutation,PlanError>{
         let cmd=self.cmd;let at=self.applied;
-        if authorize(s,i,&cmd.route,cmd.observed_at,self.provider)?.is_none(){return Err(PlanError::Denied)}
+        let Some((_,terminal))=qualified(s,i,&cmd.route,cmd.observed_at,self.provider)? else{return Err(PlanError::Denied)};
         if let Some(replay)=self.admit_ddl(s)?{return Ok(replay)}
         let j=ManagedFormatJournal{write:i.write.clone(),created:at,phase:ManagedFormatJournalPhase::PendingNeverDispatched};
-        let a=PrivateNativeAdmission{request:request.clone(),original_write:i.write.commitment().map_err(err)?,created:at};
+        let a=PrivateNativeAdmission{request:request.clone(),original_write:i.write.commitment().map_err(err)?,created:at,terminal};
         a.require_journal(&j).map_err(err)?;
         let execution=&request.original.owner.execution_id;
         if s.get(published::ordinary_native_admission_key(s.generation,execution).map_err(err)?)?.is_some(){return Err(PlanError::Denied)}

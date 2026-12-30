@@ -223,7 +223,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             java.util.function.Supplier<CoordinatorMetaCatalogAuthority.Access> current) {
         if (!(approval instanceof RefreshSelected selected)) return Optional.empty();
         selected.requireCurrent();
-        return Optional.of(new MetaPrivateMaterializationNativeProducer(selected,selected.lease().seed.intent(),current));
+        return Optional.of(selected.lease().privateNativeCommit(selected,current));
     }
 
     static IcebergOriginalWriteParent ordinaryParent(Approval approval) {
@@ -608,6 +608,17 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
                     .orElseThrow(() -> new SecurityException("Missing private refresh declaration"));
             seed.requireDeclaration(result, fields);
             return result;
+        }
+
+        MetaPrivateMaterializationNativeProducer privateNativeCommit(RefreshSelected selected,
+                java.util.function.Supplier<CoordinatorMetaCatalogAuthority.Access> current) {
+            var role=privateRole.orElseThrow(()->new SecurityException("No qualified original private SDK writer"));
+            var descriptor=handle.getDescriptor();role.requireQualified(descriptor,target.tenant());role.requireDrafts();
+            var resolved=new java.util.HashMap<String,String>();
+            descriptor.providerProperties().forEach((k,v)->resolved.put(k,
+                    org.pangrova.security.secret.resolution.SecretTemplates.resolve(secrets,v,target.tenant())));
+            org.pangrova.protocol.catalog.CatalogStorageRoutingContract.validateResolved(descriptor.provider(),descriptor.properties(),resolved);
+            return new MetaPrivateMaterializationNativeProducer(selected,seed.intent(),current,descriptor,factory,role,java.util.Map.copyOf(resolved));
         }
 
         @Override void revalidate() {

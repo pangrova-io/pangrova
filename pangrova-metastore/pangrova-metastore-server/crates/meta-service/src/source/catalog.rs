@@ -229,13 +229,22 @@ pub(super) async fn read_managed_iceberg(
             return Ok(Response::new(response));
         }
         Query::MaterializationNativeOriginal(raw)=>{
-            let q=meta_protocol::managed::format::PrivateNativeQuery::decode(&raw)
-                .map_err(|_|invalid("private materialization native original"))?;
-            if q.owner.coordinator_certificate_sha256!=certificate{return Err(invalid("private materialization native owner"))}
+            use meta_protocol::managed::format::{PrivateNativePreparedQuery,PrivateNativeQuery};
+            enum Request{Original(PrivateNativeQuery),Prepared(PrivateNativePreparedQuery)}
+            let selected=match raw.first(){
+                Some(1)=>Request::Original(PrivateNativeQuery::decode(&raw).map_err(|_|invalid("private native REDO"))?),
+                Some(2)=>Request::Prepared(PrivateNativePreparedQuery::decode(&raw).map_err(|_|invalid("private native preparation"))?),
+                _=>return Err(invalid("private materialization native selector")),
+            };
+            let owner=match &selected{Request::Original(q)=>&q.owner,Request::Prepared(q)=>&q.original.owner};
+            if owner.coordinator_certificate_sha256!=certificate{return Err(invalid("private materialization native owner"))}
             let name=w.catalog.clone();
             let response=async{
                 let deadline=ReadDeadline::for_request(service.clock.as_ref(),absolute)?;
-                let v=service.root.read_private_native_original(target,q,w.tenant,w.principal,w.catalog,certificate,deadline,service.clock.clone()).await?;
+                let v=match selected{
+                    Request::Original(q)=>service.root.read_private_native_original(target,q,w.tenant,w.principal,w.catalog,certificate,deadline,service.clock.clone()).await?,
+                    Request::Prepared(q)=>service.root.read_private_native_prepared(target,q,w.tenant,w.principal,w.catalog,certificate,deadline,service.clock.clone()).await?,
+                };
                 let response=wire::ReadManagedIcebergCatalogResponse{result:Some(R::Observation(wire::ManagedIcebergCatalogObservation{
                     route:Some(wire_route(v.route)),applied:Some(crate::codec::wire_log(v.applied)),
                     observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
