@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Dataset declaration, publication intent and each hold share one revision.
 mod lineage;
+pub(in crate::source) mod ordinary_iceberg;
 pub(in crate::source) mod generated;
 mod retention;
 use super::*;
@@ -599,7 +600,7 @@ fn advance(previous: Option<&(u64, Row)>, cmd: &Command) -> Option<bool> {
     }
     let mut entered = None;
     for (a, b) in old.holds.iter().zip(&row.holds) {
-        if a.source != b.source || a.identity != b.identity || a.paimon != b.paimon || a.iceberg != b.iceberg || a.lance != b.lance {
+        if a.source != b.source || a.identity != b.identity || a.paimon != b.paimon || a.iceberg != b.iceberg || a.lance != b.lance || a.ordinary != b.ordinary {
             return None;
         }
         if reserve {
@@ -685,12 +686,20 @@ impl Transition<'_> {
             )?
             .ok_or_else(conflict)?;
         if old.is_none() {
+            for h in intent.next.holds.iter().filter(|h| h.ordinary.is_some()) {
+                let original = ordinary_iceberg::selected(selected, &intent.next, h, &intent.next.principal)?
+                        .ok_or(PlanError::Denied)?.receipt;
+                ordinary_iceberg::install(selected, &mut changes, original, revision)?;
+            }
             let originals=generated::capture(selected,&intent.next)?;
             for original in originals {
                 changes.extend(selected.plan_row(None,Some(&Reservation(Cell::IcebergOriginal(Box::new(original)))),revision)?.ok_or_else(conflict)?);
             }
         }
         if let Some((_, before)) = &old {
+            if before.control.stage != 6 && intent.next.control.stage == 6 && before.holds.iter().any(|h| h.ordinary.is_some()) {
+                ordinary_iceberg::release(selected, &mut changes, before, revision)?;
+            }
             changes.extend(generated::transitions(selected,before,&intent.next,revision)?);
             for id in &intent.next.control.reservations {
                 if before.control.reservations.binary_search(id).is_ok() {

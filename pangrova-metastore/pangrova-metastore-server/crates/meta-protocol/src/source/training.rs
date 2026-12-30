@@ -2,6 +2,7 @@
 //! One immutable Dataset definition and its ordered source claims. The logical version
 //! and all physical holds have one revision and enter the snapshot together.
 pub mod media;
+pub mod ordinary;
 use crate::{
     command::{framed, read_frame, InstantValue},
     index::Hash,
@@ -95,6 +96,7 @@ pub struct Hold {
     pub paimon: Option<PaimonHold>,
     pub iceberg: Option<IcebergHold>,
     pub lance: Option<LanceHold>,
+    pub ordinary: Option<Box<ordinary::OriginalRequest>>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
@@ -147,8 +149,8 @@ impl Row {
             text(out, &h.source)?;
             require_hash(&h.identity)?;
             out.extend(h.identity);
-            if [h.paimon.is_some(), h.iceberg.is_some(), h.lance.is_some()].into_iter().filter(|v| *v).count() > 1 {return Err(CodecError::Inconsistent);}
-            out.push(h.phase | if h.paimon.is_some() { 0x80 } else if let Some(id)=&h.iceberg {if id.targets.is_empty(){0x40}else{0x60}} else if h.lance.is_some() {0x20} else { 0 });
+            if [h.paimon.is_some(), h.iceberg.is_some(), h.lance.is_some(), h.ordinary.is_some()].into_iter().filter(|v| *v).count() > 1 {return Err(CodecError::Inconsistent);}
+            out.push(h.phase | if h.paimon.is_some() { 0x80 } else if let Some(id)=&h.iceberg {if id.targets.is_empty(){0x40}else{0x60}} else if h.lance.is_some() {0x20} else if h.ordinary.is_some() {0xa0} else { 0 });
             if let Some(id) = &h.paimon {
                 if id.table == [0; 16] || id.snapshot == 0 || id.snapshot > i64::MAX as u64
                     || id.reference == [0; 16] || !owners.insert(&id.owner)
@@ -174,6 +176,10 @@ impl Row {
                     if id.targets.len()>256 || id.targets.windows(2).any(|w|w[0]>=w[1]) {return Err(CodecError::Bounds)}
                     out.extend((id.targets.len() as u16).to_be_bytes());for name in &id.targets {text(out,name)?;}
                 }
+            }
+            if let Some(id) = &h.ordinary {
+                if !owners.insert(&id.owner) { return Err(CodecError::Inconsistent); }
+                id.append(out)?;
             }
             if let Some(id) = &h.lance {
                 if id.snapshot == 0 || id.snapshot > i64::MAX as u64 || !owners.insert(&id.owner) {
@@ -226,8 +232,8 @@ impl Row {
             let source = string(r)?;
             let identity = hash(r)?;
             let tag = r.u8()?;
-            if !matches!(tag & 0xe0, 0 | 0x20 | 0x40 | 0x60 | 0x80) {return Err(CodecError::Inconsistent);}
-            let paimon = if tag & 0x80 == 0 {
+            if !matches!(tag & 0xe0, 0 | 0x20 | 0x40 | 0x60 | 0x80 | 0xa0) {return Err(CodecError::Inconsistent);}
+            let paimon = if tag & 0xe0 != 0x80 {
                 None
             } else {
                 Some(PaimonHold {
@@ -248,7 +254,8 @@ impl Row {
                 Some(LanceHold { owner: string(r)?, physical_id: string(r)?, snapshot: r.u64()?,
                     membership: hash(r)?, manifest: hash(r)?, schema: hash(r)? })
             } else { None };
-            holds.push(Hold { source, identity, phase: tag & 0x1f, paimon, iceberg, lance });
+            let ordinary = if tag & 0xe0 == 0xa0 {Some(Box::new(ordinary::OriginalRequest::read(r)?))} else {None};
+            holds.push(Hold { source, identity, phase: tag & 0x1f, paimon, iceberg, lance, ordinary });
         }
         let intent = read_frame(r, MAX_INTENT)?;
         let row = Self {
@@ -724,6 +731,8 @@ impl IcebergOriginal {
 pub enum Cell {
     Version(Row),
     IcebergOriginal(Box<IcebergOriginal>),
+    OrdinaryIceberg(Box<ordinary::Receipt>),
+    OrdinaryIcebergHold(Box<ordinary::Receipt>),
     Job(Key, String),
     Read(Key, String),
     PaimonOwner(Key, String),
@@ -785,6 +794,8 @@ impl Cell {
     pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
         match self {
             Self::Version(row) => row.key(generation),
+            Self::OrdinaryIceberg(v) => v.key(generation, false),
+            Self::OrdinaryIcebergHold(v) => v.key(generation, true),
             Self::IcebergOriginal(v)=>IcebergOriginal::key_for(generation,&v.dataset,&v.source),
             Self::Job(k, j) => Selection::Job(k.tenant.clone(), j.clone()).key(generation),
             Self::PaimonOwner(_, id) => Selection::PaimonOwner(id.clone()).key(generation),
@@ -800,6 +811,10 @@ impl Cell {
     pub(crate) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         match self {
             Self::IcebergOriginal(v)=>{p.push(7);v.append(p)},
+            Self::OrdinaryIceberg(v) | Self::OrdinaryIcebergHold(v) => {
+                p.push(if matches!(self, Self::OrdinaryIceberg(..)) { 8 } else { 9 });
+                v.append(p)
+            }
             Self::Version(row) => {
                 p.push(1);
                 row.append(p)
@@ -832,6 +847,8 @@ impl Cell {
             5 => Ok(Self::Reservation(Key::read(r)?, hash(r)?)),
             6 => Ok(Self::PaimonOwner(Key::read(r)?, string(r)?)),
             7 => Ok(Self::IcebergOriginal(Box::new(IcebergOriginal::read(r)?))),
+            8 => Ok(Self::OrdinaryIceberg(Box::new(ordinary::Receipt::read(r)?))),
+            9 => Ok(Self::OrdinaryIcebergHold(Box::new(ordinary::Receipt::read(r)?))),
             _ => Err(CodecError::Kind),
         }
     }
@@ -845,7 +862,7 @@ mod iceberg_hold_tests {
     fn ordinary_lance_hold_is_exactly_the_java_bytes_and_not_an_iceberg_or_paimon() {
         let mut row=Row {id:Key{tenant:"team".into(),catalog:"lab".into(),schema:"measurements".into(),dataset:"samples".into(),version:1},
             principal:"owner".into(),expires:InstantValue{epoch_second:100,nano:0},document:vec![1],
-            holds:vec![Hold{source:"raw.lab.files".into(),identity:[2;32],phase:3,paimon:None,iceberg:None,
+            holds:vec![Hold{source:"raw.lab.files".into(),identity:[2;32],phase:3,paimon:None,iceberg:None,ordinary:None,
                 lance:Some(LanceHold{owner:"dataset-source-owner".into(),physical_id:"physical-123".into(),snapshot:7,
                     membership:[5;32],manifest:[6;32],schema:[8;32]})}],intent:b"original".to_vec(),control:Control::default()};
         let bytes=row.canonical().unwrap();
@@ -862,7 +879,7 @@ mod iceberg_hold_tests {
             incarnation:"catalog-instance".into(),catalog_revision:7,declaration:[5;32],catalog:[6;32],read:[8;32],targets:vec![]};
         let mut row=Row {id:Key{tenant:"team".into(),catalog:"lab".into(),schema:"measurements".into(),dataset:"samples".into(),version:1},
             principal:"owner".into(),expires:InstantValue{epoch_second:100,nano:0},document:vec![1],
-            holds:vec![Hold{source:"raw.lab.files".into(),identity:[2;32],phase:0,paimon:None,iceberg:Some(original),lance:None}],intent:vec![],control:Control::default()};
+            holds:vec![Hold{source:"raw.lab.files".into(),identity:[2;32],phase:0,paimon:None,iceberg:Some(original),lance:None,ordinary:None}],intent:vec![],control:Control::default()};
         let bytes=row.canonical().unwrap();
         assert_eq!(meta_common::digest::sha256(&bytes).iter().map(|v|format!("{v:02x}")).collect::<String>(),
             "c35bb00219a8fea057105b6300b73aa16b20495b0fa87d006b0a98b95e1bba68");

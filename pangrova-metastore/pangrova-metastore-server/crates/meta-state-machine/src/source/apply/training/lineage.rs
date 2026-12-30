@@ -119,6 +119,13 @@ pub(super) fn sources_at(selected:&mut Selected<'_,'_>,row:&Row,acl:&CurrentAcl<
     use meta_protocol::source::catalog::{catalog_current_key, CatalogCell,DeploymentUse};
 
     for hold in &row.holds {
+        if hold.ordinary.is_some() {
+            let Some(cut) = super::ordinary_iceberg::selected(selected, row, hold, &acl.direct_roles.principal)? else { return Ok(false); };
+            if command.is_none_or(|(c,_,_,_)| c.revision != 0) && !super::ordinary_iceberg::held(selected,&cut.receipt)? {
+                return Ok(false);
+            }
+            continue;
+        }
         let Some(original) = &hold.paimon else { continue };
         let mut parts = hold.source.split('.');
         let (Some(name), Some(schema), Some(table), None) =

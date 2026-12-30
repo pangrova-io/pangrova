@@ -73,31 +73,35 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
                         + "'warehouse'='oss://fixture-bucket/tensor-dataset-catalog',"
                         + "'native.storage.oss.endpoint'='" + wire.endpoint() + "','native.storage.oss.region'='cn-hangzhou',"
                         + "'native.storage.oss.path-style-access'='true','native.storage.oss.tls-enabled'='true',"
-                        + "'native.storage.oss.sse-type'='AES256','native.storage.oss.access-key'='fixture',"
-                        + "'native.storage.oss.secret-key'='fixture')", FLIGHT);
+                        + "'native.storage.oss.sse-type'='AES256','native.storage.oss.access-key'='${ENV:PANGROVA_TEST_ORDINARY_OSS_ACCESS}',"
+                        + "'native.storage.oss.secret-key'='${ENV:PANGROVA_TEST_ORDINARY_OSS_SECRET}')", FLIGHT);
                 processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", FLIGHT);
                 processes.command("CREATE CATALOG dataset_lance WITH ('connector'='lance',"
                         + "'warehouse'='oss://fixture-bucket/lance-tensor','native.storage.oss.endpoint'='"
                         + wire.endpoint() + "','native.storage.oss.region'='cn-hangzhou',"
                         + "'native.storage.oss.path-style-access'='true','native.storage.oss.tls-enabled'='true',"
-                        + "'native.storage.oss.access-key'='fixture','native.storage.oss.secret-key'='fixture',"
+                        + "'native.storage.oss.access-key'='${ENV:PANGROVA_TEST_ORDINARY_OSS_ACCESS}','native.storage.oss.secret-key'='${ENV:PANGROVA_TEST_ORDINARY_OSS_SECRET}',"
                         + "'native.storage.oss.sse-type'='AES256')", FLIGHT);
                 processes.command("CREATE SCHEMA IF NOT EXISTS dataset_lance.default", FLIGHT);
                 processes.command("CREATE TABLE " + SOURCE
                         + " (id BIGINT, tensor VARBINARY, empty_tensor VARBINARY, tensor_shape ARRAY(INTEGER))",
                         FLIGHT);
                 // CREATE declares the source; it has no immutable Native manifest of its own.
-                // Make the original Worker close a genuine zero-row transaction from a real input.
+                // F26 exercises an actual zero-row OSS target publication, not a second OSS scan.
+                // The two table-free VALUES rows are genuine SQL input. A skipped/no-op writer must fail
+                // below: its final journal and immutable version 1 manifest would not exist.
                 if (empty) {
-                    String input = "dataset_lance.default.empty_tensor_input";
-                    processes.command("CREATE TABLE " + input + " (id BIGINT)", FLIGHT);
-                    processes.command("INSERT INTO " + input + " VALUES (1), (3)", FLIGHT);
-                    processes.command("INSERT INTO " + SOURCE + " SELECT id, X'', X'', ARRAY[1] FROM "
-                            + input + " WHERE MOD(id, 2) = 0", FLIGHT);
+                    var original = processes.query("INSERT INTO " + SOURCE
+                            + " SELECT CAST(id AS BIGINT), X'', X'', ARRAY[1] "
+                            + "FROM (VALUES (1), (3)) AS input_rows(id) WHERE MOD(id, 2) = 0", FLIGHT);
+                    org.awaitility.Awaitility.await("original empty OSS INSERT terminal audit")
+                            .atMost(Duration.ofSeconds(30)).until(() -> processes.hasAttributedQueryAudit(original.queryId()));
                 }
                 var emptyPublication = empty ? source(processes) : null;
                 if (empty) {
-                    assertThat(emptyPublication.reference().version()).isPositive();
+                    assertThat(emptyPublication.reference().version()).isEqualTo(1);
+                    assertThat(emptyPublication.manifest().revision().provider())
+                            .isEqualTo(StorageType.OSS);
                     assertThat(emptyPublication.rows()).isZero();
                     assertThat(emptyPublication.members()).isEmpty();
                 }
@@ -120,6 +124,10 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
                 LanceOssTensorSdkObservation.Reports reports;
                 try (var provider = new OssObjectStoreAccessorProvider(credentials, TestHttpsEndpoint.trustContext(
                         ca.root()))) {
+                    if (emptyPublication != null) {
+                        LanceOssTensorSdkObservation.requireEmpty(emptyPublication.reference(), emptyPublication.manifest(),
+                                emptyPublication.members(), location, provider.accessor(location.profile()), root);
+                    }
                     reports = LanceOssTensorSdkObservation.observe(accepted, old.manifest(), members, location,
                             provider.accessor(location.profile()), root);
                 }

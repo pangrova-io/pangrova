@@ -27,6 +27,25 @@ public final class LanceOssTensorSdkObservation {
 
     public record Reports(Path selected, Path tensor) {}
 
+    /** Independently reopen only the accepted OSS manifest. Absence of unpinned objects is not empty evidence. */
+    public static void requireEmpty(AcceptedSourceSnapshot source, ExactReceipt manifest, List<ExactReceipt> winners,
+            ObjectLocation location, ObjectStoreAccessor objects, Path directory) throws Exception {
+        assertThat(source.version()).isPositive();
+        assertThat(manifest.revision().provider()).isEqualTo(StorageType.OSS);
+        assertThat(winners).isEmpty();
+        var local = ExactLanceSdkOriginals.reopen(source, manifest, winners, location, objects,
+                directory.resolve("sdk-empty-original"));
+        try (var allocator = new RootAllocator(64L * 1024 * 1024);
+             var sdk = Dataset.open(allocator, local.toString(),
+                     new ReadOptions.Builder().setVersion(Math.toIntExact(source.version())).build())) {
+            assertThat(sdk.version()).isEqualTo(source.version());
+            assertThat(sdk.getFragments()).isEmpty();
+            assertThat(sdk.countRows()).isZero();
+            assertThat(sdk.getSchema().getFields()).extracting(org.apache.arrow.vector.types.pojo.Field::getName)
+                    .containsExactly("id", "tensor", "empty_tensor", "tensor_shape");
+        }
+    }
+
     public static Reports observe(AcceptedSourceSnapshot source, ExactReceipt manifest,
             List<ExactReceipt> winners, ObjectLocation location, ObjectStoreAccessor objects, Path directory)
             throws Exception {
@@ -38,7 +57,7 @@ public final class LanceOssTensorSdkObservation {
         // or recompute a roster from whichever files the current SDK snapshot happens to expose.
         var roster = CatalogObjectMembership.retained(scope,
                 winners.stream().map(receipt -> receipt.toMembershipReceipt(scope)).iterator());
-        var local = OrdinaryAcceptedReadQualification.reopen(source, manifest, winners, location, objects,
+        var local = ExactLanceSdkOriginals.reopen(source, manifest, winners, location, objects,
                 directory.resolve("sdk-original"));
         var typed = new ArrayList<String>();
         try (var allocator = new RootAllocator(64L * 1024 * 1024);

@@ -2493,6 +2493,21 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     Cell::Version(row)=>{
                         row.canonical().map_err(err)?;
                         self.training_sources(row)?;
+                        for member in row.holds.iter().filter(|member| member.ordinary.is_some()) {
+                            use meta_protocol::source::training::ordinary::Receipt;
+                            let f=Receipt::forward(self.generation,&row.id,&member.source).map_err(err)?;
+                            let SourceCell::TrainingDataset(c)=self.source(f)? else{return Err(err("missing ordinary Dataset origin"));};
+                            let Cell::OrdinaryIceberg(r)=*c else{return Err(err("foreign ordinary Dataset origin"));};
+                            if r.dataset!=row.id || r.source!=member.source || r.identity!=member.identity || member.ordinary.as_deref()!=Some(&r.original) {
+                                return Err(err("ordinary Dataset capture disagrees with definition"));
+                            }
+                            let reverse=self.optional_related(r.key(self.generation,true).map_err(err)?)?;
+                            match (row.control.stage==6,reverse) {
+                                (true,None)=>{},
+                                (false,Some(SourceRelativeValue::Source(SourceCell::TrainingDataset(c)))) if matches!(c.as_ref(),Cell::OrdinaryIcebergHold(v) if v==&r)=>{},
+                                _=>return Err(err("ordinary Dataset live/retired source custody mismatch")),
+                            }
+                        }
                         for hold in row.holds.iter().filter(|h|h.iceberg.is_some()) {
                             let key=meta_protocol::source::training::IcebergOriginal::key_for(self.generation,&row.id,&hold.source).map_err(err)?;
                             if !matches!(self.source(key)?,SourceCell::TrainingDataset(c) if matches!(*c,Cell::IcebergOriginal(ref o) if o.dataset==row.id && o.source==hold.source && o.hold==hold.identity)){
@@ -2514,6 +2529,29 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                             let SourceCell::TrainingDataset(actual)=self.source(index.key(self.generation).map_err(err)?)?
                                 else{return Err(err("missing Training Dataset index"))};
                             if *actual!=index {return Err(err("Training Dataset index mismatch"))}
+                        }
+                    }
+                    Cell::OrdinaryIceberg(o) | Cell::OrdinaryIcebergHold(o)=>{
+                        use meta_protocol::managed::format::{ManagedFormat,ManagedFormatJournalPhase,NativePreparedCandidate};
+                        let g=self.generation;
+                        if record.revision<=o.accepted_revision{return Err(err("ordinary capture precedes its native publication"));}
+                        let SourceCell::TrainingDataset(primary)=self.source(o.dataset.key(g).map_err(err)?)? else{return Err(err("orphan ordinary Dataset source"));};
+                        let Cell::Version(row)=*primary else{return Err(err("invalid ordinary Dataset primary"));};
+                        if !row.holds.iter().any(|h|h.source==o.source&&h.identity==o.identity&&h.ordinary.as_deref()==Some(&o.original))
+                            || matches!(cell.as_ref(),Cell::OrdinaryIcebergHold(_))&&row.control.stage==6{return Err(err("foreign ordinary Dataset hold"));}
+                        let Some(link)=self.optional_record(meta_protocol::source::publication::original_journal_key(g,&o.execution).map_err(err)?)? else{return Err(err("missing original ordinary Dataset SDK journal"));};
+                        let SourceRelativeValue::Source(SourceCell::ManagedFormatJournal(j))=link.value else{return Err(err("foreign ordinary Dataset journal"));};
+                        let ManagedFormatJournalPhase::Accepted{preparation,head_sha256,accepted_at,..}=&j.phase else{return Err(err("ordinary Dataset holds unaccepted version"));};
+                        let NativePreparedCandidate::Iceberg{next,accepted,..}=&preparation.candidate else{return Err(err("ordinary Dataset holds another format"));};
+                        if link.revision!=o.accepted_revision||accepted_at.index!=o.accepted_revision||j.commitment().map_err(err)?!=o.journal
+                            || j.write.identity.table.tenant!=row.id.tenant||j.write.identity.table_uuid!=o.original.table
+                            || j.write.identity.deployment_incarnation!=o.original.incarnation||j.write.identity.deployment_revision!=o.original.catalog_revision
+                            || format!("{}.{}.{}",j.write.identity.table.catalog,j.write.identity.table.schema,j.write.identity.table.table)!=o.source
+                            || j.write.fingerprint!=o.commit||accepted.fingerprint!=o.commit||head_sha256!=&o.original.head
+                            || next.content_sha256!=o.original.metadata||accepted.snapshot_id!=o.original.snapshot
+                            || accepted.sequence_number.checked_add(1)!=Some(o.original.head_revision)
+                            || accepted.membership.commitment(&j.write.identity,ManagedFormat::Iceberg,accepted.fingerprint).map_err(err)?!=o.membership{
+                            return Err(err("ordinary Dataset source differs from original native acceptance"));
                         }
                     }
                     Cell::IcebergOriginal(o)=>{

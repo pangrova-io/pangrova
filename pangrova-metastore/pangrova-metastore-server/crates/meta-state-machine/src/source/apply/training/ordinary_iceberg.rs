@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The original ordinary Dataset source is independent of INSERT, generated-column or SQL read grants.
+use super::*;
+use crate::source::iceberg;
+use meta_protocol::managed::{format::{IcebergHead,ManagedFormat},iceberg::{OrdinaryFirstHistory,OrdinaryPositiveHistory}};
+use meta_protocol::source::{catalog::{catalog_current_key,CatalogCell},training::ordinary::Receipt};
+
+pub(in crate::source) struct Cut { pub receipt:Receipt, pub head:IcebergHead }
+
+pub(in crate::source) fn selected(s:&mut Selected<'_, '_>,row:&Row,h:&training::Hold,principal:&str)->io::Result<Option<Cut>>{
+    let Some(r)=&h.ordinary else{return Ok(None)};
+    let names:Vec<_>=h.source.split('.').collect();
+    let [name,schema,physical]=names.as_slice() else{return Ok(None)};
+    let g=s.generation;
+    let Some(CatalogCell::Current(c))=s.catalog(catalog_current_key(g,name).map_err(err)?)? else{return Ok(None)};
+    if c.incarnation!=r.incarnation||c.revision!=r.catalog_revision||!iceberg::serving(&c,&row.id.tenant){return Ok(None)}
+    let Some(t)=iceberg::identity::resolve(s,&row.id.tenant,name,&r.incarnation,r.catalog_revision,schema,physical,Some(r.table))? else{return Ok(None)};
+    if t.head_revision<r.head_revision||t.generated.is_some()||t.ordinary.is_some()||t.format_version!=2
+        ||t.column_tags.requires_mask()||crate::source::apply::refresh::reserved(schema,physical){return Ok(None)}
+    let Some(owned)=load_acl(s,&row.id.tenant,principal)? else{return Ok(None)};
+    let refs=owned.refs();let acl=owned.view(&refs);
+    if acl.require_active(principal,&row.id.tenant).is_err()||acl.require_scope_privilege(principal,&row.id.tenant,name,Some(schema),Some(physical),"SELECT").is_err(){return Ok(None)}
+    let Some(AclCell::AuthorizationRevision(auth))=s.acl(AclIdentity::AuthorizationRevision)? else{return Ok(None)};
+    let Some(policy)=s.table_read_policy(&t,&owned,principal,auth)? else{return Ok(None)};
+    if policy.row_filter.is_some()||!policy.members.is_empty()||policy.columns.is_empty()||policy.columns.iter().any(|c|!c.readable||c.mask.is_some()){return Ok(None)}
+    let Some(SourceCell::OrdinaryIcebergFirstHistory(first))=s.source(OrdinaryFirstHistory::table_key(g,&t).map_err(err)?)? else{return Ok(None)};
+    let Some(seed)=&first.empty.ordinary else{return Ok(None)};
+    let Some(SourceCell::IcebergHead(current))=s.source(published::source_head_identity_key(
+        g,&t.table_identity(),&r.incarnation).map_err(err)?)? else{return Ok(None)};
+    let Some(current_native)=current.accepted.as_ref() else{return Ok(None)};
+    let current_snapshot=meta_protocol::managed::iceberg::IcebergSnapshot{head_revision:t.head_revision,
+        head_sha256:current.commitment().map_err(err)?,snapshot_id:current_native.snapshot_id};
+    if current_snapshot.require_head(&t,&current).is_err() || current.metadata!=policy.metadata
+        || policy.snapshot_id!=current_native.snapshot_id || current.identity.table_uuid!=r.table {return Ok(None)}
+    for index in meta_protocol::managed::format::NativeNameIndex::for_head(&current.identity,ManagedFormat::Iceberg).map_err(err)?{
+        if s.source(published::native_name_index_key(g,&index).map_err(err)?)?!=Some(SourceCell::NativeNameIndex(index)){return Ok(None)}
+    }
+    if first.empty.table_identity()!=t.table_identity()||first.empty.table_uuid!=t.table_uuid
+       ||first.empty.location!=t.location||first.empty.catalog_revision!=t.catalog_revision||first.empty.catalog_incarnation!=t.catalog_incarnation
+       ||seed.fields.len()!=policy.columns.len()||policy.columns.iter().any(|c|seed.fields.get(&c.field_id)!=Some(&c.name)){return Ok(None)}
+    let later=if r.head_revision==2{None}else{
+        let Some(SourceCell::OrdinaryIcebergPositiveHistory(v))=s.source(OrdinaryPositiveHistory::table_key(g,&t,r.head_revision).map_err(err)?)? else{return Ok(None)};
+        Some(v)
+    };
+    let (slot,at)=later.as_ref().map_or((&first.next_slot,first.accepted_at),|v|(&v.slot,v.accepted_at));
+    let Some((sr,SourceCell::OrdinaryIcebergAppendSlot(sealed)))=s.table_cell::<SourceCell>(slot.key(g).map_err(err)?)? else{return Ok(None)};
+    let Some((jr,SourceCell::ManagedFormatJournal(j)))=s.table_cell::<SourceCell>(
+        published::original_journal_key(g,&slot.owner.write.owner.execution_id).map_err(err)?)? else{return Ok(None)};
+    if sr!=sealed.last().index||jr!=at.index||!at.at_or_before(s.applied)
+       ||s.source(slot.claim_key(g).map_err(err)?)?!=Some(SourceCell::OrdinaryIcebergAppendClaim(Box::new(slot.clone()))){return Ok(None)}
+    let head=match later.as_ref(){Some(v)=>v.project(&j,&sealed),None=>first.project(&j,&sealed)}.map_err(err)?;
+    let Some(a)=&head.accepted else{return Ok(None)};
+    if head.head_revision!=r.head_revision||head.commitment().map_err(err)?!=r.head||head.metadata.content_sha256!=r.metadata
+       ||a.snapshot_id!=r.snapshot||a.sequence_number.checked_add(1)!=Some(r.head_revision)||head.identity.table!=t.table_identity()
+       ||head.identity.table_uuid!=r.table||head.identity.table_root!=t.location||head.identity.deployment_revision!=c.revision
+       ||head.identity.deployment_incarnation!=c.incarnation||j.write.fingerprint!=a.fingerprint{return Ok(None)}
+    let Some((ar,SourceCell::IcebergMembershipArchive(archive)))=s.table_cell::<SourceCell>(
+        published::iceberg_membership_archive_key(g,&j.write).map_err(err)?)? else{return Ok(None)};
+    if ar!=archive.current_applied().index||!archive.current_applied().at_or_before(at)
+       ||archive.require_journal(&j).is_err()||archive.slot.require_verified(&j.write).is_err()||s.exhausted{return Ok(None)}
+    let membership=a.membership.commitment(&head.identity,ManagedFormat::Iceberg,a.fingerprint).map_err(err)?;
+    let receipt=Receipt{dataset:row.id.clone(),source:h.source.clone(),original:(**r).clone(),identity:h.identity,
+        accepted_revision:at.index,execution:j.write.owner.execution_id.clone(),commit:a.fingerprint,membership,journal:j.commitment().map_err(err)?};
+    Ok(Some(Cut{receipt,head}))
+}
+
+pub(in crate::source) fn held(s:&mut Selected<'_, '_>,r:&Receipt)->io::Result<bool>{
+    for reverse in [false,true]{
+        let Some((at,SourceCell::TrainingDataset(c)))=s.table_cell::<SourceCell>(r.key(s.generation,reverse).map_err(err)?)? else{return Ok(false)};
+        if at<=r.accepted_revision || !matches!((reverse,*c),
+            (false,Cell::OrdinaryIceberg(v)) | (true,Cell::OrdinaryIcebergHold(v)) if v.as_ref()==r) {
+            return Ok(false)
+        }
+    }
+    Ok(!s.exhausted)
+}
+
+pub(super) fn install(s:&mut Selected<'_, '_>,changes:&mut Vec<Change>,r:Receipt,revision:u64)->Result<(),PlanError>{
+    if revision<=r.accepted_revision{return Err(PlanError::Denied)}
+    for c in [Cell::OrdinaryIceberg(Box::new(r.clone())),Cell::OrdinaryIcebergHold(Box::new(r))]{
+        changes.extend(s.plan_row(None,Some(&Reservation(c)),revision)?.ok_or(PlanError::Denied)?)
+    }
+    Ok(())
+}
+
+pub(super) fn release(s:&mut Selected<'_, '_>,changes:&mut Vec<Change>,row:&Row,revision:u64)->Result<(),PlanError>{
+    // Irreversible release is tied to the existing Dataset owner and its completed native drain, not to a clock.
+    if row.control.stage!=5 || row.control.reads.iter().any(|l|l.status!=3){return Err(PlanError::Denied)}
+    for h in row.holds.iter().filter(|h|h.ordinary.is_some()){
+        let k=Receipt::forward(s.generation,&row.id,&h.source).map_err(err)?;
+        let Some(SourceCell::TrainingDataset(c))=s.source(k)? else{return Err(PlanError::Denied)};
+        let Cell::OrdinaryIceberg(r)=*c else{return Err(PlanError::Denied)};
+        if r.dataset!=row.id||r.source!=h.source||r.identity!=h.identity||h.ordinary.as_deref()!=Some(&r.original)
+            ||!held(s,&r)?{return Err(PlanError::Denied)}
+        changes.extend(s.plan_row(Some(&Reservation(Cell::OrdinaryIcebergHold(r))),None,revision)?.ok_or(PlanError::Denied)?);
+    }
+    Ok(())
+}

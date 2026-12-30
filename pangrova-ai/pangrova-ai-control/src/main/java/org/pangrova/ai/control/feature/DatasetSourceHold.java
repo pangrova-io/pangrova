@@ -20,7 +20,25 @@ import org.pangrova.security.api.enums.Privilege;
 /** Durable physical claim for one protected source; the logical snapshot map remains the catalog contract. */
 public record DatasetSourceHold(Source source, String catalogSha256, String readIdentity, String owner,
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-        GeneratedIceberg generatedIceberg) {
+        GeneratedIceberg generatedIceberg,
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        OrdinaryIceberg ordinaryIceberg) {
+    /** Actual already-selected ordinary SDK head. No writer, generated column or physical grant is implied. */
+    public record OrdinaryIceberg(String incarnation, long revision, long headRevision, String headSha256,
+            String metadataSha256) {
+        public OrdinaryIceberg {
+            if (incarnation.isBlank() || revision <= 0 || headRevision < 2 || !Sha256Digests.isSha256Hex(headSha256)
+                    || !Sha256Digests.isSha256Hex(metadataSha256)) {
+                throw new IllegalArgumentException("Invalid retained ordinary Iceberg source");
+            }
+        }
+    }
+
+    public DatasetSourceHold(Source source, String catalogSha256, String readIdentity, String owner,
+            GeneratedIceberg generated) {
+        this(source, catalogSha256, readIdentity, owner, generated, null);
+    }
+
     /** The actual descriptor and generated declaration observed during Dataset CREATE, not a grant in isolation. */
     public record GeneratedIceberg(String incarnation, long revision, String declarationSha256,
             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
@@ -49,7 +67,8 @@ public record DatasetSourceHold(Source source, String catalogSha256, String read
 
     public DatasetSourceHold {
         Objects.requireNonNull(source);
-        if (generatedIceberg != null && !"ICEBERG".equals(source.format())) {
+        if (generatedIceberg != null && ordinaryIceberg != null
+                || (generatedIceberg != null || ordinaryIceberg != null) && !"ICEBERG".equals(source.format())) {
             throw new IllegalArgumentException("Generated Iceberg identity requires its original source format");
         }
         String[] parts = source.id().split("\\.", -1);

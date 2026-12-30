@@ -984,7 +984,28 @@ public final class TrainingDatasetStatementService {
                             consumed.stream().sorted(org.pangrova.common.text.Utf8Order::compareUnsigned).toList()));
                 }
             }
-            var member = new DatasetSourceHold(source, deployment, selection.sourceIdentity(), owner, generated.orElse(null));
+            DatasetSourceHold.OrdinaryIceberg ordinary = null;
+            var descriptor = context.deployment().descriptor();
+            if (strategy == TrainingDatasetReadStrategy.SNAPSHOT && ConnectorFormat.ICEBERG.formatName().equals(source.format())
+                    && ConnectorFormat.ICEBERG.connectorId().equals(descriptor.provider())
+                    && !selection.declaration().metadata().properties()
+                            .containsKey(org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.PAYLOAD_PROPERTY)
+                    && "meta".equalsIgnoreCase(descriptor.properties().getOrDefault("type", ""))
+                    && !descriptor.properties().containsKey("catalog-impl")
+                    && "meta".equalsIgnoreCase(descriptor.properties().getOrDefault("catalog-type", "meta"))) {
+                var sdk = scan.relationAuthority().selected().orElseThrow(
+                        () -> invalid("Dataset requires the original positive managed Iceberg head"));
+                if (!sdk.name().toString().equals(source.id())
+                        || !sdk.identity().formatTableUuid().equals(source.uuid())
+                        || !Long.toString(sdk.snapshot()).equals(source.snapshot())
+                        || !sdk.deployment().incarnation().equals(descriptor.incarnationId())
+                        || sdk.deployment().revision() != descriptor.revision()) {
+                    throw invalid("Dataset and selected Iceberg source differ");
+                }
+                ordinary = new DatasetSourceHold.OrdinaryIceberg(descriptor.incarnationId(), descriptor.revision(),
+                        sdk.headRevision(), sdk.headSha256(), sdk.metadata().sha256());
+            }
+            var member = new DatasetSourceHold(source, deployment, selection.sourceIdentity(), owner, generated.orElse(null), ordinary);
             DatasetSelectedSourceEvidence.requireSelection(member, scan,
                     compiled.requireSourceSchema(source.id()));
             members.add(member);

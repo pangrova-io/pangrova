@@ -93,8 +93,24 @@ public final class TrainingDatasetClient {
         }
     }
 
+    /** A positive native SDK head selected at Dataset CREATE, never a grant on its own. */
+    public record OrdinaryIcebergHold(String owner, UUID table, long snapshot, String incarnation, long catalogRevision,
+            long headRevision, ByteString head, ByteString metadata, ByteString catalog, ByteString read) {
+        public OrdinaryIcebergHold {
+            if (owner.isBlank() || table.equals(new UUID(0, 0)) || snapshot <= 0 || incarnation.isBlank()
+                    || catalogRevision <= 0 || headRevision < 2) throw invalid(INVALID);
+            for (var h : List.of(head, metadata, catalog, read)) {
+                SourceAuthorityChecks.requireNonzeroDigest(h.toByteArray(), "Dataset retained Iceberg source");
+            }
+        }
+    }
+
     public record Hold(String source, ByteString identity, Phase phase, Optional<PaimonHold> paimon,
-            Optional<IcebergHold> iceberg, Optional<LanceHold> lance) {
+            Optional<IcebergHold> iceberg, Optional<LanceHold> lance, Optional<OrdinaryIcebergHold> ordinaryIceberg) {
+        public Hold(String source, ByteString identity, Phase phase, Optional<PaimonHold> paimon,
+                Optional<IcebergHold> iceberg, Optional<LanceHold> lance) {
+            this(source, identity, phase, paimon, iceberg, lance, Optional.empty());
+        }
         public Hold(String source, ByteString identity, Phase phase, Optional<PaimonHold> paimon,
                 Optional<IcebergHold> iceberg) { this(source, identity, phase, paimon, iceberg, Optional.empty()); }
 
@@ -105,13 +121,13 @@ public final class TrainingDatasetClient {
         public Hold {
             Objects.requireNonNull(paimon); Objects.requireNonNull(iceberg);
             Objects.requireNonNull(lance);
-            if ((paimon.isPresent() ? 1 : 0) + (iceberg.isPresent() ? 1 : 0) + (lance.isPresent() ? 1 : 0) > 1) throw invalid(INVALID);
+            if ((paimon.isPresent() ? 1 : 0) + (iceberg.isPresent() ? 1 : 0) + (lance.isPresent() ? 1 : 0) + (ordinaryIceberg.isPresent() ? 1 : 0) > 1) throw invalid(INVALID);
             if (source.isBlank() || phase == null) throw invalid(INVALID);
             identity = MetaWireCodec.snapshot(identity);
             SourceAuthorityChecks.requireNonzeroDigest(identity.toByteArray(), "Dataset source");
         }
 
-        public Hold at(Phase next) { return new Hold(source, identity, next, paimon, iceberg, lance); }
+        public Hold at(Phase next) { return new Hold(source, identity, next, paimon, iceberg, lance, ordinaryIceberg); }
     }
 
     public record Lease(String id, String principal, String owner, String incarnation,
@@ -250,7 +266,7 @@ public final class TrainingDatasetClient {
                         case ENTERED -> 2;
                         case PINNED -> 3;
                     };
-                    out.writeByte(phase | (hold.paimon().isPresent() ? 0x80 : hold.iceberg().isPresent() ? (hold.iceberg().orElseThrow().targets().isEmpty() ? 0x40 : 0x60) : hold.lance().isPresent() ? 0x20 : 0));
+                    out.writeByte(phase | (hold.paimon().isPresent() ? 0x80 : hold.iceberg().isPresent() ? (hold.iceberg().orElseThrow().targets().isEmpty() ? 0x40 : 0x60) : hold.lance().isPresent() ? 0x20 : hold.ordinaryIceberg().isPresent() ? 0xa0 : 0));
                     if (hold.paimon().isPresent()) {
                         var original = hold.paimon().orElseThrow();
                         text(out, original.owner(), MAX_TEXT);
@@ -271,6 +287,14 @@ public final class TrainingDatasetClient {
                         if(!original.targets().isEmpty()){
                             out.writeShort(original.targets().size());for(var target:original.targets())text(out,target,MAX_TEXT);
                         }
+                    }
+                    if (hold.ordinaryIceberg().isPresent()) {
+                        var source = hold.ordinaryIceberg().orElseThrow();
+                        text(out, source.owner(), MAX_TEXT);
+                        out.writeLong(source.table().getMostSignificantBits()); out.writeLong(source.table().getLeastSignificantBits());
+                        out.writeLong(source.snapshot()); text(out, source.incarnation(), MAX_TEXT);
+                        out.writeLong(source.catalogRevision()); out.writeLong(source.headRevision());
+                        for (var digest : List.of(source.head(), source.metadata(), source.catalog(), source.read())) digest.writeTo(out);
                     }
                     if (hold.lance().isPresent()) {
                         var original = hold.lance().orElseThrow();
@@ -393,21 +417,25 @@ public final class TrainingDatasetClient {
                 var identity = ByteString.copyFrom(in.readNBytes(32));
                 int phase = in.readUnsignedByte();
                 int kind = phase & 0xe0;
-                if (kind != 0 && kind != 0x20 && kind != 0x40 && kind != 0x60 && kind != 0x80) throw invalid(INVALID);
+                if (kind != 0 && kind != 0x20 && kind != 0x40 && kind != 0x60 && kind != 0x80 && kind != 0xa0) throw invalid(INVALID);
                 holds.add(new Hold(source, identity, switch (phase & 0x1f) {
                     case 0 -> Phase.ABSENT;
                     case 1 -> Phase.INTENDED;
                     case 2 -> Phase.ENTERED;
                     case 3 -> Phase.PINNED;
                     default -> throw invalid(INVALID);
-                }, (phase & 0x80) == 0 ? Optional.empty() : Optional.of(new PaimonHold(
+                }, kind != 0x80 ? Optional.empty() : Optional.of(new PaimonHold(
                         string(in), new UUID(in.readLong(), in.readLong()), in.readLong(), new UUID(in.readLong(), in.readLong()),
                         ByteString.copyFrom(in.readNBytes(32)))), (phase & 0x40)==0 ? Optional.empty() : Optional.of(new IcebergHold(
                         string(in),new UUID(in.readLong(),in.readLong()),in.readLong(),string(in),in.readLong(),
                         ByteString.copyFrom(in.readNBytes(32)),ByteString.copyFrom(in.readNBytes(32)),ByteString.copyFrom(in.readNBytes(32)),
                         (phase&0x20)==0?List.of():targetColumns(in))), kind != 0x20 ? Optional.empty() : Optional.of(
                                 new LanceHold(string(in), string(in), in.readLong(), ByteString.copyFrom(in.readNBytes(32)),
-                                        ByteString.copyFrom(in.readNBytes(32)), ByteString.copyFrom(in.readNBytes(32))))));
+                                        ByteString.copyFrom(in.readNBytes(32)), ByteString.copyFrom(in.readNBytes(32)))),
+                        kind != 0xa0 ? Optional.empty() : Optional.of(new OrdinaryIcebergHold(
+                                string(in), new UUID(in.readLong(), in.readLong()), in.readLong(), string(in),
+                                in.readLong(), in.readLong(), ByteString.copyFrom(in.readNBytes(32)), ByteString.copyFrom(in.readNBytes(32)),
+                                ByteString.copyFrom(in.readNBytes(32)), ByteString.copyFrom(in.readNBytes(32))))));
             }
             var intent = bytes(in, MAX_INTENT);
             int tag = in.readUnsignedByte();

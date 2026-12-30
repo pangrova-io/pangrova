@@ -39,7 +39,7 @@ pub(in crate::source) fn select(s:&mut Selected<'_, '_>, t:&Selection,owner:&pub
     let q=lance::Query{coordinator:owner.owner_id.clone(),incarnation:owner.owner_incarnation.clone(),table:table.clone(),
         table_uuid:t.table,catalog_incarnation:src.deployment_incarnation.clone(),catalog_revision:src.deployment_revision,
         physical_id:src.table_id.clone(),dataset_uri:src.dataset_uri.clone(),principal:principal.to_owned(),authorization_revision:revision,
-        original:None,dataset:None,protected:None,append:None,reader:None,blob_audit:None,custody_counts:false,maintenance:None};
+        original:None,dataset:None,protected:None,scalar:None,append:None,reader:None,blob_audit:None,custody_counts:false,maintenance:None};
     let selected=super::lance_declaration::dataset_blob::read(s,&q,&held,&req,current,doc,admitted.expires_at,now)?;
     Ok(selected.filter(|v|v.positive_blob.is_some() && !s.exhausted).map(|v|v.valid_through))
 }

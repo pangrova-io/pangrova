@@ -252,6 +252,11 @@ impl OrdinaryFirstHistory {
         actual: &ManagedFormatJournal,
         slot: &OrdinaryAppendSlot,
     ) -> Result<(), CodecError> {
+        self.project(actual, slot).map(|_| ())
+    }
+
+    /// Return the verified SDK head for this exact first publication, not today's rewritten table head.
+    pub fn project(&self, actual: &ManagedFormatJournal, slot: &OrdinaryAppendSlot) -> Result<IcebergHead, CodecError> {
         let ManagedFormatJournalPhase::Accepted {
             preparation,
             head_sha256,
@@ -319,6 +324,10 @@ impl OrdinaryFirstHistory {
         if projected.commitment()? != *head_sha256 {
             return Err(CodecError::Inconsistent);
         }
-        preparation.require_published_head(w, &projected, None)
+        preparation.require_published_head(w, &projected, None)?;
+        match projected {
+            ManagedFormatHead::Iceberg(head) => Ok(head),
+            _ => Err(CodecError::Inconsistent),
+        }
     }
 }

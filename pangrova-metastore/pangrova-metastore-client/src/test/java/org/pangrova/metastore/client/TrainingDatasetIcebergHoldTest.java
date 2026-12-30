@@ -27,6 +27,23 @@ class TrainingDatasetIcebergHoldTest {
                         Optional.empty(),Optional.of(hold))),ByteString.EMPTY);
     }
 
+    @Test void ordinaryPositiveSourceRetainsItsOwnKindAndCannotMixWithGenerated() {
+        var before = fixture(); var previous = before.holds().get(0);
+        var genesis = new TrainingDatasetClient.OrdinaryIcebergHold("dataset-source-owner",
+                UUID.fromString("03030303-0303-0303-0303-030303030303"), 902, "catalog-instance", 7, 2,
+                hash(5), hash(6), hash(7), hash(8));
+        var hold = new TrainingDatasetClient.Hold(previous.source(), previous.identity(), previous.phase(),
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.of(genesis));
+        var after = new TrainingDatasetClient.Row(before.key(), before.principal(), before.expires(),
+                before.document(), List.of(hold), before.intent(), before.control());
+        var read = TrainingDatasetClient.decode(ByteString.copyFrom(after.canonical()));
+        assertEquals(after, read);
+        assertEquals(Optional.of(genesis), read.holds().get(0).at(TrainingDatasetClient.Phase.PINNED).ordinaryIceberg());
+        assertTrue(read.holds().get(0).iceberg().isEmpty());
+        assertThrows(RuntimeException.class, () -> new TrainingDatasetClient.Hold(previous.source(), previous.identity(), previous.phase(),
+                Optional.empty(), previous.iceberg(), Optional.empty(), Optional.of(genesis)));
+    }
+
     @Test void selectedSourceSurvivesCanonicalRoundTripWithoutBecomingAPaimonOwner() {
         var original=fixture();
         assertEquals(original,TrainingDatasetClient.decode(ByteString.copyFrom(original.canonical())));

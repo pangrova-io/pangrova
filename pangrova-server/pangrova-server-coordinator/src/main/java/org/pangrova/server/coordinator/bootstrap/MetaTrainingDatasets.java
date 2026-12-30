@@ -119,7 +119,7 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
             var key = new Key(logical.id(), logical.version());
             return new Row(wireKey(key), logical.ownerPrincipal(),
                     definition == null ? Instant.MAX : definition.retentionUntil(), bytes(this),
-                    holds.stream().map(hold -> new Hold(hold.source().id(), digest(hold), Phase.ABSENT, paimon(hold), iceberg(hold), lance(hold))).toList(),
+                    holds.stream().map(hold -> new Hold(hold.source().id(), digest(hold), Phase.ABSENT, paimon(hold), iceberg(hold), lance(hold), ordinaryIceberg(hold))).toList(),
                     ByteString.EMPTY);
         }
 
@@ -140,6 +140,17 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
                     capture.incarnation(), capture.revision(), ByteString.copyFrom(java.util.HexFormat.of().parseHex(capture.declarationSha256())),
                     ByteString.copyFrom(java.util.HexFormat.of().parseHex(hold.catalogSha256())),
                     ByteString.copyFrom(Sha256Digests.sha256().digest(hold.readIdentity().getBytes(StandardCharsets.UTF_8))),capture.targets()));
+        }
+
+        private static Optional<TrainingDatasetClient.OrdinaryIcebergHold> ordinaryIceberg(DatasetSourceHold hold) {
+            return Optional.ofNullable(hold.ordinaryIceberg()).map(s -> {
+                var hex = java.util.HexFormat.of();
+                return new TrainingDatasetClient.OrdinaryIcebergHold(hold.owner(), java.util.UUID.fromString(hold.source().uuid()),
+                        Long.parseLong(hold.source().snapshot()), s.incarnation(), s.revision(), s.headRevision(),
+                        ByteString.copyFrom(hex.parseHex(s.headSha256())), ByteString.copyFrom(hex.parseHex(s.metadataSha256())),
+                        ByteString.copyFrom(hex.parseHex(hold.catalogSha256())),
+                        ByteString.copyFrom(Sha256Digests.sha256().digest(hold.readIdentity().getBytes(StandardCharsets.UTF_8))));
+            });
         }
 
         private static Optional<TrainingDatasetClient.LanceHold> lance(DatasetSourceHold hold) {
