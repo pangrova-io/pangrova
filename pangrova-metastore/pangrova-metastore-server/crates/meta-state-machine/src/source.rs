@@ -45,7 +45,7 @@ pub use admission::{
 };
 pub use apply::lance_ordinary_slot::read_lance_ordinary_slot;
 pub use apply::lance_namespace::read_lance_namespace;
-pub use apply::lance_declaration::{read_lance_blob_acceptance, read_lance_declaration};
+pub use apply::lance_declaration::{read_lance_blob_acceptance, read_lance_declaration, read_lance_preplan};
 pub use apply::training::read_training_dataset;
 pub use apply::ordinary_native::read_ordinary_native_original;
 pub use apply::refresh::native_admit::read_private_native_original;

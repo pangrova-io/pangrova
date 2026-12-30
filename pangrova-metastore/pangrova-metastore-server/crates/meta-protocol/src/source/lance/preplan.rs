@@ -12,13 +12,13 @@ pub struct Worker {
     pub approval: Vec<u8>,
 }
 impl Worker {
+    pub fn scalar(&self)->bool { self.pin.len()==125 && self.pin.starts_with(b"LSN1") && self.pin[4]==3 }
     pub fn valid(&self) -> bool {
         self.fence.validate().is_ok()
             && (1..=4096).contains(&self.wire_query.len())
             && (1..=1024).contains(&self.wire_fence.len())
             && self.pin.len() == 125
-            && self.pin.starts_with(b"LPN1")
-            && matches!(self.pin[4], 1 | 2)
+            && ((self.pin.starts_with(b"LPN1") && matches!(self.pin[4], 1 | 2)) || self.scalar())
             && self.command != [0; 32]
             && (65..=3072).contains(&self.approval.len())
     }

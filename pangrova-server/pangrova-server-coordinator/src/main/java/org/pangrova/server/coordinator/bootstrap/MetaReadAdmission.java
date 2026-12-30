@@ -35,6 +35,8 @@ final class MetaReadAdmission {
             requireFingerprint(event,subject,ann.session(),16384);
         } else if (state.requireSelectedReadPlan() instanceof MetaPaimonReadEvidence paimon) {
             requireFingerprint(event, subject, paimon.session());
+        } else if (state.requireSelectedReadPlan() instanceof MetaProtectedLanceEvidence protectedRead) {
+            requireFingerprint(event,subject,protectedRead.session());
         } else if (state.requireSelectedReadPlan() instanceof MetaExternalLanceEvidence registered) {
             requireFingerprint(event, subject, registered.session());
         } else {

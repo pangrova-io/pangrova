@@ -1800,6 +1800,22 @@ impl PartitionReader {
         Ok(())
     }
 
+    /// Only the official schema reopened from the immutable selected manifest can admit these physical fields.
+    /// There is no synthetic field ID, extension/Blob projection or read-time schema inference.
+    pub(crate) fn require_ordinary_scalar_fields(&self,columns:&[&str])->Result<()>{
+        let m=&self.session.manifest;
+        let schema=arrow_schema::Schema::from(&m.schema);
+        let mut ids=HashSet::new();let mut names=HashSet::new();
+        if m.branch.is_some() || !m.base_paths.is_empty() || m.has_managed_blobs()
+            || !crate::read::physical_file::ordinary_sql_scalar_schema(&schema)
+            || !(1..=256).contains(&m.schema.fields.len()) || columns.is_empty() || columns.len()>256
+            || m.schema.fields.iter().any(|f|f.id<0 || f.name.is_empty() || !ids.insert(f.id) || !names.insert(f.name.as_str()))
+            || columns.iter().any(|name|name.starts_with('$') || !names.contains(name)) {
+            return Err(invalid("Ordinary SQL task differs from official scalar manifest fields"));
+        }
+        Ok(())
+    }
+
     /// Reopen the actual protected source, including the official field IDs; a same-looking Arrow display schema is insufficient.
     pub(crate) fn require_protected_original_fields(&self, expected:&[(String,i32)], blob:bool)->Result<()>{
         let m=&self.session.manifest;

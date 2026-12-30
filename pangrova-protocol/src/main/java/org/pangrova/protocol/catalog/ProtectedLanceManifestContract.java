@@ -16,32 +16,9 @@ public final class ProtectedLanceManifestContract {
     public static final int MAX_BYTES = 8 << 20;
     public static ProtectedLanceTaskContract.Pin require(DatasetScanPartitionsRequest q,boolean signed) {
         var p=q.getProtectedManifestInput();var pin=ProtectedLanceTaskContract.Pin.decode(p.getOriginalPolicyPin());
-        var r=q.getRetainedManifest();var v=ObjectRevisionCodec.decode(r.getRevision());
-        String path="_pangrova/prepared/"+pin.fingerprint()+".manifest";
-        var uri=java.net.URI.create(q.getDatasetUri());
-        String scheme=v.provider().name().toLowerCase(java.util.Locale.ROOT);
-        if (!q.hasProtectedManifestInput() || q.hasAcceptedSnapshot() || q.hasOriginalOssSelectedOwner()
-                || q.hasOriginalOssBlobOwner() || q.hasOriginalOssBlobLocation() || q.hasDeleteSelection()
-                || q.getIncludeOriginalFields() || !q.getOriginalSchemaAuthorizationScope().isEmpty()
-                || !q.getUnknownFields().asMap().isEmpty() || !p.getUnknownFields().asMap().isEmpty()
-                || !q.hasRetainedManifest() || q.getVersion()!=pin.version() || q.getPageSize()<1 || q.getPageSize()>256
-                || !q.getHasCursor() && q.getAfterPartitionId()!=0 || q.getHasCursor() && q.getAfterPartitionId()<0
-                || q.getDeadlineEpochMs()<=System.currentTimeMillis() || q.getCatalog().getCatalogName().isEmpty()
-                || q.getCatalog().getCatalogRevision()<=0 || q.getCatalog().getCatalogIncarnationId().isEmpty()
-                || !q.getCatalog().getConnectorProvider().equals("lance") || q.getSecurity().getTenantId().isEmpty()
-                || q.getSecurity().getPrincipal().isEmpty() || p.getOriginalQueryId().isBlank() || p.getOriginalQueryId().length()>128
-                || p.getOriginalAcceptanceSha256().size()!=32 || p.getOriginalAcceptanceSha256().equals(ByteString.copyFrom(new byte[32]))
-                || signed && (p.getCoordinatorApproval().size()<65 || p.getCoordinatorApproval().size()>3072)
-                || !signed && !p.getCoordinatorApproval().isEmpty()
-                || !scheme.equals(uri.getScheme()) || pin.mode()==1 && !scheme.equals("s3") || uri.getHost()==null
-                || uri.getPort()!=-1 || uri.getUserInfo()!=null || uri.getQuery()!=null || uri.getFragment()!=null
-                || !uri.normalize().equals(uri) || uri.getRawPath()==null || !uri.getRawPath().endsWith(".lance")
-                || !r.getRelativePath().equals(path) || !v.objectKey().equals(uri.getRawPath().substring(1)+"/"+path)
-                || v.sizeBytes()<1 || v.sizeBytes()>MAX_BYTES || q.getMetadataBudgetBytes()!=v.sizeBytes()
-                || p.getManifestDocument().size()!=v.sizeBytes()
-                || !r.getContentSha256().equals(ProtocolChecksums.sha256(p.getManifestDocument()))
-                || !pin.manifest().equals(java.util.HexFormat.of().formatHex(r.getContentSha256().getDigest().toByteArray()))
-                || !isSha(q.getPhysicalSchemaSha256()))throw denied();
+        if(!q.hasProtectedManifestInput() || q.hasOrdinaryScalarManifest())throw denied();
+        LancePrivateManifestPage.request(q,signed,pin.mode()==1,pin.version(),pin.fingerprint(),pin.manifest(),
+                p.getUnknownFields(),p.getOriginalQueryId(),p.getOriginalAcceptanceSha256(),p.getCoordinatorApproval(),p.getManifestDocument());
         return pin;
     }
     public static ByteString commandDigest(DatasetScanPartitionsRequest q) {
@@ -50,30 +27,7 @@ public final class ProtectedLanceManifestContract {
     }
     public static List<ScanPartitionDetail> page(DatasetScanPartitionsRequest q,DatasetScanPartitionsResult page,Map<String,Integer> sourceFields) {
         require(q,true);
-        if(!page.getUnknownFields().asMap().isEmpty() || page.getVersion()!=q.getVersion()
-                || !page.getManifestSha256().equals(q.getRetainedManifest().getContentSha256())
-                || !page.getPhysicalSchemaSha256().equals(q.getPhysicalSchemaSha256())
-                || page.hasAcceptedSnapshot() || page.hasRetainedManifest() || page.hasRetainedMetadataReadBytes()
-                || page.hasSelectedRows() || page.hasOriginalOssBlobLocation() || page.hasNextFieldId()
-                || page.getTotalPartitions()<0 || page.getTotalPartitions()>65536 || page.getPartitionsCount()>q.getPageSize()
-                || page.getPartitionsCount()>page.getTotalPartitions() || page.getHasMore() && page.getPartitionsCount()!=q.getPageSize()
-                || !page.getHasMore() && page.getNextPartitionId()!=0 || page.getOriginalFieldsCount()<1 || page.getOriginalFieldsCount()>256)throw denied();
-        var ids=new HashSet<Integer>();
-        var names=page.getOriginalFieldsList().stream().collect(Collectors.toUnmodifiableMap(v-> {
-            if(!v.hasFieldId() || v.getFieldId()<0 || !ids.add(v.getFieldId()) || !v.getUnknownFields().asMap().isEmpty())throw denied();
-            return v.getName();},LanceOriginalSourceField::getFieldId));
-        if(!names.equals(sourceFields))throw denied();
-        long prev=q.getHasCursor()?q.getAfterPartitionId():-1;
-        for(var part:page.getPartitionsList()){
-            if(part.getPartitionId()<=prev || part.getPartitionId()>=0xffff_ffffL || part.getPhysicalRows()<0
-                    || part.hasVisibleRows() && (part.getVisibleRows()<0 || part.getVisibleRows()>part.getPhysicalRows())
-                    || !part.getUnknownFields().asMap().isEmpty() || part.hasProtectedLanceScalarRead() || part.hasAcceptedSnapshot() || part.hasExactReadReceipts()
-                    || part.hasExternalLance() || !part.getManifestSha256().equals(page.getManifestSha256())
-                    || !part.getPhysicalSchemaSha256().equals(page.getPhysicalSchemaSha256())
-                    || !part.getProtectedLanceSqlPin().equals(q.getProtectedManifestInput().getOriginalPolicyPin()))throw denied();
-            prev=part.getPartitionId();
-        }
-        if(page.getHasMore() && page.getNextPartitionId()!=prev)throw denied();
+        LancePrivateManifestPage.check(q,page,false,sourceFields);
         return page.getPartitionsList();
     }
     private static boolean isSha(Checksum value){return value.getAlgorithm()==Checksum.Algorithm.ALGORITHM_SHA256 && value.getDigest().size()==32;}

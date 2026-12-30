@@ -233,7 +233,7 @@ proto::RuntimeCommandResponse NativeDatasetControl::planPartitionRead(const prot
 proto::RuntimeCommandResponse NativeDatasetControl::scanPartitions(const proto::RuntimeCommand& command) {
   try {
     const auto request = unpack<proto::DatasetScanPartitionsRequest>(command);
-    if (request.has_protected_manifest_input()) {
+    if (request.has_protected_manifest_input() || request.has_ordinary_scalar_manifest()) {
       if (!command.worker_local_storage_bindings().empty() || command.has_attempt()) {
         throw std::invalid_argument("Protected manifest metadata cannot carry a storage binding or row task");
       }

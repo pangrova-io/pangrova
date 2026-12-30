@@ -2,6 +2,7 @@
 //! A declared table, its physical root and its ordered name must be reserved
 //! together. The published head starts empty. No manifest is synthesized.
 mod dataset;
+pub(in crate::source) mod scalar_read;
 mod physical_audit;
 mod released_input;
 pub(in crate::source) mod dataset_blob;
@@ -361,6 +362,8 @@ pub fn read_lance_declaration(
     if (q.custody_counts || q.blob_audit.is_some()) && (q.custody_counts && q.blob_audit.is_some() || q.by_name() || q.table_uuid == [0;16] || q.reader.is_some()
         || q.maintenance.is_some() || q.protected.is_some() || q.append.is_some() || q.original.is_some()
         || q.dataset.is_some()) { return Ok(None); }
+    if q.scalar.is_some() && (q.protected.is_some() || q.reader.is_some() || q.append.is_some() || q.original.is_some()
+        || q.maintenance.is_some() || q.dataset.is_some() || q.custody_counts || q.blob_audit.is_some()) {return Ok(None);}
     if let Some(who)=&q.reader{return super::lance_blob_reader::read(&mut selected,q,who,target,valid_through,now,provider,transport);}
     let Some(owned) = load_acl(&mut selected, &q.table.tenant, &q.principal)? else {
         return Ok(None);
@@ -393,7 +396,7 @@ pub fn read_lance_declaration(
         if ["SELECT","ALTER"].iter().any(|p| acl.require_scope_privilege(&q.principal,&q.table.tenant,
             &q.table.catalog,Some(&q.table.schema),Some(&q.table.table),p).is_err()) { return Ok(None); }
         valid_through
-    } else if q.dataset.is_some() || q.protected.is_some() {
+    } else if q.dataset.is_some() || q.protected.is_some() || q.scalar.is_some() {
         if acl.require_scope_privilege(&q.principal,&q.table.tenant,&q.table.catalog,Some(&q.table.schema),Some(&q.table.table),"SELECT").is_err() {
             return Ok(None);
         }
@@ -468,13 +471,16 @@ pub fn read_lance_declaration(
         if let Some(request)=&q.blob_audit {
             if c.allocated!=c.accepted {return Ok(None);}
             let Some(audit)=physical_audit::select(&mut selected,&head,&declaration,request,&q.principal,target,now)? else {return Ok(None);};
-            return Ok(Some(Observation{sql_release:None, blob_audit:Some(audit),custody_counts:None,protected_policy:None,positive_blob:None,
+            return Ok(Some(Observation{sql_release:None, blob_audit:Some(audit),custody_counts:None,scalar:None, protected_policy:None,positive_blob:None,
                 data:Vec::new(),head,declaration,valid_through}));
         }
-        return Ok(Some(Observation{sql_release:None, blob_audit:None,custody_counts:Some([born,c.allocated,c.accepted]),protected_policy:None,
+        return Ok(Some(Observation{sql_release:None, blob_audit:None,custody_counts:Some([born,c.allocated,c.accepted]),scalar:None, protected_policy:None,
             positive_blob:None,data:Vec::new(),head,declaration,valid_through}));
     }
     let restricted=selected.acl(AclIdentity::LanceProtectedRead(q.table.clone(),q.catalog_incarnation.clone()))?;
+    if let Some(owner)=&q.scalar {
+        return scalar_read::planning(&mut selected,q,owner,head,declaration,restricted,valid_through,now,target,transport,provider);
+    }
     if let Some(AclCell::LanceProtectedRead(policy))=restricted {
         let Some((query,acceptance,requested))=&q.protected else{return Ok(None);};
         // CURRENT means this Raft-cut positive accepted version. No provider latest-object read.
@@ -517,7 +523,7 @@ pub fn read_lance_declaration(
         let sealed=policy.canonical().map_err(err)?;
         evidence.extend(u16::try_from(sealed.len()).map_err(err)?.to_be_bytes());evidence.extend(sealed);
         evidence.extend(fingerprint);evidence.extend(native_manifest);
-        return Ok(Some(Observation{sql_release:None, blob_audit:None, custody_counts: None, protected_policy:Some(evidence),positive_blob:None,data:Vec::new(),head:selected_head,
+        return Ok(Some(Observation{sql_release:None, blob_audit:None, custody_counts: None, scalar:None, protected_policy:Some(evidence),positive_blob:None,data:Vec::new(),head:selected_head,
             declaration,valid_through:valid_through.min(admitted.expires_at).min(lease.member_expires_at).min(lease.anchor.anchor.expires_at)}));
     }
     if q.protected.is_some() || restricted.is_some() {return Ok(None);}
@@ -604,7 +610,7 @@ pub fn read_lance_declaration(
         Vec::new()
     };
     Ok(Some(Observation {
-        sql_release:None, blob_audit:None, custody_counts: None, protected_policy:None,
+        sql_release:None, blob_audit:None, custody_counts: None, scalar:None, protected_policy:None,
         positive_blob,
         data,
         valid_through,

@@ -47,7 +47,7 @@ pub(super) fn selection(task:&LanceCSelectedReadTask,p:&ScanPartitionDetail,prov
         return Err("Protected task is not its original scalar or stable-ID projection".into());}
     Ok(Selection{root,membership:ReadMembership::CatalogV1{id:s.membership_id.clone(),schema_sha256:digest32(s.physical_schema_sha256.as_ref())?},
         version:s.version,physical_rows:p.physical_rows,partition_id:p.partition_id,manifest,objects,projection:proof.physical_projection.clone(),
-        typed_extent:pin[4]==2,protected_fields:Some(fields)})
+        typed_extent:pin[4]==2,ordinary_scalar:false,protected_fields:Some(fields)})
 }
 
 pub(super) async fn verify(object:&ExactObject,expected:[u8;32])->Result<()>{

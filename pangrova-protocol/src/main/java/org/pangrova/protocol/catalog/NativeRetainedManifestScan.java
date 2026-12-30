@@ -188,8 +188,8 @@ public final class NativeRetainedManifestScan {
         try {
             if (!response.getSuccess()) throw new IllegalArgumentException("Manifest discovery did not succeed");
             var result = response.getPayload().unpack(DatasetScanPartitionsResult.class);
-            if (request.hasProtectedManifestInput() || result.getPartitionsList().stream().anyMatch(
-                    p -> !p.getProtectedLanceSqlPin().isEmpty() || p.hasProtectedLanceScalarRead())) {
+            if (request.hasProtectedManifestInput() || request.hasOrdinaryScalarManifest() || result.getPartitionsList().stream().anyMatch(
+                    p -> !p.getProtectedLanceSqlPin().isEmpty() || !p.getOrdinaryLanceScalarPin().isEmpty() || p.hasProtectedLanceScalarRead() || p.hasOrdinaryLanceScalarRead())) {
                 throw new IllegalArgumentException("Protected SQL metadata cannot authorize retained physical discovery");
             }
             var schema = originalSchema(request, result);

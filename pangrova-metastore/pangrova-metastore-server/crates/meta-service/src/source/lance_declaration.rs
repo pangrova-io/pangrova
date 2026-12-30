@@ -235,8 +235,17 @@ fn selection(
         || request.original_version!=0 || !request.original_fingerprint.is_empty()) {
         return Err(invalid("custody counts require an exclusive exact physical selection"));
     }
+    let scalar=request.ordinary_scalar_selection.as_ref().map(|input| {
+        let accepted=input.original_acceptance_sha256.as_slice().try_into().map_err(|_|invalid("Invalid scalar SQL acceptance"))?;
+        let owner=meta_protocol::source::lance::scalar_read::Owner{query:input.query_id.clone(),accepted,version:input.source_version};
+        if !owner.valid() || schema_only || maintenance.is_some() || request.protected_selection.is_some() || request.dataset_original.is_some()
+            || request.original_blob_reader.is_some() || request.original_append.is_some() || request.original_blob_custody_counts
+            || audit.is_some() || request.original_version!=0 || !request.original_fingerprint.is_empty() {
+            return Err(invalid("Scalar SQL selection must be one exclusive admitted original")); }
+        Ok(owner)
+    }).transpose()?;
     let query = Query {
-        blob_audit:audit, custody_counts:request.original_blob_custody_counts, reader,append,
+        scalar,blob_audit:audit, custody_counts:request.original_blob_custody_counts, reader,append,
         original: original_members(request)?,
         dataset: dataset_original(request)?,
         protected: request.protected_selection.as_ref().map(|v| {
@@ -398,24 +407,29 @@ fn worker_preplan(request: &wire::ReadLanceDeclarationRequest)
     -> Result<Option<meta_protocol::source::lance::preplan::Worker>, Status> {
     use prost::Message;
     use meta_protocol::worker::{WorkerFence,WorkerIdentity};
-    let Some(protected)=&request.protected_selection else {return Ok(None);};
-    let Some(proof)=&protected.worker_preplan else {return Ok(None);};
-    if protected.source_version==0 || selection_id(request)?==[0;16] || request.original_blob_reader.is_some()
+    let (version,fence,pin,command,signature,mode)=match (&request.ordinary_scalar_selection,&request.protected_selection){
+        (Some(v),None)=>{let Some(p)=&v.worker_preplan else{return Ok(None);};
+            (v.source_version,&p.selected_worker,&p.original_scalar_pin,&p.unsigned_command_sha256,&p.coordinator_approval,1)}
+        (None,Some(v))=>{let Some(p)=&v.worker_preplan else{return Ok(None);};
+            (v.source_version,&p.selected_worker,&p.original_policy_pin,&p.unsigned_command_sha256,&p.coordinator_approval,0)}
+        (None,None)=>return Ok(None),_=>return Err(invalid("Mixed private Lance manifest purposes")),
+    };
+    if version==0 || selection_id(request)?==[0;16] || request.original_blob_reader.is_some()
         || request.original_append.is_some() || request.dataset_original.is_some() || request.original_version!=0
         || !request.original_fingerprint.is_empty() {
         return Err(invalid("Worker preplan requires one positive physical protected SQL source"));
     }
-    let fence=proof.selected_worker.as_ref().ok_or_else(||invalid("missing exact Worker fence"))?;
+    let fence=fence.as_ref().ok_or_else(||invalid("missing exact Worker fence"))?;
     let id=fence.identity.as_ref().ok_or_else(||invalid("missing exact Worker process"))?;
     let worker=WorkerFence{identity:WorkerIdentity{worker_id:id.worker_id.clone(),admission_domain_id:id.admission_domain_id.clone(),
         incarnation_id:id.incarnation_id.clone()},generation:required(fence.generation,"Worker generation")?,
         token:required(fence.fencing_token,"Worker fence")?};
     let mut base=request.clone();
-    base.protected_selection.as_mut().unwrap().worker_preplan=None;
+    match mode{1=>base.ordinary_scalar_selection.as_mut().unwrap().worker_preplan=None,_=>base.protected_selection.as_mut().unwrap().worker_preplan=None}
     let authorized=meta_protocol::source::lance::preplan::Worker{fence:worker,wire_query:base.encode_to_vec(),wire_fence:fence.encode_to_vec(),
-        pin:proof.original_policy_pin.clone(),command:proof.unsigned_command_sha256.as_slice().try_into()
-          .map_err(|_|invalid("Missing protected metadata command digest"))?,approval:proof.coordinator_approval.clone()};
-    if !authorized.valid(){return Err(invalid("Invalid original protected metadata authorization"));}
+        pin:pin.clone(),command:command.as_slice().try_into()
+          .map_err(|_|invalid("Missing protected metadata command digest"))?,approval:signature.clone()};
+    if !authorized.valid() || authorized.scalar()!=(mode==1){return Err(invalid("Invalid original metadata authorization"));}
     Ok(Some(authorized))
 }
 
@@ -483,6 +497,26 @@ pub(super) async fn read(
             return Ok(R::Observation(observation));
         }
         if v.value.custody_counts.is_some(){return Err(ReadFailure::Unavailable);}
+        use meta_protocol::source::lance::scalar_read::Decision;
+        use wire::lance_scalar_planning_evidence::Decision as ResultKind;
+        if v.value.scalar.is_some()!=request.ordinary_scalar_selection.is_some() {return Err(ReadFailure::Unavailable);}
+        let ordinary_scalar_plan=match v.value.scalar {
+            Some(Decision::Protected(hash))=>{
+                if hash==[0;32] || !v.value.data.is_empty() || v.value.protected_policy.is_some() {return Err(ReadFailure::Unavailable);}
+                let result=wire::LanceDeclarationObservation{selection:Some(request),applied:Some(wire_log(v.applied)),
+                    observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
+                    ordinary_scalar_plan:Some(wire::LanceScalarPlanningEvidence{decision:Some(ResultKind::ProtectedPolicyRequired(hash.to_vec()))}),
+                    ..Default::default()};
+                v.publication.check(service.clock.as_ref())?;return Ok(R::Observation(result));
+            }
+            Some(Decision::Ordinary(pin))=>{
+                if pin.len()>8192 || !pin.starts_with(b"LSP1") || !v.value.data.is_empty()
+                    || v.value.head.ordinary.is_none() || v.value.head.accepted.is_some() || v.value.protected_policy.is_some() {
+                    return Err(ReadFailure::Unavailable);}
+                Some(wire::LanceScalarPlanningEvidence{decision:Some(ResultKind::OrdinaryPin(pin))})
+            }
+            None=>None
+        };
         let source = v.value.head.source;
         let protected=v.value.protected_policy.is_some();
         let frame=v.value.positive_blob.as_ref().and_then(|b|b.selected_frame.as_deref()).map(|r|wire::OriginalTaskFrameReference{
@@ -541,7 +575,7 @@ pub(super) async fn read(
                 sha256: file.content_sha256.to_vec(),
             }).collect(),
             original_sql_blob_release:None,original_sql_blob_field:None, original_extent_receipt_frame:frame,
-            original_blob_version_audit:None, blob_custody_counts:None, protected_policy:v.value.protected_policy,
+            original_blob_version_audit:None, blob_custody_counts:None, ordinary_scalar_plan, protected_policy:v.value.protected_policy,
             blob_head,
             manifest,
             commit_fingerprint,

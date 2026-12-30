@@ -276,7 +276,15 @@ message DatasetScanPartitionsRequest {
   LanceOssBlobLocationRequest original_oss_blob_location = 17;
   // Current same-table SELECT and ALTER requirements for original OSS field observation.
   bytes original_schema_authorization_scope = 18;
+  LanceScalarManifestInput ordinary_scalar_manifest = 20; // Metadata-only; cannot open any DATA object.
   LanceProtectedManifestInput protected_manifest_input = 19; // Strictly private original metadata-only scan.
+}
+message LanceScalarManifestInput {
+  string original_query_id = 1;
+  bytes original_acceptance_sha256 = 2;
+  bytes original_scalar_pin = 3;
+  bytes manifest_document = 4;
+  bytes coordinator_approval = 5;
 }
 message LanceProtectedManifestInput {
   string original_query_id = 1;

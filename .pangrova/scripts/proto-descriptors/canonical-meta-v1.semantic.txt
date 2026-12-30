@@ -5893,6 +5893,27 @@ file {
     field { name: "original_blob_reader" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobReaderSelection" json_name: "originalBlobReader" }
     field { name: "original_blob_custody_counts" number: 22 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "originalBlobCustodyCounts" }
     field { name: "original_blob_version_audit" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobVersionAuditQuery" json_name: "originalBlobVersionAudit" }
+    field { name: "ordinary_scalar_selection" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceScalarPlanSelection" json_name: "ordinaryScalarSelection" }
+  }
+  message_type {
+    name: "LanceScalarPlanSelection"
+    field { name: "query_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "queryId" }
+    field { name: "original_acceptance_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalAcceptanceSha256" }
+    field { name: "source_version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sourceVersion" }
+    field { name: "worker_preplan" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceScalarPreplanWorker" json_name: "workerPreplan" }
+  }
+  message_type {
+    name: "LanceScalarPreplanWorker"
+    field { name: "selected_worker" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.WorkerProcessFence" json_name: "selectedWorker" }
+    field { name: "original_scalar_pin" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalScalarPin" }
+    field { name: "unsigned_command_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "unsignedCommandSha256" }
+    field { name: "coordinator_approval" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "coordinatorApproval" }
+  }
+  message_type {
+    name: "LanceScalarPlanningEvidence"
+    field { name: "ordinary_pin" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryPin" }
+    field { name: "protected_policy_required" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "protectedPolicyRequired" }
+    oneof_decl { name: "decision" }
   }
   message_type {
     name: "LanceBlobVersionAuditQuery"
@@ -6053,6 +6074,7 @@ file {
     field { name: "original_blob_version_audit" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobVersionAudit" json_name: "originalBlobVersionAudit" }
     field { name: "original_sql_blob_field" number: 26 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobLogicalField" json_name: "originalSqlBlobField" }
     field { name: "original_sql_blob_release" number: 27 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobVersionAudit.ReleasedInput" json_name: "originalSqlBlobRelease" }
+    field { name: "ordinary_scalar_plan" number: 28 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceScalarPlanningEvidence" json_name: "ordinaryScalarPlan" }
     field { name: "blob_custody_counts" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobCustodyCounts" json_name: "blobCustodyCounts" }
     oneof_decl { name: "_protected_policy" }
   }

@@ -1,3 +1,4 @@
+#include "lance/LanceSqlReadPurpose.h"
 #include "lance/LanceRetainedBlobResultOperator.h"
 #include "lance/LanceClosureProfile.h"
 #include "capabilities/artifact/GeneratedInputWitnessReadOperator.h"
@@ -1342,7 +1343,7 @@ bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string
 void requireProtectedLanceTask(const proto::TaskRequest& request, std::string_view admission) {
   const auto hasPrivate = [](const auto& split) {
     const auto& p = split.file_detail().scan_partition();
-    return p.has_protected_lance_scalar_read() || !p.protected_lance_sql_pin().empty();
+    return pangrova::lance::hasSqlRead(p);
   };
   if (std::none_of(request.splits().begin(), request.splits().end(), hasPrivate)) return;
   if (admission.size() != 32 || request.task_kind() != proto::TASK_KIND_READ ||
@@ -1369,11 +1370,12 @@ void requireProtectedLanceTask(const proto::TaskRequest& request, std::string_vi
     throw std::invalid_argument("Protected SQL storage has a different provider, role, scope or source");
   }
   const auto& h = original.accepted_snapshot();
-  const auto& proof = original.protected_lance_scalar_read();
+  const bool ordinary = pangrova::lance::ordinarySqlRead(original);
+  pangrova::lance::visitSqlRead(original,[&](const auto& proof) {
   const auto positive = [](const std::string& d) { return d.size() == 32 &&
       std::any_of(d.begin(), d.end(), [](char c){ return c != 0; }); };
-  const auto& pin = original.protected_lance_sql_pin();
-  if (pin.size() != 125 || !pin.starts_with("LPN1") || (pin[4] != 1 && pin[4] != 2) ||
+  const auto& pin = pangrova::lance::sqlReadPin(original);
+  if (
       !constantTimeEqual(proof.issued_task_sha256(), std::string(admission)) || !positive(proof.worker_evidence_sha256()) ||
       !positive(h.exact_revision_scope_sha256()) || h.exact_revision_scope_sha256() != proof.exact_revision_scope_sha256() ||
       h.catalog().SerializeAsString() != first.catalog().SerializeAsString() || h.tenant_id() != request.security().tenant_id() ||
@@ -1386,9 +1388,9 @@ void requireProtectedLanceTask(const proto::TaskRequest& request, std::string_vi
       !proof.has_original_manifest() || proof.original_manifest().relative_path() != h.manifest_relative_path() ||
       proof.original_manifest().content_sha256().SerializeAsString() != h.manifest_sha256().SerializeAsString() ||
       h.size_bytes() == 0 || h.size_bytes() != proof.original_manifest().revision().size_bytes() || h.size_bytes() > 8U*1024*1024 ||
-      proof.original_data_size() < 1 || proof.original_data_size() > 256 || proof.source_fields_size() < 1 || proof.source_fields_size() > 256 ||
+      proof.original_data_size() < 1 || proof.original_data_size() > 256 || (ordinary ? proof.source_fields_size() != 0 : proof.source_fields_size() < 1 || proof.source_fields_size() > 256) ||
       proof.physical_projection_size() < 1 || proof.physical_projection_size() > 257 || proof.ByteSizeLong()>128U*1024 ||
-      (pin[4] == 1 ? static_cast<int>(h.closure_profile()) != 0 : static_cast<int>(h.closure_profile()) != 2)) {
+      (static_cast<int>(h.closure_profile()) != (pin[4] == 2 ? 2 : 0))) {
     throw std::invalid_argument("Protected SQL original source differs from Worker physical evidence");
   }
   std::unordered_set<std::string> paths;
@@ -1411,9 +1413,9 @@ void requireProtectedLanceTask(const proto::TaskRequest& request, std::string_vi
   for(auto& s:*network.mutable_splits()){
     const auto& f=s.file_detail().scan_partition();
     if(s.file_detail().file_format()!=proto::FILE_FORMAT_LANCE || !s.file_detail().has_scan_partition() ||
-       !f.has_accepted_snapshot() || !f.has_protected_lance_scalar_read() || f.has_external_lance() || f.has_exact_read_receipts() ||
-       f.accepted_snapshot().SerializeAsString()!=expectedHead || f.protected_lance_scalar_read().SerializeAsString()!=expectedProof ||
-       f.protected_lance_sql_pin()!=pin || s.source_id()!=first.source_id() || s.source_snapshot()!=first.source_snapshot() ||
+       !f.has_accepted_snapshot() || !pangrova::lance::hasSqlRead(f) || pangrova::lance::ordinarySqlRead(f) != ordinary || f.has_external_lance() || f.has_exact_read_receipts() ||
+       f.accepted_snapshot().SerializeAsString()!=expectedHead || pangrova::lance::visitSqlRead(f,[](const auto& v){return v.SerializeAsString();})!=expectedProof ||
+       pangrova::lance::sqlReadPin(f)!=pin || s.source_id()!=first.source_id() || s.source_snapshot()!=first.source_snapshot() ||
        s.data_object_id()!=first.data_object_id() || s.opaque_location()!=first.opaque_location() || s.start_offset()!=0 || s.length()!=0 ||
        s.connector_id()!="lance" || s.catalog().SerializeAsString()!=first.catalog().SerializeAsString() ||
        f.manifest_sha256().SerializeAsString()!=original.manifest_sha256().SerializeAsString() ||
@@ -1421,7 +1423,7 @@ void requireProtectedLanceTask(const proto::TaskRequest& request, std::string_vi
        (hasPrevious && f.partition_id()<=previous)) throw std::invalid_argument("Changed signed protected fragment roster");
     hasPrevious=true;previous=f.partition_id();
     auto* stripped=s.mutable_file_detail()->mutable_scan_partition();
-    stripped->clear_accepted_snapshot();stripped->clear_protected_lance_scalar_read();
+    stripped->clear_accepted_snapshot();if(ordinary)stripped->clear_ordinary_lance_scalar_read();else stripped->clear_protected_lance_scalar_read();
   }
   const auto size=network.ByteSizeLong();std::string bytes(size,'\0');
   {
@@ -1430,13 +1432,14 @@ void requireProtectedLanceTask(const proto::TaskRequest& request, std::string_vi
     if(!network.SerializeToCodedStream(&coded)||coded.HadError())throw std::invalid_argument("Invalid protected task canonical bytes");
   }
   if(!constantTimeEqual(sha256(bytes.data(),bytes.size()),std::string(admission)))throw std::invalid_argument("Original protected SQL seal changed");
+  });
 }
 
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request,
     std::string_view originalAdmissionDigest, bool paimonOssLogicalRead, bool icebergEqualityRead,
     bool managedOssParquetRead, bool materializationRead) {
   const bool protectedLance = split.file_detail().has_scan_partition() &&
-      split.file_detail().scan_partition().has_protected_lance_scalar_read();
+      pangrova::lance::hasSqlRead(split.file_detail().scan_partition());
   // Fixed-PK MOR and MOW are logical READs, not retained physical export/compute qualification.
   if ((pangrova::split::hasPaimonExactMembers(split) || pangrova::split::hasPaimonExactDeletionVector(split)
           || pangrova::split::requiresPaimonExactMorReader(split)

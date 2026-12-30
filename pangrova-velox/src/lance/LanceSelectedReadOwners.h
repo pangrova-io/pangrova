@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "lance/LanceOriginalReadOwners.h"
+#include "lance/LanceSqlReadPurpose.h"
 
 namespace pangrova::lance {
 
@@ -26,9 +27,9 @@ class LanceSelectedReadOwners final {
       const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
       std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
       Factory originalFactory) {
-    if (partition.has_protected_lance_scalar_read() || !partition.protected_lance_sql_pin().empty()) {
-      const auto& proof = partition.protected_lance_scalar_read();
-      if (!partition.has_protected_lance_scalar_read() || partition.protected_lance_sql_pin().size() != 125 ||
+    if (hasSqlRead(partition)) {
+      visitSqlRead(partition,[&](const auto& proof){
+      if (sqlReadPin(partition).size() != 125 ||
           !partition.has_accepted_snapshot() || partition.has_external_lance() || partition.has_exact_read_receipts() ||
           !storage.has_s3() || !proof.has_original_manifest() || proof.original_data_size() < 1 || proof.original_data_size() > 256) {
         throw std::invalid_argument("Incomplete protected SQL immutable read source");
@@ -37,6 +38,7 @@ class LanceSelectedReadOwners final {
       for (const auto& receipt : proof.original_data()) members.push_back(&receipt);
       owners_ = std::make_unique<LanceOriginalReadOwners>(partition.accepted_snapshot(), members, storage, originalTenant,
           std::move(originalLease), originalDeadlineEpochMs, until, std::move(originalFactory));
+      });
       return;
     }
     if (partition.has_accepted_snapshot() == partition.has_external_lance() || !partition.has_exact_read_receipts()

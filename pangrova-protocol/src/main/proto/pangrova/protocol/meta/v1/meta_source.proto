@@ -3112,6 +3112,26 @@ message ReadLanceDeclarationRequest {
   bool original_blob_custody_counts = 22;
   // Counts only, for one authorized immutable source and exact current Raft head.
   LanceBlobVersionAuditQuery original_blob_version_audit = 23;
+  LanceScalarPlanSelection ordinary_scalar_selection = 24;
+}
+message LanceScalarPlanSelection {
+  string query_id = 1;
+  bytes original_acceptance_sha256 = 2;
+  // Zero selects the current positive committed Raft version; never provider latest.
+  uint64 source_version = 3;
+  LanceScalarPreplanWorker worker_preplan = 4;
+}
+message LanceScalarPreplanWorker {
+  WorkerProcessFence selected_worker = 1;
+  bytes original_scalar_pin = 2;
+  bytes unsigned_command_sha256 = 3;
+  bytes coordinator_approval = 4;
+}
+message LanceScalarPlanningEvidence {
+  oneof decision {
+    bytes ordinary_pin = 1; // Exact accepted query, live auth, deploy, journal and original manifest.
+    bytes protected_policy_required = 2; // Real installed policy digest; no object metadata is returned.
+  }
 }
 message LanceBlobVersionAuditQuery {
   uint64 expected_head_version = 1;
@@ -3262,6 +3282,7 @@ message LanceDeclarationObservation {
   LanceBlobVersionAudit original_blob_version_audit = 25;
   LanceBlobLogicalField original_sql_blob_field = 26;
   LanceBlobVersionAudit.ReleasedInput original_sql_blob_release = 27;
+  LanceScalarPlanningEvidence ordinary_scalar_plan = 28;
   LanceBlobCustodyCounts blob_custody_counts = 24; // Exclusive business projection: no object receipts or declaration.
 }
 message LanceBlobCustodyCounts {

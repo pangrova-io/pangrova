@@ -86,7 +86,7 @@ public final class SubmitTaskRequest {
             CopySourceReadHttp.RedeemRequest copySourceRead, ByteString approval) {
         this.taskApproval = approval;
         this.taskRequest = Objects.requireNonNull(taskRequest, "taskRequest must not be null");
-        if (taskRequest.getSplitsList().stream().anyMatch(s -> s.getFileDetail().getScanPartition().hasProtectedLanceScalarRead())) {
+        if (taskRequest.getSplitsList().stream().anyMatch(s -> s.getFileDetail().getScanPartition().hasProtectedLanceScalarRead() || s.getFileDetail().getScanPartition().hasOrdinaryLanceScalarRead())) {
             throw new SecurityException("Protected Lance physical sources are private to the selected Worker");
         }
         if (taskRequest.getSerializedSize() == 0) {

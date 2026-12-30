@@ -70,7 +70,7 @@ impl Inputs<'_> {
         };
         let (page, rows) = crate::read::scan::select_rows(input, manifest, selection, request.metadata_budget_bytes,
             async |receipt| self.open(receipt).await).await?;
-        let partitions = page.partitions.into_iter().map(|entry| ScanPartitionDetail { protected_lance_scalar_read: None, protected_lance_sql_pin: Vec::new(),
+        let partitions = page.partitions.into_iter().map(|entry| ScanPartitionDetail { ordinary_lance_scalar_read:None, ordinary_lance_scalar_pin:Vec::new(), protected_lance_scalar_read: None, protected_lance_sql_pin: Vec::new(),
             partition_id: entry.partition_id, physical_rows: entry.physical_rows, visible_rows: entry.visible_rows,
             manifest_sha256: accepted.manifest_sha256.clone(), physical_schema_sha256: accepted.physical_schema_sha256.clone(),
             accepted_snapshot: Some(accepted.clone()), exact_read_receipts: None, external_lance: None,

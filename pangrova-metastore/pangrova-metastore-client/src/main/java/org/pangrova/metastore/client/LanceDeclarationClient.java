@@ -137,6 +137,66 @@ public final class LanceDeclarationClient {
         return receipt.getAppliedRevision();
     }
 
+    public LanceScalarRead.Decision scalarPlanning(SourceCoordinatorActor actor, Name name, String queryId,
+            String acceptance, long version, Instant deadline, MetaCallDeadline workflow) {
+        if(queryId==null || queryId.isBlank() || queryId.length()>128 || version<0)throw invalid(ERROR);
+        var source=request(actor,name,deadline).setOrdinaryScalarSelection(
+                org.pangrova.protocol.meta.v1.LanceScalarPlanSelection.newBuilder().setQueryId(queryId)
+                        .setOriginalAcceptanceSha256(ByteString.copyFrom(digestBytes(acceptance))).setSourceVersion(version)).build();
+        return scalarObservation(name,source,deadline,workflow);
+    }
+    public ReadLanceDeclarationRequest scalarPreplanRequest(SourceCoordinatorActor actor,Name name,String query,
+            String accepted,LanceScalarRead.Ordinary selected,Instant deadline) {
+        return request(actor,name,deadline).setTableUuid(id(selected.uuid())).setPhysicalId(selected.source().tableId())
+                .setDatasetUri(selected.source().datasetUri()).setOrdinaryScalarSelection(org.pangrova.protocol.meta.v1.LanceScalarPlanSelection
+                    .newBuilder().setQueryId(query).setOriginalAcceptanceSha256(ByteString.copyFrom(digestBytes(accepted)))
+                    .setSourceVersion(selected.version())).build();
+    }
+    LanceScalarRead.Decision scalarObservation(Name name,ReadLanceDeclarationRequest source,Instant deadline,MetaCallDeadline workflow) {
+        var queryId=source.getOrdinaryScalarSelection().getQueryId();var version=source.getOrdinaryScalarSelection().getSourceVersion();
+        var method=MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceDeclarationMethod(),ReadLanceDeclarationResponse.parser(),MAX_FRAME);
+        workflow.limit(deadline);var result=MetaClient.unary(channel,method,source,MAX_FRAME,workflow);
+        if(!result.hasObservation())throw invalid("No original Lance SQL planning decision");
+        var row=result.getObservation();
+        if(!row.getSelection().equals(source) || !row.hasOrdinaryScalarPlan() || row.hasProtectedPolicy()
+                || row.hasOriginalSqlBlobRelease() || row.hasOriginalSqlBlobField()
+                || row.hasOriginalBlobVersionAudit() || row.hasBlobCustodyCounts() || row.hasOriginalExtentReceiptFrame()
+                || row.hasBlobHead() || row.hasMaintenance() || row.getDataFilesCount()!=0)throw invalid(ERROR);
+        var observed=ReadObservationChecks.requireReadCut(route,row.getSelection().getRoute(),row.getApplied(),row.getObservedAt(),deadline);
+        workflow.limit(ReadObservationChecks.requireExpiry(observed,row.getObservationExpiresAt(),deadline,ERROR));
+        var choice=row.getOrdinaryScalarPlan();
+        if(choice.hasProtectedPolicyRequired()){
+            var hidden=row.toBuilder().clearSelection().clearApplied().clearObservedAt().clearObservationExpiresAt().clearOrdinaryScalarPlan().build();
+            if(!hidden.equals(LanceDeclarationObservation.getDefaultInstance()))throw invalid(ERROR);
+            return new LanceScalarRead.ProtectedRequired(digest(choice.getProtectedPolicyRequired()));
+        }
+        if(!choice.hasOrdinaryPin() || !row.hasManifest() || row.getHeadRevision()!=Math.addExact(row.getVersion(),1)
+                || row.getVersion()<=0 || version>0 && version!=row.getVersion() || row.getRowCount()<0
+                || row.getTableUuid().size()!=16 || row.getDeclaration().isEmpty() || row.getDeclaration().size()>MAX_DOCUMENT
+                || !row.getDatasetUri().startsWith("s3://") || !row.getDatasetUri().endsWith("/"+row.getPhysicalId()+".lance")
+                || !row.getDeclarationSha256().equals(ByteString.copyFrom(Sha256Digests.sha256().digest(row.getDeclaration().toByteArray()))))throw invalid(ERROR);
+        var id=row.getTableUuid().asReadOnlyByteBuffer();var uuid=new UUID(id.getLong(),id.getLong());
+        var physical=new SourcePublicationIntentCodec.SourceIdentity(name.tenant(),name.catalog(),name.schema(),name.table(),
+                row.getPhysicalId(),row.getDatasetUri(),name.catalogIncarnation(),row.getGeneration(),name.catalogRevision(),digest(row.getExactStorageScopeSha256()));
+        if(!uuid.equals(originalPhysicalUuid(name.tenant(),name.catalog(),name.catalogIncarnation(),physical.tableId(),physical.generation())))throw invalid(ERROR);
+        String fingerprint=digest(row.getCommitFingerprint());var manifest=manifest(physical.datasetUri(),fingerprint,physical.exactStorageScopeSha256(),row.getManifest());
+        var raw=ByteString.copyFrom(encode(out->{
+            out.writeInt(0x4c535031);SourcePublicationIntentCodec.writeSourceIdentity(out,physical);
+            SourceCatalogIntentCodec.frame(out,queryId.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            SourceCatalogIntentCodec.frame(out,name.principal().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            for(long n:new long[]{name.authorizationRevision(),row.getVersion(),row.getHeadRevision(),row.getRowCount()})out.writeLong(n);
+            for(var h:java.util.List.of(source.getOrdinaryScalarSelection().getOriginalAcceptanceSha256(),row.getDeclarationSha256(),
+                    row.getSchemaSha256(),row.getCommitFingerprint(),row.getHeadPayloadSha256()))out.write(digestBytes(digest(h)));
+            out.writeByte(1);out.write(digestBytes(physical.exactStorageScopeSha256()));
+            SourceCatalogIntentCodec.frame(out,row.getManifest().getObjectKey().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            SourceCatalogIntentCodec.frame(out,row.getManifest().getVersionId().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.writeLong(manifest.revision().sizeBytes());out.write(digestBytes(manifest.sha256()));
+        }));
+        if(raw.size()>8192 || !raw.equals(choice.getOrdinaryPin()))throw invalid(ERROR);
+        return new LanceScalarRead.Ordinary(physical,uuid,row.getHeadRevision(),row.getVersion(),row.getRowCount(),fingerprint,
+                digest(row.getSchemaSha256()),row.getDeclaration(),manifest,raw);
+    }
+
     /** The original SQL-specific view. It cannot yield raw members, an object reader, unfiltered statistics or a Blob receipt. */
     public LanceProtectedRead.Selection protectedSelection(SourceCoordinatorActor actor, Name name, String originalQuery,
             String originalAcceptance, long version, Instant deadline, MetaCallDeadline workflow) {
@@ -162,7 +222,7 @@ public final class LanceDeclarationClient {
         workflow.limit(deadline);var response=MetaClient.unary(channel,method,original,MAX_FRAME,workflow);
         if(response.hasUnavailable())throw new IllegalStateException("Protected Lance selection refused "+SourceAuthorityChecks.requireReason(response.getUnavailable()));
         var row=response.getObservation();
-        if(!response.hasObservation() || !row.getSelection().equals(original) || row.hasOriginalSqlBlobRelease() || row.hasOriginalSqlBlobField() || row.hasOriginalBlobVersionAudit() || !row.hasProtectedPolicy()
+        if(!response.hasObservation() || !row.getSelection().equals(original) || row.hasOrdinaryScalarPlan() || row.hasOriginalSqlBlobRelease() || row.hasOriginalSqlBlobField() || row.hasOriginalBlobVersionAudit() || !row.hasProtectedPolicy()
                 || row.getVersion()<=0 || version!=0 && row.getVersion()!=version || row.getHeadRevision()<=0 || row.getRowCount()!=0 || row.hasBlobHead() || !row.hasManifest()
                 || row.getDataFilesCount()!=0 || row.hasMaintenance() || !row.getCommitFingerprint().isEmpty() || !row.getHeadPayloadSha256().isEmpty()
                 || row.getTableUuid().size()!=16 || row.getDeclaration().isEmpty() || row.getDeclaration().size()>MAX_DOCUMENT)throw invalid(ERROR);
@@ -843,7 +903,7 @@ public final class LanceDeclarationClient {
                     + SourceAuthorityChecks.requireReason(response.getUnavailable()));
         }
         var row = response.getObservation();
-        if (!response.hasObservation() || !row.getSelection().equals(request) || row.hasBlobCustodyCounts() || row.hasOriginalSqlBlobRelease() || row.hasOriginalSqlBlobField() || row.hasOriginalBlobVersionAudit() || row.hasProtectedPolicy()
+        if (!response.hasObservation() || !row.getSelection().equals(request) || row.hasOrdinaryScalarPlan() || row.hasBlobCustodyCounts() || row.hasOriginalSqlBlobRelease() || row.hasOriginalSqlBlobField() || row.hasOriginalBlobVersionAudit() || row.hasProtectedPolicy()
                 || row.hasOriginalExtentReceiptFrame() != (request.hasOriginalAppend() && request.getOriginalAppend().hasMember() || request.hasOriginalBlobReader() && request.getOriginalBlobReader().hasMember()
                     || request.hasDatasetOriginal() && request.getDatasetOriginal().hasOriginalBlobRead() && request.getDatasetOriginal().getOriginalBlobRead().hasMember())
                 || row.getDeclaration().isEmpty() || row.getDeclaration().size() > MAX_DOCUMENT

@@ -23,6 +23,7 @@ pub mod reader;
 pub mod official_btree;
 pub mod read_control;
 pub mod protected_task;
+pub mod scalar_read;
 pub mod preplan;
 
 pub const TAG: u8 = 102;
@@ -166,6 +167,7 @@ pub struct Query {
     pub original: Option<(u64, Hash)>,
     pub dataset: Option<DatasetOriginal>,
     pub protected: Option<(String,Hash,u64)>,
+    pub scalar: Option<scalar_read::Owner>,
     pub maintenance: Option<Maintenance>,
     pub coordinator: String,
     pub incarnation: String,
@@ -204,6 +206,7 @@ pub struct Observation {
     pub sql_release: Option<[u64;3]>,
     /// Only policy and schema are observable; the service withholds raw object receipts.
     pub protected_policy: Option<Vec<u8>>,
+    pub scalar: Option<scalar_read::Decision>,
     pub positive_blob:Option<PositiveBlobHead>,
     pub data: Vec<crate::object::ImmutableObjectRef>,
     pub valid_through: InstantValue,

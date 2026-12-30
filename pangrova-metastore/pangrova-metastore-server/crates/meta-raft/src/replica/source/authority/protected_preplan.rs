@@ -20,7 +20,7 @@ fn signer(p: &Worker, provider: &CryptoProvider) -> Option<([u8; 32], u64)> {
     if !p.valid() {
         return None;
     }
-    let mut raw = p.approval.strip_prefix(b"PPW1")?;
+    let mut raw = p.approval.strip_prefix(if p.scalar(){b"SPW1"}else{b"PPW1"})?;
     if frame(&mut raw)? != p.wire_query
         || frame(&mut raw)? != p.wire_fence
         || frame(&mut raw)? != p.pin
@@ -43,7 +43,7 @@ fn signer(p: &Worker, provider: &CryptoProvider) -> Option<([u8; 32], u64)> {
         return None;
     }
     let cut = p.approval.len().checked_sub(raw.len())?;
-    let mut message = b"pangrova.lance-protected-manifest-preplan.v1\0".to_vec();
+    let mut message = if p.scalar(){b"pangrova.lance-ordinary-scalar-manifest.v1\0".to_vec()}else{b"pangrova.lance-protected-manifest-preplan.v1\0".to_vec()};
     message.extend(&p.approval[..cut]);
     verify_tls13_signature(
         &message,
@@ -75,6 +75,7 @@ pub(super) async fn read(
             if route.scope_id != SECURITY_SOURCE_PUBLICATION_SCOPE {
                 return Ok(Err(ReadFailure::StaleRoute));
             }
+            if proof.scalar()!=query.scalar.is_some() || !proof.scalar()!=query.protected.is_some() {return Ok(Err(ReadFailure::PermissionDenied));}
             let provider = inner.crypto_provider()?;
             let Some((leaf, enrollment)) = signer(&proof, provider) else {
                 return Ok(Err(ReadFailure::PermissionDenied));

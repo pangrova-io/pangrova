@@ -32,12 +32,16 @@ public final class LanceProtectedPreplan {
                 || source.getCatalogRevision()!=unsigned.getCatalog().getCatalogRevision() || enrollment<=0
                 || !worker.hasIdentity() || worker.getGeneration()<=0 || worker.getFencingToken()<=0
                 || !MetaWireCodec.decodeInstant(source.getAbsoluteDeadline()).equals(Instant.ofEpochMilli(unsigned.getDeadlineEpochMs())))throw denied();
+        return signBound(false,source,worker,pin.bytes(),ProtectedLanceManifestContract.commandDigest(unsigned),enrollment,leaf,key);
+    }
+    static ByteString signBound(boolean scalar,ReadLanceDeclarationRequest source,WorkerProcessFence worker,ByteString compact,ByteString command,
+            long enrollment,X509Certificate leaf,PrivateKey key) {
         try{
-            var out=new ByteArrayOutputStream();var data=new DataOutputStream(out);data.writeInt(0x50505731);
-            frame(data,source.toByteString());frame(data,worker.toByteString());frame(data,pin.bytes());
-            ProtectedLanceManifestContract.commandDigest(unsigned).writeTo(out);data.writeLong(enrollment);
+            var out=new ByteArrayOutputStream();var data=new DataOutputStream(out);data.writeInt(scalar?0x53505731:0x50505731);
+            frame(data,source.toByteString());frame(data,worker.toByteString());frame(data,compact);
+            command.writeTo(out);data.writeLong(enrollment);
             frame(data,ByteString.copyFrom(leaf.getEncoded()));
-            var message=new ByteArrayOutputStream();message.write("pangrova.lance-protected-manifest-preplan.v1\0".getBytes(StandardCharsets.US_ASCII));
+            var message=new ByteArrayOutputStream();message.write((scalar?"pangrova.lance-ordinary-scalar-manifest.v1\0":"pangrova.lance-protected-manifest-preplan.v1\0").getBytes(StandardCharsets.US_ASCII));
             out.writeTo(message);ReadTaskApproval.appendSignature(data,message.toByteArray(),key);
             if(out.size()>3072)throw denied();return ByteString.copyFrom(out.toByteArray());
         }catch(IOException|java.security.GeneralSecurityException e){throw new IllegalStateException("Cannot sign protected metadata observation",e);}

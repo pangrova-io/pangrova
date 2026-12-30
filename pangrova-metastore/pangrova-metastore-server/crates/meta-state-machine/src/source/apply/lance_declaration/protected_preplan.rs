@@ -20,11 +20,13 @@ pub fn read_lance_preplan(
     membership: meta_protocol::storage::PersistedStoredMembership,
     limits: crate::ApplyLimits,
 ) -> io::Result<Option<Observation>> {
-    let Some((_, _, version)) = &query.protected else {
-        return Ok(None);
+    let version=match (&query.scalar,&query.protected){
+        (Some(owner),None) if proof.scalar()=>owner.version,
+        (None,Some((_,_,version))) if !proof.scalar()=>*version,
+        _=>return Ok(None),
     };
     if query.by_name()
-        || *version == 0
+        || version == 0
         || query.maintenance.is_some()
         || query.reader.is_some()
         || query.dataset.is_some()
@@ -86,6 +88,18 @@ pub fn read_lance_preplan(
     else {
         return Ok(None);
     };
+    if proof.scalar(){
+        let Some(meta_protocol::source::lance::scalar_read::Decision::Ordinary(raw))=&value.scalar else{return Ok(None);};
+        let Some(original)=&value.head.ordinary else{return Ok(None);};
+        if value.protected_policy.is_some() || !value.data.is_empty() || value.head.accepted.is_some()
+            || value.head.version!=version || !raw.starts_with(b"LSP1"){return Ok(None);}
+        use sha2::{Digest,Sha256};
+        let mut pin=b"LSN1".to_vec();pin.push(3);
+        for n in [query.authorization_revision,version,value.head.head_revision]{pin.extend(n.to_be_bytes());}
+        pin.extend(Sha256::digest(raw));pin.extend(original.fingerprint);pin.extend(original.manifest.content_sha256);
+        if pin!=proof.pin{return Ok(None);}
+        value.valid_through=value.valid_through.min(member.expires_at);return Ok(Some(value));
+    }
     let Some(raw) = value.protected_policy.as_deref() else {
         return Ok(None);
     };
@@ -118,7 +132,7 @@ pub fn read_lance_preplan(
     expected.extend(Sha256::digest(&raw[6..6 + n]));
     expected.extend(fingerprint);
     expected.extend(manifest);
-    if expected != proof.pin || value.head.version != *version {
+    if expected != proof.pin || value.head.version != version {
         return Ok(None);
     }
     value.valid_through = value.valid_through.min(member.expires_at);

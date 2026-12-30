@@ -56,7 +56,7 @@ pub(in crate::source) fn authorize(s:&mut Selected<'_,'_>,i:&Intent,route:&MetaS
             let q=lance::Query{coordinator:r.owner.owner_id.clone(),incarnation:r.owner.owner_incarnation.clone(),table:r.table.clone(),
                 table_uuid:r.uuid,catalog_incarnation:r.incarnation.clone(),catalog_revision:r.catalog_revision,
                 physical_id:d.source.table_id.clone(),dataset_uri:d.source.dataset_uri.clone(),principal:r.actor.principal.clone(),
-                authorization_revision:r.authorization_revision,blob_audit:None,custody_counts:false,append:None,reader:None,original:None,dataset:None,protected:None,maintenance:None};
+                authorization_revision:r.authorization_revision,blob_audit:None,custody_counts:false,append:None,reader:None,original:None,dataset:None,scalar:None, protected:None,maintenance:None};
             let Some(SourceCell::Head(head))=s.source(published::source_head_key(g,&d.source).map_err(err)?)? else{return Ok(None)};
             if head.accepted.is_none() || head.ordinary.is_some(){return Ok(None);}
             let Some(frozen)=super::lance_declaration::dataset_blob::read(s,&q,&held,&req,head,d,grant_expiry,now)? else{return Ok(None)};

@@ -1,3 +1,4 @@
+#include "lance/LanceSqlReadPurpose.h"
 // TaskExecutor: Orchestrator that delegates to TaskLifecycle,
 // PlanExecutionDriver, and TaskOutputRouter.
 //
@@ -40,7 +41,7 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
     const bool scalar = detail.has_lance_scalar_index();
     const bool official = detail.has_lance_official_index();
     const bool history = detail.has_lance_realtime_history();
-    const bool protectedRead = detail.has_scan_partition() && detail.scan_partition().has_protected_lance_scalar_read();
+    const bool protectedRead = detail.has_scan_partition() && lance::hasSqlRead(detail.scan_partition());
     if (!protectedRead && !scalar && !official && !history && (!detail.has_scan_partition() ||
         !detail.scan_partition().has_exact_read_receipts())) continue;
     const auto& partition = detail.scan_partition();
@@ -78,8 +79,8 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
                 : history ? (!read || !split.selected_realtime_history_qualified ||
                     !events.has_stage() || !events.stage().has_accepted_base() || !events.has_manifest())
                 : protectedRead ? (!read || !config.is_result_task || !partition.has_accepted_snapshot() ||
-                    partition.has_exact_read_receipts() || observed || split.selected_oss_qualified || partition.protected_lance_sql_pin().size() != 125 ||
-                    split.data_object_id != partition.protected_lance_scalar_read().physical_id())
+                    partition.has_exact_read_receipts() || observed || split.selected_oss_qualified || lance::sqlReadPin(partition).size() != 125 ||
+                    split.data_object_id != lance::visitSqlRead(partition,[](const auto& p){return p.physical_id();}))
                 : observed ? (!read || !split.selected_oss_qualified || partition.has_accepted_snapshot())
                 : ((!read && !exportPartition && !retainedCompute) || !partition.has_accepted_snapshot()))
         || split.selected_lance || !(observed ? external.has_catalog() : accepted.has_catalog()) ||

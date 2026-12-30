@@ -25,10 +25,11 @@ fn hash(bytes: &[u8]) -> Checksum {
 /// Invoked exclusively after the Worker admission verifies the coordinator proof.
 /// Neither pin nor metadata confers a row-read capability. Return no object paths.
 pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
-    let p = q
-        .protected_manifest_input
-        .take()
-        .ok_or("Missing protected metadata mode")?;
+    let (query, acceptance, approval, document, pin, scalar) = match (q.protected_manifest_input.take(),q.ordinary_scalar_manifest.take()) {
+        (Some(p),None)=>(p.original_query_id,p.original_acceptance_sha256,p.coordinator_approval,p.manifest_document,p.original_policy_pin,false),
+        (None,Some(p))=>(p.original_query_id,p.original_acceptance_sha256,p.coordinator_approval,p.manifest_document,p.original_scalar_pin,true),
+        _=>return Err("Expected exactly one signed manifest-only purpose".into()),
+    };
     let s = q
         .security
         .as_ref()
@@ -45,8 +46,7 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
         .revision
         .as_ref()
         .ok_or("Missing immutable source revision")?;
-    let pin = &p.original_policy_pin;
-    let size = p.manifest_document.len();
+    let size = document.len();
     if !(1..=MAX_DOCUMENT).contains(&size)
         || q.metadata_budget_bytes != size as u64
         || q.version == 0
@@ -64,21 +64,21 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
         || c.catalog_revision == 0
         || c.catalog_incarnation_id.is_empty()
         || c.connector_provider != "lance"
-        || p.original_query_id.is_empty()
-        || p.original_query_id.len() > 256
-        || p.original_acceptance_sha256.len() != 32
-        || p.original_acceptance_sha256.iter().all(|x| *x == 0)
-        || !(65..=3072).contains(&p.coordinator_approval.len())
+        || query.is_empty()
+        || query.len() > 256
+        || acceptance.len() != 32
+        || acceptance.iter().all(|x| *x == 0)
+        || !(65..=3072).contains(&approval.len())
         || pin.len() != 125
-        || &pin[..4] != b"LPN1"
-        || !matches!(pin[4], 1 | 2)
+        || (scalar && (&pin[..4]!=b"LSN1" || pin[4]!=3))
+        || (!scalar && (&pin[..4]!=b"LPN1" || !matches!(pin[4],1|2)))
     {
         return Err("Invalid bounded protected SQL metadata request".into());
     }
     let version = u64::from_be_bytes(pin[13..21].try_into().unwrap());
     let auth = u64::from_be_bytes(pin[5..13].try_into().unwrap());
     let head = u64::from_be_bytes(pin[21..29].try_into().unwrap());
-    let digest = Sha256::digest(&p.manifest_document);
+    let digest = Sha256::digest(&document);
     let provider = crate::table::managed_reference::ordinary_provider(&q.dataset_uri)?;
     let uri = url::Url::parse(&q.dataset_uri).map_err(|e| e.to_string())?;
     let identity: String = pin[61..93].iter().map(|b| format!("{b:02x}")).collect();
@@ -90,7 +90,7 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
         || pin[29..61].iter().all(|x| *x == 0)
         || pin[61..93].iter().all(|x| *x == 0)
         || pin[93..125] != digest[..]
-        || pin[4] == 1 && uri.scheme() != "s3"
+        || (scalar || pin[4] == 1) && uri.scheme() != "s3"
         || r.provider != provider as i32
         || r.scope_sha256.len() != 32
         || r.scope_sha256.iter().all(|x| *x == 0)
@@ -110,7 +110,7 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
     let path = Path::parse(&expected).map_err(|e| e.to_string())?;
     let store = Arc::new(InMemory::new());
     store
-        .put(&path, p.manifest_document.into())
+        .put(&path, document.into())
         .await
         .map_err(|e| e.to_string())?;
     let sdk = crate::storage::sdk::scoped_lance_store(store);
@@ -128,6 +128,7 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
     crate::read::row_lineage::require_readable_fragments(&manifest).map_err(|e| e.to_string())?;
     manifest.schema.validate().map_err(|e| e.to_string())?;
     let schema = arrow_schema::Schema::from(&manifest.schema);
+    if scalar && !crate::read::physical_file::ordinary_sql_scalar_schema(&schema) { return Err("Ordinary scalar SQL requires an entirely primitive physical schema".into()); }
     let shape =
         crate::read::physical_file::physical_shape_digest(&schema).map_err(|e| e.to_string())?;
     if q.physical_schema_sha256.as_ref() != Some(&hash(&shape))
@@ -175,7 +176,8 @@ pub(crate) async fn page(mut q: Request) -> Result<Page, String> {
             visible_rows: visible,
             manifest_sha256: Some(hash(&digest)),
             physical_schema_sha256: Some(hash(&shape)),
-            protected_lance_sql_pin: pin.clone(),
+            protected_lance_sql_pin: if scalar {vec![]} else {pin.clone()},
+            ordinary_lance_scalar_pin: if scalar {pin.clone()} else {vec![]},
             ..Default::default()
         });
     }
@@ -314,6 +316,20 @@ mod tests {
                 }),
                 ..Default::default()
             };
+            // Independent ordinary purpose, same real official immutable manifest. Never reuse the protected pin.
+            let mut ordinary=q.clone();let original=ordinary.protected_manifest_input.take().unwrap();
+            let mut scalar_pin=original.original_policy_pin;scalar_pin[..4].copy_from_slice(b"LSN1");scalar_pin[4]=3;
+            ordinary.ordinary_scalar_manifest=Some(crate::canonical::pangrova::protocol::v2::LanceScalarManifestInput{
+                original_query_id:original.original_query_id,original_acceptance_sha256:original.original_acceptance_sha256,
+                original_scalar_pin:scalar_pin.clone(),manifest_document:original.manifest_document,coordinator_approval:original.coordinator_approval,
+            });
+            let plain=page(ordinary.clone()).await.unwrap();
+            assert_eq!(plain.total_partitions,2);
+            assert_eq!(plain.original_fields[0].field_id,Some(sdk.manifest().schema.fields[0].id));
+            assert_eq!(plain.partitions[0].ordinary_lance_scalar_pin,scalar_pin);
+            assert!(plain.partitions[0].protected_lance_sql_pin.is_empty() && plain.partitions[0].exact_read_receipts.is_none());
+            ordinary.protected_manifest_input=q.protected_manifest_input.clone();
+            assert!(page(ordinary).await.is_err());
             let first = page(q.clone()).await.unwrap();
             assert_eq!(first.total_partitions, 2);
             assert!(first.has_more);

@@ -1,4 +1,5 @@
 #pragma once
+#include "lance/LanceSqlReadPurpose.h"
 
 #include <cstdint>
 #include <memory>
@@ -106,8 +107,8 @@ class LanceSelectedPartitionReader final {
         reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size(), slots.data(), slots.size()));
     if (!handle_) throw LanceSelectedReadTask::failure("Cannot open original selected Lance partition");
     task_->requireActive();
-    const auto& columns = partition.has_protected_lance_scalar_read()
-        ? partition.protected_lance_scalar_read().physical_projection() : partition.exact_read_receipts().physical_projection();
+    const auto& columns = hasSqlRead(partition)
+        ? visitSqlRead(partition,[](const auto& proof)->const auto& {return proof.physical_projection();}) : partition.exact_read_receipts().physical_projection();
     projection_.assign(columns.begin(), columns.end());
   }
 
