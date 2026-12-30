@@ -1873,6 +1873,40 @@ pub(crate) async fn read_ordinary_iceberg_preparation(
     Ok(result)
 }
 
+pub(crate) async fn read_ordinary_native_original(
+    root: &ActualRaft,
+    route: MetaScopeRoute,
+    query: meta_protocol::managed::format::OrdinaryNativeQuery,
+    certificate: [u8; 32],
+    deadline: ReadDeadline,
+    clock: Arc<dyn TrustedReadClock>,
+) -> Result<CoordinatorMetadataRead<meta_protocol::managed::iceberg::OrdinaryAppendObservation>, ReadFailure> {
+    let mut result = with_coordinator_metadata(
+        root,
+        route,
+        certificate,
+        deadline,
+        clock.clone(),
+        move |inner, view, selected, applied, observed, target, actor| {
+            meta_state_machine::source::read_ordinary_native_original(
+                view,
+                selected.generation,
+                applied,
+                target,
+                &query,
+                actor,
+                observed,
+                crate::codec::stored_from_library(&selected.applied.1),
+                inner.apply_limits,
+                inner.crypto_provider()?,
+            )
+        },
+    )
+    .await?;
+    result.limit_publication(clock.as_ref(), result.value.valid_through)?;
+    Ok(result)
+}
+
 pub(crate) async fn read_write_quality_rules(
     root: &ActualRaft,
     route: MetaScopeRoute,

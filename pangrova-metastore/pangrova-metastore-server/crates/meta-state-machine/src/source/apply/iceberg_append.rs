@@ -127,7 +127,30 @@ pub(in crate::source) fn authorize_transfer(
     provider: &rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<SourceAuthorization>> {
     let OriginalAction::Ack(proof) = &i.action else {
-        return authorize(selected, &i.slot.owner, route, now, provider);
+        let auth=authorize(selected, &i.slot.owner, route, now, provider)?;
+        if auth.is_none(){return Ok(None);}
+        let owner=&i.slot.owner.write.owner; let g=selected.generation;
+        let Some((rev,SourceCell::ManagedFormatJournal(j)))=selected.table_cell::<SourceCell>(published::original_journal_key(g,&owner.execution_id).map_err(err)?)? else{return Ok(None);};
+        let Some((original,SourceCell::OrdinaryNativeAdmission(a)))=selected.table_cell::<SourceCell>(published::ordinary_native_admission_key(g,&owner.execution_id).map_err(err)?)? else{return Ok(None);};
+        if rev!=j.current_applied().index || original!=j.created.index || a.request.owner!=i.slot.owner || a.require_journal(&j).is_err() || selected.exhausted{return Ok(None);}
+        use meta_protocol::managed::{format::ManagedFormatJournalPhase,slots::{NativeSlotKind,NativeSlotPhase}};
+        let ok=match (&j.phase,&i.action){
+            (ManagedFormatJournalPhase::PendingNeverDispatched,OriginalAction::Reserve)=>true,
+            (ManagedFormatJournalPhase::Staging{window,..},action)=>{
+                let Some(original)=window.active.iter().find(|n|n.plan.kind==NativeSlotKind::IcebergOriginal&&n.plan.target==i.slot.target) else{return Ok(None);};
+                // A real provider admission or independent verification is mandatory; a name
+                // reservation, original account inspection or caller assertion alone cannot PUT.
+                match (action,&original.phase){
+                    (OriginalAction::Reserve,_)=>true,
+                    (OriginalAction::Start,NativeSlotPhase::Admitted(_))=>true,
+                    (OriginalAction::Verify(proof), NativeSlotPhase::Verified(v))=>v.ack.original==proof.revision,
+                    _=>false,
+                }
+            }
+            _=>false,
+        };
+        if !ok{return Ok(None);}
+        return Ok(auth);
     };
     let g = selected.generation;
     let Some((rev, SourceCell::OrdinaryIcebergAppendSlot(s))) =
@@ -189,6 +212,20 @@ impl Transition<'_> {
                 if existing.is_some() || custody.is_some() {
                     return Err(conflict());
                 }
+                // Claim existing ordinary sidecar and actual native window/name in ONE selected CAS.
+                // No grant to start I/O follows until the independent provider has admitted this slot.
+                let journal_key=published::original_journal_key(g,&slot.owner.write.owner.execution_id).map_err(err)?;
+                let custody_key=published::native_global_name_custody_key(g).map_err(err)?;
+                let Some((jr,SourceCell::ManagedFormatJournal(j)))=selected.table_cell::<SourceCell>(journal_key.clone())? else{return Err(conflict());};
+                let Some((cr,SourceCell::NativeNameCustody(names)))=selected.table_cell::<SourceCell>(custody_key.clone())? else{return Err(conflict());};
+                if jr!=j.current_applied().index ||cr!=names.changed_at.index{return Err(conflict());}
+                let (domain,id)=self.format_domain.issue_native_slot().map_err(|_|conflict())?;
+                let (after,permanent)=meta_protocol::managed::format::reserve_first_original(&j,&names,slot,id,cut).map_err(|_|conflict())?;
+                let old=j.future_domain_reserve().map_err(err)?.checked_add(names.future_domain_reserve().map_err(err)?).ok_or_else(conflict)?;
+                let new=after.future_domain_reserve().map_err(err)?.checked_add(permanent.future_domain_reserve().map_err(err)?).ok_or_else(conflict)?;
+                self.format_domain=domain;self.native_reserve=Some((old,new));
+                changes.push(Change::Put(journal_key,SourceCell::ManagedFormatJournal(Box::new(after)).encode(cut.index).map_err(err)?));
+                changes.push(Change::Put(custody_key,SourceCell::NativeNameCustody(Box::new(permanent)).encode(cut.index).map_err(err)?));
                 let c = SourceCell::OrdinaryIcebergAppendClaim(Box::new(slot.clone()));
                 changes.push(Change::Put(
                     c.key(g).map_err(err)?,

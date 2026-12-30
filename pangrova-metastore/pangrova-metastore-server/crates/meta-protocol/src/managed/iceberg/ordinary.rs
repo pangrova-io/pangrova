@@ -100,3 +100,13 @@ impl OrdinaryInitial {
         Ok(value)
     }
 }
+
+impl super::ManagedIcebergTable {
+    /// Immutable original SQL CREATE declaration, including its exact initial SDK metadata.
+    /// Subsequent appends retain this commitment; the current policy is checked separately.
+    pub fn ordinary_native_declaration(&self)->Result<[u8;32],CodecError>{
+        use sha2::{Digest,Sha256};
+        if self.head_revision!=1||self.ordinary.is_none()||self.generated.is_some()||self.previous_metadata_location.is_some(){return Err(CodecError::Inconsistent);}
+        let mut b=b"PANGROVA-META-ORIGINAL-ORDINARY-ICEBERG-CREATE-V17\0".to_vec();self.append(&mut b)?;Ok(Sha256::digest(b).into())
+    }
+}

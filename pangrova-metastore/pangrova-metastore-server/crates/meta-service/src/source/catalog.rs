@@ -183,6 +183,29 @@ pub(super) async fn read_managed_iceberg(
             }.await.unwrap_or_else(|e|wire::ReadManagedIcebergCatalogResponse{result:Some(R::Unavailable(failure(e)))});
             return Ok(Response::new(response));
         }
+
+        Query::OrdinaryNativeOriginal(raw) => {
+            let page=meta_protocol::managed::format::OrdinaryNativeQuery::decode(&raw).map_err(|_|invalid("ordinary native original"))?;
+            let scope=&page.owner.write.scope;
+            if scope.target.tenant!=w.tenant||scope.principal!=w.principal||scope.target.catalog!=w.catalog
+                ||page.owner.write.owner.coordinator_certificate_sha256!=certificate {
+                return Err(invalid("ordinary Iceberg append identity"));
+            }
+            let name=scope.target.catalog.clone();let inc=scope.target.catalog_incarnation.clone();let rev=scope.catalog_revision;
+            let response=async{
+                let deadline=ReadDeadline::for_request(service.clock.as_ref(),absolute)?;
+                let v=service.root.read_ordinary_native_original(target,page,certificate,deadline,service.clock.clone()).await?;
+                let response=wire::ReadManagedIcebergCatalogResponse{result:Some(R::Observation(wire::ManagedIcebergCatalogObservation{
+                    route:Some(wire_route(v.route)),applied:Some(crate::codec::wire_log(v.applied)),
+                    observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
+                    catalog:name,catalog_incarnation:inc,catalog_revision:rev,present:true,ordinary_native_original:Some(v.value.exact),
+                    ..Default::default()
+                }))};
+                if prost::Message::encoded_len(&response)>MAX_MANAGED_ICEBERG_RESPONSE_BYTES{return Err(ReadFailure::Unavailable)}
+                v.publication.check(service.clock.as_ref())?;Ok(response)
+            }.await.unwrap_or_else(|e|wire::ReadManagedIcebergCatalogResponse{result:Some(R::Unavailable(failure(e)))});
+            return Ok(Response::new(response));
+        }
         Query::ListNamespaces(_) => Q::ListNamespaces,
         Query::VisibleNamespaces(v) => Q::VisibleNamespaces {
             authorization_revision: revision(v.authorization_revision)?,
@@ -375,6 +398,7 @@ pub(super) async fn read_managed_iceberg(
                 observation_expires_at: Some(wire_time(v.expires_at)),
                 ordinary_iceberg_append: None,
                 ordinary_iceberg_preparation: None,
+                ordinary_native_original: None,
                 catalog: value.catalog.clone(),
                 catalog_incarnation: value.catalog_incarnation.clone(),
                 catalog_revision: value.catalog_revision,

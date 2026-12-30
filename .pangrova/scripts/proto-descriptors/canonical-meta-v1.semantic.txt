@@ -4045,6 +4045,7 @@ file {
     field { name: "paimon_schema" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonSchemaQuery" oneof_index: 0 json_name: "paimonSchema" }
     field { name: "ordinary_iceberg_append" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryIcebergAppend" }
     field { name: "ordinary_iceberg_preparation" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryIcebergPreparation" }
+    field { name: "ordinary_native_original" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryNativeOriginal" }
     oneof_decl { name: "query" }
   }
   message_type {
@@ -4191,8 +4192,10 @@ file {
     field { name: "paimon_schema" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonSchemaObservation" json_name: "paimonSchema" }
     field { name: "ordinary_iceberg_append" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryIcebergAppend" proto3_optional: true }
     field { name: "ordinary_iceberg_preparation" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 1 json_name: "ordinaryIcebergPreparation" proto3_optional: true }
+    field { name: "ordinary_native_original" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 2 json_name: "ordinaryNativeOriginal" proto3_optional: true }
     oneof_decl { name: "_ordinary_iceberg_append" }
     oneof_decl { name: "_ordinary_iceberg_preparation" }
+    oneof_decl { name: "_ordinary_native_original" }
   }
   message_type {
     name: "ReadManagedIcebergCatalogResponse"

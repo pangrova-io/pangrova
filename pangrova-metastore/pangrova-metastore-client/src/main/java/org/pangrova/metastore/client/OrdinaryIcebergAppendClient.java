@@ -96,7 +96,7 @@ public final class OrdinaryIcebergAppendClient extends SourceObjectTransfer<Ordi
         var result=MetaClient.unary(channel,READ,req,48*1024,workflow);
         var expires=ManagedCatalogObservation.require(route,result,s.catalog(),s.catalogIncarnation(),owner.write().catalogRevision(),deadline);
         var value=result.getObservation();
-        if (!value.getPresent()||!value.hasOrdinaryIcebergAppend()||value.hasOrdinaryIcebergPreparation()||value.hasPaimonSchema()||value.hasVisibleNamespaces()||value.hasVisibleTables()
+        if (!value.getPresent()||!value.hasOrdinaryIcebergAppend()||value.hasOrdinaryNativeOriginal()||value.hasOrdinaryIcebergPreparation()||value.hasPaimonSchema()||value.hasVisibleNamespaces()||value.hasVisibleTables()
                 ||value.getNamespacesCount()!=0||value.getTablesCount()!=0||value.getOrdinaryIcebergAppend().size()>1024*1024) throw invalid("Foreign Iceberg slot projection");
         workflow.limit(expires);
         try(var in=new DataInputStream(value.getOrdinaryIcebergAppend().newInput())) {
@@ -137,7 +137,7 @@ public final class OrdinaryIcebergAppendClient extends SourceObjectTransfer<Ordi
         var result=MetaClient.unary(channel,READ,req,48*1024,workflow);
         var expires=ManagedCatalogObservation.require(route,result,s.catalog(),s.catalogIncarnation(),owner.write().catalogRevision(),deadline);
         var value=result.getObservation();
-        if (!value.getPresent() || !value.hasOrdinaryIcebergPreparation() || value.hasOrdinaryIcebergAppend()
+        if (!value.getPresent() || !value.hasOrdinaryIcebergPreparation() || value.hasOrdinaryNativeOriginal() || value.hasOrdinaryIcebergAppend()
                 || value.hasVisibleNamespaces() || value.hasVisibleTables() || value.hasPaimonSchema()
                 || value.getTablesCount()!=0 || value.getNamespacesCount()!=0) throw invalid("Foreign native preparation");
         workflow.limit(expires);
@@ -147,6 +147,52 @@ public final class OrdinaryIcebergAppendClient extends SourceObjectTransfer<Ordi
         String resultSha=HexFormat.of().formatHex(bytes.substring(32).toByteArray());
         if(resultSha.equals("00".repeat(32)))throw invalid("No actual native preparation");
         return resultSha;
+    }
+
+    public record NativeOriginal(Owner owner, ManagedFormatIntentCodec.Identity identity,
+            ManagedFormatIntentCodec.Namespace namespace, String subject, String admission,
+            String declaration, String parent, TransferObject redo, long recordedAt, UUID event) {
+        public ManagedFormatIntentCodec.Write write(String authorization,String fragments,String binding){
+            var o=owner.write();
+            return new ManagedFormatIntentCodec.Write(ManagedFormatIntentCodec.Format.ICEBERG,identity,namespace,
+                    o.owner(),o.scope().principal(),o.commitFingerprint(),subject,admission,authorization,declaration,
+                    fragments,binding,parent,o.expectedHeadRevision());
+        }
+        public ManagedFormatIntentCodec.AdmitOrdinary pending(){
+            return new ManagedFormatIntentCodec.AdmitOrdinary(owner,redo,recordedAt);
+        }
+    }
+
+    /** Exact route to this SQL writer's already committed REDO and its original provider scope. */
+    public NativeOriginal nativeOriginal(Owner owner,Instant deadline,MetaCallDeadline flow) throws IOException {
+        byte[] query=SourceCatalogIntentCodec.encode(out->{out.writeByte(1);out.write(owner.body());});
+        var o=owner.write();var s=o.scope();flow.limit(deadline);
+        var req=ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route).setTenant(s.tenant()).setPrincipal(s.principal())
+                .setCatalog(s.catalog()).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setOrdinaryNativeOriginal(ByteString.copyFrom(query)).build();
+        var result=MetaClient.unary(channel,READ,req,48*1024,flow);
+        var end=ManagedCatalogObservation.require(route,result,s.catalog(),s.catalogIncarnation(),o.catalogRevision(),deadline);
+        var v=result.getObservation();
+        if (!v.getPresent()||!v.hasOrdinaryNativeOriginal()||v.hasOrdinaryIcebergAppend()||v.hasOrdinaryIcebergPreparation()
+                ||v.hasPaimonSchema()||v.hasVisibleTables()||v.hasVisibleNamespaces()||v.getTablesCount()!=0||v.getNamespacesCount()!=0
+                ||v.getOrdinaryNativeOriginal().size()>32*1024)throw invalid("Foreign native original projection");
+        flow.limit(end);
+        try(var in=new DataInputStream(v.getOrdinaryNativeOriginal().newInput())){
+            if(in.readUnsignedByte()!=1||!java.security.MessageDigest.isEqual(take(in,32),org.pangrova.common.crypto.Sha256Digests.sha256().digest(query)))throw invalid("Native original request differs");
+            int length=in.readUnsignedShort();if(length==0||length>128)throw invalid("Invalid native namespace");
+            var id=new ManagedFormatIntentCodec.Identity(s.tenant(),s.catalog(),s.schema(),s.table(),s.catalogIncarnation(),o.catalogRevision(),
+                    s.tableUuid(),owner.tableRoot(),owner.base().revision().scopeSha256(),ByteString.copyFrom(take(in,length)));
+            int size=in.readUnsignedShort();if(size==0||size>4096)throw invalid("Invalid native proof root");
+            String root=java.nio.charset.StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(take(in,size))).toString();
+            var ns=new ManagedFormatIntentCodec.Namespace(root,hashField(in),hashField(in),hashField(in),ImmutableRootRefCodec.readObject(in));
+            var r=new NativeOriginal(owner,id,ns,hashField(in),hashField(in),hashField(in),hashField(in),TransferObject.read(in),
+                    in.readLong(),new UUID(in.readLong(),in.readLong()));
+            if(r.recordedAt()<=0||r.recordedAt()>v.getApplied().getIndex()||r.event().equals(new UUID(0,0))||in.read()!=-1)throw invalid("Changed committed original REDO");
+            return r;
+        }
+    }
+
+    private static String hashField(DataInputStream in)throws IOException{
+        String value=HexFormat.of().formatHex(take(in,32));if(value.equals("00".repeat(32)))throw invalid("Missing native original digest");return value;
     }
 
     private static byte[] take(DataInputStream in,int count)throws IOException{byte[] b=in.readNBytes(count);if(b.length!=count)throw new EOFException();return b;}

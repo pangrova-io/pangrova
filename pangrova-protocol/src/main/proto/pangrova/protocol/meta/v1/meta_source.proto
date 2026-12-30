@@ -1341,6 +1341,8 @@ message ReadManagedIcebergCatalogRequest {
     // Bounded private canonical slot page for the exact live journal owner.
     bytes ordinary_iceberg_append = 14;
     bytes ordinary_iceberg_preparation = 15;
+    // Same enrolled foreground producer and original committed REDO only; not an I/O grant.
+    bytes ordinary_native_original = 16;
   }
 }
 
@@ -1483,6 +1485,7 @@ message ManagedIcebergCatalogObservation {
   // Original request commitment and exact immutable slot replies.
   optional bytes ordinary_iceberg_append = 14;
   optional bytes ordinary_iceberg_preparation = 15;
+  optional bytes ordinary_native_original = 16;
 }
 
 message ReadManagedIcebergCatalogResponse {

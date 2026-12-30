@@ -281,7 +281,7 @@ public final class ManagedIcebergCatalogAuthorityClient {
             String incarnation, long catalogRevision, Instant deadline) {
         var expires = ManagedCatalogObservation.require(route, response, catalog, incarnation,
                 catalogRevision, deadline);
-        if (response.getObservation().hasPaimonSchema() || response.getObservation().hasOrdinaryIcebergAppend()) throw invalid("Unexpected Paimon schema projection");
+        if (response.getObservation().hasPaimonSchema() || response.getObservation().hasOrdinaryIcebergAppend() || response.getObservation().hasOrdinaryIcebergPreparation() || response.getObservation().hasOrdinaryNativeOriginal()) throw invalid("Unexpected Paimon schema projection");
         return expires;
     }
 

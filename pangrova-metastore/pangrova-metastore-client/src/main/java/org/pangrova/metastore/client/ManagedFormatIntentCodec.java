@@ -108,12 +108,48 @@ public final class ManagedFormatIntentCodec {
         }
     }
 
-    public sealed interface Action permits Admit, Publish, AbortNeverDispatched, SlotEffect {
+    public sealed interface Action permits Admit, AdmitOrdinary, Publish, AbortNeverDispatched, SlotEffect {
         int tag();
     }
 
     public record Admit() implements Action {
         @Override public int tag() { return 1; }
+    }
+
+    /** A claim on one exact committed SQL REDO. It neither starts I/O nor publishes a head. */
+    public record AdmitOrdinary(OrdinaryIcebergAppendClient.Owner owner, TransferObject originalRedo,
+            long redoCommittedAt) implements Action {
+        public AdmitOrdinary {
+            Objects.requireNonNull(owner);
+            Objects.requireNonNull(originalRedo);
+            if (redoCommittedAt <= 0) throw invalid();
+        }
+        @Override public int tag() { return 4; }
+
+        private byte[] body() {
+            return encode(out -> {
+                out.write(owner.body());
+                originalRedo.encodeTo(out);
+                out.writeLong(redoCommittedAt);
+            });
+        }
+    }
+
+    public static ByteString ordinaryOperation(Write write, AdmitOrdinary request) {
+        var original=request.owner().write();
+        var scope=original.scope();
+        var id=write.identity();
+        if (write.format()!=Format.ICEBERG || !write.owner().equals(original.owner())
+                || !write.principal().equals(scope.principal()) || !write.fingerprint().equals(original.commitFingerprint())
+                || write.baseHeadRevision()!=original.expectedHeadRevision() || !id.tenant().equals(scope.tenant())
+                || !id.catalog().equals(scope.catalog()) || !id.schema().equals(scope.schema()) || !id.table().equals(scope.table())
+                || !id.tableUuid().equals(scope.tableUuid()) || !id.deploymentIncarnation().equals(scope.catalogIncarnation())
+                || id.deploymentRevision()!=original.catalogRevision() || !id.tableRoot().equals(request.owner().tableRoot())
+                || !id.storageNamespaceSha256().equals(request.owner().base().revision().scopeSha256())) throw invalid();
+        byte[] commitment=SourceCatalogIntentCodec.hash(ascii("PANGROVA-META-ORIGINAL-NATIVE-WRITE-V17\0"),
+                encode(out->write(out,write)));
+        return ByteString.copyFrom(SourceCatalogIntentCodec.hash(ascii("PANGROVA-META-ORDINARY-NATIVE-PENDING-REDO-V17\0"),
+                encode(out->{out.write(commitment);out.write(request.body());})));
     }
 
     public record Publish(String expectedPreparationSha256) implements Action {
@@ -346,11 +382,14 @@ public final class ManagedFormatIntentCodec {
 
     /** Encode one exact original managed native action, not an I/O grant. */
     public static EncodedIntent original(Write write, Action action, ByteString operation, Instant deadline) {
+        if (action instanceof AdmitOrdinary ordinary && !ordinaryOperation(write,ordinary).equals(operation)) throw invalid();
         return SourcePublicationIntentCodec.command(
                 SourceIntentKind.SOURCE_INTENT_KIND_MANAGED_FORMAT_VALUE, operation, encode(out -> {
                     write(out, write);
                     out.writeByte(action.tag());
-                    if (action instanceof Publish publish) {
+                    if (action instanceof AdmitOrdinary ordinary) {
+                        out.write(ordinary.body());
+                    } else if (action instanceof Publish publish) {
                         out.write(digestBytes(publish.expectedPreparationSha256()));
                     } else if (action instanceof AbortNeverDispatched abort) {
                         out.write(digestBytes(abort.expectedJournalSha256()));

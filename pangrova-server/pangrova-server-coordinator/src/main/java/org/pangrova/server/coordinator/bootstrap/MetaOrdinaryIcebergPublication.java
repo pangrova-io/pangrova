@@ -40,6 +40,17 @@ final class MetaOrdinaryIcebergPublication {
             CatalogWriteObjectReservation.Authority authority, IcebergOriginalWriteParent parent,
             IcebergOriginalWriteIntent intent, Map<String, String> resolvedCatalog, Path drafts, long spoolLimit,
             Runnable checkOwner,Map<String,Receipt> previous) throws IOException {
+        return prepare(format,declaration,authority,parent,intent,resolvedCatalog,drafts,spoolLimit,checkOwner,previous,()->{});
+    }
+
+    @FunctionalInterface
+    interface OriginalRedo { void require() throws IOException; }
+
+    static Optional<IcebergCatalogPublication.Retained> prepare(
+            IcebergOriginalSdkWriteFormat format, SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Authority authority, IcebergOriginalWriteParent parent,
+            IcebergOriginalWriteIntent intent, Map<String, String> resolvedCatalog, Path drafts, long spoolLimit,
+            Runnable checkOwner,Map<String,Receipt> previous,OriginalRedo beforeMetadata) throws IOException {
         checkOwner.run();
         var plan = authority.plan();
         if (plan.baseSnapshot()!=parent.identity().snapshot() || parent.initial()!=previous.isEmpty()
@@ -73,6 +84,7 @@ final class MetaOrdinaryIcebergPublication {
         for(var member:elected.entrySet()){
             if(source.putIfAbsent(member.getKey(),member.getValue())!=null) throw new SecurityException("Worker APPEND replaced a pre-existing immutable member");
         }
+        if(!elected.isEmpty()) beforeMetadata.require();
         var before = originals(format, declaration, resolvedCatalog, authority, checkOwner, source);
         if (elected.isEmpty()) {
             if (!before.equals(source)) throw new SecurityException("Empty APPEND already has SDK metadata slots");

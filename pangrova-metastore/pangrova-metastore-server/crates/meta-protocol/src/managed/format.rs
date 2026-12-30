@@ -4,6 +4,8 @@
 //! never one authoritative row per file/snapshot or external writable catalog.
 mod iceberg;
 mod membership_archive;
+mod ordinary_admit;
+pub use ordinary_admit::{OrdinaryNativeAdmission,OrdinaryNativeRequest,OrdinaryNativeQuery,reserve_first_original};
 pub use membership_archive::IcebergMembershipArchive;
 mod paimon;
 
@@ -2299,6 +2301,7 @@ impl ManagedFormatJournal {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagedFormatAction {
     Admit,
+    AdmitOrdinary(Box<OrdinaryNativeRequest>),
     Publish { expected_preparation_sha256: Hash },
     AbortNeverDispatched { expected_journal_sha256: Hash },
     SlotEffect(crate::managed::slots::effects::NativeSlotEffectIntent),
@@ -2312,6 +2315,7 @@ impl ManagedFormatIntent {
     pub fn action_tag(&self) -> u8 {
         match &self.action {
             ManagedFormatAction::Admit => 1,
+            ManagedFormatAction::AdmitOrdinary(_) => 4,
             ManagedFormatAction::Publish { .. } => 2,
             ManagedFormatAction::AbortNeverDispatched { .. } => 3,
             ManagedFormatAction::SlotEffect(effect) => effect.tag(),
@@ -2322,6 +2326,7 @@ impl ManagedFormatIntent {
         p.push(self.action_tag());
         match &self.action {
             ManagedFormatAction::Admit => (),
+            ManagedFormatAction::AdmitOrdinary(o)=>{if !o.matches(&self.write)?{return Err(CodecError::Inconsistent);}o.append(p)?;},
             ManagedFormatAction::Publish {
                 expected_preparation_sha256: h,
             }
@@ -2339,6 +2344,7 @@ impl ManagedFormatIntent {
         let write = ManagedFormatWrite::read(r)?;
         let action = match r.u8()? {
             1 => ManagedFormatAction::Admit,
+            4 => ManagedFormatAction::AdmitOrdinary(Box::new(OrdinaryNativeRequest::read(r)?)),
             2 => ManagedFormatAction::Publish {
                 expected_preparation_sha256: hash(r)?,
             },

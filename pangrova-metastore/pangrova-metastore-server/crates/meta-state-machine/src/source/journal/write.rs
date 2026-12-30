@@ -161,24 +161,20 @@ pub(in crate::source) fn has_redo(
     selected: &mut Selected<'_, '_>,
     query: &meta_protocol::source::quality::WriteQualityQuery,
 ) -> io::Result<bool> {
-    let max = meta_protocol::journal::provider::MAX_JOURNAL_EVENT_BYTES;
-    let Some((_, QueryJournalRecord::Accepted {
-        value, custody, write_commit: None, terminal_transfer: None, ..
-    })) = selected_record(selected, &query.owner.execution_id, max)? else {
-        return Ok(false);
-    };
-    let [redo] = custody.frames() else {
-        return Ok(false);
-    };
-    Ok(value.terminal.is_none()
-        && value.subject.principal == query.scope.principal
-        && value.subject.tenant == query.scope.target.tenant
-        && redo.draft.owner == query.owner
-        && redo.draft.acceptance_sha256 == query.acceptance_sha256
-        && redo.draft.commit_fingerprint == query.commit_fingerprint
-        && redo.draft.source_intent_sha256.is_none()
-        && redo.committed().map_err(err)?.is_some()
-        && !selected.exhausted)
+    Ok(original_redo(selected,query)?.is_some())
+}
+
+/// Return the exact authenticated frame, never caller-provided identity or latest object.
+pub(in crate::source) fn original_redo(
+    selected:&mut Selected<'_,'_>,query:&meta_protocol::source::quality::WriteQualityQuery,
+)->io::Result<Option<(meta_protocol::object::ImmutableObjectRef,PersistedLogId,[u8;16])>>{
+    let max=meta_protocol::journal::provider::MAX_JOURNAL_EVENT_BYTES;
+    let Some((_,QueryJournalRecord::Accepted{value,custody,write_commit:None,terminal_transfer:None,..}))=selected_record(selected,&query.owner.execution_id,max)? else{return Ok(None);};
+    let [redo]=custody.frames() else{return Ok(None);};
+    if value.terminal.is_some() || value.subject.principal!=query.scope.principal||value.subject.tenant!=query.scope.target.tenant
+       || redo.draft.owner!=query.owner||redo.draft.acceptance_sha256!=query.acceptance_sha256||redo.draft.commit_fingerprint!=query.commit_fingerprint
+       || redo.draft.source_intent_sha256.is_some()||selected.exhausted{return Ok(None);}
+    Ok(redo.committed().map_err(err)?.map(|(object,history)|(object,history.committed_at,redo.draft.event_id)))
 }
 
 /// A stage and a completed execution window are not a publication claim.

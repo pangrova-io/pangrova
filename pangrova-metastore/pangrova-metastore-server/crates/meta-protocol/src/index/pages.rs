@@ -339,6 +339,12 @@ pub struct OriginalPath {
     siblings: Vec<Option<NodeRef>>,
 }
 impl OriginalPath {
+    /// Canonical absence only for a selected root with no immutable page. This method
+    /// cannot prove absence for a non-empty root (callers verify exact root equality).
+    pub fn empty_tree<D:DomainLeaf>(domain:&D,identity:Vec<u8>)->Result<Self,CodecError>{
+        let path=Self{root:None,body:None,identity,siblings:vec![None;DEPTH]};
+        path.proof(domain)?;Ok(path)
+    }
     pub fn body(&self) -> Option<&[u8]> {
         self.body.as_deref()
     }

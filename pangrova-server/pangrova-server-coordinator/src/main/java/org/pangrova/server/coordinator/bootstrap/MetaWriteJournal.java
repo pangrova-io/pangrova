@@ -62,9 +62,12 @@ final class MetaWriteJournal implements ManagedWriteJournal {
         }
         var stream = evidence(entry);
         var event = event(original, Optional.empty());
-        journal.publishWrite(event, MetaWriteFrame.redo(event, entry, cohort));
+        var bytes = MetaWriteFrame.redo(event, entry, cohort);
+        journal.publishWrite(event, bytes);
+        var acceptedRedo=authorization.ordinary().map(unused->new AcceptedRedo(event.eventId(),bytes.length,
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes)));
         authorization.paimon().ifPresent(readback -> readback.verify(entry));
-        return new Selected(authorization, stream, entry);
+        return new Selected(authorization, stream, entry,acceptedRedo);
     }
 
     static Optional<ManagedIcebergCatalogIntentCodec.StreamCommit> evidence(WriteCommitEntry entry) {
@@ -87,9 +90,12 @@ final class MetaWriteJournal implements ManagedWriteJournal {
                 original.commitFingerprint(), proposal);
     }
 
+    private record AcceptedRedo(UUID event,long length,String sha256) {}
+
     final class Selected implements Original {
         private final MetaWriteQualityGate.Authorization authorization;
         private final WriteCommitEntry redo;
+        private final Optional<AcceptedRedo> acceptedRedo;
         private final AtomicBoolean originalStarted = new AtomicBoolean();
         private final AtomicBoolean entered = new AtomicBoolean();
         private volatile boolean committed;
@@ -97,10 +103,19 @@ final class MetaWriteJournal implements ManagedWriteJournal {
         private final Optional<ManagedIcebergCatalogIntentCodec.StreamCommit> stream;
 
         private Selected(MetaWriteQualityGate.Authorization authorization,
-                Optional<ManagedIcebergCatalogIntentCodec.StreamCommit> stream, WriteCommitEntry redo) {
+                Optional<ManagedIcebergCatalogIntentCodec.StreamCommit> stream, WriteCommitEntry redo,Optional<AcceptedRedo> acceptedRedo) {
+            this.acceptedRedo=acceptedRedo;
             this.redo = redo;
             this.stream = stream;
             this.authorization = authorization;
+        }
+
+        void requireOrdinaryRedo(MetaOrdinaryIcebergCommit source,WriteCommitEntry entry,org.pangrova.metastore.client.OrdinaryIcebergAppendClient.NativeOriginal original){
+            var body=acceptedRedo.orElseThrow();
+            if (!originalStarted.get()||entered.get()||authorization.ordinary().orElseThrow()!=source||redo!=entry
+                    ||!body.event().equals(original.event())||body.length()!=original.redo().revision().sizeBytes()
+                    ||!body.sha256().equals(original.redo().contentSha256()))
+                throw new SecurityException("The original SQL REDO, event or immutable object was replaced");
         }
 
         private String ordinaryPreparation;
