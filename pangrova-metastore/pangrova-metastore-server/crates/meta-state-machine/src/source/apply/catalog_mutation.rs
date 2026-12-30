@@ -45,17 +45,8 @@ impl Transition<'_> {
                 .as_ref()
                 .map(|v| v.current(route, clock))
                 .transpose()?;
-            let Some(draft) = i.action.draft() else {
-                return Err(PlanError::Rejected(SourceAuthorityRejection::Unsupported));
-            };
-            if scope_policy
-                .catalog_config_provider
-                .require_draft(draft)
-                .is_err()
-            {
-                return Err(PlanError::Denied);
-            }
-            let candidate = &draft.projection;
+            let (name, incarnation, target_revision) = i.action.target();
+            let dropping = matches!(i.action, CatalogMutation::Drop { .. });
             let acl = if custody_only {
                 None
             } else {
@@ -74,30 +65,23 @@ impl Transition<'_> {
             } else {
                 None
             };
-            let current = match selected
-                .catalog(catalog::catalog_current_key(g, &candidate.name).map_err(err)?)?
-            {
-                None => None,
-                Some(CatalogCell::Current(v)) => Some(v),
-                _ => return Err(err("catalog current key kind mismatch").into()),
-            };
-            let key = catalog::catalog_config_transfer_key(g, &candidate.name).map_err(err)?;
+            let current =
+                match selected.catalog(catalog::catalog_current_key(g, name).map_err(err)?)? {
+                    None => None,
+                    Some(CatalogCell::Current(v)) => Some(v),
+                    _ => return Err(err("catalog current key kind mismatch").into()),
+                };
+            let key = catalog::catalog_config_transfer_key(g, name).map_err(err)?;
             let transfer = match selected.catalog(key.clone())? {
                 None => None,
                 Some(CatalogCell::ConfigTransfer(v)) => Some(v),
                 _ => return Err(err("catalog pending key kind mismatch").into()),
             };
-            let absent = selected
-                .catalog(
-                    catalog::catalog_revision_key(
-                        g,
-                        &candidate.name,
-                        &candidate.incarnation,
-                        candidate.revision,
-                    )
+            let original = selected.catalog(
+                catalog::catalog_revision_key(g, name, incarnation, target_revision)
                     .map_err(err)?,
-                )?
-                .is_none();
+            )?;
+            let absent = original.is_none();
             let proof = CurrentCatalogProof {
                 route: route,
                 observed_at: clock,
@@ -144,6 +128,25 @@ impl Transition<'_> {
                 }
             }
             let mut changes = catalog_rows(g, revision, cells)?;
+            if dropping && old.is_none() {
+                let Some(CatalogCell::Revision(retained)) = original else {
+                    return Err(err("missing retained catalog revision").into());
+                };
+                if Some(&retained) != current.as_ref() {
+                    return Err(err("retained catalog differs from removed binding").into());
+                }
+                // Invalidate the precise prior binding. A watch reader with no
+                // current descriptor must resynchronize its authorized baseline.
+                self.catalog_watch = Some((
+                    name.to_owned(),
+                    incarnation.to_owned(),
+                    target_revision,
+                    retained.commitment().map_err(err)?,
+                ));
+                changes.push(Change::Delete(
+                    catalog::catalog_current_key(g, name).map_err(err)?,
+                ));
+            }
             if delete {
                 changes.push(Change::Delete(key));
             }

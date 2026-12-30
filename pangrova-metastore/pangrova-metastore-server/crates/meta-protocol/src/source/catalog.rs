@@ -917,6 +917,31 @@ impl CatalogMutation {
             Self::Drop { .. } => None,
         }
     }
+    pub fn privilege(&self) -> &'static str {
+        match self {
+            Self::Drop { .. } => "DROP_CATALOG",
+            _ if self.target().2 == 1 => "CREATE_CATALOG",
+            _ => "ALTER_CATALOG",
+        }
+    }
+
+    pub fn target(&self) -> (&str, &str, u64) {
+        match self {
+            Self::Drop {
+                name,
+                incarnation,
+                revision,
+            } => (name, incarnation, *revision),
+            Self::Reserve(d)
+            | Self::Save(d)
+            | Self::Start { draft: d, .. }
+            | Self::Ack { draft: d, .. }
+            | Self::Verify { draft: d, .. } => {
+                let p = &d.projection;
+                (&p.name, &p.incarnation, p.revision)
+            }
+        }
+    }
     pub fn actor(&self) -> Option<&CatalogConfigActor> {
         match self {
             Self::Start { actor, .. } | Self::Ack { actor, .. } | Self::Verify { actor, .. } => {
@@ -1148,8 +1173,12 @@ impl CatalogMutationIntent {
         {
             return Err(CodecError::Inconsistent);
         }
-        let draft = self.action.draft().ok_or(CodecError::Kind)?;
-        current.provider_policy.require_draft(draft)?;
+        let (name, _, _) = self.action.target();
+        if let Some(draft) = self.action.draft() {
+            current.provider_policy.require_draft(draft)?;
+        } else if self.expected_previous_sha256.is_none() {
+            return Err(CodecError::Inconsistent);
+        }
         // Late ACK is custody-only under the exact original START actor and
         // current dedicated provider qualification, not a renewed DDL grant.
         self.owner.require_query(&self.query_operation_id)?;
@@ -1171,12 +1200,8 @@ impl CatalogMutationIntent {
                 .require_catalog(
                     &self.actor_principal,
                     &self.tenant,
-                    &draft.projection.name,
-                    if draft.projection.revision == 1 {
-                        "CREATE_CATALOG"
-                    } else {
-                        "ALTER_CATALOG"
-                    },
+                    name,
+                    self.action.privilege(),
                 )?;
         }
         if self.action.actor() != current.provider_actor {
@@ -1196,6 +1221,38 @@ impl CatalogMutationIntent {
         if operation != self.operation_id()? {
             return Err(CodecError::Inconsistent);
         }
+        if let CatalogMutation::Drop {
+            name,
+            incarnation,
+            revision,
+        } = &self.action
+        {
+            // Detach only the exact serving binding. Immutable revisions, native
+            // roots and the provider's original custody remain available to recovery.
+            let old = current.current.ok_or(CodecError::Inconsistent)?;
+            if current.transfer.is_some()
+                || current.candidate_revision_absent
+                || old.name != *name
+                || old.incarnation != *incarnation
+                || old.revision != *revision
+                || old.state != CatalogState::Active
+                || old.catalog_type != CatalogType::Connector
+                || old.deployment_use != DeploymentUse::Serving
+                || old.allowed_tenants.as_slice() != std::slice::from_ref(&self.tenant)
+                || self.expected_previous_sha256 != Some(old.commitment()?)
+            {
+                return Err(CodecError::Inconsistent);
+            }
+            return Ok(CatalogMutationPlan {
+                changes: Vec::new(),
+                delete_transfer: false,
+                descriptor_sha256: None,
+                revision: *revision,
+                entered_now: false,
+                phase: 0,
+                transfer_sha256: None,
+            });
+        }
         let draft = self.action.draft().ok_or(CodecError::Kind)?;
         if !matches!(self.action, CatalogMutation::Ack { .. }) {
             draft.require_predecessor(current.current, self.expected_previous_sha256)?;
@@ -1204,7 +1261,7 @@ impl CatalogMutationIntent {
         let r = draft.projection.revision;
         let t = match &self.action {
             CatalogMutation::Reserve(_) => {
-                if current.transfer.is_some() {
+                if current.transfer.is_some() || !current.candidate_revision_absent {
                     return Err(CodecError::Inconsistent);
                 }
                 CatalogConfigTransfer {

@@ -226,6 +226,52 @@ public final class SourceCatalogAuthorityClient {
     public record Unavailable(SourceAuthorityUnavailable.Reason reason)
             implements MutationResult, ResolutionResult, TransferRead, CatalogAclResult, TenantMembershipResult {}
 
+    /** Detach the exact incarnation without starting a configuration transfer. */
+    public MutationResult drop(SourceCatalogIntentCodec.DropIntent original, String subject,
+            Instant originalDeadline, MetaCallDeadline workflow) {
+        workflow.limit(originalDeadline);
+        var request = dropRequest(original, subject, originalDeadline);
+        var response = MetaClient.unary(channel, MUTATE, request, MAX_FRAME, workflow);
+        return switch (response.getResultCase()) {
+            case RECEIPT -> requireDrop(request, original, response.getReceipt());
+            case UNAVAILABLE -> unavailable(response.getUnavailable());
+            default -> throw invalid("Invalid catalog removal result");
+        };
+    }
+
+    public ResolutionResult resolveDrop(SourceCatalogIntentCodec.DropIntent original, String subject,
+            Instant originalDeadline, Instant statusDeadline, MetaCallDeadline workflow) {
+        workflow.limit(statusDeadline);
+        var request = dropRequest(original, subject, originalDeadline);
+        var response = MetaClient.unary(channel, RESOLVE, ResolveSourceAuthorityRequest.newBuilder()
+                .setOriginal(request).setStatusDeadline(MetaWireCodec.encodeInstant(statusDeadline)).build(),
+                MAX_FRAME, workflow);
+        return switch (response.getResultCase()) {
+            case RECEIPT -> requireDrop(request, original, response.getReceipt());
+            case MISSING -> new Missing(SourceAuthorityChecks.requireMissing(request, statusDeadline, response.getMissing()));
+            case UNAVAILABLE -> unavailable(response.getUnavailable());
+            default -> throw invalid("Invalid catalog removal resolution");
+        };
+    }
+
+    private SourceAuthorityMutationRequest dropRequest(SourceCatalogIntentCodec.DropIntent original,
+            String subject, Instant deadline) {
+        var encoded = SourceCatalogIntentCodec.encodeDrop(original, subject, deadline);
+        return SourceAuthorityChecks.original(route, encoded.operationId(), encoded.intentSha256(), deadline)
+                .setCatalog(encoded.envelope()).build();
+    }
+
+    private static Committed requireDrop(SourceAuthorityMutationRequest request,
+            SourceCatalogIntentCodec.DropIntent original, SourceAuthorityMutationReceipt receipt) {
+        SourceAuthorityChecks.requireReceipt(request, receipt);
+        var changed = receipt.getCatalogChanged();
+        if (!receipt.hasCatalogChanged() || !changed.hasRevision()
+                || changed.getRevision() != original.revision() || changed.hasDescriptorSha256()) {
+            throw invalid("Wrong catalog removal outcome");
+        }
+        return new Committed(receipt);
+    }
+
     /** Perform the exact original action without automatically retrying an uncertain result. */
     public MutationResult mutate(DraftIntent original, String subject, CatalogAction action,
             Instant originalDeadline, MetaCallDeadline workflow) {

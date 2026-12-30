@@ -380,6 +380,83 @@ fn original_active_catalog_reserve_start_ack_verify_save_no_unknown_retry() {
         panic!()
     };
     assert_eq!(published, &verified.descriptor().unwrap());
+    let retained = published.clone();
     let (cells, delete, entered, replay) = plan(&i, None, None, Some(&saved)).unwrap();
     assert!(cells.is_empty() && !delete && !entered && replay == saved);
+
+    let mut drop = i.clone();
+    drop.action = CatalogMutation::Drop {
+        name: retained.name.clone(),
+        incarnation: retained.incarnation.clone(),
+        revision: retained.revision,
+    };
+    drop.expected_previous_sha256 = Some([17; 32]);
+    assert_eq!(
+        hex(&drop.statement_sha256(&drop.query_operation_id).unwrap()),
+        "9065e21040be9fa606ec4dd09b823c26102b54ff68d4de945abfba1062d02848"
+    );
+    let operation = drop.operation_id().unwrap();
+    assert_eq!(
+        operation
+            .iter()
+            .map(|v| format!("{v:02x}"))
+            .collect::<String>(),
+        "a78e69b05ff91dc4212cac29097dcc00e3c3e33f9b33757f3924d85cd03a2924"
+    );
+    drop.expected_previous_sha256 = Some(retained.commitment().unwrap());
+    let mut removal = sub.clone();
+    removal.statement_sha256 = drop.statement_sha256(&drop.query_operation_id).unwrap();
+    drop.subject_attestation_sha256 = removal.commitment().unwrap();
+    let original = SourceIntent::Catalog(drop.clone());
+    assert_eq!(
+        SourceIntent::decode_body(27, &original.encode_body().unwrap()).unwrap(),
+        original
+    );
+    let cmd = super::command(original.clone(), &operation);
+    let mut admin = OriginalSecurity::new();
+    let grant = &mut admin.writer_grants.grants[0];
+    grant.privilege = "DROP_CATALOG".into();
+    grant.object_type = "CATALOG".into();
+    grant.schema = None;
+    grant.table = None;
+    let dropping = [&admin.writer_grants];
+    let mut other = retained.clone();
+    other.incarnation = "replacement".into();
+    let mut proof = CurrentCatalogProof {
+        route: &route,
+        observed_at: at(10),
+        ddl_owner: Some(CurrentDdlOwner {
+            identity: &owner,
+            anchor: &anchor,
+            execution_route: &execution,
+        }),
+        acl: Some(admin.writer_acl(&dropping)),
+        subject: &removal,
+        issuer: Some(issuer(&route, &removal, &enrolled, &root)),
+        current: Some(&retained),
+        transfer: None,
+        candidate_revision_absent: false,
+        provider_policy: &policy,
+        provider_acceptance_sha256: [26; 32],
+        provider_actor: None,
+    };
+    let applied = meta_protocol::storage::PersistedLogId {
+        term: 1,
+        node_id: 1,
+        index: 15,
+    };
+    let (changes, delete, entered, removed) = plan_catalog(&cmd, &proof, None, applied, 1).unwrap();
+    assert!(changes.is_empty() && !delete && !entered);
+    original.require_outcome(&removed.outcome).unwrap();
+    assert!(original.require_outcome(&saved.outcome).is_err());
+    proof.current = Some(&other);
+    assert!(plan_catalog(&cmd, &proof, None, applied, 1).is_err());
+    let (changes, _, _, replay) = plan_catalog(&cmd, &proof, Some(&removed), applied, 1).unwrap();
+    assert!(changes.is_empty() && replay == removed);
+    proof.current = Some(&retained);
+    proof.transfer = Some(verified);
+    assert!(plan_catalog(&cmd, &proof, None, applied, 1).is_err());
+    proof.transfer = None;
+    proof.acl = Some(sec.writer_acl(&roles));
+    assert!(plan_catalog(&cmd, &proof, Some(&removed), applied, 1).is_err());
 }

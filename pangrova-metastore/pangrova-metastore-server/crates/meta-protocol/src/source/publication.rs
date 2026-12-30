@@ -1854,6 +1854,8 @@ impl SourceIntent {
                     revision,
                 },
             ) => matches!(&i.action,CatalogMutation::Save(d) if d.projection.revision==*revision),
+            (Self::Catalog(i), SourceOutcome::CatalogChanged { descriptor_sha256: None, revision }) =>
+                matches!(&i.action, CatalogMutation::Drop {revision: expected, ..} if revision == expected),
             (Self::Prepare(i), SourceOutcome::SourceAllocated { .. }) => {
                 matches!(i.action, SourcePrepareAction::Allocate)
             }

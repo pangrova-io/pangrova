@@ -158,6 +158,23 @@ class SourceCatalogIntentCodecTest {
                 base.draft().configurationFingerprint()));
     }
 
+    @Test
+    void dropBindsOriginalRevisionAndHasNoProviderTransfer() {
+        var original = original();
+        var intent = new SourceCatalogIntentCodec.DropIntent(original.queryId(), original.tenant(),
+                original.principal(), original.owner(), "11".repeat(32), "lake", "catalog-inc", 1);
+        assertThat(SourceCatalogIntentCodec.statementSha256(intent))
+                .isEqualTo("9065e21040be9fa606ec4dd09b823c26102b54ff68d4de945abfba1062d02848");
+        var encoded = SourceCatalogIntentCodec.encodeDrop(intent, SUBJECT, DEADLINE);
+        assertThat(hex(encoded.operationId().toByteArray()))
+                .isEqualTo("a78e69b05ff91dc4212cac29097dcc00e3c3e33f9b33757f3924d85cd03a2924");
+        var other = new SourceCatalogIntentCodec.DropIntent(original.queryId(), original.tenant(),
+                original.principal(), original.owner(), "11".repeat(32), "lake", "catalog-inc", 2);
+        var changed = SourceCatalogIntentCodec.encodeDrop(other, SUBJECT, DEADLINE);
+        assertThat(changed.operationId()).isEqualTo(encoded.operationId());
+        assertThat(changed.intentSha256()).isNotEqualTo(encoded.intentSha256());
+    }
+
     private static DraftIntent original() {
         var storage = new CatalogStorageContract("lance", 1, CatalogRouting.REQUIRE_STANDARD_BINDING,
                 CatalogRouting.REQUIRE_STANDARD_BINDING, CatalogRouting.REQUIRE_STANDARD_BINDING);

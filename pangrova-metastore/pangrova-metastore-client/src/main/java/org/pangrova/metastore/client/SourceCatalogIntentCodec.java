@@ -87,8 +87,29 @@ public final class SourceCatalogIntentCodec {
     }
 
     /** Frozen original query and DDL declaration before subject issuance or provider I/O. */
+    public sealed interface CatalogIntent permits DraftIntent, DropIntent {
+        String queryId();
+        String tenant();
+        String principal();
+        DdlOwner owner();
+        Optional<String> expectedPrevious();
+    }
+
+    public record DropIntent(String queryId, String tenant, String principal, DdlOwner owner,
+            String previousDigest, String name, String incarnation, long revision) implements CatalogIntent {
+        public DropIntent {
+            digestBytes(previousDigest);
+            if (!owner.anchor().executionId().equals(queryId) || revision <= 0) throw invalid();
+        }
+
+        @Override
+        public Optional<String> expectedPrevious() {
+            return Optional.of(previousDigest);
+        }
+    }
+
     public record DraftIntent(String queryId, String tenant, String principal, DdlOwner owner,
-            Optional<String> expectedPrevious, CatalogDraft draft) {
+            Optional<String> expectedPrevious, CatalogDraft draft) implements CatalogIntent {
         public DraftIntent {
             Objects.requireNonNull(owner);
             Objects.requireNonNull(expectedPrevious);
@@ -149,7 +170,7 @@ public final class SourceCatalogIntentCodec {
     }
 
     /** Exact original foreground statement commitment before subject issuance. */
-    public static String statementSha256(DraftIntent intent) {
+    public static String statementSha256(CatalogIntent intent) {
         return HexFormat.of().formatHex(hash(STATEMENT_DOMAIN, encode(out -> writeStable(out, intent))));
     }
 
@@ -164,7 +185,7 @@ public final class SourceCatalogIntentCodec {
         return HexFormat.of().formatHex(start);
     }
 
-    private static byte[] operationId(DraftIntent original, int action) {
+    private static byte[] operationId(CatalogIntent original, int action) {
         return hash(OPERATION_DOMAIN, encode(out -> {
             frame(out, utf8(original.queryId(), MAX_QUERY_OPERATION_BYTES));
             out.writeByte(action);
@@ -193,7 +214,22 @@ public final class SourceCatalogIntentCodec {
                 out.write(digestBytes(a.observedFingerprint()));
             }
         });
-        byte[] operation = operationId(original, action.tag());
+        return envelope(original, action.tag(), body, absoluteDeadline);
+    }
+
+    public static EncodedCatalogIntent encodeDrop(DropIntent original, String subjectAttestation,
+            Instant absoluteDeadline) {
+        byte[] body = encode(out -> {
+            writeStable(out, original);
+            writeOwner(out, original.owner());
+            out.write(digestBytes(subjectAttestation));
+            out.writeByte(6);
+        });
+        return envelope(original, 6, body, absoluteDeadline);
+    }
+
+    private static EncodedCatalogIntent envelope(CatalogIntent original, int tag, byte[] body, Instant absoluteDeadline) {
+        byte[] operation = operationId(original, tag);
         byte[] intent = hash(INTENT_DOMAIN, encode(out -> {
             frame(out, SCOPE);
             frame(out, operation);
@@ -206,14 +242,21 @@ public final class SourceCatalogIntentCodec {
                 ByteString.copyFrom(intent), absoluteDeadline);
     }
 
-    private static void writeStable(DataOutputStream out, DraftIntent original) throws IOException {
+    private static void writeStable(DataOutputStream out, CatalogIntent original) throws IOException {
         frame(out, utf8(original.queryId(), MAX_QUERY_OPERATION_BYTES));
         text(out, original.tenant(), MAX_CATALOG_TEXT);
         text(out, original.principal(), MAX_CATALOG_TEXT);
         out.writeByte(original.expectedPrevious().isPresent() ? 1 : 0);
         if (original.expectedPrevious().isPresent()) out.write(digestBytes(original.expectedPrevious().orElseThrow()));
-        out.writeByte(1); // original immutable descriptor draft, not DROP
-        writeDraft(out, original.draft());
+        if (original instanceof DropIntent drop) {
+            out.writeByte(2);
+            text(out, drop.name(), MAX_CATALOG_TEXT);
+            text(out, drop.incarnation(), MAX_CATALOG_TEXT);
+            out.writeLong(drop.revision());
+        } else {
+            out.writeByte(1);
+            writeDraft(out, ((DraftIntent) original).draft());
+        }
     }
 
     private static void writeDraft(DataOutputStream out, CatalogDraft draft) throws IOException {

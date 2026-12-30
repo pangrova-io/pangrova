@@ -407,10 +407,11 @@ fn exact_catalog_subject(
     i: &catalog::CatalogMutationIntent,
     policy: &SourceScopePolicy,
 ) -> io::Result<Option<SourceSubjectAttestation>> {
-    let Some(draft) = i.action.draft() else {
-        return Ok(None);
-    };
-    if policy.catalog_config_provider.require_draft(draft).is_err() {
+    if let Some(draft) = i.action.draft() {
+        if policy.catalog_config_provider.require_draft(draft).is_err() {
+            return Ok(None);
+        }
+    } else if i.expected_previous_sha256.is_none() {
         return Ok(None);
     }
     let Some(subject) = selected.subject(&i.query_operation_id)? else {
@@ -433,9 +434,7 @@ fn live_catalog_authority(
     target: &MetaScopeRoute,
     now: meta_protocol::command::InstantValue,
 ) -> io::Result<bool> {
-    let Some(draft) = i.action.draft() else {
-        return Ok(false);
-    };
+    let (name, _, _) = i.action.target();
     if selected.ddl_owner(&i.owner, target, now)?.is_none() {
         return Ok(false);
     }
@@ -454,12 +453,8 @@ fn live_catalog_authority(
         .require_catalog(
             &i.actor_principal,
             &i.tenant,
-            &draft.projection.name,
-            if draft.projection.revision == 1 {
-                "CREATE_CATALOG"
-            } else {
-                "ALTER_CATALOG"
-            },
+            name,
+            i.action.privilege(),
         )
         .is_ok())
 }

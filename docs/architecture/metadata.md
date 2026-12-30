@@ -3305,6 +3305,15 @@ Worker remain required security work.
 
 ### 6.1 Catalog DDL
 
+`DROP CATALOG` detaches a serving connector binding belonging exclusively to
+the active tenant. The state machine checks the original execution, current
+`DROP_CATALOG` privilege, incarnation, revision and descriptor digest in the
+same commit. Pending configuration transfers block removal. The current name
+disappears together with publication of the receipt and invalidation. Readers
+refresh the catalog baseline when an invalidated binding is absent. Retained
+revisions and external data remain available to their recovery owners.
+A new catalog under the same name receives a distinct incarnation.
+
 ```sql
 -- register a Connector-backed Catalog
 CREATE CATALOG iceberg_prod

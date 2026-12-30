@@ -384,7 +384,6 @@ pub(super) fn plan_catalog(
     if cmd.operation_id != i.operation_id()? {
         return Err(CodecError::Inconsistent);
     }
-    let draft = i.action.draft().ok_or(CodecError::Kind)?;
     if let Some(r) = existing {
         receipt_matches(cmd, r)?;
         let compatible = match (&i.action, &r.outcome) {
@@ -394,7 +393,16 @@ pub(super) fn plan_catalog(
                     descriptor_sha256: Some(_),
                     revision,
                 },
-            ) => *revision == draft.projection.revision,
+            ) => *revision == i.action.target().2,
+            (
+                CatalogMutation::Drop {
+                    revision: expected, ..
+                },
+                SourceOutcome::CatalogChanged {
+                    descriptor_sha256: None,
+                    revision,
+                },
+            ) => revision == expected,
             (_, SourceOutcome::CatalogConfigProgress { action, phase, .. }) => {
                 *action == i.action.number() && action == phase
             }
