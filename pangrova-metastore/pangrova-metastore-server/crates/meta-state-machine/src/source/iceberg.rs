@@ -3,6 +3,7 @@
 //! SDK/object store; Meta owns bounded catalog bindings, current pointers
 //! and the exclusive identity indexes.
 mod first;
+mod retained_original;
 pub(super) mod index_reference;
 pub(super) mod identity;
 mod tags;
@@ -961,6 +962,7 @@ pub(crate) fn read(
     };
     let inc = &descriptor.incarnation;
     let mut read = ManagedIcebergCatalogRead {
+        retained_original: None,
         catalog: catalog.to_owned(),
         catalog_incarnation: inc.clone(),
         catalog_revision: descriptor.revision,
@@ -1025,6 +1027,15 @@ pub(crate) fn read(
             if !active(&mut selected,&cut,principal,query_id,owner,transport.certificate_sha256,transport.enrollment_revision,target,now)? {return Ok(None)}
             if selected.table_cell::<SourceCell>(cut.grant.key.key(generation).map_err(err)?)?.is_some() || selected.exhausted {return Ok(None)}
             read.paimon_schema=Some(cut.schema);read.present=true;
+        }
+        ManagedIcebergCatalogQuery::RetainedOriginal(q) => {
+            if q.validate().is_err() || q.catalog_incarnation!=descriptor.incarnation || q.catalog_revision!=descriptor.revision
+                || !permitted(Some(&q.namespace),"SELECT") {return Ok(None);}
+            let Some(t)=identity::resolve(&mut selected,tenant,catalog,inc,descriptor.revision,&q.namespace,&q.table,None)?
+                else{return Ok(None)};
+            let Some(proof)=retained_original::read(&mut selected,&acl,principal,&descriptor,t,q,target,now,provider)?
+                else{return Ok(None)};
+            read.present=true;read.retained_original=Some(Box::new(proof));
         }
         ManagedIcebergCatalogQuery::PaimonPrivateWriter { namespace, table, query_id, purpose } => {
             use super::table::declaration::private_writer::{observed_parent, Issuer};

@@ -1182,6 +1182,7 @@ pub fn read_managed_iceberg_catalog(
 /// Original keyed OPEN lookup. The caller supplies no candidate session UUID
 /// or prior transport deadline. Only an exact original committed receipt
 /// after selected private current issuer/tenant can return the original revision zero.
+    provider: &rustls::crypto::CryptoProvider,
 pub fn read_source_sql_open_receipt(
     view: &ReadView<'_>,
     g: u64,

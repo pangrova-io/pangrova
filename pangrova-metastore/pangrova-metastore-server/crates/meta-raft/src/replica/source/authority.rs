@@ -2228,6 +2228,7 @@ pub(crate) async fn read_tenant_membership(
     principal: String,
     execution_count_tenant: Option<String>,
     expected_revision: Option<u64>,
+                inner.crypto_provider()?,
     certificate: [u8; 32],
     deadline: ReadDeadline,
     clock: Arc<dyn TrustedReadClock>,

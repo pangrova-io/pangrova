@@ -1,6 +1,5 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
-import org.pangrova.testing.integration.e2e.ai.GeneratedSqlPublicationAssertions;
 import org.pangrova.testing.integration.e2e.ai.SharedAiProvider;
 import org.pangrova.common.client.dataset.DatasetVersionId;
 import org.pangrova.common.enums.DatasetVersionState;
@@ -25,14 +24,9 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
-import org.pangrova.connector.api.metadata.SourceTableKey;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.iceberg.IcebergReservedWritePlan;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads.Prepared;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergRetainedSnapshots;
-import org.pangrova.protocol.catalog.IcebergOriginalWriteParent;
+import org.pangrova.testing.integration.e2e.speculation.IndependentRetainedIcebergOriginals.Prepared;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
@@ -40,14 +34,12 @@ import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.worker.function.NativeFunctionConfig;
 
-import javax.sql.DataSource;
 import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.OptionalLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -56,8 +48,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @E2ETest
 @Tag("native-runtime-owner")
 class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
-    private static final SourceTableKey KEY = new SourceTableKey(
-            ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
     private static final String WAREHOUSE = "oss://fixture-bucket/managed-iceberg";
 
     @Test
@@ -107,9 +97,8 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
                 IndependentTypedMaterializedDatasetE2ETest.createS3Catalog(
                         processes, storage, target, storage.managedBucket());
                 processes.command("CREATE SCHEMA IF NOT EXISTS " + target + ".default", ResultProtocol.GRPC_TLS);
-                var db = processes.metadataDataSource();
                 var catalog = processes.sourceDeclaration("lake");
-                requireEmptyNamespace(processes, "default");
+                requireEmptyNamespace(processes, "lake", "default");
                 var signedWriter = Files.writeString(root.resolve("original-write.txt"),
                         catalog.deployment() + " empty managed namespace default");
                 var candidateReport = Files.writeString(root.resolve("source-and-typed-candidate.txt"),
@@ -128,22 +117,24 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
                         + SharedAiProvider.EMBEDDING_LOGICAL_MODEL + "', content)) EMBEDDING MODE ASYNC)",
                         ResultProtocol.GRPC_TLS);
                 wire.clearRequests();
+                var originalAppends = new ArrayList<IndependentGeneratedAppend>();
                 for (int i = 0; i < messages.size(); i++) {
                     int rows = i + 1;
-                    processes.command("INSERT INTO " + source + " (id,content) VALUES (" + rows + ",'"
+                    var append = processes.command("INSERT INTO " + source + " (id,content) VALUES (" + rows + ",'"
                             + messages.get(i) + "')", ResultProtocol.GRPC_TLS);
-                    await("exact original OSS generated source map").atMost(Duration.ofMinutes(2)).untilAsserted(() ->
-                            assertThat(GeneratedSqlPublicationAssertions.requireColumnPublished(db, "lake",
-                                    "typed_vectors", "embedding", rows).workerIncarnations())
-                                    .containsExactly(enrolled.incarnationId()));
+                    var original = await("exact original OSS append " + append.queryId()).atMost(Duration.ofMinutes(2))
+                            .ignoreException(AssertionError.class)
+                            .until(() -> IndependentGeneratedAppend.observe(processes, append.queryId(), "lake",
+                                    "default", "typed_vectors", "embedding", rows), java.util.Objects::nonNull);
+                    assertThat(original.receipt().workerIncarnations()).containsExactly(enrolled.incarnationId());
+                    originalAppends.add(original);
                     var bits = new ArrayList<Integer>();
                     for (float value : provider.directEmbedding(SharedAiProvider.DOCUMENT_PREFIX + messages.get(i))) {
                         bits.add(Float.floatToRawIntBits(value));
                     }
                     expected.put((long) rows, List.copyOf(bits));
                 }
-                var generated = GeneratedSqlPublicationAssertions.requireColumnPublished(db, "lake",
-                        "typed_vectors", "embedding", messages.size());
+                var generated = originalAppends.get(originalAppends.size() - 1).receipt();
                 var authority = processes.stageAuthority();
                 var head = authority.meta().iceberg(authority.coordinator(), "lake", "default", "typed_vectors");
                 assertThat(head.deployment()).isEqualTo(catalog.deployment());
@@ -286,7 +277,7 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
                 declareCatalog(processes, wire.endpoint());
                 if (spatial) {
                     var deployment = processes.sourceDeclaration("lake");
-                    requireEmptyNamespace(processes, "db");
+                    requireEmptyNamespace(processes, "lake", "db");
                     var report = Files.writeString(root.resolve("iceberg-spatial-empty.txt"),
                             deployment.deployment() + " warehouse=" + WAREHOUSE + " namespace=db tables=0 objects=0");
                     processes.enrollIcebergWrites("lake", report);
@@ -310,12 +301,11 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
 
     private static void exercise(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Path root, boolean scalar) throws Exception {
-        var db = processes.metadataDataSource();
         var catalog = processes.sourceDeclaration("lake");
         var deployment = catalog.deployment();
-        requireEmptyNamespace(processes, "db");
-        var reads = new JdbcIcebergOriginalWriteReads(db);
-        assertThatThrownBy(() -> reads.parent(deployment, KEY, OptionalLong.empty()))
+        requireEmptyNamespace(processes, "lake", "db");
+        var reads = new IndependentRetainedIcebergOriginals(processes,catalog);
+        assertThatThrownBy(() -> reads.current())
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("No original accepted Iceberg");
         assertThat(wire.currentObjects()).isEmpty();
         var report = Files.writeString(root.resolve("iceberg-oss-empty.txt"),
@@ -323,9 +313,9 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
         processes.enrollIcebergWrites("lake", report);
         processes.command("CREATE TABLE lake.db.docs (id BIGINT) WITH ('format-version'='2')",
                 ResultProtocol.GRPC_TLS);
-        var empty = reads.parent(deployment, KEY, OptionalLong.empty());
+        var empty = reads.current();
         assertThat(empty.parent().initial()).isTrue();
-        verifyOriginal(processes, db, wire, stores, empty, true);
+        verifyOriginal(processes, wire, stores, empty, true);
         Prepared first;
         // Keep the probe key inside both files' bounds so metadata pruning cannot prove the miss.
         long lastInitial = scalar ? 44L : 22L;
@@ -333,19 +323,19 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
         Prepared latest;
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             sql.execute("INSERT INTO lake.db.docs VALUES (11),(" + lastInitial + ")");
-            first = reads.parent(deployment, KEY, OptionalLong.empty());
+            first = reads.current();
             assertThat(first.parent().identity().sequence()).isOne();
-            initial = readOriginal(processes, db, wire, stores, first, true, 11L, lastInitial);
+            initial = readOriginal(processes, wire, stores, first, true, 11L, lastInitial);
             sql.execute(scalar ? "INSERT INTO lake.db.docs VALUES (22),(33)"
                     : "INSERT INTO lake.db.docs VALUES (33),(44)");
-            latest = reads.parent(deployment, KEY, OptionalLong.empty());
+            latest = reads.current();
         }
         assertThat(latest.parent().identity().sequence()).isEqualTo(2L);
         assertThat(latest.parent().identity().snapshot()).isNotEqualTo(first.parent().identity().snapshot());
         assertThat(latest.controlTableId()).isEqualTo(first.controlTableId()).isEqualTo(empty.controlTableId());
         assertThat(latest.parent().identity().tableUuid()).isEqualTo(first.parent().identity().tableUuid())
                 .isEqualTo(empty.parent().identity().tableUuid());
-        var current = readOriginal(processes, db, wire, stores, latest, true, 11L, 22L, 33L, 44L);
+        var current = readOriginal(processes, wire, stores, latest, true, 11L, 22L, 33L, 44L);
         var initialFiles = initial.files();
         var latestFiles = current.files();
         var puts = wire.requests().stream().filter(request -> "PUT".equals(request.method())).toList();
@@ -362,13 +352,13 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
                 new ByteArrayInputStream(new byte[]{1}), 1, null);
         assertThat(replacement.immutableVersionId()).isNotBlank().isNotEqualTo(original.revision().versionId());
         wire.clearRequests();
-        var past = reads.parent(deployment, KEY, OptionalLong.of(first.parent().identity().snapshot()));
+        var past = reads.retained(first);
         assertThat(past).isEqualTo(first);
-        var seed = reads.parent(deployment, KEY, OptionalLong.of(-1));
+        var seed = reads.retained(empty);
         assertThat(seed).isEqualTo(empty);
-        verifyOriginal(processes, db, wire, stores, seed, false);
-        verifyOriginal(processes, db, wire, stores, past, false, 11L, lastInitial);
-        assertThat(reads.parent(deployment, KEY, OptionalLong.empty())).isEqualTo(latest);
+        verifyOriginal(processes, wire, stores, seed, false);
+        verifyOriginal(processes, wire, stores, past, false, 11L, lastInitial);
+        assertThat(reads.current()).isEqualTo(latest);
         assertThat(wire.requests()).isNotEmpty().allSatisfy(request -> {
             assertThat(request.method()).isIn("GET", "HEAD");
             assertThat(request.query()).startsWith("versionId=v");
@@ -392,10 +382,10 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
             assertThat(indexed.metadata().sha256()).isEqualTo(latest.parent().metadata().sha256());
             IcebergOssScalarAssertions.verify(processes, wire, stores, indexed, current.originals(),
                     WAREHOUSE + "/indexes", expected);
-            assertThat(reads.parent(deployment, KEY, OptionalLong.empty())).isEqualTo(latest);
-            assertThat(verifyOriginal(processes, db, wire, stores, latest, true, 11L, 22L, 33L, 44L))
+            assertThat(reads.current()).isEqualTo(latest);
+            assertThat(verifyOriginal(processes, wire, stores, latest, true, 11L, 22L, 33L, 44L))
                     .containsExactlyInAnyOrderElementsOf(latestFiles);
-            assertThat(verifyOriginal(processes, db, wire, stores, past, false, 11L, lastInitial)).isEqualTo(initialFiles);
+            assertThat(verifyOriginal(processes, wire, stores, past, false, 11L, lastInitial)).isEqualTo(initialFiles);
         } else {
             compactOriginalFiles(processes, wire, stores, latest);
         }
@@ -403,21 +393,19 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
 
     private static void compactOriginalFiles(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Prepared latest) throws Exception {
-        var db = processes.metadataDataSource();
-        var reads = new JdbcIcebergOriginalWriteReads(db);
-        var deployment = latest.declaration().deployment();
+        var reads = new IndependentRetainedIcebergOriginals(processes,latest.declaration());
         Long[] expected = {11L, 22L, 33L, 44L, 55L, 66L, 77L};
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             for (long value : new long[]{55, 66, 77}) {
                 sql.execute("INSERT INTO lake.db.docs VALUES (" + value + ")");
             }
-            var before = reads.parent(deployment, KEY, OptionalLong.empty());
+            var before = reads.current();
             assertThat(before.controlTableId()).isEqualTo(latest.controlTableId());
             var identity = before.parent().identity();
             assertThat(identity.sequence()).isEqualTo(latest.parent().identity().sequence() + 3);
-            var inputs = verifyOriginal(processes, db, wire, stores, before, true, expected);
+            var inputs = verifyOriginal(processes, wire, stores, before, true, expected);
             assertThat(inputs).hasSize(5).doesNotHaveDuplicates();
-            var inventory = members(db, before);
+            var inventory = reads.retained(before).members();
             wire.clearRequests();
             var run = IndependentIcebergWriteE2ETest.compact(sql, 5, 1);
             IndependentIcebergWriteE2ETest.verifyCompaction(processes, before.controlTableId(), run, 1);
@@ -431,59 +419,41 @@ class IndependentManagedIcebergOssE2ETest extends ContainerTestBase {
                     assertThat(request.query()).isEqualTo("versionId=" + source.versionId());
                 });
             }
-            var after = reads.parent(deployment, KEY, OptionalLong.empty());
+            var after = reads.current();
             var published = after.parent().identity();
             assertThat(after.controlTableId()).isEqualTo(before.controlTableId());
             assertThat(published.tableUuid()).isEqualTo(identity.tableUuid());
             assertThat(published.sequence()).isEqualTo(identity.sequence() + 1);
             assertThat(published.snapshot()).isNotEqualTo(identity.snapshot());
             assertThat(published.membershipDigest()).isNotEqualTo(identity.membershipDigest());
-            var outputs = verifyOriginal(processes, db, wire, stores, after, true, expected);
+            var outputs = verifyOriginal(processes, wire, stores, after, true, expected);
             assertThat(outputs).hasSize(1).doesNotContainAnyElementsOf(inputs);
-            var output = members(db, after).get(outputs.get(0)).revision();
+            var output = reads.retained(after).members().get(outputs.get(0)).revision();
             assertThat(requests).filteredOn(request -> "PUT".equals(request.method())
                     && request.path().equals("/fixture-bucket/" + output.objectKey())).hasSize(1);
-            var retained = reads.parent(deployment, KEY, OptionalLong.of(identity.snapshot()));
+            var retained = reads.retained(before);
             assertThat(retained).isEqualTo(before);
-            assertThat(verifyOriginal(processes, db, wire, stores, retained, false, expected))
+            assertThat(verifyOriginal(processes, wire, stores, retained, false, expected))
                     .containsExactlyInAnyOrderElementsOf(inputs);
-        }
-    }
-
-    private static Map<String, RetainedIcebergSnapshot.Member> members(DataSource db, Prepared head)
-            throws Exception {
-        var parent = head.parent();
-        var original = parent.metadata();
-        if (parent.initial()) {
-            return Map.of(original.uri(), new RetainedIcebergSnapshot.Member(original.revision(), original.sha256()));
-        }
-        try (var c = db.getConnection()) {
-            c.setAutoCommit(false);
-            var retained = JdbcIcebergRetainedSnapshots.load(c, head.declaration(), KEY.tenant(),
-                    head.controlTableId(), parent.identity().tableUuid(), parent.identity().snapshot())
-                    .forRead(head.declaration());
-            c.commit();
-            assertThat(IcebergOriginalWriteParent.from(retained)).isEqualTo(parent);
-            return retained.members();
         }
     }
 
     private record SdkRead(List<String> files, List<Long> ids, Map<String, RetainedIcebergSnapshot.Member> originals) {}
 
-    private static List<String> verifyOriginal(IndependentLocalProcesses processes, DataSource db,
+    private static List<String> verifyOriginal(IndependentLocalProcesses processes,
             OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Prepared head, boolean current, Long... expected) throws Exception {
-        return readOriginal(processes, db, wire, stores, head, current, expected).files();
+        return readOriginal(processes, wire, stores, head, current, expected).files();
     }
 
-    private static SdkRead readOriginal(IndependentLocalProcesses processes, DataSource db,
+    private static SdkRead readOriginal(IndependentLocalProcesses processes,
             OssVersionedObjectFixture wire,
             OssObjectStoreAccessorProvider stores, Prepared head, boolean current, Long... expected) throws Exception {
         var identity = head.parent().identity();
         assertThat(identity.tableRoot()).startsWith(WAREHOUSE + "/");
         var location = IcebergReservedWritePlan.location(head.declaration(), identity.tableRoot());
         var accessor = stores.accessor(location.profile());
-        var selected = members(db, head);
+        var selected = new IndependentRetainedIcebergOriginals(processes,head.declaration()).retained(head).members();
         assertThat(selected.size()).isBetween(1, 128);
         try (var io = new InMemoryFileIO()) {
             for (var entry : selected.entrySet()) {

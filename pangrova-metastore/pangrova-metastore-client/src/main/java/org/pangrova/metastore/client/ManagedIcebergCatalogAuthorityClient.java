@@ -175,6 +175,21 @@ public final class ManagedIcebergCatalogAuthorityClient {
         }
     }
 
+    /** A single real original, not a latest-pointer lookup or permission to issue a storage GET. */
+    public RetainedIcebergOriginalRead retainedOriginal(String tenant,String principal,String catalog,String incarnation,
+            long catalogRevision,String namespace,String table,UUID tableUuid,long headRevision,long snapshot,long authorizationRevision,
+            Instant end,MetaCallDeadline workflow){
+        var request=readRequest(tenant,principal,catalog,incarnation,catalogRevision,end,workflow);
+        var selection=RetainedIcebergOriginalRead.selection(namespace,table,tableUuid,incarnation,catalogRevision,headRevision,snapshot,authorizationRevision);
+        var result=MetaClient.unary(channel,READ,request.setRetainedIcebergOriginal(selection).build(),MAX_REQUEST_FRAME,workflow);
+        if(result.hasUnavailable())throw Status.FAILED_PRECONDITION.withDescription("Retained Iceberg original unavailable: "+
+                SourceAuthorityChecks.requireReason(result.getUnavailable())).asRuntimeException();
+        var expires=ManagedCatalogObservation.requireRetained(route,result,catalog,incarnation,catalogRevision,end);
+        workflow.limit(expires);
+        var v=RetainedIcebergOriginalRead.decode(route.getScopeId(),selection,result.getObservation().getRetainedIcebergOriginal(),expires);
+        workflow.requireLive();return v;
+    }
+
     /** One selected-cut bounded read bound to the exact catalog incarnation and revision. */
     public ReadResult read(String tenant, String principal, String catalog, String catalogIncarnation,
                            long catalogRevision, Query query,

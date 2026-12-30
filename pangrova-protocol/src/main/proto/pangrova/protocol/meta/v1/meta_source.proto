@@ -1374,6 +1374,7 @@ message ReadManagedIcebergCatalogRequest {
     bytes managed_native_slot = 18;
     // Same frozen private materialization writer and its original committed REDO; no ordinary mutation grant.
     bytes materialization_native_original = 17;
+    ManagedIcebergRetainedOriginalQuery retained_iceberg_original = 20;
   }
 }
 
@@ -1489,6 +1490,32 @@ message ManagedIcebergNamespaceObservation {
   uint64 revision = 3;
 }
 
+// No latest/implicit UUID. The historical head must be named by its actual source revision.
+message ManagedIcebergRetainedOriginalQuery {
+  string namespace = 1;
+  string table = 2;
+  bytes table_uuid = 3;
+  string catalog_incarnation = 4;
+  uint64 catalog_revision = 5;
+  uint64 expected_head_revision = 6;
+  sint64 expected_snapshot = 7; // -1 only for the genuine no-snapshot CREATE.
+  uint64 authorization_revision = 8;
+}
+
+// Does not itself grant data reads. A positive native proof must still be reopened using its
+// independently authorized exact archive/version, and the Apache Iceberg SDK must select files.
+message ManagedIcebergRetainedOriginal {
+  ManagedIcebergRetainedOriginalQuery selection = 1;
+  ManagedIcebergTableObservation retained = 2;
+  bytes canonical_metadata_ref = 3;
+  optional bytes stable_table_sha256 = 4;
+  optional bytes accepted_fingerprint = 5;
+  uint64 sequence = 6;
+  optional bytes native_membership_evidence = 7;
+  bytes source_policy_sha256 = 8;
+  optional bytes membership_sha256 = 9;
+}
+
 message ManagedIcebergTableObservation {
   string namespace = 1;
   string table = 2;
@@ -1524,6 +1551,7 @@ message ManagedIcebergCatalogObservation {
 
 message ReadManagedIcebergCatalogResponse {
   oneof result {
+  ManagedIcebergRetainedOriginal retained_iceberg_original = 20;
     ManagedIcebergCatalogObservation observation = 1;
     SourceAuthorityUnavailable unavailable = 2;
   }

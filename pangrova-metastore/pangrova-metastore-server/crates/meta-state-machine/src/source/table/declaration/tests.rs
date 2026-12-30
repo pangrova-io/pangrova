@@ -289,6 +289,7 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
     assert_eq!(one.declaration_sha256, zero.declaration_sha256);
     let mut response = meta_protocol::managed::iceberg::ManagedIcebergCatalogRead {
         catalog: catalog.name.clone(),
+        retained_original: None,
         catalog_incarnation: catalog.incarnation.clone(),
         catalog_revision: catalog.revision,
         present: true,

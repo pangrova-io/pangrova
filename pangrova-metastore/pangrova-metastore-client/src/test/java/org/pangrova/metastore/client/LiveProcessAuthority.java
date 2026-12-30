@@ -243,7 +243,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 68 -> history(false, true);
                 case 31 -> securityEvents();
                 case 32 -> shuffle();
-                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 71, 67, 74, 77, 78 -> files(command);
+                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 71, 67, 74, 77, 78, 90 -> files(command);
                 default -> throw new IOException("Unexpected process command");
             }
             replies.flush();
@@ -385,27 +385,40 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 if (!(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl current)
                         || !current.observation().authorized()) throw new IOException("Source table is not authorized");
                 var catalog = current.observation().findCatalog(catalogName).orElseThrow();
-                if (command == 27) {
+                if (command == 90) {
+                    var inc=requests.readUTF();var revision=requests.readLong();var uuid=java.util.UUID.fromString(requests.readUTF());
+                    var head=requests.readLong();var snap=requests.readLong();
+                    if (!catalog.incarnation().equals(inc)||catalog.revision()!=revision)
+                        throw new IOException("Original Iceberg catalog incarnation changed");
+                    long aclCut=current.observation().authorizationRevision();
+                    var original=client.managedIcebergCatalogAuthority(source).retainedOriginal(tenant,principal,catalogName,inc,
+                            revision,schema,table,uuid,head,snap,aclCut,end,workflow);
+                    var confirmed=client.sourceCatalogAuthority(source).readCatalogAcl(tenant,principal,Optional.of(check),OptionalLong.of(aclCut),end,workflow);
+                    if(!(confirmed instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl same)||!same.observation().authorized()
+                            ||same.observation().findCatalog(catalogName).filter(catalog::equals).isEmpty())throw new IOException("Retained Iceberg ACL changed");
+                    current.requireLive();same.requireLive();workflow.requireLive();
+                    var bytes=original.projection().toByteArray();
+                    if(bytes.length==0||bytes.length>48*1024)throw new IOException("Unbounded original Iceberg projection");
+                    replies.writeLong(aclCut);replies.writeLong(original.expiresAt().getEpochSecond());replies.writeInt(original.expiresAt().getNano());
+                    replies.writeInt(bytes.length);replies.write(bytes);
+                } else if (command == 27) {
                     var owner = client.managedIcebergCatalogAuthority(source);
                     var pointer = owner.read(tenant, principal, catalogName, catalog.incarnation(), catalog.revision(),
                             new ManagedIcebergCatalogAuthorityClient.LoadTable(schema, table), end, workflow);
                     if (!(pointer instanceof ManagedIcebergCatalogAuthorityClient.Observation row)
-                            || !row.value().present() || row.value().tables().size() != 1) {
-                        throw new IOException("No authorized current Iceberg catalog pointer");
+                            || row.value().tables().size() != (row.value().present()?1:0)) {
+                        throw new IOException("Unavailable authorized current Iceberg catalog");
                     }
-                    var value = row.value().tables().get(0);
-                    var confirmed = client.sourceCatalogAuthority(source).readCatalogAcl(tenant, principal,
-                            Optional.of(check), OptionalLong.of(current.observation().authorizationRevision()),
-                            end, workflow);
-                    if (!value.namespace().equals(schema) || !value.table().equals(table)
-                            || !(confirmed instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl same)
-                            || !same.observation().authorized()
-                            || same.observation().findCatalog(catalogName).filter(catalog::equals).isEmpty()) {
-                        throw new IOException("Iceberg pointer no longer belongs to the selected authorized table");
-                    }
-                    same.requireLive();
-                    current.requireLive();
-                    workflow.requireLive();
+                    var confirmed=client.sourceCatalogAuthority(source).readCatalogAcl(tenant,principal,Optional.of(check),
+                            OptionalLong.of(current.observation().authorizationRevision()),end,workflow);
+                    if (!(confirmed instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl same)||!same.observation().authorized()
+                            ||same.observation().findCatalog(catalogName).filter(catalog::equals).isEmpty())
+                        throw new IOException("Changed authorized Iceberg catalog");
+                    same.requireLive();current.requireLive();workflow.requireLive();
+                    if (!row.value().present()) {replies.writeBoolean(false);return;}
+                    var value=row.value().tables().get(0);
+                    if(!value.namespace().equals(schema)||!value.table().equals(table))throw new IOException("Foreign Iceberg pointer");
+                    replies.writeBoolean(true);
                     replies.writeUTF(catalog.incarnation());
                     replies.writeLong(catalog.revision());
                     replies.writeUTF(value.tableUuid());

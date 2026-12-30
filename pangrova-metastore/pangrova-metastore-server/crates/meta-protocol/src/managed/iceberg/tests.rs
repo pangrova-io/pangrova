@@ -393,6 +393,7 @@ fn rename_receipt_binds_source_and_original_digest_binds_destination() {
 fn catalog_revision_never_wraps_or_exceeds_signed_long_range() {
     let max = i64::MAX as u64;
     let mut view = ManagedIcebergCatalogRead {
+        retained_original: None,
         catalog: "lake".into(),
         catalog_incarnation: "inc".into(),
         catalog_revision: max,
@@ -671,6 +672,7 @@ fn rename_and_drop_commit_the_expected_uuid_in_intent_and_receipt() {
 #[test]
 fn visible_names_are_canonical_and_cannot_be_mixed_with_catalog_records() {
     let mut view = ManagedIcebergCatalogRead {
+        retained_original: None,
         catalog: "lake".into(),
         catalog_incarnation: "inc".into(),
         catalog_revision: 2,

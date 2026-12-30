@@ -389,12 +389,35 @@ final class ProcessMetaAuthority implements AutoCloseable {
         return originalRegistration(coordinator, catalog, schema, table).map(MetaExternalReadFixture::evidence);
     }
 
+    /** Exact physical receipt from an independently enrolled process; missing, denied and expired are never materialized. */
+    synchronized org.pangrova.metastore.client.RetainedIcebergOriginalRead retainedIcebergOriginal(String coordinator,
+            SourceCatalogDeployment deployment,String schema,String table,java.util.UUID uuid,long head,long snapshot)throws IOException{
+        commands.write(90);
+        for(var field:List.of(coordinator,ProcessSecurityAuthority.USER,ProcessSecurityAuthority.TENANT,deployment.catalog(),
+                schema,table,deployment.incarnation()))commands.writeUTF(field);
+        commands.writeLong(deployment.revision());commands.writeUTF(uuid.toString());commands.writeLong(head);commands.writeLong(snapshot);
+        commands.flush();response();
+        long acl=replies.readLong();var expires=java.time.Instant.ofEpochSecond(replies.readLong(),replies.readInt());
+        int count=replies.readInt();if(count<=0||count>48*1024)throw new IOException("Invalid retained Iceberg original size");
+        var data=replies.readNBytes(count);if(data.length!=count||!java.time.Instant.now().isBefore(expires))
+            throw new IOException("Original Iceberg projection expired or truncated");
+        var query=org.pangrova.metastore.client.RetainedIcebergOriginalRead.selection(schema,table,uuid,deployment.incarnation(),
+                deployment.revision(),head,snapshot,acl);
+        return org.pangrova.metastore.client.RetainedIcebergOriginalRead.decode(
+                com.google.protobuf.ByteString.copyFromUtf8("system/security-source-publication/v1"),query,
+                org.pangrova.protocol.meta.v1.ManagedIcebergRetainedOriginal.parseFrom(data),expires);
+    }
+
     /** Current catalog pointer only; unlike operation 26 this is not an original object receipt. */
     record IcebergCatalogPointer(SourceCatalogDeployment deployment, java.util.UUID table, String root,
             String metadataUri, long headRevision) {}
 
     synchronized IcebergCatalogPointer icebergCatalogPointer(String coordinator, String catalog, String schema,
             String table) throws IOException {
+        return findIcebergCatalogPointer(coordinator,catalog,schema,table).orElseThrow(()->new IOException("No original accepted Iceberg table"));
+    }
+
+    synchronized java.util.Optional<IcebergCatalogPointer> findIcebergCatalogPointer(String coordinator,String catalog,String schema,String table)throws IOException{
         commands.write(27);
         commands.writeUTF(coordinator);
         commands.writeUTF(ProcessSecurityAuthority.USER);
@@ -404,6 +427,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
         commands.writeUTF(table);
         commands.flush();
         response();
+        if(!replies.readBoolean())return java.util.Optional.empty();
         var deployment = new SourceCatalogDeployment(catalog, replies.readUTF(), replies.readLong());
         var uuid = java.util.UUID.fromString(replies.readUTF());
         String root = replies.readUTF();
@@ -413,7 +437,7 @@ final class ProcessMetaAuthority implements AutoCloseable {
         org.pangrova.common.file.StorageObjectScope.object(provider.name().toLowerCase(java.util.Locale.ROOT),
                 root + "/metadata", metadata);
         if (uuid.equals(new java.util.UUID(0, 0)) || revision <= 0) throw new IOException("Invalid Iceberg head");
-        return new IcebergCatalogPointer(deployment, uuid, root, metadata, revision);
+        return java.util.Optional.of(new IcebergCatalogPointer(deployment, uuid, root, metadata, revision));
     }
 
     record IcebergHead(org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,

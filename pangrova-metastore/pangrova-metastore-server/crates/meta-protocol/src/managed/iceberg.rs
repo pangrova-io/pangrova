@@ -12,6 +12,8 @@ mod input;
 pub use input::*;
 mod namespace;
 mod ordinary;
+mod retained_original;
+pub use retained_original::{RetainedOriginal,RetainedOriginalQuery,RetainedNativeOriginal};
 pub use ordinary::{OrdinaryPositiveHistory,require_positive_owner,OrdinaryFirstHistory, OrdinaryFirstCommit, OrdinaryAppendPreparation, OrdinaryAppendPage, OrdinaryAppendObservation, OrdinaryAppendObject, OrdinaryAppendOwner, OrdinaryAppendSlot, OrdinaryAppendTransfer, OrdinaryCreateSeed, OrdinaryInitial, OrdinarySeedClaim, OrdinarySeedIntent, OrdinarySeedSlot};
 mod permit;
 pub use permit::{GeneratedAppend, IcebergDdlPermit, IcebergWritePermit};
@@ -295,6 +297,7 @@ pub enum PaimonSchemaPurpose {
 /// validates the active Coordinator actor and current tenant/principal grant.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagedIcebergCatalogQuery {
+    RetainedOriginal(RetainedOriginalQuery),
     ListNamespaces,
     VisibleNamespaces {
         authorization_revision: u64,
@@ -460,6 +463,7 @@ pub struct ManagedIcebergCatalogRead {
     pub present: bool,
     pub visible_names: Option<VisibleNames>,
     pub paimon_schema: Option<ManagedPaimonSchemaRead>,
+    pub retained_original: Option<Box<RetainedOriginal>>,
     pub namespaces: Vec<ManagedIcebergNamespace>,
     pub tables: Vec<ManagedIcebergTable>,
 }
@@ -475,6 +479,13 @@ impl ManagedIcebergCatalogRead {
                 || !self.namespaces.is_empty()
                 || !self.tables.is_empty()
             {
+        if let Some(origin) = &self.retained_original {
+            if !self.present || self.visible_names.is_some() || self.paimon_schema.is_some()
+                || !self.namespaces.is_empty() || !self.tables.is_empty()
+                || origin.table.catalog != self.catalog || origin.query.catalog_incarnation != self.catalog_incarnation
+                || origin.query.catalog_revision != self.catalog_revision { return Err(CodecError::Inconsistent); }
+            return origin.validate();
+        }
                 return Err(CodecError::Inconsistent);
             }
             return schema.validate(self);

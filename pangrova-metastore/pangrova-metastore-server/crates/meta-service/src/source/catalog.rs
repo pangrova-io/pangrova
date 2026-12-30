@@ -139,6 +139,15 @@ pub(super) async fn read_managed_iceberg(
             .ok_or_else(|| invalid("managed Iceberg authorization revision"))
     };
     let query = match required(w.query, "exact managed Iceberg read query")? {
+        Query::RetainedIcebergOriginal(i) => {
+            let exact=meta_protocol::managed::iceberg::RetainedOriginalQuery{
+                namespace:i.namespace,table:i.table,table_uuid:i.table_uuid.try_into().map_err(|_|invalid("retained Iceberg UUID"))?,
+                catalog_incarnation:i.catalog_incarnation,catalog_revision:i.catalog_revision,head_revision:i.expected_head_revision,
+                snapshot:i.expected_snapshot,authorization_revision:i.authorization_revision,
+            };
+            exact.validate().map_err(|_|invalid("exact retained Iceberg source, head, snapshot and authorization"))?;
+            Q::RetainedOriginal(exact)
+        }
         Query::OrdinaryIcebergAppend(raw) => {
             let page=meta_protocol::managed::iceberg::OrdinaryAppendPage::decode(&raw).map_err(|_|invalid("ordinary Iceberg append cursor"))?;
             let scope=&page.owner.write.scope;
@@ -498,6 +507,7 @@ pub(super) async fn read_managed_iceberg(
                         schema_json: schema.schema_json.clone(),
                         declaration_sha256: schema.declaration_sha256.to_vec(),
                         authorization_revision: schema.authorization_revision,
+                retained_iceberg_original: value.retained_original.as_deref().map(retained_original_wire).transpose()?,
                         reference_revision: schema.reference_revision.0.to_vec(),
                         schema_revision: schema.schema_revision,
                         publication: schema
@@ -535,4 +545,21 @@ pub(super) async fn read_managed_iceberg(
         result: Some(R::Unavailable(failure(e))),
     });
     Ok(Response::new(result))
+}
+
+fn retained_original_wire(o:&meta_protocol::managed::iceberg::RetainedOriginal)->Result<wire::ManagedIcebergRetainedOriginal,ReadFailure>{
+    o.validate().map_err(|_|ReadFailure::Unavailable)?;
+    let (q,t)=(&o.query,&o.table);
+    Ok(wire::ManagedIcebergRetainedOriginal{
+        selection:Some(wire::ManagedIcebergRetainedOriginalQuery{namespace:q.namespace.clone(),table:q.table.clone(),
+            table_uuid:q.table_uuid.to_vec(),catalog_incarnation:q.catalog_incarnation.clone(),catalog_revision:q.catalog_revision,
+            expected_head_revision:q.head_revision,expected_snapshot:q.snapshot,authorization_revision:q.authorization_revision}),
+        retained:Some(wire::ManagedIcebergTableObservation{namespace:t.namespace.clone(),table:t.table.clone(),table_uuid:t.table_uuid.to_vec(),
+            location:t.location.clone(),metadata_location:t.metadata_location.clone(),previous_metadata_location:t.previous_metadata_location.clone(),
+            format_version:t.format_version.into(),head_revision:t.head_revision}),
+        canonical_metadata_ref:o.metadata_wire().map_err(|_|ReadFailure::Unavailable)?,
+        membership_sha256:o.native.as_ref().map(|n|n.membership.to_vec()),source_policy_sha256:o.policy.to_vec(),stable_table_sha256:o.native.as_ref().map(|n|n.stable.to_vec()),
+        accepted_fingerprint:o.native.as_ref().map(|n|n.fingerprint.to_vec()),sequence:o.native.as_ref().map_or(0,|n|n.sequence),
+        native_membership_evidence:o.native.as_ref().map(|n|n.evidence.clone()),
+    })
 }
