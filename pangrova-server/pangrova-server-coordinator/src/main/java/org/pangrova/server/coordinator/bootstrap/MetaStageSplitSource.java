@@ -95,17 +95,23 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 }
                 var access = catalogs.read(selected.tenant(), selected.principal());
                 catalogs.paimon().orElseThrow().requireOwner(access, selected, owner);
-                var original = catalogs.paimon().orElseThrow().prepare(catalogs, access,
+                var originals = catalogs.paimon().orElseThrow().prepare(catalogs, access,
                         new org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection(binding, selected));
-                var split = original.submissionSplit();
-                var prepared = QuerySplit.fromScanMetadata(split, List.of(original.member().uri()),
-                        original.member().bytes(), split.getFileDetail().getPhysicalFileScan().getPhysicalRows());
+                var roster = new java.util.ArrayList<MetaPaimonReadEvidence.Member>(originals.size());
+                var prepared = new java.util.ArrayList<QuerySplit>(originals.size());
+                for (var original : originals) {
+                    var split = original.submissionSplit();
+                    roster.add(new MetaPaimonReadEvidence.Member(split, Math.toIntExact(original.candidate().ordinal())));
+                    prepared.add(QuerySplit.fromScanMetadata(split, List.of(original.member().uri()), original.member().bytes(),
+                            split.getFileDetail().getPhysicalFileScan().getPhysicalRows()));
+                }
+                var issued = List.copyOf(roster);
                 return new SelectedSplit(prepared, raw -> {
                     if (states.apply(session.queryId()) != state || owner.isClosed() || raw.length == 0) {
                         throw new SecurityException("Paimon stage lost its issuing query");
                     }
                     state.bindSelectedReadPlan(owner, new MetaPaimonReadEvidence(catalogs, selected,
-                            Sha256Digests.sha256Hex(raw), split, Math.toIntExact(original.candidate().ordinal()), revision));
+                            Sha256Digests.sha256Hex(raw), issued, revision));
                 });
             }
             if (org.pangrova.connector.api.enums.ConnectorFormat.LANCE.formatName()

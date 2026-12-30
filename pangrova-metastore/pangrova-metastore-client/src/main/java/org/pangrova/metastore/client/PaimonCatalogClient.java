@@ -243,17 +243,47 @@ public final class PaimonCatalogClient {
                 deadline, workflow).schema();
     }
 
+    public PaimonQueryReaderClient readers() { return new PaimonQueryReaderClient(channel, route); }
+
+    public Schema foreground(PaimonQueryReaderClient.Pin pin, Instant deadline, MetaCallDeadline workflow) {
+        var original = pin.request();
+        var row = observe(original.tenant(), original.actor(), original.catalog(), original.incarnation(),
+                original.catalogRevision(), original.schema(), original.table(), SchemaPurpose.READ, original.snapshot(),
+                pin, deadline, workflow).schema();
+        if (!row.uuid().equals(original.uuid()) || row.authorizationRevision() != original.authorizationRevision()
+                || row.published().isEmpty() || row.parentSnapshot() != original.snapshot()) throw invalid("Wrong Paimon foreground pin");
+        return row;
+    }
+
+    public PaimonPublicationReader.Original foregroundOriginal(PaimonQueryReaderClient.Pin pin, Schema schema,
+            Instant deadline, MetaCallDeadline workflow) {
+        var request = pin.request();
+        if (!request.uuid().equals(schema.uuid()) || request.snapshot() != schema.parentSnapshot()
+                || request.authorizationRevision() != schema.authorizationRevision()
+                || !request.actor().equals(schema.actor()) || !request.tenant().equals(schema.tenant())) {
+            throw invalid("Paimon schema does not match the queried pin");
+        }
+        return PaimonPublicationReader.read(channel, route, schema, true, pin, deadline, workflow);
+    }
+
     private Foreground observe(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
             String schema, String table, SchemaPurpose purpose, long snapshot, Instant deadline, MetaCallDeadline workflow) {
+        return observe(tenant, actor, catalog, incarnation, catalogRevision, schema, table, purpose, snapshot, null, deadline, workflow);
+    }
+
+    private Foreground observe(String tenant, String actor, String catalog, String incarnation, long catalogRevision,
+            String schema, String table, SchemaPurpose purpose, long snapshot, PaimonQueryReaderClient.Pin pin,
+            Instant deadline, MetaCallDeadline workflow) {
         Objects.requireNonNull(purpose);
         workflow.limit(deadline);
+        var selector = ManagedPaimonSchemaQuery.newBuilder().setNamespace(schema).setTable(table)
+                .setForAlter(purpose == SchemaPurpose.ALTER).setForRead(purpose == SchemaPurpose.READ)
+                .setForAppend(purpose == SchemaPurpose.APPEND);
+        if (pin != null) selector.setQueryReader(pin.selector());
+        else selector.setRetainedSnapshot(snapshot);
         var request = ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)
                 .setTenant(tenant).setPrincipal(actor).setCatalog(catalog)
-                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
-                .setPaimonSchema(ManagedPaimonSchemaQuery.newBuilder().setNamespace(schema).setTable(table)
-                        .setForAlter(purpose == SchemaPurpose.ALTER)
-                        .setForRead(purpose == SchemaPurpose.READ).setRetainedSnapshot(snapshot)
-                        .setForAppend(purpose == SchemaPurpose.APPEND)).build();
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setPaimonSchema(selector).build();
         var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadManagedIcebergCatalogMethod(),
                 ReadManagedIcebergCatalogResponse.parser(), MAX_FRAME);
         var response = MetaClient.unary(channel, method, request, MAX_FRAME, workflow);

@@ -94,6 +94,11 @@ public final class PaimonPublicationReader {
 
     static Original read(Channel channel, ReadRoute route, Schema schema, boolean retained,
             Instant deadline, MetaCallDeadline workflow) {
+        return read(channel, route, schema, retained, null, deadline, workflow);
+    }
+
+    static Original read(Channel channel, ReadRoute route, Schema schema, boolean retained, PaimonQueryReaderClient.Pin pin,
+            Instant deadline, MetaCallDeadline workflow) {
         var head = schema.published().orElseThrow();
         var members = new ArrayList<Receipt>(head.members());
         var bytes = new ByteArrayOutputStream(head.requestSize());
@@ -104,13 +109,13 @@ public final class PaimonPublicationReader {
                 ReadManagedIcebergCatalogResponse.parser(), MAX_FRAME);
         workflow.limit(deadline);
         for (int n = 0; members.size() < head.members() || bytes.size() < head.requestSize(); n++) {
+            var query = ManagedPaimonSchemaQuery.newBuilder().setNamespace(schema.schema()).setTable(schema.table())
+                    .setForRead(retained).setPublication(cursor.setOrdinal(n));
+            if (pin != null) query.setQueryReader(pin.selector());
+            else query.setRetainedSnapshot(retained ? head.snapshot() : 0);
             var request = ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)
                     .setTenant(schema.tenant()).setPrincipal(schema.actor()).setCatalog(schema.catalog())
-                    .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline))
-                    .setPaimonSchema(ManagedPaimonSchemaQuery.newBuilder().setNamespace(schema.schema())
-                            .setTable(schema.table()).setForRead(retained)
-                            .setRetainedSnapshot(retained ? head.snapshot() : 0)
-                            .setPublication(cursor.setOrdinal(n))).build();
+                    .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setPaimonSchema(query).build();
             var response = MetaClient.unary(channel, method, request, MAX_FRAME, workflow);
             workflow.limit(ManagedCatalogObservation.require(route, response, schema.catalog(), schema.incarnation(),
                     schema.catalogRevision(), deadline));

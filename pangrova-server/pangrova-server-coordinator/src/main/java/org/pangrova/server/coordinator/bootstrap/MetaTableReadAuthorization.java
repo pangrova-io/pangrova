@@ -61,7 +61,7 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         }
         if (ConnectorFormat.PAIMON.formatName().equals(read.identity().format())) {
             var current = catalogs.paimon().orElseThrow(MetaTableReadAuthorization::denied)
-                    .select(catalogs, access, key, java.util.OptionalLong.of(read.snapshot()));
+                    .reselect(catalogs, access, read);
             if (!read.equals(current.evidence())) throw denied();
             // Raw reads require a separate signed grant bound to this subject, table UUID and schema digest.
             var decision = current.binding().schemaIdentity().orElseThrow().fields().stream()

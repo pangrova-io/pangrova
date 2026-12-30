@@ -74,10 +74,11 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
             var endpoint = startVersionedMinio(minio);
             try {
                 processes.allowCatalog("lake", "db");
-                processes.enablePaimonMinio();
+                processes.provisionPaimonFirstRead(PaimonQualificationCatalog.minio("lake", "warehouse", endpoint),
+                        datasetTableSql("lake"));
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
-                declarePaimonCatalog(processes, endpoint);
+                processes.verifyProvisionedPaimon();
                 processes.startSecondWorker();
                 var published = publishForSql(processes, "lake");
                 var expected = published.stream().map(original -> {
@@ -122,10 +123,11 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                     .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
                             AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
                 processes.allowCatalog("lake", "db");
-                processes.enablePaimonMinio();
+                processes.provisionPaimonFirstRead(PaimonQualificationCatalog.minio("lake", "warehouse", endpoint),
+                        datasetTableSql("lake"));
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
-                declarePaimonCatalog(processes, endpoint);
+                processes.verifyProvisionedPaimon();
                 processes.startSecondWorker();
                 var issued = publishForSql(processes, "lake");
                 var table = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
@@ -298,11 +300,12 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
             try {
                 processes.allowCatalog("lake", "db");
                 processes.allowCatalog("dataset_lance", "default");
-                processes.enablePaimonMinio();
+                processes.provisionPaimonFirstRead(PaimonQualificationCatalog.minio("lake", "warehouse", endpoint),
+                        datasetTableSql("lake"));
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 processes.createSourceCatalog();
-                declarePaimonCatalog(processes, endpoint);
+                processes.verifyProvisionedPaimon();
                 processes.command("CREATE CATALOG dataset_lance WITH ('connector'='lance','warehouse'='"
                         + processes.warehouse().resolve("lance").toString().replace("'", "''") + "')", FLIGHT);
                 processes.command("CREATE SCHEMA IF NOT EXISTS dataset_lance.default", FLIGHT);
@@ -402,10 +405,11 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
             try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
                     .region(Region.US_EAST_1).credentialsProvider(credentials).build()) {
                 processes.allowCatalog("lake", "db");
-                processes.enablePaimonMinio();
+                processes.provisionPaimonFirstRead(PaimonQualificationCatalog.minio("lake", "warehouse", endpoint),
+                        datasetTableSql("lake"));
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
-                declarePaimonCatalog(processes, endpoint);
+                processes.verifyProvisionedPaimon();
                 processes.startSecondWorker();
                 var snapshots = publishForSql(processes, "lake");
                 String oldQuery = "SELECT id FROM lake.db.docs FOR VERSION AS OF "
