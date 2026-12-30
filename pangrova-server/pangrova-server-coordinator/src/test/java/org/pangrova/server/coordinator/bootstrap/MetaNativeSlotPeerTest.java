@@ -45,6 +45,13 @@ class MetaNativeSlotPeerTest {
     }
     @Test void canonicalBoundedLocator()throws Exception {
         var w=write("0d".repeat(32));var x=new ManagedNativeSlotLocator(w,OP,SDK,Instant.ofEpochSecond(30));
+        var key="private/native-proof/native-membership/"+stableTable(w)+"/"+w.fingerprint()+".bin";
+        var archive=new TransferTarget(StorageType.S3,w.proofNamespace().providerScopeSha256(),key,100,"a9".repeat(32));
+        var archiveLocator=new ManagedNativeSlotLocator(w,OP,archive,x.deadline(),false,true);
+        assertEquals(archiveLocator,ManagedNativeSlotLocator.parse(archiveLocator.bytes()));
+        assertThrows(IllegalArgumentException.class,()->new ManagedNativeSlotLocator(w,OP,archive,x.deadline(),true,true));
+        assertThrows(IllegalArgumentException.class,()->new ManagedNativeSlotLocator(w,OP,new TransferTarget(StorageType.S3,
+             archive.scopeSha256(),key.replace("native-membership","other"),100,archive.contentSha256()),x.deadline(),false,true));
         assertEquals(x,ManagedNativeSlotLocator.parse(x.bytes()));
         assertThrows(IllegalArgumentException.class,()->ManagedNativeSlotLocator.parse(Arrays.copyOf(x.bytes(),x.bytes().length+1)));
         assertThrows(IOException.class,()->ManagedNativeSlotLocator.parse(Arrays.copyOf(x.bytes(),x.bytes().length-1)));

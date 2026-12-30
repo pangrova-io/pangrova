@@ -72,6 +72,7 @@ public final class ManagedNativeSlotClient {
      * object only.
      */
     public record Checkpoint(UUID source,int stage){}
+    public record Archive(String checkpoint,String stableTable,String key,int stage){}
     public record Observation(
             String journal,
             String custody,
@@ -80,7 +81,10 @@ public final class ManagedNativeSlotClient {
             ByteString path,
             ByteString pageBytes,
             Optional<Slot> slot,
-            Instant validThrough,Optional<ReserveSdkTarget> reservation,Optional<Checkpoint> checkpoint) {
+            Instant validThrough,Optional<ReserveSdkTarget> reservation,Optional<Checkpoint> checkpoint,Optional<Archive> archive) {
+        public Observation(String j,String c,Actor a,Actor p,boolean m,ByteString path,ByteString body,Optional<Slot> s,Instant t,Optional<ReserveSdkTarget> r,Optional<Checkpoint> k){
+            this(j,c,a,p,m,path,body,s,t,r,k,Optional.empty());
+        }
         public Observation(String journal,String custody,Actor actor,Actor peer,boolean metadataObject,
                 ByteString path,ByteString pageBytes,Optional<Slot> slot,Instant validThrough){
             this(journal,custody,actor,peer,metadataObject,path,pageBytes,slot,validThrough,Optional.empty(),Optional.empty());
@@ -121,6 +125,11 @@ public final class ManagedNativeSlotClient {
     public List<InventoryRow> approvedInventory(Write w,ByteString admission,UUID after,int maximum,ProofPages cold,Instant end,MetaCallDeadline flow)throws IOException{
         if(maximum<1||maximum>256)throw bad();if(after!=null)requireMinted(after);
         return readInternal(w,admission,null,false,false,4,after,maximum,cold,end,flow).rows();
+    }
+    /** Only the bound original archive. Targetless inspection gives the fixed key and actual sealed checkpoint, not a provider permit. */
+    public Observation archive(Write w,ByteString admission,TransferTarget target,boolean observer,Instant end,MetaCallDeadline flow)throws IOException{
+        if(observer&&target==null)throw bad();
+        return readInternal(w,admission,target,observer,false,target==null?6:observer?8:7,null,0,(o,n)->{throw new IOException("Unexpected membership lookup path");},end,flow).observation();
     }
     public InventoryRow approvedTarget(Write w,ByteString admission,TransferTarget t,ProofPages cold,Instant end,MetaCallDeadline flow)throws IOException{
         return readInternal(w,admission,Objects.requireNonNull(t),false,false,5,null,1,cold,end,flow).rows().get(0);
@@ -194,6 +203,19 @@ public final class ManagedNativeSlotClient {
                     budget -= actual.length;
                     pages.add(new Page(original, actual.clone()));
                     continue;
+                }
+                if(mode==6||mode==7||mode==8){
+                    if(which!=8)throw bad();var cp=hash(in);var stable=hash(in);int nKey=in.readUnsignedShort();if(nKey<=0||nKey>1024)throw bad();
+                    String k=StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes(in,nKey))).toString();
+                    if(!stable.equals(ManagedFormatIntentCodec.stableTable(w))||!k.equals(ManagedFormatIntentCodec.membershipKey(w)))throw bad();
+                    int stage=in.readUnsignedByte();if(stage>2 || (mode==6)!=(stage==0) || mode==8&&stage!=2)throw bad();
+                    if(target!=null && (!target.objectKey().equals(k)||!target.scopeSha256().equals(w.proofNamespace().providerScopeSha256())))throw bad();
+                    Optional<Slot> x=Optional.empty();if(stage==2){
+                        var o=slot(in);if(!(o.address() instanceof IcebergMembershipArchive ak)||!ak.expectedCheckpointSha256().equals(cp)
+                            ||!o.target().equals(target)||mode==8&&o.phase()!=Phase.ACKNOWLEDGED)throw bad();x=Optional.of(o);
+                    }
+                    if(in.read()!=-1)throw bad();
+                    return reply(new Observation(j,c,actor,peer,false,ByteString.EMPTY,ByteString.EMPTY,x,through,Optional.empty(),Optional.empty(),Optional.of(new Archive(cp,stable,k,stage))));
                 }
                 if(mode==4 || mode==5){
                     if(which!=7 || observer || checkpoint)throw bad();
@@ -303,7 +325,7 @@ public final class ManagedNativeSlotClient {
                     if(mode==4){
                         out.writeShort(maximum);out.writeByte(after==null?0:1);
                         if(after!=null){out.writeLong(after.getMostSignificantBits());out.writeLong(after.getLeastSignificantBits());}
-                    }else{out.write(target.canonicalBytes(Long.MAX_VALUE));}
+                    }else if(mode!=6){out.write(target.canonicalBytes(Long.MAX_VALUE));}
                     if (j == null) {
                         if (c != null || !pages.isEmpty()) throw bad();
                         out.writeByte(0);
@@ -336,6 +358,7 @@ public final class ManagedNativeSlotClient {
                                         ByteString.copyFrom(bytes(r, 32 + 2 * 256 * 32)));
                         case 2 -> new WriteCheckpoint(id);
                         case 3 -> new GlobalNamePage(id, hash(r));
+                        case 4 -> new IcebergMembershipArchive(id,hash(r));
                         default -> throw bad();
                     };
             if (r.read() != -1) throw bad();

@@ -9,6 +9,8 @@ import org.pangrova.filesystem.api.object.*;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergOriginalWriteParent;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+import org.pangrova.protocol.catalog.IcebergMembershipStream;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.metastore.client.*;
 import org.pangrova.metastore.client.ManagedNativeSlotClient.*;
@@ -82,6 +84,10 @@ final class MetaNativeOriginalSlots {
     private Observation current(TransferTarget sdk,boolean checkpoint)throws IOException{
         live.run();flow.requireLive();return reads.read(write,admission,sdk,false,checkpoint,(o,n)->proofWriter.page(o,n,flow,live),end,flow);
     }
+    private Observation observeLike(TransferTarget sdk,Observation v)throws IOException{
+        if(v.archive().isEmpty())return current(sdk,v.checkpoint().isPresent());
+        live.run();flow.requireLive();return reads.archive(write,admission,sdk,false,end,flow);
+    }
     private static OriginalCall call(SourcePublicationAuthorityClient state,Write w,Action act,Instant end){
         return state.originalManagedFormat(w,act,nativeOperation(w,act),end);
     }
@@ -102,7 +108,7 @@ final class MetaNativeOriginalSlots {
         var c=call(state,write,grant,end);var sent=state.mutate(c,flow);
         if(!(sent instanceof Entered entered))throw new IOException("No fresh native provider admission; do not resubmit this object");
         // Freeze exactly what is needed for an ACK before allowing any external SDK invocation.
-        var after=current(sdk,before.checkpoint().isPresent());var next=after.slot().orElseThrow();
+        var after=observeLike(sdk,before);var next=after.slot().orElseThrow();
         var receipt=entered.claim(c,flow);
         if(next.phase()!=Phase.ADMITTED || !next.target().equals(started.target())||!next.claim().equals(started.claim())
                 ||next.cut().orElseThrow().getIndex()!=receipt.getAppliedRevision()
@@ -272,7 +278,7 @@ final class MetaNativeOriginalSlots {
         try{peer.verify(write,admission,sdk,acknowledged,end,flow);}catch(IOException e){lost=e;}
         // May have committed even when the HTTP acknowledgement was lost. Resolve by
         // the original Meta read only; never repeat a provider request on uncertainty.
-        var observed=current(sdk,acknowledged.checkpoint().isPresent());var prior=acknowledged.slot().orElseThrow();var slot=observed.slot().orElseThrow();
+        var observed=observeLike(sdk,acknowledged);var prior=acknowledged.slot().orElseThrow();var slot=observed.slot().orElseThrow();
         if(observed.metadataObject()!=acknowledged.metadataObject() || slot.phase()!=Phase.VERIFIED
                 || slot.address().getClass()!=prior.address().getClass() || !slot.address().reservation().equals(prior.address().reservation()) || !slot.target().equals(prior.target())
                 || !slot.original().equals(prior.original())){
@@ -280,10 +286,64 @@ final class MetaNativeOriginalSlots {
         }
         return observed;
     }
+    /** Verified private archive, not by itself an Iceberg publication or independent SDK attestation. */
+    record Archived(IcebergMembershipStream.Original original,String checkpoint,Actor writer,Actor observer){}
+    Archived archive(IcebergCatalogPublication.Retained candidate,IcebergOriginalWriteParent parent,
+                     java.nio.file.Path approvedDrafts,long spoolLimit)throws IOException{
+        // Re-bind the actual source parent, scope, and original foreground per-write owner.
+        authority(candidate.plan(),parent);live.run();flow.requireLive();
+        var base=reads.archive(write,admission,null,false,end,flow);var name=base.archive().orElseThrow();
+        if(name.stage()!=0||spoolLimit<=0||approvedDrafts==null||!approvedDrafts.isAbsolute())throw denied();
+        var root=approvedDrafts.toRealPath();if(!java.nio.file.Files.isDirectory(root)||!java.nio.file.Files.isWritable(root))throw denied();
+        var file=java.nio.file.Files.createTempFile(root,"iceberg-original-members-",".pim1",
+             java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+        try{
+            long max=Math.min(64L*1024*1024*1024,spoolLimit);
+            var sum=Sha256Digests.sha256();IcebergMembershipStream.Header header;
+            try(var raw=java.nio.file.Files.newOutputStream(file,java.nio.file.StandardOpenOption.TRUNCATE_EXISTING);
+                var digest=new java.security.DigestOutputStream(raw,sum);
+                var out=new BufferedOutputStream(new OutputStream(){
+                    long size;
+                    @Override public void write(byte[] b,int off,int len)throws IOException{
+                        if(len<0||size>max-len)throw new IOException("Original membership stream exceeds its qualified spool budget");
+                        live.run();flow.requireLive();digest.write(b,off,len);size+=len;
+                    }
+                    @Override public void write(int b)throws IOException{write(new byte[]{(byte)b},0,1);}
+                },65536)){
+                header=IcebergMembershipStream.write(candidate,name.stableTable(),out);
+            }
+            long bytes=java.nio.file.Files.size(file);var sha=HexFormat.of().formatHex(sum.digest());
+            var target=new TransferTarget(proofWriter.provider.storageType(),write.proofNamespace().providerScopeSha256(),name.key(),bytes,sha);
+            if(!proofWriter.matches(target))throw denied();
+            for(int n=0;n<8;n++){
+                live.run();flow.requireLive();var v=reads.archive(write,admission,target,false,end,flow);var scope=v.archive().orElseThrow();
+                if(!name.checkpoint().equals(scope.checkpoint())||!name.stableTable().equals(scope.stableTable())||!name.key().equals(scope.key()))throw denied();
+                if(scope.stage()==1){control(v,new ReserveArchive(scope.checkpoint(),target));continue;}
+                if(scope.stage()!=2)throw denied();var slot=v.slot().orElseThrow();
+                if(!(slot.address() instanceof IcebergMembershipArchive)||!slot.target().equals(target))throw denied();
+                switch(slot.phase()){
+                    case RESERVED->{var stop=end.isBefore(v.validThrough())?end:v.validThrough();control(v,new StartSlot(slot.address(),slot.commitment(),stop.truncatedTo(ChronoUnit.MICROS)));}
+                    case STARTED->{
+                        var permit=enter(target,v,slot);var rel=target.objectKey().substring(proofWriter.location.baseKey().length()+1);
+                        try(var input=java.nio.file.Files.newInputStream(file)){live.run();flow.requireLive();var exact=proofWriter.provider.putReservedRevision(proofWriter.location,
+                             rel,input,bytes,"application/octet-stream",Duration.ofNanos(flow.remainingNanos()));acknowledge(permit,exact);}
+                    }
+                    case ADMITTED->throw new IOException("Original membership upload has no durable provider ACK; do not repeat it");
+                    case ACKNOWLEDGED->confirmedByPeer(target,v);
+                    case VERIFIED->{
+                        var ns=write.proofNamespace();var nsp=new IcebergMembershipStream.Namespace(ns.rootUri(),ns.providerScopeSha256(),ns.exclusiveNamespaceSha256(),ns.signedPolicySha256(),ns.originalSignedPolicy().revision(),ns.originalSignedPolicy().contentSha256());
+                        var o=slot.original().orElseThrow();
+                        return new Archived(new IcebergMembershipStream.Original(header,nsp,o.revision(),o.contentSha256()),name.checkpoint(),v.actor(),v.peer());
+                    }
+                }
+            }
+            throw new IOException("Original membership upload has not reached independent verification");
+        }finally{java.nio.file.Files.deleteIfExists(file);}
+    }
     /** Installed on the separate proof observer only. No writer client or write capability is accepted here. */
     static void verify(Write w,ByteString admission,TransferTarget sdk,SourcePublicationAuthorityClient state,
-           ManagedNativeSlotClient reads,Store proofRead,List<Store> dataRead,String incomingWriter,boolean checkpoint,Instant end,MetaCallDeadline flow,Runnable current)throws IOException{
-        current.run();var v=reads.read(w,admission,sdk,true,checkpoint,(o,n)->proofRead.page(o,n,flow,current),end,flow);var slot=v.slot().orElseThrow();
+           ManagedNativeSlotClient reads,Store proofRead,List<Store> dataRead,String incomingWriter,boolean checkpoint,boolean archive,Instant end,MetaCallDeadline flow,Runnable current)throws IOException{
+        current.run();var v=archive?reads.archive(w,admission,sdk,true,end,flow):reads.read(w,admission,sdk,true,checkpoint,(o,n)->proofRead.page(o,n,flow,current),end,flow);var slot=v.slot().orElseThrow();
         if(slot.phase()!=Phase.ACKNOWLEDGED||!v.peer().certificateSha256().equals(incomingWriter)||v.actor().certificateSha256().equals(w.owner().coordinatorCertificate()))throw denied();
         var actual=slot.original().orElseThrow();var target=slot.target();Store route;
         if(v.metadataObject()){
@@ -291,7 +351,7 @@ final class MetaNativeOriginalSlots {
             if(matching.size()!=1)throw denied();route=matching.get(0);
         }else{if(!proofRead.matches(target))throw denied();route=proofRead;}
         ExactObjectRangeTransfer.StreamCheckpoint selected=()->{
-            var latest=reads.read(w,admission,sdk,true,checkpoint,(o,n)->proofRead.page(o,n,flow,current),end,flow);
+            var latest=archive?reads.archive(w,admission,sdk,true,end,flow):reads.read(w,admission,sdk,true,checkpoint,(o,n)->proofRead.page(o,n,flow,current),end,flow);
             if(!latest.journal().equals(v.journal())||!latest.custody().equals(v.custody())||!latest.actor().equals(v.actor())
                     ||!latest.peer().equals(v.peer())||!latest.slot().equals(v.slot()))throw denied();
         };

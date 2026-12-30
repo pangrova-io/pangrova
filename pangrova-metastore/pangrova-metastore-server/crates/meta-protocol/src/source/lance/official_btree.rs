@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod input;
 pub mod logical;
 pub mod claim;
+pub mod schema;
 const MAX_META: usize = 8 * 1024 * 1024;
 const MAX_WIRE: usize = 16 * 1024 * 1024;
 const MAX_INDEX: u64 = 64 * 1024 * 1024;

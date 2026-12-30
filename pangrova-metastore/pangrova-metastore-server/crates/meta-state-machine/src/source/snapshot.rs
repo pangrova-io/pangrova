@@ -3344,6 +3344,7 @@ impl SourceSnapshotProof {
                 }
             }
             SourceRelativeValue::Source(SourceCell::IcebergMembershipArchive(custody)) => {
+                self.native_reserved_bytes=self.native_reserved_bytes.checked_add(custody.remaining_bytes().map_err(err)?).ok_or_else(||err("native archive remaining capacity overflow"))?;
                 let sequence = custody.slot.plan.reservation.sequence().map_err(err)?
                     .ok_or_else(|| err("membership archive lacks its issued sequence"))?;
                 if !self.native_active_sequences.insert(sequence) {

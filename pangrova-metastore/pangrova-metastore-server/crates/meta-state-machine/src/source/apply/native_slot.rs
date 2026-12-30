@@ -14,6 +14,7 @@ use meta_protocol::{
 
 pub(super) struct Selection {
     pub(super) original_admission: [u8; 32],
+    archive: Option<Box<meta_protocol::managed::format::IcebergMembershipArchive>>,
     ordinary_owner: Option<meta_protocol::managed::iceberg::OrdinaryAppendOwner>,
     pub(super) journal: Box<ManagedFormatJournal>,
     pub(super) custody: Box<NativeNameCustody>,
@@ -126,15 +127,46 @@ fn select_for(
     {
         return Ok(None);
     }
+    // This is the existing hash-bound single archive of this exact execution. Once reserved,
+    // no new SDK reservation or per-write fold may move its selected checkpoint.
+    let archive = match s.table_cell::<SourceCell>(
+        published::iceberg_membership_archive_key(g, write).map_err(err)?,
+    )? {
+        Some((rev, SourceCell::IcebergMembershipArchive(a)))
+            if rev == a.current_applied().index
+                && a.current_applied().at_or_before(s.applied)
+                && a.require_journal(&journal).is_ok() =>
+        {
+            Some(a)
+        }
+        None => None,
+        _ => return Ok(None),
+    };
+    if s.exhausted {
+        return Ok(None);
+    }
     if let Some(e) = deposit {
-        let Ok(planner) = SelectedNativePages::new(&journal, &custody) else {
-            return Ok(None);
-        };
-        if planner.deposited_slot(e, role).is_err() {
-            return Ok(None);
+        if matches!(
+            &e.address,
+            meta_protocol::managed::slots::effects::NativeSlotAddress::IcebergMembershipArchive { .. }
+        ) {
+            if archive
+                .as_ref()
+                .is_none_or(|a| a.select_effect(&journal, e, role, now).is_err())
+            {
+                return Ok(None);
+            }
+        } else {
+            let Ok(planner) = SelectedNativePages::new(&journal, &custody) else {
+                return Ok(None);
+            };
+            if planner.deposited_slot(e, role).is_err() {
+                return Ok(None);
+            }
         }
     }
     Ok(Some(Selection {
+        archive,
         ordinary_owner,
         original_admission,
         journal,
@@ -192,7 +224,29 @@ fn selected_for(
     if expected.is_some_and(|v| v != sel.original_admission) {
         return Ok(None);
     }
+    if sel.archive.is_some() && !is_archive(i) {
+        return Ok(None);
+    }
     Ok(Some(sel))
+}
+fn is_archive(i: &ManagedFormatIntent) -> bool {
+    use meta_protocol::managed::slots::effects::NativeSlotAddress::IcebergMembershipArchive as Archive;
+    match &i.action {
+        Action::Control(c) => matches!(
+            c.step,
+            NativeControlStep::ReserveArchive { .. }
+                | NativeControlStep::Start {
+                    address: Archive { .. },
+                    ..
+                }
+                | NativeControlStep::Verify {
+                    address: Archive { .. },
+                    ..
+                }
+        ),
+        Action::BoundEffect { effect, .. } => matches!(effect.address, Archive { .. }),
+        _ => false,
+    }
 }
 pub(in crate::source) fn authorize(
     s: &mut Selected<'_, '_>,
@@ -205,6 +259,108 @@ pub(in crate::source) fn authorize(
     Ok(selected_for(s, i, transport, route, now, crypto)?.map(|v| v.authority))
 }
 impl Transition<'_> {
+    // The journal remains at its physically confirmed, sealed checkpoint while the archive
+    // advances. Every phase has its own exact SourceCell123 revision and original actor.
+    fn native_archive(
+        &mut self,
+        s: &mut Selected<'_, '_>,
+        i: &ManagedFormatIntent,
+        sel: &Selection,
+    ) -> Result<Mutation, PlanError> {
+        use meta_protocol::managed::format::{IcebergMembershipArchive, ManagedFormatJournalPhase};
+        let cmd = self.cmd;
+        let at = self.applied;
+        let conflict = || PlanError::Rejected(SourceAuthorityRejection::Conflict);
+        let j = &sel.journal;
+        if !matches!(&j.phase,ManagedFormatJournalPhase::Staging{window,fold:None,..} if window.active.is_empty()&&window.checkpoint.original_verified_count>0)
+            || j.window_witness
+                .as_ref()
+                .and_then(|v| v.latest.as_ref())
+                .is_none()
+        {
+            return Err(conflict());
+        }
+        let old = sel.archive.as_deref();
+        let state = match &i.action {
+            Action::Control(c) => {
+                if c.expected_journal != j.commitment().map_err(err)?
+                    || c.expected_custody != sel.custody.commitment().map_err(err)?
+                    || c.actor != sel.actor
+                {
+                    return Err(conflict());
+                }
+                if let NativeControlStep::ReserveArchive { checkpoint, target } = &c.step {
+                    if old.is_some() {
+                        return Err(conflict());
+                    }
+                    let (d, id) = self
+                        .format_domain
+                        .issue_native_slot()
+                        .map_err(|_| conflict())?;
+                    self.format_domain = d;
+                    IcebergMembershipArchive::reserve(
+                        j,
+                        *checkpoint,
+                        id.sequence().map_err(err)?.ok_or_else(conflict)?,
+                        target.clone(),
+                        at,
+                    )
+                    .map_err(|_| conflict())?
+                } else {
+                    if let NativeControlStep::Start { deadline, .. } = &c.step {
+                        if *deadline > cmd.absolute_deadline
+                            || sel.authority.expires_at.is_none_or(|v| *deadline > v)
+                        {
+                            return Err(PlanError::Denied);
+                        }
+                    }
+                    old.ok_or_else(conflict)?
+                        .apply_control(j, c, cmd.observed_at, at)
+                        .map_err(|_| conflict())?
+                }
+            }
+            Action::BoundEffect { effect, .. } => old
+                .ok_or_else(conflict)?
+                .apply_effect(j, effect, &sel.actor, cmd.observed_at, at)
+                .map_err(|_| conflict())?,
+            _ => return Err(PlanError::Denied),
+        };
+        if s.exhausted {
+            return Err(conflict());
+        }
+        self.native_reserve = Some((
+            old.map(|a| a.remaining_bytes())
+                .transpose()
+                .map_err(err)?
+                .unwrap_or(0),
+            state.remaining_bytes().map_err(err)?,
+        ));
+        let fx = matches!(i.action, Action::BoundEffect { .. })
+            .then(|| state.slot.commitment(&j.write))
+            .transpose()
+            .map_err(err)?;
+        let cell = SourceCell::IcebergMembershipArchive(Box::new(state));
+        Ok(Mutation {
+            changes: vec![Change::Put(
+                cell.key(s.generation).map_err(err)?,
+                cell.encode(at.index).map_err(err)?,
+            )],
+            entered_now: matches!(&i.action,Action::BoundEffect{effect,..} if matches!(effect.effect,OriginalNativeSlotEffect::ProviderAdmit{..})),
+            receipt: SourceAuthorityReceipt {
+                operation_id: cmd.operation_id.clone(),
+                intent_sha256: cmd.intent_sha256,
+                absolute_deadline: cmd.absolute_deadline,
+                applied_revision: at.index,
+                outcome: SourceOutcome::ManagedFormat {
+                    format: i.write.format,
+                    action: i.action_tag(),
+                    journal_sha256: j.commitment().map_err(err)?,
+                    head_sha256: i.write.base_head_sha256,
+                    effect_state_sha256: fx,
+                },
+            },
+        })
+    }
     pub(super) fn native_slot_control(
         &mut self,
         s: &mut Selected<'_, '_>,
@@ -225,6 +381,9 @@ impl Transition<'_> {
         };
         if let Some(replay) = self.admit_ddl(s)? {
             return Ok(replay);
+        }
+        if is_archive(i) {
+            return self.native_archive(s, i, &sel);
         }
         let conflict = || PlanError::Rejected(SourceAuthorityRejection::Conflict);
         let planner =
@@ -566,7 +725,14 @@ pub fn read_managed_native_slot(
     }
     // Preview only: apply issues precisely this serial from its own current domain CAS.
     let next_id = domain.issue_native_slot().ok().map(|(_, id)| id);
-    let Ok(exact) = q.observe(&sel.journal, &sel.custody, &actor, &sel.peer, next_id) else {
+    let Ok(exact) = q.observe_archive(
+        &sel.journal,
+        &sel.custody,
+        &actor,
+        &sel.peer,
+        next_id,
+        sel.archive.as_deref(),
+    ) else {
         return Ok(None);
     };
     Ok(Some(

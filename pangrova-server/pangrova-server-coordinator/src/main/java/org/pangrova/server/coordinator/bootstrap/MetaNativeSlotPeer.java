@@ -33,7 +33,7 @@ final class MetaNativeSlotPeer implements MetaNativeOriginalSlots.Peer {
             context=SSLContext.getInstance("TLS");
             context.init(PemMutualTls.identity(tls.certificateChain(),tls.privateKey()),new TrustManager[]{ack.peerTrust(tls.rootCa())},null);
         }catch(SecurityException e){throw e;}catch(Exception e){throw new IOException("Missing original native peer identity",e);}
-        var request=new ManagedNativeSlotLocator(w,admission,target,end.truncatedTo(java.time.temporal.ChronoUnit.MICROS),ack.checkpoint().isPresent()).bytes();
+        var request=new ManagedNativeSlotLocator(w,admission,target,end.truncatedTo(java.time.temporal.ChronoUnit.MICROS),ack.checkpoint().isPresent(),ack.archive().isPresent()).bytes();
         var channel=(HttpsURLConnection)endpoint.toURL().openConnection(Proxy.NO_PROXY);
         try{
             channel.setSSLSocketFactory(context.getSocketFactory());channel.setInstanceFollowRedirects(false);channel.setUseCaches(false);

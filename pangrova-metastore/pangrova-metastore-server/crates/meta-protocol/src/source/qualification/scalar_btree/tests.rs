@@ -173,6 +173,7 @@ fn signed_oss_btree_publication_and_read_require_original_roles_inventory_and_di
         count: 2,
         schema: [22; 32],
     };
+    crate::source::lance::official_btree::schema::tests::sdk_contract(&row);
     let mut raw = Vec::new();
     row.append(&mut raw).unwrap();
     let mut cur = Cursor::new(&raw);

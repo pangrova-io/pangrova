@@ -30,6 +30,10 @@ pub struct NativeSlotControl {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NativeControlStep {
     ReserveOriginal(NativeOriginalReservation),
+    ReserveArchive {
+        checkpoint: Hash,
+        target: ImmutableObjectTarget,
+    },
     BeginCheckpoint {
         reservation: NativeSlotId,
     },
@@ -68,6 +72,7 @@ impl NativeSlotControl {
         matches!(
             self.step,
             NativeControlStep::ReserveNamePage { .. }
+                | NativeControlStep::ReserveArchive { .. }
                 | NativeControlStep::ReserveOriginal(_)
                 | NativeControlStep::ReserveCheckpointPage { .. }
         )
@@ -79,6 +84,12 @@ impl NativeSlotControl {
         b.extend(self.expected_custody);
         self.actor.append(b)?;
         match &self.step {
+            NativeControlStep::ReserveArchive { checkpoint, target } => {
+                nonzero(checkpoint)?;
+                b.push(10);
+                b.extend(checkpoint);
+                target.append_native_slot(b, MAX_NATIVE_MEMBERSHIP_BYTES)?;
+            }
             NativeControlStep::BeginCheckpoint { reservation }
             | NativeControlStep::CompleteCheckpoint { reservation } => {
                 b.push(
@@ -152,6 +163,10 @@ impl NativeSlotControl {
         let expected_custody = hash(r)?;
         let actor = NativeSlotActor::read(r)?;
         let step = match r.u8()? {
+            10 => NativeControlStep::ReserveArchive {
+                checkpoint: hash(r)?,
+                target: ImmutableObjectTarget::read_native_slot(r, MAX_NATIVE_MEMBERSHIP_BYTES)?,
+            },
             tag @ (6 | 9) => {
                 let reservation =
                     NativeSlotId(r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?);
@@ -547,6 +562,8 @@ impl<'a> SelectedNativePages<'a> {
         let d = &self.c.domain;
         let root = &self.c.published;
         match &i.step {
+            NativeControlStep::ReserveArchive { .. } => Err(CodecError::Kind), // separate physical source custody
+
             NativeControlStep::BeginCheckpoint { .. }
             | NativeControlStep::CompleteCheckpoint { .. }
             | NativeControlStep::ReserveCheckpointPage { .. }

@@ -63,7 +63,7 @@ final class MetaNativeSlotDeployment implements AutoCloseable {
             var cap=Duration.ofSeconds(20);var end=locator.deadline();var bounded=MetaCallDeadline.absoluteAfter(cap);if(end.isAfter(bounded))end=bounded;
             var flow=MetaCallDeadline.start(end,cap);runtime.requireConfirmedReady(flow);
             MetaNativeOriginalSlots.verify(locator.write(),locator.admission(),locator.sdk(),runtime.sourcePublicationAuthority(),runtime.metadataScope().nativeSlots(),
-                    proof,data,writer,locator.checkpoint(),end,flow,()->{runtime.requireLive();flow.requireLive();});
+                    proof,data,writer,locator.checkpoint(),locator.archive(),end,flow,()->{runtime.requireLive();flow.requireLive();});
         });
     }
     @Override public void close(){

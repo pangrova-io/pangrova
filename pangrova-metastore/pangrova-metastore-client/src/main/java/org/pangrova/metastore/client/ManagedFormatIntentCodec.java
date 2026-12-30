@@ -113,9 +113,12 @@ public final class ManagedFormatIntentCodec {
     }
 
     /** Only the currently signed original actor can use these private native steps. */
-    public sealed interface Step permits ReserveNamePage, StartSlot, VerifySlot, ConfirmNamePage, ReserveSdkTarget, CheckpointBoundary, CheckpointPage {}
+    public sealed interface Step permits ReserveArchive,ReserveNamePage, StartSlot, VerifySlot, ConfirmNamePage, ReserveSdkTarget, CheckpointBoundary, CheckpointPage {}
     /** The original four absence paths: physical scope/key and URI, then write serial and SDK key.
      * A zero-length path is permitted only for the corresponding genuinely empty root. */
+    public record ReserveArchive(String checkpoint,TransferTarget target) implements Step{
+        public ReserveArchive{digestBytes(checkpoint);Objects.requireNonNull(target);target.requireLimit(64L*1024*1024*1024);}
+    }
     public record ReserveSdkTarget(UUID reservation,TransferTarget target,List<ByteString> paths) implements Step {
         public ReserveSdkTarget {
             Objects.requireNonNull(target);Objects.requireNonNull(reservation);
@@ -148,6 +151,7 @@ public final class ManagedFormatIntentCodec {
             out.write(digestBytes(actor.permanentProcessSha256()));out.writeLong(actor.enrollmentRevision());
             if(step instanceof CheckpointBoundary c){out.writeByte(c.complete()?9:6);uuid(out,c.reservation());}
             else if(step instanceof CheckpointPage page){out.writeByte(page.confirm()?8:7);out.writeShort(page.path().size());page.path().writeTo(out);}
+            else if(step instanceof ReserveArchive a){out.writeByte(10);out.write(digestBytes(a.checkpoint()));out.write(a.target().canonicalBytes(64L*1024*1024*1024));}
             else if(step instanceof ReserveSdkTarget original){out.writeByte(5);original.append(out);}
             else if(step instanceof ReserveNamePage pg){out.writeByte(1);out.writeShort(pg.path().size());pg.path().writeTo(out);}
             else if(step instanceof ConfirmNamePage pg){out.writeByte(4);out.writeShort(pg.path().size());pg.path().writeTo(out);}
@@ -485,6 +489,19 @@ public final class ManagedFormatIntentCodec {
                 }), deadline);
     }
 
+    /** Same stable table/root owner as Rust ManagedFormatIdentity::stable_identity; not an authorization. */
+    public static String stableTable(Write w){
+        var id=w.identity();
+        var body=encode(out->{
+            out.writeByte(w.format().tag());
+            for(String part:List.of(id.catalog(),id.deploymentIncarnation(),id.tenant(),id.tableRoot()))text(out,part,MAX_TEXT);
+            uuid(out,id.tableUuid());out.write(digestBytes(id.storageNamespaceSha256()));frame(out,id.nativeCatalogNamespaceId().toByteArray());
+        });
+        return java.util.HexFormat.of().formatHex(SourceCatalogIntentCodec.hash(ascii("PANGROVA-META-MANAGED-FORMAT-STABLE-OWNER-V1\0"),body));
+    }
+    static String membershipKey(Write w){
+        return java.net.URI.create(w.proofNamespace().rootUri()).getPath().substring(1)+"/native-membership/"+stableTable(w)+"/"+w.fingerprint()+".bin";
+    }
     static void write(DataOutputStream out, Write write) throws IOException {
         out.writeByte(write.format().tag());
         var identity = write.identity();

@@ -167,6 +167,113 @@ impl IcebergMembershipArchive {
         Ok(())
     }
 
+    /// Freeze enough authoritative budget BEFORE an actual non-idempotent PUT.
+    pub fn remaining_bytes(&self) -> Result<u64, CodecError> {
+        if matches!(
+            self.slot.phase,
+            crate::managed::slots::NativeSlotPhase::Verified(_)
+        ) {
+            return Ok(0);
+        }
+        let mut b = Vec::new();
+        self.slot.append(&mut b, &self.write)?;
+        crate::managed::slots::NativeSlotWindow::slot_reserved_bytes(&self.slot.plan)?
+            .checked_sub(b.len() as u64)
+            .ok_or(CodecError::Bounds)
+    }
+    pub fn select_effect(
+        &self,
+        j: &ManagedFormatJournal,
+        e: &crate::managed::slots::effects::NativeSlotEffectIntent,
+        actor: &crate::managed::slots::NativeSlotActor,
+        now: crate::command::InstantValue,
+    ) -> Result<(), CodecError> {
+        self.require_journal(j)?;
+        e.require_selected_preimage(
+            &j.write,
+            j.commitment()?,
+            &self.slot,
+            &crate::managed::slots::effects::SelectedSlotCustody::IcebergMembershipArchive(
+                self.checkpoint.commitment(&j.write)?,
+            ),
+            actor,
+            now,
+        )
+    }
+    pub fn apply_control(
+        &self,
+        j: &ManagedFormatJournal,
+        c: &super::NativeSlotControl,
+        now: crate::command::InstantValue,
+        at: PersistedLogId,
+    ) -> Result<Self, CodecError> {
+        use crate::managed::slots::{effects::SelectedSlotCustody, NativeSlotPhase};
+        self.require_journal(j)?;
+        let (address, preimage) = match &c.step {
+            super::NativeControlStep::Start {
+                address,
+                expected_slot,
+                ..
+            }
+            | super::NativeControlStep::Verify {
+                address,
+                expected_slot,
+                ..
+            } => (address, expected_slot),
+            _ => return Err(CodecError::Kind),
+        };
+        address.require_slot(
+            &j.write,
+            &self.slot,
+            &SelectedSlotCustody::IcebergMembershipArchive(self.checkpoint.commitment(&j.write)?),
+        )?;
+        if self.slot.commitment(&j.write)? != *preimage {
+            return Err(CodecError::Inconsistent);
+        }
+        let next = match &c.step {
+            super::NativeControlStep::Start { deadline, .. } => {
+                self.slot
+                    .start(&j.write, c.actor.clone(), at, now, *deadline)?
+            }
+            super::NativeControlStep::Verify {
+                original,
+                read_sha256,
+                ..
+            } => {
+                let NativeSlotPhase::Acknowledged(a) = &self.slot.phase else {
+                    return Err(CodecError::Inconsistent);
+                };
+                self.slot
+                    .verify(&j.write, a, original, c.actor.clone(), *read_sha256, at)?
+            }
+            _ => return Err(CodecError::Kind),
+        };
+        self.advance(j, next)
+    }
+    pub fn apply_effect(
+        &self,
+        j: &ManagedFormatJournal,
+        e: &crate::managed::slots::effects::NativeSlotEffectIntent,
+        actor: &crate::managed::slots::NativeSlotActor,
+        now: crate::command::InstantValue,
+        at: PersistedLogId,
+    ) -> Result<Self, CodecError> {
+        self.select_effect(j, e, actor, now)?;
+        self.advance(
+            j,
+            e.plan_selected(
+                &j.write,
+                j.commitment()?,
+                &self.slot,
+                &crate::managed::slots::effects::SelectedSlotCustody::IcebergMembershipArchive(
+                    self.checkpoint.commitment(&j.write)?,
+                ),
+                actor,
+                now,
+                at,
+            )?,
+        )
+    }
     pub fn current_applied(&self) -> PersistedLogId {
         self.slot.current_applied()
     }
@@ -176,8 +283,8 @@ impl IcebergMembershipArchive {
 mod tests {
     use super::*;
     use crate::managed::slots::{
-        NativeSlotWindow,
         tests::{verified_checkpoint_fixture, write},
+        NativeSlotWindow,
     };
     use crate::source::publication::SourceCell;
 
@@ -189,7 +296,8 @@ mod tests {
         let sealed = checkpoint.completed_at.unwrap();
         let mut window = NativeSlotWindow::new(1, 4096).unwrap();
         window.checkpoint = checkpoint.clone();
-        let journal = ManagedFormatJournal {window_witness:None,
+        let journal = ManagedFormatJournal {
+            window_witness: None,
             write: write.clone(),
             created: PersistedLogId {
                 term: 1,
@@ -219,32 +327,32 @@ mod tests {
             size_bytes: 4,
             content_sha256: Sha256::digest(b"PIM1").into(),
         };
-        assert!(
-            IcebergMembershipArchive::reserve(
-                &journal,
-                [33; 32],
-                sequence,
-                target.clone(),
-                applied
-            )
-            .is_err()
-        );
-        assert!(
-            IcebergMembershipArchive::reserve(
-                &journal,
-                checkpoint_sha,
-                sequence - 1,
-                target.clone(),
-                applied
-            )
-            .is_err()
-        );
+        assert!(IcebergMembershipArchive::reserve(
+            &journal,
+            [33; 32],
+            sequence,
+            target.clone(),
+            applied
+        )
+        .is_err());
+        assert!(IcebergMembershipArchive::reserve(
+            &journal,
+            checkpoint_sha,
+            sequence - 1,
+            target.clone(),
+            applied
+        )
+        .is_err());
         let mut foreign = target.clone();
         foreign.object_key.push('x');
-        assert!(
-            IcebergMembershipArchive::reserve(&journal, checkpoint_sha, sequence, foreign, applied)
-                .is_err()
-        );
+        assert!(IcebergMembershipArchive::reserve(
+            &journal,
+            checkpoint_sha,
+            sequence,
+            foreign,
+            applied
+        )
+        .is_err());
         let state =
             IcebergMembershipArchive::reserve(&journal, checkpoint_sha, sequence, target, applied)
                 .unwrap();
@@ -255,5 +363,128 @@ mod tests {
         assert_eq!(SourceCell::decode(&encoded).unwrap().1, cell);
         assert!(state.slot.require_verified(&write).is_err());
         assert!(state.advance(&journal, state.slot.clone()).is_err());
+        use crate::command::InstantValue;
+        use crate::managed::slots::{
+            effects::{NativeSlotAddress, NativeSlotEffectIntent, OriginalNativeSlotEffect},
+            NativeSlotActor, NativeSlotPhase,
+        };
+        let writer = NativeSlotActor {
+            certificate_sha256: write.owner.coordinator_certificate_sha256,
+            enrollment_revision: write.owner.coordinator_enrollment_revision,
+            permanent_process_sha256: [77; 32],
+        };
+        let reader = NativeSlotActor {
+            certificate_sha256: [72; 32],
+            enrollment_revision: 1,
+            permanent_process_sha256: [73; 32],
+        };
+        let address = NativeSlotAddress::IcebergMembershipArchive {
+            reservation: state.slot.plan.reservation,
+            expected_checkpoint_sha256: checkpoint_sha,
+        };
+        let now = InstantValue {
+            epoch_second: 5,
+            nano: 0,
+        };
+        let end = InstantValue {
+            epoch_second: 20,
+            nano: 0,
+        };
+        let at = |n| PersistedLogId {
+            index: applied.index + n,
+            ..applied
+        };
+        let ctrl = |a: &NativeSlotActor, step| NativeSlotControl {
+            expected_journal: journal.commitment().unwrap(),
+            expected_custody: [7; 32],
+            actor: a.clone(),
+            step,
+        };
+        let start = ctrl(
+            &writer,
+            NativeControlStep::Start {
+                address: address.clone(),
+                expected_slot: state.slot.commitment(&write).unwrap(),
+                deadline: end,
+            },
+        );
+        let started = state.apply_control(&journal, &start, now, at(1)).unwrap();
+        assert!(started.remaining_bytes().unwrap() < state.remaining_bytes().unwrap());
+        let NativeSlotPhase::Started(cut) = &started.slot.phase else {
+            panic!("no original PIM1 start")
+        };
+        let claim = cut.claim(&write, &started.slot.plan, &writer).unwrap();
+        let fx = |s: &IcebergMembershipArchive, effect| NativeSlotEffectIntent {
+            address: address.clone(),
+            expected_slot_sha256: s.slot.commitment(&write).unwrap(),
+            expected_journal_sha256: journal.commitment().unwrap(),
+            effect,
+        };
+        let enter = fx(
+            &started,
+            OriginalNativeSlotEffect::ProviderAdmit {
+                original_start: cut.at,
+                provider: writer.clone(),
+                claim_sha256: claim,
+            },
+        );
+        assert!(started
+            .apply_effect(&journal, &enter, &reader, now, at(2))
+            .is_err());
+        let admitted = started
+            .apply_effect(&journal, &enter, &writer, now, at(2))
+            .unwrap();
+        assert!(admitted
+            .apply_effect(&journal, &enter, &writer, now, at(3))
+            .is_err());
+        let t = &state.slot.plan.target;
+        let original = ImmutableObjectRef {
+            provider: t.provider,
+            scope_sha256: t.scope_sha256,
+            object_key: t.object_key.clone(),
+            content_sha256: t.content_sha256,
+            size_bytes: t.size_bytes,
+            version_id: "v-test-original-members".into(),
+        };
+        let ack = fx(
+            &admitted,
+            OriginalNativeSlotEffect::Acknowledge {
+                original_admitted: at(2),
+                claim_sha256: claim,
+                provider: writer.clone(),
+                original: original.clone(),
+            },
+        );
+        let acked = admitted
+            .apply_effect(
+                &journal,
+                &ack,
+                &writer,
+                InstantValue {
+                    epoch_second: 21,
+                    nano: 0,
+                },
+                at(3),
+            )
+            .unwrap();
+        let verify = NativeControlStep::Verify {
+            address,
+            expected_slot: acked.slot.commitment(&write).unwrap(),
+            original: original.clone(),
+            read_sha256: Sha256::digest(b"PIM1").into(),
+        };
+        assert!(acked
+            .apply_control(&journal, &ctrl(&writer, verify.clone()), now, at(4))
+            .is_err());
+        let verified = acked
+            .apply_control(&journal, &ctrl(&reader, verify), now, at(4))
+            .unwrap();
+        assert_eq!(verified.remaining_bytes().unwrap(), 0);
+        verified.require_journal(&journal).unwrap();
+        // This remains a verified archive; it did not publish or make the SQL journal Prepared.
+        assert!(matches!(
+            journal.phase,
+            ManagedFormatJournalPhase::Staging { .. }
+        ));
     }
 }

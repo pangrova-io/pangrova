@@ -15,7 +15,7 @@ use meta_protocol::{
         stage::StageWorker,
         task::{
             frames, OriginalSourceTask, OriginalSourceTaskPlan, OriginalTaskOwner,
-            OriginalTaskSource, OriginalTaskTerminal, SourceTaskFrameIntent, TaskFrameAction,
+            OriginalTaskSelectionRequest, OriginalTaskSource, OriginalTaskTerminal, SourceTaskFrameIntent, TaskFrameAction,
             TaskFrameRole,
         },
     },

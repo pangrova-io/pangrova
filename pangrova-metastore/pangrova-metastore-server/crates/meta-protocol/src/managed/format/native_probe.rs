@@ -35,6 +35,7 @@ enum Selection {
     },
     // Pure selected original row, no START/claim/token or membership for another write.
     Exact(ImmutableObjectTarget),
+    Archive(Option<ImmutableObjectTarget>),
 }
 impl ManagedNativeSlotQuery {
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
@@ -63,6 +64,11 @@ impl ManagedNativeSlotQuery {
                 } else {
                     b.push(0)
                 }
+            }
+            Selection::Archive(None) if !self.observer && !self.checkpoint => b.push(6),
+            Selection::Archive(Some(t)) if !self.checkpoint => {
+                b.push(if self.observer { 8 } else { 7 });
+                t.append_native_slot(&mut b, MAX_NATIVE_MEMBERSHIP_BYTES)?;
             }
             Selection::Exact(t) if !self.observer && !self.checkpoint => {
                 b.push(5);
@@ -110,7 +116,7 @@ impl ManagedNativeSlotQuery {
         let write = ManagedFormatWrite::read(&mut r)?;
         let admission = hash(&mut r)?;
         let mode = r.u8()?;
-        let observer = mode <= 3 && mode & 1 != 0;
+        let observer = mode == 8 || mode <= 3 && mode & 1 != 0;
         let checkpoint = mode <= 3 && mode & 2 != 0;
         let selection = match mode {
             0..=3 => Selection::Slot(ImmutableObjectTarget::read_native_slot(
@@ -127,6 +133,11 @@ impl ManagedNativeSlotQuery {
                     _ => return Err(CodecError::Kind),
                 },
             },
+            6 => Selection::Archive(None),
+            7 | 8 => Selection::Archive(Some(ImmutableObjectTarget::read_native_slot(
+                &mut r,
+                MAX_NATIVE_MEMBERSHIP_BYTES,
+            )?)),
             5 => Selection::Exact(ImmutableObjectTarget::read_native_slot(
                 &mut r,
                 crate::managed::slots::MAX_OBJECT_BYTES,
@@ -172,6 +183,17 @@ impl ManagedNativeSlotQuery {
         peer: &NativeSlotActor,
         next_id: Option<crate::managed::slots::NativeSlotId>,
     ) -> Result<Vec<u8>, CodecError> {
+        self.observe_archive(j, c, actor, peer, next_id, None)
+    }
+    pub fn observe_archive(
+        &self,
+        j: &ManagedFormatJournal,
+        c: &NativeNameCustody,
+        actor: &NativeSlotActor,
+        peer: &NativeSlotActor,
+        next_id: Option<crate::managed::slots::NativeSlotId>,
+        archive: Option<&IcebergMembershipArchive>,
+    ) -> Result<Vec<u8>, CodecError> {
         let packet = self.encode()?;
         if self.write != j.write {
             return Err(CodecError::Inconsistent);
@@ -205,6 +227,9 @@ impl ManagedNativeSlotQuery {
         };
         let result = (|| -> Result<(), CodecError> {
             let target = match &self.selection {
+                Selection::Archive(t) => {
+                    return archive_probe(self.observer, t.as_ref(), j, archive, actor, &mut b)
+                }
                 Selection::Slot(t) => t,
                 other => return inventory(other, j, actor, &mut provider, &mut b),
             };
@@ -447,6 +472,72 @@ impl ManagedNativeSlotQuery {
         }
         Ok(b)
     }
+}
+fn archive_probe(
+    observer: bool,
+    target: Option<&ImmutableObjectTarget>,
+    j: &ManagedFormatJournal,
+    selected: Option<&IcebergMembershipArchive>,
+    actor: &NativeSlotActor,
+    b: &mut Vec<u8>,
+) -> Result<(), CodecError> {
+    let w = &j.write;
+    let ManagedFormatJournalPhase::Staging {
+        window, fold: None, ..
+    } = &j.phase
+    else {
+        return Err(CodecError::Inconsistent);
+    };
+    let seal = j
+        .window_witness
+        .as_ref()
+        .and_then(|v| v.latest.as_ref())
+        .ok_or(CodecError::Inconsistent)?;
+    if !window.active.is_empty() || window.checkpoint.original_verified_count == 0 {
+        return Err(CodecError::Inconsistent);
+    }
+    seal.require(w, &window.checkpoint)?;
+    let h = window.checkpoint.commitment(w)?;
+    let stable = w.identity.stable_identity(w.format)?;
+    let object_key = w
+        .proof_namespace
+        .membership_key(&w.identity, w.format, w.fingerprint)?;
+    b.push(8);
+    b.extend(h);
+    b.extend(stable);
+    framed(b, object_key.as_bytes())?;
+    let Some(t) = target else {
+        if observer {
+            return Err(CodecError::Kind);
+        }
+        b.push(0);
+        return Ok(());
+    };
+    NativeSlotKind::IcebergMembershipArchive.require_target(w, t)?;
+    let Some(a) = selected else {
+        if observer {
+            return Err(CodecError::Inconsistent);
+        }
+        b.push(1);
+        return Ok(());
+    };
+    a.require_journal(j)?;
+    if a.slot.plan.target != *t
+        || observer && !matches!(a.slot.phase, NativeSlotPhase::Acknowledged(_))
+    {
+        return Err(CodecError::Inconsistent);
+    }
+    b.push(2);
+    slot_view(
+        b,
+        w,
+        &a.slot,
+        &NativeSlotAddress::IcebergMembershipArchive {
+            reservation: a.slot.plan.reservation,
+            expected_checkpoint_sha256: h,
+        },
+        actor,
+    )
 }
 /// No SDK effect address, proof-store target or external object listing is exposed here.
 /// The cursor order is the ORIGINAL per-write primary index order, not lexical UUID order.
