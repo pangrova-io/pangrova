@@ -59,6 +59,26 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
                 var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
+            run(processes,PaimonQualificationCatalog.minio("lake","warehouse",endpoint),reports,false);
+        }
+    }
+
+    @Test
+    void ossRequiresReadAndWriteCohortsForTheSameCurrentFixedKeys(@TempDir Path reports) throws Exception {
+        try(var ca=new org.pangrova.testing.testkit.security.TestTlsAuthority(reports);
+                var wire=org.pangrova.testing.testkit.file.OssVersionedObjectFixture.nativeOrdinary(
+                        org.pangrova.testing.testkit.security.TestHttpsEndpoint.serverContext(ca.root(),ca.issue("fixed-oss","localhost",false)),
+                        bytes->{var crc=new com.aliyun.sdk.service.oss2.hash.CRC64();crc.update(bytes,0,bytes.length);return crc.getValue();},
+                        com.aliyun.sdk.service.oss2.utils.Md5Utils::md5AsBase64);
+                var processes=IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var trust=reports.resolve("fixed-oss.jks");
+            org.pangrova.testing.testkit.security.TestHttpsEndpoint.writeTrustStore(trust,ca.root(),"test-fixture".toCharArray());
+            processes.configureOrdinaryOssCompactionTls(ca.root(),trust);
+            run(processes,PaimonQualificationCatalog.oss("lake","oss://fixture-bucket/fixed-original",wire.endpoint(),false),reports,true);
+        }
+    }
+
+    private static void run(IndependentLocalProcesses processes,PaimonQualificationCatalog catalog,Path reports,boolean oss) throws Exception {
             var destinations = List.of(new AtomicReference<URI>(), new AtomicReference<URI>());
             try (var first = new ProcessWorkerHttpRelay(destinations.get(0)::get);
                     var second = new ProcessWorkerHttpRelay(destinations.get(1)::get)) {
@@ -73,19 +93,18 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
                     return relays.get(ordinal).port();
                 });
                 processes.allowCatalog("lake","db");
-                processes.provisionPaimonFirstRead(PaimonQualificationCatalog.minio("lake","warehouse",endpoint),CREATE);
+                processes.provisionPaimonFirstRead(catalog,CREATE);
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 processes.verifyProvisionedPaimon();
                 var report = PaimonSdkPreflight.unqualifiedCreate(processes,reports,"lake");
                 processes.enrollPaimonCompaction("lake",report);
                 processes.command(CREATE,ResultProtocol.GRPC_TLS);
-                exercise(processes,relays);
+                exercise(processes,relays,reports,oss);
             }
-        }
     }
 
-    private static void exercise(IndependentLocalProcesses p,List<ProcessWorkerHttpRelay> relays) throws Exception {
+    private static void exercise(IndependentLocalProcesses p,List<ProcessWorkerHttpRelay> relays,Path reports,boolean oss) throws Exception {
         var host = p.paimon("lake");
         var initial = host.initial(KEY).orElseThrow();
         var expected = new TreeMap<Long,Long>();
@@ -94,6 +113,25 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
         for (int round = 0; round < 6; round++) {
             boolean delete = round == 2 || round == 3;
             boolean merge = round >= 4, empty = round == 3 || round == 5;
+            if(oss && round==2){
+                var check=host.select(KEY,OptionalLong.empty()).orElseThrow().publication();
+                assertThat(check).isEqualTo(parent);
+                try(var connection=p.openJdbc();var command=connection.createStatement()){
+                    // The writer grant by itself must not read or remove any existing OSS key.
+                    org.assertj.core.api.Assertions.assertThatThrownBy(()->command.executeUpdate(DELETE))
+                            .isInstanceOf(java.sql.SQLException.class);
+                }
+                assertThat(host.select(KEY,OptionalLong.empty()).orElseThrow().publication()).isEqualTo(check);
+                var actual=new TreeMap<Long,Long>();
+                for(var row:host.rows(check)) assertThat(actual.put(row.getLong("id"),row.getLong("payload"))).isNull();
+                assertThat(actual).containsExactlyInAnyOrderEntriesOf(expected);
+                var member=host.original(check);
+                assertThat(member.members()).isNotEmpty().allMatch(m->m.uri().startsWith("oss://")&&!m.version().isBlank());
+                // The dedicated signed report records actual local official-SDK observations, not formal production qualification.
+                var report=java.nio.file.Files.writeString(reports.resolve("actual-fixed-oss-input.txt"),
+                        "snapshot="+check.snapshot()+"\nroot="+check.root().tableUuid()+"\nrows="+actual+"\nobjects="+member.members().size()+"\n");
+                p.enrollFixedPaimonOssInputs(check,report);
+            }
             String sql = merge ? merge(empty) : delete ? DELETE : inserts(round);
             var done = p.command(sql,ResultProtocol.GRPC_TLS);
             var task = originalTask(relays,done.queryId());
@@ -101,6 +139,7 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
             var approval = task.taskApproval();
             assertThat(approval.startsWith(PaimonMutationTaskContract.MARKER)).isEqualTo(delete);
             assertThat(approval.startsWith(PaimonMutationTaskContract.MERGE_MARKER)).isEqualTo(merge);
+            if(delete||merge) assertThat(PaimonMutationTaskContract.signedOss(approval)).isEqualTo(oss);
             var authorized = PaimonWriteTaskContract.selected(request,approval);
             assertThat(authorized.uuid()).isEqualTo(initial.root().tableUuid());
             assertThat(authorized.parentSnapshot()).isEqualTo(parent == null ? 0 : parent.snapshot());

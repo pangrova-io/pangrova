@@ -816,7 +816,10 @@ fn expiration_cannot_commit_with_a_concurrent_seal_or_reuse_the_closed_identity(
     let key = import::key(2, &id).unwrap();
     assert!(matches!(selected.source(key).unwrap(),
         Some(SourceCell::StageExpiration(value)) if value.closed && value.id == id));
-    drop((selected, after, view, before));
+    drop(selected);
+    drop(after);
+    drop(view);
+    drop(before);
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -942,7 +945,8 @@ fn displaced_stage_retirement_and_foreign_media_claim_one_version() {
     ));
     assert!(exact::retire(&mut s, &job, candidate, [8; 32], 15).is_err());
     assert!(exact::retire(&mut s, &job, [0x22; 16], digest, 15).is_err());
-    drop((s, view));
+    drop(s);
+    drop(view);
     drop(db);
     std::fs::remove_dir_all(path).unwrap();
 }

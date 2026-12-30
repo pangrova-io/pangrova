@@ -604,6 +604,7 @@ fn read_state(
         now,
         membership,
         fixture.apply,
+        fixture.crypto.as_ref(),
     )
     .unwrap()
 }

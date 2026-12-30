@@ -386,6 +386,10 @@ fn matched_delete_binds_the_positive_writer_to_every_original_logical_member() {
     assert_eq!(ordered.merge_actions,Some(2));assert_eq!(ordered.mutation_read,writer.mutation_read);
     assert!(super::paimon_writer(&mut merge.as_slice(),true).is_none());
     assert!(super::paimon_writer_mode(&mut body.as_slice(),2).is_none());
+    merge[parent-2]=4;
+    let oss=super::paimon_writer_mode(&mut merge.as_slice(),2).unwrap();assert!(oss.mutation_oss);
+    assert!(!ordered.mutation_oss);assert_eq!(oss.merge_actions,Some(2));
+    assert!(super::paimon_writer(&mut merge.as_slice(),true).is_none());
     merge[parent-1]=7;assert!(super::paimon_writer_mode(&mut merge.as_slice(),2).is_none());
     let mut newer=body.clone();newer[parent..parent+8].fill(0);
     assert!(super::paimon_writer(&mut newer.as_slice(),true).is_none());

@@ -25,6 +25,7 @@ pub struct Binding {
     pub seed: Hash,
     pub groups: u8,
     pub merge_actions:Option<u8>,
+    pub oss:bool,
 }
 
 impl Binding {
@@ -35,7 +36,8 @@ impl Binding {
                 if !valid_merge(mask){return Err(CodecError::Inconsistent);}
                 (b,Some(mask))
             } else {return Ok(None);};
-        if bytes.len()!=97+usize::from(merge_actions.is_some()) || !(1..=16).contains(bytes.last().ok_or(CodecError::Bounds)?) {
+        let encoded=*bytes.last().ok_or(CodecError::Bounds)?;let groups=encoded & 0x7f;
+        if bytes.len()!=97+usize::from(merge_actions.is_some()) || !(1..=16).contains(&groups) {
             return Err(CodecError::Bounds);
         }
         let target: Hash = bytes[..32].try_into().map_err(|_| CodecError::Bounds)?;
@@ -48,7 +50,7 @@ impl Binding {
             target,
             source,
             seed,
-            groups: *bytes.last().ok_or(CodecError::Bounds)?,
+            groups,oss:encoded&0x80!=0,
             merge_actions,
         }))
     }
@@ -59,7 +61,7 @@ impl Binding {
         out.extend(self.source);
         out.extend(self.seed);
         if let Some(mask)=self.merge_actions{out.push(mask);}
-        out.push(self.groups);
+        out.push(self.groups | if self.oss{0x80}else{0});
         out
     }
 
@@ -97,11 +99,11 @@ impl Binding {
             reader.head_revision,
             reader.snapshot,
             reader.request_sha256,
-            acceptance,writer.merge_actions,
+            acceptance,writer.merge_actions,writer.mutation_oss,
         )?;
         let source = source(
             &format!("{}.{}.{}", writer.catalog, writer.schema, writer.table),
-            &reader.snapshot.to_string(),writer.merge_actions.is_some(),
+            &reader.snapshot.to_string(),writer.merge_actions.is_some(),writer.mutation_oss,
         )?;
         if !(1..=16).contains(&groups) {
             return Err(CodecError::Bounds);
@@ -111,7 +113,7 @@ impl Binding {
             source,
             seed: writer.schema_sha256,
             groups: groups as u8,
-            merge_actions:writer.merge_actions,
+            merge_actions:writer.merge_actions,oss:writer.mutation_oss,
         })
     }
 
@@ -148,12 +150,12 @@ impl Binding {
                     head.applied,
                     head.snapshot,
                     head.request_sha256,
-                    acceptance,self.merge_actions,
+                    acceptance,self.merge_actions,self.oss,
                 )?
             && self.source
                 == source(
                     &format!("{}.{}.{}", t.catalog, t.schema, t.table),
-                    &head.snapshot.to_string(),self.merge_actions.is_some(),
+                    &head.snapshot.to_string(),self.merge_actions.is_some(),self.oss,
                 )?)
     }
 
@@ -189,12 +191,12 @@ impl Binding {
             || attempt.partition_id != 0
             || coverage.expected_work_units != u64::from(self.groups)
             || s.expected_work_units != u64::from(self.groups)
-            || self.source != source(&s.source_id, &s.snapshot_id,self.merge_actions.is_some())?
+            || self.source != source(&s.source_id, &s.snapshot_id,self.merge_actions.is_some(),self.oss)?
             || sha != <Hash>::from(Sha256::digest(receipt))
         {
             return Err(CodecError::Inconsistent);
         }
-        let request = receipt::require(receipt, &attempt, self.seed,self.merge_actions.is_some())?;
+        let request = receipt::require(receipt, &attempt, self.seed,self.merge_actions.is_some(),self.oss)?;
         Ok((report, request, sha))
     }
 
@@ -218,8 +220,9 @@ impl Binding {
     }
 }
 
-fn source(name: &str, snapshot: &str, merge:bool) -> Result<Hash, CodecError> {
+fn source(name: &str, snapshot: &str, merge:bool,oss:bool) -> Result<Hash, CodecError> {
     let mut out = if merge {b"PANGROVA-META-PAIMON-MERGE-COVERAGE-V1\0".to_vec()}else{b"PANGROVA-META-PAIMON-DELETE-COVERAGE-V1\0".to_vec()};
+    if oss{out.extend(b"OSS\0");}
     framed(&mut out, name.as_bytes())?;
     framed(&mut out, snapshot.as_bytes())?;
     Ok(Sha256::digest(out).into())
@@ -238,7 +241,7 @@ fn target(
     head: u64,
     snapshot: u64,
     request: Hash,
-    acceptance: Hash,merge_actions:Option<u8>,
+    acceptance: Hash,merge_actions:Option<u8>,oss:bool,
 ) -> Result<Hash, CodecError> {
     if acl == 0
         || catalog == 0
@@ -254,8 +257,9 @@ fn target(
     }
     let mut out=if let Some(mask)=merge_actions {
         if !valid_merge(mask){return Err(CodecError::Inconsistent);}
-        let mut domain=b"PANGROVA-META-PAIMON-ORDERED-MERGE-WINDOW-V1\0".to_vec();domain.push(mask);domain
-    }else{b"PANGROVA-META-PAIMON-CURRENT-DELETE-WINDOW-V1\0".to_vec()};
+        let mut domain=b"PANGROVA-META-PAIMON-ORDERED-MERGE-WINDOW-V1\0".to_vec();
+        if oss{domain.extend(b"OSS\0");}domain.push(mask);domain
+    }else{let mut domain=b"PANGROVA-META-PAIMON-CURRENT-DELETE-WINDOW-V1\0".to_vec();if oss{domain.extend(b"OSS\0");}domain};
     for name in names {
         crate::command::text(name)?;
         framed(&mut out, name.as_bytes())?;

@@ -20,8 +20,14 @@ public final class PaimonMutationTaskContract {
     }
     public static ByteString selectedPrefix(TaskRequest task,ByteString signed) {
         if (!marked(signed) || signed.size()<PREFIX_BYTES) throw denied();
-        return prefix(task,PaimonMutationActions.decode(Byte.toUnsignedInt(signed.byteAt(PREFIX_BYTES-2)),
+        int tag=Byte.toUnsignedInt(signed.byteAt(PREFIX_BYTES-2));
+        return prefix(task,PaimonMutationActions.decode(tag==3||tag==4?tag-2:tag,
                 Byte.toUnsignedInt(signed.byteAt(PREFIX_BYTES-1))));
+    }
+    public static boolean signedOss(ByteString approval) {
+        if (!marked(approval) || approval.size()<PREFIX_BYTES) return false;
+        int tag=Byte.toUnsignedInt(approval.byteAt(PREFIX_BYTES-2));
+        return approval.startsWith(MARKER)?tag==3:tag==4;
     }
     public static final String WINDOW="paimon-current-mutation/v1/";
     static final int PREFIX_BYTES=4+4*32+2;
@@ -45,14 +51,17 @@ public final class PaimonMutationTaskContract {
         var output=write.getOutputBinding().getConnector();
         var first=task.getSplits(0);
         if(!first.getCatalog().equals(output.getCatalog()) || !first.getSourceId().equals(write.getTargetTable())
-                || PaimonLogicalReadTaskContract.checkNativeBuckets(task,task.getSplitsList())!=StorageType.S3) throw denied();
+                ) throw denied();
+        var provider=PaimonLogicalReadTaskContract.checkNativeBuckets(task,task.getSplitsList());
+        if(provider==StorageType.OSS) PaimonOssLogicalReadContract.fixedMutationInputs(task);
+        else if(provider!=StorageType.S3) throw denied();
         if (actions.modeTag()==1) requireDeletePlan(task.getSubstraitPlan(),first.getSourceId());
         else PaimonOrderedMergePlan.require(task.getSubstraitPlan(),first.getSourceId(),
                 output.getOutputHandle().getWriteColumnNamesList());
         return (actions.modeTag()==1?MARKER:MERGE_MARKER).concat(task.getSubstraitPlanChecksum().getDigest())
                 .concat(ProtocolChecksums.sha256(output.getOutputHandle().toByteString()).getDigest())
                 .concat(PaimonLogicalReadTaskContract.groupDigests(task.getSplitsList()))
-                .concat(ByteString.copyFrom(new byte[]{(byte)actions.modeTag(),(byte)actions.mask()}));
+                .concat(ByteString.copyFrom(new byte[]{(byte)(actions.modeTag()+(provider==StorageType.OSS?2:0)),(byte)actions.mask()}));
     }
 
     private static void requireDeletePlan(ByteString bytes,String source) {

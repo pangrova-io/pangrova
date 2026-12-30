@@ -53,6 +53,7 @@ pub struct PaimonAppendTarget {
     /// Same-task, current fixed-PK matched DELETE source. Never populated by an ordinary INSERT.
     /// None for a regular writer or matched DELETE; only a signed ordered MERGE has a SQL action mask.
     pub merge_actions: Option<u8>,
+    pub mutation_oss:bool,
     pub mutation_read: Option<Box<PaimonReadTarget>>,
     pub cohort: Option<PaimonWriterCohort>,
     pub parent_snapshot:u64,

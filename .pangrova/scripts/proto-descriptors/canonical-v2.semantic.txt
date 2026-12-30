@@ -3653,6 +3653,8 @@ file {
     name: "QualifiedPaimonOssLogicalRead"
     field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
     field { name: "scope_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
+    field { name: "original_fixed_mutation_approval_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "originalFixedMutationApprovalSha256" proto3_optional: true }
+    oneof_decl { name: "_original_fixed_mutation_approval_sha256" }
   }
   message_type {
     name: "QualifiedLanceRealtimeHistoryRead"

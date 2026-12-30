@@ -766,6 +766,9 @@ public final class ReadTaskApproval {
         if (selection.startsWith(org.pangrova.protocol.catalog.PaimonQualityTaskContract.MARKER)) return "pangrova.paimon-quality-task.v1";
         if (org.pangrova.protocol.catalog.PaimonReadTaskContract.isRoster(selection)) return "pangrova.paimon-read-roster.v2";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) return "pangrova.paimon-read-task.v1";
+        if (org.pangrova.protocol.catalog.PaimonMutationTaskContract.signedOss(selection))
+            return selection.startsWith(org.pangrova.protocol.catalog.PaimonMutationTaskContract.MERGE_MARKER)
+                    ? "pangrova.paimon-oss-ordered-merge.v1" : "pangrova.paimon-oss-current-mutation.v1";
         if (selection.startsWith(org.pangrova.protocol.catalog.PaimonMutationTaskContract.MERGE_MARKER)) return "pangrova.paimon-ordered-merge.v1";
         if (selection.startsWith(org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER)) return "pangrova.paimon-current-mutation.v1";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) return "pangrova.paimon-write-task.v2";

@@ -106,9 +106,9 @@ fn only_original_delete_native_report_elected_fragment_and_exact_parent_make_a_z
     let fixed = fragment(&original);
     let binding = Binding {
         target: [4; 32],
-        source: source("lake.sales.orders", "3",false).unwrap(),
+        source: source("lake.sales.orders", "3",false,false).unwrap(),
         seed: [9; 32],
-        groups: 2,merge_actions:None,
+        groups: 2,oss:false,merge_actions:None,
     };
     let mut id = WINDOW.to_vec();
     id.extend(binding.suffix());
@@ -167,8 +167,8 @@ fn ordered_merge_binds_only_its_issued_sql_actions_and_original_ppm1() {
     let mut fixed=fragment(&original);
     let delete=fixed.clone();
     fixed[..4].copy_from_slice(b"PPM1");
-    let binding=Binding{target:[4;32],source:source("lake.sales.orders","3",true).unwrap(),
-        seed:[9;32],groups:2,merge_actions:Some(2)};
+    let binding=Binding{target:[4;32],source:source("lake.sales.orders","3",true,false).unwrap(),
+        seed:[9;32],groups:2,oss:false,merge_actions:Some(2)};
     let mut id=binding.window().to_vec();id.extend(binding.suffix());
     assert!(id.len()<=128);assert_eq!(Binding::parse(&id).unwrap(),Some(binding));
     assert_eq!(required_privileges(Some(2)).collect::<Vec<_>>(),["SELECT","ALTER","UPDATE"]);

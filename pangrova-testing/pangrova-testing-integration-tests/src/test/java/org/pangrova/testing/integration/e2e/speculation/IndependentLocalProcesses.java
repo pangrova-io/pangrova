@@ -754,6 +754,58 @@ final class IndependentLocalProcesses implements AutoCloseable {
         restartIndexWorkers(args);
     }
 
+    /** One test-only reader lease for the actual two new Worker processes. Keeps, never substitutes for, SDK write authority. */
+    void enrollFixedPaimonOssInputs(org.pangrova.protocol.catalog.PaimonRetainedPublication current,Path sdkReadReport) throws Exception {
+        if (!originalSdkWrites || !workerReleaseArguments.contains("--paimon-write-release")
+                || !coordinatorReleaseArguments.contains("--paimon-write-release") || workerReleaseArguments.contains("--dataset-release")
+                || !current.root().scope().tableRoot().startsWith("oss://") || current.snapshot()<=0) {
+            throw new IllegalStateException("Original OSS source and completed SDK writer setup are required");
+        }
+        var root=current.root();
+        var binding=catalogBinding(originalPaimonInput(root.deployment().catalog()).declaration());
+        var source=new org.pangrova.protocol.catalog.PaimonOssLogicalReadSource(binding,root.tenant(),root.scope().tableRoot(),root.scope().namespaceId());
+        if (!source.matches(root.deployment())) throw new SecurityException("Catalog incarnation changed before fixed-key qualification");
+        var previous=Map.copyOf(acceptedWorkers);
+        String a=workerId(1),b=workerId(2);
+        var inventory=CapabilityInventoryCodec.decode(previous.get(a).request().capabilityInventory());
+        if(!inventory.equals(CapabilityInventoryCodec.decode(previous.get(b).request().capabilityInventory())))
+            throw new SecurityException("Fixed-key Workers are on different Native inventories");
+        var reader=LocalReleaseEvidence.DATASET;
+        var release=reader.prepare(Files.createDirectory(workspace.resolve("fixed-oss-input-role"),
+                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))).toRealPath());
+        var readArgs=reader.arguments(release);
+        var workersArgs=new ArrayList<>(workerReleaseArguments);workersArgs.addAll(readArgs);
+        workersArgs.addAll(List.of("--dataset-coordinator-artifact",artifacts.roleArtifact("coordinator").toString(),"--dataset-await-signed-release"));
+        var coordArgs=new ArrayList<>(coordinatorReleaseArguments);coordArgs.addAll(readArgs);
+        stopWorkers();
+        // The old compaction manifest names retired Worker incarnations. This query-only qualification
+        // uses only its independently retained SDK write grant and a fresh ordinary/read roster.
+        compactionManifest=null;compactionProvider=null;compactionWorkers=Map.of();
+        ordinaryReceiptPort=availablePort();workerReleaseArguments=List.copyOf(workersArgs);
+        var signed=new java.util.HashMap<String,org.pangrova.protocol.execution.identity.WorkerExecutionIdentity>();
+        AfterWorkerLaunch sign=ignored->{
+            var cohorts=new java.util.HashSet<String>();
+            for(var id:List.of(a,b)){
+                var participant=stagedOssWorker(id,previous.get(id).request());
+                signed.put(id,participant);
+                cohorts.add(org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.cohort(source,participant));
+            }
+            if(cohorts.size()!=2)throw new SecurityException("Two original OSS role identities required");
+            reader.signedCohorts(release,artifacts,LocalRuntimeArtifacts.fixtureReleaseSourceCommit(),role->cohorts,
+                    Map.of(TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ,sdkReadReport),inventory.toByteArray());
+        };
+        startWorker(a,first->startWorker(b,sign));
+        for(var id:List.of(a,b)){
+            var registered=acceptedWorkers.get(id).request();
+            if(!signed.get(id).equals(registered.workerExecutionIdentity())
+                    || !inventory.equals(CapabilityInventoryCodec.decode(registered.capabilityInventory())))
+                throw new SecurityException("Registered OSS worker differs from original signed process");
+        }
+        coordinatorReleaseArguments=List.copyOf(coordArgs);
+        enrollOrdinaryWorkers();
+    }
+
     void restartWithPaimonSnapshotHistory(org.pangrova.protocol.catalog.PaimonServingCatalog.Selected boundary,
             Path report) throws Exception {
         restartWithPaimonMetadata(boundary, org.pangrova.connector.api.enums.MetadataTableKind.SNAPSHOTS, report);

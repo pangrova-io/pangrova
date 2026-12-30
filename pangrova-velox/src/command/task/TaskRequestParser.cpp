@@ -968,11 +968,20 @@ bool qualifiedPaimonOssLogicalRead(const proto::TaskRequest& request, std::strin
   const auto original = std::find_if(splits.begin(), splits.end(), isPaimonOssLogicalRead);
   if (original == splits.end()) return false;
   const auto& grant = request.resource_grant();
-  if (originalAdmissionDigest.size() != 32 || request.task_kind() != proto::TASK_KIND_READ ||
+  const auto& write = request.execution_options().write();
+  const bool fixedMutation = request.task_kind() == proto::TASK_KIND_WRITE;
+  const bool sameFixedOutput = fixedMutation && request.execution_options().has_write() &&
+      (write.write_mode() == "DELETE" || write.write_mode() == "MERGE") &&
+      write.output_binding().has_connector() &&
+      write.output_binding().connector().catalog().SerializeAsString() == original->catalog().SerializeAsString() &&
+      write.output_binding().connector().output_handle().type_url() == "pangrova.io/connector/paimon/output-handle" &&
+      write.target_table() == original->source_id() && original->catalog().connector_provider() == "paimon" &&
+      grant.object_store_write_bytes() > 0 && grant.spill_bytes() > 0;
+  if (originalAdmissionDigest.size() != 32 ||
+      !(sameFixedOutput || (request.task_kind() == proto::TASK_KIND_READ && !request.execution_options().has_write())) ||
       request.has_worker_local_copy_input() || request.has_cdc_ingest() || request.has_compaction_stage() ||
-      request.execution_options().has_write() || request.operator_bindings_size() != 0 ||
-      grant.native_memory_bytes() <= 0 || grant.object_store_read_bytes() <= 0) {
-    throw std::invalid_argument("Original Paimon OSS logical read requires the existing READ task grant");
+      request.operator_bindings_size() != 0 || grant.native_memory_bytes() <= 0 || grant.object_store_read_bytes() <= 0) {
+    throw std::invalid_argument("Expected an original Paimon read or the same separately issued fixed-key writer");
   }
   const auto& catalog = original->catalog();
   const auto& root = original->paimon_exact_table_root();
@@ -980,7 +989,10 @@ bool qualifiedPaimonOssLogicalRead(const proto::TaskRequest& request, std::strin
   const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
       catalog, request.security().tenant_id(), root);
   const auto& marker = local.qualified_paimon_oss_logical_read();
-  if (!local.has_oss() || local.has_s3() || !local.has_qualified_paimon_oss_logical_read() ||
+  if (marker.has_original_fixed_mutation_approval_sha256() != fixedMutation ||
+      (fixedMutation && (marker.original_fixed_mutation_approval_sha256().size() != 32 ||
+       marker.original_fixed_mutation_approval_sha256().find_first_not_of(char(0)) == std::string::npos)) ||
+      !local.has_oss() || local.has_s3() || !local.has_qualified_paimon_oss_logical_read() ||
       local.has_ordinary_oss_write_policy() || local.has_qualified_lance_oss_blob_read() ||
       local.has_qualified_lance_oss_blob_write() || local.has_qualified_lance_scalar_read() ||
       local.has_qualified_lance_official_index_read() || local.has_qualified_lance_realtime_history_read() ||

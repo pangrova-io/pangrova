@@ -525,6 +525,9 @@ impl SignedReadTaskApproval {
             b"pangrova.paimon-read-roster.v2\0".to_vec()
         } else if paimon_read.is_some() {
             b"pangrova.paimon-read-task.v1\0".to_vec()
+        } else if paimon.as_ref().is_some_and(|t|t.mutation_oss) {
+            if paimon.as_ref().is_some_and(|t|t.merge_actions.is_some()){b"pangrova.paimon-oss-ordered-merge.v1\0".to_vec()}
+            else{b"pangrova.paimon-oss-current-mutation.v1\0".to_vec()}
         } else if paimon.as_ref().is_some_and(|t|t.merge_actions.is_some()) {
             b"pangrova.paimon-ordered-merge.v1\0".to_vec()
         } else if paimon.as_ref().is_some_and(|t|t.mutation_read.is_some()) {
@@ -679,7 +682,7 @@ fn paimon_writer(input: &mut &[u8], mutation: bool) -> Option<meta_protocol::sou
 }
 fn paimon_writer_mode(input:&mut &[u8], mode:u8)->Option<meta_protocol::source::paimon::PaimonAppendTarget>{
     let mutation=mode!=0;
-    let mut merge_actions=None;
+    let mut merge_actions=None;let mut mutation_oss=false;
     // The original Worker independently compares the signed plan, sink and complete bucket roster to its canonical task.
     digest(input)?;
     digest(input)?;
@@ -688,14 +691,15 @@ fn paimon_writer_mode(input:&mut &[u8], mode:u8)->Option<meta_protocol::source::
         let binding=digest(input)?;
         let encoded=input.split_off(..2)?;
         match (mode,encoded) {
-            (1,[1,4])=>{},
+            (1,[1,4])=>{}, (1,[3,4])=>mutation_oss=true,
+            (2,[4,mask]) if meta_protocol::source::paimon::mutation::valid_merge(*mask)=>{merge_actions=Some(*mask);mutation_oss=true;},
             (2,[2,mask]) if meta_protocol::source::paimon::mutation::valid_merge(*mask)=>merge_actions=Some(*mask),
             _=>return None,
         }
         Some(binding)
     } else {None};
     let mut target = meta_protocol::source::paimon::PaimonAppendTarget {
-        merge_actions,mutation_read:None,
+        mutation_oss,merge_actions,mutation_read:None,
         parent_snapshot: u64::from_be_bytes(input.split_off(..8)?.try_into().ok()?),
         authorization_revision: number(input)?,
         catalog: text(input)?,

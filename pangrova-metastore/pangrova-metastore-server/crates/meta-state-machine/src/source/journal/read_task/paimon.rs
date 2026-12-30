@@ -161,6 +161,10 @@ pub(super) fn read_allowed(
         let Some(object) = model::object(&member, &target.uuid) else {
             return Ok(false);
         };
+        if let Some(writer)=approval.paimon.as_ref().filter(|w|w.mutation_read.is_some()) {
+            let provider=if writer.mutation_oss{meta_protocol::object::ObjectProvider::Oss}else{meta_protocol::object::ObjectProvider::S3};
+            if object.provider!=provider{return Ok(false);}
+        }
         let mut bytes = Vec::from(object.scope_sha256);
         for text in [&object.object_key, &object.version_id] {
             bytes.extend((text.len() as u32).to_be_bytes());

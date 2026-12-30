@@ -11,7 +11,12 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import software.amazon.awssdk.services.s3.S3Client;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.time.Duration;
+import java.util.concurrent.atomic.AtomicReference;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -36,7 +41,9 @@ class IndependentPaimonRegistrationE2ETest extends ContainerTestBase {
 
     @Test
     void competingOriginalCreatesKeepOnlyTheWinningSchemaAcrossRestart(@TempDir Path reports) throws Exception {
-        IndependentPaimonCompactionE2ETest.withVersionedCatalog(reports, (processes, objects) -> {
+        var gate = new AtomicReference<Path>();
+        withGate(reports, gate, (processes, objects) -> {
+            Path directory = gate.get();
             // The original reservation must not leave a serving name or stage SDK objects on refusal.
             var before = versions(objects);
             assertThat(names(processes)).doesNotContain("docs");
@@ -47,21 +54,49 @@ class IndependentPaimonRegistrationE2ETest extends ContainerTestBase {
 
             var start = new CyclicBarrier(2);
             var clients = Executors.newFixedThreadPool(2);
-            String column;
+            Files.createFile(directory.resolve("armed"));
+            List<String> winner;
+            List<String> loser;
             try {
                 var first = clients.submit(() -> create(processes, start, "first_value"));
                 var second = clients.submit(() -> create(processes, start, "second_value"));
-                boolean firstWon = first.get(90, TimeUnit.SECONDS);
-                boolean secondWon = second.get(90, TimeUnit.SECONDS);
-                assertThat(firstWon).as("exactly one original CREATE committed").isNotEqualTo(secondWon);
-                column = firstWon ? "first_value" : "second_value";
+                winner = receipt(directory, "first_value.arrived");
+                loser = receipt(directory, "second_value.arrived");
+                assertThat(winner).hasSize(8);
+                assertThat(loser).hasSize(8);
+                // Query, candidate table UUID, original seed, declaration, foreground acceptance,
+                // original operation and mutation are independent. Fence numbers can legitimately agree.
+                for (int field : List.of(0, 2, 3, 4, 5, 6, 7)) {
+                    assertThat(winner.get(field)).isNotEqualTo(loser.get(field));
+                }
+                assertThat(names(processes)).doesNotContain("docs");
+                assertThat(versions(objects)).isEqualTo(before);
+                Files.createFile(directory.resolve("first_value.release"));
+                assertThat(first.get(45, TimeUnit.SECONDS)).isTrue();
+                var applied = receipt(directory, "first_value.committed");
+                assertThat(applied).hasSize(3);
+                assertThat(applied.get(0)).isEqualTo(winner.get(0));
+                assertThat(applied.get(1)).isEqualTo(winner.get(4));
+                assertThat(Long.parseLong(applied.get(2))).isPositive();
+                Files.createFile(directory.resolve("second_value.release"));
+                assertThat(second.get(45, TimeUnit.SECONDS)).isFalse();
+                assertThat(receipt(directory, "second_value.declined"))
+                        .containsExactly(loser.get(0), loser.get(7), "CONFLICT");
+                assertThat(directory.resolve("second_value.committed")).doesNotExist();
             } finally {
+                Files.deleteIfExists(directory.resolve("armed"));
+                // Unblock outstanding client calls even when an assertion fails; do not let them outlive the fixture.
+                for (var label : List.of("first_value", "second_value")) {
+                    Files.writeString(directory.resolve(label + ".release"), "");
+                }
                 clients.shutdownNow();
             }
             var catalog = processes.paimon("lake");
             var original = catalog.initial(KEY).orElseThrow();
+            assertThat(original.root().tableUuid().toString()).isEqualTo(winner.get(2)).isNotEqualTo(loser.get(2));
+            assertThat(original.seed().sha256()).isEqualTo(winner.get(3)).isNotEqualTo(loser.get(3));
             var schema = TableSchema.fromJson(original.seed().json());
-            assertThat(schema.fields()).extracting(field -> field.name()).containsExactly("id", column);
+            assertThat(schema.fields()).extracting(field -> field.name()).containsExactly("id", "first_value");
             assertThat(catalog.select(KEY, OptionalLong.empty())).isEmpty();
 
             var registered = versions(objects);
@@ -80,9 +115,64 @@ class IndependentPaimonRegistrationE2ETest extends ContainerTestBase {
             assertThat(first.root()).isEqualTo(original.root());
             assertThat(catalog.rows(first)).singleElement().satisfies(row -> {
                 assertThat(row.getLong("id")).isEqualTo(7L);
-                assertThat(row.getLong(column)).isEqualTo(11L);
+                assertThat(row.getLong("first_value")).isEqualTo(11L);
             });
         });
+    }
+
+    @Test
+    void revokedAcceptedCreatorCannotLeaveASeedOrSpendTheFirstOccupant(@TempDir Path reports) throws Exception {
+        var gate = new AtomicReference<Path>();
+        withGate(reports, gate, (processes, objects) -> {
+            var directory = gate.get();
+            var before = versions(objects);
+            var executor = Executors.newSingleThreadExecutor();
+            Files.createFile(directory.resolve("armed"));
+            try {
+                var result = executor.submit(() -> {
+                    try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                        return assertThrows(SQLException.class, () -> sql.execute(ddl("first_value")));
+                    }
+                });
+                var accepted = receipt(directory, "first_value.arrived");
+                assertThat(accepted).hasSize(8);
+                processes.revokeTenantMembership();
+                Files.createFile(directory.resolve("first_value.release"));
+                result.get(45, TimeUnit.SECONDS); // actual JDBC exception; exact native refusal is checked below
+                assertThat(receipt(directory, "first_value.declined"))
+                        .containsExactly(accepted.get(0), accepted.get(7), "PERMISSION_DENIED");
+                assertThat(directory.resolve("first_value.committed")).doesNotExist();
+                assertThat(versions(objects)).isEqualTo(before);
+                Files.delete(directory.resolve("armed"));
+                processes.stagePrivilege("GRANT TENANT \"" + ProcessSecurityAuthority.TENANT + "\" TO \""
+                        + ProcessSecurityAuthority.USER + "\"");
+                long predecessor = processes.coordinatorPid();
+                processes.restartStageCoordinatorKeepingWorkers(() -> {});
+                assertThat(processes.coordinatorPid()).isNotEqualTo(predecessor);
+                assertThat(names(processes)).doesNotContain("docs");
+                assertThat(versions(objects)).isEqualTo(before);
+                // A fresh ordinary CREATE under the restored membership (never re-use the rejected owner).
+                // Its success also excludes a stray old name/UUID/registration that survived restart.
+                processes.command(ddl("first_value"), ResultProtocol.GRPC_TLS);
+                assertThat(names(processes)).filteredOn("docs"::equals).hasSize(1);
+            } finally {
+                Files.deleteIfExists(directory.resolve("armed"));
+                Files.writeString(directory.resolve("first_value.release"), "");
+                executor.shutdownNow();
+            }
+        });
+    }
+
+    private static void withGate(Path reports, AtomicReference<Path> gate, PaimonProcessCatalogs.CatalogScenario scenario)
+            throws Exception {
+        PaimonProcessCatalogs.withOriginalPartitionCatalog(reports, ddl("first_value"), processes -> {
+            try {
+                gate.set(processes.enableCoordinatorQualification(PaimonRegistrationFixtureMain.class,
+                        PaimonRegistrationFixtureMain.DIRECTORY, "paimon-registration", ProcessMutationFaults.class));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }, scenario);
     }
 
     private record ObjectVersion(String key, String version, boolean deleted) {}
@@ -113,13 +203,29 @@ class IndependentPaimonRegistrationE2ETest extends ContainerTestBase {
         }
     }
 
+    private static String ddl(String column) {
+        return "CREATE TABLE " + NAME + " (id BIGINT, " + column
+                + " BIGINT) WITH ('file.format'='parquet','manifest.merge-min-count'='1000')";
+    }
+
+    private static List<String> receipt(Path directory, String file) throws Exception {
+        var path = directory.resolve(file);
+        var start = System.nanoTime();
+        while (!Files.isRegularFile(path)) {
+            if (System.nanoTime() - start >= Duration.ofSeconds(40).toNanos()) {
+                throw new AssertionError("Missing original CREATE boundary: " + file);
+            }
+            Thread.sleep(10);
+        }
+        return Files.readAllLines(path);
+    }
+
     private static boolean create(IndependentLocalProcesses processes, CyclicBarrier start, String column)
             throws Exception {
         try (var connection = processes.openJdbc(); var statement = connection.createStatement()) {
             start.await(30, TimeUnit.SECONDS);
             try {
-                statement.execute("CREATE TABLE " + NAME + " (id BIGINT, " + column
-                        + " BIGINT) WITH ('file.format'='parquet','manifest.merge-min-count'='1000')");
+                statement.execute(ddl(column));
                 return true;
             } catch (SQLException rejected) {
                 String reason = rejected.getMessage().toUpperCase(Locale.ROOT);

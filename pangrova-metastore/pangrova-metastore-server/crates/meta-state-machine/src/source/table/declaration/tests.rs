@@ -234,6 +234,7 @@ fn paimon_schema_requires_a_complete_creation_cut_and_the_exact_purpose() {
                     epoch_second: 11,
                     nano: 0,
                 },
+                None,
             )
             .unwrap()
     };

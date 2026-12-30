@@ -4,8 +4,8 @@ use super::*;
 use crate::source::table::LogicalRow;
 use meta_protocol::{
     command::InstantValue,
-    managed::format::{ManagedFormat, NativeNameIndex},
-    source::paimon::{AddColumnIntent, CreateIntent, PaimonCell},
+    managed::format::{ManagedFormat, NativeNameIndex, PaimonReferenceRevision},
+    source::paimon::{AddColumnIntent, CreateIntent, PaimonCell, PaimonDeclaration},
 };
 
 struct DeclarationRow(Vec<SourceCell>);
@@ -15,6 +15,18 @@ impl LogicalRow for DeclarationRow {
         self.0.clone()
     }
 }
+/// One conditional row image for the native seed and all of its name/UUID/root reservations.
+fn registration_row(declaration: &PaimonDeclaration, schema: &[u8], reference: PaimonReferenceRevision)
+    -> io::Result<DeclarationRow> {
+    let mut cells = vec![
+        PaimonCell::Declaration(Box::new(declaration.clone())),
+        PaimonCell::Schema(Box::new(declaration.clone()), schema.to_vec(), reference),
+    ];
+    cells.extend(NativeNameIndex::for_head(&declaration.identity(), ManagedFormat::Paimon)
+        .map_err(err)?.into_iter().map(PaimonCell::Reservation));
+    Ok(DeclarationRow(cells.into_iter().map(|cell| SourceCell::Paimon(Box::new(cell))).collect()))
+}
+
 pub(in crate::source) fn authorize(
     selected: &mut Selected<'_, '_>,
     intent: &CreateIntent,
@@ -167,19 +179,7 @@ impl Transition<'_> {
             .issue_paimon_reference()
             .map_err(|_| PlanError::Rejected(SourceAuthorityRejection::Capacity))?;
         self.format_domain = domain;
-        let mut cells = vec![
-            PaimonCell::Declaration(Box::new(d.clone())),
-            PaimonCell::Schema(Box::new(d.clone()), intent.schema_json.clone(), reference),
-        ];
-        let indexes =
-            NativeNameIndex::for_head(&d.identity(), ManagedFormat::Paimon).map_err(err)?;
-        cells.extend(indexes.into_iter().map(PaimonCell::Reservation));
-        let row = DeclarationRow(
-            cells
-                .into_iter()
-                .map(|c| SourceCell::Paimon(Box::new(c)))
-                .collect(),
-        );
+        let row = registration_row(d, &intent.schema_json, reference)?;
         let mut changes = selected
             .plan_row(None, Some(&row), self.applied.index)?
             .ok_or(PlanError::Rejected(SourceAuthorityRejection::Conflict))?;
@@ -222,3 +222,6 @@ impl Transition<'_> {
         })
     }
 }
+
+#[cfg(test)]
+mod registration_tests;

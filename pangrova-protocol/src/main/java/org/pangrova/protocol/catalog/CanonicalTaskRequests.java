@@ -775,7 +775,9 @@ public final class CanonicalTaskRequests {
         }
         if (PaimonOssLogicalReadContract.containsCandidate(request)) {
             // The Worker verifies its installation separately before lending any local credential.
-            PaimonOssLogicalReadContract.requireTask(request);
+            if (request.getTaskKind()==org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE) {
+                PaimonOssLogicalReadContract.fixedMutationInputs(request);
+            } else PaimonOssLogicalReadContract.requireTask(request);
             return;
         }
         boolean retained = (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT

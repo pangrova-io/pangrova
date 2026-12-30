@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 pub(super) fn require(
     bytes: &[u8],
     attempt: &TaskAttemptId,
-    seed: Hash,merge:bool,
+    seed: Hash,merge:bool,oss:bool,
 ) -> Result<Hash, CodecError> {
     let mut r = bytes
         .strip_prefix(if merge {b"PPM1"}else{b"PPD1"})
@@ -86,11 +86,11 @@ pub(super) fn require(
             let rev =
                 ExactObjectRevisionRef::decode(original).map_err(|_| CodecError::NonCanonical)?;
             let key = uri
-                .strip_prefix("s3://")
+                .strip_prefix(if oss{"oss://"}else{"s3://"})
                 .and_then(|p| p.split_once('/'))
                 .map(|(_, k)| k);
             if rev.encode_to_vec() != original
-                || rev.provider != 1
+                || rev.provider != if oss {2} else {1}
                 || rev.scope_sha256.len() != 32
                 || rev.scope_sha256.iter().all(|b| *b == 0)
                 || rev.version_id.is_empty()

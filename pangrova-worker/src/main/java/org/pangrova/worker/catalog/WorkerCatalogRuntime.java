@@ -689,11 +689,30 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         try {
             var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(),
                     catalog.getCatalogName(), request.getExecutionOptions().getSessionPropertiesMap());
-            var resources = issuedPaimon.orElseThrow().resources(request, lease.declaration(), session, target);
-            publish(taskId, resources, lease::close);
+            var holder=issuedPaimon.orElseThrow();
+            boolean fixedOss=target!=null && org.pangrova.protocol.catalog.PaimonMutationTaskContract.candidate(request)
+                    && org.pangrova.protocol.catalog.PaimonOssLogicalReadContract.containsCandidate(request);
+            if (fixedOss) {
+                if(privateSource.isPresent() || configuredPaimon.isEmpty()) throw new SecurityException("Private first writer cannot lend a fixed-key source");
+                // Independently reopen the real SDK allocation and elected Worker before admitting its Native input.
+                holder.requirePrivateOriginal(request,lease.declaration().declaration(),target);
+            }
+            var resources = holder.resources(request, lease.declaration(), session, target);
+            if (fixedOss) {
+                var original=org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
+                publish(taskId,new TaskCatalogResources(lease::close,resources,null,null,null,original));
+            } else publish(taskId, resources, lease::close);
             bound = true;
         } finally {
             if (!bound) lease.close();
+        }
+    }
+
+    void requireOriginalFixedOssWriter(TaskRequest request) {
+        var active=taskBindings.get(request.getAttempt().getTaskId());
+        if(active==null || active.originalFixedOssWriter()==null || !active.originalFixedOssWriter().equals(
+                org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request))) {
+            throw new SecurityException("Original fixed-PK SDK writer is not active on this Worker");
         }
     }
 
@@ -1350,7 +1369,11 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     private record TaskCatalogResources(Runnable release, CatalogResources resources,
             OrdinaryFileTaskLease ordinaryFile, RealtimeResources realtime,
-            OriginalOssBlobInputTaskLease originalOssBlob) {
+            OriginalOssBlobInputTaskLease originalOssBlob,org.pangrova.protocol.v2.TaskAdmissionSealRequest originalFixedOssWriter) {
+        TaskCatalogResources(Runnable release,CatalogResources resources,OrdinaryFileTaskLease ordinaryFile,
+                RealtimeResources realtime,OriginalOssBlobInputTaskLease originalOssBlob) {
+            this(release,resources,ordinaryFile,realtime,originalOssBlob,null);
+        }
         TaskCatalogResources(Runnable release, CatalogResources resources,
                 OrdinaryFileTaskLease ordinaryFile, RealtimeResources realtime) {
             this(release, resources, ordinaryFile, realtime, null);
