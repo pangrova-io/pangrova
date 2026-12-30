@@ -44,7 +44,7 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
 
     @Test
     void emptyCompactionResolvesItsLostOriginalReplyWithoutCreatingAnSdkSnapshot(@TempDir Path directory) throws Exception {
-        IndependentPaimonCompactionE2ETest.withSealedSequenceCatalog(directory, (processes, store, gate, workers) -> {
+        PaimonProcessCatalogs.withSealedSequenceCatalog(directory, (processes, store, gate, workers) -> {
             processes.command(CREATE_SEQUENCE, ResultProtocol.GRPC_TLS);
             processes.command("INSERT INTO " + TABLE + " VALUES (7,1)", ResultProtocol.GRPC_TLS);
             var catalog = processes.paimon("lake");
@@ -74,7 +74,7 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
 
     @Test
     void twoSettledPagesSurviveRestartWithoutRestaging(@TempDir Path directory) throws Exception {
-        IndependentPaimonCompactionE2ETest.withSealedSequenceCatalog(directory, (processes, store, gate, peers) -> {
+        PaimonProcessCatalogs.withSealedSequenceCatalog(directory, (processes, store, gate, peers) -> {
             processes.command(CREATE_SEQUENCE,
                     ResultProtocol.GRPC_TLS);
             var catalog = processes.paimon("lake");
@@ -156,7 +156,7 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
 
     /** Executed by the original F15 test entry, not registered as a second copy of the same expensive scenario. */
     public static void successorPublishesTwoSealedNonemptyPagesWithoutRestaging(Path directory) throws Exception {
-        IndependentPaimonCompactionE2ETest.withSealedSequenceCatalog(directory, (processes, store, gate, workers) -> {
+        PaimonProcessCatalogs.withSealedSequenceCatalog(directory, (processes, store, gate, workers) -> {
             processes.command(CREATE_SEQUENCE,
                     ResultProtocol.GRPC_TLS);
             var catalog = processes.paimon("lake");
@@ -170,7 +170,8 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
                     Long.toString(before.snapshot())));
             java.nio.file.Files.createFile(gate.resolve("armed"));
             var client = java.util.concurrent.Executors.newSingleThreadExecutor();
-            try {
+            try (var realWorkers = org.pangrova.testing.integration.catalog.PaimonIndependentCompactionWorker.observe(directory,
+                    Map.of("local-worker-1",processes.pid("local-worker-1"),"local-worker-2",processes.pid("local-worker-2")))) {
                 var submitted = client.submit(() -> {
                     try (var connection = processes.openJdbc(); var sql = connection.createStatement();
                             var result = sql.executeQuery("COMPACT " + TABLE)) {
@@ -210,6 +211,7 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
                     assertThat(onWire.add(task.getAttempt().getTaskId())).isTrue();
                 }
                 assertThat(onWire).isEqualTo(tasks);
+                requireWorkerEvidence(processes,workers,realWorkers,original.run(),prepared);
                 var physical = versions(store, before);
                 org.pangrova.testing.integration.catalog.PaimonRetainedCompactionStageProbe.handoff(gate,
                         original, () -> {
@@ -261,7 +263,7 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
 
     /** F20: the real SDK writer began, no metadata object was issued, and both original Worker pages are already settled. */
     public static void retireUnsubmitted(Path directory,boolean replace) throws Exception {
-        IndependentPaimonCompactionE2ETest.withSealedSequenceCatalog(directory,true,(processes,store,gate,workers)->{
+        PaimonProcessCatalogs.withSealedSequenceCatalog(directory,true,(processes,store,gate,workers)->{
             processes.command(CREATE_SEQUENCE,ResultProtocol.GRPC_TLS);
             for(int batch=0;batch<5;batch++)append(processes,batch);
             var catalog=processes.paimon("lake");var parent=head(catalog);var old=contents(directory,store,catalog,parent);
@@ -346,7 +348,7 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
 
     private static Contents contents(Path directory, S3Client store, ProcessPaimonCatalog source,
             PaimonRetainedPublication publication) throws Exception {
-        var options = IndependentPaimonCompactionE2ETest.exactMirror(source, store, directory, publication);
+        var options = PaimonProcessCatalogs.exactMirror(source, store, directory, publication);
         try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
             var table = (FileStoreTable) catalog.getTable(Identifier.create("default", "docs"));
             assertThat(table.latestSnapshot().orElseThrow().id()).isEqualTo(publication.snapshot());
@@ -369,6 +371,50 @@ public class IndependentPaimonFixedSequenceE2ETest extends ContainerTestBase {
             }
             return new Contents(files, ordered);
         }
+    }
+
+    private static void requireWorkerEvidence(IndependentLocalProcesses processes,List<ProcessWorkerHttpRelay> workers,
+            org.pangrova.testing.integration.catalog.PaimonIndependentCompactionWorker originals,UUID run,
+            List<ProcessCompactionPage> pages) throws Exception {
+        var groups = new ArrayList<org.pangrova.testing.integration.catalog.PaimonIndependentCompactionWorker.Physical>();
+        for (var page : pages) for (var group : page.groups()) {
+            var worker = switch (group.worker()) {
+                case "local-worker-1" -> workers.get(0); case "local-worker-2" -> workers.get(1);
+                default -> throw new IllegalStateException("Unknown original Worker process");
+            };
+            var task = group.task();
+            var submits = new ArrayList<ProcessWorkerHttpRelay.Transfer>();
+            var probes = new ArrayList<ProcessWorkerHttpRelay.Transfer>();
+            for (var transfer : worker.transfers()) {
+                if (transfer.isTaskSubmission() && transfer.submittedTask().taskRequest().getAttempt().getTaskId().equals(task))
+                    submits.add(transfer);
+                if (transfer.method().equals("POST") && transfer.path().getPath().equals("/v1/task/compaction-preflight")
+                        && org.pangrova.protocol.v2.TaskRequest.parseFrom(transfer.body()).getAttempt().getTaskId().equals(task)
+                        && transfer.response().get() != null && transfer.response().get().statusCode()==204) probes.add(transfer);
+            }
+            assertThat(submits).hasSize(1);assertThat(probes).hasSize(1);
+            var submitted = submits.get(0);var issued = submitted.submittedTask().taskRequest();
+            assertThat(submitted.response().get().statusCode()).isEqualTo(200);
+            assertThat(probes.get(0).body()).containsExactly(issued.toByteArray());
+            var finalReports = processes.reports().deliveries().stream()
+                    .filter(d -> task.equals(d.report().taskId()) && group.worker().equals(d.report().workerId())).toList();
+            assertThat(finalReports).isNotEmpty().anyMatch(d -> d.report().terminalEvidence()!=null
+                    && group.report().equals(d.report().terminalEvidence().report()));
+            var first = finalReports.stream().mapToLong(ProcessStatusReportRelay.Delivery::receivedNanos).min().orElseThrow();
+            var drains = worker.transfers().stream().filter(t -> t.method().equals("DELETE")
+                    && t.path().getPath().equals("/v1/task/"+task) && t.response().get()!=null && t.response().get().statusCode()==200).toList();
+            assertThat(drains).isNotEmpty();
+            var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(issued);
+            for (var drain : drains) {
+                assertThat(drain.body()).containsExactly(seal.toByteArray());
+                var decoded = org.pangrova.protocol.task.CanonicalExecutionDrainReports.decode(drain.response().get().body(),issued.getAttempt());
+                assertThat(decoded).isEqualTo(group.drain());
+            }
+            groups.add(new org.pangrova.testing.integration.catalog.PaimonIndependentCompactionWorker.Physical(group.worker(),
+                    issued,group.report(),group.drain(),group.receipt().identity().attemptId(),probes.get(0).receivedNanos(),
+                    submitted.receivedNanos(),first,drains.get(0).receivedNanos()));
+        }
+        originals.require(run,groups);
     }
 
     private static List<ProcessWorkerHttpRelay.Transfer> compactionSubmissions(List<ProcessWorkerHttpRelay> workers,

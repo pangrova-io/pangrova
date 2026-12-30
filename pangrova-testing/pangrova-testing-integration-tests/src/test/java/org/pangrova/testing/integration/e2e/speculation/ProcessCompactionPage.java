@@ -24,7 +24,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Reconstruct the exact page and every terminal dispatch from retained versioned evidence. */
 record ProcessCompactionPage(CompactionPlanPage plan, List<Group> groups) {
-    record Group(String worker, String task, CompactionStage.Receipt receipt, TaskReport report) {}
+    record Group(String worker, String task, CompactionStage.Receipt receipt, TaskReport report, TaskReport drain) {}
 
     private static String position(CompactionPlanPage.Cursor cursor) {
         return Sha256Digests.sha256Hex(cursor.plan().identity().admissionSha256() + "/"
@@ -90,7 +90,7 @@ record ProcessCompactionPage(CompactionPlanPage plan, List<Group> groups) {
             assertThat(terminal.getState()).isEqualTo(TaskState.TASK_STATE_FINISHED);
             assertThat(terminal.getExecutionDrainState())
                     .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
-            groups.add(new Group(worker, issued.event().taskId(), proof, report));
+            groups.add(new Group(worker, issued.event().taskId(), proof, report, terminal));
         }
         assertThat(HexFormat.of().formatHex(digest.digest())).isEqualTo(in.readUTF());
         return new ProcessCompactionPage(page, List.copyOf(groups));

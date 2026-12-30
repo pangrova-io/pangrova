@@ -250,8 +250,15 @@ public final class PaimonCatalogClient {
         if(!id.toString().equals(query)||id.version()!=4||id.variant()!=2)throw invalid("Missing enrolled original Paimon writer");
         var result=observe(tenant,actor,catalog,incarnation,catalogRevision,schema,table,SchemaPurpose.APPEND,
                 0,null,null,query,deadline,workflow).schema();
-        if(result.published().isPresent() || result.parentSnapshot()!=0)throw invalid("Private writer no longer has its original empty root");
+        if(result.parentSnapshot()<0 || result.parentSnapshot()>1 || result.published().isPresent()!=(result.parentSnapshot()==1)) throw invalid("Private writer no longer has its original parent");
         return result;
+    }
+
+    public PaimonPublicationReader.Original privateIssuerOriginal(Schema row,String query,Instant deadline,MetaCallDeadline workflow) {
+        if(row.parentSnapshot()!=1 || row.published().isEmpty() || query==null || !java.util.UUID.fromString(query).toString().equals(query)) {
+            throw invalid("Missing enrolled original writer's first native parent");
+        }
+        return PaimonPublicationReader.read(channel,route,row,false,null,null,query,deadline,workflow);
     }
 
     /** A private retained declaration has no public table read. The canonical Dataset member is reauthorized by Meta. */

@@ -196,7 +196,7 @@ final class SourceBootstrapRoster {
 
     static Row aclPrivatePaimonCreate(String tenant, String catalog, String schema, String table,
             String incarnation, long catalogRevision, String rawRequest, String fingerprint, java.util.UUID writerId, String writeRequest, ReadSubject subject,
-            List<SourceBootstrapCodec.PrivatePaimonDataset> datasets) {
+            List<SourceBootstrapCodec.PrivatePaimonDataset> datasets, Optional<SourceBootstrapCodec.PrivatePaimonSuccessor> successor) {
         if (catalogRevision < 1 || ZERO_DIGEST.equals(rawRequest) || ZERO_DIGEST.equals(fingerprint)
                 || writerId == null || writerId.version() != 4 || writerId.variant() != 2
                 || ZERO_DIGEST.equals(writeRequest) || rawRequest.equals(writeRequest)) {
@@ -224,7 +224,15 @@ final class SourceBootstrapRoster {
                 || datasets.stream().map(SourceBootstrapCodec.PrivatePaimonDataset::rawRequest).distinct().count()!=datasets.size()) {
             throw new IllegalArgumentException("Distinct signed Dataset originals required");
         }
-        body.write(datasets.size());
+        body.write(datasets.size() | (successor.isPresent() ? 0x80 : 0));
+        if (successor.isPresent()) {
+            var next=successor.orElseThrow();
+            if (next.query().equals(writerId) || next.rawRequest().equals(writeRequest) || next.rawRequest().equals(rawRequest)
+                    || datasets.stream().anyMatch(d -> d.query().equals(next.query()) || d.rawRequest().equals(next.rawRequest()))) {
+                throw new IllegalArgumentException("Successor must be a different exact original");
+            }
+            frame(body,utf8(next.query().toString()));body.writeBytes(SourceCatalogIntentCodec.digestBytes(next.rawRequest()));
+        }
         for (var dataset:datasets) {
             if (!tenant.equals(dataset.key().tenant()) || dataset.query().equals(writerId)
                     || List.of(ZERO_DIGEST,rawRequest,writeRequest).contains(dataset.rawRequest())) {
@@ -614,7 +622,13 @@ final class SourceBootstrapRoster {
             String request = hash.formatHex(in.readNBytes(32)), fingerprint = hash.formatHex(in.readNBytes(32));
             String id = CatalogCellVerifier.text(in), writeRequest = hash.formatHex(in.readNBytes(32));
             var writerId = UUID.fromString(id);
-            int attached = in.readUnsignedByte();
+            int header=in.readUnsignedByte(),attached=header & 0x7f;
+            Optional<SourceBootstrapCodec.PrivatePaimonSuccessor> successor=Optional.empty();
+            if ((header & 0x80)!=0) {
+                String original=CatalogCellVerifier.text(in);var next=UUID.fromString(original);
+                if (!next.toString().equals(original)) throw new IllegalArgumentException("Noncanonical successor query");
+                successor=Optional.of(new SourceBootstrapCodec.PrivatePaimonSuccessor(next,hash.formatHex(in.readNBytes(32))));
+            }
             var datasets=new java.util.ArrayList<SourceBootstrapCodec.PrivatePaimonDataset>();
             if (attached>2) throw new IllegalArgumentException("Too many private Dataset originals");
             for(int i=0;i<attached;i++){
@@ -626,7 +640,7 @@ final class SourceBootstrapRoster {
                 datasets.add(new SourceBootstrapCodec.PrivatePaimonDataset(k,owner,query,hash.formatHex(in.readNBytes(32)),in.readLong()));
             }
             if (!writerId.toString().equals(id) || in.readUnsignedByte() != 0) throw new IllegalArgumentException("Preclaimed private Paimon CREATE");
-            return aclPrivatePaimonCreate(tenant, catalog, schema, table, incarnation, catalogRevision, request, fingerprint, writerId, writeRequest, subject, datasets);
+            return aclPrivatePaimonCreate(tenant, catalog, schema, table, incarnation, catalogRevision, request, fingerprint, writerId, writeRequest, subject, datasets, successor);
         }
         if (paimon) {
             String fingerprint = java.util.HexFormat.of().formatHex(in.readNBytes(32));

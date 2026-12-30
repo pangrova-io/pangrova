@@ -34,7 +34,7 @@ import java.util.concurrent.TimeUnit;
 /** Explicit operator-side first-occupant grant; never supplied to ordinary runtime CREATE CATALOG. */
 record PaimonFirstReadProvisioning(PaimonQualificationCatalog input, CatalogDescriptor catalog,
         String schema, String table, String nativeFingerprint, PrivateRequest privateCreateRequest, List<Extra> extra) {
-    record PrivateRequest(String createDigest, UUID writer, String writeDigest, List<org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset> datasets) { PrivateRequest { datasets=List.copyOf(datasets); } }
+    record PrivateRequest(String createDigest, UUID writer, String writeDigest, org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonSuccessor successor, List<org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset> datasets) { PrivateRequest { datasets=List.copyOf(datasets); } }
     record Extra(String namespace, String table, String fingerprint) {}
     static PaimonFirstReadProvisioning forStatement(PaimonQualificationCatalog input, String createTable) {
         return statement(input, createTable, null);
@@ -54,11 +54,21 @@ record PaimonFirstReadProvisioning(PaimonQualificationCatalog input, CatalogDesc
     /** The operator declares a private OSS catalog; no public serving handle is opened. */
     static PaimonFirstReadProvisioning privateOss(PaimonQualificationCatalog input, String createTable,
             String insert, UUID writer, java.util.Map<String, String> properties, List<org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset> datasets) {
+        return privateOss(input,createTable,insert,writer,properties,datasets,null,null);
+    }
+
+    static PaimonFirstReadProvisioning privateOss(PaimonQualificationCatalog input,String createTable,String insert,
+            UUID writer,java.util.Map<String,String> properties,List<org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset> datasets,
+            UUID nextWriter,String nextSql) {
+        if ((nextWriter==null)!=(nextSql==null)) throw new IllegalArgumentException("Original successor needs both SQL and query");
+        var next=nextWriter==null?null:new org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonSuccessor(nextWriter,
+                org.pangrova.server.coordinator.http.request.QueryRequestFingerprint.request(
+                    new org.pangrova.common.client.query.SubmitQueryRequest(nextSql,properties)));
         var createRequest = new org.pangrova.common.client.query.SubmitQueryRequest(createTable, properties);
         var writeRequest = new org.pangrova.common.client.query.SubmitQueryRequest(insert, properties);
         var request = new PrivateRequest(
                 org.pangrova.server.coordinator.http.request.QueryRequestFingerprint.request(createRequest), writer,
-                org.pangrova.server.coordinator.http.request.QueryRequestFingerprint.request(writeRequest), datasets);
+                org.pangrova.server.coordinator.http.request.QueryRequestFingerprint.request(writeRequest), next, datasets);
         return statement(input, createTable, request);
     }
 
@@ -111,7 +121,9 @@ record PaimonFirstReadProvisioning(PaimonQualificationCatalog input, CatalogDesc
             if (privateCreateRequest != null) {
                 out.writeUTF(privateCreateRequest.createDigest()); out.writeUTF(privateCreateRequest.writer().toString());
                 out.writeUTF(privateCreateRequest.writeDigest());
-                var grants=privateCreateRequest.datasets(); out.writeByte(grants.size());
+                var grants=privateCreateRequest.datasets(); var next=privateCreateRequest.successor();
+                out.writeByte(grants.size() | (next!=null?0x80:0));
+                if (next!=null) {out.writeUTF(next.query().toString());out.writeUTF(next.rawRequest());}
                 for (var ds:grants) {
                     var key = ds.key();
                     out.writeUTF(key.tenant()); out.writeUTF(key.catalog()); out.writeUTF(key.schema());

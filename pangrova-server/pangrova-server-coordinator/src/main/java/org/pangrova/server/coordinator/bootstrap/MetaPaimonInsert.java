@@ -86,7 +86,8 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             var accepted = row.published().map(head -> {
                 target.requireRole(row.tenant());
                 var deadline = selected.limit(CoordinatorMetaSqlSessionAdmission.initialQueryEvent(admission));
-                var original = access.runtime().paimonCatalog().retained(row, deadline, access.workflow());
+                var original = privateWriter == null ? access.runtime().paimonCatalog().retained(row, deadline, access.workflow())
+                        : access.runtime().paimonCatalog().privateIssuerOriginal(row, admission.queryId(), deadline, access.workflow());
                 return new MetaPaimonParent(original.bind(head.bind(schema.root())), original.members());
             });
             var context = new PaimonInsertContext(initial, accepted.map(MetaPaimonParent::publication),

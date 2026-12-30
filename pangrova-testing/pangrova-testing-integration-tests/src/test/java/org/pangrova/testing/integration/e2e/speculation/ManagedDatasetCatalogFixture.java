@@ -23,7 +23,20 @@ final class ManagedDatasetCatalogFixture {
                 + "'native.storage.s3.tls-enabled'='true',"
                 + "'native.storage.s3.access-key'='${ENV:AWS_ACCESS_KEY_ID}',"
                 + "'native.storage.s3.secret-key'='${ENV:AWS_SECRET_ACCESS_KEY}')", ResultProtocol.GRPC_TLS);
-        IndependentManagedIcebergOssE2ETest.requireEmptyNamespace(processes, catalog, "default");
+        requireEmptyNamespace(processes, catalog, "default");
+    }
+
+    static void requireEmptyNamespace(IndependentLocalProcesses processes, String catalog, String schema)
+            throws Exception {
+        if (!catalog.matches("[a-z][a-z0-9_]*") || !schema.matches("[a-z][a-z0-9_]*")) {
+            throw new IllegalArgumentException("Expected a fixture catalog and schema");
+        }
+        String namespace = catalog + "." + schema;
+        processes.command("CREATE SCHEMA IF NOT EXISTS " + namespace, ResultProtocol.GRPC_TLS);
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement();
+                var rows = sql.executeQuery("SHOW TABLES IN " + namespace)) {
+            org.assertj.core.api.Assertions.assertThat(rows.next()).isFalse();
+        }
     }
 
     static Path emptySource(IndependentLocalProcesses processes, IndependentStageStorage storage, String catalog,

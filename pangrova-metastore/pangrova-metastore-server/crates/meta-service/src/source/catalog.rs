@@ -273,8 +273,8 @@ pub(super) async fn read_managed_iceberg(
                 Q::PaimonPrivateDatasetCreate {namespace, table, snapshot, owner:v.private_dataset_owner, query_id:v.private_dataset_create_query_id}
             } else if !v.private_issuer_query_id.is_empty() {
                 if !v.private_dataset_owner.is_empty() || v.private_issuer_query_id.len() != 36
-                    || purpose != Purpose::Append { return Err(invalid("invalid private Paimon issuer")); }
-                Q::PaimonPrivateWriter { namespace, table, query_id: v.private_issuer_query_id }
+                    || !matches!(purpose,Purpose::Append | Purpose::Publication { retained: None, .. }) { return Err(invalid("invalid private Paimon issuer")); }
+                Q::PaimonPrivateWriter { namespace, table, query_id: v.private_issuer_query_id, purpose }
             } else if v.private_dataset_owner.is_empty() {
                 Q::PaimonSchema { namespace, table, purpose }
             } else {

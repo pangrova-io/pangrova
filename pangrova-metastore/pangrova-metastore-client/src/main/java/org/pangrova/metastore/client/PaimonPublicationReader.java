@@ -104,6 +104,11 @@ public final class PaimonPublicationReader {
 
     static Original read(Channel channel, ReadRoute route, Schema schema, boolean retained, PaimonQueryReaderClient.Pin pin, String privateOwner,
             Instant deadline, MetaCallDeadline workflow) {
+        return read(channel,route,schema,retained,pin,privateOwner,null,deadline,workflow);
+    }
+    static Original read(Channel channel, ReadRoute route, Schema schema, boolean retained, PaimonQueryReaderClient.Pin pin,
+            String privateOwner,String writer,Instant deadline,MetaCallDeadline workflow) {
+        if(writer!=null && (pin!=null || privateOwner!=null || retained || schema.parentSnapshot()!=1)) throw invalid("Ambiguous Paimon original");
         var head = schema.published().orElseThrow();
         var members = new ArrayList<Receipt>(head.members());
         var bytes = new ByteArrayOutputStream(head.requestSize());
@@ -117,6 +122,7 @@ public final class PaimonPublicationReader {
             var query = ManagedPaimonSchemaQuery.newBuilder().setNamespace(schema.schema()).setTable(schema.table())
                     .setForRead(retained).setPublication(cursor.setOrdinal(n));
             if (privateOwner != null) query.setPrivateDatasetOwner(privateOwner);
+            if (writer != null) query.setPrivateIssuerQueryId(writer);
             if (pin != null) query.setQueryReader(pin.selector());
             else query.setRetainedSnapshot(retained ? head.snapshot() : 0);
             var request = ReadManagedIcebergCatalogRequest.newBuilder().setRoute(route)

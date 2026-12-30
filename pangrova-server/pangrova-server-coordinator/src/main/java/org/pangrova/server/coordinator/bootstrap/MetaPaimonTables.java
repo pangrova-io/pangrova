@@ -120,7 +120,6 @@ record MetaPaimonTables(CoordinatorMetaCatalogAuthority authority, MetaCatalogDe
             var row = access.runtime().paimonCatalog().privateIssuer(access.tenant(), actor, target.catalog(),
                     descriptor.incarnationId(), descriptor.revision(), target.schema(), target.table(),
                     originalQueryId, deadline, access.workflow());
-            if (row.published().isPresent()) throw new SecurityException("Private first writer was already spent");
             return requireRow(row);
         }
 

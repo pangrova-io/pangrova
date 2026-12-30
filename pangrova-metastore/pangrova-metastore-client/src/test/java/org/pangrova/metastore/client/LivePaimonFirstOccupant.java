@@ -32,7 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 record LivePaimonFirstOccupant(String tenant, String principal, String catalog, String incarnation, String namespace,
         String table, String schemaFingerprint, String statement, String descriptorFingerprint, int storageRevision,
         CatalogRouting s3, CatalogRouting oss, CatalogRouting other, TransferTarget target, Optional<PrivateRequest> privateCreateRequest, List<Extra> extra) {
-    record PrivateRequest(String createDigest, java.util.UUID writer, String writeDigest, List<org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset> datasets) { PrivateRequest { datasets=List.copyOf(datasets); } }
+    record PrivateRequest(String createDigest, java.util.UUID writer, String writeDigest, org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonSuccessor successor, List<org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset> datasets) { PrivateRequest { datasets=List.copyOf(datasets); } }
     record Extra(String schema, String table, String fingerprint) {}
     private static final Duration LIMIT = Duration.ofSeconds(45);
     static final int PUT = 101;
@@ -53,12 +53,13 @@ record LivePaimonFirstOccupant(String tenant, String principal, String catalog, 
         Optional<PrivateRequest> privateCreate = Optional.empty();
         if (in.readBoolean()) {
             String create = in.readUTF(); var writer = java.util.UUID.fromString(in.readUTF()); String insert = in.readUTF();
-            int grantCount=in.readUnsignedByte(); if(grantCount>2)throw new IOException("Unbounded Dataset grants");
+            int header=in.readUnsignedByte(),grantCount=header & 0x7f;
+            var next=(header&0x80)==0?null:new org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonSuccessor(java.util.UUID.fromString(in.readUTF()),in.readUTF()); if(grantCount>2)throw new IOException("Unbounded Dataset grants");
             var datasets=new java.util.ArrayList<org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset>();
             for(int i=0;i<grantCount;i++) datasets.add(new org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset(
                     new org.pangrova.metastore.client.TrainingDatasetClient.Key(in.readUTF(), in.readUTF(), in.readUTF(), in.readUTF(), in.readLong()),
                     in.readUTF(), java.util.UUID.fromString(in.readUTF()), in.readUTF(), in.readLong()));
-            privateCreate = Optional.of(new PrivateRequest(create,writer,insert,datasets));
+            privateCreate = Optional.of(new PrivateRequest(create,writer,insert,next,datasets));
         }
         int revision = in.readInt();
         var s3 = CatalogRouting.valueOf(in.readUTF());
@@ -97,7 +98,7 @@ record LivePaimonFirstOccupant(String tenant, String principal, String catalog, 
         return List.of(read, SourceBootstrapCodec.aclPrivatePaimonCatalog(tenant, draft(), actor),
                 SourceBootstrapCodec.aclPrivatePaimonCreate(tenant, catalog, namespace, table, incarnation, 1,
                         privateCreateRequest.orElseThrow().createDigest(), schemaFingerprint, privateCreateRequest.orElseThrow().writer(),
-                        privateCreateRequest.orElseThrow().writeDigest(), actor, privateCreateRequest.orElseThrow().datasets()));
+                        privateCreateRequest.orElseThrow().writeDigest(), actor, privateCreateRequest.orElseThrow().datasets(), Optional.ofNullable(privateCreateRequest.orElseThrow().successor())));
     }
 
     void install(CoordinatorMembershipSession session, MetaRoute source, MetaRoute execution, MetaClient coordinator,

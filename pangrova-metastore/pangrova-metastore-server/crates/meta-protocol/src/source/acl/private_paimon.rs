@@ -16,6 +16,8 @@ pub struct PrivatePaimonEnrollment {
     pub schema_fingerprint: [u8; 32],
     /// Reserved query UUID and exact raw INSERT request. Neither replaces authenticated admission or a receipt.
     pub writer_id: String,
+    /// Optional second original: a different raw INSERT/query, always based on the first publication.
+    pub successor: Option<(String, [u8; 32])>,
     pub write_request: [u8; 32],
     /// At most two distinct, separately admitted original CREATE TRAINING DATASET holders.
     pub datasets: Vec<PrivatePaimonDatasetGrant>,
@@ -58,12 +60,21 @@ impl PrivatePaimonEnrollment {
         string(out, &self.writer_id)?;
         out.extend(self.write_request);
         if self.datasets.len()>2 {return Err(CodecError::Inconsistent)}
-        out.push(self.datasets.len() as u8);
+        let successor = self.successor.as_ref();
+        out.push(self.datasets.len() as u8 | if successor.is_some() { 0x80 } else { 0 });
+        if let Some((query, raw)) = successor {
+            if !canonical_writer(query) || query == &self.writer_id || *raw == [0;32]
+                || *raw == self.raw_request || *raw == self.write_request {
+                return Err(CodecError::Inconsistent);
+            }
+            string(out, query)?; out.extend(*raw);
+        }
         for (i,d) in self.datasets.iter().enumerate() {
             if self.datasets[..i].iter().any(|p|p.key==d.key || p.owner==d.owner || p.query==d.query || p.raw==d.raw)
                 {return Err(CodecError::Inconsistent)}
             if d.key.tenant!=self.table.tenant || d.key.catalog=="*" || d.key.schema=="*" || d.key.dataset=="*"
                 || !canonical_writer(&d.query) || d.query==self.writer_id || d.raw==[0;32] || d.raw==self.raw_request
+                || successor.is_some_and(|(q,raw)| q==&d.query || *raw==d.raw)
                 || d.raw==self.write_request || d.snapshot!=1 || !PrivatePaimonDatasetGrant::canonical_owner(&d.owner) {
                 return Err(CodecError::Inconsistent);
             }
@@ -78,16 +89,24 @@ impl PrivatePaimonEnrollment {
         let take = |r: &mut Cursor<'_>| -> Result<[u8; 32], CodecError> {
             r.take(32)?.try_into().map_err(|_| CodecError::Truncated)
         };
-        Ok(Self { table: TableIdentity::read(r)?, incarnation: read_string(r)?, catalog_revision: r.u64()?,
-            principal: read_string(r)?, authorization_revision: r.u64()?, roles: read_texts(r, MAX_ROLE_ROSTER)?,
-            raw_request: take(r)?, schema_fingerprint: take(r)?, writer_id: read_string(r)?, write_request: take(r)?,
-            datasets: {
-                let n=r.u8()?; if n>2{return Err(CodecError::Inconsistent)}
-                let mut values=Vec::with_capacity(n as usize);
-                for _ in 0..n {values.push(PrivatePaimonDatasetGrant { key: crate::source::training::Key::read(r)?,
-                    owner:read_string(r)?, query:read_string(r)?, raw:take(r)?, snapshot:r.u64()? });}
-                values
-            },
+        let table = TableIdentity::read(r)?;
+        let incarnation = read_string(r)?;
+        let catalog_revision = r.u64()?;
+        let principal = read_string(r)?;
+        let authorization_revision = r.u64()?;
+        let roles = read_texts(r, MAX_ROLE_ROSTER)?;
+        let raw_request = take(r)?; let schema_fingerprint = take(r)?;
+        let writer_id = read_string(r)?; let write_request = take(r)?;
+        let header = r.u8()?; let n = header & 0x7f;
+        if n > 2 { return Err(CodecError::Inconsistent); }
+        let successor = if header & 0x80 != 0 { Some((read_string(r)?, take(r)?)) } else { None };
+        let mut datasets = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            datasets.push(PrivatePaimonDatasetGrant { key: crate::source::training::Key::read(r)?,
+                owner:read_string(r)?, query:read_string(r)?, raw:take(r)?, snapshot:r.u64()? });
+        }
+        Ok(Self { table, incarnation, catalog_revision, principal, authorization_revision, roles, raw_request,
+            schema_fingerprint, writer_id, write_request, successor, datasets,
             claimed: if boolean(r)? {
                 Some((r.take(16)?.try_into().map_err(|_| CodecError::Truncated)?,take(r)?,take(r)?))
             } else { None } })
@@ -148,12 +167,21 @@ mod tests {
         let base=PrivatePaimonEnrollment{table:TableIdentity{tenant:"tenant".into(),catalog:"private".into(),schema:"db".into(),table:"docs".into()},
             incarnation:"inc1".into(),catalog_revision:1,principal:"actor".into(),authorization_revision:4,roles:vec!["writer".into()],
             raw_request:[7;32],schema_fingerprint:[8;32],writer_id:"a0000000-0000-4000-8000-000000000009".into(),write_request:[9;32],
-            datasets:vec![dataset(1),dataset(2)],claimed:None};
+            successor:None,datasets:vec![dataset(1),dataset(2)],claimed:None};
         let mut encoded=Vec::new();
         base.append(&mut encoded).unwrap();
         let mut cursor=Cursor::new(&encoded);
         assert_eq!(PrivatePaimonEnrollment::read(&mut cursor).unwrap(),base);
         cursor.finish().unwrap();
+        let mut with_second=base.clone();
+        with_second.successor=Some(("a0000000-0000-4000-8000-000000000006".into(),[6;32]));
+        let mut two=Vec::new();with_second.append(&mut two).unwrap();
+        let mut reader=Cursor::new(&two);assert_eq!(PrivatePaimonEnrollment::read(&mut reader).unwrap(),with_second);reader.finish().unwrap();
+        for pair in [(base.writer_id.clone(),[6;32]),(dataset(1).query,[6;32]),
+                     ("a0000000-0000-4000-8000-000000000006".into(),base.write_request),
+                     ("a0000000-0000-4000-8000-000000000006".into(),dataset(1).raw)] {
+            with_second.successor=Some(pair);assert!(with_second.append(&mut Vec::new()).is_err());
+        }
         let rejects=|grants:Vec<PrivatePaimonDatasetGrant>|{
             let mut change=base.clone();change.datasets=grants;assert!(change.append(&mut Vec::new()).is_err());
         };

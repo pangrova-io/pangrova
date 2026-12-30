@@ -1,7 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.common.enums.StorageType;
-import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 import org.pangrova.connector.api.metadata.EmptyPaimonReadProof;
 import org.pangrova.connector.api.metadata.SelectedTableRead;
@@ -15,7 +13,6 @@ import org.pangrova.metastore.client.PaimonQueryReaderClient;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection;
-import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
@@ -24,9 +21,9 @@ import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorMetaCatalogAuthority.Access;
 import org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection;
 
-import java.net.URI;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.function.Function;
@@ -212,14 +209,7 @@ final class MetaPaimonRead {
 
     private static MetadataReceipt schemaReceipt(MetaPaimonParent parent, PaimonSchema schema, Schema row) {
         var member = parent.member(schema.seed().objectUri()).orElseThrow(MetaPaimonRead::denied);
-        var uri = URI.create(member.uri());
-        if (!"s3".equals(uri.getScheme()) || !row.schemaSha256().equals(member.sha256())) throw denied();
-        var exact = new ExactObjectRevision(StorageType.S3, member.namespaceId(), uri.getRawPath().substring(1),
-                member.version(), member.bytes());
-        var scope = parent.publication().root().scope();
-        if (!member.equals(new CatalogObjectMembership.ExactReceipt(member.uri(), exact, member.sha256())
-                .toMembershipReceipt(scope))) throw denied();
-        return new MetadataReceipt(member.uri(), exact, member.sha256());
+        return PaimonSchemaReceipt.original(parent.publication().root().scope(), member, row.schemaSha256());
     }
 
     List<PaimonRetainedFileRead> prepare(CoordinatorMetaCatalogAuthority catalogs, Access access, Selection selected) {

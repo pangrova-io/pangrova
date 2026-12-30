@@ -465,6 +465,14 @@ public final class SourceBootstrapCodec {
                 rawRequest, fingerprint, writerId, writeRequest, subject, List.of());
     }
 
+    /** The only allowed successor writes against this grant's actual first publication, never arbitrary history. */
+    public record PrivatePaimonSuccessor(java.util.UUID query, String rawRequest) {
+        public PrivatePaimonSuccessor {
+            if (query.version()!=4 || query.variant()!=2 || !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(rawRequest)
+                    || rawRequest.equals("0".repeat(64))) throw new IllegalArgumentException("Invalid original successor writer");
+        }
+    }
+
     public record PrivatePaimonDataset(TrainingDatasetClient.Key key,String owner,java.util.UUID query,
             String rawRequest,long snapshot) {
         public PrivatePaimonDataset {
@@ -477,8 +485,14 @@ public final class SourceBootstrapCodec {
     public static Row aclPrivatePaimonCreate(String tenant,String catalog,String schema,String table,String incarnation,
             long catalogRevision,String rawRequest,String fingerprint,java.util.UUID writerId,String writeRequest,
             ReadSubject subject,List<PrivatePaimonDataset> datasets) {
+        return aclPrivatePaimonCreate(tenant,catalog,schema,table,incarnation,catalogRevision,rawRequest,fingerprint,
+                writerId,writeRequest,subject,datasets,Optional.empty());
+    }
+    public static Row aclPrivatePaimonCreate(String tenant,String catalog,String schema,String table,String incarnation,
+            long catalogRevision,String rawRequest,String fingerprint,java.util.UUID writerId,String writeRequest,
+            ReadSubject subject,List<PrivatePaimonDataset> datasets,Optional<PrivatePaimonSuccessor> successor) {
         return SourceBootstrapRoster.aclPrivatePaimonCreate(tenant,catalog,schema,table,incarnation,catalogRevision,
-                rawRequest,fingerprint,writerId,writeRequest,subject,datasets);
+                rawRequest,fingerprint,writerId,writeRequest,subject,datasets,successor);
     }
 
     /** Signed permission for the first UUID occupying one future generated table name. */

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! One initially empty private OSS table and one operator-enrolled original INSERT. This code cannot authorize a read.
+//! Only the two separately enrolled original private OSS writes, in order. No public SELECT or arbitrary history.
 use super::*;
 use meta_protocol::{command::{InstantValue, MetaScopeRoute}, source::{
     catalog::{catalog_revision_key, DeploymentUse}, publication::DdlExecutionOwner, query::QueryOrigin,
@@ -14,6 +14,14 @@ pub(in crate::source) enum Issuer<'a> {
 pub(in crate::source) fn parent(selected: &mut Selected<'_, '_>, tenant: &str, principal: &str,
         name: &str, incarnation: &str, catalog_revision: u64, schema: &str, table: &str, query: &str,
         evidence: Issuer<'_>, target: &MetaScopeRoute, now: InstantValue)
+        -> io::Result<Option<ManagedPaimonSchemaRead>> {
+    observed_parent(selected, tenant, principal, name, incarnation, catalog_revision, schema, table, query,
+            evidence, target, now, PaimonSchemaPurpose::Append)
+}
+
+pub(in crate::source) fn observed_parent(selected: &mut Selected<'_, '_>, tenant: &str, principal: &str,
+        name: &str, incarnation: &str, catalog_revision: u64, schema: &str, table: &str, query: &str,
+        evidence: Issuer<'_>, target: &MetaScopeRoute, now: InstantValue, purpose: PaimonSchemaPurpose)
         -> io::Result<Option<ManagedPaimonSchemaRead>> {
     let generation = selected.generation;
     let Some(CatalogCell::Current(catalog)) = selected.catalog(catalog_current_key(generation, name).map_err(err)?)?
@@ -32,11 +40,16 @@ pub(in crate::source) fn parent(selected: &mut Selected<'_, '_>, tenant: &str, p
         else { return Ok(None); };
     let Some((uuid, initial_schema, _)) = slot.claimed else { return Ok(None); };
     if slot.table != id || slot.incarnation != incarnation || slot.catalog_revision != catalog_revision
-        || slot.principal != principal || slot.writer_id != query { return Ok(None); }
+        || slot.principal != principal { return Ok(None); }
+    let (expected, raw) = if slot.writer_id == query { (0, slot.write_request) }
+            else if let Some((next, raw)) = &slot.successor {
+                if next != query { return Ok(None); }
+                (1, *raw)
+            } else { return Ok(None); };
     let Some(admission) = selected.admission(query.as_bytes())? else { return Ok(None); };
     if !matches!(admission.origin, QueryOrigin::Session { .. }) || admission.owner.tenant != tenant
         || admission.owner.principal != principal || admission.query_operation_id != query.as_bytes()
-        || admission.expires_at <= now || admission.raw_request_fingerprint != slot.write_request { return Ok(None); }
+        || admission.expires_at <= now || admission.raw_request_fingerprint != raw { return Ok(None); }
     let Some((owner, accepted)) = crate::source::journal::private_paimon_owner(selected, query, &admission)?
         else { return Ok(None); };
     match evidence {
@@ -55,9 +68,28 @@ pub(in crate::source) fn parent(selected: &mut Selected<'_, '_>, tenant: &str, p
     let private = PrivateCut { uuid, historical };
     let Some(row) = super::authorized_at(selected, &catalog, tenant, &privileges, schema, table,
             &acl.direct_roles, PaimonSchemaPurpose::Append, Some(&private))? else { return Ok(None); };
-    // Only the first original INSERT, no private continuation, no broad snapshot or page observation.
     if row.declaration.uuid != uuid || row.schema_sha256 != initial_schema || row.schema_id != 0
-        || row.publication.is_some() || row.declaration.fingerprint != slot.schema_fingerprint
-        || row.authorization_revision != slot.authorization_revision || selected.exhausted { return Ok(None); }
-    Ok(Some(row))
+        || row.declaration.fingerprint != slot.schema_fingerprint || row.authorization_revision != slot.authorization_revision
+        || selected.exhausted { return Ok(None); }
+    if expected == 0 {
+        return Ok((row.publication.is_none() && matches!(purpose,PaimonSchemaPurpose::Append)).then_some(row));
+    }
+    let Some(head) = &row.publication else { return Ok(None); };
+    let Some((applied,SourceCell::PaimonPublication(first))) = selected.table_cell::<SourceCell>(
+        meta_protocol::source::paimon::publication::version_key(generation,&uuid,1).map_err(err)?)? else { return Ok(None); };
+    let q = &first.original.query;
+    if head.snapshot != 1 || first.published != Some(head.reference) || head.applied != applied
+        || q.commit_fingerprint != head.fingerprint || q.owner.execution_id != slot.writer_id
+        || q.scope.principal != principal || q.scope.target.tenant != tenant || q.scope.target.catalog != name
+        || q.scope.target.schema != schema || q.scope.target.table != table || q.scope.target.table_uuid != uuid
+        || q.scope.target.catalog_incarnation != incarnation || q.scope.catalog_revision != catalog_revision
+        || selected.exhausted { return Ok(None); }
+    match purpose {
+        PaimonSchemaPurpose::Append => Ok(Some(row)),
+        PaimonSchemaPurpose::Publication{table_uuid,authorization_revision,reference,retained:None,..}
+            if table_uuid == uuid && authorization_revision == row.authorization_revision && reference == head.reference.0 =>
+                super::authorized_at(selected, &catalog, tenant, &privileges, schema, table, &acl.direct_roles,
+                        purpose, Some(&private)),
+        _ => Ok(None)
+    }
 }

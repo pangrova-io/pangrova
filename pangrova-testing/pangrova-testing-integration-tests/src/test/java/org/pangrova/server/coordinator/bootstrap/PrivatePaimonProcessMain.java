@@ -17,7 +17,7 @@ import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
-/** Test-only control over two original submissions through an explicit role. No HTTP service or public SQL switch. */
+/** Test-only control over original pre-enrolled submissions through an explicit role. No HTTP service or public SQL switch. */
 public final class PrivatePaimonProcessMain {
     public static final String DIRECTORY="pangrova.test.paimon-private-producer";
     private PrivatePaimonProcessMain() {}
@@ -26,6 +26,7 @@ public final class PrivatePaimonProcessMain {
         if (!Files.getPosixFilePermissions(dir).equals(PosixFilePermissions.fromString("rwx------"))) {
             throw new IllegalStateException("Private original submissions need an isolated owner directory");
         }
+        org.pangrova.testing.integration.e2e.speculation.PrivatePaimonPublicationEvidence.install(dir);
         PangrovaCoordinatorMain.launch(args, host -> {
             var thread=new Thread(()->run(host,dir), "original-private-paimon-fixture");
             thread.setDaemon(true); thread.start();
@@ -33,9 +34,19 @@ public final class PrivatePaimonProcessMain {
     }
 
     private static void run(CoordinatorBootstrap host, Path dir) {
-        for (var op:java.util.List.of("create","insert","dataset","surviving-dataset")) {
+        for (var op:java.util.List.of("create","insert","dataset","later-insert","surviving-dataset")) {
             var input=dir.resolve(op+".request");
             try {
+                // Once a previous coordinator submitted an original it must not be issued again.
+                // A durable result is only a local qualification observation, never an admission token.
+                var previous=dir.resolve(op+".result");
+                if (Files.exists(previous)) {
+                    if (Files.isSymbolicLink(input) || !Files.isRegularFile(input) || Files.isSymbolicLink(previous)
+                            || !Files.isRegularFile(previous) || Files.size(previous)>64) return;
+                    var result=Files.readString(previous);
+                    if (!result.startsWith("FINISHED ") || !UUID.fromString(result.substring(9)).toString().equals(result.substring(9))) return;
+                    continue;
+                }
                 long cutoff=System.nanoTime()+TimeUnit.MINUTES.toNanos(5);
                 while(!Files.isRegularFile(input)) {
                     if(System.nanoTime()>=cutoff) return;
@@ -57,7 +68,7 @@ public final class PrivatePaimonProcessMain {
                     var manager=host.getQueryManager(); var source=host.runningQuery().paimonPrivateCreation();
                     var result=switch(op) {
                         case "create" -> source.submit(manager,owner,session,revision,proof,sql);
-                        case "insert" -> source.submitFirstInsert(manager,owner,session,revision,proof,sql,UUID.fromString(writer));
+                        case "insert", "later-insert" -> source.submitEnrolledInsert(manager,owner,session,revision,proof,sql,UUID.fromString(writer));
                         case "dataset", "surviving-dataset" -> source.submitFirstDataset(manager,owner,session,revision,proof,sql,UUID.fromString(writer));
                         default -> throw new IllegalArgumentException("Unexpected original issuer");
                     };

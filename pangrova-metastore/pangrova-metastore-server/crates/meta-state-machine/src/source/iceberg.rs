@@ -217,10 +217,10 @@ pub(super) fn authorize_statement(
                 meta_protocol::coordinator::CoordinatorPurpose::NewQuery)?.is_none() {
             return Ok(None);
         }
-        let Some(policy) = crate::source::apply::native_origin::current_installed(selected,target,now,provider)? else {return Ok(None)};
         let g=selected.generation;
         let Some(SourceCell::IndexReference(original)) = selected.source(reference::key(g,&proof.id,&proof.owner,proof.attach).map_err(err)?)? else {return Ok(None)};
         let Some(SourceCell::IndexBuild(build))=selected.source(proof.id.key(g).map_err(err)?)? else {return Ok(None)};
+        let Some(policy) = crate::source::apply::native_origin::current_for_reference(selected,target,now,provider,&build.target,&build.principal,original.draft.authorization_revision,original.draft.catalog_revision)? else {return Ok(None)};
         if build.id!=proof.id || build.principal!=intent.principal || build.target.tenant!=intent.tenant
             || build.target.catalog!=intent.catalog || build.target.catalog_incarnation!=intent.catalog_incarnation
             || &build.target.schema!=namespace || &build.target.table!=table || build.target.table_uuid!=proof.table
@@ -1025,10 +1025,10 @@ pub(crate) fn read(
             if selected.table_cell::<SourceCell>(cut.grant.key.key(generation).map_err(err)?)?.is_some() || selected.exhausted {return Ok(None)}
             read.paimon_schema=Some(cut.schema);read.present=true;
         }
-        ManagedIcebergCatalogQuery::PaimonPrivateWriter { namespace, table, query_id } => {
-            use super::table::declaration::private_writer::{parent, Issuer};
-            let Some(schema) = parent(&mut selected, tenant, principal, catalog, &descriptor.incarnation,
-                    descriptor.revision, namespace, table, query_id, Issuer::Coordinator(transport), target, now)?
+        ManagedIcebergCatalogQuery::PaimonPrivateWriter { namespace, table, query_id, purpose } => {
+            use super::table::declaration::private_writer::{observed_parent, Issuer};
+            let Some(schema) = observed_parent(&mut selected, tenant, principal, catalog, &descriptor.incarnation,
+                    descriptor.revision, namespace, table, query_id, Issuer::Coordinator(transport), target, now, *purpose)?
                 else { return Ok(None); };
             read.paimon_schema = Some(schema);
             read.present = true;

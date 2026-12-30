@@ -35,6 +35,8 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
 import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.E2ETest;
+import org.pangrova.server.coordinator.bootstrap.SdkCompactionFixtureManifest;
 import org.pangrova.testing.testkit.MinioContainer;
 import org.pangrova.worker.function.NativeFunctionConfig;
 import org.testcontainers.containers.GenericContainer;
@@ -56,7 +58,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
     private static final String VERSIONS = "/v1/training-datasets/spec_catalog/default/paimon_dataset/versions/";
     private static final String API = VERSIONS + "1";
     private static final String SOURCE = "lake.db.docs";
-    private static final String ICEBERG_SOURCE = "spec_catalog.default.paimon_dataset_labels";
+    private static final String ICEBERG_SOURCE = "ice_source.default.paimon_dataset_labels";
     private static final String LANCE_SOURCE = "dataset_lance.default.reference_source";
     // The real idle retention poll runs every 60s. Allow one whole poll plus 30s
     // of scheduling/metadata slack, and reserve a further 30s for observing the
@@ -294,17 +296,21 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
 
     @Test
     void threeFormatSnapshotReadsExactOriginalSourceVectorThroughIndependentNativeWorkers() throws Exception {
-        try (var minio = minioFixture();
+        try (var storage = IndependentStageStorage.frozenManagedDataset();
+             var minio = minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = startVersionedMinio(minio);
             try {
                 processes.allowCatalog("lake", "db");
                 processes.allowCatalog("dataset_lance", "default");
+                processes.allowCatalog("ice_source", "default");
                 processes.provisionPaimonFirstRead(PaimonQualificationCatalog.minio("lake", "warehouse", endpoint),
                         datasetTableSql("lake"));
                 processes.enableOrdinaryWriteReceipts();
+                processes.configureStageStorage(storage);
                 processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog();
+                ManagedDatasetCatalogFixture.declare(processes, storage, "spec_catalog", storage.sourceBucket(), "session");
+                ManagedDatasetCatalogFixture.declare(processes, storage, "ice_source", storage.sourceBucket(), "warehouse");
                 processes.verifyProvisionedPaimon();
                 processes.command("CREATE CATALOG dataset_lance WITH ('connector'='lance','warehouse'='"
                         + processes.warehouse().resolve("lance").toString().replace("'", "''") + "')", FLIGHT);
@@ -315,7 +321,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
 
                 // Real versioned SDK Paimon publication, and ordinary public Native SQL
                 // writes into local Iceberg and managed Lance. No private route is enabled.
-                var publications = publishForSql(processes, "lake");
+                var publications = publishWithBothSources(processes, storage);
                 var old = publications.get(0);
                 assertThat(old.sdkRows()).containsExactly(7L);
                 assertThat(publications.get(1).sdkRows()).containsExactly(7L, 9L);
@@ -507,8 +513,24 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
 
     static List<Published> publishForSql(IndependentLocalProcesses processes, String catalog) throws Exception {
         var reports = Files.createTempDirectory(processes.warehouse(), "paimon-preflight-");
-        var report = IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, reports, catalog);
+        var report = PaimonSdkPreflight.unqualifiedCreate(processes, reports, catalog);
         processes.enrollPaimonCompaction(catalog, report);
+        return publishWithEnrolledRoles(processes, catalog);
+    }
+
+    private static List<Published> publishWithBothSources(IndependentLocalProcesses processes,
+            IndependentStageStorage storage) throws Exception {
+        var reports = Files.createTempDirectory(processes.warehouse(), "mixed-originals-");
+        var ice = ManagedDatasetCatalogFixture.emptySource(processes, storage, "ice_source", reports);
+        var paimon = PaimonSdkPreflight.unqualifiedCreate(processes, reports, "lake");
+        processes.enrollSdkCompaction(Map.of(
+                SdkCompactionFixtureManifest.ICEBERG, new IndependentLocalProcesses.SdkCatalog("ice_source", ice),
+                SdkCompactionFixtureManifest.PAIMON, new IndependentLocalProcesses.SdkCatalog("lake", paimon)));
+        return publishWithEnrolledRoles(processes, "lake");
+    }
+
+    private static List<Published> publishWithEnrolledRoles(IndependentLocalProcesses processes, String catalog)
+            throws Exception {
         String name = catalog + ".db.docs";
         processes.command(datasetTableSql(catalog), FLIGHT);
         var host = processes.paimon(catalog);
@@ -568,8 +590,9 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         assertThat(originals).as("acknowledged Worker receipt for %s", expected.uri()).hasSize(1);
     }
 
-    private void verifyHistoricalDataset(boolean mixed) throws Exception {
-        try (var minio = minioFixture();
+    public static void verifyHistoricalDataset(boolean mixed) throws Exception {
+        try (var storage = IndependentStageStorage.frozenManagedDataset();
+             var minio = minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = startVersionedMinio(minio);
             try {
@@ -578,11 +601,26 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                         datasetTableSql("lake"));
                 processes.enableOrdinaryWriteReceipts();
                 if (!mixed) processes.enablePhysicalDatasetQualification();
+                Path releaseCut = null;
+                if (mixed) {
+                    processes.allowCatalog("ice_source", "default");
+                    releaseCut = processes.enableCoordinatorQualification(PaimonMixedReleaseCutMain.class,
+                            PaimonMixedReleaseCutMain.DIRECTORY, "paimon-mixed-release", ProcessMutationFaults.class);
+                }
+                processes.configureStageStorage(storage);
                 processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog();
+                ManagedDatasetCatalogFixture.declare(processes, storage, "spec_catalog", storage.sourceBucket(),
+                        "session");
+                if (mixed) ManagedDatasetCatalogFixture.declare(processes, storage, "ice_source", storage.sourceBucket(),
+                        "warehouse");
                 processes.verifyProvisionedPaimon();
                 processes.startSecondWorker();
-                var publications = publishForSql(processes, "lake");
+                List<Published> publications;
+                if (mixed) {
+                    publications = publishWithBothSources(processes, storage);
+                } else {
+                    publications = publishForSql(processes, "lake");
+                }
                 var old = publications.get(0);
                 var current = publications.get(1);
                 var expected = old.sdkRows();
@@ -597,6 +635,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                             + ICEBERG_SOURCE + "$refs WHERE name='main'"));
                 }
                 var retention = Instant.now().plus(Duration.ofMinutes(3));
+                if (mixed) Files.createFile(releaseCut.resolve("observe"));
                 publish(processes, 1, snapshot, icebergSnapshot, retention);
                 if (mixed) {
                     // A latest Iceberg scan would duplicate the historical Paimon row. A latest
@@ -607,7 +646,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 var metadata = api.get(API);
                 requireSnapshotMetadata(metadata, snapshot, icebergSnapshot);
                 // Establish both independent owners before the bounded Native query/drain round.
-                var firstRetirementDeadline = retention.plus(RETIREMENT_POLL_TOLERANCE);
+                var firstRetirementDeadline = retention.plus(mixed ? RETIREMENT_POLL_TOLERANCE.multipliedBy(2) : RETIREMENT_POLL_TOLERANCE);
                 var secondRetention = firstRetirementDeadline.plus(SURVIVING_OWNER_OBSERVATION);
                 publish(processes, 2, snapshot, icebergSnapshot, secondRetention);
                 var firstOwner = requireActiveOwner(processes, 1, old.publication());
@@ -622,12 +661,25 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 assertThat(denied.statusCode()).as(denied.body()).isEqualTo(403);
                 processes.stagePrivilege("GRANT TENANT \"" + ProcessSecurityAuthority.TENANT + "\" TO \""
                         + ProcessSecurityAuthority.USER + "\"");
+                if (mixed) Files.createFile(releaseCut.resolve("armed"));
                 processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);
+                if (mixed) {
+                    Path gate = releaseCut;
+                    await("first physical member acknowledged by Rust, second still owned").pollDelay(Duration.ZERO)
+                            .pollInterval(Duration.ofMillis(50)).atMost(remainingUntil(firstRetirementDeadline))
+                            .until(() -> Files.isRegularFile(gate.resolve("half.row")));
+                    assertThat(Instant.now()).isAfterOrEqualTo(retention).isBefore(secondRetention);
+                    assertThat(requireActiveOwner(processes, 1, old.publication())).isEqualTo(firstOwner);
+                    long predecessor = processes.coordinatorPid();
+                    processes.restartStageCoordinatorKeepingWorkers(() -> Files.delete(gate.resolve("armed")));
+                    assertThat(processes.coordinatorPid()).isNotEqualTo(predecessor);
+                }
                 await("release only the retired Paimon Dataset owner").pollDelay(Duration.ZERO)
                         .pollInterval(Duration.ofSeconds(2)).atMost(remainingUntil(firstRetirementDeadline))
                         .untilAsserted(() ->
                                 assertThat(api.get(API).path("state").asText()).isEqualTo("RETIRED"));
                 assertThat(Instant.now()).isAfterOrEqualTo(retention).isBefore(secondRetention);
+                if (mixed) PaimonMixedReleaseCutMain.requireRecovered(releaseCut);
                 var secondApi = VERSIONS + "2";
                 var secondMetadata = api.get(secondApi);
                 requireSnapshotMetadata(secondMetadata, snapshot, icebergSnapshot);
@@ -761,10 +813,10 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         Map<String, String> sourceSnapshots = icebergSnapshot == null ? Map.of(SOURCE, snapshot)
                 : Map.of(SOURCE, snapshot, ICEBERG_SOURCE, icebergSnapshot);
         String sql = icebergSnapshot == null ? "SELECT id FROM " + SOURCE
-                : "SELECT p.id AS id FROM " + SOURCE + " p JOIN " + ICEBERG_SOURCE + " i ON p.id=i.id";
+                : "SELECT p.id AS id FROM " + ICEBERG_SOURCE + " i JOIN " + SOURCE + " p ON p.id=i.id";
         String definition = JsonMapperFactory.shared().writeValueAsString(DatasetProducerConsistencyFixture.attest(Map.of(
                 "source_snapshots", sourceSnapshots, "source_query", sql,
-                "schema", Map.of("id", "BIGINT"), "lineage", List.copyOf(sourceSnapshots.keySet()),
+                "schema", Map.of("id", "BIGINT"), "lineage", sourceSnapshots.keySet().stream().sorted().toList(),
                 "retention_until_epoch_ms", until.toEpochMilli(), "read_strategy", "SNAPSHOT")));
         processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION " + version + " AS '"
                 + definition.replace("'", "''") + "'", FLIGHT);

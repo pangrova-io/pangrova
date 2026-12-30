@@ -12,6 +12,8 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.testing.integration.catalog.DatasetProducerConsistencyFixture;
 import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.E2ETest;
+import org.junit.jupiter.api.Tag;
 import org.pangrova.worker.function.NativeFunctionConfig;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;

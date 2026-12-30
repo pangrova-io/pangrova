@@ -50,6 +50,16 @@ public class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
     private static final SourceTableKey KEY = new SourceTableKey(
             ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
     private static final String WAREHOUSE = "oss://fixture-bucket/managed-paimon";
+    private static final String CREATE_INDEXED = "CREATE TABLE lake.db.docs (id BIGINT, payload BIGINT)"
+                    + " WITH ('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')";
+    private static final String CREATE_PK = "CREATE TABLE lake.db.docs (id BIGINT, payload BIGINT,"
+                    + " PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet',"
+                    + "'manifest.merge-min-count'='1000','bucket'='1')";
+
+    @Test
+    void lostOriginalVersionMustNotBeAdoptedOrResent(@TempDir Path root) throws Exception {
+        PaimonOriginalWorkerOssHistory.verify(root);
+    }
 
     @Test
     void signedManagedOssWritesReopenOriginalPaimonSnapshots(@TempDir Path root) throws Exception {
@@ -111,9 +121,12 @@ public class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
             processes.allowCatalog("lake", "db");
             processes.enableOrdinaryWriteReceipts();
             if (scalar) processes.configureScalarArtifacts(WAREHOUSE + "/indexes");
+            processes.provisionPaimonFirstRead(PaimonQualificationCatalog.oss("lake", WAREHOUSE, wire.endpoint(), scalar),
+                    scalar ? CREATE_INDEXED : CREATE_PK);
             try {
                 processes.startCoordinatorAndFirstWorker();
-                var location = declareCatalog(processes, wire.endpoint(), scalar);
+                processes.verifyProvisionedPaimon();
+                var location = location(wire.endpoint());
                 if (scalar) verifyIndex(processes, wire, stores, root, location);
                 else exercise(processes, wire, stores, root, location, restart);
             } catch (Exception | Error failure) {
@@ -158,9 +171,7 @@ public class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
         }
     }
 
-    private static ObjectLocation declareCatalog(IndependentLocalProcesses processes, String endpoint, boolean scalar)
-            throws Exception {
-        processes.declarePaimonFixture(PaimonQualificationCatalog.oss("lake", WAREHOUSE, endpoint, scalar));
+    private static ObjectLocation location(String endpoint) {
         return ObjectLocation.forRoot("paimon-warehouse", StorageType.OSS, WAREHOUSE, endpoint, "cn-hangzhou",
                 Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
                 Map.of("path-style-access", "true"));
@@ -183,8 +194,7 @@ public class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
         PaimonScalarIndexAssertions.Publication accepted;
         PaimonRetainedPublication original;
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-            sql.execute("CREATE TABLE lake.db.docs (id BIGINT, payload BIGINT)"
-                    + " WITH ('file.format'='parquet','bucket'='2','bucket-key'='id','write-only'='true')");
+            sql.execute(CREATE_INDEXED);
             for (int start : List.of(1, 17)) {
                 var values = new java.util.StringJoiner(",");
                 for (int id = start; id < start + 16; id++) values.add("(" + id + "," + (id * 10) + ")");
@@ -293,9 +303,7 @@ public class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
         PaimonRetainedPublication latest;
         OriginalData data;
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-            sql.execute("CREATE TABLE lake.db.docs (id BIGINT, payload BIGINT,"
-                    + " PRIMARY KEY (id) NOT ENFORCED) WITH ('file.format'='parquet',"
-                    + "'manifest.merge-min-count'='1000','bucket'='1')");
+            sql.execute(CREATE_PK);
             var initial = serving.initial(KEY).orElseThrow();
             assertThat(initial.root().scope().tableRoot()).startsWith(WAREHOUSE + "/");
             assertThat(serving.select(KEY, OptionalLong.empty())).isEmpty();

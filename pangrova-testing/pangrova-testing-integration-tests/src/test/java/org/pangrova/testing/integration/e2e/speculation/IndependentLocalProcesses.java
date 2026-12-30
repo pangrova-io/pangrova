@@ -951,7 +951,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             if (privateSource.isPresent()) {
                 var source = privateSource.orElseThrow();
                 args = evidence.signedCohorts(evidence.prepare(location), artifacts, LocalRuntimeArtifacts.fixtureReleaseSourceCommit(),
-                        ignored -> java.util.Set.of(cohort, source.token()), Map.of(role, catalog.report()), inventory.toByteArray());
+                        ignored -> source.requiredCohorts(), Map.of(role, catalog.report()), inventory.toByteArray());
                 var raw = location.resolve("original-private-oss.json");
                 Files.write(raw, org.pangrova.common.json.JsonMapperFactory.writer().writeValueAsBytes(source));
                 workerArgs.addAll(List.of("--paimon-write-private-source", raw.toString()));
@@ -2573,10 +2573,16 @@ final class IndependentLocalProcesses implements AutoCloseable {
     /** Contains no CREATE of its own: the bootstrap operator must already have committed this exact revision. */
     void provisionPrivatePaimon(PaimonQualificationCatalog input, String create, String insert, UUID enrolled,
             List<org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset> datasets) {
+        provisionPrivatePaimon(input,create,insert,enrolled,datasets,null,null);
+    }
+
+    void provisionPrivatePaimon(PaimonQualificationCatalog input,String create,String insert,java.util.UUID enrolled,
+            List<org.pangrova.metastore.client.SourceBootstrapCodec.PrivatePaimonDataset> datasets,
+            java.util.UUID successor,String nextSql) {
         if (coordinator != null || ordinaryOssCompactionCa == null) {
             throw new IllegalStateException("Install independent OSS trust and then provision the private source before startup");
         }
-        security.provisionPaimon(PaimonFirstReadProvisioning.privateOss(input, create, insert, enrolled, Map.of(), datasets));
+        security.provisionPaimon(PaimonFirstReadProvisioning.privateOss(input, create, insert, enrolled, Map.of(), datasets,successor,nextSql));
     }
 
     private static org.pangrova.protocol.catalog.PrivatePaimonWriterSource privatePaimonSource(PaimonFirstReadProvisioning seed) {
@@ -2588,7 +2594,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return new org.pangrova.protocol.catalog.PrivatePaimonWriterSource(ProcessSecurityAuthority.TENANT,
                 ProcessSecurityAuthority.USER, seed.privateCreateRequest().writer().toString(), seed.schema(), seed.table(),
                 new org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse(catalog.name(), catalog.provider(),
-                        catalog.incarnationId(), catalog.revision(), catalog.properties(), catalog.allowedTenants(), catalog.storageContract()));
+                        catalog.incarnationId(), catalog.revision(), catalog.properties(), catalog.allowedTenants(), catalog.storageContract()),
+                seed.privateCreateRequest().successor()==null?null:seed.privateCreateRequest().successor().query().toString());
     }
 
     void verifyProvisionedPaimon() throws IOException {

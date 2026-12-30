@@ -35,8 +35,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @org.junit.jupiter.api.parallel.Isolated("private Paimon SDK uses the actual fixture TLS trust store")
 public final class IndependentPrivatePaimonProducerE2ETest {
     static final String CREATE="CREATE TABLE private_lake.db.docs (id BIGINT) WITH ('file.format'='parquet')";
+    static final String LATER_INSERT="INSERT INTO private_lake.db.docs VALUES (9)";
     static final String INSERT="INSERT INTO private_lake.db.docs VALUES (7)";
-    @Test void onlyTheOriginalAuthenticatedWriterCreatesOnePrivateOssSnapshot(@TempDir Path root) throws Exception {
+    @Test void twoOriginalAuthenticatedWritersPreserveHistoricalPrivateOssSnapshot(@TempDir Path root) throws Exception {
+        verifyPrivateHistory(root);
+    }
+
+    public static void verifyPrivateHistory(Path root) throws Exception {
         try(var ca=new TestTlsAuthority(root);var wire=OssVersionedObjectFixture.nativeOrdinary(TestHttpsEndpoint.serverContext(
                 ca.root(),ca.issue("private-paimon","localhost",false)), bytes->{var crc=new CRC64();
                     crc.update(bytes,0,bytes.length);return crc.getValue();},Md5Utils::md5AsBase64);
@@ -45,19 +50,19 @@ public final class IndependentPrivatePaimonProducerE2ETest {
             TestHttpsEndpoint.writeTrustStore(trust,ca.root(),"test-fixture".toCharArray());
             p.configureOrdinaryOssCompactionTls(ca.root(),trust);
             var dir=p.enableCoordinatorQualification(PrivatePaimonProcessMain.class,PrivatePaimonProcessMain.DIRECTORY,
-                    "original-private-paimon",PaimonPrivateFixtureIdentity.class);
+                    "original-private-paimon",PaimonPrivateFixtureIdentity.class,PrivatePaimonPublicationEvidence.class,ProcessMutationFaults.class);
             Files.setPosixFilePermissions(dir,PosixFilePermissions.fromString("rwx------"));
             p.allowCatalog("private_lake","db");
             p.allowCatalog("spec_catalog","default");
             p.enableOrdinaryWriteReceipts();
-            var writer=UUID.randomUUID();
+            var writer=UUID.randomUUID();var nextWriter=UUID.randomUUID();
             String dest="spec_catalog.default.private_paimon",src="private_lake.db.docs";
             var retention=java.time.Instant.now().plusSeconds(420);
             var survivorUntil=retention.plusSeconds(150);
             var first=dataset(src,dest,1,retention);var second=dataset(src,dest,2,survivorUntil);
             String statement=first.statement();var dataset=first.grant().query();String owner=first.grant().owner();
             p.provisionPrivatePaimon(PaimonQualificationCatalog.oss("private_lake","oss://fixture-bucket/private-first",
-                    wire.endpoint(),true),CREATE,INSERT,writer,java.util.List.of(first.grant(),second.grant()));
+                    wire.endpoint(),true),CREATE,INSERT,writer,java.util.List.of(first.grant(),second.grant()),nextWriter,LATER_INSERT);
             p.startCoordinatorAndFirstWorker();
             privateCatalogMustRemainInvisible(p);
             java.sql.SQLException refusal;
@@ -96,6 +101,34 @@ public final class IndependentPrivatePaimonProducerE2ETest {
                 assertThatThrownBy(()->sql.execute(statement)).isInstanceOf(java.sql.SQLException.class);
             }
             assertThat(submit(p,dir,"dataset",dataset.toString(),statement)).isEqualTo(dataset.toString());
+            var sourceKey=new org.pangrova.connector.api.metadata.SourceTableKey(ProcessSecurityAuthority.TENANT,
+                    new org.pangrova.connector.api.metadata.table.SchemaTableName("db","docs"));
+            var firstSource=p.privatePaimonHolder(first.grant()).select(sourceKey,java.util.OptionalLong.of(1)).orElseThrow().publication();
+            assertThatThrownBy(()->p.privatePaimonHolder(second.grant()).original(firstSource))
+                    .isInstanceOf(SecurityException.class).hasMessageContaining("holder denied by Meta");
+            assertThat(submit(p,dir,"later-insert",nextWriter.toString(),LATER_INSERT)).isEqualTo(nextWriter.toString());
+            var secondReports=p.reports().deliveries().stream().map(delivery->delivery.report())
+                    .filter(r->r.queryId().equals(nextWriter.toString()) && r.writeResult()!=null)
+                    .map(r->r.writeResult().commitMetadata()).filter(java.util.Objects::nonNull)
+                    .filter(PaimonWorkerWriteReceipt::isEnvelope).map(PaimonWorkerWriteReceipt::decode).toList();
+            assertThat(secondReports).isNotEmpty().allSatisfy(r->{
+                assertThat(r.seal().getAttempt().getQueryOrJobId()).isEqualTo(nextWriter.toString());
+                assertThat(r.object().revision().versionId()).isNotBlank();
+                assertThat(r.sdkFragment()).isNotEmpty();
+                assertThat(reports).noneMatch(old->old.object().uri().equals(r.object().uri()));
+            });
+            var oldCommit=Files.readAllLines(dir.resolve(writer+".native-commit"));
+            var nextCommit=Files.readAllLines(dir.resolve(nextWriter+".native-commit"));
+            assertThat(oldCommit).hasSize(4);assertThat(nextCommit).hasSize(4);
+            assertThat(oldCommit.get(0)).isEqualTo(nextCommit.get(0));assertThat(oldCommit.get(1)).isEqualTo("0");
+            assertThat(nextCommit.get(1)).isEqualTo("1");assertThat(Long.parseLong(nextCommit.get(3))).isGreaterThan(Long.parseLong(oldCommit.get(3)));
+            for(var issued:java.util.List.of(writer,nextWriter)){
+                var nativeSnapshot=org.apache.paimon.utils.JsonSerdeUtil.fromJson(Files.readString(dir.resolve(issued+".native-request")),
+                        org.apache.paimon.rest.requests.CommitTableRequest.class).getSnapshot();
+                long expected=issued.equals(writer)?1:2;
+                assertThat(nativeSnapshot.id()).isEqualTo(expected);assertThat(nativeSnapshot.totalRecordCount()).isEqualTo(expected);
+                assertThat(nativeSnapshot.commitKind()).isEqualTo(org.apache.paimon.Snapshot.CommitKind.APPEND);
+            }
             assertThat(submit(p,dir,"surviving-dataset",second.grant().query().toString(),second.statement()))
                     .isEqualTo(second.grant().query().toString());
             var survivor=p.datasetEvidence(dest,2,src,"").paimon().orElseThrow();
@@ -105,13 +138,22 @@ public final class IndependentPrivatePaimonProducerE2ETest {
             assertThat(original.snapshot()).isEqualTo(1);
             assertThat(original.fingerprint()).matches("[0-9a-f]{64}");
             assertThat(original.table()).isNotEqualTo(original.reference());
+            assertThat(original.table().toString()).isEqualTo(oldCommit.get(0));
+            assertThat(original.reference().toString()).isEqualTo(nextCommit.get(2));
             assertThat(survivor.owner()).isEqualTo(second.grant().owner()).isNotEqualTo(original.owner());
             assertThat(survivor.reference()).isEqualTo(original.reference());
             var oracle=p.privatePaimonHolder(second.grant());
-            var sourceKey=new org.pangrova.connector.api.metadata.SourceTableKey(ProcessSecurityAuthority.TENANT,
-                    new org.pangrova.connector.api.metadata.table.SchemaTableName("db","docs"));
             var published=oracle.select(sourceKey,java.util.OptionalLong.of(1)).orElseThrow().publication();
             assertThat(published.revision()).isEqualTo(original.reference());
+            assertThat(published).isEqualTo(firstSource);
+            // Reconstruct both independent holders from the original server after the issuing Coordinator has died.
+            var firstWorker=p.pid("local-worker-1");var secondWorker=p.pid("local-worker-2");var oldPid=p.coordinatorPid();
+            p.restartStageCoordinatorKeepingWorkers(()->{});
+            assertThat(p.coordinatorPid()).isNotEqualTo(oldPid);
+            assertThat(p.pid("local-worker-1")).isEqualTo(firstWorker);assertThat(p.pid("local-worker-2")).isEqualTo(secondWorker);
+            assertThat(p.datasetEvidence(dest,1,src,"").paimon()).contains(original);
+            assertThat(p.datasetEvidence(dest,2,src,"").paimon()).contains(survivor);
+            assertThat(p.privatePaimonHolder(first.grant()).original(published).request().accepted()).isEqualTo(published);
             try(var trusted=org.pangrova.testing.testkit.security.TestJvmTrustStore.install(trust,"test-fixture")) {
                 assertThat(oracle.rows(published)).extracting(row->row.getLong("id")).containsExactly(7L);
             }

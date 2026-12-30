@@ -24,7 +24,7 @@ import java.util.concurrent.CompletionStage;
 
 /** In-process enrollment, never an HTTP or SQL session option. Meta atomically spends the signed original slot. */
 final class MetaPaimonPrivateCreation {
-    private enum Kind { TABLE, FIRST_INSERT, DATASET }
+    private enum Kind { TABLE, ENROLLED_INSERT, DATASET }
     private static final int CAPACITY = 64;
     private static final long LIFETIME = Duration.ofSeconds(60).toNanos();
     private final Map<String, Original> pending = new HashMap<>();
@@ -35,11 +35,11 @@ final class MetaPaimonPrivateCreation {
     }
 
     /** Only the operator-enrolled original INSERT id may spend this slot. Never exposed as a SQL session property. */
-    CompletionStage<QuerySubmissionResult> submitFirstInsert(QueryManager manager,QueryOwnerEndpoint endpoint,
+    CompletionStage<QuerySubmissionResult> submitEnrolledInsert(QueryManager manager,QueryOwnerEndpoint endpoint,
             QuerySession caller,SqlSessionState.Selection revision,ForegroundAuthenticationProof freshProof,
             String sql,UUID enrolledWriter) {
         if(enrolledWriter==null || enrolledWriter.version()!=4 || enrolledWriter.variant()!=2)throw new SecurityException("Missing operator writer identity");
-        return submit(manager,endpoint,caller,revision,freshProof,sql,enrolledWriter,Kind.FIRST_INSERT);
+        return submit(manager,endpoint,caller,revision,freshProof,sql,enrolledWriter,Kind.ENROLLED_INSERT);
     }
 
     CompletionStage<QuerySubmissionResult> submitFirstDataset(QueryManager manager,QueryOwnerEndpoint endpoint,
@@ -54,7 +54,7 @@ final class MetaPaimonPrivateCreation {
         var parsed=new AntlrSqlParser().parse(sql);
         boolean allowed = switch(kind) {
             case TABLE -> parsed instanceof CreateTableStatement c && PaimonCreateDeclaration.ordinaryCreate(c);
-            case FIRST_INSERT -> parsed instanceof org.pangrova.parser.api.ast.InsertStatement i && i.tableName().parts().size()==3 && !i.values().isEmpty();
+            case ENROLLED_INSERT -> parsed instanceof org.pangrova.parser.api.ast.InsertStatement i && i.tableName().parts().size()==3 && !i.values().isEmpty();
             case DATASET -> parsed instanceof org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
         };
         if (caller.tenantId() == null || caller.tenantId().isBlank() || !freshProof.identity().equals(caller.userIdentity())
@@ -119,7 +119,7 @@ final class MetaPaimonPrivateCreation {
 
     synchronized Optional<Original> writer(org.pangrova.query.api.session.SqlSessionAdmission admission) {
         var original=pending.get(admission.queryId());
-        if(original==null || original.kind!=Kind.FIRST_INSERT) return Optional.empty();
+        if(original==null || original.kind!=Kind.ENROLLED_INSERT) return Optional.empty();
         original.requireWriter(admission);
         return Optional.of(original);
     }
@@ -158,7 +158,7 @@ final class MetaPaimonPrivateCreation {
         void requireWriter(org.pangrova.query.api.session.SqlSessionAdmission admission,
                 org.pangrova.connector.api.metadata.table.QualifiedTableName name) {
             requireWriter(admission);
-            if (kind!=Kind.FIRST_INSERT || !(new AntlrSqlParser().parse(sql) instanceof org.pangrova.parser.api.ast.InsertStatement insert)
+            if (kind!=Kind.ENROLLED_INSERT || !(new AntlrSqlParser().parse(sql) instanceof org.pangrova.parser.api.ast.InsertStatement insert)
                     || !insert.tableName().parts().equals(java.util.List.of(name.catalog(), name.schema(), name.table()))) {
                 throw new SecurityException("Private writer names a different original table");
             }
