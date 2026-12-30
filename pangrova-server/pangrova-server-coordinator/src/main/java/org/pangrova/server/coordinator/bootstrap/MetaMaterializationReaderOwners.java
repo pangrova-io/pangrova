@@ -55,8 +55,7 @@ final class MetaMaterializationReaderOwners {
                 if (existing.lifetime() != lifetime) throw denied();
                 return existing;
             }
-            var result = authority.read(tenant, session.getUser());
-            if (!(result instanceof CoordinatorMetaCatalogAuthority.Access access)) throw denied();
+            var access = authority.read(tenant, session.getUser());
             access.requireLive();
             var accepted = state.journalEvent(QueryState.QUEUED, () -> { throw denied(); });
             var acceptance = state.journalAcceptanceSha256(accepted);

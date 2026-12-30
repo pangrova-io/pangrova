@@ -170,6 +170,15 @@ class LocalRuntimeArtifactsTest {
             assertThat(signed).isEqualTo(libDirectory.resolve(role).resolve("pangrova-server-" + role + "-0.1.0-SNAPSHOT.jar"));
             assertThat(Files.isSameFile(signed, libDirectory.resolve(signed.getFileName()))).isFalse();
         }
+        assertThatThrownBy(() -> artifacts.roleArtifact("../coordinator")).isInstanceOf(IllegalArgumentException.class);
+        var accepted = artifacts.roleArtifact("worker");
+        var duplicate = accepted.resolveSibling("pangrova-server-worker-added.jar");
+        Files.copy(accepted,duplicate);
+        assertThatThrownBy(() -> artifacts.roleArtifact("worker")).isInstanceOf(IllegalStateException.class);
+        Files.delete(duplicate);
+        Files.writeString(accepted,"changed after inventory verification",java.nio.file.StandardOpenOption.APPEND);
+        assertThatThrownBy(() -> artifacts.roleArtifact("worker")).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("frozen manifest");
     }
 
     @Test

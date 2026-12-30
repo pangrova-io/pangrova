@@ -349,9 +349,27 @@ public record PackagedRuntimeArtifacts(String coordinatorClasspath, String worke
 
     public static String classifier() { return Platform.current().classifier(); }
 
-    Path roleArtifact(String role) throws Exception {
-        var lib = manifestPath.getParent().resolve("lib").resolve(role);
-        return unique(jarInventory(lib), "pangrova-server-" + role + "-", ".jar");
+    /** Exact original installed role jar. Never sign a shared dependency, current test classes or an added jar. */
+    public Path roleArtifact(String role) throws Exception {
+        var classpath = switch (role) {
+            case "coordinator" -> coordinatorClasspath;
+            case "worker" -> workerClasspath;
+            default -> throw new IllegalArgumentException("Unknown frozen runtime role: " + role);
+        };
+        var directory = manifestPath.getParent().resolve("lib").resolve(role);
+        var jar = unique(jarInventory(directory), "pangrova-server-" + role + "-", ".jar");
+        var selected = Arrays.stream(classpath.split(java.util.regex.Pattern.quote(java.io.File.pathSeparator), -1))
+                .map(Path::of).filter(jar::equals).count();
+        var bytes = Files.readAllBytes(manifestPath);
+        var manifest = HexFormat.of().formatHex(digest(new java.io.ByteArrayInputStream(bytes)));
+        if (selected != 1 || !jar.toRealPath().equals(jar) || !manifestSha256.equals(manifest)) {
+            throw new IllegalStateException("Role artifact differs from the original frozen role classpath or manifest");
+        }
+        var row = hash(jar) + "  " + manifestPath.getParent().relativize(jar);
+        if (new String(bytes, java.nio.charset.StandardCharsets.UTF_8).lines().filter(row::equals).count() != 1) {
+            throw new IllegalStateException("Role jar differs from the frozen manifest: " + jar);
+        }
+        return jar;
     }
 
     public static String hash(Path file) throws Exception {

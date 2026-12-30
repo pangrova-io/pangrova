@@ -34,6 +34,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @E2ETest
 class IndependentLocalProcessesE2ETest extends ContainerTestBase {
     private static IndependentLocalProcesses processes;
+    private static IndependentStageStorage storage;
     private static java.nio.file.Path qualityGate;
     private static String orders;
     private static String customers;
@@ -41,8 +42,11 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
 
     @BeforeAll
     static void start() throws Exception {
+        storage = new IndependentStageStorage();
         processes = new IndependentLocalProcesses();
         try {
+            processes.configureStageStorage(storage);
+            processes.enableOrdinaryWriteReceipts();
             processes.enableSecondTenant();
             qualityGate = processes.enableCoordinatorQualification(QualityChildFixtureMain.class,
                     QualityChildFixtureMain.DIRECTORY_PROPERTY, "quality-child-gate", QualityChildHold.class,
@@ -52,9 +56,11 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
             orders = "spec_catalog.default.local_orders_" + suffix;
             customers = "spec_catalog.default.local_customers_" + suffix;
             regions = "spec_catalog.default.local_regions_" + suffix;
-            processes.createSourceCatalog();
+            ManagedDatasetCatalogFixture.declare(processes, storage, "spec_catalog", storage.sourceBucket(), "warehouse");
+            processes.enrollManagedDatasetSource(storage, "spec_catalog");
             seedTables();
             processes.startSecondWorker();
+            processes.enrollOrdinaryWorkers();
         } catch (Exception | Error failure) {
             failure.addSuppressed(new IllegalStateException(
                     "Local process diagnostics retained at " + processes.retainDiagnostics()));
@@ -64,7 +70,11 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
 
     @AfterAll
     static void stop() throws Exception {
-        if (processes != null) processes.close();
+        try {
+            if (processes != null) processes.close();
+        } finally {
+            if (storage != null) storage.close();
+        }
     }
 
     @Test
@@ -106,8 +116,8 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
             assertThat(result.totalRows()).isEqualTo(2);
             assertThat(result.failedRows()).isZero();
             ProcessQualityMeasurements.assertHidden(processes, write.queryId(), tableName, tableId, foreignId);
-            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
-                var table = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            try (var original = ProcessManagedIcebergOracle.open(processes, tableName)) {
+                var table = original.table();
                 var snapshot = table.currentSnapshot();
                 try (var rows = org.apache.iceberg.data.IcebergGenerics.read(table)
                         .useSnapshot(snapshot.snapshotId()).build()) {
@@ -160,8 +170,8 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
                 assertThat(currentTable).isNotEqualTo(previousTable);
                 assertThat(currentRule).isNotEqualTo(previousRule);
             }
-            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
-                var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            try (var original = ProcessManagedIcebergOracle.open(processes, table)) {
+                var source = original.table();
                 var snapshot = source.currentSnapshot();
                 List<Long> ids = new ArrayList<>();
                 try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
@@ -191,35 +201,33 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
         String table = "spec_catalog.default." + name;
         processes.command("CREATE TABLE " + table + " (id BIGINT)", ResultProtocol.GRPC_TLS);
         processes.command("INSERT INTO " + table + " VALUES (7),(-1)", ResultProtocol.GRPC_TLS);
-        try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl());
+        try (var counted = ProcessManagedIcebergOracle.open(processes, table);
                 var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-            var source = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
-            var before = source.currentSnapshot();
+            var before = counted.table().currentSnapshot();
             try (var rule = sql.executeQuery("CREATE DATA QUALITY RULE positive ON " + table
                     + " CHECK (id > 0) SEVERITY WARNING")) {
                 assertThat(rule.next()).isTrue();
             }
             String read = interleaveQualityRead(table);
-            source.refresh();
-            var after = source.currentSnapshot();
-            assertThat(after.snapshotId()).isNotEqualTo(before.snapshotId());
-            for (var version : List.of(before, after)) {
-                try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source)
-                        .useSnapshot(version.snapshotId()).build()) {
-                    var ids = new ArrayList<Long>();
-                    for (var row : rows) ids.add(row.get(0, Long.class));
-                    if (version.snapshotId() == before.snapshotId()) {
-                        assertThat(ids).containsExactlyInAnyOrder(7L, -1L);
-                    } else {
-                        assertThat(ids).containsExactlyInAnyOrder(7L, -1L, -2L);
+            // Reopen the second Meta cut; the earlier independent oracle retains only its
+            // own immutable exact-version receipts rather than refreshing a mutable catalog.
+            try (var published = ProcessManagedIcebergOracle.open(processes, table)) {
+                assertThat(published.snapshot()).isNotEqualTo(before.snapshotId());
+                for (var original : List.of(counted, published)) {
+                    var source = original.table();
+                    long version = original.snapshot();
+                    try (var rows = org.apache.iceberg.data.IcebergGenerics.read(source).useSnapshot(version).build()) {
+                        var ids = new ArrayList<Long>();
+                        for (var row : rows) ids.add(row.get(0, Long.class));
+                        if (version == before.snapshotId()) {
+                            assertThat(ids).containsExactlyInAnyOrder(7L, -1L);
+                        } else {
+                            assertThat(ids).containsExactlyInAnyOrder(7L, -1L, -2L);
+                        }
                     }
-                }
-                try (var input = source.io().newInputFile(version.manifestListLocation()).newStream()) {
                     org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class).info(
                             "event=quality_snapshot_verified queryId={} snapshot={} manifestSha256={} counted={}",
-                            read, version.snapshotId(),
-                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(input.readAllBytes()),
-                            version.snapshotId() == before.snapshotId());
+                            read, version, original.manifestSha256(), version == before.snapshotId());
                 }
             }
         } catch (Exception | Error failure) {
@@ -285,8 +293,8 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
             String snapshotDigest;
             long total = 0;
             long failed = 0;
-            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
-                var table = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name));
+            try (var original = ProcessManagedIcebergOracle.open(processes, tableName)) {
+                var table = original.table();
                 var snapshot = table.currentSnapshot();
                 snapshotId = snapshot.snapshotId();
                 try (var input = table.io().newInputFile(snapshot.manifestListLocation()).newStream()) {
@@ -329,16 +337,9 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
                 resumedQuery = verifyQualityClient(sql, tableName, ruleId, tableId, total, failed);
             }
             assertThat(resumedQuery).isNotEqualTo(firstQuery);
-            try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
-                var snapshot = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name))
-                        .currentSnapshot();
-                assertThat(snapshot.snapshotId()).isEqualTo(snapshotId);
-                try (var input = catalog.loadTable(org.apache.iceberg.catalog.TableIdentifier.of("default", name))
-                        .io().newInputFile(snapshot.manifestListLocation()).newStream()) {
-                    assertThat(java.util.HexFormat.of().formatHex(
-                            java.security.MessageDigest.getInstance("SHA-256").digest(input.readAllBytes())))
-                            .isEqualTo(snapshotDigest);
-                }
+            try (var original = ProcessManagedIcebergOracle.open(processes, tableName)) {
+                assertThat(original.snapshot()).isEqualTo(snapshotId);
+                assertThat(original.manifestSha256()).isEqualTo(snapshotDigest);
             }
             org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class).info(
                     "event=quality_client_verified queryId={} resumedQueryId={} ruleId={} tableId={} "
