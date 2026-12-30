@@ -232,7 +232,7 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 .map(MetaPaimonInsert.class::cast).orElseThrow();
         var mutation=writer.mutation().orElseThrow();
         if (mutation.owner()!=owner || mutation.admission()!=session.sqlSessionAdmission().orElseThrow()
-                || !"DELETE".equals(mutation.policy().actions().statementMode())
+                || !java.util.Set.of("DELETE","MERGE").contains(mutation.policy().actions().statementMode())
                 || !selected.name().equals(mutation.policy().target()) || selected.snapshot()!=mutation.pin().request().snapshot()
                 || !selected.identity().formatTableUuid().equals(mutation.pin().request().uuid().toString())
                 || !selected.identity().format().equals("PAIMON")) throw new SecurityException("Changed fixed-PK DELETE owner");

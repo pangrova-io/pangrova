@@ -248,7 +248,7 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
 
     synchronized void confirmDeletePlan(com.google.protobuf.ByteString plan,boolean bind) {
         var mutation=mutation().orElseThrow();
-        if (!"DELETE".equals(mutation.policy().actions().statementMode()) || plan.isEmpty() || plan.size()>65536) {
+        if (!java.util.Set.of("DELETE","MERGE").contains(mutation.policy().actions().statementMode()) || plan.isEmpty() || plan.size()>65536) {
             throw new SecurityException("Missing bounded original matched DELETE plan");
         }
         var sha=org.pangrova.common.crypto.Sha256Digests.sha256Hex(plan.toByteArray());
@@ -304,8 +304,9 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             var client = access.runtime().paimonCatalog().publication(lease.parent, journal.permit(),
                     deadline, access.workflow());
             if (selected.paimonMutationActions().isPresent()) {
-                if (entry.fragments().size()!=1 || !"DELETE".equals(entry.writeMode())) throw new SecurityException("Unqualified original Paimon mutation");
-                client=client.forOriginalDelete(entry.fragments().get(0));
+                var actions=selected.paimonMutationActions().orElseThrow();
+                if (entry.fragments().size()!=1 || !actions.statementMode().equals(entry.writeMode())) throw new SecurityException("Unqualified original Paimon mutation");
+                client=client.forOriginalMutation(actions,entry.fragments().get(0));
             }
             var publication = new MetaPaimonPublication(plan, lease.accepted, entry.fragments(), client,
                     table::requireCurrent,

@@ -17,10 +17,15 @@ import static org.pangrova.metastore.client.WorkerRegistryIntentCodec.sha256;
 final class PaimonDeleteWindow {
     static final ByteString PREFIX = ByteString.copyFromUtf8(PaimonMutationTaskContract.WINDOW);
 
+    private static final ByteString MERGE=ByteString.copyFromUtf8(PaimonMutationTaskContract.MERGE_WINDOW);
+
     private PaimonDeleteWindow() {}
 
-    static ByteString identity(PaimonCatalogClient.Schema row, String acceptance, TaskRequest task) {
-        PaimonMutationTaskContract.prefix(task);
+    private static ByteString prefix(ByteString id){return id.startsWith(MERGE)?MERGE:PREFIX;}
+
+    static ByteString identity(PaimonCatalogClient.Schema row, String acceptance, TaskRequest task,org.pangrova.protocol.catalog.PaimonMutationActions actions) {
+        PaimonMutationTaskContract.prefix(task,actions);
+        boolean merge=actions.modeTag()==2;
         var head = row.published().orElseThrow();
         String source = String.join(".", row.catalog(), row.schema(), row.table());
         int groups = task.getSplitsCount();
@@ -28,7 +33,8 @@ final class PaimonDeleteWindow {
                 && task.getSplitsList().stream().allMatch(s -> s.getSourceId().equals(source)
                 && s.getSourceSnapshot().equals(Long.toString(head.snapshot()))), "Unbound original Paimon DELETE input");
         var target = SourceCatalogIntentCodec.encode(out -> {
-            out.writeBytes("PANGROVA-META-PAIMON-CURRENT-DELETE-WINDOW-V1\0");
+            out.writeBytes(merge?"PANGROVA-META-PAIMON-ORDERED-MERGE-WINDOW-V1\0":"PANGROVA-META-PAIMON-CURRENT-DELETE-WINDOW-V1\0");
+            if(merge)out.writeByte(actions.mask());
             for (String value : java.util.List.of(row.tenant(), row.actor(), row.catalog(), row.incarnation(), row.schema(), row.table())) {
                 text(out, value);
             }
@@ -38,15 +44,18 @@ final class PaimonDeleteWindow {
             out.writeLong(head.applied()); out.writeLong(head.snapshot()); out.write(digestBytes(head.requestDigest()));
             out.write(digestBytes(acceptance));
         });
-        return PREFIX.concat(sha256(ByteString.copyFrom(target))).concat(source(source, Long.toString(head.snapshot())))
-                .concat(ByteString.copyFrom(digestBytes(row.schemaSha256()))).concat(ByteString.copyFrom(new byte[] {(byte) groups}));
+        return (merge?MERGE:PREFIX).concat(sha256(ByteString.copyFrom(target))).concat(source(source, Long.toString(head.snapshot()),merge))
+                .concat(ByteString.copyFrom(digestBytes(row.schemaSha256()))).concat(ByteString.copyFrom(merge?new byte[] {(byte)actions.mask(),(byte)groups}:new byte[] {(byte)groups}));
     }
 
     static boolean matches(ByteString id) {
-        if (!id.startsWith(PREFIX)) return false;
-        require(id.size() == PREFIX.size()+97 && groups(id)>0 && groups(id)<=16
-                && !id.substring(PREFIX.size(), PREFIX.size()+32).equals(ByteString.copyFrom(new byte[32]))
-                && !id.substring(PREFIX.size()+32,PREFIX.size()+64).equals(ByteString.copyFrom(new byte[32])),
+        var prefix=prefix(id);
+        if (!id.startsWith(prefix)) return false;
+        boolean merge=prefix.equals(MERGE);
+        require(id.size() == prefix.size()+(merge?98:97) && groups(id)>0 && groups(id)<=16
+                && (!merge || org.pangrova.protocol.catalog.PaimonMutationActions.decode(2, Byte.toUnsignedInt(id.byteAt(id.size()-2))).modeTag()==2)
+                && !id.substring(prefix.size(), prefix.size()+32).equals(ByteString.copyFrom(new byte[32]))
+                && !id.substring(prefix(id).size()+32,prefix(id).size()+64).equals(ByteString.copyFrom(new byte[32])),
                 "Malformed original Paimon DELETE window");
         return true;
     }
@@ -56,8 +65,8 @@ final class PaimonDeleteWindow {
         var original = coverage.getSourceSnapshots(0);
         require(matches(id) && coverage.getSourceSnapshotsCount()==1 && coverage.getExpectedWorkUnits()==groups(id)
                 && coverage.getCompletedWorkUnits()==groups(id) && original.getExpectedWorkUnits()==groups(id)
-                && original.getCompletedWorkUnits()==groups(id) && id.substring(PREFIX.size()+32,PREFIX.size()+64)
-                        .equals(source(original.getSourceId(),original.getSnapshotId())), "Foreign original DELETE coverage");
+                && original.getCompletedWorkUnits()==groups(id) && id.substring(prefix(id).size()+32,prefix(id).size()+64)
+                        .equals(source(original.getSourceId(),original.getSnapshotId(),id.startsWith(MERGE))), "Foreign original DELETE coverage");
     }
 
     static final int MAX_PROOF=6144;
@@ -68,8 +77,9 @@ final class PaimonDeleteWindow {
                 && (long)fragment.length+report.getSerializedSize()+4<=MAX_PROOF,"Original Paimon DELETE evidence exceeds bound");
         var fixed=org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(fragment);
         require(fixed.seal().equals(seal) && report.getAttempt().equals(seal.getAttempt())
-                && fixed.mode()==org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode.PRIMARY_KEY_DELETE
-                && matches(window) && window.substring(PREFIX.size()+64,PREFIX.size()+96).equals(ByteString.copyFrom(digestBytes(fixed.seedSha256())))
+                && fixed.mode()==(window.startsWith(MERGE)?org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode.PRIMARY_KEY_MERGE
+                        :org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode.PRIMARY_KEY_DELETE)
+                && matches(window) && window.substring(prefix(window).size()+64,prefix(window).size()+96).equals(ByteString.copyFrom(digestBytes(fixed.seedSha256())))
                 && report.getOutputManifestChecksum().getDigest().equals(sha256(ByteString.copyFrom(fragment))),
                 "Mismatched original Paimon DELETE SDK seal, seed, mode or Native report");
         return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
@@ -92,9 +102,9 @@ final class PaimonDeleteWindow {
         return new Original(first,fixed.seal());
     }
     private static int groups(ByteString id) { return Byte.toUnsignedInt(id.byteAt(id.size()-1)); }
-    private static ByteString source(String id, String snapshot) {
+    private static ByteString source(String id, String snapshot, boolean merge) {
         return sha256(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
-            out.writeBytes("PANGROVA-META-PAIMON-DELETE-COVERAGE-V1\0"); text(out,id); text(out,snapshot);
+            out.writeBytes(merge?"PANGROVA-META-PAIMON-MERGE-COVERAGE-V1\0":"PANGROVA-META-PAIMON-DELETE-COVERAGE-V1\0"); text(out,id); text(out,snapshot);
         })));
     }
     private static void text(DataOutputStream out, String value) throws IOException {

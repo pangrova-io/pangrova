@@ -630,13 +630,14 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         var scope = org.pangrova.coordinator.query.task.write.ManagedInsertAuthority
                 .authorizationSha256(selected.receipt());
         if (selected.paimonMutationActions().isPresent()) {
-            if (!"DELETE".equals(selected.paimonMutationActions().orElseThrow().statementMode())
+            var actions=selected.paimonMutationActions().orElseThrow();
+            if (!actions.statementMode().equals(task.getExecutionOptions().getWrite().getWriteMode())
                     || !(state.requireSelectedReadPlan() instanceof MetaPaimonReadEvidence input)) {
                 throw new SecurityException("Missing accepted fixed-PK DELETE source");
             }
             return new Selection(commitment,ReadTaskApproval.paimonDelete(row,task,
-                    Sha256Digests.sha256Hex(pending.writeOutputBinding()),scope,input.currentDelete(selected,task)),
-                    ReadTaskWindow.Source.paimonDelete(row,commitment,task));
+                    Sha256Digests.sha256Hex(pending.writeOutputBinding()),scope,input.currentDelete(selected,task),actions),
+                    ReadTaskWindow.Source.paimonDelete(row,commitment,task,actions));
         }
         return new Selection(commitment, ReadTaskApproval.paimonInsert(row, task,
                 Sha256Digests.sha256Hex(pending.writeOutputBinding()), scope), ReadTaskWindow.Source.paimonInsert());

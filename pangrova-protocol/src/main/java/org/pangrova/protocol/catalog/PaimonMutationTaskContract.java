@@ -13,6 +13,16 @@ import java.util.Set;
 /** Dedicated current fixed-PK write/read proof. Neither source-free PWR nor standalone PLR is a substitute. */
 public final class PaimonMutationTaskContract {
     public static final ByteString MARKER=ByteString.copyFrom(new byte[]{(byte)0xff,'P','M','W'});
+    public static final ByteString MERGE_MARKER=ByteString.copyFrom(new byte[]{(byte)0xff,'P','M','M'});
+    public static final String MERGE_WINDOW="paimon-ordered-merge/v1/";
+    public static boolean marked(ByteString approval) {
+        return approval.startsWith(MARKER) || approval.startsWith(MERGE_MARKER);
+    }
+    public static ByteString selectedPrefix(TaskRequest task,ByteString signed) {
+        if (!marked(signed) || signed.size()<PREFIX_BYTES) throw denied();
+        return prefix(task,PaimonMutationActions.decode(Byte.toUnsignedInt(signed.byteAt(PREFIX_BYTES-2)),
+                Byte.toUnsignedInt(signed.byteAt(PREFIX_BYTES-1))));
+    }
     public static final String WINDOW="paimon-current-mutation/v1/";
     static final int PREFIX_BYTES=4+4*32+2;
 
@@ -20,27 +30,29 @@ public final class PaimonMutationTaskContract {
 
     public static boolean candidate(TaskRequest task) {
         return task.getTaskKind()==TaskKind.TASK_KIND_WRITE && PaimonWriteTaskContract.isPaimonWrite(task)
-                && "DELETE".equals(task.getExecutionOptions().getWrite().getWriteMode());
+                && Set.of("DELETE","MERGE").contains(task.getExecutionOptions().getWrite().getWriteMode());
     }
 
     /** Mirror the complete canonical network task; a foreign input, extra operator or side-effect slot is never swallowed. */
-    public static ByteString prefix(TaskRequest task) {
-        if(!candidate(task) || task.getSplitsCount()<1 || task.getSplitsCount()>PaimonLogicalReadTaskContract.MAX_MEMBERS
+    public static ByteString prefix(TaskRequest task,PaimonMutationActions actions) {
+        if(!candidate(task) || !actions.statementMode().equals(task.getExecutionOptions().getWrite().getWriteMode()) || task.getSplitsCount()<1 || task.getSplitsCount()>PaimonLogicalReadTaskContract.MAX_MEMBERS
                 || task.getResourceGrant().getNativeMemoryBytes()<=0 || task.getResourceGrant().getObjectStoreWriteBytes()<=0
                 || task.getResourceGrant().getSpillBytes()<=0) throw denied();
         var expected=LiteralInsertTask.envelope(task,"paimon").toBuilder().addAllSplits(task.getSplitsList());
-        expected.getExecutionOptionsBuilder().getWriteBuilder().setWriteMode("DELETE");
+        expected.getExecutionOptionsBuilder().getWriteBuilder().setWriteMode(actions.statementMode());
         if(!expected.build().equals(task)) throw denied();
         var write=task.getExecutionOptions().getWrite();
         var output=write.getOutputBinding().getConnector();
         var first=task.getSplits(0);
         if(!first.getCatalog().equals(output.getCatalog()) || !first.getSourceId().equals(write.getTargetTable())
                 || PaimonLogicalReadTaskContract.checkNativeBuckets(task,task.getSplitsList())!=StorageType.S3) throw denied();
-        requireDeletePlan(task.getSubstraitPlan(),first.getSourceId());
-        return MARKER.concat(task.getSubstraitPlanChecksum().getDigest())
+        if (actions.modeTag()==1) requireDeletePlan(task.getSubstraitPlan(),first.getSourceId());
+        else PaimonOrderedMergePlan.require(task.getSubstraitPlan(),first.getSourceId(),
+                output.getOutputHandle().getWriteColumnNamesList());
+        return (actions.modeTag()==1?MARKER:MERGE_MARKER).concat(task.getSubstraitPlanChecksum().getDigest())
                 .concat(ProtocolChecksums.sha256(output.getOutputHandle().toByteString()).getDigest())
                 .concat(PaimonLogicalReadTaskContract.groupDigests(task.getSplitsList()))
-                .concat(ByteString.copyFrom(new byte[]{1,PaimonMutationActions.DELETE}));
+                .concat(ByteString.copyFrom(new byte[]{(byte)actions.modeTag(),(byte)actions.mask()}));
     }
 
     private static void requireDeletePlan(ByteString bytes,String source) {

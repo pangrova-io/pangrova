@@ -73,7 +73,7 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
         workers = elected.stream().map(byte[]::clone).toList();
         dataWorkers = workers.stream().filter(value -> !PaimonEmptyAppendReceipt.isEnvelope(value)
                 && !(org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.isEnvelope(value)
-                    && org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(value).emptyDelete())).toList();
+                    && org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(value).emptyMutation())).toList();
         for (byte[] item : workers) {
             if (PaimonEmptyAppendReceipt.isEnvelope(item)
                     && !PaimonEmptyAppendReceipt.decode(item).parentRevision().equals(plan.parentRevision())) {

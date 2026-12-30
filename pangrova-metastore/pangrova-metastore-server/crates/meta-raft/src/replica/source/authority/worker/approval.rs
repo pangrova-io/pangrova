@@ -98,11 +98,12 @@ impl SignedReadTaskApproval {
 
     const PAIMON_LOGICAL: &[u8] = b"\xffPLR";
     const PAIMON_READ: &[u8] = b"\xffPRD";
+    const PAIMON_MERGE: &[u8] = b"\xffPMM";
     const PAIMON_MUTATION: &[u8] = b"\xffPMW";
     const PAIMON: &[u8] = b"\xffPWR";
 
     pub fn is_paimon(&self) -> bool {
-        self.raw.starts_with(Self::PAIMON) || self.raw.starts_with(Self::PAIMON_MUTATION)
+        self.raw.starts_with(Self::PAIMON) || self.raw.starts_with(Self::PAIMON_MUTATION) || self.raw.starts_with(Self::PAIMON_MERGE)
     }
 
     pub fn is_insert(&self) -> bool {
@@ -250,9 +251,10 @@ impl SignedReadTaskApproval {
             paimon_read=Some(Box::new(selection));
             (None, None)
         } else if self.is_paimon() {
-            let mutation=input.starts_with(Self::PAIMON_MUTATION);
-            input = input.strip_prefix(if mutation {Self::PAIMON_MUTATION} else {Self::PAIMON})?;
-            paimon = Some(Box::new(if mutation { paimon_writer(&mut input,true)? } else { paimon_selection(&mut input)? }));
+            let merge=input.starts_with(Self::PAIMON_MERGE);
+            let mutation=merge || input.starts_with(Self::PAIMON_MUTATION);
+            input = input.strip_prefix(if merge {Self::PAIMON_MERGE} else if mutation {Self::PAIMON_MUTATION} else {Self::PAIMON})?;
+            paimon = Some(Box::new(if mutation { paimon_writer_mode(&mut input,if merge {2} else {1})? } else { paimon_selection(&mut input)? }));
             (None, None)
         } else if self.is_materialization_reader() {
             input = input.strip_prefix(Self::MATERIALIZATION_READER)?;
@@ -476,6 +478,8 @@ impl SignedReadTaskApproval {
             b"pangrova.paimon-read-roster.v2\0".to_vec()
         } else if paimon_read.is_some() {
             b"pangrova.paimon-read-task.v1\0".to_vec()
+        } else if paimon.as_ref().is_some_and(|t|t.merge_actions.is_some()) {
+            b"pangrova.paimon-ordered-merge.v1\0".to_vec()
         } else if paimon.as_ref().is_some_and(|t|t.mutation_read.is_some()) {
             b"pangrova.paimon-current-mutation.v1\0".to_vec()
         } else if paimon.as_ref().is_some_and(|t|t.cohort.is_some()) {
@@ -626,18 +630,27 @@ fn paimon_selection(
 }
 
 fn paimon_writer(input: &mut &[u8], mutation: bool) -> Option<meta_protocol::source::paimon::PaimonAppendTarget> {
+    paimon_writer_mode(input,if mutation{1}else{0})
+}
+fn paimon_writer_mode(input:&mut &[u8], mode:u8)->Option<meta_protocol::source::paimon::PaimonAppendTarget>{
+    let mutation=mode!=0;
+    let mut merge_actions=None;
     // The original Worker independently compares the signed plan, sink and complete bucket roster to its canonical task.
     digest(input)?;
     digest(input)?;
     let source_binding=if mutation {
         digest(input)?; // original ordered complete split digest
         let binding=digest(input)?;
-        // v1 deliberately supports only fixed-PK DELETE with exactly the DELETE action.
-        if input.split_off(..2)? != [1,4] { return None; }
+        let encoded=input.split_off(..2)?;
+        match (mode,encoded) {
+            (1,[1,4])=>{},
+            (2,[2,mask]) if meta_protocol::source::paimon::mutation::valid_merge(*mask)=>merge_actions=Some(*mask),
+            _=>return None,
+        }
         Some(binding)
     } else {None};
     let mut target = meta_protocol::source::paimon::PaimonAppendTarget {
-        mutation_read:None,
+        merge_actions,mutation_read:None,
         parent_snapshot: u64::from_be_bytes(input.split_off(..8)?.try_into().ok()?),
         authorization_revision: number(input)?,
         catalog: text(input)?,

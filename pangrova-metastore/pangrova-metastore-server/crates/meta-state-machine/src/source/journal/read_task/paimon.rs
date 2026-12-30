@@ -55,7 +55,7 @@ pub(super) fn matched_delete(
     let Some(acl)=crate::source::load_acl(selected,&approval.tenant,&approval.principal)? else {return Ok(false);};
     let refs=acl.refs();
     let Ok(privileges)=acl.view(&refs).scope_privileges(&approval.principal,&approval.tenant) else {return Ok(false);};
-    if ["SELECT","ALTER","DELETE"].iter().any(|p|privileges.require(&target.catalog,Some(&target.schema),None,p).is_err()) {return Ok(false);}
+    if meta_protocol::source::paimon::mutation::required_privileges(target.merge_actions).any(|p|privileges.require(&target.catalog,Some(&target.schema),None,p).is_err()) {return Ok(false);}
     let Some(row)=declaration::current_parent(selected,&approval.tenant,&approval.principal,&target.catalog,
         &target.incarnation,target.catalog_revision,&target.schema,&target.table,
         meta_protocol::managed::iceberg::PaimonSchemaPurpose::Describe)? else {return Ok(false);};

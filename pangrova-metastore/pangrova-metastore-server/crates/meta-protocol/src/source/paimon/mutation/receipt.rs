@@ -12,10 +12,10 @@ use std::collections::BTreeSet;
 pub(super) fn require(
     bytes: &[u8],
     attempt: &TaskAttemptId,
-    seed: Hash,
+    seed: Hash,merge:bool,
 ) -> Result<Hash, CodecError> {
     let mut r = bytes
-        .strip_prefix(b"PPD1")
+        .strip_prefix(if merge {b"PPM1"}else{b"PPD1"})
         .ok_or(CodecError::Inconsistent)?;
     let raw_seal = frame(&mut r)?;
     let seal = TaskAdmissionSealRequest::decode(raw_seal).map_err(|_| CodecError::NonCanonical)?;
@@ -117,7 +117,7 @@ pub(super) fn require(
             || logical <= 0
             || logical > physical
             || physical > input
-            || logical != input
+            || !merge && logical != input
         {
             return Err(CodecError::Inconsistent);
         }
@@ -172,8 +172,8 @@ fn hex(b: &[u8]) -> Result<Hash, CodecError> {
     Ok(out)
 }
 
-pub(super) fn empty(raw: &[u8]) -> bool {
-    let Some(mut bytes) = raw.strip_prefix(b"PPD1") else {
+pub(super) fn empty(raw: &[u8],merge:bool) -> bool {
+    let Some(mut bytes) = raw.strip_prefix(if merge {b"PPM1"}else{b"PPD1"}) else {
         return false;
     };
     for _ in 0..4 {

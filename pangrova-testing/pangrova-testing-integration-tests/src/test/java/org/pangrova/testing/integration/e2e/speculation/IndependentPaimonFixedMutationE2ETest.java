@@ -42,8 +42,20 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
             + "('file.format'='parquet','manifest.merge-min-count'='1000','bucket'='2')";
     private static final String DELETE = "DELETE FROM " + TABLE + " WHERE id >= 4 AND id < 12";
 
+    private static String merge(boolean unmatched) {
+        String values=unmatched
+                ? "SELECT CAST(90 AS BIGINT) AS id,CAST(90 AS BIGINT) AS moved,CAST(900 AS BIGINT) AS value_to_write"
+                    + " UNION ALL SELECT CAST(91 AS BIGINT),CAST(91 AS BIGINT),CAST(910 AS BIGINT)"
+                    + " UNION ALL SELECT CAST(92 AS BIGINT),CAST(92 AS BIGINT),CAST(920 AS BIGINT)"
+                : "SELECT CAST(0 AS BIGINT) AS id,CAST(30 AS BIGINT) AS moved,CAST(10 AS BIGINT) AS value_to_write"
+                    + " UNION ALL SELECT CAST(1 AS BIGINT),CAST(40 AS BIGINT),CAST(400 AS BIGINT)"
+                    + " UNION ALL SELECT CAST(2 AS BIGINT),CAST(2 AS BIGINT),CAST(222 AS BIGINT)";
+        return "MERGE INTO "+ TABLE +" t USING (" + values + ") AS s ON t.id=s.id "
+                + "WHEN MATCHED THEN UPDATE SET id=s.moved,payload=s.value_to_write";
+    }
+
     @Test
-    void twoFixedGenerationsThenMatchedAndUnmatchedDelete(@TempDir Path reports) throws Exception {
+    void reopensEveryFixedGenerationAfterMatchedUnmatchedDeleteAndOrderedKeyRelocation(@TempDir Path reports) throws Exception {
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
                 var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
@@ -79,14 +91,16 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
         var expected = new TreeMap<Long,Long>();
         var originals = new LinkedHashMap<PaimonRetainedPublication,Map<Long,Long>>();
         PaimonRetainedPublication parent = null;
-        for (int round = 0; round < 4; round++) {
-            boolean delete = round >= 2;
-            String sql = delete ? DELETE : inserts(round);
+        for (int round = 0; round < 6; round++) {
+            boolean delete = round == 2 || round == 3;
+            boolean merge = round >= 4, empty = round == 3 || round == 5;
+            String sql = merge ? merge(empty) : delete ? DELETE : inserts(round);
             var done = p.command(sql,ResultProtocol.GRPC_TLS);
             var task = originalTask(relays,done.queryId());
             var request = task.taskRequest();
             var approval = task.taskApproval();
             assertThat(approval.startsWith(PaimonMutationTaskContract.MARKER)).isEqualTo(delete);
+            assertThat(approval.startsWith(PaimonMutationTaskContract.MERGE_MARKER)).isEqualTo(merge);
             var authorized = PaimonWriteTaskContract.selected(request,approval);
             assertThat(authorized.uuid()).isEqualTo(initial.root().tableUuid());
             assertThat(authorized.parentSnapshot()).isEqualTo(parent == null ? 0 : parent.snapshot());
@@ -95,24 +109,25 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
             assertThat(authorized.cohortAllocation()).isNull();
             var fragment = elected(p,done.queryId(),request);
             var receipt = PaimonFixedWorkerWriteReceipt.decode(fragment.toByteArray());
-            assertThat(receipt.mode()).isEqualTo(delete ? PaimonFixedWriteMode.PRIMARY_KEY_DELETE : PaimonFixedWriteMode.PRIMARY_KEY_INSERT);
+            assertThat(receipt.mode()).isEqualTo(merge ? PaimonFixedWriteMode.PRIMARY_KEY_MERGE : delete ? PaimonFixedWriteMode.PRIMARY_KEY_DELETE : PaimonFixedWriteMode.PRIMARY_KEY_INSERT);
             assertThat(receipt.seedSha256()).isEqualTo(authorized.schemaSha256());
             assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().inputRows()).sum())
-                    .isEqualTo(round == 3 ? 0 : delete ? 8 : 32);
+                    .isEqualTo(empty ? 0 : merge ? 5 : delete ? 8 : 32);
             assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().logicalRows()).sum())
-                    .isEqualTo(round == 3 ? 0 : delete ? 8 : 16);
+                    .isEqualTo(empty ? 0 : merge ? 5 : delete ? 8 : 16);
             final int generation = round;
             assertThat(receipt.results()).allMatch(b -> generation == 0
                     ? b.primaryKeyEffect().priorMaxSequence() == -1 : b.primaryKeyEffect().priorMaxSequence() >= 0);
             var selected = host.select(KEY,OptionalLong.empty()).orElseThrow().publication();
-            if (round == 3) {
-                assertThat(receipt.emptyDelete()).isTrue();
+            if (empty) {
+                assertThat(receipt.emptyMutation()).isTrue();
+                assertThat(receipt.emptyDelete()).isEqualTo(delete);
                 assertThat(selected).isEqualTo(parent);
                 assertThat(p.originalWriteProgress(done.queryId()).phase()).isEqualTo(
                         org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.SOURCE_COMMITTED);
             } else {
                 assertThat(selected.root()).isEqualTo(initial.root());
-                assertThat(selected.snapshot()).isEqualTo(round + 1L);
+                assertThat(selected.snapshot()).isEqualTo(merge ? 4L : round + 1L);
                 assertThat(host.snapshot(selected).id()).isEqualTo(selected.snapshot());
                 var original = host.original(selected);
                 assertThat(original.request().original().parentSnapshot()).isEqualTo(authorized.parentSnapshot());
@@ -122,7 +137,11 @@ public class IndependentPaimonFixedMutationE2ETest extends ContainerTestBase {
                         assertThat(original.members()).contains(output.object().toMembershipReceipt(selected.root().scope()));
                     }
                 }
-                if (delete) expected.subMap(4L,true,12L,false).clear();
+                if (merge) {
+                    assertThat(expected.remove(0L)).isEqualTo(0L);
+                    assertThat(expected.remove(1L)).isEqualTo(10L);
+                    expected.put(2L,222L);expected.put(30L,10L);expected.put(40L,400L);
+                } else if (delete) expected.subMap(4L,true,12L,false).clear();
                 else for (long id = round * 8L; id < round * 8L + 16; id++) expected.put(id,10 * id + round);
                 originals.put(selected,Map.copyOf(expected));
                 parent = selected;

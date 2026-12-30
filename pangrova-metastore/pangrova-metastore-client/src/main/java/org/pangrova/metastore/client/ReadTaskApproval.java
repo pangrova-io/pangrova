@@ -519,8 +519,8 @@ public final class ReadTaskApproval {
     }
 
     public static ByteString paimonDelete(PaimonCatalogClient.Schema row,TaskRequest task,String output,String authorization,
-            java.util.List<java.util.List<Integer>> groups) {
-        var prefix=org.pangrova.protocol.catalog.PaimonMutationTaskContract.prefix(task);
+            java.util.List<java.util.List<Integer>> groups,org.pangrova.protocol.catalog.PaimonMutationActions actions) {
+        var prefix=org.pangrova.protocol.catalog.PaimonMutationTaskContract.prefix(task,actions);
         requirePaimonRow(row,task);
         var head=row.published().orElseThrow();
         var ordinals=new java.util.HashSet<Integer>();
@@ -748,6 +748,7 @@ public final class ReadTaskApproval {
         if (selection.startsWith(org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER)) return "pangrova.paimon-logical-read-task.v1";
         if (org.pangrova.protocol.catalog.PaimonReadTaskContract.isRoster(selection)) return "pangrova.paimon-read-roster.v2";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) return "pangrova.paimon-read-task.v1";
+        if (selection.startsWith(org.pangrova.protocol.catalog.PaimonMutationTaskContract.MERGE_MARKER)) return "pangrova.paimon-ordered-merge.v1";
         if (selection.startsWith(org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER)) return "pangrova.paimon-current-mutation.v1";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) return "pangrova.paimon-write-task.v2";
         if (selection.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {

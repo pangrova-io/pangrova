@@ -59,7 +59,9 @@ public final class PaimonWriteTaskContract {
             var root = selection.root();
             var catalog = task.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog();
             if (PaimonMutationTaskContract.candidate(task) && (!(admission.allocation() instanceof PaimonFixedIssuedOutputs fixed)
-                    || fixed.mode()!=org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode.PRIMARY_KEY_DELETE
+                    || fixed.mode()!=("DELETE".equals(task.getExecutionOptions().getWrite().getWriteMode())
+                        ? org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode.PRIMARY_KEY_DELETE
+                        : org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode.PRIMARY_KEY_MERGE)
                     || !fixed.requiresExclusiveWriter() || parentSnapshot<=0)) throw denied();
             if (cohortAllocation != null && (admission.allocation().requiresExclusiveWriter()
                     || !cohortAllocation.equals(ByteString.copyFrom(HexFormat.of().parseHex(admission.allocation().allocationSha256()))))) throw denied();
@@ -77,8 +79,8 @@ public final class PaimonWriteTaskContract {
 
     /** Decode only the signed selection. The Worker sends the complete, unmodified envelope to Meta. */
     public static Target selected(TaskRequest task, ByteString approval) {
-        boolean mutation=approval.startsWith(PaimonMutationTaskContract.MARKER);
-        var checked=mutation ? PaimonMutationTaskContract.prefix(task) : prefix(task);
+        boolean mutation=PaimonMutationTaskContract.marked(approval);
+        var checked=mutation ? PaimonMutationTaskContract.selectedPrefix(task,approval) : prefix(task);
         if (approval.size() > SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES || !approval.startsWith(checked)) {
             throw denied();
         }

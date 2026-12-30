@@ -106,9 +106,9 @@ fn only_original_delete_native_report_elected_fragment_and_exact_parent_make_a_z
     let fixed = fragment(&original);
     let binding = Binding {
         target: [4; 32],
-        source: source("lake.sales.orders", "3").unwrap(),
+        source: source("lake.sales.orders", "3",false).unwrap(),
         seed: [9; 32],
-        groups: 2,
+        groups: 2,merge_actions:None,
     };
     let mut id = WINDOW.to_vec();
     id.extend(binding.suffix());
@@ -159,4 +159,26 @@ fn only_original_delete_native_report_elected_fragment_and_exact_parent_make_a_z
     let (bad, object) = proof(original, &trailing);
     assert!(binding.report(&bad, &object).is_err());
     assert!(Binding::parse(&id[..id.len() - 1]).is_err());
+}
+
+#[test]
+fn ordered_merge_binds_only_its_issued_sql_actions_and_original_ppm1() {
+    let original=report();
+    let mut fixed=fragment(&original);
+    let delete=fixed.clone();
+    fixed[..4].copy_from_slice(b"PPM1");
+    let binding=Binding{target:[4;32],source:source("lake.sales.orders","3",true).unwrap(),
+        seed:[9;32],groups:2,merge_actions:Some(2)};
+    let mut id=binding.window().to_vec();id.extend(binding.suffix());
+    assert!(id.len()<=128);assert_eq!(Binding::parse(&id).unwrap(),Some(binding));
+    assert_eq!(required_privileges(Some(2)).collect::<Vec<_>>(),["SELECT","ALTER","UPDATE"]);
+    assert_eq!(required_privileges(Some(3)).collect::<Vec<_>>(),["SELECT","ALTER","INSERT","UPDATE"]);
+    let (raw,obj)=proof(original.clone(),&fixed);
+    let receipt=binding.report(&raw,&obj).unwrap();
+    let (raw,obj)=proof(original,&delete);
+    assert!(binding.report(&raw,&obj).is_err());
+    let mut confusion=id;let n=confusion.len();confusion[n-2]=7;assert!(Binding::parse(&confusion).is_err());
+    let mut zero=b"PMZ1".to_vec();zero.extend([2;16]);zero.extend(&fixed);
+    assert!(empty(&zero,[2;16],receipt));
+    zero[..4].copy_from_slice(b"PDZ1");assert!(!empty(&zero,[2;16],receipt));
 }

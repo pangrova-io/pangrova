@@ -14,10 +14,10 @@ use meta_protocol::{
 use meta_storage::{ScanStart, StateFamily};
 
 /// Select by execution and exact typed length/prefix rather than caller-provided window/fragment identity.
-fn roots(g: u64, execution: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {
+fn roots(g: u64, execution: &str,merge:bool) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let (mut lo, _) = execution_roots_range(g, execution).map_err(err)?;
-    let prefix = meta_protocol::source::paimon::mutation::WINDOW;
-    lo.extend(((prefix.len() + 97) as u16).to_be_bytes());
+    let prefix =if merge{meta_protocol::source::paimon::mutation::MERGE_WINDOW}else{meta_protocol::source::paimon::mutation::WINDOW};
+    lo.extend(((prefix.len() + 97+usize::from(merge)) as u16).to_be_bytes());
     lo.extend(prefix);
     let hi = meta_protocol::state::prefix_upper_bound(&lo).map_err(err)?;
     Ok((lo, hi))
@@ -63,8 +63,10 @@ pub(in crate::source) fn writer(
     let scope = &q.scope;
     let t = &scope.target;
     let g = selected.generation;
-    let (key, raw) = match page(selected, roots(g, id)?)? {
-        Page::Empty => {
+    let delete=page(selected,roots(g,id,false)?)?;
+    let merge=page(selected,roots(g,id,true)?)?;
+    let (key, raw) = match (delete,merge) {
+        (Page::Empty,Page::Empty) => {
             use crate::source::table::declaration::private_writer;
             return Ok(private_writer::parent(
                 selected,
@@ -82,8 +84,8 @@ pub(in crate::source) fn writer(
             )?
             .map(|row| (row, None)));
         }
-        Page::One(k, v) => (k, v),
-        Page::Invalid => return Ok(None),
+        (Page::One(k,v),Page::Empty)|(Page::Empty,Page::One(k,v))=>(k,v),
+        _=>return Ok(None),
     };
     let Some((_, redo, _)) = journal::write::original_redo(selected, q)? else {
         return Ok(None);
@@ -165,7 +167,7 @@ pub(in crate::source) fn writer(
     else {
         return Ok(None);
     };
-    if ["SELECT", "ALTER", "DELETE"].iter().any(|p| {
+    if meta_protocol::source::paimon::mutation::required_privileges(binding.merge_actions).any(|p| {
         grants
             .require(&t.catalog, Some(&t.schema), None, p)
             .is_err()

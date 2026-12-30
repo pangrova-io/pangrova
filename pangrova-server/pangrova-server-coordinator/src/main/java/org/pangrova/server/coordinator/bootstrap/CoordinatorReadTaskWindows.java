@@ -216,7 +216,7 @@ final class CoordinatorReadTaskWindows {
 
         private Pending(CoordinatorMetaRuntime runtime, TaskWindowRecovery windows, ReadTaskWindow window,
                 TaskAdmissionSealRequest seal, String tenant, TaskWindowCustody custody, Permit permit, PaimonGroup group) {
-            if (window.originalPaimonMutation()!=permit.approval().startsWith(org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER))
+            if (window.originalPaimonMutation()!=org.pangrova.protocol.catalog.PaimonMutationTaskContract.marked(permit.approval()))
                 throw new SecurityException("Foreign signed DELETE window");
             this.group=group;
             this.permit = permit;

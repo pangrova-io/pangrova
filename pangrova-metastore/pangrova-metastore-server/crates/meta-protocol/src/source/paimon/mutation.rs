@@ -9,6 +9,13 @@ use crate::{
 };
 
 pub const WINDOW: &[u8] = b"paimon-current-mutation/v1/";
+pub const MERGE_WINDOW: &[u8] = b"paimon-ordered-merge/v1/";
+pub fn valid_merge(mask:u8)->bool {matches!(mask,1|2|3|4|5)}
+pub fn required_privileges(mask:Option<u8>)->impl Iterator<Item=&'static str>{
+    let actions=mask.unwrap_or(4);
+    [("SELECT",true),("ALTER",true),("INSERT",actions&1!=0),("UPDATE",actions&2!=0),("DELETE",actions&4!=0)]
+        .into_iter().filter_map(|(name,needed)|needed.then_some(name))
+}
 pub const MAX_REPORT: usize = 6144;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,14 +24,18 @@ pub struct Binding {
     pub source: Hash,
     pub seed: Hash,
     pub groups: u8,
+    pub merge_actions:Option<u8>,
 }
 
 impl Binding {
     pub fn parse(id: &[u8]) -> Result<Option<Self>, CodecError> {
-        let Some(bytes) = id.strip_prefix(WINDOW) else {
-            return Ok(None);
-        };
-        if bytes.len() != 97 || !(1..=16).contains(&bytes[96]) {
+        let (bytes,merge_actions)=if let Some(b)=id.strip_prefix(WINDOW) {(b,None)}
+            else if let Some(b)=id.strip_prefix(MERGE_WINDOW) {
+                let mask=*b.get(96).ok_or(CodecError::Bounds)?;
+                if !valid_merge(mask){return Err(CodecError::Inconsistent);}
+                (b,Some(mask))
+            } else {return Ok(None);};
+        if bytes.len()!=97+usize::from(merge_actions.is_some()) || !(1..=16).contains(bytes.last().ok_or(CodecError::Bounds)?) {
             return Err(CodecError::Bounds);
         }
         let target: Hash = bytes[..32].try_into().map_err(|_| CodecError::Bounds)?;
@@ -37,7 +48,8 @@ impl Binding {
             target,
             source,
             seed,
-            groups: bytes[96],
+            groups: *bytes.last().ok_or(CodecError::Bounds)?,
+            merge_actions,
         }))
     }
 
@@ -46,9 +58,12 @@ impl Binding {
         out.extend(self.target);
         out.extend(self.source);
         out.extend(self.seed);
+        if let Some(mask)=self.merge_actions{out.push(mask);}
         out.push(self.groups);
         out
     }
+
+    pub fn window(&self)->&'static [u8]{if self.merge_actions.is_some(){MERGE_WINDOW}else{WINDOW}}
 
     pub fn signed(
         writer: &PaimonAppendTarget,
@@ -57,6 +72,7 @@ impl Binding {
         principal: &str,
         acceptance: Hash,
     ) -> Result<Self, CodecError> {
+        if writer.merge_actions.is_some_and(|m|!valid_merge(m)){return Err(CodecError::Inconsistent);}
         let groups = reader
             .logical_groups
             .as_ref()
@@ -81,11 +97,11 @@ impl Binding {
             reader.head_revision,
             reader.snapshot,
             reader.request_sha256,
-            acceptance,
+            acceptance,writer.merge_actions,
         )?;
         let source = source(
             &format!("{}.{}.{}", writer.catalog, writer.schema, writer.table),
-            &reader.snapshot.to_string(),
+            &reader.snapshot.to_string(),writer.merge_actions.is_some(),
         )?;
         if !(1..=16).contains(&groups) {
             return Err(CodecError::Bounds);
@@ -95,6 +111,7 @@ impl Binding {
             source,
             seed: writer.schema_sha256,
             groups: groups as u8,
+            merge_actions:writer.merge_actions,
         })
     }
 
@@ -131,12 +148,12 @@ impl Binding {
                     head.applied,
                     head.snapshot,
                     head.request_sha256,
-                    acceptance,
+                    acceptance,self.merge_actions,
                 )?
             && self.source
                 == source(
                     &format!("{}.{}.{}", t.catalog, t.schema, t.table),
-                    &head.snapshot.to_string(),
+                    &head.snapshot.to_string(),self.merge_actions.is_some(),
                 )?)
     }
 
@@ -172,12 +189,12 @@ impl Binding {
             || attempt.partition_id != 0
             || coverage.expected_work_units != u64::from(self.groups)
             || s.expected_work_units != u64::from(self.groups)
-            || self.source != source(&s.source_id, &s.snapshot_id)?
+            || self.source != source(&s.source_id, &s.snapshot_id,self.merge_actions.is_some())?
             || sha != <Hash>::from(Sha256::digest(receipt))
         {
             return Err(CodecError::Inconsistent);
         }
-        let request = receipt::require(receipt, &attempt, self.seed)?;
+        let request = receipt::require(receipt, &attempt, self.seed,self.merge_actions.is_some())?;
         Ok((report, request, sha))
     }
 
@@ -201,8 +218,8 @@ impl Binding {
     }
 }
 
-fn source(name: &str, snapshot: &str) -> Result<Hash, CodecError> {
-    let mut out = b"PANGROVA-META-PAIMON-DELETE-COVERAGE-V1\0".to_vec();
+fn source(name: &str, snapshot: &str, merge:bool) -> Result<Hash, CodecError> {
+    let mut out = if merge {b"PANGROVA-META-PAIMON-MERGE-COVERAGE-V1\0".to_vec()}else{b"PANGROVA-META-PAIMON-DELETE-COVERAGE-V1\0".to_vec()};
     framed(&mut out, name.as_bytes())?;
     framed(&mut out, snapshot.as_bytes())?;
     Ok(Sha256::digest(out).into())
@@ -221,7 +238,7 @@ fn target(
     head: u64,
     snapshot: u64,
     request: Hash,
-    acceptance: Hash,
+    acceptance: Hash,merge_actions:Option<u8>,
 ) -> Result<Hash, CodecError> {
     if acl == 0
         || catalog == 0
@@ -235,7 +252,10 @@ fn target(
     for hash in [&declaration, &seed, &request, &acceptance] {
         require_hash(hash)?;
     }
-    let mut out = b"PANGROVA-META-PAIMON-CURRENT-DELETE-WINDOW-V1\0".to_vec();
+    let mut out=if let Some(mask)=merge_actions {
+        if !valid_merge(mask){return Err(CodecError::Inconsistent);}
+        let mut domain=b"PANGROVA-META-PAIMON-ORDERED-MERGE-WINDOW-V1\0".to_vec();domain.push(mask);domain
+    }else{b"PANGROVA-META-PAIMON-CURRENT-DELETE-WINDOW-V1\0".to_vec()};
     for name in names {
         crate::command::text(name)?;
         framed(&mut out, name.as_bytes())?;
@@ -278,11 +298,12 @@ fn frame16<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], CodecError> {
 /// No new native snapshot: the full exact zero-output PPD1 previously elected by the stored
 /// original worker must appear unchanged, under its original positive parent.
 pub fn empty(bytes: &[u8], parent: [u8; 16], digest: Hash) -> bool {
+    let merge=bytes.starts_with(b"PMZ1");
     let Some(raw) = bytes
-        .strip_prefix(b"PDZ1")
+        .strip_prefix(if merge {b"PMZ1"} else {b"PDZ1"})
         .and_then(|b| b.strip_prefix(parent.as_slice()))
     else {
         return false;
     };
-    <Hash>::from(Sha256::digest(raw)) == digest && receipt::empty(raw)
+    <Hash>::from(Sha256::digest(raw)) == digest && receipt::empty(raw,merge)
 }

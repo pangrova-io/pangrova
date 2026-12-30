@@ -34,7 +34,7 @@ public final class SubmitTaskRequest {
             ByteString.copyFrom(new byte[] {(byte) 0xff, 'P', 'R', 'D'});
     public static boolean isPaimonWrite(ByteString approval) {
         return approval.startsWith(PAIMON_WRITE_PREFIX)
-                || approval.startsWith(org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER);
+                || org.pangrova.protocol.catalog.PaimonMutationTaskContract.marked(approval);
     }
 
     public static boolean isPaimonRead(ByteString approval) {
@@ -154,7 +154,8 @@ public final class SubmitTaskRequest {
                         ? org.pangrova.protocol.catalog.PaimonLogicalReadTaskContract.MARKER : PAIMON_READ_PREFIX);
         approval = exclusive(approval, envelope.getPaimonWriteApproval(), envelope.getPaimonWriteApproval().startsWith(
                 org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER)
-                ? org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER : PAIMON_WRITE_PREFIX);
+                ? org.pangrova.protocol.catalog.PaimonMutationTaskContract.MARKER : envelope.getPaimonWriteApproval().startsWith(org.pangrova.protocol.catalog.PaimonMutationTaskContract.MERGE_MARKER)
+                    ? org.pangrova.protocol.catalog.PaimonMutationTaskContract.MERGE_MARKER : PAIMON_WRITE_PREFIX);
         approval = exclusive(approval, envelope.getOrdinaryLanceScalarApproval(), ORDINARY_LANCE_SCALAR_PREFIX);
         if(envelope.hasTask() && org.pangrova.protocol.catalog.OrdinaryLanceScalarTaskContract.candidate(envelope.getTask())
                 && !approval.startsWith(ORDINARY_LANCE_SCALAR_PREFIX))throw new IllegalArgumentException("Original scalar SQL approval is required");

@@ -879,20 +879,24 @@ final class QuerySchedulingEngine {
     private Optional<org.pangrova.planner.analysis.FragmentedPlan> fixedPaimonDelete(QuerySession session,PlannedQuery plan, org.pangrova.planner.analysis.SqlCompiler compiler) {
         if (writeCommitTracker==null || plan.dmlWriteTarget().isEmpty()) return Optional.empty();
         var entry=writeCommitTracker.peekWriteState(session.queryId());
-        if (entry==null || !"DELETE".equals(entry.allocationIntent().sqlWriteMode())
+        if (entry==null || !java.util.Set.of("DELETE","MERGE").contains(entry.allocationIntent().sqlWriteMode())
                 || !entry.outputHandle().requiresOriginalSdkPublication()) return Optional.empty();
         var approval=writeCommitTracker.managedApproval(session.queryId(),entry);
         if (!(approval instanceof org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.OriginalSdk sdk)
                 || sdk.paimonMutationActions().isEmpty()) return Optional.empty();
-        if (!"DELETE".equals(sdk.paimonMutationActions().orElseThrow().statementMode())
+        var actions=sdk.paimonMutationActions().orElseThrow();
+        if (!entry.allocationIntent().sqlWriteMode().equals(actions.statementMode())
                 || !sdk.receipt().equals(entry.authorizationReceipt()) || session.internalMaterializationExecution()
                 || session.stageImportWrite().isPresent()
                 || writeCommitTracker.requireAdmission(session.queryId(),entry)!=session.sqlSessionAdmission().orElseThrow()) {
             throw new SecurityException("Fixed-PK writer lost its original SQL admission");
         }
         var original=sdk.requireCurrent();
-        var graph=plan.fragmentCurrentPaimonDelete(original.receipt().declaration().table(),original.tableUuid(),original.snapshotId());
-        sdk.bindPaimonDeletePlan(com.google.protobuf.ByteString.copyFrom(plan.observeWriteInput(compiler).serialized().planBytes()));
+        var bytes=com.google.protobuf.ByteString.copyFrom(plan.observeWriteInput(compiler).serialized().planBytes());
+        var graph=actions.modeTag()==2
+                ? plan.fragmentCurrentPaimonMerge(original.receipt().declaration().table(),original.tableUuid(),original.snapshotId(),actions,bytes)
+                : plan.fragmentCurrentPaimonDelete(original.receipt().declaration().table(),original.tableUuid(),original.snapshotId());
+        sdk.bindPaimonDeletePlan(bytes);
         return Optional.of(graph);
     }
 

@@ -126,7 +126,7 @@ public final class StageSplitFetcher {
                 sourcePlan.requireCurrent();
                 return new FetchedSplits(interval.splits(),sourcePlan,false,Optional.of(interval));
             }
-            if (sources.size()==1 && "DELETE".equals(writeMode) && materialization.isEmpty() && filter==null
+            if (sources.size()==1 && ("DELETE".equals(writeMode) || "MERGE".equals(writeMode)) && materialization.isEmpty() && filter==null
                     && overrides.isEmpty() && session.sourceSnapshots().isEmpty() && fileGranularity==FileGranularity.WHOLE_OBJECT
                     && "PAIMON".equals(sources.get(0).relationAuthority().selected().orElseThrow().identity().format())) {
                 var admitted=splitSource.preparePaimonDelete(sources.get(0),session);

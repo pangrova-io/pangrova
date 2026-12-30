@@ -14,6 +14,7 @@ public record PaimonMutationActions(PaimonFixedWriteMode mode, int mask) {
         if (mode == null || (mode != PaimonFixedWriteMode.PRIMARY_KEY_DELETE
                 && mode != PaimonFixedWriteMode.PRIMARY_KEY_MERGE)
                 || mask <= 0 || (mask & ~(INSERT | UPDATE | DELETE)) != 0
+                || (mode == PaimonFixedWriteMode.PRIMARY_KEY_MERGE && (mask & (UPDATE | DELETE)) == (UPDATE | DELETE))
                 || (mode == PaimonFixedWriteMode.PRIMARY_KEY_DELETE && mask != DELETE)) {
             throw new IllegalArgumentException("Invalid original fixed-PK statement actions");
         }

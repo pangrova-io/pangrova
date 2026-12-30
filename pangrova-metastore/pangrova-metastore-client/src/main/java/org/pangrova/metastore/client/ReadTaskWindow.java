@@ -54,8 +54,8 @@ public final class ReadTaskWindow {
         public static final Source EMBEDDING = new Source(null, "embedding-output/v1");
         public static final Source DATASET_BLOB_FLIGHT = new Source(null, "dataset-blob-flight/v1");
         public static final Source TABLE_FREE = new Source(null, "table-free-output/v1");
-        public static Source paimonDelete(PaimonCatalogClient.Schema row, String acceptance, TaskRequest task) {
-            return new Source(task.getSplitsList(), PaimonDeleteWindow.identity(row, acceptance, task), ByteString.EMPTY);
+        public static Source paimonDelete(PaimonCatalogClient.Schema row, String acceptance, TaskRequest task,org.pangrova.protocol.catalog.PaimonMutationActions actions) {
+            return new Source(task.getSplitsList(), PaimonDeleteWindow.identity(row, acceptance, task,actions), ByteString.EMPTY);
         }
         boolean originalPaimonMutation() { return PaimonDeleteWindow.matches(window); }
         private static final Source PAIMON_INSERT = new Source(null, "paimon-insert-output/v1");

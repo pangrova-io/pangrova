@@ -63,10 +63,10 @@ public final class PaimonPublicationClient {
         this.workflow = workflow;
     }
 
-    public PaimonPublicationClient forOriginalDelete(byte[] fragment) {
+    public PaimonPublicationClient forOriginalMutation(org.pangrova.protocol.catalog.PaimonMutationActions actions,byte[] fragment) {
         if (mutationFragment!=null || parent.parentSnapshot()<=0) throw new IllegalStateException("Missing original positive Paimon parent");
         var fixed=org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(fragment);
-        if (fixed.mode()!=org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode.PRIMARY_KEY_DELETE
+        if (fixed.mode()!=actions.mode()
                 || !fixed.seedSha256().equals(parent.schemaSha256())) throw new SecurityException("Foreign original Paimon DELETE output");
         return new PaimonPublicationClient(channel,route,parent,permit,deadline,workflow,
                 WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(fragment)));
@@ -129,10 +129,11 @@ public final class PaimonPublicationClient {
         else {
             if (originals.size()!=1) throw new SecurityException("DELETE does not admit a writer cohort");
             byte[] fixed=originals.get(0);
-            if(!org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(fixed).emptyDelete()
+            var receipt=org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(fixed);
+            if(!receipt.emptyMutation()
                     || !mutationFragment.equals(WorkerRegistryIntentCodec.sha256(ByteString.copyFrom(fixed))))
                 throw new SecurityException("Expected the exact elected zero-output DELETE");
-            bytes=encode(out->{out.writeBytes("PDZ1");out.writeLong(parent.getMostSignificantBits());
+            bytes=encode(out->{out.writeBytes(receipt.mode()==org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode.PRIMARY_KEY_MERGE?"PMZ1":"PDZ1");out.writeLong(parent.getMostSignificantBits());
                 out.writeLong(parent.getLeastSignificantBits());out.write(fixed);});
         }
         retain(bytes);

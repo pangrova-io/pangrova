@@ -111,7 +111,7 @@ impl Issued {
             Self::RealtimeEvent(r) => (r, b"realtime-event/v1/"),
             Self::PaimonWriters(r, ..) => (r, b"paimon-insert-cohort/v2"),
             Self::Paimon(r) => (r, b"paimon-insert-output/v1"),
-            Self::PaimonMutation(r,_) => (r,meta_protocol::source::paimon::mutation::WINDOW),
+            Self::PaimonMutation(r,b) => (r,b.as_ref().map_or(meta_protocol::source::paimon::mutation::WINDOW,|v|v.window())),
             Self::Materialization(r) => (r, b"materialization-output/v1"),
             Self::MaterializationDependency(r, ..) => (r, meta_protocol::source::materialization::DEPENDENCY_WINDOW_PREFIX),
             Self::MaterializationInterval(r,..)=>(r,meta_protocol::source::materialization::INTERVAL_WINDOW_PREFIX),
