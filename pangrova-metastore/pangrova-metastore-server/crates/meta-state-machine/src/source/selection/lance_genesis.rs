@@ -60,18 +60,28 @@ impl Selected<'_, '_> {
         head: &published::SourceHead,
         journal: &published::OriginalWriteJournal,
     ) -> io::Result<Option<meta_protocol::index::Hash>> {
+        let Some(declaration)=self.original_lance_genesis(head)? else{return Ok(None);};
+        Ok(self.has_sql_blob_election(head,journal)?.then_some(declaration))
+    }
+
+    pub(in crate::source) fn positive_sql_blob(&mut self, head:&published::SourceHead,
+            now:meta_protocol::command::InstantValue)->io::Result<bool>{
+        Ok(head.version>0 && super::super::apply::lance_declaration::positive_blob::select(self,head,now)?.is_some())
+    }
+
+    /// A positive successor never borrows the old eager task's vote or an ordinary SDK head.
+    pub(in crate::source) fn has_sql_blob_election(&mut self, head:&published::SourceHead,
+            journal:&published::OriginalWriteJournal)->io::Result<bool>{
         use meta_protocol::source::task::{elect_original_cohort, OriginalTaskSource};
-        let Some(declaration) = self.original_lance_genesis(head)? else {
-            return Ok(None);
-        };
         let g = self.generation;
         let exec = &journal.execution_id;
         let Some(SourceCell::TaskPlan(plan)) =
             self.source(published::original_task_plan_key(g, exec).map_err(err)?)?
         else {
-            return Ok(None);
+            return Ok(false);
         };
-        if !matches!(&plan.source,OriginalTaskSource::LanceGenesis(source) if source==&head.source)
+        if !(matches!(&plan.source,OriginalTaskSource::LanceGenesis(source) if source==&head.source && head.version==0)
+                || matches!(&plan.source,OriginalTaskSource::Lance(source) if source==&head.source && head.version>0))
             || journal.source != head.source
             || plan.execution != *exec
             || plan.principal != journal.principal
@@ -79,11 +89,11 @@ impl Selected<'_, '_> {
             || plan.owner_incarnation != journal.owner_incarnation
             || plan.fence != journal.fence
             || plan.authorization_receipt_sha256 != journal.authorization_receipt_sha256
-            || plan.base_version != 0
-            || plan.base_head_revision != 1
+            || plan.base_version != head.version
+            || plan.base_head_revision != head.head_revision
             || plan.base_schema_sha256 != head.schema_sha256
         {
-            return Ok(None);
+            return Ok(false);
         }
         let mut roster = Vec::with_capacity(plan.partitions.len());
         for &(stage, part) in &plan.partitions {
@@ -91,28 +101,28 @@ impl Selected<'_, '_> {
                 published::original_task_partition_key(g, exec, stage, part).map_err(err)?,
             )?
             else {
-                return Ok(None);
+                return Ok(false);
             };
             let Some(SourceCell::Task(task)) =
                 self.source(published::original_task_key(g, exec, &slot.task_id).map_err(err)?)?
             else {
-                return Ok(None);
+                return Ok(false);
             };
             if slot.require_task(&task).is_err() || task.terminal.is_none() {
-                return Ok(None);
+                return Ok(false);
             }
             roster.push(task);
         }
         let Ok(cohort) = elect_original_cohort(&plan, &roster) else {
-            return Ok(None);
+            return Ok(false);
         };
         if self.exhausted
             || cohort.commitment().map_err(err)? != journal.elected_cohort_sha256
             || cohort.fragments_sha256().map_err(err)? != journal.elected_fragments_sha256
             || cohort.rows().map_err(err)? != journal.elected_rows
         {
-            return Ok(None);
+            return Ok(false);
         }
-        Ok(Some(declaration))
+        Ok(true)
     }
 }

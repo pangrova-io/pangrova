@@ -177,7 +177,7 @@ pub(in crate::source) fn read(
     {
         return Ok(None);
     }
-    let Some(grant) = grant::current(selected, &input)? else {
+    let Some(grant) = grant::current(selected, &input, now)? else {
         return Ok(None);
     };
     if c.binding != b

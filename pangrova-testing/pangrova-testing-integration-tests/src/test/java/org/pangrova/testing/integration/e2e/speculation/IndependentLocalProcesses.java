@@ -2597,6 +2597,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return security.meta().materializationPhysical(coordinatorId(),name,expected);
     }
 
+    org.pangrova.metastore.client.MaterializationAuthorityClient.Retained materializationRetained(
+            String name,java.util.UUID expected)throws IOException{
+        return security.meta().materializationRetained(coordinatorId(),name,expected);
+    }
+
     byte[] readMaterializationObject(String uri,org.pangrova.common.file.ExactObjectRevision original,
             String digest)throws IOException{
         return security.meta().readMaterializationObject(uri,original,digest);

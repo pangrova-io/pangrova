@@ -83,6 +83,7 @@ message ReadWorkerExecutionAuthorityRequest {
   bytes paimon_read_approval = 26;
   // Separate signed approval for the exact original pinned materialization reader.
   bytes materialization_reader_approval = 27;
+  bytes protected_lance_read_approval = 28;
 }
 
 // Canonical reference to the selected metadata object. Only a Worker admitted
@@ -130,6 +131,11 @@ message WorkerExecutionAuthorityObservation {
   bytes materialization_reader_generation = 32;
   // Only the original selected Blob Worker receives its exact source-frame policy commitment.
   optional bytes original_source_frame_policy_sha256 = 33;
+  // Exact original empty source proof, only for an admitted no-input materialization task.
+  bytes materialization_empty_declaration = 34;
+  bytes materialization_native_input = 35; // Actual selected MAT Native membership, never a synthetic roster.
+  bytes protected_lance_read_approval_sha256 = 36;
+  bytes protected_lance_input = 37; // Exact original protected SQL policy and admitted native input.
 }
 
 message ReadWorkerExecutionAuthorityResponse {

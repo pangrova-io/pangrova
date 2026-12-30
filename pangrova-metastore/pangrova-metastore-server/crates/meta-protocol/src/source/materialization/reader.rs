@@ -177,6 +177,12 @@ impl ReaderGeneration {
         Ok(value)
     }
 
+    pub fn wire_bytes(&self)->Result<Vec<u8>,CodecError>{
+        let mut bytes=Vec::new();
+        self.append(&mut bytes)?;
+        Ok(bytes)
+    }
+
     fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         for value in [self.incarnation, self.generation, self.table_uuid] {
             if value == [0; 16] {

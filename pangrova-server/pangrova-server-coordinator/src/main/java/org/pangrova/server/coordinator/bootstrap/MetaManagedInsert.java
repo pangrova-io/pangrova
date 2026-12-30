@@ -578,7 +578,10 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
 
         default IcebergIssuedWrite allocation(TaskRequest request) {
             // The tracker owns the original request. Its detached approval was signed and sent after registration.
-            if (this instanceof RefreshSelected) MaterializationTaskContract.prefix(request);
+            if (this instanceof RefreshSelected) {
+                if(request.getSplitsCount()>1)MaterializationTaskContract.nativePrefix(request);
+                else MaterializationTaskContract.prefix(request);
+            }
             else IcebergWriteTaskContract.prefix(request);
             var seal = org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request);
             var target = lease().target;

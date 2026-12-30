@@ -199,6 +199,40 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
     private Selection select(QueryStateMachine state, SubmitTaskRequest request, TaskAdmissionSealRequest seal,
             WorkerInfo worker, ByteString embedding) {
         var task = request.taskRequest();
+        if (!managedInsert(task) && !task.getSplitsList().isEmpty() && task.getSplits(0).hasIcebergExactTableRoot()
+                && !org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task) && embedding.isEmpty()
+                && org.pangrova.protocol.catalog.IcebergProjectedTask.candidate(task)
+                && state.requireSelectedReadPlan() instanceof MetaProjectedStage.Evidence e) {
+            if(!embedding.isEmpty()||org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)
+                    || !CanonicalTaskAdmissionSeals.create(task).equals(seal)
+                    || !Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray()).equals(e.planSha256()))
+                throw new SecurityException("Projected read lost its original physical task");
+            var stage=e.stage();var event=MetaReadAdmission.require(state,tasks,request);
+            var originals=stage.splits().stream().map(org.pangrova.coordinator.query.execution.split.QuerySplit::data)
+                    .collect(java.util.stream.Collectors.toSet());
+            if(!event.sql().equals(stage.sql())||originals.size()!=task.getSplitsCount()
+                    ||!originals.equals(java.util.Set.copyOf(task.getSplitsList())))throw new SecurityException("Changed original projected input roster");
+            var physical=org.pangrova.protocol.catalog.IcebergProjectedTask.inspect(task);
+            if(physical.spatial()!=stage.query().spatial()||physical.index().isPresent()!=stage.index().isPresent()
+                    || physical.index().isPresent() && (!physical.index().orElseThrow().id().equals(stage.index().orElseThrow().id())
+                    ||physical.index().orElseThrow().generation()!=stage.index().orElseThrow().generation()))
+                throw new SecurityException("Changed original projected index");
+            var commitment=state.journalAcceptanceSha256(event);
+            return new Selection(commitment,ReadTaskApproval.projected(stage.target(),stage.input(),task,event.sql(),
+                    stage.index().flatMap(org.pangrova.metastore.client.IndexAuthorityClient.Row::activeRevision).orElse(0L)),
+                    ReadTaskWindow.Source.projected(task));
+        }
+        if (org.pangrova.protocol.catalog.NativeAnnTaskEvidence.candidate(task)) {
+            if (managedInsert(task) || !embedding.isEmpty() || org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)
+                    || !(state.requireSelectedReadPlan() instanceof MetaNativeAnnStage.Evidence evidence)
+                    || !CanonicalTaskAdmissionSeals.create(task).equals(seal)) {
+                throw new SecurityException("Native ANN requires the original independently issued read");
+            }
+            var event=MetaReadAdmission.require(state,tasks,request);
+            var commitment=state.journalAcceptanceSha256(event);
+            return new Selection(commitment,MetaNativeAnnApproval.select(evidence,task,event,commitment),
+                    ReadTaskWindow.Source.nativeAnn(task.getSplits(0)));
+        }
         if (org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(task)) {
             if (managedInsert(task) || !embedding.isEmpty()
                     || org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
@@ -334,7 +368,8 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         if (paimonInsert(task)) {
             return paimon(state, task, event);
         }
-        if (task.getSplitsCount() > 0) return materialization(state, task, event);
+        if (org.pangrova.protocol.catalog.MaterializationTaskContract.isPrivateOutput(task)
+                || task.getSplitsCount()>0) return materialization(state,task,event);
         var selected = MetaManagedInsert.requireOriginal(writes, event.queryId());
         var grant = task.getResourceGrant();
         if (grant.getSpillBytes() <= 0 || grant.getObjectStoreWriteBytes() <= 0
@@ -371,8 +406,53 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         if (!(writes.managedApproval(event.queryId(), write) instanceof MetaManagedInsert.RefreshSelected approval)) {
             throw new SecurityException("Missing original refresh approval");
         }
+        var grant=task.getResourceGrant();
+        if (grant.getSpillBytes()<=0 || grant.getObjectStoreWriteBytes()<=0
+                || !approval.receipt().equals(write.authorizationReceipt()) || approval.snapshotId()!=-1
+                || !refresh.prepared().tableUuid().toString().equals(approval.tableUuid())
+                || !approval.maintenanceStatementAuthority().equals(scheduled.map(value->
+                        (org.pangrova.query.api.session.StatementAuthorityBinding)value))) {
+            throw new SecurityException("Changed materialization output");
+        }
+        if (task.getSplitsCount()==0) {
+            if (scheduled.isPresent()) throw new SecurityException("Empty foreground proof cannot substitute a scheduled lease");
+            var evidence=MetaEmptyMaterializationEvidence.require(state);
+            var selected=evidence.selection();
+            selected.recheckOriginal(state.connectorAuthority());
+            var input=selected.original();
+            if (!Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray()).equals(evidence.planSha256())
+                    || grant.getObjectStoreReadBytes()<=Math.addExact(refresh.metadata().revision().sizeBytes(),
+                            input.metadata().sizeBytes())) {
+                throw new SecurityException("Changed original empty materialization task");
+            }
+            var commitment=state.journalAcceptanceSha256(event);
+            var binding=CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session.orElseThrow());
+            requireInsertAcceptance(event,state.journalGrant(),binding,selected.target(),
+                    session.orElseThrow().scopedRequestFingerprint(),commitment);
+            var output=Sha256Digests.sha256Hex(write.writeOutputBinding());
+            var authorization=org.pangrova.coordinator.query.task.write.ManagedInsertAuthority
+                    .authorizationSha256(approval.receipt());
+            return new Selection(commitment,ReadTaskApproval.emptyMaterialization(selected.target(),input,task,
+                    intent,output,authorization),ReadTaskWindow.Source.emptyMaterialization());
+        }
+        if(state.requireSelectedReadPlan() instanceof MetaNativeMaterializationInputEvidence evidence){
+            if(!task.getSplitsList().equals(evidence.splits())
+                    ||!Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray()).equals(evidence.planSha256())
+                    ||!evidence.session().equals(session.map(value->value.state().selection()))
+                    ||grant.getObjectStoreReadBytes()<=Math.addExact(refresh.metadata().revision().sizeBytes(),
+                            evidence.input().metadata().sizeBytes()))throw new SecurityException("Native private task did not retain its complete original roster");
+            var commitment=state.journalAcceptanceSha256(event);
+            var binding=scheduled.map(MetaScheduledMaterializationRun::binding)
+                    .orElseGet(()->CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session.orElseThrow()));
+            var scoped=scheduled.map(MetaScheduledMaterializationRun::scopedRequestFingerprint)
+                    .orElseGet(()->session.orElseThrow().scopedRequestFingerprint());
+            requireInsertAcceptance(event,state.journalGrant(),binding,evidence.target(),scoped,commitment);
+            String output=Sha256Digests.sha256Hex(write.writeOutputBinding());
+            String authorization=org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.authorizationSha256(approval.receipt());
+            return new Selection(commitment,ReadTaskApproval.materialization(evidence.target(),evidence.input(),task,
+                    intent,output,authorization),ReadTaskWindow.Source.nativeMaterialization(task));
+        }
         var evidence = MetaIcebergReadEvidence.require(state);
-        var grant = task.getResourceGrant();
         if (grant.getSpillBytes() <= 0 || grant.getObjectStoreWriteBytes() <= 0
                 || grant.getObjectStoreReadBytes() <= Math.addExact(refresh.metadata().revision().sizeBytes(),
                         evidence.input().metadata().sizeBytes())

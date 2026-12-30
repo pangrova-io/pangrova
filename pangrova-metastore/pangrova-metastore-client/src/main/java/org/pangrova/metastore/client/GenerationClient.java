@@ -339,7 +339,7 @@ public final class GenerationClient {
     }
 
     public enum Change {
-        DEFER(1), RETURN_UNISSUED(2), CANCEL(3);
+        DEFER(1), RETURN_UNISSUED(2), CANCEL(3), FAIL_UNISSUED(4);
 
         private final int code;
         Change(int code) { this.code = code; }
@@ -349,7 +349,7 @@ public final class GenerationClient {
     public void change(Work work, DdlOwner owner, Change action, int position, long fence, long epoch,
             String reason, Instant after, Instant deadline, MetaCallDeadline workflow) {
         if (!SourceAuthorityChecks.digestMatches(owner.coordinatorCertificate(), certificate)
-                || reason == null || reason.isBlank() || work.publication().isPresent() || work.cancelled().isPresent()) {
+                || reason == null || reason.isBlank() || work.publication().isPresent() || work.cancelled().isPresent() || work.failed().isPresent()) {
             throw invalid("Invalid Generation control transition");
         }
         var id = UUID.randomUUID();
@@ -364,7 +364,7 @@ public final class GenerationClient {
             out.writeLong(id.getLeastSignificantBits());
             out.write(hash(new byte[0], reason.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
             out.writeByte(action.code);
-            if (action == Change.RETURN_UNISSUED) {
+            if (action == Change.RETURN_UNISSUED || action == Change.FAIL_UNISSUED) {
                 if (position < 0 || position >= work.initial().size() || fence <= 0 || epoch <= 0) {
                     throw invalid("Invalid unissued page grant");
                 }
@@ -372,7 +372,7 @@ public final class GenerationClient {
                 out.writeLong(fence);
                 out.writeLong(epoch);
             }
-            if (action != Change.CANCEL) {
+            if (action == Change.RETURN_UNISSUED || action == Change.DEFER) {
                 out.writeLong(after.getEpochSecond());
                 out.writeInt(after.getNano());
             }
@@ -397,14 +397,35 @@ public final class GenerationClient {
         }
     }
 
+    /** A fenced coordinator-side pre-send failure. This is not a Worker terminal receipt. */
+    public record FailedPage(int rank,long fence,ByteString reason,Instant at,int reported) {
+        public FailedPage {
+            SourceAuthorityChecks.requireNonzeroDigest(reason.toByteArray(),"Page failure reason");
+            if(rank<0 || fence<=0 || reported<0 || at==null) throw invalid("Invalid failed generation page");
+        }
+    }
+
     public record Work(Submission original, Optional<Integer> nextPage, Optional<Publication> publication,
             Optional<Grant> grant, Optional<Instant> cancelled, Optional<GeneratedSourceHold> generatedHold,
-            Optional<ReportedProgress> reported) {
+            Optional<ReportedProgress> reported, Optional<FailedPage> failed) {
+        public Work(Submission original,Optional<Integer> nextPage,Optional<Publication> publication,
+                Optional<Grant> grant,Optional<Instant> cancelled,Optional<GeneratedSourceHold> generatedHold,
+                Optional<ReportedProgress> reported) {
+            this(original,nextPage,publication,grant,cancelled,generatedHold,reported,Optional.empty());
+        }
         public Work(Submission original, Optional<Integer> nextPage, Optional<Publication> publication,
                 Optional<Grant> grant, Optional<Instant> cancelled, Optional<GeneratedSourceHold> generatedHold) {
             this(original, nextPage, publication, grant, cancelled, generatedHold, Optional.empty());
         }
         public Work {
+            failed.ifPresent(f->{
+                if (publication.isPresent() || cancelled.isPresent() || nextPage.isPresent() || reported.isPresent()
+                        || !original.executionKind().equals("EXPORT") || !original.artifactType().equals("TABULAR_EXPORT")
+                        || !original.artifact().startsWith("training-dataset/") || original.pages().size()!=firstStage(original).size()
+                        || f.rank()>=firstStage(original).size() || f.reported()>=firstStage(original).size()) {
+                    throw invalid("Failed page does not match the original Dataset export");
+                }
+            });
             reported.ifPresent(r -> {
                 if (publication.isPresent() || cancelled.isPresent() || grant.isEmpty()
                         || !original.executionKind().equals("EXPORT") || !original.artifactType().equals("TABULAR_EXPORT")
@@ -642,12 +663,18 @@ public final class GenerationClient {
             reported = Optional.of(new ReportedProgress(progress.getCompletedPages(), progress.getExpectedPages(),
                     progress.getRevision(), MetaWireCodec.decodeInstant(progress.getLastCompletedAt())));
         }
+        Optional<FailedPage> failed=Optional.empty();
+        if (page.hasFailedPage()) {
+            var f=page.getFailedPage();
+            if(job.isEmpty() || !f.hasFailedAt()) throw invalid("Unbound Dataset export failure");
+            failed=Optional.of(new FailedPage(f.getRank(),f.getLeaseFence(),f.getReasonSha256(),MetaWireCodec.decodeInstant(f.getFailedAt()),f.getReportedCount()));
+        }
         return Optional.of(new Work(original, page.hasNextPage() ? Optional.of(page.getNextPage()) : Optional.empty(),
                 published, page.hasGrant() ? Optional.of(new Grant(page.getGrant().getAuthoritySha256(),
                         java.util.Set.copyOf(page.getGrant().getCurrentDirectRolesList()))) : Optional.empty(),
                 page.hasCancelledAt() ? Optional.of(MetaWireCodec.decodeInstant(page.getCancelledAt())) : Optional.empty(),
                 page.hasGeneratedSourceHold() ? Optional.of(GeneratedSourceHold.decode(page.getGeneratedSourceHold(), original,
-                        page.getApplied().getIndex())) : Optional.empty(), reported));
+                        page.getApplied().getIndex())) : Optional.empty(), reported, failed));
     }
 
     private GenerationObservation read(ReadGenerationRequest.Builder builder, Instant deadline,
@@ -661,6 +688,8 @@ public final class GenerationClient {
         }
         var page = response.getObservation();
         if ((page.hasGeneratedSourceHold() || page.hasCancelledAt() || page.hasGrant()) && (!(request.hasIdentity() || request.hasAppendTarget()) || !page.hasOriginal())
+                || page.hasFailedPage() && (!request.hasIdentity() || !page.hasOriginal() || page.hasPublication()
+                        || page.hasCancelledAt() || page.hasReportedProgress() || page.hasNextPage())
                 || page.hasReportedProgress() && (!request.hasIdentity() || !page.hasOriginal() || !page.hasGrant()
                         || page.hasPublication() || page.hasCancelledAt())
                 || page.hasMultipart() && !request.hasMultipart()

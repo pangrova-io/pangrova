@@ -92,7 +92,7 @@ fn progress(
 }
 
 /// Reported progress is an observation of an accepted cohort, not published output.
-fn reported_progress(
+pub(in crate::source) fn reported_progress(
     selected: &mut Selected<'_, '_>, binding: &Binding,
     input: &meta_protocol::source::generation::Submission, claimed: u16,
 ) -> io::Result<Option<(u32, u32, u64, meta_protocol::command::InstantValue)>> {
@@ -334,7 +334,9 @@ pub fn read_generation(
                 }
                 let state = control(&mut selected, tenant, job, digest)?;
                 if let Some(decision) = state.as_ref().filter(|s| s.after.is_none()) {
-                    result.cancelled = Some(decision.at);
+                    if let Some(f)=&decision.failure {
+                        if exact {result.failed=Some((f.clone(),decision.reason,decision.at));}
+                    } else {result.cancelled = Some(decision.at);}
                 }
                 if state.is_none_or(|v| v.after.is_some_and(|available| available <= now)) {
                     result.next_page = (claimed < total).then_some(u32::from(claimed));
@@ -343,7 +345,7 @@ pub fn read_generation(
                     result.next_page = None;
                 }
                 if let Some(grant) =
-                    super::apply::generation::grant::current(&mut selected, &input)?
+                    super::apply::generation::grant::current(&mut selected, &input, now)?
                         .filter(|_| dispatchable)
                 {
                     result.grant = Some((grant.digest().map_err(err)?, grant.roles));
@@ -363,7 +365,7 @@ pub fn read_generation(
                         return Err(err("foreign generation publication"));
                     }
                     result.publication = Some((revision, proof));
-                } else if exact && result.grant.is_some() && result.cancelled.is_none()
+                } else if exact && result.grant.is_some() && result.cancelled.is_none() && result.failed.is_none()
                     && input.execution_kind == "EXPORT" && input.artifact_type == "TABULAR_EXPORT"
                     && input.initial_pages().len() == input.pages.len() {
                     let binding = Binding { tenant: tenant.clone(), job: job.clone(), digest, total: bytes.len() as u32 };

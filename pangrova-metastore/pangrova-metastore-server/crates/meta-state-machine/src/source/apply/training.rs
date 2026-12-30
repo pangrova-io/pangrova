@@ -30,7 +30,7 @@ impl LogicalRow for Reservation {
     }
 }
 
-fn lookup(selected: &mut Selected<'_, '_>, key: &Key) -> io::Result<Option<(u64, Row)>> {
+pub(super) fn lookup(selected: &mut Selected<'_, '_>, key: &Key) -> io::Result<Option<(u64, Row)>> {
     let encoded = key.key(selected.generation).map_err(err)?;
     match selected.table_cell::<SourceCell>(encoded)? {
         None => Ok(None),
@@ -111,14 +111,15 @@ pub fn read_training_dataset(
         (Selection::PhysicalSnapshot(_), Some((_, record))) => physical_read(&mut selected, record, now)?,
         _ => false,
     };
-    let cancelled_receipt_count = match (key, &row) {
-        (Selection::Exact(_), Some((_, record))) => {
-            match retention::disposition(&mut selected, record)? {
-                retention::Export::Cancelled(count) => Some(count),
-                _ => None,
-            }
-        }
-        _ => None,
+    let disposition = match (key,&row) {
+        (Selection::Exact(_),Some((_,record)))=>retention::disposition(&mut selected,record)?,
+        _=>retention::Export::Waiting,
+    };
+    let (cancelled_receipt_count,failed_receipt_count,published_export_drained)=match disposition{
+        retention::Export::Waiting=>(None,None,false),
+        retention::Export::Published=>(None,None,true),
+        retention::Export::Cancelled(n)=>(Some(n),None,false),
+        retention::Export::Failed(n)=>(None,Some(n),false),
     };
     let mut retired = false;
     if let (Selection::Read(id), Some((_, record))) = (key, &row) {
@@ -147,13 +148,13 @@ pub fn read_training_dataset(
             authorization_revision: authorization,
             lineage_available,
             physical_read_authorized,
-            cancelled_receipt_count,
+            cancelled_receipt_count,failed_receipt_count,published_export_drained,
         })))
 }
 
 // An identity or an immutable bundle is not a grant. Use precisely the selected
 // snapshot owner and retained-source predicates evaluated by a publication CAS.
-fn physical_read(
+pub(super) fn physical_read(
     selected: &mut Selected<'_, '_>,
     row: &Row,
     now: InstantValue,
@@ -595,7 +596,7 @@ fn advance(previous: Option<&(u64, Row)>, cmd: &Command) -> Option<bool> {
     }
     let mut entered = None;
     for (a, b) in old.holds.iter().zip(&row.holds) {
-        if a.source != b.source || a.identity != b.identity || a.paimon != b.paimon || a.iceberg != b.iceberg {
+        if a.source != b.source || a.identity != b.identity || a.paimon != b.paimon || a.iceberg != b.iceberg || a.lance != b.lance {
             return None;
         }
         if reserve {
@@ -637,11 +638,24 @@ impl Transition<'_> {
         let entered_now = advance(old.as_ref(), intent).ok_or_else(conflict)?;
         let revision = self.applied.index;
         if let Some((_, before)) = &old {
-            let releasing = intent.next.control.stage == 6
+            if before.control.export_release_claimed && !intent.next.control.export_release_claimed {
+                return Err(conflict());
+            }
+            let claiming = !before.control.export_release_claimed && intent.next.control.export_release_claimed;
+            if claiming && (before.control.stage!=5 || intent.next.control.stage!=5 || before.control.job.is_empty()) {
+                return Err(conflict());
+            }
+            let releasing = claiming || intent.next.control.stage == 6
                 || before.control.reservations != intent.next.control.reservations;
-            if releasing
-                && !before.control.job.is_empty()
-                && retention::disposition(selected, before)? == retention::Export::Waiting
+            let blocked=if releasing && !before.control.job.is_empty() {
+                match retention::disposition(selected,before)? {
+                    retention::Export::Waiting=>true,
+                    // No terminal Native report exists for the failed rank. Its absent objects cannot be counted.
+                    retention::Export::Failed(_)=>intent.next.control.stage==6,
+                    _=>false,
+                }
+            } else {false};
+            if blocked
             {
                 return Err(if selected.exhausted {
                     PlanError::Rejected(SourceAuthorityRejection::Capacity)

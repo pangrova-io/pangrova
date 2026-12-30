@@ -45,6 +45,30 @@ fn original_members(request: &wire::ReadLanceDeclarationRequest) -> Result<Optio
     Ok(Some((request.original_version, hash)))
 }
 
+fn dataset_original(request: &wire::ReadLanceDeclarationRequest)
+    -> Result<Option<meta_protocol::source::lance::DatasetOriginal>, Status>
+{
+    let Some(v) = &request.dataset_original else { return Ok(None); };
+    let read = |bytes: &[u8]| -> Result<[u8;32],Status> {
+        let v: [u8;32] = bytes.try_into().map_err(|_| invalid("invalid original Lance digest"))?;
+        if v == [0;32] { return Err(invalid("missing original Lance digest")); }
+        Ok(v)
+    };
+    if selection_id(request)? == [0;16] || request.original_version != 0 || !request.original_fingerprint.is_empty()
+        || [&v.dataset_catalog, &v.dataset_schema, &v.dataset_name, &v.owner].iter()
+            .any(|n| n.is_empty() || n.len() > 512 || n.as_str() == "*")
+        || [v.dataset_version, v.source_version].iter().any(|n| *n == 0 || *n > i64::MAX as u64)
+    { return Err(invalid("invalid original Lance Dataset selector")); }
+    Ok(Some(meta_protocol::source::lance::DatasetOriginal {
+        key: meta_protocol::source::training::Key { tenant: request.tenant.clone(),
+            catalog: v.dataset_catalog.clone(), schema: v.dataset_schema.clone(),
+            dataset: v.dataset_name.clone(), version: v.dataset_version },
+        owner: v.owner.clone(), hold: read(&v.hold_sha256)?, version: v.source_version,
+        membership: read(&v.membership_sha256)?, manifest: read(&v.manifest_sha256)?,
+        include_members: v.include_members,
+    }))
+}
+
 fn original(value: &wire::ReadLanceMaintenanceSourceRequest) -> Result<Maintenance, Status> {
     fn hash(bytes: &[u8]) -> Result<[u8; 32], Status> {
         let value = bytes.try_into().map_err(|_| invalid("maintenance digest"))?;
@@ -99,8 +123,68 @@ fn selection(
     {
         return Err(invalid("invalid Lance selection"));
     }
+    let append=if let Some(a)=&request.original_append {
+        use meta_protocol::source::lance::{AppendOriginal,AppendExact};
+        use wire::lance_blob_append_original::Exact;
+        let hash=|v:&[u8]| ->Result<[u8;32],Status>{let b=v.try_into().map_err(|_|invalid("append digest"))?; if b==[0;32]{return Err(invalid("empty append digest"));}Ok(b)};
+        if maintenance.is_some() || schema_only || selection_id(request)?==[0;16] || request.dataset_original.is_some() || request.protected_selection.is_some()
+            || request.original_version!=0 || !request.original_fingerprint.is_empty() || meta_protocol::state::execution_owner_scope(&a.execution_id).is_err()
+            || !(1..=i64::MAX as u64).contains(&a.source_version) {return Err(invalid("append selector needs exact original physical SQL allocation"));}
+        let exact=match &a.exact {
+            Some(Exact::ExpectedPackReceiptSha256(v))=>AppendExact::Ancestor(hash(v)?),
+            Some(Exact::Member(m))=>{
+                if !(m.role==3 && m.relative_path.starts_with("data/") || m.role==4 && m.relative_path.starts_with("_blobs/"))
+                    || m.created_version!=a.source_version || m.relative_path.len()>1024
+                    || m.relative_path.split('/').any(|v|v.is_empty()||v=="."||v=="..")
+                    || !m.relative_path.bytes().all(|c|c.is_ascii_alphanumeric()||b"/._-".contains(&c))
+                    || !(2..=2+34*256).contains(&m.sparse_proof.len())
+                    || m.sparse_proof.len()!=2+34*usize::from(u16::from_be_bytes([m.sparse_proof[0],m.sparse_proof[1]]))
+                    {return Err(invalid("invalid append member proof shape"));}
+                AppendExact::Member{path:m.relative_path.clone(),role:m.role as u8,version:m.created_version,creator:hash(&m.created_fingerprint)?,proof:m.sparse_proof.clone()}
+            }
+            _=>return Err(invalid("missing append original")),
+        };
+        Some(Box::new(AppendOriginal{execution:a.execution_id.clone(),fingerprint:hash(&a.current_write_fingerprint)?,allocation:hash(&a.allocation_sha256)?,
+            version:a.source_version,parent:hash(&a.source_fingerprint)?,exact}))
+    }else{None};
+    let reader=if let Some(a)=&request.original_blob_reader {
+        use meta_protocol::source::lance::{reader::Selection,AppendExact};
+        use wire::lance_blob_reader_selection::Exact;
+        let h=|v:&[u8]|->Result<[u8;32],Status>{let a:[u8;32]=v.try_into().map_err(|_|invalid("invalid reader digest"))?;
+            if a==[0;32]{return Err(invalid("empty reader digest"));}Ok(a)};
+        if append.is_some() || maintenance.is_some() || schema_only || selection_id(request)?==[0;16]
+            || request.dataset_original.is_some() || request.protected_selection.is_some() || request.original_version!=0
+            || !request.original_fingerprint.is_empty() || !(1..=i64::MAX as u64).contains(&a.retained_version)
+            || a.field_id>i32::MAX as u32 || meta_protocol::state::execution_owner_scope(&a.execution_id).is_err(){
+            return Err(invalid("invalid exclusive SQL reader selection"));
+        }
+        let exact=match &a.exact{
+            Some(Exact::RetainedRoot(true))=>None,
+            Some(Exact::Ancestor(p)) if p.source_version>0 && p.source_version<a.retained_version=>
+                Some((p.source_version,AppendExact::Ancestor(h(&p.expected_pack_receipt_sha256)?))),
+            Some(Exact::Member(m)) if m.created_version>0 && m.created_version<=a.retained_version
+                && (m.role==3 && m.relative_path.starts_with("data/") || m.role==4 && m.relative_path.starts_with("_blobs/"))
+                && m.relative_path.len()<=1024 && !m.relative_path.split('/').any(|v|v.is_empty()||v=="."||v=="..")
+                && m.relative_path.bytes().all(|c|c.is_ascii_alphanumeric()||b"_./-".contains(&c)) && m.sparse_proof.len()<=16*1024=>
+                    Some((m.created_version,AppendExact::Member{creator:h(&m.created_fingerprint)?,version:m.created_version,
+                        path:m.relative_path.clone(),role:m.role as u8,proof:m.sparse_proof.clone()})),
+            _=>return Err(invalid("unknown original reader selection")),
+        };
+        Some(Box::new(Selection{execution:a.execution_id.clone(),acceptance:h(&a.original_acceptance_sha256)?,
+            pin:h(&a.pin_sha256)?,version:a.retained_version,field:a.field_id,exact}))
+    }else{None};
     let query = Query {
+        reader,append,
         original: original_members(request)?,
+        dataset: dataset_original(request)?,
+        protected: request.protected_selection.as_ref().map(|v| {
+            let hash: [u8;32]=v.original_acceptance_sha256.as_slice().try_into().map_err(|_|invalid("invalid protected query acceptance"))?;
+            if meta_protocol::state::execution_owner_scope(&v.query_id).is_err() || hash==[0;32]
+                || v.source_version>i64::MAX as u64 || schema_only || maintenance.is_some()
+                || request.dataset_original.is_some() || request.original_version!=0 || !request.original_fingerprint.is_empty()
+            {return Err(invalid("protected SQL requires one exact original selection"));}
+            Ok((v.query_id.clone(),hash,v.source_version))
+        }).transpose()?,
         maintenance: maintenance.map(original).transpose()?,
         coordinator: request.coordinator_id.clone(),
         incarnation: request.incarnation.clone(),
@@ -118,7 +202,7 @@ fn selection(
         physical_id: request.physical_id.clone(),
         dataset_uri: request.dataset_uri.clone(),
     };
-    if query.maintenance.is_some() && (query.by_name() || query.original.is_some()) {
+    if query.maintenance.is_some() && (query.by_name() || query.original.is_some() || query.dataset.is_some()) {
         return Err(invalid("maintenance requires an exact retained Lance identity"));
     }
     Ok((target, absolute, query))
@@ -177,10 +261,11 @@ pub(super) async fn accepted(
 
     let selected = request.selection.as_ref().ok_or_else(|| invalid("missing Lance selection"))?;
     let (target, absolute, query) = selection(selected, None, false)?;
-    if !query.by_name() || request.version == 0 || request.version > i64::MAX as u64 {
+    if query.append.is_some() || !query.by_name() || (request.version == 0) != matches!(request.original, Some(Original::AcceptedCurrent(true))) || request.version > i64::MAX as u64 {
         return Err(invalid("invalid Lance Blob acceptance selection"));
     }
     let original = match request.original.as_ref() {
+        Some(Original::AcceptedCurrent(true)) => BlobOriginal::AcceptedCurrent,
         Some(Original::AcceptedVersion(true)) => BlobOriginal::AcceptedVersion,
         Some(Original::ExecutionId(id)) if !id.trim().is_empty() && id.len() <= 256 && id != "*" => {
             BlobOriginal::Execution(id.clone())
@@ -204,8 +289,17 @@ pub(super) async fn accepted(
                 sha256: proof.pack.content_sha256.to_vec() }),
             pack_index_sha256: proof.index.to_vec(), pack_index_bytes: proof.index_bytes,
         });
+        let retention_head = match value.retention_head {
+            Some((d, revision, version)) => Some(wire::LanceBlobRetentionHead {
+                table_uuid:d.source.table_uuid().map_err(|_| ReadFailure::Unavailable)?.to_vec(),
+                physical_id:d.source.table_id, generation:d.source.generation as _, head_revision:revision as _,
+                schema_sha256:d.schema_sha256.to_vec(), declaration_sha256:d.declaration_sha256.to_vec(),
+                declaration:d.document,version:version as _,
+            }),
+            None => None,
+        };
         let response = wire::LanceBlobAcceptance {
-            retention_origin,
+            retention_origin, retention_head,
             original: Some(request),
             fingerprint: value.fingerprint.to_vec(),
             execution_id: value.execution_id,
@@ -248,7 +342,37 @@ pub(super) async fn read(
             .read_lance_declaration(target, query, certificate, d, service.clock.clone())
             .await?;
         let source = v.value.head.source;
-        let (manifest, commit_fingerprint, head_payload_sha256) = match v.value.head.ordinary {
+        let protected=v.value.protected_policy.is_some();
+        let frame=v.value.positive_blob.as_ref().and_then(|b|b.selected_frame.as_deref()).map(|r|wire::OriginalTaskFrameReference{
+            provider:r.provider as u32,scope_sha256:r.scope_sha256.to_vec(),object_key:r.object_key.clone(),version_id:r.version_id.clone(),
+            size_bytes:r.size_bytes as u64,content_sha256:r.content_sha256.to_vec(),
+        });
+        let blob_head=if protected {None} else {match (&v.value.head.accepted,v.value.positive_blob) {
+            (Some(root),Some(owner)) if root.version==v.value.head.version&&v.value.head.ordinary.is_none()=>{
+                let object=|r:&meta_protocol::object::ImmutableObjectRef|wire::LanceClosedDataFile{
+                    object_key:r.object_key.clone(),version_id:r.version_id.clone(),size_bytes:r.size_bytes as u64,
+                    sha256:r.content_sha256.to_vec(),
+                };
+                Some(wire::LanceBlobDeclarationHead{execution_id:owner.execution,fingerprint:root.membership_id.to_vec(),
+                    manifest:Some(object(&root.manifest)),origin:Some(wire::LanceBlobRetentionOrigin{
+                        accepted_at:Some(wire_time(owner.origin.accepted_at)),accepted_revision:owner.origin.accepted_revision,
+                        parent_fingerprint:owner.origin.parent_fingerprint.map_or_else(Vec::new,|h|h.to_vec()),
+                        parent_pack_sha256:root.parent_pack_sha256.map_or_else(Vec::new,|h|h.to_vec()),
+                        extent_pack:Some(object(&root.extent_pack)),pack_index_sha256:root.pack_index_sha256.to_vec(),pack_index_bytes:root.pack_index_bytes,
+                    }),extent_root_sha256:root.extent_root_sha256.to_vec(),extent_row_root_sha256:root.extent_row_root_sha256.to_vec(),
+                    member_count:root.extent_member_count,data_bytes:root.extent_data_bytes,blob_field_id:Some(root.blob_field_id),
+                    semantic_schema_sha256:root.semantic_schema_sha256.to_vec(),native_metadata_sha256:root.native_metadata_sha256.to_vec()})
+            }
+            (None,None)=>None,
+            _=>return Err(ReadFailure::Unavailable),
+        }};
+        let (manifest, commit_fingerprint, head_payload_sha256) = if protected {
+            let m=match (&v.value.head.ordinary,&v.value.head.accepted){(Some(o),None)=>&o.manifest,(None,Some(o))=>&o.manifest,
+                _=>return Err(ReadFailure::Unavailable)};
+            (Some(wire::LanceClosedDataFile{object_key:m.object_key.clone(),version_id:m.version_id.clone(),size_bytes:m.size_bytes as u64,
+                sha256:m.content_sha256.to_vec()}),Vec::new(),Vec::new())
+        } else {match v.value.head.ordinary {
+            None if blob_head.is_some()=>(None,Vec::new(),Vec::new()),
             None if v.value.head.version == 0 => (
                 None,
                 vec![],
@@ -265,7 +389,7 @@ pub(super) async fn read(
                 root.payload_sha256.to_vec(),
             ),
             _ => return Err(ReadFailure::Unavailable),
-        };
+        }};
         let observation = wire::LanceDeclarationObservation {
             maintenance,
             data_files: v.value.data.into_iter().map(|file| wire::LanceClosedDataFile {
@@ -274,6 +398,9 @@ pub(super) async fn read(
                 size_bytes: file.size_bytes as u64,
                 sha256: file.content_sha256.to_vec(),
             }).collect(),
+            original_extent_receipt_frame:frame,
+            protected_policy:v.value.protected_policy,
+            blob_head,
             manifest,
             commit_fingerprint,
             head_payload_sha256,
@@ -292,7 +419,7 @@ pub(super) async fn read(
             generation: source.generation,
             head_revision: v.value.head.head_revision,
             version: v.value.head.version,
-            row_count: v.value.head.rows,
+            row_count: if protected {0} else {v.value.head.rows},
             schema_sha256: v.value.head.schema_sha256.to_vec(),
             declaration_sha256: v.value.declaration.declaration_sha256.to_vec(),
         };

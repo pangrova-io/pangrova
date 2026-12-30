@@ -12,7 +12,8 @@ import java.time.Instant;
 import java.util.List;
 
 /** Explicit query-scoped capability for version zero; no catalog facade, publication or object delete API. */
-record MetaBlobGenesis(WorkerNativeDatasetControl.Dependencies workers, NativeDatasetControlClient client) {
+record MetaBlobGenesis(WorkerNativeDatasetControl.Dependencies workers, NativeDatasetControlClient client,
+        java.util.function.Supplier<java.util.Optional<WorkerNativeDatasetControl.OriginalOssBlobReader>> ossReader) {
     void requireCurrent(CatalogDescriptor catalog, ConnectorSession session, OriginalBlobCreateScope empty) {
         WorkerNativeDatasetControl.requireMetaBlobGenesis(catalog, session, empty, workers);
     }

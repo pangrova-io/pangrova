@@ -63,6 +63,9 @@ fn select(
     else {
         return Ok(None);
     };
+    if !crate::source::apply::iceberg_append::verified_archive(selected,&journal,&policy)? {
+        return Ok(None);
+    }
     let Some((_, SourceCell::NativeNameCustody(custody))) = selected
         .table_cell::<SourceCell>(published::native_global_name_custody_key(g).map_err(err)?)?
     else {

@@ -248,7 +248,9 @@ pub fn qualify_source_transport(
                 selected.source(published::original_stage_key(g, &w.fingerprint).map_err(err)?)?;
             let transfer = selected
                 .source(published::original_frame_transfer_key(g, &w.fingerprint).map_err(err)?)?;
+            let nominated=selected.original_stage_verifier(&w.fingerprint,&i.action)?;
             let worker = match &i.action {
+                SourceStageAction::Start{..}|SourceStageAction::Verify{..} if nominated.is_some()=>*nominated.ok_or_else(||err("missing original verifier"))?,
                 SourceStageAction::Issue(v) => v.producer.clone(),
                 SourceStageAction::FrameReserve { stage_issue, .. } => stage_issue.producer.clone(),
                 SourceStageAction::FrameStart
@@ -551,6 +553,7 @@ pub fn qualify_source_transport(
             auth
         }
         SourceIntent::IndexBuild(i) => {
+            if !apply::index_build::require_reference_writer(&mut selected,i,target,now,provider)? {no!()}
             let Some((auth, _)) = apply::index_build::authorize(&mut selected, i, target, now)?
             else {
                 no!()
@@ -778,6 +781,13 @@ pub fn qualify_source_transport(
                 no!()
             };
             auth
+        }
+        SourceIntent::LanceProtectedRead(i) => {
+            let Some(auth)=apply::lance_protected::authorize(&mut selected,i,target,now,provider)? else {no!()};
+            auth
+        }
+        SourceIntent::LanceBlobReader(i) => {
+            let Some(auth)=apply::lance_blob_reader::authorize(&mut selected,i,target,now,provider)? else {no!()};auth
         }
         SourceIntent::PaimonReader(i) => {
             let Some(auth) = apply::paimon_reader::authorize(&mut selected, i, target, now, provider)? else { no!() };

@@ -66,6 +66,7 @@ pub struct OriginalObserverIssue {
     pub invocation_id: String,
     pub request_sha256: Hash,
     pub selection_sha256: Hash,
+    pub selection_frame: Option<Box<ImmutableObjectRef>>,
 }
 
 pub fn stage_verified_objects(

@@ -39,6 +39,23 @@ class TrainingDatasetIcebergHoldTest {
         assertEquals("c35bb00219a8fea057105b6300b73aa16b20495b0fa87d006b0a98b95e1bba68",Sha256Digests.sha256Hex(original.canonical()));
     }
 
+    @Test void releaseProofIsTaggedOnlyOnTheOriginalRetiringExport() {
+        var source=fixture();
+        var hold=source.holds().get(0).at(TrainingDatasetClient.Phase.PINNED);
+        var base=new TrainingDatasetClient.Row(source.key(),source.principal(),source.expires(),source.document(),
+                List.of(hold),ByteString.copyFromUtf8("original"));
+        var old=new TrainingDatasetClient.Control(5,"job",ByteString.copyFromUtf8("retiring"),List.of(),
+                List.of(),List.of(),List.of(),List.of(),Optional.empty());
+        var qualified=new TrainingDatasetClient.Control(5,"job",old.records(),List.of(),List.of(),List.of(),
+                List.of(),List.of(),Optional.empty(),true);
+        var before=base.withControl(old);var after=base.withControl(qualified);
+        assertEquals(before,TrainingDatasetClient.decode(ByteString.copyFrom(before.canonical())));
+        assertEquals(after,TrainingDatasetClient.decode(ByteString.copyFrom(after.canonical())));
+        assertFalse(Arrays.equals(before.canonical(),after.canonical()));
+        assertThrows(RuntimeException.class,()->new TrainingDatasetClient.Control(3,"job",old.records(),List.of(),
+                List.of(),List.of(),List.of(),List.of(),Optional.empty(),true));
+    }
+
     @Test void exactProjectedTargetsAndScopedReceiptSelectorsMatchRust() {
         var r=fixture();var old=r.holds().get(0);var i=old.iceberg().orElseThrow();
         var ice=new TrainingDatasetClient.IcebergHold(i.owner(),i.table(),i.snapshot(),i.incarnation(),i.catalogRevision(),

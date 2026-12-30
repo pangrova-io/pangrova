@@ -41,6 +41,15 @@ pub(super) fn encode_original_receipt(
     .encode_to_vec())
 }
 
+/// Digest the original Native pack receipt, never a provider HEAD.
+pub fn pack_receipt_sha256(source:&crate::source::publication::SourceIdentity,root:&crate::source::publication::NativeAcceptedRoot)->Result<Hash,CodecError>{
+    let r=&root.extent_pack;
+    let path=format!("_pangrova/blob-extents/{}/{}.bin",crate::source::publication::hex(&root.membership_id),crate::source::publication::hex(&r.content_sha256));
+    if source.source_object_key(&path)?!=r.object_key {return Err(CodecError::Inconsistent);}
+    let m=OriginalStageMember{role:MemberRole::ExtentPack,relative_path:path,bytes:u64::try_from(r.size_bytes).map_err(|_|CodecError::Bounds)?,sha256:r.content_sha256};
+    Ok(Sha256::digest(encode_original_receipt(&m,r)?).into())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum MemberRole {
@@ -325,6 +334,7 @@ impl OriginalStageInitial {
                 _ => return Err(CodecError::Inconsistent),
             }
             slots.push(OriginalStageSlot {
+                verifier: None,
                 fingerprint: a.fingerprint,
                 ordinal: ordinal as u16,
                 member: m.clone(),
@@ -380,6 +390,8 @@ pub enum SlotState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OriginalStageSlot {
+    /// Set only at the genuine GENESIS START; never synthesized from a later VERIFY.
+    pub verifier: Option<Box<super::StageWorker>>,
     pub fingerprint: Hash,
     pub ordinal: u16,
     pub member: OriginalStageMember,
@@ -578,6 +590,7 @@ impl OriginalStageTerminal {
             return Err(CodecError::Inconsistent);
         }
         Ok(OriginalStageSlot {
+            verifier: None,
             fingerprint: a.fingerprint,
             ordinal: initial.count,
             member: self.pack.clone(),

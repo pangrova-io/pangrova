@@ -1240,6 +1240,40 @@ TEST(ParseTaskConfigTest, MaterializationRequiresOriginalSourceAndBoundPrivateSi
   ASSERT_TRUE(config.splits.front().exact_source);
   EXPECT_EQ(config.splits.front().exact_source->split.SerializeAsString(), request.splits(0).SerializeAsString());
 
+  auto empty = request;
+  empty.clear_splits();
+  auto* emptyProof = empty.mutable_worker_local_storage_bindings(0)->mutable_qualified_materialization_read();
+  emptyProof->clear_source_snapshot_id();
+  emptyProof->clear_source_scope_sha256();
+  emptyProof->set_empty_source_declaration_sha256(sha256("original-empty-declaration"));
+  EXPECT_TRUE(taskConfigFromRequest(empty, admission).splits.empty());
+  emptyProof->set_source_snapshot_id(1);
+  EXPECT_THROW(taskConfigFromRequest(empty, admission), std::invalid_argument);
+
+  auto native = request;
+  auto rosterDigest = [](const proto::TaskRequest& task) {
+    std::string roster("PANGROVA-MATERIALIZATION-NATIVE-ROSTER-V17");
+    roster.push_back('\0');
+    auto append32=[&](uint32_t value) {
+      for(int shift=24;shift>=0;shift-=8) roster.push_back(static_cast<char>((value>>shift)&0xff));
+    };
+    append32(static_cast<uint32_t>(task.splits_size()));
+    for(const auto& split:task.splits()){
+      auto bytes=split.SerializeAsString();
+      append32(static_cast<uint32_t>(bytes.size()));
+      roster.append(bytes);
+    }
+    return sha256(roster);
+  };
+  auto* nativeProof = native.mutable_worker_local_storage_bindings(0)->mutable_qualified_materialization_read();
+  nativeProof->set_native_input_roster_sha256(rosterDigest(native));
+  ASSERT_EQ(taskConfigFromRequest(native,admission).splits.size(),1U);
+  nativeProof->set_native_input_roster_sha256(sha256("different-roster"));
+  EXPECT_THROW(taskConfigFromRequest(native,admission),std::invalid_argument);
+  *native.add_splits()=native.splits(0);
+  nativeProof->set_native_input_roster_sha256(rosterDigest(native));
+  EXPECT_THROW(taskConfigFromRequest(native,admission),std::invalid_argument);
+
   EXPECT_THROW(taskConfigFromRequest(request, sha256("other-admission")), std::invalid_argument);
   proof->set_source_snapshot_id(2);
   EXPECT_THROW(taskConfigFromRequest(request, admission), std::invalid_argument);

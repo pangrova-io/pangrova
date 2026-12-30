@@ -32,7 +32,7 @@ final class IcebergArchiveClosureFileIO implements IcebergOriginalFileIO {
         this.root = java.util.Objects.requireNonNull(root);
         this.primary = java.util.Objects.requireNonNull(primary);
         this.original = java.util.Objects.requireNonNull(original);
-        if (original.memberCount() < 4 || original.memberCount() > MAX_MEMBERS
+        if (original.memberCount() < 2 || original.memberCount() > MAX_MEMBERS
                 || primary.receipt().revision().sizeBytes() > remaining) {
             throw new IllegalArgumentException("Original Iceberg closure exceeds its bounded scan scope");
         }

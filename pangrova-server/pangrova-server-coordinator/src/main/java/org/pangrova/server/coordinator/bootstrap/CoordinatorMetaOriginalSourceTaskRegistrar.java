@@ -155,6 +155,12 @@ final class CoordinatorMetaOriginalSourceTaskRegistrar implements CoordinatorMet
                         "Meta original SourceAuthority task registration returned a different receipt");
             }
             live.run();
+            var selected=writeTracker.managedApproval(executionId,writeTracker.peekWriteState(executionId));
+            if (selected instanceof org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.BlobExtentApproval sql) {
+                MetaLanceInsert.accepted(sql).registeredGenesis(task,registration,new MetaSourceObjects(frameLocation,frameAccessor));
+            } else if (task.getExecutionOptions().getWrite().getOutputBinding().getLance().getExpectedReadVersion()==0) {
+                throw new SecurityException("No exact original empty statement after task registration");
+            }
         } catch (IOException failure) {
             throw new IllegalStateException("Meta original source frame upload failed", failure);
         } catch (IllegalStateException failure) {

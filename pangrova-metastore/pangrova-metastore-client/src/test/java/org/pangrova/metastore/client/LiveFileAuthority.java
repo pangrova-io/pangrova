@@ -53,6 +53,7 @@ public final class LiveFileAuthority implements LiveQueryHostScenario.CatalogSee
     private final boolean metadata;
     private final boolean datasetStage;
     private Optional<LiveDatasetSource> export = Optional.empty();
+    private Optional<LiveDatasetSource> exportTags = Optional.empty();
     private final String journalScope;
     private final boolean ann;
     private CoordinatorMembershipSession member;
@@ -80,6 +81,13 @@ public final class LiveFileAuthority implements LiveQueryHostScenario.CatalogSee
         System.setOut(System.err);
         if ("dataset-export".equals(args[1])) {
             fixture.export = Optional.of(LiveDatasetSource.read(Path.of(args[0])));
+            var tags=Path.of(args[0]).resolve("dataset.tags");
+            if (java.nio.file.Files.isRegularFile(tags)) {
+                var second=LiveDatasetSource.readFile(tags);
+                if (second.uuid().equals(fixture.export.orElseThrow().uuid()) || second.root().equals(fixture.export.orElseThrow().root()))
+                    throw new IOException("Mixed Dataset source receipts must be independently produced");
+                fixture.exportTags=Optional.of(second);
+            }
         }
         var stageWorker = args[1].startsWith("exact-stage:") ? args[1].split(":") : null;
         var host = new LiveQueryHostScenario.Lifecycle<Void>(stageWorker == null ? "worker-alpha" : stageWorker[1],
@@ -141,6 +149,7 @@ public final class LiveFileAuthority implements LiveQueryHostScenario.CatalogSee
             addRole(rows, "bob", "second-reader", List.of());
             return List.copyOf(rows);
         }
+        exportTags.ifPresent(second -> rows.add(second.policy("tags")));
         rows.add(SourceBootstrapCodec.aclAuthorizationRevision(1));
         rows.add(SourceBootstrapCodec.aclTenant(administrator.tenant(), true, List.of(), List.of(),
                 new TenantQueryLimits(32, 64, 10_000, 1L << 40)));
@@ -292,6 +301,7 @@ public final class LiveFileAuthority implements LiveQueryHostScenario.CatalogSee
         member.confirmCatalogConfigPolicy(baseline, member.readCatalogConfigPolicy(baseline));
         member.markReady(baseline, end);
         export.ifPresent(sourceTable -> sourceTable.register(coordinator.managedIcebergCatalogAuthority(source)));
+        exportTags.ifPresent(second -> second.registerTable(coordinator.managedIcebergCatalogAuthority(source), "tags"));
     }
 
     @Override

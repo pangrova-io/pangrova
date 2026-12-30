@@ -75,8 +75,32 @@ pub(super) fn plan(
         returned = control.returned;
         old.push(*state);
     }
-    let after = match request.action {
+    let mut failure=None;
+    // Only an original Dataset page with no retry budget can turn a pre-send retry into failure.
+    // Every sent task has an issuance marker and will be rejected by the failure transition.
+    let action=match request.action {
+        Action::Return{position,fence,epoch,..} if input.initial_pages().get(usize::from(position)).is_some_and(|p|p.attempts==1)
+            && super::super::training::generated::can_fail_unissued(selected,&input,now)? => Action::Fail{position,fence,epoch},
+        ref v => v.clone(),
+    };
+    let after = match action {
         Action::Cancel => None,
+        Action::Fail{position,epoch,fence} => {
+            if !super::super::training::generated::can_fail_unissued(selected,&input,now)?
+                || !authorized(selected,&input)? {return Err(PlanError::Denied);}
+            // Positive exact lease and affirmative absence of a sent command. A timeout or lost reply is not a failure.
+            if selected.source(evidence_key(g,t,j,position).map_err(err)?)?.is_some(){return Err(conflict());}
+            let Some(SourceCell::Generation(c))=selected.source(lease_key(g,t,j,position).map_err(err)?)? else{return Err(conflict());};
+            if c.binding!=binding || !matches!(&c.record,Record::Leased(l) if l.position==position && l.owner==request.owner && l.epoch==epoch && l.fence==fence && l.until>now) {return Err(conflict());}
+            let Some(SourceCell::Generation(pr))=selected.source(progress_key(g,t,j).map_err(err)?)? else{return Err(conflict());};
+            let Record::Progress{claimed,total}=pr.record else{return Err(conflict())};
+            if pr.binding!=binding || position>=claimed || usize::from(total)!=input.pages.len(){return Err(conflict());}
+            let report=crate::source::generation::reported_progress(selected,&binding,&input,claimed)?;
+            let count=report.map_or(0,|v|v.0);
+            if count+1!=u32::from(claimed) || selected.exhausted{return Err(conflict());}
+            failure=Some(meta_protocol::source::generation::control::Failure{position,fence,reported:u16::try_from(count).map_err(err)?});
+            None
+        },
         Action::Defer(until) => {
             if !authorized(selected, &input)? {
                 return Err(PlanError::Denied);
@@ -153,6 +177,7 @@ pub(super) fn plan(
     new.push(Cell {
         binding,
         record: Record::Control(State {
+            failure,
             at: now,
             after,
             returned,

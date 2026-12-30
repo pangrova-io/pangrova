@@ -119,7 +119,7 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
             var key = new Key(logical.id(), logical.version());
             return new Row(wireKey(key), logical.ownerPrincipal(),
                     definition == null ? Instant.MAX : definition.retentionUntil(), bytes(this),
-                    holds.stream().map(hold -> new Hold(hold.source().id(), digest(hold), Phase.ABSENT, paimon(hold), iceberg(hold))).toList(),
+                    holds.stream().map(hold -> new Hold(hold.source().id(), digest(hold), Phase.ABSENT, paimon(hold), iceberg(hold), lance(hold))).toList(),
                     ByteString.EMPTY);
         }
 
@@ -140,6 +140,19 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
                     capture.incarnation(), capture.revision(), ByteString.copyFrom(java.util.HexFormat.of().parseHex(capture.declarationSha256())),
                     ByteString.copyFrom(java.util.HexFormat.of().parseHex(hold.catalogSha256())),
                     ByteString.copyFrom(Sha256Digests.sha256().digest(hold.readIdentity().getBytes(StandardCharsets.UTF_8))),capture.targets()));
+        }
+
+        private static Optional<TrainingDatasetClient.LanceHold> lance(DatasetSourceHold hold) {
+            var source = hold.source();
+            if (!"LANCE".equals(source.format()) || !hold.readIdentity()
+                    .matches("lance-v1:[0-9a-f]{64}:[0-9a-f]{64}")) return Optional.empty();
+            // The format table ID is the opaque physical ID, not Meta's internal object UUID.
+            var original = hold.readIdentity().split(":", -1);
+            var hex = java.util.HexFormat.of();
+            return Optional.of(new TrainingDatasetClient.LanceHold(hold.owner(), source.uuid(),
+                    Long.parseLong(source.snapshot()), ByteString.copyFrom(hex.parseHex(original[1])),
+                    ByteString.copyFrom(hex.parseHex(original[2])),
+                    ByteString.copyFrom(hex.parseHex(source.schemaFingerprint()))));
         }
 
         private static ByteString digest(DatasetSourceHold hold) {
@@ -228,7 +241,8 @@ class MetaTrainingDatasets implements CoordinatorDataCatalog.DatasetOwner {
     }
 
     @Override public Optional<Version> find(Key key) {
-        return operation().find(key).map(Observed::row).map(row -> version(row, Document.decode(row)));
+        var call = operation();
+        return call.find(key).map(row -> MetaDatasetLifecycle.Edit.of(call,row).current());
     }
 
     @Override public List<SourceHoldStatus> sourceHolds(Key key) {

@@ -42,8 +42,18 @@ public final class DatasetIcebergSnapshot implements AutoCloseable {
     private final String bucket;
     private long snapshot;
     private String uuid;
+    private final String tableName;
+    private ExactData acceptedData;
 
-    public DatasetIcebergSnapshot() {
+    public record ExactData(String uri, String version, long length, String sha256) {}
+    public ExactData data() { return java.util.Objects.requireNonNull(acceptedData, "No published data file"); }
+
+
+    public DatasetIcebergSnapshot() { this("source"); }
+
+    public DatasetIcebergSnapshot(String tableName) {
+        if (!List.of("source","tags").contains(tableName)) throw new IllegalArgumentException("Unexpected fixture table");
+        this.tableName=tableName;
         String user = "dataset-fixture";
         String password = UUID.randomUUID().toString();
         server = MinioContainer.create().withEnv("MINIO_ROOT_USER", user)
@@ -52,7 +62,7 @@ public final class DatasetIcebergSnapshot implements AutoCloseable {
         try {
             String endpoint = "http://" + server.getHost() + ":" + server.getMappedPort(9000);
             bucket = "dataset-" + UUID.randomUUID();
-            root = "s3://" + bucket + "/warehouse/raw/source";
+            root = "s3://" + bucket + "/warehouse/raw/"+tableName;
             location = ObjectLocation.forRoot("dataset", StorageType.S3, root, endpoint, "us-east-1",
                     Map.of("access-key-id", user, "secret-access-key", password), Map.of("path-style-access", "true"));
             client = S3Client.builder().endpointOverride(URI.create(endpoint)).region(Region.US_EAST_1)
@@ -76,7 +86,7 @@ public final class DatasetIcebergSnapshot implements AutoCloseable {
             catalog.initialize("lake", Map.of("warehouse", "s3://" + bucket + "/warehouse"));
             catalog.createNamespace(Namespace.of("raw"));
             var schema = new Schema(Types.NestedField.optional(1, "label", Types.LongType.get()));
-            var table = catalog.createTable(TableIdentifier.of("raw", "source"), schema,
+            var table = catalog.createTable(TableIdentifier.of("raw", tableName), schema,
                     PartitionSpec.unpartitioned(), root, Map.of("format-version", "2"));
             var ops = ((HasTableOperations) table).operations();
             String before = ops.current().metadataFileLocation();
@@ -114,6 +124,7 @@ public final class DatasetIcebergSnapshot implements AutoCloseable {
                     if (!version.equals(verified.response().versionId()) || !Arrays.equals(bytes, verified.asByteArray())) {
                         throw new IOException("Changed SDK fixture object");
                     }
+                    if (uri.equals(path)) acceptedData=new ExactData(uri,version,bytes.length,Sha256Digests.sha256Hex(bytes));
                     out.writeUTF(uri);
                     out.writeUTF(version);
                     out.writeLong(bytes.length);

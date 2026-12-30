@@ -1,9 +1,9 @@
 //! One original member's single START, immutable acknowledgement and verification.
 use super::{
-    digest_field, encode_original_receipt, CurrentStageWorker, OriginalPublicationAllocation,
-    OriginalStageIssue,
+    CurrentStageWorker, OriginalPublicationAllocation, OriginalStageIssue, digest_field,
+    encode_original_receipt,
 };
-use super::{nonzero, OriginalStageSlot, SlotState, MAX_OBJECT_BYTES};
+use super::{MAX_OBJECT_BYTES, OriginalStageSlot, SlotState, nonzero};
 use crate::{index::Hash, object::ImmutableObjectRef, storage::CodecError};
 use prost::Message;
 impl OriginalStageSlot {
@@ -59,7 +59,18 @@ impl OriginalStageSlot {
         raw: &[u8],
     ) -> Result<Self, CodecError> {
         use meta_capability::original_v2::pangrova::protocol::v2::LanceBlobStageMemberResult;
-        current.require(&issue.producer, a, false)?;
+        let owner = if verify && (a.base_version == 0 || self.verifier.is_some()) {
+            let verifier = self.verifier.as_deref().ok_or(CodecError::Inconsistent)?;
+            if verifier.certificate_sha256 == issue.producer.certificate_sha256
+                || verifier.fence.identity == issue.producer.fence.identity
+            {
+                return Err(CodecError::Inconsistent);
+            }
+            verifier
+        } else {
+            &issue.producer
+        };
+        current.require(owner, a, false)?;
         if current.selected_signed_source_release.acceptance_sha256 != issue.signed_release_sha256
             || raw.is_empty()
             || raw.len() > 4096

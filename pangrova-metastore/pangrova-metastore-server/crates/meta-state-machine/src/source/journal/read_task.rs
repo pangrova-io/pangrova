@@ -16,6 +16,7 @@ mod iceberg;
 mod paimon;
 mod scalar;
 mod native_ann;
+mod projected;
 mod quality;
 mod window;
 pub(in crate::source) use quality::quality_expiry;
@@ -30,6 +31,7 @@ pub struct ReadTaskApproval {
     pub iceberg_cdc: bool,
     pub native_ann: Option<meta_protocol::source::generation::ann_task::Task>,
     pub indexed: Option<scalar::ScalarSelection>,
+    pub projected: Option<projected::Projected>,
     pub lance_ordinary: Option<Box<meta_protocol::source::ordinary::Allocation>>,
     /// Name plus digest of the exact deployment, incarnation and configuration version.
     pub embedding: Option<(String, [u8; 32])>,
@@ -40,6 +42,7 @@ pub struct ReadTaskApproval {
     pub coordinator_enrollment_revision: u64,
     pub worker_id: String,
     pub expires_at: InstantValue,
+    pub protected_lance: Option<meta_protocol::source::lance::protected_task::Selection>,
     pub external_lance: Option<meta_protocol::source::external::TaskSelection>,
     pub iceberg: Option<Box<meta_protocol::managed::iceberg::IcebergTaskSelection>>,
     pub paimon_read: Option<Box<meta_protocol::source::paimon::PaimonReadTarget>>,
@@ -47,12 +50,19 @@ pub struct ReadTaskApproval {
     /// Digest of the exact output binding and of the original INSERT authorization.
     pub materialization: Option<meta_protocol::source::materialization::TaskSelection>,
     pub materialization_empty:Option<Box<meta_protocol::source::materialization::EmptyTaskSelection>>,
+    pub materialization_native:bool,
     pub materialization_reader: Option<meta_protocol::source::materialization::ReaderTaskSelection>,
     pub insert: Option<[[u8; 32]; 2]>,
     pub quality: Option<meta_protocol::managed::iceberg::QualityTaskApproval>,
 }
 
 impl ReadTaskApproval {
+    pub fn projected_selection(ice:&meta_protocol::managed::iceberg::IcebergTaskSelection, spatial:bool,
+            value:i64,sql:String, index:Option<([u8;16],u32,u64,[u8;32])>)->Option<projected::Projected>{
+        let s=projected::Projected{spatial,value,sql,index:index.map(|(index,generation,epoch,ack)|
+            (meta_protocol::source::indexing::build::Id{index,generation},epoch,ack))};
+        s.valid(ice).then_some(s)
+    }
     /// The transport parser must consume the complete independent purpose before reading the issuing subject.
     pub fn scalar_selection(index:[u8;16], generation:u32, epoch:u64,artifact:[u8;32],field:String,value:i64)
             ->Option<scalar::ScalarSelection> {
@@ -65,6 +75,25 @@ impl ReadTaskApproval {
         intent: &WorkerExecutionProofIntent,
         accepted: &journal::QueryJournalAcceptance,
     ) -> bool {
+        if let Some(p)=&self.protected_lance {
+            if p.canonical().is_err() || p.source.table.tenant!=self.tenant || self.iceberg.is_some() || self.quality.is_some()
+                || self.projected.is_some() || self.indexed.is_some() || self.native_ann.is_some() || self.remote_shuffle.is_some()
+                || self.paimon.is_some() || self.paimon_read.is_some() || self.external_lance.is_some() || self.embedding.is_some()
+                || self.realtime_event.is_some() || self.iceberg_cdc || self.lance_ordinary.is_some() || self.insert.is_some()
+                || self.materialization.is_some() || self.materialization_empty.is_some() || self.materialization_native
+                || self.materialization_reader.is_some() { return false; }
+        }
+        if let Some(p)=&self.projected {
+            if !self.iceberg.as_ref().is_some_and(|r|p.valid(r))||self.indexed.is_some()||self.native_ann.is_some()
+                ||self.remote_shuffle.is_some()||self.quality.is_some()||self.paimon.is_some()||self.paimon_read.is_some()
+                ||self.external_lance.is_some()||self.embedding.is_some()||self.realtime_event.is_some()||self.iceberg_cdc
+                ||self.lance_ordinary.is_some()||self.insert.is_some()||self.materialization.is_some()||self.materialization_empty.is_some()
+                ||self.materialization_reader.is_some(){return false}
+        }
+        if self.materialization_native && (self.materialization.is_none() || self.iceberg.is_none()
+                || self.materialization_empty.is_some() || self.materialization_reader.is_some()) {
+            return false;
+        }
         if let Some(empty)=&self.materialization_empty {
             if self.iceberg.is_some() || self.indexed.is_some() || self.remote_shuffle.is_some()
                 || self.quality.is_some() || self.paimon.is_some() || self.paimon_read.is_some()
@@ -510,8 +539,10 @@ pub fn read_accepted_task_authority(
         return Ok(Some(SelectedWorkerExecutionProof {
             original_frame_policy: None,
             write_head: None,
+            protected_lance_input:None,
             materialization_reader: None,
             materialization_empty_declaration:None,
+            materialization_native_input:None,
             expires_at,
             task_revision: dispatch.revision,
             worker_enrollment_revision: transport.enrollment_revision,
@@ -642,6 +673,11 @@ pub fn read_accepted_task_authority(
     else {
         return Ok(None);
     };
+    if let Some(p)=&approval.projected {
+        if !matches!(admission.origin, QueryOrigin::Ordinary | QueryOrigin::Session{..})||p.fingerprint()!=admission.raw_request_fingerprint{
+            return Ok(None);
+        }
+    }
     let mut expires_at = owner_expiry(&owner, Some(&admission))
         .min(task_anchor.anchor.expires_at)
         .min(dispatch.expiry)
@@ -706,7 +742,7 @@ pub fn read_accepted_task_authority(
         expires_at = expires_at.min(selection.until);
     } else if !foreground_origin(
         admission.origin,
-        approval.iceberg.is_some() || approval.native_ann.is_some() || approval.materialization_empty.is_some()
+        approval.protected_lance.is_some() || approval.iceberg.is_some() || approval.native_ann.is_some() || approval.materialization_empty.is_some()
             || approval.materialization_reader.is_some()
             || approval.paimon_read.is_some()
             || approval.external_lance.is_some()
@@ -797,6 +833,11 @@ pub fn read_accepted_task_authority(
             return Ok(None);
         }
     }
+    let protected_lance_input=if let Some(p)=&approval.protected_lance {
+        let Some(evidence)=crate::source::apply::protected_lance_task::select(&mut selected,p,
+            &accepted.original_owner,&admission,&approval.principal,approval.acceptance_sha256,source_route,now,provider)? else{return Ok(None);};
+        Some(evidence)
+    }else{None};
     let mut write_head = None;
     if let Some((name, digest)) = &approval.embedding {
         if !crate::source::embedding::require_current(
@@ -809,8 +850,9 @@ pub fn read_accepted_task_authority(
             return Ok(None);
         }
     }
+    let mut materialization_native_input=None;
     if let Some(input) = &approval.iceberg {
-        let Some((until, head)) = iceberg::authorized(
+        let Some((until, head, native_input)) = iceberg::authorized(
             &mut selected,
             approval,
             input,
@@ -826,7 +868,9 @@ pub fn read_accepted_task_authority(
         };
         expires_at = expires_at.min(until);
         write_head = head;
+        materialization_native_input=native_input;
     }
+    if materialization_native_input.is_some()!=approval.materialization_native{return Ok(None);}
     let mut materialization_empty_declaration=None;
     if let Some(empty)=&approval.materialization_empty {
         let Some((until,head,evidence))=crate::source::apply::refresh::empty_task_authority(
@@ -845,8 +889,10 @@ pub fn read_accepted_task_authority(
     Ok(Some(SelectedWorkerExecutionProof {
             original_frame_policy: None,
         write_head,
+        protected_lance_input,
         materialization_reader,
         materialization_empty_declaration,
+        materialization_native_input,
         expires_at,
         task_revision: dispatch.revision,
         worker_enrollment_revision: transport.enrollment_revision,

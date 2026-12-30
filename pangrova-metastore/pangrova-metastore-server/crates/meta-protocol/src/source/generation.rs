@@ -405,8 +405,9 @@ impl Cell {
                 v.append(p)?;
             }
             Record::Control(v) => {
-                p.push(11);
+                p.push(if v.failure.is_some(){25}else{11});
                 v.append(p)?;
+                if let Some(f)=&v.failure {p.extend(f.position.to_be_bytes());p.extend(f.fence.to_be_bytes());p.extend(f.reported.to_be_bytes());}
             }
             Record::Published(v) => {
                 p.push(10);
@@ -484,7 +485,11 @@ impl Cell {
                 Record::Reported(index)
             }
             12 => Record::Multipart(r.u16()?, multipart::Entry::read(r)?),
-            11 => Record::Control(control::State::read(r)?),
+            k @ (11|25) => {
+                let mut state=control::State::read(r)?;
+                if k==25 {state.failure=Some(control::Failure{position:r.u16()?,fence:r.u64()?,reported:r.u16()?});}
+                Record::Control(state)
+            },
             10 => Record::Published(evidence::Publication::read(r)?),
             9 => Record::Evidence(Box::new(evidence::Evidence::read(r)?)),
             8 => Record::Leased(Box::new(lease::Lease::read(r)?)),
@@ -714,6 +719,7 @@ pub struct Observation {
     pub completion: Option<(lease::Lease, evidence::Evidence)>,
     pub publication: Option<(u64, evidence::Publication)>,
     pub cancelled: Option<crate::command::InstantValue>,
+    pub failed:Option<(control::Failure,Hash,crate::command::InstantValue)>,
     pub candidates: Vec<(Position, Hash, u64)>,
     pub next: Option<Position>,
 }

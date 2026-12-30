@@ -14,7 +14,7 @@ import java.util.UUID;
 
 /** Authorized unpublished native declaration at one Meta cut. It is not a snapshot, file or task grant. */
 @Internal
-public interface EmptyPaimonReadProof {
+public interface EmptyPaimonReadProof extends EmptySelectedRead {
     /** A serializable statement of what was observed is not the query's live read permit. */
     record Declaration(String tenant, String principal, long authorizationRevision, SourceCatalogDeployment deployment,
             QualifiedTableName name, TableIdentity identity, UUID emptyReference, long schemaRevision,
@@ -36,6 +36,13 @@ public interface EmptyPaimonReadProof {
     }
 
     Declaration declaration();
+
+    @Override default String tenant() { return declaration().tenant(); }
+    @Override default String principal() { return declaration().principal(); }
+    @Override default long authorizationRevision() { return declaration().authorizationRevision(); }
+    @Override default SourceCatalogDeployment deployment() { return declaration().deployment(); }
+    @Override default QualifiedTableName name() { return declaration().name(); }
+    @Override default TableIdentity identity() { return declaration().identity(); }
 
     static String sourceIdentity(UUID uuid, UUID reference, String fingerprint) {
         return "paimon-empty-v1:" + uuid + ":" + reference + ":" + fingerprint;

@@ -103,6 +103,15 @@ pub(in crate::source) fn committed(
     Ok(selected_commit(selected, link)?.map(|_| link.clone()))
 }
 
+/// Reopens the original authorized SQL proposal and exact committed SourceAuthority receipt on this view.
+pub(in crate::source) fn committed_proof(selected:&mut Selected<'_, '_>,execution:&str)
+    ->io::Result<Option<journal::VerifiedWriteCommit>> {
+    let max=meta_protocol::journal::provider::MAX_JOURNAL_EVENT_BYTES;
+    let Some((_,record))=selected_record(selected,execution,max)? else{return Ok(None)};
+    let Some(link)=record.write_commit() else{return Ok(None)};
+    selected_commit(selected,link)
+}
+
 pub(super) fn selected_commit(
     selected: &mut Selected<'_, '_>,
     link: &journal::JournalWriteCommit,

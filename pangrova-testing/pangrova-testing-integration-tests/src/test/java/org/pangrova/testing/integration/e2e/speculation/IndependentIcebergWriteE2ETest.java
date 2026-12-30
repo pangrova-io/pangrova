@@ -159,7 +159,8 @@ class IndependentIcebergWriteE2ETest extends ContainerTestBase {
         boolean mixed = fleet == Fleet.SHARED || fleet == Fleet.CONCURRENT;
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
-            var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
+            var endpoint = fleet==Fleet.RTREE ? IndependentIndexCommitScope.startRetainedMinio(minio)
+                    : IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
             try {
                 configure.accept(processes);
                 processes.allowCatalog("lake", "db");

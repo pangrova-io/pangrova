@@ -400,6 +400,7 @@ impl OriginalSource {
                 .unwrap(),
             expected_base_head_revision: self.reservation.base_head_revision,
             expected_base_version: self.reservation.base_version,
+            genesis_sql: None,
         }
     }
     fn current<'a>(

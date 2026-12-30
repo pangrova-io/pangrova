@@ -26,6 +26,55 @@ class GenerationClientTest {
     }
 
     @Test
+    void reportedCohortRequiresTheExactGrantedUnpublishedExport() {
+        var job = input(List.of(PAGE));
+        var at = java.time.Instant.ofEpochSecond(10);
+        var grant = new GenerationClient.Grant(ByteString.copyFrom(Sha256Digests.sha256().digest(job.canonical())),
+                java.util.Set.of("reader"));
+        var progress = java.util.Optional.of(new GenerationClient.ReportedProgress(1, 1, 9, at));
+        var result = new GenerationClient.Work(job, java.util.Optional.empty(), java.util.Optional.empty(),
+                java.util.Optional.of(grant), java.util.Optional.empty(), java.util.Optional.empty(), progress);
+        assertThat(result.publication()).isEmpty();
+        assertThat(result.reported().orElseThrow().lastCompletedAt()).isEqualTo(at);
+        assertThatThrownBy(() -> new GenerationClient.Work(job, java.util.Optional.empty(), java.util.Optional.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty(), progress))
+                .isInstanceOf(StatusRuntimeException.class);
+        assertThatThrownBy(() -> new GenerationClient.Work(job, java.util.Optional.of(0), java.util.Optional.empty(),
+                java.util.Optional.of(grant), java.util.Optional.empty(), java.util.Optional.empty(), progress))
+                .isInstanceOf(StatusRuntimeException.class);
+        assertThatThrownBy(() -> new GenerationClient.Work(job, java.util.Optional.empty(), java.util.Optional.empty(),
+                java.util.Optional.of(grant), java.util.Optional.of(at), java.util.Optional.empty(), progress))
+                .isInstanceOf(StatusRuntimeException.class);
+        assertThatThrownBy(() -> new GenerationClient.ReportedProgress(2, 1, 9, at))
+                .isInstanceOf(StatusRuntimeException.class);
+    }
+
+    @Test
+    void failedPageIsNeitherAnAcceptedNativeReportNorACancellation() {
+        var other = new Page("second", 1, 3, 4, 1, ByteString.copyFromUtf8("second"));
+        var initial=input(List.of(PAGE,other));
+        var job=new Submission(initial.tenant(),initial.principal(),initial.job(),"training-dataset/exact",
+                initial.generation(),initial.artifactType(),initial.executionKind(),initial.idempotency(),
+                initial.dependency(),initial.created(),initial.memory(),initial.permissions(),initial.document(),
+                initial.dispatch(),initial.pages());
+        var at=java.time.Instant.ofEpochSecond(20);
+        var failed=java.util.Optional.of(new GenerationClient.FailedPage(1,7,
+                ByteString.copyFrom(Sha256Digests.sha256().digest(new byte[]{1})),at,1));
+        var work=new GenerationClient.Work(job,java.util.Optional.empty(),java.util.Optional.empty(),
+                java.util.Optional.empty(),java.util.Optional.empty(),java.util.Optional.empty(),java.util.Optional.empty(),failed);
+        assertThat(work.failed().orElseThrow().reported()).isOne();
+        assertThat(work.cancelled()).isEmpty();
+        assertThat(work.reported()).isEmpty();
+        assertThat(work.publication()).isEmpty();
+        assertThatThrownBy(()->new GenerationClient.Work(initial,java.util.Optional.empty(),java.util.Optional.empty(),
+                java.util.Optional.empty(),java.util.Optional.empty(),java.util.Optional.empty(),java.util.Optional.empty(),failed))
+                .isInstanceOf(StatusRuntimeException.class);
+        assertThatThrownBy(()->new GenerationClient.Work(job,java.util.Optional.empty(),java.util.Optional.empty(),
+                java.util.Optional.empty(),java.util.Optional.of(at),java.util.Optional.empty(),java.util.Optional.empty(),failed))
+                .isInstanceOf(StatusRuntimeException.class);
+    }
+
+    @Test
     void canonicalInputMatchesRustAndRequiresEveryByte() {
         var expected = input(List.of(PAGE));
         var bytes = expected.canonical();

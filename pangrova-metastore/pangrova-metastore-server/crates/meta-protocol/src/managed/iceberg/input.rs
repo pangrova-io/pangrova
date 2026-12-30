@@ -26,6 +26,12 @@ pub struct IcebergInputRequest {
 pub enum IcebergReadPurpose {
     Select,
     Write,
+    /// An original foreground materialization may select exact no-snapshot schema.
+    /// This does not authorize any positive scan or native membership.
+    EmptyDeclaration {
+        owner: DdlExecutionOwner,
+        acceptance_sha256: [u8;32],
+    },
     MaterializationReader {
         intent: Box<crate::source::materialization::ReaderIntent>,
         pin_revision: u64,
@@ -96,10 +102,19 @@ impl IcebergInputRequest {
         }
         if let Some(expected) = &self.snapshot {
             revision(expected.head_revision)?;
-            if expected.snapshot_id != 0 || self.purpose != IcebergReadPurpose::Write {
+            if expected.snapshot_id != 0 || !matches!(self.purpose, IcebergReadPurpose::Write
+                | IcebergReadPurpose::EmptyDeclaration { .. }) {
                 revision(expected.snapshot_id)?;
             }
             if expected.head_sha256 == [0; 32] {
+                return Err(CodecError::Inconsistent);
+            }
+        }
+        if let IcebergReadPurpose::EmptyDeclaration { owner, acceptance_sha256 } = &self.purpose {
+            owner.require_query(owner.execution_id.as_bytes())?;
+            if *acceptance_sha256 == [0;32] || self.snapshot.as_ref().is_some_and(|s|
+                s.snapshot_id != 0 || s.head_revision != 1)
+                || self.snapshot.is_some() && self.table_uuid.is_none() {
                 return Err(CodecError::Inconsistent);
             }
         }
@@ -149,6 +164,8 @@ pub enum IcebergInputProvenance {
     SignedMetadata,
     GeneratedWrite([u8; 32]),
     OrdinaryFirstWrite([u8;32]),
+    /// Independently selected original empty declaration; zero is absent on the wire.
+    EmptyDeclaration([u8;32]),
     NativeMembership([u8; 32]),
     /// The authenticated original root may only be delivered on an exact permitted pin.
     NativeMembershipEvidence { digest:[u8;32], canonical:Vec<u8>, namespace:Box<crate::managed::format::NativeProofNamespace> },
@@ -192,6 +209,18 @@ impl IcebergSnapshot {
         let mut bytes=b"PANGROVA-ORDINARY-ICEBERG-EMPTY-WRITE-PARENT-V17\0".to_vec();
         table.append(&mut bytes)?;bytes.extend(policy);
         Ok(Self{head_revision:table.head_revision,snapshot_id:0,head_sha256:Sha256::digest(bytes).into()})
+    }
+
+    pub fn empty_declaration(table:&super::ManagedIcebergTable,proof:[u8;32])->Result<Self,CodecError> {
+        use sha2::{Digest,Sha256};
+        if table.ordinary.is_none() || table.generated.is_some() || table.format_version!=2
+            || table.head_revision!=1 || table.previous_metadata_location.is_some() || proof==[0;32] {
+            return Err(CodecError::Inconsistent);
+        }
+        let mut bytes=b"PANGROVA-ORDINARY-ICEBERG-EMPTY-DECLARATION-V17\0".to_vec();
+        table.append(&mut bytes)?;
+        bytes.extend(proof);
+        Ok(Self{head_revision:1,snapshot_id:0,head_sha256:Sha256::digest(bytes).into()})
     }
 
     /// Preserve absence of a native snapshot for generated CREATE. Zero is internal

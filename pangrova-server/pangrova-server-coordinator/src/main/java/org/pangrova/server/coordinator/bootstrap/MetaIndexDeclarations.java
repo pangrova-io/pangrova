@@ -191,7 +191,18 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
         var selected=new Selection(access,catalog,table,client,directory);
         var row=directory.rows().stream().filter(r -> r.id().equals(held.indexId()) && r.generation()==held.generation())
                 .findFirst().orElseThrow(MetaIndexDeclarations::denied);
-        if (row.activeRevision().isPresent()) return java.util.concurrent.CompletableFuture.completedFuture(null);
+        if (row.activeRevision().isPresent()) {
+            var id=new IndexAuthorityClient.Generation(row.id(),row.generation());
+            if(!(client.read(scope, Optional.of(id), access.deadline(),access.workflow()) instanceof Directory original)
+                    || !original.tableUuid().equals(held.tableId()) || !original.scope().equals(scope))throw denied();
+            var published=original.publication().orElseThrow(MetaIndexDeclarations::denied);
+            if(!published.active()||published.revision()!=row.activeRevision().orElseThrow()
+                    || !published.content().id().equals(row.id())||published.content().generation()!=row.generation()
+                    || !published.content().snapshot().equals(row.definition().snapshot())
+                    || published.content().kind()!=row.definition().type())throw denied();
+            access.requireLive();
+            return java.util.concurrent.CompletableFuture.completedFuture(null);
+        }
         var source=source(selected);
         if(!source.input().snapshot().equals(row.definition().snapshot())) throw denied();
         var prepared=prepareScalar(selected,row.definition(),source).orElseThrow(MetaIndexDeclarations::denied);

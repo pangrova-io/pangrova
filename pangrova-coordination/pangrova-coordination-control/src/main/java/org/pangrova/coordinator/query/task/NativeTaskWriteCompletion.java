@@ -130,7 +130,7 @@ final class NativeTaskWriteCompletion {
                 throw new SecurityException("Managed INSERT lacks its elected original output");
             }
             var approved = writeCommitTracker.managedApproval(queryId, state);
-            if (approved instanceof ManagedInsertAuthority.BlobGenesisApproval genesis) {
+            if (approved instanceof ManagedInsertAuthority.BlobExtentApproval genesis) {
                 genesis.requireReleased(expected.taskRequest(), report, result.commitMetadata());
             } else {
                 approved.requireIssuedReceipt(expected.taskRequest(), result.commitMetadata());

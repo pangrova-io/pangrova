@@ -121,6 +121,7 @@ fn source_policies_safe(
         return Ok(false);
     };
     for source in &capture.declaration.identity.sources {
+        let Some(source)=source.ordinary() else{return Ok(false)};
         let Some(CatalogCell::Current(catalog)) = selected.catalog(
             catalog::catalog_current_key(selected.generation, &source.catalog).map_err(err)?,
         )?
@@ -481,13 +482,15 @@ pub(crate) fn plan_reader_retirement(
             break;
         }
     }
+    let (blob_rows,blob_intents)=super::lance_blob_reader::retire(view,generation,applied,original)?;
+    rows.extend(blob_rows);
     let (paimon_rows, paimon_intents) = super::paimon_reader::retire(view, generation, applied, original)?;
     rows.extend(paimon_rows);
     let (generated_rows, generated_intents) = super::generation::reader::retire(view, generation, applied, original)?;
     rows.extend(generated_rows);
     let (index_rows,index_intents)=super::generation::native_reader::retire(view,generation,applied,original)?;
     rows.extend(index_rows);
-    let terminal_preimage = if intents.is_empty() && paimon_intents.is_empty() && generated_intents.is_empty() && index_intents.is_empty() {
+    let terminal_preimage = if intents.is_empty() && blob_intents.is_empty() && paimon_intents.is_empty() && generated_intents.is_empty() && index_intents.is_empty() {
         None
     } else {
         let Some((_, journal)) = journal::execution_journal(
@@ -509,6 +512,7 @@ pub(crate) fn plan_reader_retirement(
                 || r.acceptance!=accepted.accepted.acceptance_sha256)
             || generated_intents.iter().any(|r| r.owner != accepted.original_owner
                 || r.subject != accepted.subject || r.acceptance != accepted.accepted.acceptance_sha256)
+            || blob_intents.iter().any(|i| i.owner!=accepted.original_owner || i.actor!=accepted.subject || i.acceptance!=accepted.accepted.acceptance_sha256)
             || paimon_intents.iter().any(|intent| intent.owner != accepted.original_owner
                 || intent.actor != accepted.subject || intent.acceptance != accepted.accepted.acceptance_sha256)
             || intents.iter().any(|intent| {

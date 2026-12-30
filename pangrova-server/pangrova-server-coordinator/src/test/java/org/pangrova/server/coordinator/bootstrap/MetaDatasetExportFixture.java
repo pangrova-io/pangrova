@@ -83,6 +83,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Metadata fencing fixture. Worker enrollment is live. Page reports are captured at the protocol boundary. */
 public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixture {
     private org.pangrova.testfixtures.iceberg.DatasetIcebergSnapshot sourceTable;
+    private org.pangrova.testfixtures.iceberg.DatasetIcebergSnapshot tagsTable;
+    boolean includeSecondTable() { return false; }
+    org.pangrova.testfixtures.iceberg.DatasetIcebergSnapshot sourceTable() { return sourceTable; }
+    org.pangrova.testfixtures.iceberg.DatasetIcebergSnapshot tagsTable() { return java.util.Objects.requireNonNull(tagsTable); }
+    String originalSnapshot() { return sourceTable.snapshot(); }
+
     static final String WORKER = "worker-alpha";
     static final WorkerExecutionIdentity IDENTITY = WorkerExecutionIdentity.newBuilder()
             .setAdmissionDomainId("00000000-0000-0000-0000-000000000001")
@@ -92,7 +98,13 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
         sourceTable = new org.pangrova.testfixtures.iceberg.DatasetIcebergSnapshot();
         var manifest = java.nio.file.Files.createTempFile(work, "retained-source", ".bin");
         sourceTable.publish(manifest);
-        var authority = MetaFileFixture.datasetExport(work, manifest);
+        java.nio.file.Path tags = null;
+        if (includeSecondTable()) {
+            tagsTable=new org.pangrova.testfixtures.iceberg.DatasetIcebergSnapshot("tags");
+            tags=java.nio.file.Files.createTempFile(work,"retained-tags",".bin");
+            tagsTable.publish(tags);
+        }
+        var authority = tags==null ? MetaFileFixture.datasetExport(work, manifest) : MetaFileFixture.datasetExport(work,manifest,tags);
         authority.installManagedLake();
         return authority;
     }
@@ -102,7 +114,8 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
         try {
             super.close();
         } finally {
-            if (sourceTable != null) sourceTable.close();
+            try { if (sourceTable != null) sourceTable.close(); }
+            finally { if(tagsTable!=null) tagsTable.close(); }
         }
     }
 
@@ -153,7 +166,7 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
                 .setResources(OperatorResourceRequirement.newBuilder().setObjectStoreReadBytes(budget)
                         .setObjectStoreWriteBytes(budget));
         var bindings = OperatorBindingSet.newBuilder().addBindings(operator).build();
-        var stage = GenerationStageGraph.StagePlan.of(0, 1, GenerationPageKind.RELATIONAL_PARTITION,
+        var stage = GenerationStageGraph.StagePlan.of(0, job.expectedPages(), GenerationPageKind.RELATIONAL_PARTITION,
                 selected.logical().normalizedPlan(), GenerationStageTemplate.of(bindings.toByteArray(), List.of(), List.of()),
                 List.of(), List.of(), true);
         var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
@@ -164,13 +177,14 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
         var request = new CatalogExportRequest(id.tenantId(), CatalogExportKind.TRAINING_DATASET, id.catalogName(),
                 id.schemaName(), id.datasetName(), 1, job.stagingGeneration(), job.artifactId(), job.jobId(),
                 job.dependencySet().sha256(), "owner", now);
-        var page = new GenerationPage(job.jobId(), "terminal-0", 0, 0, 0, GenerationPageKind.RELATIONAL_PARTITION,
-                List.of(), List.of(), 3);
+        var pages = java.util.stream.IntStream.range(0,job.expectedPages()).mapToObj(rank ->
+                new GenerationPage(job.jobId(), "terminal-"+rank, 0, rank, rank, GenerationPageKind.RELATIONAL_PARTITION,
+                        List.of(), List.of(), rank==0 ? 3 : 1)).toList();
         String storage = Base64.getEncoder().encodeToString(binding.getStorageAuthority().toByteArray());
         var lifecycle = store();
-        var enrolled = lifecycle.bindExport(selected.key(), request, job, dispatch, List.of(page), storage, now);
+        var enrolled = lifecycle.bindExport(selected.key(), request, job, dispatch, pages, storage, now);
         assertThat(enrolled.state()).isEqualTo(TrainingDatasetState.PUBLISHING);
-        assertThat(lifecycle.bindExport(selected.key(), request, job, dispatch, List.of(page), storage, now))
+        assertThat(lifecycle.bindExport(selected.key(), request, job, dispatch, pages, storage, now))
                 .isEqualTo(enrolled);
     }
 
@@ -233,17 +247,27 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
         MetaDatasetExportFixture fixture = new MetaDatasetExportFixture() {};
         try {
             fixture.start(directory);
-            fixture.cancelledOriginals();
+            fixture.terminalOriginals(false);
         } finally {
             fixture.close();
         }
     }
 
-    private void cancelledOriginals() throws Exception {
+    static void verifyFailedOriginals(java.nio.file.Path directory) throws Exception {
+        MetaDatasetExportFixture fixture = new MetaDatasetExportFixture() {};
+        try {
+            fixture.start(directory);
+            fixture.terminalOriginals(true);
+        } finally {
+            fixture.close();
+        }
+    }
+
+    private void terminalOriginals(boolean failSecond) throws Exception {
         var retention = now.plusSeconds(120);
-        var version = declare("cancelled_training", TrainingDatasetReadStrategy.MATERIALIZED, retention);
+        var version = declare(failSecond ? "failed_training" : "cancelled_training", TrainingDatasetReadStrategy.MATERIALIZED, retention);
         var key = version.key();
-        var job = job(key.id(),now,1,version.logical().sourceSnapshots());
+        var job = job(key.id(),now,failSecond ? 2 : 1,version.logical().sourceSnapshots());
         bind(version, job, binding(job, true), 4096);
         var runtime = meta.runtime();
         var jobs = new MetaGenerationJobs(meta::runtime);
@@ -270,20 +294,57 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
             var work = client.work(id.tenantId(),id.jobId(),deadline,wf).orElseThrow();
             client.complete(work,MetaQueryOwner.from(runtime).requireOwner(anchor,id.executionId(),deadline),
                     lease.ownerEpoch(),0,lease.fencingToken(),report,deadline,wf);
-            assertThat(jobs.findJob(id.tenantId(),id.jobId()).orElseThrow().state()).isEqualTo(GenerationJobState.READY_TO_PUBLISH);
-            assertThat(jobs.cancelJob(id.tenantId(),id.jobId(),"cancel pending publish",Instant.now())).isTrue();
-            assertThat(jobs.findJob(id.tenantId(),id.jobId()).orElseThrow().state()).isEqualTo(GenerationJobState.CANCELLED);
+            List<GenerationPageCompletion> survived;
+            if (failSecond) {
+                var running=jobs.findJob(id.tenantId(),id.jobId()).orElseThrow();
+                assertThat(running.completedPages()).isOne();
+                assertThat(running.state()).isEqualTo(GenerationJobState.RUNNING);
+                // No pre-send failure may retire a page already issued to Native.
+                assertThatThrownBy(()->jobs.failPage(lease,"cannot replace a sent command",Instant.now()))
+                        .isInstanceOf(RuntimeException.class);
+                var missing=jobs.claimNextPage(id.tenantId(),id.jobId(),anchor,meta.epoch(),Duration.ofSeconds(30),Instant.now())
+                        .orElseThrow();
+                assertThat(missing.pageId()).isEqualTo("terminal-1");
+                // Real dispatcher entry: the confirmed original second page allows exactly one attempt.
+                assertThat(jobs.retryPage(missing,Instant.now().plusSeconds(5),"pre-send failure",Instant.now())).isTrue();
+                var failed=client.work(id.tenantId(),id.jobId(),deadline,wf).orElseThrow();
+                assertThat(failed.cancelled()).isEmpty();
+                assertThat(failed.publication()).isEmpty();
+                assertThat(failed.failed()).get().satisfies(f->{
+                    assertThat(f.rank()).isOne();
+                    assertThat(f.fence()).isEqualTo(missing.fencingToken());
+                    assertThat(f.reported()).isOne();
+                    assertThat(f.reason().toByteArray()).isEqualTo(Sha256Digests.sha256().digest(
+                            "pre-send failure".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                });
+                assertThat(client.completion(failed,1,deadline,wf)).isEmpty();
+                assertThat(jobs.findJob(id.tenantId(),id.jobId()).orElseThrow().state()).isEqualTo(GenerationJobState.FAILED);
+                survived=jobs.failedReceipts(id.tenantId(),id.jobId());
+            } else {
+                assertThat(jobs.findJob(id.tenantId(),id.jobId()).orElseThrow().state()).isEqualTo(GenerationJobState.READY_TO_PUBLISH);
+                assertThat(jobs.cancelJob(id.tenantId(),id.jobId(),"cancel pending publish",Instant.now())).isTrue();
+                assertThat(jobs.findJob(id.tenantId(),id.jobId()).orElseThrow().state()).isEqualTo(GenerationJobState.CANCELLED);
+                survived=jobs.cancelledReceipts(id.tenantId(),id.jobId(),1);
+            }
             assertThat(jobs.published(id.tenantId(),id.jobId())).isEmpty();
-            assertThat(jobs.cancelledReceipts(id.tenantId(),id.jobId(),1)).singleElement().satisfies(r -> {
+            assertThat(survived).singleElement().satisfies(r -> {
                 assertThat(r.reportBytes()).isEqualTo(report);
                 assertThat(r.outputs()).containsExactlyElementsOf(outputs);
             });
+            store().retire(key,now);
+            var open=store().operation().require(key);
+            assertThat(open.failedReceiptCount()).isEmpty();
+            assertThat(open.cancelledReceiptCount()).isEmpty();
+            assertThat(store().claimSourceReleases(key,retention.plusSeconds(1))).isEmpty();
+            assertThat(store().artifactReclaimCandidates(key,2,retention.plusSeconds(1),Optional.empty())).isEmpty();
         } finally {
             assertThat(anchors.release(anchor)).isTrue();
         }
         var expired=retention.plusSeconds(1);
         var lifecycle=store();
         lifecycle.retire(key,now);
+        var retired=store().operation().require(key);
+        assertThat(failSecond?retired.failedReceiptCount():retired.cancelledReceiptCount()).hasValue(1);
         var holds=lifecycle.claimSourceReleases(key,expired);
         assertThat(holds).singleElement().satisfies(h->lifecycle.acknowledgeSourceRelease(h,expired));
         for (var original:outputs) {
@@ -292,10 +353,18 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
             var receipt=receipts.get(0);
             assertThat(receipt.exactRevision()).isEqualTo(original.exactRevision());
             assertThat(receipt.objectId()).isEqualTo(original.objectId());
+            if(failSecond){
+                var rev=original.exactRevision().orElseThrow();
+                var foreign=new ExactObjectRevision(StorageType.S3,"b".repeat(64),rev.objectKey(),rev.versionId(),rev.sizeBytes());
+                assertThatThrownBy(()->lifecycle.reserveArtifactReclaim(key,receipt,foreign,expired))
+                        .isInstanceOf(RuntimeException.class);
+            }
             assertThat(lifecycle.reserveArtifactReclaim(key,receipt,original.exactRevision().orElseThrow(),expired)).isTrue();
             assertThat(store().recordArtifactReclaimed(key,DatasetRetentionPollOracle.observed(receipt),expired)).isTrue();
         }
-        assertThat(store().finishRetirement(key,expired).state()).isEqualTo(TrainingDatasetState.RETIRED);
+        var terminal = failSecond ? TrainingDatasetState.RETIRING : TrainingDatasetState.RETIRED;
+        assertThat(store().finishRetirement(key,expired).state()).isEqualTo(terminal);
+        assertThat(store().finishRetirement(key,expired.plusSeconds(1)).state()).isEqualTo(terminal);
         assertThat(jobs.published(id.tenantId(),id.jobId())).isEmpty();
     }
 
@@ -415,7 +484,7 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
         }
     }
 
-    private static GenerationPageCompletion completion(GenerationLease lease, byte[] report,
+    static GenerationPageCompletion completion(GenerationLease lease, byte[] report,
             List<GenerationOutput> outputs) {
         return new GenerationPageCompletion(lease.tenantId(), lease.jobId(), lease.pageId(), lease.fencingToken(),
                 lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report), outputs, Instant.now(),
@@ -431,7 +500,7 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
                         AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty());
     }
 
-    private static ArtifactWriteBinding binding(GenerationJob job, boolean typed) {
+    static ArtifactWriteBinding binding(GenerationJob job, boolean typed) {
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setConnectorProvider("iceberg")
                 .setCatalogIncarnationId("iceberg-inc").setCatalogRevision(1)
                 .setConfigurationFingerprint(checksum(java.util.HexFormat.of().parseHex(SHA))).build();
@@ -475,10 +544,10 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
                                 .setFencingToken(owner.fencingToken())).build();
     }
 
-    private static byte[] report(GenerationJob job, GenerationLease lease, GenerationExecutionOwner owner,
+    static byte[] report(GenerationJob job, GenerationLease lease, GenerationExecutionOwner owner,
             List<GenerationOutput> outputs) {
         String execution = new GenerationJobKey(job.tenantId(), job.jobId()).executionId();
-        boolean logical = job.dependencySet().tabularInputs().orElseThrow().logicalTypesSha256().isPresent();
+        boolean logical = job.dependencySet().tabularInputs().flatMap(GenerationDependencySet.TabularInputs::logicalTypesSha256).isPresent();
         var work = ArtifactWorkReport.newBuilder().setJobId(execution).setPageId(lease.pageId())
                 .setFencingToken(lease.fencingToken()).setSourceId(job.sourceId())
                 .setSourceSnapshot(job.sourceSnapshot()).setStagingGeneration(job.stagingGeneration())
@@ -589,7 +658,7 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
                 "native-build", "", "training-export-job", expectedPages, 0, GenerationJobState.QUEUED, 0, now, now, now);
     }
 
-    private static io.substrait.proto.NamedStruct trainingSchema() {
+    static io.substrait.proto.NamedStruct trainingSchema() {
         return io.substrait.proto.NamedStruct.newBuilder().addNames("label")
                 .setStruct(io.substrait.proto.Type.Struct.newBuilder()
                         .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)
@@ -598,13 +667,13 @@ public abstract class MetaDatasetExportFixture extends MetaDatasetAuthorityFixtu
                 .build();
     }
 
-    private static GenerationJob job(TrainingDatasetId id, Instant now, int expectedPages,
+    static GenerationJob job(TrainingDatasetId id, Instant now, int expectedPages,
             Map<String, String> snapshots) {
         return job(id, now, expectedPages, snapshots, "s3://warehouse/training-generation",
                 "training-export-job", "generation");
     }
 
-    private static GenerationJob job(TrainingDatasetId id, Instant now, int expectedPages,
+    static GenerationJob job(TrainingDatasetId id, Instant now, int expectedPages,
             Map<String, String> snapshots, String stagingUri, String idempotency, String generation) {
         return new GenerationJob(id.tenantId(), idempotency, "training-dataset/" + SHA,
                 GenerationOutputTypeIds.TABULAR_EXPORT, generation, "lake.raw.source", snapshots.get("lake.raw.source"),

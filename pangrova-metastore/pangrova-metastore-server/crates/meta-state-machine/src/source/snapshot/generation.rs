@@ -7,6 +7,52 @@ use meta_protocol::source::generation::{
 };
 use std::io;
 impl SourceSnapshotContext<'_, '_> {
+    pub(super) fn check_dataset_release(&mut self,row:&meta_protocol::source::training::Row)->io::Result<()>{
+        use meta_protocol::{state::{authoritative_anchor_key,AnchorState},source::generation::{control,execution_digest,
+            evidence::{evidence_key,publication_key}}};
+        use std::fmt::Write;
+        let g=self.generation;let tenant=&row.id.tenant;let job=&row.control.job;
+        let mut execution=String::from("artifact:");for b in execution_digest(tenant,job){write!(&mut execution,"{b:02x}").map_err(err)?;}
+        let (ar,anchor)=AnchorState::decode(&self.raw(&authoritative_anchor_key(g,&execution).map_err(err)?)?).map_err(err)?;
+        let current=self.optional_record(row.id.key(g).map_err(err)?)?.ok_or_else(||err("missing releasing Dataset"))?;
+        if ar>=current.revision || !anchor.retired || anchor.anchor.execution_id!=execution || row.control.stage<5 {
+            return Err(err("Dataset source release preceded original execution retirement"));
+        }
+        let header=self.optional_record(row_key(g,tenant,job,0).map_err(err)?)?.ok_or_else(||err("missing release original export"))?;
+        let SourceRelativeValue::Source(SourceCell::Generation(h))=&header.value else{return Err(err("wrong Dataset release original"));};
+        let bytes=crate::source::generation::verify(g,header.revision,h,|k| {
+            let Some(v)=self.optional_record(k)? else{return Ok(None)};
+            match v.value{SourceRelativeValue::Source(SourceCell::Generation(c))=>Ok(Some((v.revision,*c))),_=>Err(err("wrong export record"))}
+        })?.ok_or_else(||err("missing original Dataset export chunks"))?;
+        let b=&h.binding;let input=b.decode(&bytes).map_err(err)?;
+        if input.tenant!=*tenant || input.job!=*job || input.principal!=row.principal || input.execution_kind!="EXPORT" {
+            return Err(err("Dataset release differs from original export owner"));
+        }
+        if let Some(p)=self.optional_record(publication_key(g,tenant,job).map_err(err)?)?{
+            if p.revision>=current.revision || !matches!(&p.value,SourceRelativeValue::Source(SourceCell::Generation(c))
+                if c.binding==*b && matches!(c.record,Record::Published(_))){return Err(err("foreign export publication at release"));}
+            return Ok(()); // check_generation separately verifies all original published receipts.
+        }
+        let end=self.optional_record(control::key(g,tenant,job).map_err(err)?)?.ok_or_else(||err("missing export drain decision"))?;
+        let SourceRelativeValue::Source(SourceCell::Generation(c))=&end.value else{return Err(err("foreign terminal export"));};
+        let Record::Control(state)=&c.record else{return Err(err("missing export scheduling decision"));};
+        if c.binding!=*b || state.after.is_some() || end.revision>=current.revision || state.failure.is_some() && row.control.stage==6 {
+            return Err(err("invalid release of a nonterminal export"));
+        }
+        let mut count=0;
+        for rank in 0..u16::try_from(input.initial_pages().len()).map_err(err)? {
+            if let Some(e)=self.optional_record(evidence_key(g,tenant,job,rank).map_err(err)?)?{
+                if e.revision>=current.revision || !matches!(&e.value,SourceRelativeValue::Source(SourceCell::Generation(c))
+                    if c.binding==*b && matches!(&c.record,Record::Evidence(v) if v.position==rank && v.completed.is_some())){
+                    return Err(err("Dataset released while an issued task is unaccounted for"));
+                }
+                count+=1;
+            }
+        }
+        if state.failure.as_ref().is_some_and(|f|f.reported!=count){return Err(err("failed Dataset original report count changed"));}
+        Ok(())
+    }
+
     fn check_multipart(
         &mut self,
         revision: u64,
@@ -341,6 +387,42 @@ impl SourceSnapshotContext<'_, '_> {
             }
         }
         if let Record::Control(control) = &row.record {
+            if let Some(f)=&control.failure {
+                let input=b.decode(&bytes).map_err(err)?;
+                use meta_protocol::source::training::{Cell as TrainingCell,Selection};
+                let reverse=self.optional_record(Selection::Job(b.tenant.clone(),b.job.clone()).key(g).map_err(err)?)?
+                    .ok_or_else(||err("failed export missing original Dataset job"))?;
+                let SourceRelativeValue::Source(SourceCell::TrainingDataset(ix))=&reverse.value else{return Err(err("invalid failed Dataset index"));};
+                let TrainingCell::Job(id,job)=ix.as_ref() else{return Err(err("invalid failed Dataset job identity"));};
+                let primary=self.optional_record(id.key(g).map_err(err)?)?.ok_or_else(||err("missing failed Dataset owner"))?;
+                if id.tenant!=b.tenant || job!=&b.job || primary.revision!=reverse.revision
+                    || !matches!(&primary.value,SourceRelativeValue::Source(SourceCell::TrainingDataset(c))
+                        if matches!(c.as_ref(),TrainingCell::Version(row) if row.id==*id && row.control.job==*job
+                            && row.principal==input.principal && !row.intent.is_empty() && row.control.stage>=2)) {
+                    return Err(err("failed export differs from Dataset owner"));
+                }
+                let leased=self.optional_record(lease_key(g,&b.tenant,&b.job,f.position).map_err(err)?)?
+                    .ok_or_else(||err("failed page missing original lease"))?;
+                let current=self.optional_record(progress_key(g,&b.tenant,&b.job).map_err(err)?)?
+                    .ok_or_else(||err("failed page missing original claim frontier"))?;
+                if input.execution_kind!="EXPORT" || input.artifact_type!="TABULAR_EXPORT" || !input.artifact.starts_with("training-dataset/")
+                    || control.after.is_some() || leased.revision>=revision || current.revision>=revision
+                    || !matches!(&leased.value,SourceRelativeValue::Source(SourceCell::Generation(c)) if c.binding==*b
+                        && matches!(&c.record,Record::Leased(l) if l.position==f.position && l.fence==f.fence && l.until>control.at))
+                    || !matches!(&current.value,SourceRelativeValue::Source(SourceCell::Generation(c)) if c.binding==*b
+                        && matches!(c.record,Record::Progress{claimed,total} if claimed==f.reported+1 && f.position<claimed
+                             && usize::from(total)==input.initial_pages().len()))
+                    || self.optional_record(evidence_key(g,&b.tenant,&b.job,f.position).map_err(err)?)?.is_some() {
+                    return Err(err("failed page conflicts with original issuance/lease/progress"));
+                }
+                match self.optional_record(Reported::key(g,b,input.created).map_err(err)?)? {
+                    None if f.reported==0 => {},
+                    Some(r) if r.revision<revision && matches!(&r.value,SourceRelativeValue::Source(SourceCell::Generation(c))
+                        if c.binding==*b && matches!(&c.record,Record::Reported(p) if p.positions.len()==usize::from(f.reported)
+                            && !p.positions.contains(&f.position) && p.positions.iter().all(|n|*n<=f.reported))) => {},
+                    _=>return Err(err("failed page original report count differs")),
+                }
+            }
             if control.after.is_none()
                 && self
                     .optional_record(

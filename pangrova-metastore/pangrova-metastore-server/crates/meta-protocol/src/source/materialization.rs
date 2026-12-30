@@ -14,6 +14,10 @@ use crate::{
     storage::{self, CodecError, Cursor, Kind},
 };
 
+mod dependency;
+pub use dependency::*;
+mod retained;
+pub use retained::*;
 mod empty_task;
 pub use empty_task::*;
 mod bootstrap;
@@ -253,6 +257,9 @@ impl MaterializationHead {
 pub enum MaterializationCell {
     Clock(String),
     Bootstrap(Box<BootstrapClaim>),
+    RetainedSource(Box<RetainedSourceUse>),
+    RetainedHold(Box<RetainedSourceHold>),
+    Dependency(Box<DependencyLink>),
     Schedule(Box<ScheduleRecord>),
     Reader(Box<ReaderRow>),
     ReaderHold(Box<ReaderHold>),
@@ -265,6 +272,7 @@ pub enum MaterializationCell {
         original: Box<Refresh>,
         accepted_at: InstantValue,
         history_origin:Option<history::AttemptOrigin>,
+        retained_target_sha256:Option<crate::index::Hash>,
     },
     Capture(Box<Capture>),
     Declared(Box<Declaration>),
@@ -277,6 +285,9 @@ impl MaterializationCell {
     pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
         match self {
             Self::Bootstrap(v) => v.key(generation),
+            Self::RetainedSource(v) => v.key(generation),
+            Self::RetainedHold(v) => v.key(generation),
+            Self::Dependency(v)=>v.key(generation),
             Self::Schedule(v) => v.key(generation),
             Self::Reader(v) => v.key(generation),
             Self::ReaderHold(v) => v.key(generation),
@@ -302,6 +313,9 @@ impl MaterializationCell {
         }
         let mut p = Vec::new();
         match self {
+            Self::RetainedSource(v) => { p.push(retained::RETAINED_SOURCE); v.append(&mut p,revision)?; }
+            Self::RetainedHold(v) => { p.push(retained::RETAINED_HOLD); v.append(&mut p,revision)?; }
+            Self::Dependency(v)=>v.append(&mut p,revision)?,
             Self::Bootstrap(v) => {
                 if v.definition_revision != revision { return Err(CodecError::Inconsistent); }
                 p.push(bootstrap::BOOTSTRAP);
@@ -354,6 +368,7 @@ impl MaterializationCell {
                 original,
                 accepted_at,
                 history_origin,
+                retained_target_sha256,
             } => {
                 if let Some(origin)=history_origin {origin.require_refresh(original,revision)?;}
                 p.push(ACCEPTED_REFRESH_PAYLOAD);
@@ -361,6 +376,7 @@ impl MaterializationCell {
                 accepted_at.validate()?;
                 accepted_at.append(&mut p);
                 history::AttemptOrigin::append_optional(*history_origin,&mut p)?;
+                retained::append_commitment(*retained_target_sha256,*history_origin,&mut p)?;
             }
             Self::Capture(row) => {
                 p.push(ACCEPTED_CAPTURE_PAYLOAD);
@@ -400,6 +416,9 @@ impl MaterializationCell {
         )?;
         let mut r = Cursor::new(payload);
         let value = match r.u8()? {
+            tag @ (DependencyLink::DIRECT|DependencyLink::REVERSE)=>Self::Dependency(Box::new(DependencyLink::read(tag,&mut r)?)),
+            retained::RETAINED_SOURCE => Self::RetainedSource(Box::new(RetainedSourceUse::read(&mut r)?)),
+            retained::RETAINED_HOLD => Self::RetainedHold(Box::new(RetainedSourceHold::read(&mut r)?)),
             bootstrap::BOOTSTRAP => Self::Bootstrap(Box::new(BootstrapClaim::read(&mut r)?)),
             schedule::SCHEDULE => Self::Schedule(Box::new(ScheduleRecord::read(&mut r)?)),
             reader::READER => Self::Reader(Box::new(ReaderRow::read(&mut r)?)),
@@ -416,6 +435,7 @@ impl MaterializationCell {
                 original: Box::new(Refresh::read(&mut r)?),
                 accepted_at: InstantValue::read(&mut r)?,
                 history_origin:history::AttemptOrigin::read_optional(&mut r)?,
+                retained_target_sha256:retained::read_commitment(&mut r)?,
             },
             ACCEPTED_CAPTURE_PAYLOAD => Self::Capture(Box::new(Capture::read(&mut r)?)),
             DECLARED => Self::Declared(Box::new(Declaration::read(&mut r)?)),
@@ -434,6 +454,8 @@ impl MaterializationCell {
 
 #[derive(Clone, Debug)]
 pub struct PublicationQuery {
+    pub physical:Option<PhysicalQuery>,
+    pub retained:Option<PhysicalQuery>,
     pub reader: Option<ReaderIntent>,
     pub history: Option<HistoryQuery>,
     pub tenant: String,
@@ -444,6 +466,13 @@ pub struct PublicationQuery {
 
 impl PublicationQuery {
     pub fn validate(&self) -> Result<(), CodecError> {
+        if self.physical.is_some() && self.retained.is_some(){return Err(CodecError::Inconsistent);}
+        if let Some(physical)=self.physical.as_ref().or(self.retained.as_ref()) {
+            physical.name.append(&mut Vec::new())?;
+            if physical.name.tenant!=self.tenant || physical.generation==[0;16] || self.reader.is_some()
+                || self.history.is_some() || crate::managed::iceberg::VisibleNames::reserved_table(&physical.name.table)
+                || physical.name.schema==CANDIDATE_SCHEMA {return Err(CodecError::Inconsistent);}
+        }
         if let Some(reader) = &self.reader {
             reader.append(&mut Vec::new())?;
             if self.history.is_some()
@@ -472,7 +501,31 @@ impl PublicationQuery {
     }
 }
 
+#[derive(Clone,Debug)]
+pub struct PhysicalQuery {
+    pub name:TableIdentity,
+    pub generation:[u8;16],
+}
+#[derive(Clone,Debug)]
+pub struct PhysicalObservation {
+    pub generation:ReaderGeneration,
+    pub canonical_membership:Vec<u8>,
+    pub membership_sha256:[u8;32],
+    pub physical_root:String,
+    pub metadata_uri:String,
+    pub attempt:history::RefreshHistory,
+    pub schedule:Box<ScheduleRecord>,
+}
+
 /// A read projection only. The source records remain the immutable capture and its declaration.
+#[derive(Clone, Debug)]
+pub struct RetainedObservation {
+    pub generation:[u8;16],
+    pub incarnation:[u8;16],
+    pub attempt:history::RefreshHistory,
+    pub sources:Vec<RetainedSourceUse>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PublishedDeclaration {
     pub definition: Declaration,
@@ -489,9 +542,12 @@ pub struct PublishedCommit {
 
 #[derive(Clone, Debug)]
 pub struct PublicationRead {
+    pub physical:Option<PhysicalObservation>,
+    pub retained:Option<RetainedObservation>,
     pub reader: Option<(u64, ReaderRow)>,
     pub reader_location: Option<(String, String)>,
     pub refreshes: Vec<history::RefreshHistory>,
+    pub dependencies:Vec<history::DependencyHistory>,
     pub gc: Vec<history::GcHistory>,
     pub valid_through: InstantValue,
     pub revision: u64,

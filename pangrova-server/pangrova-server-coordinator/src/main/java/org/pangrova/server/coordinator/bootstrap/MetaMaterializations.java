@@ -69,7 +69,7 @@ record MetaMaterializations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalo
         factory.registerTask(RefreshMaterializedViewStatement.class, new RefreshTask<>(this, plans));
         factory.registerTask(ShowMaterializationRefreshHistoryStatement.class,
                 (s, c) -> select(c).refreshHistory(s.object()));
-        factory.registerTask(ShowMaterializationDependenciesStatement.class, (s, c) -> { throw unavailable(); });
+        factory.registerTask(ShowMaterializationDependenciesStatement.class,(s,c)->select(c).dependencyHistory(s.object()));
         factory.registerTask(ShowMaterializationGcHistoryStatement.class, (s, c) -> select(c).gcHistory(s.object()));
     }
 

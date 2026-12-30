@@ -1188,6 +1188,21 @@ pub(super) fn ordinary_owner(
         && record.require_original_admission(&admission).is_ok())
 }
 
+pub(in crate::source) fn accepted_foreground_original(selected: &mut Selected<'_, '_>, query: &str,
+    admission: &OriginalQueryAdmission) -> io::Result<Option<(published::DdlExecutionOwner, [u8;32])>> {
+    let max = meta_protocol::journal::provider::MAX_JOURNAL_EVENT_BYTES;
+    let Some((revision, record)) = selected_record(selected, query, max)? else { return Ok(None); };
+    let Some(accepted) = record.active_accepted() else { return Ok(None); };
+    if accepted.terminal.is_some() || accepted.subject != admission.owner || accepted.original_owner.execution_id != query
+        || accepted.assignment_statement_sha256.is_some() || record.require_original_admission(admission).is_err()
+    { return Ok(None); }
+    let expected = QueryJournalIdempotency::for_record(&record, max).map_err(err)?;
+    let pair = selected_index(selected, &expected.principal, expected.idempotency_key_sha256)?;
+    if selected.exhausted { return Ok(None); }
+    if pair != Some((revision, expected)) { return Err(err("foreground SQL original primary/index mismatch")); }
+    Ok(Some((accepted.original_owner.clone(), accepted.accepted.acceptance_sha256)))
+}
+
 fn selected_record(
     selected: &mut Selected<'_, '_>,
     query: &str,

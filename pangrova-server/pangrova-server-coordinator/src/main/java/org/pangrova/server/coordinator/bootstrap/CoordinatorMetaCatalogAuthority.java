@@ -45,6 +45,11 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
     private final Supplier<CoordinatorMetaRuntime> selected;
     private final Optional<MetaExternalLanceRead> externalLance;
     private final Optional<MetaPaimonRead> paimon;
+    private final Optional<MetaProtectedLanceRead> protectedLance;
+
+    Optional<MetaProtectedLanceRead> protectedLance() {
+        return protectedLance;
+    }
 
     Optional<MetaPaimonRead> paimon() {
         return paimon;
@@ -70,6 +75,13 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
 
     CoordinatorMetaCatalogAuthority(Supplier<CoordinatorMetaRuntime> selected,
             Optional<MetaExternalLanceRead> externalLance, Optional<MetaPaimonRead> paimon) {
+        this(selected, externalLance, paimon, Optional.empty());
+    }
+
+    CoordinatorMetaCatalogAuthority(Supplier<CoordinatorMetaRuntime> selected,
+            Optional<MetaExternalLanceRead> externalLance, Optional<MetaPaimonRead> paimon,
+            Optional<MetaProtectedLanceRead> protectedLance) {
+        this.protectedLance = Objects.requireNonNull(protectedLance);
         this.paimon = Objects.requireNonNull(paimon);
         this.externalLance = Objects.requireNonNull(externalLance);
         this.selected = Objects.requireNonNull(selected, "selected");

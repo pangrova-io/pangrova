@@ -856,9 +856,16 @@ public final class TrainingDatasetStatementService {
     }
 
     static boolean ossTensorSnapshot(SnapshotRead read) {
-        return read.logical() != null && read.version().definition().source().location().startsWith("oss://")
-                && ConnectorFormat.LANCE.formatName().equals(read.version().definition().source().format())
-                && tensorDefinition(read.logical().definitionJson());
+        return read.logical() != null && ossTensorSnapshot(read.version().definition(), read.logical());
+    }
+
+    /** The existing public OSS tensor strategy, evaluated before sealing a physical manifest. */
+    public static boolean ossTensorSnapshot(
+            org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition definition,
+            org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion logical) {
+        return definition.source().location().startsWith("oss://")
+                && ConnectorFormat.LANCE.formatName().equals(definition.source().format())
+                && tensorDefinition(logical.definitionJson());
     }
 
     private static void requirePublicOssProjection(TrainingDatasetDefinitionValidator.Definition definition,

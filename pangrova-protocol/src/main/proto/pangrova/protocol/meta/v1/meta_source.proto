@@ -256,6 +256,8 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_ICEBERG_CREATE_SEED = 97;
   SOURCE_INTENT_KIND_ORDINARY_ICEBERG_APPEND = 98;
   SOURCE_INTENT_KIND_PAIMON_READER = 99;
+  SOURCE_INTENT_KIND_LANCE_PROTECTED_READ = 100;
+  SOURCE_INTENT_KIND_LANCE_BLOB_READER = 101;
   SOURCE_INTENT_KIND_GENERATION = 78;
   SOURCE_INTENT_KIND_COMPACTION_PAGE = 70;
   SOURCE_INTENT_KIND_TABLE_MAINTENANCE = 71;
@@ -320,6 +322,8 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope iceberg_create_seed = 77;
     IntentEnvelope ordinary_iceberg_append = 78;
     IntentEnvelope paimon_reader = 79;
+    IntentEnvelope lance_protected_read = 80;
+    IntentEnvelope lance_blob_reader = 81;
     IntentEnvelope generation = 59;
     IntentEnvelope compaction_page = 51;
     IntentEnvelope table_maintenance = 52;
@@ -599,6 +603,7 @@ message ReadIndexDirectoryRequest {
   optional bytes publication_index = 11;
   optional uint32 publication_generation = 12;
   optional bool retained_generation = 13;
+  optional bytes index_reference_candidate = 14; // Exact known original, for selected independent observer only.
 }
 
 message IndexDefinitionObservation {
@@ -660,6 +665,7 @@ message IndexDirectoryObservation {
   repeated IndexDefinitionObservation rows = 15;
   IndexPublicationObservation publication = 16;
   NativeIndexGenerationObservation native_generation = 17;
+  optional bytes index_reference_candidate = 18; // Selected immutable previous and acknowledged candidate evidence.
 }
 
 message ReadIndexDirectoryResponse {
@@ -721,6 +727,8 @@ message SourceAuthorityMutationReceipt {
     bytes ordinary_iceberg_append_sha256 = 80;
     bytes paimon_reader_sha256 = 81;
     bytes native_origin_observation_sha256 = 82;
+    bytes lance_protected_read_sha256 = 83;
+    bytes lance_blob_reader_sha256 = 84;
     bytes generation_sha256 = 61;
     bytes compaction_page_sha256 = 53;
     bytes table_maintenance_sha256 = 54;
@@ -1787,6 +1795,49 @@ message ReadMaterializationPublicationsRequest {
   MaterializationScheduleSelector schedule_selector = 9;
   // Exact current authorized physical publication evidence; never a generic file grant.
   MaterializationPhysicalSelector physical_selector = 10;
+  MaterializationRetainedSelector retained_selector = 11; // Exact historical source-use evidence only.
+}
+message MaterializationRetainedSelector {
+  string catalog = 1;
+  string schema = 2;
+  string name = 3;
+  bytes expected_generation_id = 4;
+}
+message MaterializationRetainedObservation {
+  ReadRoute route = 1;
+  RaftLogId applied = 2;
+  AnchorInstant observed_at = 3;
+  AnchorInstant observation_expires_at = 4;
+  MaterializationRetainedSelector selection = 5;
+  string tenant = 6;
+  string principal = 7;
+  uint64 authorization_revision = 8;
+  uint64 publication_revision = 9;
+  bytes generation_id = 10;
+  bytes materialization_incarnation = 11;
+  bytes original_attempt_id = 12;
+  repeated MaterializationRetainedSource sources = 13;
+  MaterializationRefreshEvent attempt = 14;
+  optional bytes base_generation_id = 15;
+}
+message MaterializationRetainedSource {
+  uint32 role = 1;
+  string source_catalog = 2;
+  string source_schema = 3;
+  string source_table = 4;
+  bytes source_table_uuid = 5;
+  uint64 head_revision = 6;
+  optional uint64 snapshot_id = 7;
+  bytes source_head_sha256 = 8;
+  bytes retained_use_sha256 = 9;
+  uint64 held_revision = 10;
+  optional bytes terminal_event_id = 11;
+  optional uint64 terminal_revision = 12;
+  AnchorInstant released_at = 13;
+  bytes original_metadata_ref = 14;
+  string source_root = 15;
+  string original_metadata_uri = 16;
+  bytes original_proof_sha256 = 17;
 }
 
 message MaterializationPhysicalSelector {
@@ -1810,6 +1861,20 @@ message MaterializationPhysicalObservation {
   string physical_root = 12;
   string metadata_uri = 13;
   MaterializationRefreshEvent attempt = 14;
+  optional bytes base_generation_id = 15; // Present only for the verified incremental capture base.
+  bytes membership_sha256 = 16; // Independently committed native membership digest.
+  MaterializationScheduleStatus schedule = 17; // Same selected durable schedule, absent for history.
+}
+message MaterializationScheduleStatus {
+  uint64 object_epoch = 1;
+  uint64 schedule_version = 2;
+  optional uint64 target_lag_ms = 3;
+  string phase = 4;
+  uint32 consecutive_failures = 5;
+  AnchorInstant last_success = 6;
+  AnchorInstant next_due = 7;
+  optional string lease_execution_id = 8;
+  optional string last_terminal_execution_id = 9;
 }
 
 message MaterializationScheduleSelector {
@@ -1884,6 +1949,21 @@ message MaterializationHistoryPage {
   MaterializationHistoryRequest selection = 1;
   repeated MaterializationRefreshEvent refreshes = 2;
   repeated MaterializationGcEvent gc_entries = 3;
+  repeated MaterializationDependencyEvent dependencies = 4;
+}
+message MaterializationDependencyEvent {
+  bytes downstream_incarnation = 1;
+  uint64 downstream_definition_revision = 2;
+  string downstream_catalog = 3;
+  string downstream_schema = 4;
+  string downstream_name = 5;
+  bytes upstream_incarnation = 6;
+  string upstream_catalog = 7;
+  string upstream_schema = 8;
+  string upstream_name = 9;
+  string kind = 10;
+  string downstream_catalog_incarnation = 11;
+  string upstream_catalog_incarnation = 12;
 }
 
 message MaterializationSourceTable {
@@ -1892,6 +1972,7 @@ message MaterializationSourceTable {
   string schema = 3;
   string table = 4;
   bytes table_uuid = 5;
+  optional bytes logical_incarnation = 6; // Logical dependency identity, mutually exclusive with a physical table UUID.
 }
 
 // SQL, source vectors and schema bodies stay in the exact provider version.
@@ -1978,6 +2059,7 @@ message ReadMaterializationPublicationsResponse {
     MaterializationReaderObservation reader = 3;
     MaterializationSchedulePage schedule_page = 4;
     MaterializationPhysicalObservation physical = 5;
+    MaterializationRetainedObservation retained = 6;
   }
 }
 
@@ -2462,6 +2544,14 @@ message GenerationObservation {
   optional bytes dataset_publication = 16;
   bytes native_index_reader = 17;
   GenerationReportedProgress reported_progress = 18;
+  GenerationFailedPage failed_page = 19; // Terminal original failed page, distinct from Native completion/cancel.
+}
+message GenerationFailedPage {
+  uint32 rank = 1;
+  uint64 lease_fence = 2;
+  bytes reason_sha256 = 3;
+  AnchorInstant failed_at = 4;
+  uint32 reported_count = 5;
 }
 message ReadGenerationResponse {
   oneof result {
@@ -2538,6 +2628,8 @@ message TrainingDatasetObservation {
   // Positive proof for an exact, published physical directory at this cut;
   // current owner, complete held sources, and target authorization all qualify.
   bool physical_read_authorized = 13;
+  optional uint32 failed_receipt_count = 14; // Actual original terminal failure receipts only.
+  bool published_export_drained = 15; // Same-cut original terminal and retired execution owner.
 }
 message ReadTrainingDatasetResponse {
   oneof result {
@@ -2919,6 +3011,51 @@ message ReadLanceDeclarationRequest {
   uint64 original_version = 16;
   bytes original_fingerprint = 17;
   LanceDatasetOriginal dataset_original = 18;
+  // An original authorized SQL read, mutually exclusive with raw and held-dataset selections.
+  LanceProtectedSelection protected_selection = 19;
+  // One original append ancestor or one proved extent member; no general source inventory.
+  LanceBlobAppendOriginal original_append = 20;
+  // Original admitted SQL reader and its exact retained version pin, not a write allocation.
+  LanceBlobReaderSelection original_blob_reader = 21;
+}
+message LanceBlobReaderSelection {
+  string execution_id = 1;
+  bytes original_acceptance_sha256 = 2;
+  bytes pin_sha256 = 3;
+  uint64 retained_version = 4;
+  uint32 field_id = 5;
+  oneof exact {
+    bool retained_root = 6;
+    LanceBlobReaderAncestor ancestor = 7;
+    LanceBlobAppendMember member = 8;
+  }
+}
+message LanceBlobReaderAncestor {
+  uint64 source_version = 1;
+  bytes expected_pack_receipt_sha256 = 2;
+}
+message LanceBlobAppendOriginal {
+  string execution_id = 1;
+  bytes current_write_fingerprint = 2;
+  bytes allocation_sha256 = 3;
+  uint64 source_version = 4;
+  bytes source_fingerprint = 5;
+  oneof exact {
+    bytes expected_pack_receipt_sha256 = 6;
+    LanceBlobAppendMember member = 7;
+  }
+}
+message LanceBlobAppendMember {
+  string relative_path = 1;
+  uint32 role = 2;
+  uint64 created_version = 3;
+  bytes created_fingerprint = 4;
+  bytes sparse_proof = 5; // Bounded to 16 KiB and verified against the original accepted root.
+}
+message LanceProtectedSelection {
+  string query_id = 1;
+  bytes original_acceptance_sha256 = 2;
+  uint64 source_version = 3;
 }
 message LanceDatasetOriginal {
   string dataset_catalog = 1;
@@ -2967,6 +3104,8 @@ message LanceDeclarationObservation {
   repeated LanceClosedDataFile data_files = 20;
   // Present only for a verified committed Blob head; never an ordinary SDK data-file projection.
   LanceBlobDeclarationHead blob_head = 21;
+  optional bytes protected_policy = 22; // Exact verified original policy under the selected SQL acceptance.
+  OriginalTaskFrameReference original_extent_receipt_frame = 23; // Only the original verified receipt frame selected by append.
 }
 message LanceBlobDeclarationHead {
   string execution_id = 1;

@@ -183,20 +183,23 @@ fn read_retirement(r: &mut Cursor<'_>) -> Result<OriginalStageRetirement, CodecE
 fn observer(v: &OriginalObserverIssue, p: &mut Vec<u8>) -> Result<(), CodecError> {
     v.observer.append(p)?;
     string(p, &v.invocation_id)?;
-    for f in [&v.request_sha256, &v.selection_sha256] {
-        nonzero(f)?;
-        p.extend(f);
-    }
+    nonzero(&v.request_sha256)?;p.extend(v.request_sha256);
+    if let Some(frame)=&v.selection_frame {
+        if frame.content_sha256!=v.selection_sha256 {return Err(CodecError::Inconsistent);}
+        p.extend([0;32]);
+        nonzero(&v.selection_sha256)?;p.extend(v.selection_sha256);
+        frame.append(p,400*1024)?;
+    } else {nonzero(&v.selection_sha256)?;p.extend(v.selection_sha256);}
     Ok(())
 }
 
 fn read_observer(r: &mut Cursor<'_>) -> Result<OriginalObserverIssue, CodecError> {
-    let v = OriginalObserverIssue {
-        observer: StageWorker::read(r)?,
-        invocation_id: read_string(r)?,
-        request_sha256: read_digest(r)?,
-        selection_sha256: read_digest(r)?,
-    };
+    let worker=StageWorker::read(r)?; let invocation_id=read_string(r)?; let request_sha256=read_digest(r)?;
+    let raw:Hash=r.take(32)?.try_into().map_err(|_|CodecError::Truncated)?;
+    let (selection_sha256,selection_frame)=if raw==[0;32] {
+        (read_digest(r)?,Some(Box::new(ImmutableObjectRef::read(r,400*1024)?)))
+    }else{(raw,None)};
+    let v = OriginalObserverIssue {observer:worker, invocation_id,request_sha256,selection_sha256,selection_frame};
     observer(&v, &mut Vec::new())?;
     Ok(v)
 }
@@ -206,7 +209,7 @@ pub struct SourceStageState {
     pub fingerprint: Hash,
     pub issue: OriginalStageIssue,
     pub initial: Option<VerifiedInitial>,
-    pub terminal: Option<OriginalStageTerminal>,
+    pub terminal: Option<Box<OriginalStageTerminal>>,
     pub retirement: Option<OriginalStageRetirement>,
     pub observer: Option<OriginalObserverIssue>,
     pub observed_seal_sha256: Option<Hash>,
@@ -285,7 +288,7 @@ impl SourceStageState {
                 return Err(CodecError::Inconsistent);
             }
         }
-        optional(p, self.terminal.as_ref(), terminal)?;
+        optional(p, self.terminal.as_deref(), terminal)?;
         optional(p, self.retirement.as_ref(), retirement)?;
         optional(p, self.observer.as_ref(), observer)?;
         optional(p, self.observed_seal_sha256.as_ref(), |h, p| {
@@ -313,7 +316,7 @@ impl SourceStageState {
             fingerprint,
             issue,
             initial,
-            terminal: read_optional(r, |r| read_terminal(r, genesis))?,
+            terminal: read_optional(r, |r| read_terminal(r, genesis).map(Box::new))?,
             retirement: read_optional(r, read_retirement)?,
             observer: read_optional(r, read_observer)?,
             observed_seal_sha256: read_optional(r, read_digest)?,
@@ -330,6 +333,7 @@ pub enum SourceStageAction {
         original_response: Vec<u8>,
     },
     Start {
+        verifier: Option<Box<StageWorker>>,
         ordinal: u16,
         original_start_sha256: Hash,
     },
@@ -468,7 +472,12 @@ impl SourceStageAction {
             Self::Start {
                 ordinal,
                 original_start_sha256,
+                verifier,
             } => {
+                if let Some(v) = verifier {
+                    p.extend(u16::MAX.to_be_bytes());
+                    v.append(p)?;
+                }
                 if usize::from(*ordinal) > MAX_PREFIX {
                     return Err(CodecError::Bounds);
                 }
@@ -511,10 +520,17 @@ impl SourceStageAction {
             2 => Self::Initial {
                 original_response: read_blob(r, 300 * 1024)?,
             },
-            3 => Self::Start {
-                ordinal: r.u16()?,
-                original_start_sha256: read_digest(r)?,
-            },
+            3 => {
+                let (verifier, ordinal) = match r.u16()? {
+                    u16::MAX => (Some(Box::new(StageWorker::read(r)?)), r.u16()?),
+                    v => (None, v),
+                };
+                Self::Start {
+                    ordinal,
+                    verifier,
+                    original_start_sha256: read_digest(r)?,
+                }
+            }
             4 => Self::Ack {
                 ordinal: r.u16()?,
                 original_start_sha256: read_digest(r)?,
@@ -602,6 +618,7 @@ impl SourceStageIntent {
         if let SourceStageAction::Start {
             ordinal,
             original_start_sha256,
+            ..
         } = &self.action
         {
             let mut h = Sha256::new();

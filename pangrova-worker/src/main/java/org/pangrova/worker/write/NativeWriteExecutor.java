@@ -210,7 +210,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
     /** Bind the already selected network submission before allowing any connector PageSink creation. */
     public void bindSubmission(String taskId, SubmitTaskRequest submission, IcebergWriteTaskContract.Head head) {
         var approval = submission.taskApproval();
-        boolean materialization = approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX);
+        boolean materialization = org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval);
         boolean insert = approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX);
         if ((insert || materialization) != (head != null)) {
             throw new IllegalArgumentException("Selected Iceberg INSERT requires its own exact metadata");

@@ -3,7 +3,7 @@ package org.pangrova.planner.metadata.catalog;
 import java.util.Optional;
 
 import org.pangrova.connector.api.metadata.SelectedTableRead;
-import org.pangrova.connector.api.metadata.EmptyPaimonReadProof;
+import org.pangrova.connector.api.metadata.EmptySelectedRead;
 import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -13,7 +13,7 @@ import org.pangrova.common.api.annotation.Internal;
 /** The physical authority and typed leaf selected by one authenticated compilation. */
 @Internal
 public record PlanningRelationAuthority(QualifiedTableName base, RelationName relation,
-        Optional<SelectedTableRead> selected, Optional<EmptyPaimonReadProof> empty) {
+        Optional<SelectedTableRead> selected, Optional<EmptySelectedRead> empty) {
     public PlanningRelationAuthority(QualifiedTableName base, RelationName relation) {
         this(base, relation, Optional.empty(), Optional.empty());
     }
@@ -26,7 +26,7 @@ public record PlanningRelationAuthority(QualifiedTableName base, RelationName re
     public PlanningRelationAuthority {
         if (!base.table().equals(relation.base()) || selected.isPresent() && empty.isPresent()
                 || selected.isPresent() && (!base.equals(selected.get().name()) || relation.metadataKind().isPresent())
-                || empty.isPresent() && (!base.equals(empty.get().declaration().name())
+                || empty.isPresent() && (!base.equals(empty.get().name())
                         || relation.metadataKind().isPresent())) {
             throw new IllegalArgumentException("Relation leaf differs from its physical authority");
         }

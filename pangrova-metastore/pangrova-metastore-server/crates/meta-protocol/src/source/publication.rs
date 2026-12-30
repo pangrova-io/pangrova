@@ -669,12 +669,14 @@ pub enum SourceCell {
     External(Box<crate::source::external::Cell>),
     SnapshotRegistration(Box<crate::source::file::declaration::SnapshotRegistration>),
     PaimonEvolution(Box<crate::source::paimon::Evolution>),
+    LanceBlobReader(Box<crate::source::lance::reader::Cell>),
     PaimonReader(Box<crate::source::paimon::reader::Cell>),
     Paimon(Box<crate::source::paimon::PaimonCell>),
     SecurityAudit(Box<crate::source::security_audit::AuditCell>),
     IndexBuild(Box<crate::source::indexing::build::Build>),
     IndexArtifact(Box<crate::source::indexing::custody::Artifact>),
     IndexRebuildWork(Box<super::indexing::rebuild::Work>),
+    IndexReference(Box<super::indexing::reference::Transfer>),
     IndexNativeBinding(Box<super::indexing::native::Binding>),
     IndexPin(Box<crate::source::indexing::pin::Pin>),
     IndexHistory(Box<crate::source::indexing::publication::Published>),
@@ -973,6 +975,7 @@ impl SourceCell {
                 p.push(36);
                 v.append(&mut p)?;
             }
+            Self::LanceBlobReader(v) => {p.push(125);v.append(&mut p)?;}
             Self::PaimonReader(v) => {
                 p.push(106);
                 v.append(&mut p)?;
@@ -1006,6 +1009,7 @@ impl SourceCell {
             }
             Self::IndexRebuildWork(work) => { p.push(118); work.append(&mut p)?; }
             Self::IndexNativeBinding(row) => {p.push(122);row.append(&mut p)?;}
+            Self::IndexReference(row) => {p.push(124);row.append(&mut p)?;}
             Self::IndexPin(v) => { p.push(97); v.append(&mut p)?; }
             Self::IndexArtifact(v) => { p.push(96); v.append(&mut p)?; }
             Self::IndexBuild(v) => {
@@ -1161,6 +1165,7 @@ impl SourceCell {
             )?)),
             118 => Self::IndexRebuildWork(Box::new(super::indexing::rebuild::Work::read(&mut r)?)),
             122 => Self::IndexNativeBinding(Box::new(super::indexing::native::Binding::read(&mut r)?)),
+            124 => Self::IndexReference(Box::new(super::indexing::reference::Transfer::read(&mut r)?)),
             97 => Self::IndexPin(Box::new(crate::source::indexing::pin::Pin::read(&mut r)?)),
             96 => Self::IndexArtifact(Box::new(crate::source::indexing::custody::Artifact::read(&mut r)?)),
             74 => Self::IndexBuild(Box::new(crate::source::indexing::build::Build::read(&mut r)?)),
@@ -1176,6 +1181,7 @@ impl SourceCell {
             64 => Self::PaimonPublication(Box::new(crate::source::paimon::publication::Cell::read(&mut r)?)),
             57 => Self::TableMaintenance(Box::new(crate::source::maintenance::Cell::read(&mut r)?)),
             36 => Self::PaimonEvolution(Box::new(crate::source::paimon::Evolution::read(&mut r)?)),
+            125 => Self::LanceBlobReader(Box::new(crate::source::lance::reader::Cell::read(&mut r)?)),
             106 => Self::PaimonReader(Box::new(crate::source::paimon::reader::Cell::read(&mut r)?)),
             32 => Self::Paimon(Box::new(crate::source::paimon::PaimonCell::read(&mut r)?)),
             25 => Self::StorageProfileCurrent(Box::new(
@@ -1489,6 +1495,7 @@ impl SourceCell {
             Self::IndexArtifact(v) => v.key(generation),
             Self::IndexRebuildWork(work) => work.key(generation),
             Self::IndexNativeBinding(row) => row.key(generation),
+            Self::IndexReference(row) => row.key(generation),
             Self::IndexPin(v) => v.key(generation),
             Self::IndexHistory(v) => v.key(generation),
             Self::IndexHead(v) => v.key(generation),
@@ -1498,6 +1505,7 @@ impl SourceCell {
             Self::PaimonPublication(v) => v.key(generation),
             Self::TableMaintenance(v) => v.key(generation),
             Self::PaimonEvolution(v) => crate::source::paimon::evolution_key(generation, v.uuid),
+            Self::LanceBlobReader(v) => v.key(generation),
             Self::PaimonReader(v) => v.key(generation),
             Self::Paimon(v) => v.key(generation),
             Self::StorageProfile(v) => crate::source::file::storage_profile_key(
@@ -1551,7 +1559,7 @@ impl SourceAcceptIntent {
     pub fn genesis_query(&self) -> Result<crate::source::quality::WriteQualityQuery, CodecError> {
         use crate::source::quality::{QualityScope,QualityTarget,WriteQualityQuery};
         let sql=self.genesis_sql.as_ref().ok_or(CodecError::Kind)?;
-        if self.expected_base_version != 0 || self.expected_base_head_revision != 1 { return Err(CodecError::Inconsistent); }
+        if self.expected_base_version.checked_add(1)!=Some(self.expected_base_head_revision) {return Err(CodecError::Inconsistent);}
         if self.source.table_uuid()? != sql.table_uuid {return Err(CodecError::Inconsistent)}
         let t=&self.source.table;
         let q=WriteQualityQuery {
@@ -1606,8 +1614,8 @@ impl SourceAcceptIntent {
             self.genesis_query()?;
             // A legacy candidate always has a *positive* head revision. Reserve 0 for this explicit revision-1 SQL origin.
             p.extend(0u64.to_be_bytes());
-            p.extend(0u64.to_be_bytes()); // actual base version
-            p.push(1);
+            p.extend(self.expected_base_version.to_be_bytes());
+            p.push(if self.expected_base_version==0 {1} else {2});
             p.extend(sql.table_uuid);
             p.extend(sql.acceptance);
             p.extend(sql.authorization_revision.to_be_bytes());
@@ -1648,8 +1656,8 @@ impl SourceAcceptIntent {
             genesis_sql: None,
         };
         if v.expected_base_head_revision == 0 {
-            if v.expected_base_version != 0 || r.u8()? != 1 {return Err(CodecError::Kind)}
-            v.expected_base_head_revision = 1;
+            if r.u8()? != (if v.expected_base_version==0 {1} else {2}) {return Err(CodecError::Kind)}
+            v.expected_base_head_revision=v.expected_base_version.checked_add(1).ok_or(CodecError::Bounds)?;
             v.genesis_sql=Some(Box::new(GenesisSqlPermit {
                 table_uuid:r.take(16)?.try_into().map_err(|_|CodecError::Truncated)?,
                 acceptance:hash(r)?,authorization_revision:r.u64()?,rule_revision:r.u64()?,
@@ -1824,6 +1832,8 @@ pub enum SourceIntent {
     MaterializationRefresh(Box<crate::source::materialization::Refresh>),
     IcebergCreateSeed(Box<crate::managed::iceberg::OrdinarySeedIntent>),
     OrdinaryIcebergAppend(Box<crate::managed::iceberg::OrdinaryAppendTransfer>),
+    LanceProtectedRead(Box<crate::source::acl::LanceProtectedPolicy>),
+    LanceBlobReader(Box<crate::source::lance::reader::Intent>),
     PaimonReader(Box<crate::source::paimon::reader::ReaderIntent>),
     MaterializationReader(Box<crate::source::materialization::ReaderIntent>),
     Materialization(Box<crate::source::materialization::Intent>),
@@ -1903,6 +1913,8 @@ impl SourceIntent {
             | Self::MaterializationRefresh(_)
             | Self::IcebergCreateSeed(_)
             | Self::OrdinaryIcebergAppend(_)
+            | Self::LanceProtectedRead(_)
+            | Self::LanceBlobReader(_)
             | Self::PaimonReader(_)
             | Self::MaterializationReader(_)
             | Self::Materialization(_)
@@ -1961,6 +1973,8 @@ impl SourceIntent {
             SourceIntent::MaterializationRefresh(_) => 63,
             SourceIntent::IcebergCreateSeed(_) => 97,
             SourceIntent::OrdinaryIcebergAppend(_) => 98,
+            SourceIntent::LanceProtectedRead(_) => 100,
+            SourceIntent::LanceBlobReader(_) => 101,
             SourceIntent::PaimonReader(_) => 99,
             SourceIntent::MaterializationReader(_) => 96,
             SourceIntent::Materialization(_) => 61,
@@ -2054,6 +2068,8 @@ impl SourceIntent {
             SourceIntent::MaterializationRefresh(i) => i.append(p)?,
             SourceIntent::IcebergCreateSeed(i) => i.append(p)?,
             SourceIntent::OrdinaryIcebergAppend(i) => { p.push(1);i.append(p)?; }
+            SourceIntent::LanceProtectedRead(i) => i.append(p)?,
+            SourceIntent::LanceBlobReader(i) => i.append(p)?,
             SourceIntent::PaimonReader(i) => i.append(p)?,
             SourceIntent::MaterializationReader(i) => i.append(p)?,
             SourceIntent::Materialization(i) => i.append(p)?,
@@ -2138,6 +2154,8 @@ impl SourceIntent {
             )),
             97 => SourceIntent::IcebergCreateSeed(Box::new(crate::managed::iceberg::OrdinarySeedIntent::read(r)?)),
             98 if r.u8()? == 1 => SourceIntent::OrdinaryIcebergAppend(Box::new(crate::managed::iceberg::OrdinaryAppendTransfer::read(r)?)),
+            100 => SourceIntent::LanceProtectedRead(Box::new(crate::source::acl::LanceProtectedPolicy::read(r)?)),
+            101 => SourceIntent::LanceBlobReader(Box::new(crate::source::lance::reader::Intent::read(r)?)),
             99 => SourceIntent::PaimonReader(Box::new(crate::source::paimon::reader::ReaderIntent::read(r)?)),
             96 => SourceIntent::MaterializationReader(Box::new(
                 crate::source::materialization::ReaderIntent::read(r)?,
@@ -2393,6 +2411,8 @@ impl SourceIntent {
             (Self::IcebergCreateSeed(i), SourceOutcome::IcebergCreateSeed(o)) => i.operation_id()? == *o,
             (Self::QualifyNativeProofPolicy(i), SourceOutcome::NativeOriginInspection(o)) => i.inspection_operation()? == Some(*o),
             (Self::OrdinaryIcebergAppend(i), SourceOutcome::OrdinaryIcebergAppend(o)) => i.operation_id()? == *o,
+            (Self::LanceProtectedRead(i), SourceOutcome::LanceProtectedRead(o)) => i.digest()? == *o,
+            (Self::LanceBlobReader(i),SourceOutcome::LanceBlobReader(o)) => i.digest()?==o.0 && o.1!=[0;32],
             (Self::PaimonReader(i), SourceOutcome::PaimonReader(o)) => i.digest()? == o.0 && o.1 != [0; 32],
             (Self::MaterializationReader(i), SourceOutcome::MaterializationReader(o)) => {
                 i.digest()? == *o
@@ -2590,6 +2610,8 @@ impl SourceIntent {
             Self::IcebergCreateSeed(i) => (Role::Coordinator, i.seed.prepared.coordinator_certificate_sha256,
                 i.seed.prepared.ddl_permit().map(|p| p.owner.coordinator_enrollment_revision)),
             Self::OrdinaryIcebergAppend(i) => (Role::Coordinator, i.slot.owner.write.owner.coordinator_certificate_sha256, Some(i.slot.owner.write.owner.coordinator_enrollment_revision)),
+            Self::LanceProtectedRead(i) => i.transport_subject(),
+            Self::LanceBlobReader(i) => i.transport_subject(),
             Self::PaimonReader(i) => i.transport_subject(),
             Self::MaterializationReader(i) => i.transport_subject(),
             Self::MaterializationRefresh(i) => (
@@ -2731,6 +2753,8 @@ impl SourceAuthorityCommand {
             SourceIntent::IcebergCreateSeed(i) => Some(i.operation_id()?.to_vec()),
             SourceIntent::QualifyNativeProofPolicy(i) => i.inspection_operation()?.map(|hash|hash.to_vec()),
             SourceIntent::OrdinaryIcebergAppend(i) => Some(i.operation_id()?.to_vec()),
+            SourceIntent::LanceProtectedRead(i) => Some(i.operation_id()?),
+            SourceIntent::LanceBlobReader(i) => Some(i.operation_id()?),
             SourceIntent::PaimonReader(i) => Some(i.operation_id()?),
             SourceIntent::MaterializationReader(i) => Some(i.operation_id()?),
             SourceIntent::Materialization(i) => Some(i.operation_id()?),
@@ -2972,6 +2996,8 @@ pub enum SourceOutcome {
     IcebergCreateSeed([u8; 32]),
     NativeOriginInspection([u8; 32]),
     OrdinaryIcebergAppend([u8; 32]),
+    LanceProtectedRead([u8; 32]),
+    LanceBlobReader((Hash,Hash)),
     PaimonReader(([u8; 32], [u8; 32])),
     MaterializationReader([u8; 32]),
     EventPublication([u8; 32]),
@@ -3340,8 +3366,10 @@ impl SourceAuthorityReceipt {
                 p.extend(d);
             }
             SourceOutcome::IcebergCreateSeed(d) => { p.push(89); crate::source::session::require_hash(&d)?; p.extend(d); }
+            SourceOutcome::LanceProtectedRead(d) => { p.push(93); crate::source::session::require_hash(&d)?; p.extend(d); }
             SourceOutcome::NativeOriginInspection(d) => { p.push(92); crate::source::session::require_hash(&d)?; p.extend(d); }
             SourceOutcome::OrdinaryIcebergAppend(d) => { p.push(90); crate::source::session::require_hash(&d)?; p.extend(d); }
+            SourceOutcome::LanceBlobReader(d) => {p.push(94);crate::source::session::require_hash(&d.0)?;crate::source::session::require_hash(&d.1)?;p.extend(d.0);p.extend(d.1);}
             SourceOutcome::PaimonReader(d) => {
                 p.push(91);
                 crate::source::session::require_hash(&d.0)?;
@@ -3680,8 +3708,10 @@ impl SourceAuthorityReceipt {
             37 => SourceOutcome::StreamCheckpoint(hash(&mut r)?),
             40 => SourceOutcome::MaterializationRefresh(hash(&mut r)?),
             89 => SourceOutcome::IcebergCreateSeed(hash(&mut r)?),
+            93 => SourceOutcome::LanceProtectedRead(hash(&mut r)?),
             92 => SourceOutcome::NativeOriginInspection(hash(&mut r)?),
             90 => SourceOutcome::OrdinaryIcebergAppend(hash(&mut r)?),
+            94 => SourceOutcome::LanceBlobReader((hash(&mut r)?,hash(&mut r)?)),
             91 => SourceOutcome::PaimonReader((hash(&mut r)?, hash(&mut r)?)),
             88 => SourceOutcome::MaterializationReader(hash(&mut r)?),
             38 => SourceOutcome::Materialization(crate::source::materialization::Outcome::read(

@@ -201,6 +201,12 @@ public final class VectorIndexChecks {
                         binding.getExecutionPolicy().getApproximation().getRequiredRecallAtK());
                 assertThat(binding.getArtifactsList()).hasSize(1);
                 var artifact = binding.getArtifacts(0);
+                if(org.pangrova.protocol.catalog.NativeAnnTaskEvidence.candidate(task.request())){
+                    var actual=org.pangrova.protocol.catalog.NativeAnnTaskEvidence.inspect(task.request());
+                    assertThat(actual.index().toString()).isEqualTo(index.descriptor().indexId());
+                    assertThat(actual.generation()).isEqualTo(index.descriptor().generation());
+                    assertThat(actual.manifest().toByteArray()).containsExactly(HexFormat.of().parseHex(manifest.manifestSha256()));
+                }
                 assertThat(artifact.getArtifactId()).isEqualTo(index.descriptor().indexId());
                 assertThat(artifact.getArtifactType()).isEqualTo("VECTOR_INDEX");
                 assertThat(artifact.getGeneration()).isEqualTo(manifest.generation());

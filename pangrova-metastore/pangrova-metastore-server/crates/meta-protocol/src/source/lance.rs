@@ -17,6 +17,8 @@ use sha2::{Digest, Sha256};
 
 pub mod namespace;
 pub mod retention;
+pub mod reader;
+pub mod protected_task;
 
 pub const TAG: u8 = 102;
 const MAX_DECLARATION: usize = 48 * 1024;
@@ -125,9 +127,31 @@ pub struct Maintenance {
     pub security: Hash,
 }
 
+/// Exact logical Dataset and an ordinary immutable source; unrelated to Blob or maintenance selection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DatasetOriginal {
+    pub key: crate::source::training::Key,
+    pub owner: String,
+    pub hold: Hash,
+    pub version: u64,
+    pub membership: Hash,
+    pub manifest: Hash,
+    pub include_members: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppendOriginal {
+    pub execution:String,pub fingerprint:Hash,pub allocation:Hash,pub version:u64,pub parent:Hash,pub exact:AppendExact,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AppendExact { Ancestor(Hash), Member {path:String,role:u8,version:u64,creator:Hash,proof:Vec<u8>} }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Query {
+    pub append:Option<Box<AppendOriginal>>,
+    pub reader:Option<Box<reader::Selection>>,
     pub original: Option<(u64, Hash)>,
+    pub dataset: Option<DatasetOriginal>,
+    pub protected: Option<(String,Hash,u64)>,
     pub maintenance: Option<Maintenance>,
     pub coordinator: String,
     pub incarnation: String,
@@ -148,7 +172,16 @@ impl Query {
     }
 }
 
+/// The SQL-committed native extent head is a different contract from an ordinary SDK DATA roster.
+pub struct PositiveBlobHead {
+    pub selected_frame:Option<Box<crate::object::ImmutableObjectRef>>,
+    pub execution:String,
+    pub origin:retention::Origin,
+}
 pub struct Observation {
+    /// Only policy and schema are observable; the service withholds raw object receipts.
+    pub protected_policy: Option<Vec<u8>>,
+    pub positive_blob:Option<PositiveBlobHead>,
     pub data: Vec<crate::object::ImmutableObjectRef>,
     pub valid_through: InstantValue,
     pub declaration: Declaration,

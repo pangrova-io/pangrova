@@ -210,7 +210,7 @@ final class MetaGeneratedBuilds implements org.pangrova.coordinator.ai.embedding
             java.util.UUID uuid,String owner,java.util.Optional<String> incarnation,long revision) {
         validatePhysical(catalogs,original,reader,uuid,owner,incarnation,revision,java.util.Optional.empty());
     }
-    static void validatePhysical(CatalogRegistry catalogs,MetaGenerationJobs.Original original,String reader,
+    static org.pangrova.connector.api.metadata.table.ConnectorReadSelection validatePhysical(CatalogRegistry catalogs,MetaGenerationJobs.Original original,String reader,
             java.util.UUID uuid,String owner,java.util.Optional<String> incarnation,long revision,java.util.Optional<String> datasetOwner) {
         var table = original.dispatch().authorizationScope().definitionSnapshot().orElseThrow().declaration().table();
         var job=original.job();
@@ -218,7 +218,7 @@ final class MetaGeneratedBuilds implements org.pangrova.coordinator.ai.embedding
         if (!table.toString().equals(job.sourceId())) throw invalid();
         var session = new LookupSession(table,reader,job.tenantId());
         try (var compilation = new ConnectorMetadataCompilation()) {
-            compilation.execute(session, scoped -> {
+            return compilation.execute(session, scoped -> {
                 var deployment = RetainedCatalogDeployment.open(catalogs,table.catalog(),job.tenantId());
                 if (incarnation.isPresent() && (!incarnation.orElseThrow().equals(deployment.descriptor().incarnationId())
                         || revision!=deployment.descriptor().revision())) throw invalid();
@@ -237,7 +237,7 @@ final class MetaGeneratedBuilds implements org.pangrova.coordinator.ai.embedding
                             table.catalog(),table.schema(),table.table(),job.sourceSnapshot(),dataset,identity);
                 }
                 deployment.verifyCurrent();
-                return Boolean.TRUE;
+                return selected.read();
             });
         }
     }

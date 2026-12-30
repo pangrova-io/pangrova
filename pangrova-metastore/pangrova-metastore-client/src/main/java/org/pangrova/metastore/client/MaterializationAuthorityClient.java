@@ -1,6 +1,7 @@
 package org.pangrova.metastore.client;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.common.crypto.Sha256Digests;
 import io.grpc.Channel;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
@@ -31,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /** Current, ACL-filtered publication headers and their exact protected object identities. */
@@ -100,7 +102,16 @@ public final class MaterializationAuthorityClient {
         }
     }
 
-    public record Source(Name name, String catalogIncarnation, UUID tableUuid) {}
+    public record Source(Name name,String catalogIncarnation,UUID tableUuid,UUID logicalIncarnation) {
+        public Source {
+            Objects.requireNonNull(name);identifier(catalogIncarnation);
+            if((tableUuid==null)==(logicalIncarnation==null)||(tableUuid!=null&&tableUuid.equals(new UUID(0,0)))
+                    ||(logicalIncarnation!=null&&logicalIncarnation.equals(new UUID(0,0))))throw invalid();
+        }
+        public Source(Name name,String catalogIncarnation,UUID tableUuid){this(name,catalogIncarnation,tableUuid,null);}
+        public static Source logical(Name name,String catalogIncarnation,UUID incarnation){return new Source(name,catalogIncarnation,null,incarnation);}
+        public boolean logical(){return logicalIncarnation!=null;}
+    }
 
     public record Head(Name name, String catalogIncarnation, UUID generation, long definitionRevision,
             boolean suspended, Instant publishedAt, ExactObjectRevision publication, String contentSha256,
@@ -129,7 +140,8 @@ public final class MaterializationAuthorityClient {
 
     record HistorySelection(Optional<Name> name, int limit, MaterializationHistoryRequest.Kind kind) {
         HistorySelection {
-            if (kind != MaterializationHistoryRequest.Kind.REFRESH && kind != MaterializationHistoryRequest.Kind.GC) {
+            if (kind != MaterializationHistoryRequest.Kind.REFRESH && kind != MaterializationHistoryRequest.Kind.GC
+                    && kind!=MaterializationHistoryRequest.Kind.DEPENDENCIES) {
                 throw invalid();
             }
             Objects.requireNonNull(name, "name");
@@ -151,6 +163,173 @@ public final class MaterializationAuthorityClient {
 
     /** A retirement waiting for an authoritative retention and reader decision. */
     public record Deferral(Declaration declaration, UUID generationId, String evidence, Instant created) {}
+    public record Dependency(Declaration upstream,Declaration downstream,long downstreamDefinitionRevision,String kind) {}
+
+    /** Private authorized current physical evidence, not a file read or task grant. */
+    public record Physical(org.pangrova.protocol.meta.v1.MaterializationPhysicalObservation wire,
+            MaterializationReaderClient.Pinned generation,IcebergNativeMembershipEvidence membership,
+            Optional<UUID> baseGeneration) {
+        public String kind(){return wire.getAttempt().getRefreshKind();}
+        public String trigger(){return wire.getAttempt().getTrigger();}
+        public String root(){return wire.getPhysicalRoot();}
+        public String metadataUri(){return wire.getMetadataUri();}
+    }
+
+    public Physical physical(Scope scope,Name name,UUID expected,Instant deadline,MetaCallDeadline workflow) {
+        var selection=org.pangrova.protocol.meta.v1.MaterializationPhysicalSelector.newBuilder()
+                .setCatalog(name.catalog()).setSchema(name.schema()).setName(name.table())
+                .setExpectedGenerationId(ByteString.copyFrom(java.nio.ByteBuffer.allocate(16)
+                        .putLong(expected.getMostSignificantBits()).putLong(expected.getLeastSignificantBits()).array())).build();
+        var request=ReadMaterializationPublicationsRequest.newBuilder().setRoute(route)
+                .setTenant(scope.tenant()).setPrincipal(scope.principal())
+                .setExpectedAuthorizationRevision(scope.authorizationRevision())
+                .setMinimumPublicationRevision(scope.minimumPublicationRevision())
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setPhysicalSelector(selection).build();
+        workflow.limit(deadline);
+        var response=MetaClient.unary(channel,READ,request,REQUEST_BYTES,workflow);
+        if(!response.hasPhysical())throw invalid();
+        var wire=response.getPhysical();
+        if(!wire.hasSelection()||!wire.getSelection().equals(selection)||!wire.getTenant().equals(scope.tenant())
+                || !wire.getPrincipal().equals(scope.principal())||wire.getAuthorizationRevision()!=scope.authorizationRevision()
+                ||wire.getPublicationRevision()<scope.minimumPublicationRevision())throw invalid();
+        var observed=ReadObservationChecks.requireReadCut(route,wire.getRoute(),wire.getApplied(),wire.getObservedAt(),deadline);
+        var expires=ReadObservationChecks.requireExpiry(observed,wire.getObservationExpiresAt(),deadline,
+                "Invalid physical publication expiry");
+        workflow.limit(expires);
+        try {
+            var result=decodePhysicalOriginal(wire);
+            workflow.requireLive();
+            return result;
+        }catch(IOException failure){throw invalid();}
+    }
+
+    /** Independent process fixture decodes the same already authenticated original observation. */
+    public static Physical decodePhysicalOriginal(org.pangrova.protocol.meta.v1.MaterializationPhysicalObservation wire)
+            throws IOException{
+        if(!wire.hasSelection()||!wire.hasAttempt()||wire.getPublicationRevision()<=0
+                ||!wire.getAttempt().getState().equals("PUBLISHED")||wire.getAttempt().hasErrorCode())throw invalid();
+        var selected=wire.getSelection();
+        var generation=MaterializationReaderClient.decodePhysicalGeneration(wire.getCanonicalGeneration(),wire.getPublicationRevision());
+        var expected=uuid(selected.getExpectedGenerationId());
+        if(!generation.generation().equals(expected)||!uuid(wire.getAttempt().getAttemptId()).equals(expected)
+                ||!uuid(wire.getAttempt().getIncarnation()).equals(generation.incarnation())
+                ||wire.getAttempt().getDefinitionRevision()<=0
+                || !Sha256Digests.sha256Hex(wire.getMetadataUri()).equals(generation.metadataLocationSha256())) throw invalid();
+        new MaterializationReaderClient.ProtectedLocation(wire.getPhysicalRoot(),wire.getMetadataUri());
+        if(!generation.metadata().revision().matchesLocation(wire.getMetadataUri(),generation.metadata().revision().sizeBytes()))throw invalid();
+        var membership=IcebergNativeMembershipEvidence.fromAuthorizedSnapshot(wire.getCanonicalMembership(),
+                wire.getMembershipSha256(),SOURCE,wire.getPhysicalRoot(),generation.metadata().revision(),
+                generation.nativeSnapshot());
+        var base=wire.hasBaseGenerationId()?Optional.of(uuid(wire.getBaseGenerationId())):Optional.<UUID>empty();
+        if(("FULL".equals(wire.getAttempt().getRefreshKind()))!=base.isEmpty()
+                ||base.filter(expected::equals).isPresent())throw invalid();
+        return new Physical(wire,generation,membership,base);
+    }
+
+    /** Historical retained-source evidence. This is never a grant to open a past native table. */
+    public record RetainedSource(int role, Name source, UUID tableUuid, long headRevision,
+            Optional<Long> snapshot, ByteString headSha256, ByteString useSha256, long heldRevision,
+            Optional<UUID> terminalEvent, Optional<Long> terminalRevision, Optional<Instant> releasedAt,
+            org.pangrova.metastore.api.ImmutableRootRef.ObjectRef metadata, String root, String metadataUri,
+            ByteString proofSha256) {
+        public boolean released() { return terminalEvent.isPresent(); }
+    }
+
+    public record Retained(org.pangrova.protocol.meta.v1.MaterializationRetainedObservation wire,
+            UUID generation, UUID incarnation, UUID attempt, Optional<UUID> baseGeneration, List<RetainedSource> sources) {
+        public Retained { sources=List.copyOf(sources); }
+        public String kind() { return wire.getAttempt().getRefreshKind(); }
+        public String trigger() { return wire.getAttempt().getTrigger(); }
+        public RetainedSource selection(int role) {
+            return sources.stream().filter(source->source.role()==role).findFirst().orElseThrow(MaterializationAuthorityClient::invalid);
+        }
+        public boolean released() {
+            return !sources.isEmpty() && sources.stream().allMatch(RetainedSource::released);
+        }
+    }
+
+    public Retained retained(Scope scope,Name name,UUID expected,Instant deadline,MetaCallDeadline workflow) {
+        var selection=org.pangrova.protocol.meta.v1.MaterializationRetainedSelector.newBuilder()
+                .setCatalog(name.catalog()).setSchema(name.schema()).setName(name.table())
+                .setExpectedGenerationId(ByteString.copyFrom(java.nio.ByteBuffer.allocate(16)
+                        .putLong(expected.getMostSignificantBits()).putLong(expected.getLeastSignificantBits()).array())).build();
+        var request=ReadMaterializationPublicationsRequest.newBuilder().setRoute(route)
+                .setTenant(scope.tenant()).setPrincipal(scope.principal()).setExpectedAuthorizationRevision(scope.authorizationRevision())
+                .setMinimumPublicationRevision(scope.minimumPublicationRevision())
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setRetainedSelector(selection).build();
+        workflow.limit(deadline);
+        var response=MetaClient.unary(channel,READ,request,REQUEST_BYTES,workflow);
+        if(!response.hasRetained())throw invalid();
+        var wire=response.getRetained();
+        if(!wire.hasSelection()||!wire.getSelection().equals(selection)||!wire.getTenant().equals(scope.tenant())
+                ||!wire.getPrincipal().equals(scope.principal())||wire.getAuthorizationRevision()!=scope.authorizationRevision()
+                ||wire.getPublicationRevision()<scope.minimumPublicationRevision())throw invalid();
+        var observed=ReadObservationChecks.requireReadCut(route,wire.getRoute(),wire.getApplied(),wire.getObservedAt(),deadline);
+        var expires=ReadObservationChecks.requireExpiry(observed,wire.getObservationExpiresAt(),deadline,"Invalid retained publication expiry");
+        workflow.limit(expires);
+        try {var result=decodeRetainedOriginal(wire);workflow.requireLive();return result;}
+        catch(IOException failure){throw invalid();}
+    }
+
+    private static ByteString retainedDigest(ByteString value){
+        if(value.size()!=32||value.equals(ByteString.copyFrom(new byte[32])))throw invalid();return value;
+    }
+
+    /** Decode the exact already authenticated Meta observation in the independent process. */
+    public static Retained decodeRetainedOriginal(org.pangrova.protocol.meta.v1.MaterializationRetainedObservation wire)
+            throws IOException {
+        MetaWireCodec.requireKnown(wire);
+        if(!wire.hasSelection()||!wire.hasAttempt()||!wire.hasObservedAt()||!wire.hasObservationExpiresAt()
+                ||wire.getPublicationRevision()<=0||wire.getAuthorizationRevision()<=0||wire.getApplied().getIndex()<wire.getPublicationRevision())throw invalid();
+        var selection=wire.getSelection();
+        new Name(selection.getCatalog(),selection.getSchema(),selection.getName());
+        var generation=uuid(wire.getGenerationId());var incarnation=uuid(wire.getMaterializationIncarnation());
+        var attempt=uuid(wire.getOriginalAttemptId());var history=wire.getAttempt();
+        var observed=MetaWireCodec.decodeInstant(wire.getObservedAt());
+        if(!MetaWireCodec.decodeInstant(wire.getObservationExpiresAt()).isAfter(observed)
+                ||!generation.equals(uuid(selection.getExpectedGenerationId()))||!generation.equals(attempt)
+                ||!attempt.equals(uuid(history.getAttemptId()))||!incarnation.equals(uuid(history.getIncarnation()))
+                ||history.getDefinitionRevision()<=0||!history.getState().equals("PUBLISHED")||history.hasErrorCode()
+                ||!history.getRequesting().equals(wire.getPrincipal())||!history.getDefiner().equals(wire.getPrincipal())
+                ||!history.hasCreatedAt()||!history.hasUpdatedAt()
+                ||MetaWireCodec.decodeInstant(history.getUpdatedAt()).isBefore(MetaWireCodec.decodeInstant(history.getCreatedAt()))
+                ||MetaWireCodec.decodeInstant(history.getUpdatedAt()).isAfter(observed))throw invalid();
+        var base=wire.hasBaseGenerationId()?Optional.of(uuid(wire.getBaseGenerationId())):Optional.<UUID>empty();
+        if(base.filter(generation::equals).isPresent())throw invalid();
+        int expected="FULL".equals(history.getRefreshKind())?1:3;
+        if(expected==1?base.isPresent():base.isEmpty()||!Set.of("INCREMENTAL_APPEND_ONLY","INCREMENTAL_PARTITION_REPLACE").contains(history.getRefreshKind()))throw invalid();
+        if(wire.getSourcesCount()!=expected)throw invalid();
+        var sources=new ArrayList<RetainedSource>();
+        for(var source:wire.getSourcesList()){
+            MetaWireCodec.requireKnown(source);
+            int role=source.getRole();
+            if(role!=sources.size()+1||source.getHeadRevision()<=0||source.getHeldRevision()<=history.getDefinitionRevision()
+                    ||source.getHeldRevision()>=wire.getPublicationRevision()||source.hasSnapshotId()&&source.getSnapshotId()<=0
+                    ||source.hasTerminalEventId()!=source.hasTerminalRevision()||source.hasTerminalEventId()!=source.hasReleasedAt())throw invalid();
+            var released=source.hasReleasedAt()?Optional.of(MetaWireCodec.decodeInstant(source.getReleasedAt())):Optional.<Instant>empty();
+            if(released.filter(at->at.isAfter(observed)||at.isBefore(MetaWireCodec.decodeInstant(history.getUpdatedAt()))).isPresent()
+                    ||source.hasTerminalRevision()&&(source.getTerminalRevision()<source.getHeldRevision()||source.getTerminalRevision()>=wire.getApplied().getIndex()))throw invalid();
+            org.pangrova.metastore.api.ImmutableRootRef.ObjectRef reference;
+            try(var input=new java.io.DataInputStream(source.getOriginalMetadataRef().newInput())){
+                reference=ImmutableRootRefCodec.readObject(input);if(input.read()!=-1)throw invalid();
+            }
+            new MaterializationReaderClient.ProtectedLocation(source.getSourceRoot(),source.getOriginalMetadataUri());
+            if(!reference.revision().matchesLocation(source.getOriginalMetadataUri(),reference.revision().sizeBytes()))throw invalid();
+            var row=new RetainedSource(role,new Name(source.getSourceCatalog(),source.getSourceSchema(),source.getSourceTable()),
+                    uuid(source.getSourceTableUuid()),source.getHeadRevision(),source.hasSnapshotId()?Optional.of(source.getSnapshotId()):Optional.empty(),
+                    retainedDigest(source.getSourceHeadSha256()),retainedDigest(source.getRetainedUseSha256()),source.getHeldRevision(),
+                    source.hasTerminalEventId()?Optional.of(uuid(source.getTerminalEventId())):Optional.empty(),
+                    source.hasTerminalRevision()?Optional.of(source.getTerminalRevision()):Optional.empty(),released,reference,
+                    source.getSourceRoot(),source.getOriginalMetadataUri(),retainedDigest(source.getOriginalProofSha256()));
+            if(!sources.isEmpty()){
+                var target=sources.get(0);
+                if(row.heldRevision()!=target.heldRevision()||!row.terminalEvent().equals(target.terminalEvent())
+                        ||!row.terminalRevision().equals(target.terminalRevision())||!row.releasedAt().equals(target.releasedAt()))throw invalid();
+            }
+            sources.add(row);
+        }
+        return new Retained(wire,generation,incarnation,attempt,base,sources);
+    }
 
     public sealed interface Result permits Observation, Unavailable {}
 
@@ -163,10 +342,12 @@ public final class MaterializationAuthorityClient {
         private final List<Head> heads;
         private final Optional<List<Refresh>> refreshes;
         private final Optional<List<Deferral>> deferrals;
+        private final Optional<List<Dependency>> dependencies;
         private final MetaCallDeadline workflow;
 
         private Observation(long revision, List<Head> heads, List<Declaration> declarations,
-                Optional<List<Refresh>> refreshes, Optional<List<Deferral>> deferrals, MetaCallDeadline workflow) {
+                Optional<List<Refresh>> refreshes, Optional<List<Deferral>> deferrals,Optional<List<Dependency>> dependencies, MetaCallDeadline workflow) {
+            this.dependencies=dependencies.map(List::copyOf);
             this.deferrals = deferrals.map(List::copyOf);
             this.refreshes = refreshes.map(List::copyOf);
             this.declarations = List.copyOf(declarations);
@@ -194,6 +375,8 @@ public final class MaterializationAuthorityClient {
             workflow.requireLive();
             return deferrals.orElseThrow(() -> new IllegalStateException("GC history was not selected"));
         }
+
+        public List<Dependency> dependencyHistory(){workflow.requireLive();return dependencies.orElseThrow(()->new IllegalStateException("Dependency history was not selected"));}
 
         public List<Head> heads() {
             workflow.requireLive();
@@ -254,8 +437,10 @@ public final class MaterializationAuthorityClient {
                     .map(query -> refreshHistory(observed, scope, query, visible, at));
             var deferrals = selection.filter(q -> q.kind() == MaterializationHistoryRequest.Kind.GC)
                     .map(query -> gcHistory(observed, query, visible, at));
+            var dependencies=selection.filter(q->q.kind()==MaterializationHistoryRequest.Kind.DEPENDENCIES)
+                    .map(query->dependencyHistory(observed,query,visible));
             workflow.limit(expires);
-            return new Observation(observed.getPublicationRevision(), heads, visible, refreshes, deferrals, workflow);
+            return new Observation(observed.getPublicationRevision(), heads, visible, refreshes, deferrals,dependencies,workflow);
         } catch (IOException | IllegalArgumentException malformed) {
             throw Status.DATA_LOSS.withDescription("Malformed publication directory")
                     .withCause(malformed).asRuntimeException();
@@ -265,7 +450,7 @@ public final class MaterializationAuthorityClient {
     static List<Refresh> refreshHistory(MaterializationDirectory directory, Scope scope, HistorySelection selected,
             List<Declaration> visible, Instant observed) {
         var page = directory.getHistory();
-        if (selected.kind() != MaterializationHistoryRequest.Kind.REFRESH || page.getGcEntriesCount() != 0) {
+        if (selected.kind() != MaterializationHistoryRequest.Kind.REFRESH || (page.getGcEntriesCount()!=0||page.getDependenciesCount()!=0)) {
             throw invalid();
         }
         var generations = new HashMap<UUID, UUID>();
@@ -290,12 +475,45 @@ public final class MaterializationAuthorityClient {
         return List.copyOf(result);
     }
 
+    static List<Dependency> dependencyHistory(MaterializationDirectory directory,HistorySelection selected,List<Declaration> visible){
+        var page=directory.getHistory();MetaWireCodec.requireKnown(page);
+        if(selected.kind()!=MaterializationHistoryRequest.Kind.DEPENDENCIES||!page.hasSelection()||!selected.request().equals(page.getSelection())
+                ||page.getRefreshesCount()!=0||page.getGcEntriesCount()!=0||page.getDependenciesCount()>selected.limit())throw invalid();
+        var declarations=new HashMap<UUID,Declaration>();
+        for(var row:visible)if(declarations.putIfAbsent(row.incarnation(),row)!=null)throw invalid();
+        if(selected.name().isPresent()&&visible.stream().noneMatch(row->row.name().equals(selected.name().get())))throw invalid();
+        var result=new ArrayList<Dependency>();var seen=new HashSet<String>();
+        for(var edge:page.getDependenciesList()){
+            MetaWireCodec.requireKnown(edge);
+            var down=declarations.get(uuid(edge.getDownstreamIncarnation()));var up=declarations.get(uuid(edge.getUpstreamIncarnation()));
+            if(down==null||up==null||down.incarnation().equals(up.incarnation())||edge.getDownstreamDefinitionRevision()<=0
+                    ||edge.getDownstreamDefinitionRevision()>directory.getPublicationRevision()
+                    ||!down.name().equals(new Name(edge.getDownstreamCatalog(),edge.getDownstreamSchema(),edge.getDownstreamName()))
+                    ||!up.name().equals(new Name(edge.getUpstreamCatalog(),edge.getUpstreamSchema(),edge.getUpstreamName()))
+                    ||!down.catalogIncarnation().equals(edge.getDownstreamCatalogIncarnation())||!up.catalogIncarnation().equals(edge.getUpstreamCatalogIncarnation())
+                    ||selected.name().isPresent()&&!selected.name().get().equals(down.name())&&!selected.name().get().equals(up.name())
+                    ||!seen.add(down.incarnation()+"/"+up.incarnation())||!Set.of("DIRECT","INDIRECT").contains(edge.getKind()))throw invalid();
+            if(edge.getKind().equals("DIRECT")&&!down.sources().contains(Source.logical(up.name(),up.catalogIncarnation(),up.incarnation())))throw invalid();
+            if(edge.getKind().equals("INDIRECT")&&!reaches(down,up,declarations,new HashSet<>(),0))throw invalid();
+            result.add(new Dependency(up,down,edge.getDownstreamDefinitionRevision(),edge.getKind()));
+        }
+        return List.copyOf(result);
+    }
+    private static boolean reaches(Declaration from,Declaration target,Map<UUID,Declaration> declarations,Set<UUID> path,int depth){
+        if(depth>=64||!path.add(from.incarnation()))throw invalid();
+        try {for(var source:from.sources())if(source.logical()){
+            var child=declarations.get(source.logicalIncarnation());
+            if(child==null||!source.name().equals(child.name())||!source.catalogIncarnation().equals(child.catalogIncarnation()))throw invalid();
+            if(child.incarnation().equals(target.incarnation())){if(depth>0)return true;}else if(reaches(child,target,declarations,path,depth+1))return true;
+        }return false;}finally{path.remove(from.incarnation());}
+    }
+
     private static Map<UUID, Declaration> historyDeclarations(MaterializationDirectory directory,
             HistorySelection selected, List<Declaration> visible, Map<UUID, UUID> generations) {
         var page = directory.getHistory();
         MetaWireCodec.requireKnown(page);
         if (!directory.hasHistory() || !page.hasSelection() || !selected.request().equals(page.getSelection())
-                || page.getRefreshesCount() + page.getGcEntriesCount() > selected.limit()) throw invalid();
+                || page.getRefreshesCount() + page.getGcEntriesCount()+page.getDependenciesCount() > selected.limit()) throw invalid();
         var declarations = new HashMap<UUID, Declaration>();
         for (var row : visible) {
             row.active().ifPresent(active -> generations.put(active.id(), row.incarnation()));
@@ -309,7 +527,7 @@ public final class MaterializationAuthorityClient {
     static List<Deferral> gcHistory(MaterializationDirectory directory, HistorySelection selected,
             List<Declaration> visible, Instant observed) {
         var page = directory.getHistory();
-        if (selected.kind() != MaterializationHistoryRequest.Kind.GC || page.getRefreshesCount() != 0) throw invalid();
+        if (selected.kind() != MaterializationHistoryRequest.Kind.GC || (page.getRefreshesCount()!=0||page.getDependenciesCount()!=0)) throw invalid();
         var generations = new HashMap<UUID, UUID>();
         var declarations = historyDeclarations(directory, selected, visible, generations);
         var result = new ArrayList<Deferral>();
@@ -342,9 +560,9 @@ public final class MaterializationAuthorityClient {
 
     private static Refresh refresh(MaterializationRefreshEvent row, String principal, Declaration declaration,
             Instant observed, Map<UUID, UUID> generations) {
-        if (declaration == null || row.getDefinitionRevision() != 1
+        if (declaration == null || row.getDefinitionRevision() <= 0
                 || !row.getRequesting().equals(principal) || !row.getDefiner().equals(principal)
-                || !"FULL".equals(row.getRefreshKind()) || !"MANUAL".equals(row.getTrigger())
+                || !"FULL".equals(row.getRefreshKind()) || !java.util.Set.of("MANUAL","CREATION","SCHEDULED").contains(row.getTrigger())
                 || row.hasErrorCode() || !row.hasCreatedAt() || !row.hasUpdatedAt()) throw invalid();
         var created = ReadObservationChecks.requireInstant(row.getCreatedAt(), "Invalid refresh creation time");
         var updated = ReadObservationChecks.requireInstant(row.getUpdatedAt(), "Invalid refresh update time");
@@ -414,9 +632,11 @@ public final class MaterializationAuthorityClient {
             var table = new Name(source.getCatalog(), source.getSchema(), source.getTable());
             previous = ordered(previous, table);
             identifier(source.getCatalogIncarnation());
-            var id = uuid(source.getTableUuid());
-            if (!ids.add(id)) throw invalid();
-            sources.add(new Source(table, source.getCatalogIncarnation(), id));
+            boolean logical=source.hasLogicalIncarnation();
+            if(logical!=source.getTableUuid().isEmpty())throw invalid();
+            var id=uuid(logical?source.getLogicalIncarnation():source.getTableUuid());
+            if(!ids.add(id))throw invalid();
+            sources.add(logical?Source.logical(table,source.getCatalogIncarnation(),id):new Source(table,source.getCatalogIncarnation(),id));
         }
         return List.copyOf(sources);
     }

@@ -55,7 +55,11 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
     }
 
     @Override public boolean requiresStableRowIdentity() {
-        return version > 0 && StorageObjectScope.remoteProvider(datasetUri).isPresent()
+        return ordinaryIdentityAt(version);
+    }
+
+    private boolean ordinaryIdentityAt(long acceptedVersion) {
+        return acceptedVersion > 0 && StorageObjectScope.remoteProvider(datasetUri).isPresent()
                 && !LanceManagedBlobDeclaration.declared(properties)
                 && !LanceRealtimeTableDeclaration.declared(properties);
     }
@@ -66,12 +70,20 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
     }
 
     @Override public boolean supportsStableRowUpdate() { return stableIdentityProjection(); }
-    @Override public boolean supportsStableRowTake() { return publishedOrdinaryS3() && stableIdentityProjection(); }
+    @Override public boolean supportsStableRowTake() { return stableTakeAt(version); }
+
+    /** Only the immutable declaration shape and an independently selected positive native version are needed. */
+    boolean stableTakeAt(long acceptedVersion) {
+        return datasetUri.startsWith("s3://") && ordinaryIdentityAt(acceptedVersion) && standardStableShape();
+    }
 
     private boolean stableIdentityProjection() {
         // Shape eligibility is separate from the operation-specific role checked at allocation.
-        return requiresStableRowIdentity()
-                && LanceOutputHandle.schemaProfile(datasetUri, properties, columns)
+        return requiresStableRowIdentity() && standardStableShape();
+    }
+
+    private boolean standardStableShape() {
+        return LanceOutputHandle.schemaProfile(datasetUri, properties, columns)
                         == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
                 && columns.stream().noneMatch(column ->
                         ConnectorTableHandle.STABLE_ROW_ID.equalsIgnoreCase(column.name()));

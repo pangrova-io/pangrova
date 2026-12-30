@@ -37,7 +37,7 @@ pub struct Identity {
     pub catalog_revision: u64,
     pub incarnation: [u8; 16],
     pub dynamic_table: bool,
-    pub sources: Vec<ManagedTableTarget>,
+    pub sources: Vec<MaterializationSource>,
 }
 impl Identity {
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
@@ -58,19 +58,7 @@ impl Identity {
         p.extend(self.catalog_revision.to_be_bytes());
         p.extend(self.incarnation);
         p.push(u8::from(self.dynamic_table));
-        p.extend((self.sources.len() as u16).to_be_bytes());
-        let mut prior = None;
-        for source in &self.sources {
-            let key = (&source.catalog, &source.schema, &source.table);
-            if source.tenant != self.name.tenant
-                || prior.is_some_and(|k| k >= key)
-                || key == (&self.name.catalog, &self.name.schema, &self.name.table)
-            {
-                return Err(CodecError::Inconsistent);
-            }
-            prior = Some(key);
-            source.append(p)?;
-        }
+        dependency::append_sources(&self.sources,&self.name.tenant,&self.name,p)?;
         Ok(())
     }
     fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
@@ -81,15 +69,7 @@ impl Identity {
             catalog_revision: r.u64()?,
             incarnation: id(r)?,
             dynamic_table: flag(r)?,
-            sources: {
-                let n = usize::from(r.u16()?);
-                if n > MAX_SOURCES {
-                    return Err(CodecError::Bounds);
-                }
-                (0..n)
-                    .map(|_| ManagedTableTarget::read(r))
-                    .collect::<Result<_, _>>()?
-            },
+            sources:dependency::read_sources(r)?,
         })
     }
 }

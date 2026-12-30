@@ -128,6 +128,14 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
                 : Optional.empty();
     }
 
+    @Override public Optional<org.pangrova.connector.api.metadata.SourceTableState> originalBlobAppendSource() {
+        return originalInput!=null && Boolean.TRUE.equals(extentBase) && acceptedBase!=null
+                && table.version()>0 && table.version()==acceptedBase.version() && table.rowCount()>0
+                && table.tableId().equals(acceptedBase.tableId()) && table.datasetUri().equals(acceptedBase.datasetUri())
+                && allocation.operation()==NativeWriteOperation.APPEND && LanceManagedBlobDeclaration.declared(table.properties())
+                ? Optional.of(LanceCatalogStore.state(table)):Optional.empty();
+    }
+
     /** Only the original qualified ordinary cohort allocates bounded V2.0 files, never a Blob output. */
     @Override public Optional<NativeDatasetFileLimits> nativeDatasetFileLimits() {
         var provider = StorageObjectScope.remoteProvider(table.datasetUri());

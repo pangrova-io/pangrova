@@ -87,6 +87,7 @@ pub enum SourceBootstrapCell {
 // Only a foreground command can publish a delegation and its original receipt.
 fn require_original_acl(row: &AclCell) -> Result<(), CodecError> {
     match row {
+        AclCell::LanceProtectedRead(_) => Err(CodecError::Inconsistent),
         AclCell::PaimonRead(v) if v.claimed.is_some() => Err(CodecError::Inconsistent),
         AclCell::OrdinaryFirstWrite(v) if v.claimed.is_some() => Err(CodecError::Inconsistent),
         AclCell::GeneratedWrite(v) if v.claimed.is_some() => Err(CodecError::Inconsistent),
@@ -163,6 +164,7 @@ impl SourceBootstrapCell {
                 | SourceCell::IndexPin(_)
                 | SourceCell::IndexRebuildWork(_)
                 | SourceCell::IndexNativeBinding(_)
+                | SourceCell::IndexReference(_)
                 | SourceCell::Generation(_)
                 | SourceCell::CompactionPage(_)
                 | SourceCell::PaimonPointer(_) | SourceCell::PaimonPublication(_)
@@ -1211,6 +1213,7 @@ impl PendingSourceImportProof {
                         | SourceCell::IndexPin(_)
                         | SourceCell::IndexRebuildWork(_)
                         | SourceCell::IndexNativeBinding(_)
+                        | SourceCell::IndexReference(_)
                         | SourceCell::Generation(_)
                         | SourceCell::CompactionPage(_)
                         | SourceCell::PaimonPointer(_) | SourceCell::PaimonPublication(_)

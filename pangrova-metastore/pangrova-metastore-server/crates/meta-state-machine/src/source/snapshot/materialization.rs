@@ -3,7 +3,7 @@
 use super::{SourceRelativeValue, SourceSnapshotContext, err};
 use meta_protocol::source::materialization::{
     Attempt, Declaration, Deferral, MaterializationCell as Cell, SeedSlot, capture_key, clock_key,
-    refresh_key, seed_key,
+    refresh_key, seed_key, retained_source_prefix, RetainedRole, RetainedSourceUse, Refresh,
 };
 use std::io;
 
@@ -94,8 +94,68 @@ impl SourceSnapshotContext<'_, '_> {
         Ok(())
     }
 
+    fn check_retained_target(&mut self,refresh:&Refresh,seal:Option<[u8;32]>,published:bool,revision:u64)->io::Result<()> {
+        let Some(seal)=seal else{return Ok(())};
+        let mut key=retained_source_prefix(self.generation,&refresh.request.owner.execution_id).map_err(err)?;
+        key.push(RetainedRole::Target as u8);
+        let (at,Cell::RetainedSource(row))=self.publication_row(key)? else{return Err(err("refresh lost original retained source"))};
+        if row.original_digest().map_err(err)?!=seal || row.owner!=refresh.request.owner || row.acceptance!=refresh.request.acceptance
+            || row.subject!=refresh.request.identity.subject||row.incarnation!=refresh.request.identity.incarnation
+            || refresh.request.identity.sources.as_slice()!=[row.source.clone().into()]||refresh.source_heads.as_slice()!=[row.head_revision]
+            || (if published{row.held_at.index>=revision}else{row.held_at.index!=revision})
+            || (row.released.is_none()&&at!=row.held_at.index) {
+            return Err(err("refresh changed original retained source"));
+        }
+        Ok(())
+    }
+
+    fn check_retained_source(&mut self,revision:u64,row:&RetainedSourceUse)->io::Result<()> {
+        let g=self.generation;
+        // No historical role or source vector is invented until the actual
+        // incremental planner persists its own original before/base evidence.
+        if row.role!=RetainedRole::Target{return Err(err("unsupported retained source role"))}
+        let hold=row.hold().map_err(err)?;
+        let hold_key=hold.key(g).map_err(err)?;
+        if row.released.is_some(){
+            if self.optional_record(hold_key)?.is_some(){return Err(err("released retained source has reverse hold"));}
+        } else if self.publication_row(hold_key)?!=(revision,Cell::RetainedHold(Box::new(hold))){return Err(err("retained source lacks its original reverse hold"));}
+        let key=refresh_key(g,&row.owner.execution_id).map_err(err)?;
+        let (at,refresh,seal,origin,published)=if self.optional_record(key.clone())?.is_some(){
+            let (at,Cell::Refresh{original,retained_target_sha256,history_origin,..})=self.publication_row(key)? else{return Err(err("retained source original freeze changed"))};
+            (at,*original,retained_target_sha256,history_origin,false)
+        }else{
+            let (at,Cell::Capture(capture))=self.publication_row(capture_key(g,&row.attempt()).map_err(err)?)? else{return Err(err("retained source original capture missing"))};
+            (at,capture.refresh,capture.retained_target_sha256,capture.history_origin,true)
+        };
+        let Some(origin)=origin else{return Err(err("retained source original definition cut missing"))};
+        if origin.definition_revision!=row.definition_revision || seal!=Some(row.original_digest().map_err(err)?) {
+            return Err(err("retained source primary original commitment changed"));
+        }
+        self.check_retained_target(&refresh,seal,published,at)
+    }
+
     pub(super) fn check_materialization(&mut self, revision: u64, cell: &Cell) -> io::Result<()> {
         match cell {
+            Cell::Dependency(link)=>{
+                use meta_protocol::source::materialization::head_key;
+                let g=self.generation;let downstream=&link.fact.downstream;let upstream=&link.fact.upstream;
+                if self.publication_row(link.counterpart().key(g).map_err(err)?)?!=(revision,Cell::Dependency(Box::new(link.counterpart()))) {
+                    return Err(err("torn logical dependency index"));
+                }
+                let (_,Cell::Declared(downstream_row))=self.publication_row(head_key(g,&downstream.catalog_incarnation,&downstream.name).map_err(err)?)? else{return Err(err("dependency downstream missing"))};
+                let (_,Cell::Declared(upstream_row))=self.publication_row(head_key(g,&upstream.catalog_incarnation,&upstream.name).map_err(err)?)? else{return Err(err("dependency upstream missing"))};
+                if downstream_row.identity.incarnation!=downstream.incarnation||upstream_row.identity.incarnation!=upstream.incarnation
+                    ||!downstream_row.identity.sources.iter().filter_map(|v|v.logical()).any(|v|v.original()==*upstream){return Err(err("dependency incarnation changed"));}
+                let (_,Cell::Schedule(downstream_schedule))=self.publication_row(meta_protocol::source::materialization::schedule_key(g,&downstream.name.tenant,&downstream.incarnation).map_err(err)?)? else{return Err(err("dependency downstream schedule missing"))};
+                let (_,Cell::Schedule(upstream_schedule))=self.publication_row(meta_protocol::source::materialization::schedule_key(g,&upstream.name.tenant,&upstream.incarnation).map_err(err)?)? else{return Err(err("dependency upstream schedule missing"))};
+                if downstream_schedule.definition_revision!=revision||upstream_schedule.definition_revision!=link.upstream_definition_revision{return Err(err("changed original dependency definition cut"));}
+            }
+            Cell::RetainedSource(row)=>self.check_retained_source(revision,row)?,
+            Cell::RetainedHold(hold)=>{
+                let mut key=retained_source_prefix(self.generation,&hold.execution).map_err(err)?;key.push(hold.role as u8);
+                let (at,Cell::RetainedSource(row))=self.publication_row(key)? else{return Err(err("orphaned retained source hold"))};
+                if at!=revision||row.released.is_some()||row.hold().map_err(err)?!=**hold{return Err(err("retained source reverse identity changed"))}
+            }
             Cell::Reader(row) => {
                 if row.intent.publication_revision >= revision {
                     return Err(err(
@@ -269,6 +329,7 @@ impl SourceSnapshotContext<'_, '_> {
                         original,
                         accepted_at,
                         history_origin,
+                        ..
                     } => Attempt::selected_origin(&original,accepted_at,None,history_origin),
                     Cell::Capture(c) => {
                         Attempt::selected_origin(&c.refresh,c.accepted_at,Some(c.published_at),c.history_origin)
@@ -287,7 +348,9 @@ impl SourceSnapshotContext<'_, '_> {
                 original:refresh,
                 accepted_at,
                 history_origin,
+                retained_target_sha256,
             } => {
+                self.check_retained_target(refresh,*retained_target_sha256,false,revision)?;
                 self.check_attempt(revision,Attempt::selected_origin(refresh,*accepted_at,None,*history_origin))?;
                 let target = refresh.prepared_key(self.generation).map_err(err)?;
                 if !matches!(self.source(target)?,super::SourceCell::ManagedIcebergTable(row) if row==refresh.prepared)
@@ -300,6 +363,7 @@ impl SourceSnapshotContext<'_, '_> {
                 }
             }
             Cell::Capture(capture) => {
+                self.check_retained_target(&capture.refresh,capture.retained_target_sha256,true,revision)?;
                 self.check_attempt(
                     revision,
                     Attempt::selected_origin(
@@ -370,6 +434,14 @@ impl SourceSnapshotContext<'_, '_> {
                 }
             }
             Cell::Retired(row) | Cell::Declared(row) => {
+                if matches!(cell,Cell::Declared(_)) {
+                    for upstream in row.identity.sources.iter().filter_map(|v|v.logical()) {
+                        use meta_protocol::source::materialization::DependencyLink;
+                        let mut key=DependencyLink::prefix(self.generation,&row.identity.name.tenant,row.identity.incarnation,false).map_err(err)?;key.extend(upstream.incarnation);
+                        let (_,Cell::Dependency(link))=self.publication_row(key)? else{return Err(err("logical declaration lacks original dependency edge"))};
+                        if link.reverse||link.fact.upstream!=upstream.original()||link.fact.downstream.incarnation!=row.identity.incarnation{return Err(err("logical declaration changed dependency edge"));}
+                    }
+                }
                 self.check_active(row, revision)?;
                 let id = &row.identity;
                 let (at, clock) = self

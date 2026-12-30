@@ -36,6 +36,39 @@ tags!(AttemptState {
     Preparing = 1, Building = 2, Committed = 3, Published = 4,
     Failed = 5, Abandoned = 6, Quarantined = 7, Superseded = 8
 });
+/// Selected at the real original query-origin and definition cut, never a caller label.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AttemptOrigin {
+    pub definition_revision: u64,
+    pub trigger: Trigger,
+}
+impl AttemptOrigin {
+    pub(crate) fn require_refresh(self,refresh:&super::Refresh,revision:u64)->Result<(),CodecError>{
+        if self.definition_revision>=revision || (self.trigger==Trigger::Creation)!=refresh.bootstrap_create_sha256.is_some() {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(())
+    }
+    pub(crate) fn append_optional(value: Option<Self>,p:&mut Vec<u8>)->Result<(),CodecError>{
+        if let Some(value)=value {
+            if !(1..=i64::MAX as u64).contains(&value.definition_revision)
+                || !matches!(value.trigger,Trigger::Manual|Trigger::Scheduled|Trigger::Creation) {
+                return Err(CodecError::Inconsistent);
+            }
+            p.push(0x7c);
+            p.extend(value.definition_revision.to_be_bytes());
+            p.push(value.trigger as u8);
+        }
+        Ok(())
+    }
+    pub(crate) fn read_optional(r:&mut Cursor<'_>)->Result<Option<Self>,CodecError>{
+        if r.rest.is_empty() {return Ok(None);}
+        if r.u8()?!=0x7c {return Err(CodecError::Kind);}
+        let value=Some(Self{definition_revision:r.u64()?,trigger:Trigger::read(r)?});
+        Self::append_optional(value,&mut Vec::new())?;
+        Ok(value)
+    }
+}
 tags!(DependencyKind { Direct = 1, Indirect = 2 });
 tags!(GcDecision { Retain = 1, Collect = 2, Defer = 3 });
 tags!(GcState { Pending = 1, Applied = 2, Failed = 3 });

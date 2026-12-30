@@ -53,7 +53,7 @@ pub(super) fn defer_generation(
     Ok(())
 }
 
-pub(super) fn schedule(
+pub(in crate::source) fn schedule(
     selected: &mut Selected<'_, '_>,
     row: &Declaration,
 ) -> Result<Option<Box<ScheduleRecord>>, PlanError> {
@@ -135,6 +135,16 @@ pub(in crate::source) fn visible(
     acl: &meta_protocol::source::acl::ScopePrivileges<'_>,
     privilege: &str,
 ) -> io::Result<bool> {
+    visible_path(selected,id,acl,privilege,&mut Vec::new())
+}
+
+fn visible_path(selected:&mut Selected<'_, '_>,id:&Identity,acl:&meta_protocol::source::acl::ScopePrivileges<'_>,privilege:&str,path:&mut Vec<[u8;16]>)->io::Result<bool>{
+    if path.len()>=64||path.contains(&id.incarnation){return Ok(false)}
+    path.push(id.incarnation);
+    let valid=visible_node(selected,id,acl,privilege,path)?;
+    path.pop();Ok(valid)
+}
+fn visible_node(selected:&mut Selected<'_, '_>,id:&Identity,acl:&meta_protocol::source::acl::ScopePrivileges<'_>,privilege:&str,path:&mut Vec<[u8;16]>)->io::Result<bool>{
     let name = &id.name;
     let g = selected.generation;
     if ![privilege, "SELECT", "SHOW_TABLES"]
@@ -179,8 +189,16 @@ pub(in crate::source) fn visible(
         return Ok(false);
     }
     for source in &id.sources {
-        if iceberg::target::verified_target(selected, source, acl, false)?.is_none() {
-            return Ok(false);
+        match source {
+            meta_protocol::source::materialization::MaterializationSource::Iceberg(target)=>{
+                if iceberg::target::verified_target(selected,target,acl,false)?.is_none(){return Ok(false)}
+            }
+            meta_protocol::source::materialization::MaterializationSource::Logical(target)=>{
+                let Some((_,Cell::Declared(upstream)))=selected.table_cell::<Cell>(target.key(g).map_err(err)?)? else{return Ok(false)};
+                if upstream.identity.name!=target.name||upstream.identity.incarnation!=target.incarnation
+                    ||upstream.identity.catalog_incarnation!=target.catalog_incarnation||upstream.active.is_none()
+                    ||!visible_path(selected,&upstream.identity,acl,"SELECT",path)?{return Ok(false)}
+            }
         }
     }
     Ok(!selected.exhausted)
@@ -444,6 +462,7 @@ impl Transition<'_> {
                         {
                             return Err(conflict());
                         }
+                        changes.extend(super::dependency::define(selected,identity,revision)?);
                         changes.push(write(Cell::Bootstrap(create))?);
                         changes.push(write(Cell::Schedule(schedule))?);
                         changes.push(write(Cell::Declared(row))?);
@@ -462,6 +481,7 @@ impl Transition<'_> {
             }
             Action::Drop => {
                 let mut old = current.ok_or_else(conflict)?;
+                changes.extend(super::dependency::drop_links(selected,&old.identity)?);
                 revoke_bootstrap(selected, &old, &mut changes)?;
                 defer_generation(selected, &old, None, now, revision, &mut changes)?;
                 if let Some(schedule) = schedule(selected, &old)? {

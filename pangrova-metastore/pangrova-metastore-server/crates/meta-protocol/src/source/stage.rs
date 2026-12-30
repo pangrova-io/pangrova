@@ -7,6 +7,7 @@
 mod codec;
 pub mod inventory;
 pub mod observation;
+pub mod result;
 pub mod state;
 #[cfg(test)]
 mod tests;
@@ -15,11 +16,11 @@ use crate::{
     command::{InstantValue, MetaScopeRoute},
     index::Hash,
     root::directory::{
-        RootActorEnrollment, RootActorRole, ROOT_DIRECTORY_SCOPE, SECURITY_SOURCE_PUBLICATION_SCOPE,
+        ROOT_DIRECTORY_SCOPE, RootActorEnrollment, RootActorRole, SECURITY_SOURCE_PUBLICATION_SCOPE,
     },
     source::prepare::OriginalPublicationAllocation,
     storage::CodecError,
-    worker::{WorkerFence, WorkerLifecycle, WorkerMember, WORKER_REGISTRY_SCOPE},
+    worker::{WORKER_REGISTRY_SCOPE, WorkerFence, WorkerLifecycle, WorkerMember},
 };
 use sha2::{Digest, Sha256};
 

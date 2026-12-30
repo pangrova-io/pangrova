@@ -115,7 +115,7 @@ pub struct ScheduleTerminal {
     pub settled_at: InstantValue,
 }
 impl ScheduleTerminal {
-    fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
+    pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<(), CodecError> {
         if self.terminal_event == [0; 16]
             || crate::state::execution_owner_scope(&self.execution_id)?
                 != crate::root::directory::EXECUTION_OWNER_SCOPE
@@ -130,7 +130,7 @@ impl ScheduleTerminal {
         self.settled_at.append(p);
         Ok(())
     }
-    fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         Ok(Self {
             execution_id: String::from_utf8(read_frame(r, 128)?).map_err(|_| CodecError::Utf8)?,
             terminal_event: id(r)?,

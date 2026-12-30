@@ -201,6 +201,22 @@ final class MetaMaterializationSession {
         return rows;
     }
 
+    StatementResult dependencyHistory(Optional<Identifier> identifier){
+        var selected=identifier.map(value->name(MaterializationDeclarations.object(value,context)));
+        requireCurrent();
+        var request=MetadataListRequest.materializationDependencyHistory(MaterializationDeclaration.READ_SCHEMA,scope,selected,1000);
+        var observed=requireObservation(access.runtime().metadataScope().readList(request,deadline,access.workflow()));
+        var entries=new ArrayList<org.pangrova.materialization.api.domain.Dependency>();
+        var catalogs=new HashMap<String,CatalogSnapshot>();
+        for(var edge:observed.dependencyHistory()){
+            var upstream=historyObject(edge.upstream(),catalogs);var downstream=historyObject(edge.downstream(),catalogs);
+            entries.add(new org.pangrova.materialization.api.domain.Dependency(upstream,downstream,edge.downstreamDefinitionRevision(),
+                    org.pangrova.materialization.api.enums.DependencyKind.valueOf(edge.kind())));
+        }
+        if(!catalogs.isEmpty())config.projection().requireCurrent(scope.tenant(),List.copyOf(catalogs.values()));
+        requireCurrent();return MaterializationHistoryRows.dependencies(entries);
+    }
+
     StatementResult gcHistory(Optional<Identifier> identifier) {
         var selected = identifier.map(value -> name(MaterializationDeclarations.object(value, context)));
         requireCurrent();

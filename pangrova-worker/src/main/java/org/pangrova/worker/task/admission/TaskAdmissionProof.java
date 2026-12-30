@@ -11,7 +11,18 @@ import java.util.Objects;
 /** Exact original control epoch and freshness bound returned by a verified task selection. */
 @Internal
 public record TaskAdmissionProof(long originalControlEpoch, Instant expiresAt, java.util.Optional<Head> writeHead,
-        java.util.Optional<MaterializationReaderEvidence> materializationReader) {
+        java.util.Optional<MaterializationReaderEvidence> materializationReader,
+        java.util.Optional<com.google.protobuf.ByteString> materializationEmptyDeclaration,
+        java.util.Optional<com.google.protobuf.ByteString> materializationNativeInput) {
+    public TaskAdmissionProof(long originalControlEpoch,Instant expiresAt,java.util.Optional<Head> writeHead,
+            java.util.Optional<MaterializationReaderEvidence> materializationReader,
+            java.util.Optional<com.google.protobuf.ByteString> materializationEmptyDeclaration){
+        this(originalControlEpoch,expiresAt,writeHead,materializationReader,materializationEmptyDeclaration,java.util.Optional.empty());
+    }
+    public TaskAdmissionProof(long originalControlEpoch,Instant expiresAt,java.util.Optional<Head> writeHead,
+            java.util.Optional<MaterializationReaderEvidence> materializationReader) {
+        this(originalControlEpoch,expiresAt,writeHead,materializationReader,java.util.Optional.empty());
+    }
     public record MaterializationReaderEvidence(com.google.protobuf.ByteString canonicalMembership,
             com.google.protobuf.ByteString canonicalGeneration) {
         public MaterializationReaderEvidence {
@@ -34,6 +45,15 @@ public record TaskAdmissionProof(long originalControlEpoch, Instant expiresAt, j
     public TaskAdmissionProof {
         Objects.requireNonNull(writeHead, "writeHead");
         Objects.requireNonNull(materializationReader, "materializationReader");
+        Objects.requireNonNull(materializationEmptyDeclaration,"materializationEmptyDeclaration");
+        Objects.requireNonNull(materializationNativeInput,"materializationNativeInput");
+        if(materializationNativeInput.filter(v->v.isEmpty()||v.size()>64*1024).isPresent()
+                ||materializationNativeInput.isPresent()&&(writeHead.isEmpty()||materializationEmptyDeclaration.isPresent()
+                    ||materializationReader.isPresent()))throw new IllegalArgumentException("Unexpected Native materialization source proof");
+        if (materializationEmptyDeclaration.filter(v->v.isEmpty() || v.size()>64*1024).isPresent()
+                || materializationEmptyDeclaration.isPresent() && (writeHead.isEmpty() || materializationReader.isPresent())) {
+            throw new IllegalArgumentException("Empty materialization requires its original write head");
+        }
         if (writeHead.isPresent() && materializationReader.isPresent()) {
             throw new IllegalArgumentException("A materialization reader cannot have a write grant");
         }

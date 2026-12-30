@@ -207,10 +207,27 @@ pub(super) fn acquire(
 ) -> Result<Vec<Change>, PlanError> {
     let (b, h, _) = observed(s, r, now)?.ok_or(PlanError::Denied)?;
     let rows = cells(&b, &h);
+    let mut previous = None;
+    let mut count_existing = 0;
     for row in &rows {
-        if s.source(row.key(s.generation).map_err(err)?)?.is_some() {
+        if let Some((at, cell)) = s.table_cell::<SourceCell>(row.key(s.generation).map_err(err)?)? {
+            let SourceCell::Generation(actual) = cell else {
+                return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
+            };
+            if *actual != *row || at <= h.published || previous.is_some_and(|p| p != at) {
+                return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
+            }
+            previous = Some(at);
+            count_existing += 1;
+        }
+    }
+    if count_existing != 0 {
+        // A retry may rediscover the identical durable pair. Never repair a torn
+        // pair in-place, borrow another reader, or renew a lost grant.
+        if count_existing != rows.len() || s.exhausted {
             return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
         }
+        return Ok(Vec::new());
     }
     let prefix = model::prefix_by_execution(s.generation, &r.owner.execution_id).map_err(err)?;
     let mut count = 0;

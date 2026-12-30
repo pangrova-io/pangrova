@@ -349,6 +349,7 @@ fn run_stage(genesis: bool) {
         invocation_id: "observer".into(),
         request_sha256: [32; 32],
         selection_sha256: [36; 32],
+        selection_frame: None,
     };
     let observer_current = CurrentStageWorker {
         source_route: &target,

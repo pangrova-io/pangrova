@@ -433,7 +433,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         var entry = admission.receipt();
         assertThat(entry.state()).isEqualTo(WriteCommitState.COMMITTED);
         assertThat(entry.sourceKind())
-                .isEqualTo(org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_LANCE_ORDINARY_SLOT);
+                .isEqualTo(org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_ACCEPT);
         assertThat(entry.fingerprint()).isEqualTo(receipt.fingerprint());
         assertThat(entry.expectedHead()).isEqualTo(version);
         assertThat(entry.committedHead()).isEqualTo(version + 1L);

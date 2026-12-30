@@ -76,6 +76,8 @@ public final class WorkerExecutionAuthorityClient {
         private final MetaCallDeadline originalProof;
         private final IcebergWriteTaskContract.Head writeHead;
         private final MaterializationReaderEvidence materializationReader;
+        private final ByteString materializationEmptyDeclaration;
+        private final ByteString materializationNativeInput;
 
         private SelectedTask(
                 MetaRoute sourceRoute,
@@ -83,7 +85,8 @@ public final class WorkerExecutionAuthorityClient {
                 long originalControlEpoch,
                 Instant expiresAt,
                 MetaCallDeadline originalProof,
-                IcebergWriteTaskContract.Head writeHead, MaterializationReaderEvidence materializationReader, ByteString originalFramePolicy) {
+                IcebergWriteTaskContract.Head writeHead, MaterializationReaderEvidence materializationReader, ByteString originalFramePolicy,
+                ByteString materializationEmptyDeclaration,ByteString materializationNativeInput) {
             this.originalFramePolicy=originalFramePolicy;
             this.sourceRoute = sourceRoute;
             this.executionRoute = executionRoute;
@@ -92,6 +95,8 @@ public final class WorkerExecutionAuthorityClient {
             this.originalProof = originalProof;
             this.writeHead = writeHead;
             this.materializationReader = materializationReader;
+            this.materializationEmptyDeclaration=materializationEmptyDeclaration;
+            this.materializationNativeInput=materializationNativeInput;
         }
 
         public java.util.Optional<IcebergWriteTaskContract.Head> writeHead() {
@@ -100,6 +105,15 @@ public final class WorkerExecutionAuthorityClient {
 
         public java.util.Optional<MaterializationReaderEvidence> materializationReader() {
             return java.util.Optional.ofNullable(materializationReader);
+        }
+
+        public java.util.Optional<ByteString> materializationEmptyDeclaration() {
+            return materializationEmptyDeclaration.isEmpty()?java.util.Optional.empty()
+                    :java.util.Optional.of(materializationEmptyDeclaration);
+        }
+
+        public java.util.Optional<ByteString> materializationNativeInput(){
+            return materializationNativeInput.isEmpty()?java.util.Optional.empty():java.util.Optional.of(materializationNativeInput);
         }
 
         public ByteString originalFramePolicy() { return originalFramePolicy; }
@@ -159,7 +173,9 @@ public final class WorkerExecutionAuthorityClient {
         boolean external = approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX);
         boolean iceberg = SubmitTaskRequest.isIcebergRead(approval);
         boolean write = approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX);
-        boolean refresh = approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX);
+        boolean refresh=org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval);
+        boolean empty=approval.startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER);
+        boolean nativeInput=approval.startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER);
         boolean paimonRead = approval.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX);
         boolean paimon = approval.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX);
         boolean cdc = approval.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX);
@@ -247,7 +263,7 @@ public final class WorkerExecutionAuthorityClient {
         var response =
                 ClientCalls.blockingUnaryCall(
                         channel,
-                        reader ? READ_MRD : READ,
+                        reader || empty || nativeInput ? READ_MRD : READ,
                         CallOptions.DEFAULT.withDeadlineAfter(
                                 workflow.remainingNanos(), TimeUnit.NANOSECONDS),
                         original);
@@ -346,7 +362,12 @@ public final class WorkerExecutionAuthorityClient {
         ByteString policy = v.getOriginalSourceFramePolicySha256();
         if (v.hasOriginalSourceFramePolicySha256() && (policy.size() != 32 || !approval.isEmpty()
                 || policy.equals(ByteString.copyFrom(new byte[32])))) throw denied();
-        return new SelectedTask(source, execution, attempt.getControlEpoch(), expiry, workflow, head, materializationReader, policy);
+        var emptyDeclaration=v.getMaterializationEmptyDeclaration();
+        if (empty!=!emptyDeclaration.isEmpty() || emptyDeclaration.size()>64*1024) throw denied();
+        var nativeEvidence=v.getMaterializationNativeInput();
+        if(nativeInput!=!nativeEvidence.isEmpty()||nativeEvidence.size()>64*1024)throw denied();
+        return new SelectedTask(source, execution, attempt.getControlEpoch(), expiry, workflow, head,
+                materializationReader, policy,emptyDeclaration,nativeEvidence);
     }
 
     private MetaRoute selected(ReadRoute actual, ByteString scope) {

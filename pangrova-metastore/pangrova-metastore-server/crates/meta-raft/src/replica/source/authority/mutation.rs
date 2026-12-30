@@ -2,15 +2,16 @@
 //! Registration derives an intent on the pinned view. Both forms then use
 //! the same authorization, receipt lookup and archive admission.
 use super::{
-    known_receipt, qualify_command, resolve_archive_admission, select_actor, select_transport,
-    SourceAuthorityOriginal, SourceCaller,
+    SourceAuthorityOriginal, SourceCaller, known_receipt, qualify_command,
+    resolve_archive_admission, select_actor, select_transport,
 };
 use crate::{
-    replica::{
-        archive::admission::transport_actor_cut, authority::selection::require_live_ordinary_floor,
-        read::with_verified_view, ReadDeadline, ReadFailure, ReadPublication, TrustedReadClock,
-    },
     ActualRaft,
+    replica::{
+        ReadDeadline, ReadFailure, ReadPublication, TrustedReadClock,
+        archive::admission::transport_actor_cut, authority::selection::require_live_ordinary_floor,
+        read::with_verified_view,
+    },
 };
 use meta_protocol::receipt::admission::ReceiptAdmissionPurpose;
 use meta_protocol::{
@@ -129,7 +130,8 @@ pub(crate) async fn prepare(
                         &route,
                         &match &request {
                             OriginalTaskEvidence::Issued(_) => RootActorRole::Coordinator,
-                            OriginalTaskEvidence::Finished(_) => RootActorRole::Worker,
+                            OriginalTaskEvidence::Finished(_)
+                            | OriginalTaskEvidence::StageResult(_) => RootActorRole::Worker,
                         },
                         caller.certificate,
                         None,
@@ -138,7 +140,24 @@ pub(crate) async fn prepare(
                         Err(e) => return Ok(Err(e)),
                     };
                     let membership = crate::codec::stored_from_library(&selected.applied.1);
-                    let (operation_id, plan, action) = match &request {
+                    let (operation_id, intent) = match &request {
+                        OriginalTaskEvidence::StageResult(input) => {
+                            let Some(intent) =
+                                meta_state_machine::source::prepare_original_stage_result(
+                                    view,
+                                    selected.generation,
+                                    applied,
+                                    &transport_actor,
+                                    input,
+                                    observed,
+                                    membership,
+                                    inner.apply_limits,
+                                )?
+                            else {
+                                return Ok(Err(ReadFailure::PermissionDenied));
+                            };
+                            (input.operation_id.clone(), SourceIntent::Stage(intent))
+                        }
                         OriginalTaskEvidence::Issued(input) => {
                             let Some((plan, task)) =
                                 meta_state_machine::source::prepare_original_task_selection(
@@ -158,10 +177,13 @@ pub(crate) async fn prepare(
                             };
                             (
                                 input.operation_id.clone(),
-                                plan,
-                                SourceTaskAction::Register {
-                                    task: Box::new(task),
-                                },
+                                SourceIntent::Task(SourceTaskIntent {
+                                    plan,
+                                    accepted_actor_certificate_sha256: caller.certificate,
+                                    action: SourceTaskAction::Register {
+                                        task: Box::new(task),
+                                    },
+                                }),
                             )
                         }
                         OriginalTaskEvidence::Finished(input) => {
@@ -183,27 +205,27 @@ pub(crate) async fn prepare(
                             };
                             (
                                 input.operation_id.clone(),
-                                plan,
-                                SourceTaskAction::FinishOriginal {
-                                    original_operation: match input
-                                        .operation_id
-                                        .as_slice()
-                                        .try_into()
-                                    {
-                                        Ok(v) => v,
-                                        Err(_) => return Ok(Err(ReadFailure::PermissionDenied)),
+                                SourceIntent::Task(SourceTaskIntent {
+                                    plan,
+                                    accepted_actor_certificate_sha256: caller.certificate,
+                                    action: SourceTaskAction::FinishOriginal {
+                                        original_operation: match input
+                                            .operation_id
+                                            .as_slice()
+                                            .try_into()
+                                        {
+                                            Ok(v) => v,
+                                            Err(_) => {
+                                                return Ok(Err(ReadFailure::PermissionDenied));
+                                            }
+                                        },
+                                        task_id: input.task_id.clone(),
+                                        terminal,
                                     },
-                                    task_id: input.task_id.clone(),
-                                    terminal,
-                                },
+                                }),
                             )
                         }
                     };
-                    let intent = SourceIntent::Task(SourceTaskIntent {
-                        plan,
-                        accepted_actor_certificate_sha256: caller.certificate,
-                        action,
-                    });
                     if intent.transport_subject().1 != caller.certificate {
                         return Ok(Err(ReadFailure::PermissionDenied));
                     }
@@ -288,7 +310,7 @@ pub(crate) async fn prepare(
                     return Ok(Err(ReadFailure::PermissionDenied));
                 }
                 AdmissionDecision::NotAdmittedUnavailable => {
-                    return Ok(Err(ReadFailure::Unavailable))
+                    return Ok(Err(ReadFailure::Unavailable));
                 }
                 AdmissionDecision::ProvenNewOperation => (),
             }

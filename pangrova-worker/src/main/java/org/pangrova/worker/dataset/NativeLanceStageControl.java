@@ -40,6 +40,7 @@ final class NativeLanceStageControl implements AutoCloseable {
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
     private Active active;
+    private final java.util.Set<String> genesisRetirements = new java.util.HashSet<>();
     private final LanceBlobRetirementCache retirements = new LanceBlobRetirementCache();
     private final java.util.Map<String, Long> observerDeadlines = new java.util.HashMap<>();
 
@@ -62,7 +63,14 @@ final class NativeLanceStageControl implements AutoCloseable {
         }
         if (type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE) {
             var replay = retirements.replay(request);
-            if (replay.isPresent()) return replay.orElseThrow();
+            if (replay.isPresent()) {
+                byte[] original = replay.orElseThrow();
+                if (genesisRetirements.contains(request.getInvocationId())) {
+                    var retired = requireResult(type, request, original);
+                    tasks.recordNativeStageResult(request, request.getInvocationId(), 7, null, retired.toByteString());
+                }
+                return original;
+            }
         }
         if (active == null) return state(request, LanceBlobStageControlResult.State.ABSENT);
         requireOriginal(active.original(), request);
@@ -75,9 +83,30 @@ final class NativeLanceStageControl implements AutoCloseable {
             // the original Coordinator has durably acknowledged its digest.
             retirements.retain(active.original(), response,
                     ProtocolChecksums.sha256(result.toByteArray()).getDigest());
+            boolean genesis = active.genesis();
+            if (genesis) genesisRetirements.add(request.getInvocationId());
             release();
+            if (genesis) tasks.recordNativeStageResult(request, request.getInvocationId(), 7, null, result.toByteString());
+        } else if (active.genesis() && result != null && result.hasInventory()) {
+            int action = switch (type) {
+                case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_FINALIZE_EXTENT, RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE_EXTENT -> 6;
+                case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE -> 2;
+                default -> 0;
+            };
+            if (action != 0) tasks.recordNativeStageResult(request, request.getInvocationId(), action, null,
+                    result.getInventory().toByteString());
         }
         return response;
+    }
+
+    /** Select only the original elected Meta producer corridor. This correlation is not an authorization:
+     * Meta independently checks the stored current source, issuer, Worker certificate, lease and phase on every report. */
+    private static boolean originalMetaDispatch(LanceBlobStageControlRequest stage) {
+        if (stage.getRequestSha256().size()!=32 || stage.getPublicationIntentSha256().size()!=32) return false;
+        var hex=java.util.HexFormat.of();
+        return stage.getInvocationId().equals(org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                "pangrova-original-native-genesis:"+hex.formatHex(stage.getPublicationIntentSha256().toByteArray())+":"
+                        +hex.formatHex(stage.getRequestSha256().toByteArray())).substring(0,32));
     }
 
     private byte[] prepare(RuntimeCommand command, LanceBlobStageControlRequest request)
@@ -126,12 +155,15 @@ final class NativeLanceStageControl implements AutoCloseable {
             granted = allocation.reserve(requested);
             if (granted != requested) throw new ControlAdmissionRejectedException();
             requireCurrent(request);
-            active = new Active(request.toBuilder().clearInput().build(), lease, granted);
+            active = new Active(request.toBuilder().clearInput().clearExtentSuccessorWitness().build(), lease, granted, originalMetaDispatch(request));
             // Any entered outcome retains the original owner until explicit
             // local retirement or process drain. Never repeat SDK prepare.
             entered = true;
             byte[] response = call(command, lease);
-            requireResult(command.getCommandType(), request, response);
+            var joined = requireResult(command.getCommandType(), request, response);
+            if (active.genesis() && joined != null && joined.hasInventory()) {
+                tasks.recordNativeStageResult(request, request.getInvocationId(), 2, null, joined.getInventory().toByteString());
+            }
             return response;
         } finally {
             if (!entered) {
@@ -151,6 +183,11 @@ final class NativeLanceStageControl implements AutoCloseable {
         var stage = request.getStage();
         requireCurrent(stage);
         if (type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY) {
+            if (request.hasOriginalMetaVerifier() && (!tasks.metaTaskAdmissionConfigured()
+                    || !request.getOriginalMetaVerifier().equals(tasks.workerExecutionIdentity().toProto())
+                    || active != null && active.original().getInvocationId().equals(stage.getInvocationId()))) {
+                throw new ControlAdmissionRejectedException();
+            }
             return verifyMember(command, request);
         }
         if (active == null) {
@@ -201,8 +238,20 @@ final class NativeLanceStageControl implements AutoCloseable {
         }
         var envelope = RuntimeCommandResponse.parseFrom(response);
         if (envelope.getSuccess()) {
-            LanceBlobStageMemberCodec.requireResult(command.getCommandType(), request,
-                    envelope.getPayload().unpack(LanceBlobStageMemberResult.class));
+            var member = envelope.getPayload().unpack(LanceBlobStageMemberResult.class);
+            LanceBlobStageMemberCodec.requireResult(command.getCommandType(), request, member);
+            if (request.hasOriginalMetaVerifier() && member.getState()==LanceBlobStageMemberResult.State.VERIFIED) {
+                tasks.recordNativeStageResult(stage,stage.getInvocationId(),5,request.getOrdinal(),member.toByteString());
+            } else if (active != null && active.genesis() && stage.getInvocationId().equals(active.original().getInvocationId())
+                    && member.getState() != LanceBlobStageMemberResult.State.ABSENT) {
+                requireOriginal(active.original(), stage);
+                int action = switch (member.getState()) {
+                    case ACKNOWLEDGED -> 4;
+                    case VERIFIED -> throw new IllegalStateException("GENESIS producer cannot attest independent verification");
+                    default -> throw new IllegalStateException("Unexpected joined original member state");
+                };
+                tasks.recordNativeStageResult(stage, stage.getInvocationId(), action, request.getOrdinal(), member.toByteString());
+            }
         } else if (!envelope.hasError()) {
             throw new IllegalStateException("Original Blob member result has no outcome");
         }
@@ -251,8 +300,11 @@ final class NativeLanceStageControl implements AutoCloseable {
                 }
                 var envelope = RuntimeCommandResponse.parseFrom(response);
                 if (envelope.getSuccess()) {
-                    LanceBlobCandidateCodec.requireResult(
-                            request, envelope.getPayload().unpack(LanceBlobCandidateObserveResult.class));
+                    var witness = envelope.getPayload().unpack(LanceBlobCandidateObserveResult.class);
+                    LanceBlobCandidateCodec.requireResult(request, witness);
+                    if (originalMetaDispatch(stage)) {
+                        tasks.recordNativeStageResult(stage, request.getOriginalObserver().getInvocationId(), 9, null, witness.toByteString());
+                    }
                 } else if (!envelope.hasError()) {
                     throw new IllegalStateException("Blob candidate observation has no outcome");
                 }
@@ -317,6 +369,7 @@ final class NativeLanceStageControl implements AutoCloseable {
 
     private byte[] acknowledgeRetirement(LanceBlobStageControlRequest request) {
         var acknowledged = retirements.acknowledge(request);
+        if (acknowledged) genesisRetirements.remove(request.getInvocationId());
         return state(request, acknowledged ? LanceBlobStageControlResult.State.ACKNOWLEDGED
                 : LanceBlobStageControlResult.State.ABSENT);
     }
@@ -377,7 +430,7 @@ final class NativeLanceStageControl implements AutoCloseable {
         }
     }
 
-    private record Active(LanceBlobStageControlRequest original, CatalogControlLease catalog, long bytes) {}
+    private record Active(LanceBlobStageControlRequest original, CatalogControlLease catalog, long bytes, boolean genesis) {}
 
     static void requireOriginal(LanceBlobStageControlRequest original, LanceBlobStageControlRequest request) {
         if (!original.getExecutionId().equals(request.getExecutionId())

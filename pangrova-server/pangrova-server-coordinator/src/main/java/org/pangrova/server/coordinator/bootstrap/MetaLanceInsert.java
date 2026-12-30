@@ -47,6 +47,7 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
 
     private final java.util.concurrent.ConcurrentMap<String, Election> winners =
             new java.util.concurrent.ConcurrentHashMap<>();
+    private final MetaBlobSourceElection sourceElection = new MetaBlobSourceElection();
     private volatile boolean released;
 
     private MetaLanceInsert(Target target, Observed parent, SourceTableState source,
@@ -119,7 +120,8 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
             SourceTableState source;
             try (var lease = factory.acquireService(descriptor.provider(), LanceDeclarationFormat.class).orElseThrow()) {
                 source = lease.call(format -> format.project(descriptor.name(), declaration, row.version(), row.rows()));
-                if (!row.payloadSha256().equals(Sha256Digests.sha256Hex(source.payload()))) {
+                var blobParent=row.blobParent().map(ignored -> MetaBlobParent.from(descriptor,source,row));
+                if (blobParent.isEmpty() && !row.payloadSha256().equals(Sha256Digests.sha256Hex(source.payload()))) {
                     throw new SecurityException("Managed Lance head differs from the original format payload");
                 }
                 var declared = lease.call(format -> format.restore(descriptor.name(), declaration));
@@ -134,7 +136,20 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
                                         declared.typedColumns(), names, access.deadline())))
                         : Optional.<ConnectorMetadata>empty();
                 isGenesis = genesis.isPresent();
-                metadata = genesis.orElseGet(() -> lease.call(format -> format.insert(descriptor.name(), source, snapshot(descriptor, source, row),
+                if (blobParent.isPresent()) {
+                    if (query.sqlSessionAdmission().isEmpty() || query.stageImportWrite().isPresent())
+                        throw new SecurityException("P2 extent APPEND requires its exact foreground SQL owner");
+                    var ref=blobParent.orElseThrow().reference();
+                    var controls=authority.blobGenesis().get();
+                    java.util.function.Supplier<org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.GenesisRole> qualified=() ->
+                            org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.metaBlobAppendRole(descriptor,session,ref,controls.workers());
+                    metadata=lease.call(format -> format.extentAppend(descriptor.name(),source,ref,session,
+                            ()->target.requireCurrent(row),qualified::get,names -> {
+                                var observed=org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.observeManagedBlobSchema(
+                                        descriptor,session,declared.typedColumns(),names,qualified.get().workers(),controls.client(),access.deadline());
+                                target.requireCurrent(row);qualified.get();return observed;
+                            }));
+                } else metadata = genesis.orElseGet(() -> lease.call(format -> format.insert(descriptor.name(), source, snapshot(descriptor, source, row),
                         row.parent().map(parent -> parent.manifest().revision()), session, () -> target.requireCurrent(row))));
             }
             var handle = (ConnectorCatalogHandle) factory.create(descriptor);
@@ -219,6 +234,7 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
 
     @Override public Approval select(WriteAuthorizationReceipt receipt) {
         if (blobGenesis) return new Genesis(this, receipt);
+        if (parent.blobParent().isPresent()) return new ExtentAppend(this,receipt);
         return target.query().stageImportWrite().<Approval>map(permit -> new Child(this, receipt, permit))
                 .orElseGet(() -> new Foreground(this, receipt));
     }
@@ -253,6 +269,16 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
                     throw new SecurityException("Blob CREATE winner differs from its original empty table");
                 }
                 org.pangrova.protocol.catalog.OriginalArrowInputReceiptCodec.require(task, fragment);
+            } else if (this instanceof ExtentAppend append) {
+                var binding=task.getExecutionOptions().getWrite().getOutputBinding().getLance();
+                var base=append.originalParent();
+                if (binding.getOperation()!=org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                        || !binding.hasBaseSnapshot() || binding.getExpectedReadVersion()!=base.version()
+                        || !base.datasetUri().equals(binding.getDatasetUri()) || binding.getBaseSnapshot().getClosureProfileValue()!=2
+                        || !org.pangrova.protocol.source.SourceSnapshotCodec.encodeExtent(base,binding.getCatalog()).equals(binding.getBaseSnapshot())) {
+                    throw new SecurityException("Blob APPEND winner differs from the exact P2 parent");
+                }
+                org.pangrova.protocol.catalog.OriginalArrowInputReceiptCodec.require(task,fragment);
             } else {
                 LanceOrdinaryTerminalWinners.requireIssued(task, fragment);
             }
@@ -279,6 +305,33 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
         return accepted(selected).parent.uuid();
     }
 
+    MetaBlobNativeStage genesisStage(CoordinatorMetaRuntime runtime, org.pangrova.persistence.query.api.commit.WriteCommitEntry entry,
+            OrdinaryFileDeployment.Roster roster, org.pangrova.coordinator.metadata.NativeDatasetControlClient client) {
+        var allocated=allocateGenesis(runtime,entry);
+        var descriptor=target.descriptor();var controls=target.authority().blobGenesis().get();
+        var root=parent.blobParent().map(ignored->MetaBlobParent.from(descriptor,source,parent));
+        var role=root.isPresent()?org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.metaBlobAppendRole(
+                descriptor,target.session(),root.orElseThrow().reference(),controls.workers())
+                :org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.metaBlobGenesisRole(descriptor,target.session(),
+                        new org.pangrova.connector.api.metadata.OriginalBlobCreateScope(declaration(source.key(),parent),
+                                descriptor.sourceDeclaration().deployment(),parent.storageScope()),controls.workers());
+        var append=root.map(original->new MetaBlobNativeStage.Append(original,stage->{
+            var workflow=org.pangrova.metastore.client.MetaCallDeadline.start(allocated.deadline(),java.time.Duration.ofMinutes(1));
+            var held=original.held(source);
+            var name=new org.pangrova.metastore.client.LanceDeclarationClient.Name(target.query().tenantId(),target.session().getUser(),
+                    target.revision(),descriptor.name(),descriptor.incarnationId(),descriptor.revision(),target.table().schema(),target.table().table());
+            var receipts=new MetaBlobOriginalReceipts(runtime,allocated,name,parent,held,row->{
+                try(var plugin=factory.acquireService(descriptor.provider(),LanceDeclarationFormat.class).orElseThrow()) {
+                    var state=plugin.call(format->format.project(descriptor.name(),declaration(source.key(),row),row.version(),row.rows()));
+                    return MetaBlobParent.from(descriptor,state,row).held(state);
+                }
+            },this::requireCurrent,workflow);
+            return org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.originalMetaExtentSuccessor(descriptor,target.session(),
+                    controls.workers(),client,controls.ossReader(),held,stage,receipts,this::requireCurrent);
+        }));
+        return MetaBlobNativeStage.from(allocated,entry,source,target.table().toString(),role,roster,runtime,client,this::requireCurrent,append);
+    }
+
     String scope() { return parent.storageScope(); }
 
     TaskRequest winner(String id, byte[] fragment) {
@@ -291,8 +344,52 @@ final class MetaLanceInsert implements MetaManagedInsert.StatementLease {
 
     int winnerCount() { return winners.size(); }
 
+    private record ExtentAppend(MetaLanceInsert lease, WriteAuthorizationReceipt receipt)
+            implements Approved,ManagedInsertAuthority.BlobAppendApproval {
+        @Override public AcceptedSourceSnapshot originalParent() {
+            return MetaBlobParent.from(lease.target.descriptor(),lease.source,lease.parent).reference();
+        }
+        @Override public void requireReleased(TaskRequest task,org.pangrova.protocol.rest.task.TaskStatusReport report,byte[] fragment) {
+            requireCurrent();var released=org.pangrova.coordinator.query.task.OriginalSourceTaskSelection.released(task,report,fragment);
+            requireIssuedReceipt(task,fragment);lease.sourceElection.release(released);
+        }
+    }
+
     private record Genesis(MetaLanceInsert lease, WriteAuthorizationReceipt receipt)
-            implements Approved, ManagedInsertAuthority.BlobGenesisApproval {}
+            implements Approved, ManagedInsertAuthority.BlobGenesisApproval {
+        @Override public void requireReleased(TaskRequest task, org.pangrova.protocol.rest.task.TaskStatusReport report,
+                byte[] fragment) {
+            requireCurrent();
+            var released = org.pangrova.coordinator.query.task.OriginalSourceTaskSelection.released(task, report, fragment);
+            requireIssuedReceipt(task, fragment);
+            lease.sourceElection.release(released);
+        }
+    }
+
+    void registeredGenesis(TaskRequest task, org.pangrova.metastore.client.SourcePublicationAuthorityClient.OriginalTaskRegistration registration,
+            MetaSourceObjects frames) {
+        if (!blobGenesis && parent.blobParent().isEmpty()) throw new SecurityException("Not the original P2 SQL source");
+        requireCurrent();
+        var session = target.query().sqlSessionAdmission().orElseThrow();
+        var binding = CoordinatorMetaSqlSessionAdmission.initialQueryEvent(session);
+        var descriptor = target.descriptor();
+        var id = new org.pangrova.metastore.client.SourcePublicationIntentCodec.SourceIdentity(
+                source.key().tenant(), descriptor.name(), source.key().table().schema(), source.key().table().table(),
+                source.tableId(), source.datasetUri(), descriptor.incarnationId(), source.generation(),
+                descriptor.revision(), parent.storageScope());
+        var owner = new org.pangrova.metastore.client.SourceTaskIntentCodec.Owner(id, binding.owner(),
+                binding.subject().principal(), CoordinatorMetaSqlSessionAdmission.sourceAdmission(session, binding.owner()),
+                HexFormat.of().formatHex(registration.authorizationReceiptSha256()), parent.revision(), parent.version(),
+                HexFormat.of().formatHex(source.schemaSha256()));
+        sourceElection.register(owner, task, registration, frames);
+    }
+
+    MetaBlobSourceElection.Allocated allocateGenesis(CoordinatorMetaRuntime runtime,
+            org.pangrova.persistence.query.api.commit.WriteCommitEntry entry) {
+        if (!blobGenesis && parent.blobParent().isEmpty()) throw new SecurityException("Not the original P2 SQL source");
+        requireCurrent();
+        return sourceElection.allocate(runtime, target.table(), source, entry, this::requireCurrent);
+    }
 
     private record Foreground(MetaLanceInsert lease, WriteAuthorizationReceipt receipt) implements Approved {}
 

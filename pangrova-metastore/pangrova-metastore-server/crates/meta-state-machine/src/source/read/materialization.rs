@@ -84,13 +84,14 @@ pub fn read_materialization_publications(
             return Ok(None);
         }
         return Ok(Some(PublicationRead {
+            physical:None,retained:None,
             reader: Some((revision, row)),
             reader_location: location,
             revision: intent.publication_revision,
             valid_through: through,
             declarations: Vec::new(),
             rows: Vec::new(),
-            refreshes: Vec::new(),
+            refreshes: Vec::new(),dependencies:vec![],
             gc: Vec::new(),
         }));
     }
@@ -109,6 +110,12 @@ pub fn read_materialization_publications(
     else {
         return Ok(None);
     };
+    if query.retained.is_some() {
+        return retained(&mut selected,query,&acl,now,valid_through);
+    }
+    if query.physical.is_some() {
+        return physical(&mut selected,query,&acl,target,now,valid_through,provider);
+    }
     directory(
         &mut selected,
         query,
@@ -153,6 +160,142 @@ fn visible(
         }
     }
     Ok(!selected.exhausted)
+}
+
+/// Exact current private physical publication for a verified original logical owner.
+fn physical(selected:&mut Selected<'_, '_>,query:&PublicationQuery,acl:&ScopePrivileges<'_>,
+    target:&MetaScopeRoute,now:InstantValue,through:InstantValue,provider:&rustls::crypto::CryptoProvider,
+)->io::Result<Option<PublicationRead>>{
+    use meta_protocol::{managed::{format::{ManagedFormat,NativeNameIndex},iceberg::IcebergInputProvenance},
+        source::materialization::{PhysicalObservation,ReaderGeneration,Attempt,capture_key,head_key}};
+    let Some(wanted)=&query.physical else {return Ok(None);};
+    let g=selected.generation;
+    let Some(CatalogCell::Current(catalog))=selected.catalog(catalog::catalog_current_key(g,&wanted.name.catalog).map_err(err)?)?
+        else {return Ok(None);};
+    let key=head_key(g,&catalog.incarnation,&wanted.name).map_err(err)?;
+    let Some((at,Cell::Declared(row)))=selected.table_cell(key)? else {return Ok(None);};
+    if row.identity.subject.tenant!=query.tenant || row.identity.subject.principal!=query.principal
+        || row.identity.name!=wanted.name
+        || !crate::source::apply::materialization::visible(selected,&row.identity,acl,"SELECT")? {
+        return Ok(None);
+    }
+    let Some(active)=&row.active else {return Ok(None);};
+    if active.id!=wanted.generation {return Ok(None);}
+    let key=capture_key(g,&active.id).map_err(err)?;
+    let Some((cut,Cell::Capture(capture)))=selected.table_cell(key)? else {return Ok(None);};
+    if cut>at || !capture.matches(&row,cut) {return Ok(None);}
+    let Some(SourceCell::ManagedIcebergTable(table))=selected.source(capture.table_key(g).map_err(err)?)?
+        else {return Ok(None);};
+    let key=published::source_head_identity_key(g,&table.table_identity(),&table.catalog_incarnation).map_err(err)?;
+    let Some(SourceCell::IcebergHead(head))=selected.source(key)? else {return Ok(None);};
+    let generation=ReaderGeneration::select(&capture,&table,&head).map_err(err)?;
+    if head.identity.require_catalog_projection(ManagedFormat::Iceberg,&catalog).is_err() {return Ok(None);}
+    for index in NativeNameIndex::for_head(&head.identity,ManagedFormat::Iceberg).map_err(err)? {
+        if selected.source(published::native_name_index_key(g,&index).map_err(err)?)?
+            !=Some(SourceCell::NativeNameIndex(index)){return Ok(None);}
+    }
+    let IcebergInputProvenance::NativeMembershipEvidence{canonical,namespace,digest}
+        =IcebergInputProvenance::selected_native(&head,true).map_err(err)? else {return Ok(None);};
+    let Some(policy)=crate::source::apply::native_origin::current_installed(selected,target,now,provider)?
+        else {return Ok(None);};
+    if policy.body.namespace(policy.original.clone()).map_err(err)?!=*namespace {return Ok(None);}
+    let attempt=Attempt::selected_origin(&capture.refresh,capture.accepted_at,Some(capture.published_at),
+        capture.history_origin);
+    if selected.table_cell::<Cell>(attempt.key(g).map_err(err)?)?!=Some((cut,Cell::Attempt(Box::new(attempt.clone())))) {
+        return Ok(None);
+    }
+    let Some((revision,Cell::Clock(tenant)))=selected.table_cell(clock_key(g,&query.tenant).map_err(err)?)?
+        else {return Ok(None);};
+    if tenant!=query.tenant || revision<at || revision<query.minimum_publication_revision || selected.exhausted {
+        return Ok(None);
+    }
+    let Some(schedule)=crate::source::apply::materialization::schedule(selected,&row)
+        .map_err(|_|err("selected physical schedule applies to another declaration"))? else{return Ok(None);};
+    if selected.exhausted {return Ok(None);}
+    Ok(Some(PublicationRead{
+        physical:Some(PhysicalObservation{generation,canonical_membership:canonical,membership_sha256:digest,
+            physical_root:table.location,metadata_uri:table.metadata_location,attempt:attempt.fact,schedule}),
+        retained:None,reader:None,reader_location:None,refreshes:vec![],dependencies:vec![],gc:vec![],valid_through:through,revision,
+        declarations:vec![],rows:vec![],
+    }))
+}
+
+/// Exact historical original source holds and terminal release receipt. Unlike
+/// current physical publication this never authorizes reopening old native data.
+fn retained(selected:&mut Selected<'_, '_>,query:&PublicationQuery,acl:&ScopePrivileges<'_>,now:InstantValue,through:InstantValue)
+    ->io::Result<Option<PublicationRead>>{
+    use meta_protocol::source::materialization::{capture_key,head_key,retained_source_prefix,Attempt,RetainedObservation,RetainedRole};
+    let Some(wanted)=&query.retained else{return Ok(None)};
+    let g=selected.generation;
+    let Some(CatalogCell::Current(catalog))=selected.catalog(catalog::catalog_current_key(g,&wanted.name.catalog).map_err(err)?)? else{return Ok(None)};
+    let Some((at,Cell::Declared(row)))=selected.table_cell(head_key(g,&catalog.incarnation,&wanted.name).map_err(err)?)? else{return Ok(None)};
+    if row.identity.name!=wanted.name || row.identity.subject.tenant!=query.tenant || row.identity.subject.principal!=query.principal
+        || !crate::source::apply::materialization::visible(selected,&row.identity,acl,"SELECT")?
+        || row.active.is_none(){return Ok(None)}
+    let Some((cut,Cell::Capture(capture)))=selected.table_cell(capture_key(g,&wanted.generation).map_err(err)?)? else{return Ok(None)};
+    if cut>at||capture.applied.index!=cut||capture.refresh.generation()!=wanted.generation
+        || capture.declaration.identity!=row.identity||capture.refresh.request.identity!=row.identity {return Ok(None)}
+    let Some(seal)=capture.retained_target_sha256 else{return Ok(None)};
+    let Some(origin)=capture.history_origin else{return Ok(None)};
+    let attempt=Attempt::selected_origin(&capture.refresh,capture.accepted_at,Some(capture.published_at),capture.history_origin);
+    if selected.table_cell::<Cell>(attempt.key(g).map_err(err)?)?!=Some((cut,Cell::Attempt(Box::new(attempt.clone())))){return Ok(None)}
+    let mut sources=Vec::new();
+    for role in [RetainedRole::Target,RetainedRole::Before,RetainedRole::BasePhysical] {
+        let mut key=retained_source_prefix(g,&capture.refresh.request.owner.execution_id).map_err(err)?;key.push(role as u8);
+        let entry=selected.table_cell::<Cell>(key)?;
+        if role!=RetainedRole::Target {
+            // No synthetic Before/Base is allowed until the real interval
+            // planner writes the exact original role roster / base capture.
+            if entry.is_some(){return Ok(None)} continue;
+        }
+        let Some((at,Cell::RetainedSource(source)))=entry else{return Ok(None)};
+        let req=&capture.refresh.request;
+        if source.role!=role||source.original_digest().map_err(err)?!=seal||source.owner!=req.owner||source.acceptance!=req.acceptance
+            || source.subject!=req.identity.subject||source.incarnation!=req.identity.incarnation||source.definition_revision!=origin.definition_revision
+            || req.identity.sources.as_slice()!=[source.source.clone().into()]||capture.refresh.source_heads.as_slice()!=[source.head_revision]
+            || source.held_at.index>=cut {return Ok(None)}
+        let hold=source.hold().map_err(err)?;
+        let reverse=selected.table_cell::<Cell>(hold.key(g).map_err(err)?)?;
+        if let Some(released)=&source.released {
+            if reverse.is_some()||at<=released.terminal_revision||released.settled_at>now{return Ok(None)}
+        } else if reverse!=Some((source.held_at.index,Cell::RetainedHold(Box::new(hold))))||at!=source.held_at.index {return Ok(None)}
+        sources.push(*source);
+    }
+    let Some((revision,Cell::Clock(tenant)))=selected.table_cell(clock_key(g,&query.tenant).map_err(err)?)? else{return Ok(None)};
+    if tenant!=query.tenant||revision<at||revision<query.minimum_publication_revision||selected.exhausted||through<=now{return Ok(None)}
+    Ok(Some(PublicationRead{physical:None,retained:Some(RetainedObservation{generation:wanted.generation,incarnation:row.identity.incarnation,
+        attempt:attempt.fact,sources}),reader:None,reader_location:None,refreshes:vec![],dependencies:vec![],gc:vec![],valid_through:through,revision,declarations:vec![],rows:vec![]}))
+}
+
+/// Derive transitive history only from actual direct links selected under the
+/// same ACL-filtered directory, with direct precedence and bounded expansion.
+fn dependency_history(selected:&mut Selected<'_, '_>,downstream:&Declaration,visible:&[PublishedDeclaration])
+    ->io::Result<Option<Vec<meta_protocol::source::materialization::history::DependencyHistory>>>{
+    use meta_protocol::source::materialization::{history::{DependencyHistory,DependencyKind},LogicalDependency};
+    let id=&downstream.identity;
+    let Some(schedule)=crate::source::apply::materialization::schedule(selected,downstream).map_err(|_|err("dependency schedule mismatch"))? else{return Ok(None)};
+    let root=LogicalDependency{name:id.name.clone(),catalog_incarnation:id.catalog_incarnation.clone(),incarnation:id.incarnation}.original();
+    let mut pending=vec![(downstream,0usize)];
+    let mut expanded=std::collections::BTreeSet::new();
+    let mut edges=std::collections::BTreeMap::<[u8;16],DependencyHistory>::new();
+    while let Some((current,depth))=pending.pop(){
+        if depth>=64{return Ok(None)}
+        if !expanded.insert(current.identity.incarnation){continue}
+        for source in current.identity.sources.iter().filter_map(|v|v.logical()){
+            let Some((_,link))=crate::source::apply::dependency::direct(selected,&current.identity,source)? else{return Ok(None)};
+            if source.incarnation==id.incarnation{return Ok(None)}
+            let Some(upstream)=visible.iter().find(|v|v.definition.identity.incarnation==source.incarnation
+                &&v.definition.identity.name==source.name&&v.definition.identity.catalog_incarnation==source.catalog_incarnation) else{return Ok(None)};
+            let Some(upstream_schedule)=crate::source::apply::materialization::schedule(selected,&upstream.definition).map_err(|_|err("upstream schedule mismatch"))? else{return Ok(None)};
+            if upstream_schedule.definition_revision!=link.upstream_definition_revision{return Ok(None)}
+            let kind=if depth==0{DependencyKind::Direct}else{DependencyKind::Indirect};
+            let entry=DependencyHistory{downstream:root.clone(),downstream_definition_revision:schedule.definition_revision,upstream:source.original(),kind};
+            if !edges.contains_key(&source.incarnation)||depth==0{edges.insert(source.incarnation,entry);}
+            pending.push((&upstream.definition,depth+1));
+        }
+        if selected.exhausted||expanded.len()>MAX_HEADS||edges.len()>MAX_HEADS{return Ok(None)}
+    }
+    Ok(Some(edges.into_values().collect()))
 }
 
 fn directory(
@@ -235,6 +378,7 @@ fn directory(
     }
     let mut refreshes = Vec::new();
     let mut gc = Vec::new();
+    let mut dependencies=Vec::new();
     if let Some(history) = &query.history {
         use meta_protocol::source::materialization::{
             history::selection::{HistoryScope, HistoryWindow},
@@ -249,22 +393,28 @@ fn directory(
             return Ok(None);
         }
         let mut found = false;
+        let selected_dependency=if history.kind==HistoryKind::Dependencies {
+            history.object.as_ref().map(|name|declarations.iter().find(|v|v.definition.identity.name==*name)
+                .map(|v|v.definition.identity.incarnation)).flatten()
+        }else{None};
+        if history.kind==HistoryKind::Dependencies&&history.object.is_some()&&selected_dependency.is_none(){return Ok(None)}
         for row in declarations.iter().map(|d| &d.definition) {
             let id = &row.identity;
-            if history
-                .object
-                .as_ref()
-                .is_some_and(|object| object != &id.name)
-            {
+            if history.kind==HistoryKind::Dependencies {
+                let Some(mut selected_edges)=dependency_history(selected,row,&declarations)? else{return Ok(None)};
+                selected_edges.retain(|edge|selected_dependency.is_none_or(|incarnation|
+                    edge.downstream.incarnation==incarnation||edge.upstream.incarnation==incarnation));
+                dependencies.append(&mut selected_edges);
+                found=true;
                 continue;
             }
-            if found && history.object.is_some() {
-                return Err(err("ambiguous materialization name"));
-            }
+            if history.object.as_ref().is_some_and(|object| object != &id.name) {continue;}
+            if found && history.object.is_some() {return Err(err("ambiguous materialization name"));}
             found = true;
             let prefix = match history.kind {
                 HistoryKind::Refresh => Attempt::prefix(generation, &query.tenant, id.incarnation),
                 HistoryKind::Gc => Deferral::prefix(generation, &query.tenant, id.incarnation),
+                HistoryKind::Dependencies=>return Err(err("dependency history must use its original edge")),
             }
             .map_err(err)?;
             let mut count = 0;
@@ -321,16 +471,21 @@ fn directory(
         match history.kind {
             HistoryKind::Refresh => refreshes = window.refresh(refreshes).map_err(err)?,
             HistoryKind::Gc => gc = window.gc(gc).map_err(err)?,
+            HistoryKind::Dependencies=>{
+                dependencies.sort_by(meta_protocol::source::materialization::history::selection::dependency_order);
+                dependencies.truncate(history.limit);
+            }
         }
     }
     Ok(Some(PublicationRead {
+        physical:None,retained:None,
         reader: None,
         reader_location: None,
         valid_through,
         revision,
         declarations,
         rows,
-        refreshes,
+        refreshes,dependencies,
         gc,
     }))
 }

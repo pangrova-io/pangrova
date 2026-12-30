@@ -77,6 +77,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         generatedValueWrite = java.util.Objects.requireNonNull(qualification);
     }
     private volatile java.util.function.Consumer<SubmitTaskRequest> materializationReadAdmission;
+    private volatile java.util.function.Consumer<SubmitTaskRequest> materializationEmptyAdmission;
+    public synchronized void installMaterializationEmptyAdmission(java.util.function.Consumer<SubmitTaskRequest> verifier) {
+        if (materializationEmptyAdmission!=null) throw new IllegalStateException("Native empty verifier already configured");
+        materializationEmptyAdmission=java.util.Objects.requireNonNull(verifier);
+    }
 
     public synchronized void installMaterializationReadAdmission(java.util.function.Consumer<SubmitTaskRequest> verifier) {
         if (materializationReadAdmission != null) throw new IllegalStateException("Materialization Native read role installed twice");
@@ -364,15 +369,23 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
                 != approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
             throw new SecurityException("Private materialization split lacks its original independent reader approval");
         }
-        if (approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+        if (approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)
+                || approval.startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER)) {
             var verifier = materializationReadAdmission;
             if (verifier == null) throw new SecurityException("Missing original Native materialization reader");
             verifier.accept(admission.submission());
             return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedIceberg(
                     admission.submission(), catalogRuntime, managedReadOwner);
         }
+        if (approval.startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
+            var verifier=materializationEmptyAdmission;
+            if (verifier==null) throw new SecurityException("Missing actual Native empty materialization verifier");
+            verifier.accept(admission.submission());
+            return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedIceberg(
+                    admission.submission(),catalogRuntime,managedReadOwner);
+        }
         if (org.pangrova.protocol.rest.task.SubmitTaskRequest.isIcebergRead(approval)
-                || approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.MATERIALIZATION_PREFIX)
+                || org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(approval)
                 || approval.startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.QUALITY_READ_PREFIX)) {
             return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepareManagedIceberg(
                     admission.submission(), catalogRuntime, managedReadOwner);

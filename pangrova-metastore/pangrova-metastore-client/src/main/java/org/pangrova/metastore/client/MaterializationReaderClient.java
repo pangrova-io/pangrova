@@ -235,6 +235,15 @@ public final class MaterializationReaderClient {
         }
     }
 
+    static Pinned decodePhysicalGeneration(ByteString body,long publicationRevision) throws IOException {
+        if (body.isEmpty() || body.size()>64*1024) throw invalid();
+        try(var in=new DataInputStream(body.newInput())){
+            var generation=pinned(in,publicationRevision);
+            if(in.read()!=-1)throw invalid();
+            return generation;
+        }
+    }
+
     private static Pinned pinned(DataInputStream in, Request request) throws IOException {
         return pinned(in, request.scope().minimumPublicationRevision());
     }

@@ -7,7 +7,10 @@ import org.pangrova.testing.testkit.E2ETest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.sql.SQLException;
+import java.time.Instant;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import org.pangrova.common.crypto.Sha256Digests;
 import java.time.Duration;
 import java.util.UUID;
 
@@ -66,38 +69,38 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void assertScheduledPublication(IndependentLocalProcesses processes, UUID empty)
-            throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement("""
-                        SELECT a.execution_anchor, s.consecutive_failures, s.target_lag_ms,
-                               s.last_success_at, g.published_at, s.next_due_at
-                        FROM materialization.schedules s
-                        JOIN materialization.objects o USING (tenant_id, object_name)
-                        JOIN materialization.generations g ON g.generation_id = o.published_generation_id
-                        JOIN materialization.attempts a ON a.attempt_id = g.producing_attempt_id
-                        WHERE s.tenant_id = ? AND s.object_name = ? AND s.state = 'ACTIVE'
-                          AND s.last_success_at IS NOT NULL AND s.lease_owner IS NULL
-                          AND g.generation_id <> ? AND g.state = 'PUBLISHED'
-                          AND a.state = 'PUBLISHED' AND a.trigger_kind = 'SCHEDULED'
-                        """)) {
-            statement.setString(1, ProcessSecurityAuthority.TENANT);
-            statement.setString(2, DYNAMIC);
-            statement.setObject(3, empty);
-            try (var result = statement.executeQuery()) {
-                assertThat(result.next()).isTrue();
-                assertThat(result.getString(1)).startsWith("mat-refresh-");
-                assertThat(result.getInt(2)).isZero();
-                assertThat(result.getLong(3)).isEqualTo(10_000L);
-                var published = result.getTimestamp("published_at").toInstant();
-                var due = result.getTimestamp("next_due_at").toInstant();
-                assertThat(result.getTimestamp("last_success_at").toInstant()).isEqualTo(published);
-                assertThat(due).isEqualTo(published.plusSeconds(10));
-                LOG.info("event=scheduled_materialization_verified queryId={} published={} due={}",
-                        result.getString(1), published, due);
-                assertThat(result.next()).isFalse();
-            }
-        }
+    private static void assertScheduledPublication(IndependentLocalProcesses processes,UUID empty)throws Exception {
+        var logical=processes.publication(DYNAMIC).orElseThrow();
+        var capture=logical.active().orElseThrow();
+        assertThat(capture.id()).isNotEqualTo(empty);
+        var physical=processes.materializationPhysical(DYNAMIC,capture.id());
+        var original=physical.wire();
+        assertThat(original.getAttempt().getState()).isEqualTo("PUBLISHED");
+        assertThat(physical.trigger()).isEqualTo("SCHEDULED");
+        assertThat(original.hasSchedule()).isTrue();
+        var schedule=original.getSchedule();
+        assertThat(schedule.getPhase()).isEqualTo("ACTIVE");
+        assertThat(schedule.hasLeaseExecutionId()).isFalse();
+        assertThat(schedule.hasLastSuccess()).isTrue();
+        assertThat(schedule.hasNextDue()).isTrue();
+        assertThat(schedule.hasLastTerminalExecutionId()).isTrue();
+        String execution=schedule.getLastTerminalExecutionId();
+        assertThat(execution).startsWith("mat-refresh-");
+        var digest=ByteBuffer.wrap(Sha256Digests.sha256().digest(execution.getBytes(StandardCharsets.UTF_8)));
+        assertThat(new UUID(digest.getLong(),digest.getLong())).isEqualTo(capture.id());
+        assertThat(schedule.getConsecutiveFailures()).isZero();
+        assertThat(schedule.hasTargetLagMs()).isTrue();
+        assertThat(schedule.getTargetLagMs()).isEqualTo(10_000L);
+        var published=capture.publishedAt();
+        var due=instant(schedule.getNextDue());
+        assertThat(instant(schedule.getLastSuccess())).isEqualTo(published);
+        assertThat(instant(original.getAttempt().getUpdatedAt())).isEqualTo(published);
+        assertThat(due).isEqualTo(published.plusSeconds(10));
+        LOG.info("event=scheduled_materialization_verified queryId={} published={} due={}",execution,published,due);
+    }
+
+    private static Instant instant(org.pangrova.protocol.meta.v1.AnchorInstant value){
+        return Instant.ofEpochSecond(value.getEpochSecond(),value.getNano());
     }
 
     private static void verifyRefresh(IndependentLocalProcesses processes) throws Exception {

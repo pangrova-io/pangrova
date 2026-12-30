@@ -1,0 +1,118 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import com.google.protobuf.ByteString;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.coordinator.query.task.OriginalSourceTaskSelection;
+import org.pangrova.metastore.api.ImmutableRootRef.ObjectRef;
+import org.pangrova.metastore.client.MetaCallDeadline;
+import org.pangrova.metastore.client.SourcePublicationAuthorityClient;
+import org.pangrova.metastore.client.SourcePublicationAuthorityClient.OriginalTaskRegistration;
+import org.pangrova.metastore.client.SourcePublicationIntentCodec;
+import org.pangrova.metastore.client.SourceTaskIntentCodec;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.protocol.catalog.OriginalArrowInputTaskPlan.Partition;
+import org.pangrova.protocol.v2.TaskRequest;
+
+/** One original statement. Only a registration acknowledged by Meta and the same released Native winner can vote. */
+final class MetaBlobSourceElection {
+    record Allocated(SourcePublicationIntentCodec.Write write, String allocationSha256,
+            String cohortSha256, String fragmentsSha256, String authorizationSha256, long rows, Instant deadline,
+            List<OriginalSourceTaskSelection.Released> winners, MetaSourceObjects frames) {
+        Allocated { winners = List.copyOf(winners); }
+    }
+    private record Registered(TaskRequest task, String worker, org.pangrova.metastore.client.TransferObject request,
+            Instant deadline) {}
+    private SourceTaskIntentCodec.Plan plan;
+    private MetaSourceObjects frames;
+    private final Map<Partition, Registered> registrations = new HashMap<>();
+    private final Map<Partition, OriginalSourceTaskSelection.Released> releases = new HashMap<>();
+
+    synchronized void register(SourceTaskIntentCodec.Owner owner, TaskRequest request, OriginalTaskRegistration registration, MetaSourceObjects objects) {
+        var attempt = request.getAttempt();
+        var original = request.getExecutionOptions().getWrite().getOutputBinding().getLance().getOriginalInputAllocation();
+        var key = Partition.from(attempt);
+        var exact = registration.writeBindingFrame();
+        var next = new SourceTaskIntentCodec.Plan(owner, Sha256Digests.sha256Hex(original.toByteArray()),
+                new ObjectRef(exact.revision(), exact.contentSha256()), registration.partitions());
+        var anchor = owner.coordinator().anchor();
+        if (!registration.executionId().equals(attempt.getQueryOrJobId()) || !registration.taskId().equals(attempt.getTaskId())
+                || !registration.executionId().equals(anchor.executionId()) || !next.partitions().contains(key)
+                || !request.getSecurity().getPrincipal().equals(owner.principal()) || !request.getSecurity().getTenantId().equals(owner.source().tenant())
+                || !anchor.ownerId().equals(attempt.getExecutionOwner().getOwnerId())
+                || !anchor.ownerIncarnation().equals(attempt.getExecutionOwner().getOwnerIncarnation())
+                || anchor.fencingToken() != attempt.getExecutionOwner().getFencingToken()
+                || !exact.contentSha256().equals(Sha256Digests.sha256Hex(registration.originalWriteBinding()))
+                || !registration.requestFrame().contentSha256().equals(Sha256Digests.sha256Hex(registration.taskRequest()))
+                || owner.baseVersion()!=request.getExecutionOptions().getWrite().getOutputBinding().getLance().getExpectedReadVersion()
+                || owner.baseHeadRevision()!=Math.addExact(owner.baseVersion(),1) || plan != null && (!plan.equals(next) || !frames.equals(objects))) {
+            throw new SecurityException("Registration differs from the original elected source plan");
+        }
+        var issued = new Registered(request, registration.workerId(), registration.requestFrame(), registration.absoluteDeadline());
+        var old = registrations.putIfAbsent(key, issued);
+        if (old != null && !old.equals(issued)) throw new SecurityException("Original partition already issued differently");
+        plan = next;
+        frames = objects;
+    }
+
+    synchronized void release(OriginalSourceTaskSelection.Released release) {
+        var key = Partition.from(release.request().getAttempt());
+        var registered = registrations.get(key);
+        if (registered == null || !registered.task().equals(release.request()) || !registered.worker().equals(release.worker())) {
+            throw new SecurityException("Source release does not belong to its original issued Worker");
+        }
+        var previous = releases.putIfAbsent(key, release);
+        if (previous != null && !previous.same(release)) throw new SecurityException("Original Worker terminal changed");
+    }
+
+    Allocated allocate(CoordinatorMetaRuntime runtime, QualifiedTableName target, SourceTableState empty,
+            WriteCommitEntry entry, Runnable requireCurrent) {
+        SourceTaskIntentCodec.Plan frozen;
+        List<OriginalSourceTaskSelection.Released> winners;
+        Instant deadline;
+        synchronized (this) {
+            if (plan == null || registrations.size() != plan.partitions().size() || !registrations.keySet().equals(releases.keySet())) {
+                throw new SecurityException("Original source election is not complete");
+            }
+            frozen = plan;
+            winners = List.copyOf(releases.values());
+            deadline = registrations.values().stream().map(Registered::deadline).min(Instant::compareTo).orElseThrow();
+        }
+        requireCurrent.run();
+        var elected = empty.version()==0 ? OriginalSourceTaskSelection.electGenesis(empty, entry, target, frozen.partitions(), winners)
+                : OriginalSourceTaskSelection.electAppend(empty,entry,target,frozen.partitions(),winners);
+        var owner = frozen.owner().coordinator();
+        var anchor = owner.anchor();
+        var actor = runtime.sourceActor(deadline);
+        if (!anchor.executionId().equals(entry.queryId()) || !actor.coordinatorId().equals(anchor.ownerId())
+                || !actor.coordinatorIncarnation().equals(anchor.ownerIncarnation()) || actor.enrollmentRevision() != owner.enrollmentRevision()
+                || !MessageDigest.isEqual(actor.certificateSha256(), HexFormat.of().parseHex(owner.coordinatorCertificate()))) {
+            throw new SecurityException("Source election Coordinator changed");
+        }
+        var write = SourcePublicationIntentCodec.electedGenesis(frozen.owner(), elected.fingerprint(),
+                elected.authorizationSha256(), elected.fragmentsSha256(), elected.cohortSha256(), elected.rows());
+        var client = runtime.sourcePublicationAuthority();
+        var workflow = MetaCallDeadline.start(deadline, Duration.ofSeconds(30));
+        var operation = ByteString.copyFrom(HexFormat.of().parseHex(Sha256Digests.sha256Hex(
+                "pangrova-elected-blob-genesis-v17\0" + frozen.commitment() + elected.fingerprint())));
+        var elect = client.originalTask(frozen, owner.coordinatorCertificate(),
+                new SourceTaskIntentCodec.Elect(elected.fingerprint()), operation, deadline);
+        if (!(client.mutate(elect, workflow) instanceof SourcePublicationAuthorityClient.Known voted)
+                || voted.receipt().getTaskProgress().getAction() != 4) throw new IllegalStateException("Original election not confirmed");
+        requireCurrent.run();
+        var allocate = client.originalPreparation(write, new SourcePublicationIntentCodec.Allocate(), deadline);
+        if (!(client.mutate(allocate, workflow) instanceof SourcePublicationAuthorityClient.Known result)
+                || !result.receipt().hasAllocated()) throw new IllegalStateException("Original allocation not confirmed");
+        requireCurrent.run();
+        return new Allocated(write, HexFormat.of().formatHex(result.receipt().getAllocated().getAllocationSha256().toByteArray()),
+                elected.cohortSha256(), elected.fragmentsSha256(), elected.authorizationSha256(), elected.rows(), deadline, winners, frames);
+    }
+}

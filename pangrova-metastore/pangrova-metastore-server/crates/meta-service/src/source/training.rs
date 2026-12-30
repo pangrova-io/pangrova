@@ -57,7 +57,7 @@ pub(super) async fn read(
             authorization_revision,
             lineage_available,
             physical_read_authorized,
-            cancelled_receipt_count,
+            cancelled_receipt_count,failed_receipt_count,published_export_drained,
         ) = match v.value {
             Some(observed) => {
                 let data = observed.row.canonical().map_err(|_| ReadFailure::Unavailable)?;
@@ -71,10 +71,10 @@ pub(super) async fn read(
                     observed.authorization_revision,
                     observed.lineage_available,
                     observed.physical_read_authorized,
-                    observed.cancelled_receipt_count,
+                    observed.cancelled_receipt_count,observed.failed_receipt_count,observed.published_export_drained,
                 )
             }
-            None => (0, Vec::new(), Vec::new(), false, false, 0, false, false, None),
+            None => (0, Vec::new(), Vec::new(), false, false, 0, false, false, None, None, false),
         };
         let observation = wire::TrainingDatasetObservation {
             selection: Some(request),
@@ -89,7 +89,7 @@ pub(super) async fn read(
             authorization_revision,
             lineage_available,
             physical_read_authorized,
-            cancelled_receipt_count,
+            cancelled_receipt_count,failed_receipt_count,published_export_drained,
         };
         v.publication.check(service.clock.as_ref())?;
         Ok(R::Observation(observation))

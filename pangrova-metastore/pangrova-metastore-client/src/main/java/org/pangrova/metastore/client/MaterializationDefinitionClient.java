@@ -210,7 +210,7 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                     scope.authorizationRevision(), java.util.Optional.empty());
             if (!row.permit().orElseThrow().equals(permit)
                     || !row.table().equals(candidate(owner.anchor().executionId()))
-                    || sources.stream().anyMatch(source -> source.tableUuid().equals(row.tableUuid()))) {
+                    || sources.stream().anyMatch(source -> row.tableUuid().equals(source.tableUuid()))) {
                 throw invalid(INVALID);
             }
             text(out, scope.tenant(), MAX_IDENTIFIER);
@@ -333,14 +333,24 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
         out.writeLong(intent.catalogRevision());
         out.write(uuid(intent.incarnation()));
         out.writeBoolean(intent.dynamicTable());
-        out.writeShort(intent.sources().size());
+        boolean typed=intent.sources().stream().anyMatch(Source::logical);
+        out.writeShort(intent.sources().size()|(typed?0x8000:0));
         for (var source : intent.sources()) {
-            text(out, scope.tenant(), MAX_IDENTIFIER);
-            text(out, source.name().catalog(), MAX_IDENTIFIER);
-            text(out, source.catalogIncarnation(), MAX_IDENTIFIER);
-            text(out, source.name().schema(), MAX_IDENTIFIER);
-            text(out, source.name().table(), MAX_IDENTIFIER);
-            out.write(uuid(source.tableUuid()));
+            if(typed)out.writeByte(source.logical()?2:1);
+            text(out,scope.tenant(),MAX_IDENTIFIER);
+            if(source.logical()){
+                text(out,source.name().catalog(),MAX_IDENTIFIER);
+                text(out,source.name().schema(),MAX_IDENTIFIER);
+                text(out,source.name().table(),MAX_IDENTIFIER);
+                text(out,source.catalogIncarnation(),MAX_IDENTIFIER);
+                out.write(uuid(source.logicalIncarnation()));
+            } else {
+                text(out,source.name().catalog(),MAX_IDENTIFIER);
+                text(out,source.catalogIncarnation(),MAX_IDENTIFIER);
+                text(out,source.name().schema(),MAX_IDENTIFIER);
+                text(out,source.name().table(),MAX_IDENTIFIER);
+                out.write(uuid(source.tableUuid()));
+            }
         }
         out.writeLong(intent.epoch());
         if (intent.initialLagMillis().isPresent()) {

@@ -125,10 +125,19 @@ record MetaDatasetPhysicalStore(MetaDatasetLifecycle lifecycle, Supplier<MetaSou
         if (active != null && expected.isEmpty()) return resumePrepared(key, intent, scope, clock).orElseThrow();
         var route = route();
         var access = route.provider().accessor(route.location().profile());
+        var checker = verifier(initial, scope, vector);
+        boolean originalTensor = active == null && vector.isEmpty()
+                && org.pangrova.coordinator.feature.TrainingDatasetStatementService.ossTensorSnapshot(
+                        initial.definition(), initial.document().logical());
+        var tensor = originalTensor ? MetaLanceDatasetOriginal.open(initial, scope) : null;
         try (var bundle = new DatasetPhysicalBundle(initial.current(), initial.document().logical().normalizedPlanSha256(),
-                scope, vector.isPresent(), verifier(initial, scope, vector))) {
-            members.visit(bundle::add);
+                scope, vector.isPresent(), checker)) {
+            members.visit(member -> {
+                var locator = bundle.addVerified(member);
+                if (tensor != null) tensor.accept(locator);
+            });
             var root = bundle.freeze();
+            if (tensor != null) tensor.finish(root.header());
             require(expected.map(root.header()::equals).orElse(true));
             var edit = select(key, intent, clock.instant());
             require(edit.before().authorizationRevision() == initial.before().authorizationRevision());

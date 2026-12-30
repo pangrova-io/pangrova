@@ -29,6 +29,9 @@ public interface LanceDeclarationFormat {
     /** Decode an original schema under its exact catalog, tenant, physical identity and native fingerprint. */
     ConnectorTableMetadata restore(String catalog, SourceTableState original);
 
+    /** Read-only native capability; source statistics and a writable handle are never implied. */
+    boolean stableTakeEligible(String catalog, SourceTableState original, long selectedVersion);
+
     /** Project an exact committed head from its original immutable declaration. */
     SourceTableState project(String catalog, SourceTableState declaration, long version, long rows);
 
@@ -41,6 +44,13 @@ public interface LanceDeclarationFormat {
             Runnable requireCurrent, Runnable requireQualified,
             Function<java.util.List<String>, org.pangrova.connector.api.metadata.NativeDatasetInputSchema> observation) {
         return Optional.empty();
+    }
+
+    /** Positive native Blob parent only; never reuse an ordinary publication or a CREATE selection. */
+    default ConnectorMetadata extentAppend(String catalog, SourceTableState head, AcceptedSourceSnapshot snapshot,
+            ConnectorSession session, Runnable requireCurrent, Runnable requireQualified,
+            Function<java.util.List<String>, org.pangrova.connector.api.metadata.NativeDatasetInputSchema> observation) {
+        throw new UnsupportedOperationException("This format cannot append to an accepted Blob extent");
     }
 
     /** A real declared, versioned S3 Blob selected only within its original controlled expiry. */

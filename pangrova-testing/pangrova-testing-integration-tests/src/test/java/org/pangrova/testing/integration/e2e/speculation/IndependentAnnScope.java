@@ -115,7 +115,16 @@ public final class IndependentAnnScope {
         List<TaskRequest> requests = new ArrayList<>();
         for (var transfer : proxy.transfers()) {
             if (transfer.receivedNanos() >= start && transfer.isTaskSubmission()) {
-                requests.add(transfer.submittedTask().taskRequest());
+                var original=transfer.submittedTask();
+                var request=original.taskRequest();
+                if(org.pangrova.protocol.catalog.NativeAnnTaskEvidence.candidate(request)){
+                    // The actual Coordinator→Worker bytes must carry the physical ANN approval,
+                    // never a plain COUNT, scalar, model, or generated-value grant.
+                    assertThat(original.taskApproval().startsWith(org.pangrova.protocol.rest.task.SubmitTaskRequest.NATIVE_ANN_PREFIX)).isTrue();
+                    assertThat(org.pangrova.protocol.catalog.NativeAnnTaskEvidence.require(request,original.taskApproval()))
+                            .isEqualTo(org.pangrova.protocol.catalog.CanonicalTaskAdmissionSeals.create(request));
+                }
+                requests.add(request);
             }
         }
         assertThat(requests).as("observed actual Worker submissions").isNotEmpty();

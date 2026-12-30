@@ -105,7 +105,7 @@ final class MetaGenerationReceipts {
 
     private static List<MetaTabularManifest.Completed> replay(GenerationClient client, GenerationClient.Work work,
             MetaGenerationJobs.Original original, Instant deadline, MetaCallDeadline workflow) {
-        return replay(work.initial(),original,work.cancelled().isPresent(),rank->client.completion(work,rank,deadline,workflow));
+        return replay(work.initial(),original,work.cancelled().isPresent() || work.failed().isPresent(),rank->client.completion(work,rank,deadline,workflow));
     }
 
     private static List<MetaTabularManifest.Completed> replay(List<GenerationClient.Page> ordered, MetaGenerationJobs.Original original,
@@ -212,6 +212,22 @@ final class MetaGenerationReceipts {
             verified = GenerationArtifactReportEvidence.verify(bytes, hash, expected);
         }
         verified.requirePageCoordinates(page.stageId(), page.partitionId(), 0);
+        if (org.pangrova.generation.api.constants.GenerationOutputTypeIds.TABULAR_EXPORT.equals(job.artifactType())) {
+            // Only an explicitly frozen ordered Training Dataset cohort can widen the work-unit role.
+            // The unversioned Feature View writer never received a provider-version grant.
+            var role = org.pangrova.generation.codec.format.BuiltInGenerationOutputFormats
+                    .require(job.formatId(), job.artifactType()).rolesFor(page.kind()).get("TABULAR_DATA");
+            if (role == null || verified.outputs().size() != 1) {
+                throw new IllegalArgumentException("Feature export requires its singleton work-unit role contract");
+            }
+            var object = verified.outputs().get(0);
+            if (!object.objectRole().equals("TABULAR_DATA") || object.scope() != role.scope()
+                    || object.ordinal() != role.ordinal() || !page.pageId().equals(object.sourceObjectId())
+                    || !object.opaqueUri().startsWith(job.stagingUri() + "/")
+                    || !object.s3VersionId().isEmpty() || object.exactRevision().isPresent()) {
+                throw new IllegalArgumentException("Feature output differs from its frozen unversioned work-unit role contract");
+            }
+        }
         proposed.ifPresent(verified::requireOutputProjection);
         return new Outputs(verified.outputs(), verified.tabularOutputSchemaSha256());
     }

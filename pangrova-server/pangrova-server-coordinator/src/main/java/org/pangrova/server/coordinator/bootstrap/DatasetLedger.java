@@ -46,11 +46,29 @@ import java.util.TreeMap;
 /** One mutable edit of a single version. The Meta row owns the independently validated lease envelopes. */
 @JsonAutoDetect(fieldVisibility = JsonAutoDetect.Visibility.ANY)
 final class DatasetLedger {
+    // Null in historical rows; set only after an observed retired original export owner.
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    public Boolean exportReleaseClaimed;
     enum Phase { ACQUIRING, SNAPSHOT, EXPORTING, MATERIALIZED, FAILED, RELEASING, RETIRED }
 
     Phase phase = Phase.ACQUIRING;
     Export export;
     Published published;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    PublicationCheck publicationCheck;
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    String publicationIdentity;
+
+
+    /** CAS claim over read-only output verification for one exact original. Never a publication. */
+    record PublicationCheck(String manifest, String coordinator, String incarnation, long enrollment,
+            java.util.UUID nonce, Instant until) {
+        PublicationCheck {
+            if (!Sha256Digests.isSha256Hex(manifest) || coordinator.isBlank() || incarnation.isBlank() || enrollment < 1
+                    || nonce == null || until == null) throw new IllegalArgumentException("Invalid Dataset output verification claim");
+        }
+    }
+
     SnapshotPublication snapshot;
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     MetaDatasetPhysicalReceipt physical;
@@ -119,13 +137,20 @@ final class DatasetLedger {
     record Admission(Key key, String manifest, String principal, String readId, Long start, Long stop,
             List<String> columns, String workerId, String workerIncarnation, String ownerId, String ownerIncarnation,
             long fence, Instant expires, TrainingDatasetReadStrategy strategy,
-            DatasetDerivedMediaAuthority.DerivedMediaReadIdentity derived, String generation, TrainingDatasetReadState state) {
-        static Admission from(ReadLease lease) {
+            DatasetDerivedMediaAuthority.DerivedMediaReadIdentity derived, String generation, TrainingDatasetReadState state,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            String purpose) {
+        static final String PRIVATE = "MATERIALIZED_QUALIFICATION";
+        Admission {
+            if (purpose != null && !PRIVATE.equals(purpose)) throw new IllegalArgumentException("Unknown Dataset read purpose");
+        }
+        static Admission from(ReadLease lease) { return from(lease, null); }
+        static Admission from(ReadLease lease, String purpose) {
             var r = lease.request();
             return new Admission(r.key(), r.manifestSha256(), r.principal(), r.readId(), r.start(), r.stop(),
                     r.columns(), r.workerId(), r.workerIncarnation(), r.ownerId(), r.ownerIncarnation(),
                     r.ownerFence(), r.expiresAt(), r.strategy(), r.derivedReadBinding().orElse(null),
-                    lease.generation(), lease.state());
+                    lease.generation(), lease.state(), purpose);
         }
 
         ReadLease lease() {
@@ -135,7 +160,7 @@ final class DatasetLedger {
         }
 
         Lease envelope() {
-            var original = from(new ReadLease(lease().request(), generation, TrainingDatasetReadState.PREPARING));
+            var original = from(new ReadLease(lease().request(), generation, TrainingDatasetReadState.PREPARING), purpose);
             var request = MetaTrainingDatasets.Document.bytes(original);
             var identity = ByteString.copyFrom(Sha256Digests.sha256().digest(request.toByteArray()));
             return new Lease(readId, principal, ownerId, ownerIncarnation, Objects.toString(workerId, ""),
@@ -193,7 +218,7 @@ final class DatasetLedger {
                 reads.values().stream().map(Admission::envelope).toList(), membership,
                 phase == Phase.RETIRED ? List.of() : List.copyOf(stages.values()),
                 phase == Phase.RETIRED ? List.of() : List.copyOf(pins), reservations,
-                DatasetMediaLineage.release(row, this));
+                DatasetMediaLineage.release(row, this),Boolean.TRUE.equals(exportReleaseClaimed));
     }
 
     Control encode(Row row) {
@@ -213,7 +238,7 @@ final class DatasetLedger {
                 case 3 -> TrainingDatasetReadState.DRAINED;
                 default -> throw new IllegalArgumentException("Invalid Training Dataset read state");
             };
-            ledger.reads.put(read.id(), Admission.from(new ReadLease(original.lease().request(), original.generation(), state)));
+            ledger.reads.put(read.id(), Admission.from(new ReadLease(original.lease().request(), original.generation(), state), original.purpose()));
         }
         if (!ledger.reserved.keySet().containsAll(ledger.reclaimed.keySet())
                 || ledger.reserved.keySet().stream().anyMatch(slot -> slot < 0)

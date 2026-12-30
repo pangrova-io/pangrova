@@ -1,7 +1,7 @@
 package org.pangrova.planner.metadata.catalog;
 
 import org.pangrova.connector.api.metadata.SelectedTableRead;
-import org.pangrova.connector.api.metadata.EmptyPaimonReadProof;
+import org.pangrova.connector.api.metadata.EmptySelectedRead;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -33,12 +33,12 @@ public interface PlanningCatalog {
     Optional<Selection> select(QualifiedTableName table, OptionalLong snapshot);
 
     record Selection(ConnectorReadSelection binding, Optional<SelectedTableRead> snapshotEvidence,
-            Optional<EmptyPaimonReadProof> emptyEvidence) {
+            Optional<EmptySelectedRead> emptyEvidence) {
         public Selection(ConnectorReadSelection binding, SelectedTableRead evidence) {
             this(binding, Optional.of(evidence), Optional.empty());
         }
 
-        public Selection(ConnectorReadSelection binding, EmptyPaimonReadProof evidence) {
+        public Selection(ConnectorReadSelection binding, EmptySelectedRead evidence) {
             this(binding, Optional.empty(), Optional.of(evidence));
         }
 

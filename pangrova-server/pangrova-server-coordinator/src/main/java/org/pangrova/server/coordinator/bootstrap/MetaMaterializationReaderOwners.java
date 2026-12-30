@@ -19,6 +19,9 @@ import java.util.function.Supplier;
 final class MetaMaterializationReaderOwners {
     private record Entry(ConnectorQueryAuthority lifetime, MaterializationReadPins pins) { }
     private final ConcurrentHashMap<String, Entry> readers = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ConcurrentHashMap<
+            org.pangrova.connector.api.metadata.table.QualifiedTableName, MetaIcebergEmptyRead>> emptyReaders =
+                    new ConcurrentHashMap<>();
     private final CoordinatorMetaCatalogAuthority authority;
     private final MetaCatalogDeploymentProjection projection;
     private final org.pangrova.security.api.secret.SecretResolver secrets;
@@ -65,6 +68,43 @@ final class MetaMaterializationReaderOwners {
         return Optional.of(entry.pins());
     }
 
+    /** The native DML compiler can reuse only its own actual accepted private
+     * refresh's no-snapshot source. The Meta read rechecks live owner + original
+     * acceptance every time, not merely a process-local saved schema. */
+    Optional<org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection> emptyPlanning(
+            ConnectorSession session,org.pangrova.connector.api.metadata.table.QualifiedTableName table,
+            org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot catalog,
+            CoordinatorMetaCatalogAuthority.Access access) {
+        if (session.getQueryAuthority().isEmpty()) return Optional.empty();
+        var lifetime=session.getQueryAuthority().orElseThrow();
+        var state=states.apply(lifetime.queryId());
+        if (state==null || state.connectorAuthority()!=lifetime || lifetime.isClosed() || state.isTerminal()
+                || !state.hasJournalOwnership() || !state.hasJournalPublisher() || !state.isOwnedBy(session.getUser())
+                || !state.getTenantId().equals(access.tenant()) || !session.getUser().equals(access.principal())
+                || state.getSql()==null) return Optional.empty();
+        var statement=new org.pangrova.parser.syntax.AntlrSqlParser().parse(state.getSql());
+        if (!(statement instanceof org.pangrova.parser.api.ast.CreateDynamicTableStatement
+                || statement instanceof org.pangrova.parser.api.ast.CreateContinuousQueryStatement
+                || statement instanceof org.pangrova.parser.api.ast.CreateMaterializedViewStatement
+                || statement instanceof org.pangrova.parser.api.ast.statement.RefreshMaterializedViewStatement
+                || statement instanceof org.pangrova.parser.api.ast.statement.AlterDynamicTableStatement dt
+                        && dt.action() instanceof org.pangrova.parser.api.ast.statement.AlterDynamicTableAction.Refresh
+                || statement instanceof org.pangrova.parser.api.ast.statement.AlterMaterializedViewStatement mv
+                        && mv.action() instanceof org.pangrova.parser.api.ast.statement.AlterMaterializedViewAction.Refresh)) {
+            return Optional.empty();
+        }
+        var perQuery=emptyReaders.computeIfAbsent(lifetime.queryId(),ignored->new ConcurrentHashMap<>());
+        var original=perQuery.computeIfAbsent(table,key->{
+            var accepted=state.journalEvent(QueryState.QUEUED,()->{throw denied();});
+            var acceptance=state.journalAcceptanceSha256(accepted);
+            var owner=MetaQueryOwner.from(access.runtime()).requireOwner(state.journalGrant(),lifetime.queryId(),access.deadline());
+            return MetaIcebergEmptyRead.select(lifetime,owner,acceptance,key,catalog,access,projection,secrets).orElse(null);
+        });
+        if (original==null) return Optional.empty();
+        var binding=original.recheck(access,lifetime);
+        return Optional.of(new org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection(binding,original));
+    }
+
     MaterializationReadPins.Pin pin(ConnectorQueryAuthority lifetime, SelectedTableRead selected) {
         var entry = readers.get(lifetime.queryId());
         if (entry == null || entry.lifetime() != lifetime || lifetime.isClosed()) throw denied();
@@ -73,7 +113,10 @@ final class MetaMaterializationReaderOwners {
 
     // Only the real execution retirement listener removes this host-local index.
     // The server's same-CAS terminal/drain path owns the actual hold release.
-    void retire(String query) { readers.remove(query); }
+    void retire(String query) {
+        readers.remove(query);
+        emptyReaders.remove(query);
+    }
 
     private static org.pangrova.security.api.exception.AccessDeniedException denied() {
         return new org.pangrova.security.api.exception.AccessDeniedException("Missing original materialization reader owner");

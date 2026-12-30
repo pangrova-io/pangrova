@@ -7,7 +7,10 @@ use meta_protocol::task::window::{
     TaskWindowRoot, TaskWindowSinkContract, TaskWindowSlot, TaskWindowState, SHUFFLE_WINDOW_PREFIX,
 };
 
+
 pub(super) enum Issued {
+    NativeAnn(u64),
+    Projected(u64),
     TableFree(u64),
     RemoteShuffle(u64, [u8; 8]),
     Embedding(u64),
@@ -15,10 +18,12 @@ pub(super) enum Issued {
     PaimonRead(u64),
     PaimonRoster(u64),
     ExternalLance(u64),
+    ProtectedLance(u64),
     RealtimeEvent(u64),
     IcebergCdc(u64),
     LanceOrdinary(u64, [u8; 32]),
     Materialization(u64),
+    MaterializationEmpty(u64),
     MaterializationReader(u64),
     Insert(u64),
     Paimon(u64),
@@ -41,6 +46,9 @@ impl Issued {
         if approval.materialization_reader.is_some() {
             return Self::MaterializationReader(revision);
         }
+        if approval.materialization_empty.is_some() {
+            return Self::MaterializationEmpty(revision);
+        }
         if approval.materialization.is_some() {
             return Self::Materialization(revision);
         }
@@ -50,10 +58,13 @@ impl Issued {
         if let Some(q) = &approval.quality {
             return Self::Quality(revision, q.stage);
         }
+        if approval.projected.is_some(){return Self::Projected(revision)}
+        if approval.native_ann.is_some() { return Self::NativeAnn(revision); }
         if let Some(read) = &approval.paimon_read {
             if read.members.len() > 1 { return Self::PaimonRoster(revision); }
             return Self::PaimonRead(revision);
         }
+        if approval.protected_lance.is_some() {return Self::ProtectedLance(revision);}
         if approval.external_lance.is_some() {
             return Self::ExternalLance(revision);
         }
@@ -72,11 +83,15 @@ impl Issued {
             Self::RealtimeEvent(r) => (r, b"realtime-event/v1/"),
             Self::Paimon(r) => (r, b"paimon-insert-output/v1"),
             Self::Materialization(r) => (r, b"materialization-output/v1"),
+            Self::MaterializationEmpty(r)=>(r,b"materialization-empty-output/v1"),
             Self::MaterializationReader(r) => (r, b"materialization-reader-output/v1"),
             Self::Insert(r) => (r, b"iceberg-insert-output/v1"),
             Self::PaimonRead(r) => (r, b"paimon-read-output/v1"),
             Self::PaimonRoster(r) => (r, b"paimon-read-roster/v2"),
+            Self::ProtectedLance(r) => (r,b"protected-lance-read-output/v1"),
             Self::ExternalLance(r) => (r, b"external-lance-read-output/v1"),
+            Self::Projected(r) => (r,b"iceberg-projected-roster/v1"),
+            Self::NativeAnn(r) => (r, b"native-ann-read-output/v1"),
             Self::Iceberg(r) => (r, b"iceberg-read-output/v1"),
             Self::Quality(r, stage) => (r, stage.window()),
         }
@@ -133,6 +148,7 @@ pub(super) fn select(
             | Issued::Insert(_)
             | Issued::Paimon(_)
             | Issued::Materialization(_)
+            | Issued::MaterializationEmpty(_)
     ) {
         TaskWindowSinkContract::ExternalWrites
     } else {

@@ -248,7 +248,7 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
             return new TaskAdmissionProof(selected.originalControlEpoch(), selected.expiresAt(), selected.writeHead(),
                     selected.materializationReader().map(original -> new TaskAdmissionProof.MaterializationReaderEvidence(
                             original.canonicalMembership(), original.canonicalGeneration())),
-                    selected.materializationEmptyDeclaration());
+                    selected.materializationEmptyDeclaration(),selected.materializationNativeInput());
         } catch (io.grpc.StatusRuntimeException failure) {
             throw authorityFailure(failure);
         } catch (IllegalStateException unavailable) {

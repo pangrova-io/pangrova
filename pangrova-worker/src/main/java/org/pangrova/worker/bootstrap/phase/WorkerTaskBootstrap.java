@@ -114,6 +114,11 @@ public final class WorkerTaskBootstrap {
         TaskManager tm = new TaskManager(deps, config.workerId(), refs.admissionIncarnation(),
                 new org.pangrova.worker.task.TaskLifecycleMetrics(refs.workerMetrics()));
         if (catalogOwner != null) catalogOwner.installManagedReadOwner(tm.currentAdmissionOwner());
+        if (catalogOwner!=null && refs.catalogResourceResolver()
+                instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
+            tm.installMaterializationEmptyVerifier(new WorkerMaterializationEmptyVerifier(catalogs));
+            catalogOwner.installMaterializationEmptyAdmission(tm::requireOriginalMaterializationEmpty);
+        }
         var materializationReader = refs.materializationReadRole();
         if (materializationReader.isPresent()) {
             if (catalogOwner == null) {

@@ -35,9 +35,19 @@ import java.util.OptionalLong;
 import java.util.UUID;
 
 /** The official SDK decodes one bounded primary object. This path owns no FileIO or catalog. */
-public final class IcebergManagedDeclaration implements ManagedIcebergDeclaration,
+public final class IcebergManagedDeclaration implements ManagedIcebergDeclaration, org.pangrova.connector.api.metadata.ManagedIndexSnapshotRefs,
         org.pangrova.connector.api.metadata.ManagedScalarInput, org.pangrova.connector.api.index.LocalScalarOutput {
     private static final int MAX_FIELDS = 1024;
+    @Override public Optional<Candidate> prepareIndexRef(Owner owner,MetadataObject previous,boolean attach,UUID operation){
+        return IcebergIndexSnapshotRefs.prepare(owner,previous,attach,operation);
+    }
+    @Override public boolean hasIndexRef(Owner owner,MetadataObject committed){
+        return IcebergIndexSnapshotRefs.present(owner,original(owner.tableUuid(),owner.root(),committed));
+    }
+    @Override public void verifyIndexRef(Owner owner,MetadataObject previous,MetadataObject next,boolean attach){
+        IcebergIndexSnapshotRefs.verify(owner,previous,next,attach);
+    }
+
 
     /** The host explicitly configures a separate absolute local index root. Never reuse this writer for table data. */
     @Override
@@ -84,10 +94,18 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
             throw new IllegalArgumentException("A refresh requires a separate private table root");
         }
         var selected = original(UUID.fromString(bound.identity().formatTableUuid()), root, metadata);
-        if (selected.currentSnapshot() == null
-                || selected.currentSnapshot().snapshotId() != source.snapshotId().orElseThrow()
-                || !sourceIdentity(selected, bound.receipt()).equals(source.sourceIdentity())) {
+        if (source.state() == ReadSnapshotState.EMPTY) {
+            IcebergPublicationMetadata.requireInitial(selected);
+            if (source.snapshotId().isPresent() || bound.sequence() != 0 || source.statistics().rowCount()!=0
+                    || source.statistics().dataSize()!=0 || source.statistics().sourceWorkUnits()!=0) {
+                throw new IllegalArgumentException("Changed original empty refresh source");
+            }
+        } else if (source.state()!=ReadSnapshotState.SNAPSHOT || selected.currentSnapshot() == null
+                || selected.currentSnapshot().snapshotId() != source.snapshotId().orElseThrow()) {
             throw new IllegalArgumentException("Changed refresh source snapshot");
+        }
+        if (!sourceIdentity(selected, bound.receipt()).equals(source.sourceIdentity())) {
+            throw new IllegalArgumentException("Changed exact refresh source receipt");
         }
         var fields = selected.schema().columns().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
                 org.apache.iceberg.types.Types.NestedField::name, java.util.function.Function.identity()));
@@ -147,18 +165,8 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
         }
     }
 
-    private static TableMetadata original(UUID uuid, String root, MetadataObject object) {
-        var receipt = object.receipt();
-        var provider = StorageObjectScope.requireRemoteProvider(root);
-        StorageObjectScope.object(provider.name().toLowerCase(java.util.Locale.ROOT),
-                root + "/metadata", receipt.uri());
-        var value = IcebergPublicationMetadata.read(new InMemoryInputFile(receipt.uri(), object.bytes()));
-        if (uuid.equals(new UUID(0, 0)) || receipt.revision().provider() != provider
-                || value.formatVersion() != 2 || !uuid.toString().equals(value.uuid())
-                || !root.equals(value.location()) || value.schema().columns().size() > MAX_FIELDS) {
-            throw new IllegalArgumentException("Original metadata differs from the managed Iceberg table");
-        }
-        return value;
+    static TableMetadata original(UUID uuid, String root, MetadataObject object) {
+        return IcebergOriginalMetadata.read(uuid,root,object);
     }
 
     @Override
@@ -185,6 +193,32 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
                 IcebergStatisticsCollector.summaryEstimates(original.currentSnapshot()),
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshotId), sourceIdentity(original, receipt),
                 Optional.of(schema), Optional.empty(), Optional.of(owner));
+    }
+
+    @Override
+    public ConnectorReadSelection bindEmptyDeclaration(SchemaTableName table, UUID tableUuid, String tableRoot,
+            Map<Integer,String> fields, MetadataObject metadata) {
+        if (table.schema().isBlank() || table.table().isBlank() || table.table().contains("$")
+                || tableUuid.equals(new UUID(0,0)) || fields.isEmpty() || fields.size()>MAX_FIELDS) {
+            throw new IllegalArgumentException("Invalid original empty Iceberg declaration");
+        }
+        var retained=original(tableUuid,tableRoot,metadata);
+        IcebergPublicationMetadata.requireInitial(retained);
+        var columns=retained.schema().columns();
+        if (columns.size()!=fields.size() || columns.stream().anyMatch(field->field.fieldId()<=0
+                || !field.name().equals(fields.get(field.fieldId())))) {
+            throw new IllegalArgumentException("Empty Iceberg fields differ from their original SDK declaration");
+        }
+        var identity=IcebergReadBinder.liveIdentity(retained);
+        var declaration=IcebergCatalogTables.declaration(table,retained.schema(),retained.properties(),
+                Optional.of(identity));
+        var schema=new ConnectorReadSchemaIdentity(identity,"iceberg.table-fields.v1",declaration.typedColumns(),
+                FieldIdStability.NON_REUSABLE_NAMESPACE);
+        return new ConnectorReadSelection(new Declaration(identity,metadata.receipt(),retained.currentSchemaId(),0),
+                new ConnectorTableReadMetadata(declaration,TableDeclarationEvidence.EXACT),
+                new org.pangrova.connector.api.metadata.table.TableStatistics(0,0,0,Map.of()),
+                ReadSnapshotState.EMPTY,OptionalLong.empty(),sourceIdentity(retained,metadata.receipt()),
+                Optional.of(schema),Optional.empty(),Optional.empty());
     }
 
     @Override
@@ -228,6 +262,9 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
         var nativeMetadata = original(UUID.fromString(identity.formatTableUuid()), identity.location(), primary);
         requireSelected(catalog, selected, primary, nativeMetadata);
         var closure = discoverNative(nativeMetadata, selected.snapshot(), primary, members);
+        // SDK + exact original archive positively verified zero live data
+        // members. No split can be invented for this real positive snapshot.
+        if (closure.dataFiles().isEmpty()) return List.of();
         return IcebergManagedSplit.planAll(catalog, new SchemaTableName(selected.name().schema(),
                 selected.name().table()), nativeMetadata, primary, closure.manifestList(), closure.manifests(),
                 closure.dataFiles()).stream().map(IcebergManagedSplit.Planned::split).toList();
@@ -242,6 +279,19 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
             throw new IllegalArgumentException("The original SDK snapshot does not contain this live data file");
         }
         return exactSnapshotFields(tableUuid, tableRoot, snapshotId, primary);
+    }
+
+    @Override
+    public Map<Integer,String> verifyNativeReadRoster(UUID uuid,String root,long snapshotId,
+            MetadataObject primary,NativeReadMembers members,List<MetadataReceipt> proposed)throws IOException{
+        var original=original(uuid,root,primary);
+        var closure=discoverNative(original,snapshotId,primary,members);
+        if(proposed.isEmpty() || proposed.size()!=closure.dataFiles().size()
+                ||java.util.Set.copyOf(proposed).size()!=proposed.size()
+                ||!java.util.Set.copyOf(proposed).equals(java.util.Set.copyOf(closure.dataFiles()))) {
+            throw new IllegalArgumentException("Private write did not retain the entire original Native snapshot roster");
+        }
+        return exactSnapshotFields(uuid,root,snapshotId,primary);
     }
 
     private record NativeClosure(MetadataObject manifestList, List<MetadataObject> manifests,
@@ -264,8 +314,8 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
                 }
             }, required -> leaves.put(required.uri(), io.selected(required.uri())));
             io.requireComplete();
-            if (verified.deleteFiles() != 0 || leaves.isEmpty() || verified.dataFiles() != leaves.size()) {
-                throw new IllegalArgumentException("Expected an exact positive native append snapshot with no deletes");
+            if (verified.deleteFiles() != 0 || verified.dataFiles() != leaves.size()) {
+                throw new IllegalArgumentException("Expected an exact native append snapshot with no deletes");
             }
             var list = io.metadata(snapshot.manifestListLocation());
             var manifests = seen.stream().filter(uri -> !uri.equals(primary.receipt().uri())

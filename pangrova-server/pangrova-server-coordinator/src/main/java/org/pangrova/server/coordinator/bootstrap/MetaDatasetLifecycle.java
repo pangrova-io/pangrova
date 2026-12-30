@@ -73,7 +73,16 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
         Definition definition() { return Objects.requireNonNull(document.definition()); }
         Key key() { return definition().key(); }
         String tenant() { return key().id().tenantId(); }
-        Version current() { return version(before.row(), document); }
+        Version current() {
+            var stored = version(before.row(), document);
+            var old = ledger.published;
+            if (old == null || definition().outputSchemaSha256().equals(old.schemaSha256())) return stored;
+            // Earlier rows stored the file-format schema digest here. Never rewrite a foreign checksum by guesswork.
+            var manifest = publication(this).manifest();
+            require(old.equals(receipt(manifest, manifest.schemaSha256())));
+            return new Version(stored.definition(),stored.state(),stored.pinState(),stored.intent(),stored.export(),
+                    Optional.of(receipt(manifest, definition().outputSchemaSha256())),stored.snapshot());
+        }
         void live(Intent intent, Instant now) {
             require(definition().retentionUntil().isAfter(now)
                     && current().pinState() == TrainingDatasetPinState.PINNED
@@ -116,6 +125,18 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
             GenerationDispatchSpec dispatch, List<GenerationPage> pages, String storage, Instant now) {
         var edit = edit(key);
         var intent = new Intent(dispatch.principal(), dispatch.authorizationScope());
+        // The caller cannot substitute a new protected input (or omit one) by changing both
+        // the job and request digests. Bind to the original logical source vector and schema.
+        var inputs = job.dependencySet().tabularInputs().orElseThrow(() ->
+                new IllegalArgumentException("Dataset export needs its frozen source vector and output schema"));
+        if (!inputs.snapshots().equals(edit.document().logical().sourceSnapshots())
+                || !inputs.outputSchemaSha256().equals(edit.definition().outputSchemaSha256())) {
+            throw new IllegalArgumentException("Dataset export differs from its frozen source vector or output schema");
+        }
+        if (edit.before().row().holds().isEmpty() || edit.before().row().holds().stream()
+                .anyMatch(hold -> hold.phase() != TrainingDatasetClient.Phase.PINNED)) {
+            throw new IllegalStateException("Dataset export requires every enrolled source pin");
+        }
         edit.live(intent, now);
         var id = key.id();
         var source = edit.definition().source();
@@ -220,23 +241,92 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
         return new Publication(manifest, ordered, verified);
     }
 
+    private static Published receipt(GenerationManifest manifest, String logicalSchema) {
+        return new Published(manifest.manifestSha256(), logicalSchema, manifest.rowCount(),
+                manifest.objectCount(), manifest.totalBytes(), manifest.publishedAt());
+    }
+
+    /** A failed/timed-out verifier cannot publish. Another enrolled poller may resume the same immutable
+     * manifest after a confirmed Meta clock cut passes the claim. Verification has no external writes. */
     @Override public Version markPublished(Key key, GenerationManifest manifest, Intent intent,
             Consumer<GenerationOutput> requireOutput, Instant now) {
-        var edit = edit(key);
-        edit.live(intent, now);
-        var ledger = edit.ledger();
-        var receipt = new Published(manifest.manifestSha256(), manifest.schemaSha256(), manifest.rowCount(),
-                manifest.objectCount(), manifest.totalBytes(), manifest.publishedAt());
-        var selected = publication(edit).requireManifest(manifest);
-        if (ledger.published != null) {
-            require(receipt.equals(ledger.published));
-            return edit.current();
+        var call = operation();
+        var actor = call.runtime().sourceActor(call.deadline());
+        var ticket = UUID.randomUUID();
+        boolean verified = false;
+        for (int retry = 0;; retry++) {
+            var cut = call.client().findAt(wireKey(key), call.deadline(), call.workflow()).orElseThrow();
+            var edit = Edit.of(call, cut.value());
+            edit.live(intent, now);
+            require(edit.definition().retentionUntil().isAfter(cut.observedAt()));
+            var ledger = edit.ledger();
+            var receipt = receipt(manifest, edit.definition().outputSchemaSha256());
+            String identity = org.pangrova.common.crypto.Sha256Digests.sha256Hex(Document.bytes(manifest).toByteArray());
+            if (ledger.published != null) {
+                if (ledger.publicationIdentity == null) publication(edit).requireManifest(manifest);
+                else require(ledger.publicationIdentity.equals(identity));
+                var version = edit.current();
+                require(version.published().filter(receipt::equals).isPresent());
+                return version;
+            }
+            require(ledger.phase == Phase.EXPORTING && ledger.export != null
+                    && ledger.export.jobId().equals(manifest.jobId()) && ledger.export.artifactId().equals(manifest.artifactId())
+                    && ledger.export.generation().equals(manifest.generation()) && edit.tenant().equals(manifest.tenantId()));
+            var claim = ledger.publicationCheck;
+            boolean mine = claim != null && claim.nonce().equals(ticket)
+                    && claim.coordinator().equals(actor.coordinatorId()) && claim.incarnation().equals(actor.coordinatorIncarnation())
+                    && claim.enrollment()==actor.enrollmentRevision();
+            if (claim != null && !claim.manifest().equals(manifest.manifestSha256())) {
+                throw new IllegalStateException("Another original holds this Dataset publication");
+            }
+            if (verified && (!mine || !claim.until().isAfter(cut.observedAt()))) {
+                throw new IllegalStateException("Dataset output verification lost its claim");
+            }
+            if (!mine) {
+                if (claim != null && claim.until().isAfter(cut.observedAt())) {
+                    awaitVerifier(call, retry);
+                    continue;
+                }
+                // Bind the claim to the accepted Native manifest, not just caller-supplied identifiers.
+                var accepted = publication(edit); accepted.requireManifest(manifest);
+                Instant until = cut.observedAt().plusSeconds(30);
+                if (until.isAfter(edit.definition().retentionUntil())) until=edit.definition().retentionUntil();
+                ledger.publicationCheck = new DatasetLedger.PublicationCheck(manifest.manifestSha256(), actor.coordinatorId(),
+                        actor.coordinatorIncarnation(),actor.enrollmentRevision(),ticket,until);
+                try { edit.commit(); } catch (TrainingDatasetClient.Conflict conflict) { continue; }
+                try {
+                    accepted.outputs().forEach(requireOutput);
+                    verified = true;
+                } catch (RuntimeException | Error failure) {
+                    releaseVerification(key,ticket,failure);
+                    throw failure;
+                }
+                continue;
+            }
+            require(verified);
+            ledger.published = receipt;
+            ledger.publicationIdentity=identity;
+            ledger.publicationCheck = null;
+            ledger.phase = Phase.MATERIALIZED;
+            try { return edit.commit(); } catch (TrainingDatasetClient.Conflict conflict) { /* inspect next committed cut */ }
         }
-        require(ledger.phase == Phase.EXPORTING);
-        selected.forEach(requireOutput);
-        ledger.published = receipt;
-        ledger.phase = Phase.MATERIALIZED;
-        return edit.commit();
+    }
+
+    private static void awaitVerifier(Operation call, int retry) {
+        long nanos = Math.min(call.workflow().remainingNanos(), java.util.concurrent.TimeUnit.MILLISECONDS
+                .toNanos(Math.min(200L, 10L << Math.min(retry, 4))));
+        java.util.concurrent.locks.LockSupport.parkNanos(nanos);
+        if (Thread.currentThread().isInterrupted()) throw new IllegalStateException("Dataset publication interrupted");
+    }
+
+    private void releaseVerification(Key key, UUID ticket, Throwable failure) {
+        try {
+            var edit = edit(key);
+            if (edit.ledger().publicationCheck != null && edit.ledger().publicationCheck.nonce().equals(ticket)) {
+                edit.ledger().publicationCheck=null;
+                edit.commit();
+            }
+        } catch (RuntimeException cleanup) {failure.addSuppressed(cleanup);}
     }
 
     @Override public IndexedPage indexedPage(Key key, GenerationManifest manifest, Intent intent, long start, long stop,
@@ -333,9 +423,15 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
     }
 
     private static ReadLease move(Edit edit, ReadLease lease, TrainingDatasetReadState state, ByteString drain) {
+        var previous = edit.ledger().reads.get(lease.request().readId());
+        return move(edit, lease, state, drain, previous == null ? null : previous.purpose());
+    }
+
+    private static ReadLease move(Edit edit, ReadLease lease, TrainingDatasetReadState state, ByteString drain,
+            String purpose) {
         var request = lease.request();
         var next = new ReadLease(request, lease.generation(), state);
-        edit.ledger().reads.put(request.readId(), DatasetLedger.Admission.from(next));
+        edit.ledger().reads.put(request.readId(), DatasetLedger.Admission.from(next, purpose));
         edit.commit(Optional.empty(), drain);
         return next;
     }
@@ -393,10 +489,13 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
                 TrainingDatasetReadState.PREPARING);
         if (edit.ledger().reads.containsKey(request.readId())) {
             var existing = byRead(request.readId()).orElseThrow();
-            require(existing.before().readAuthorized() && original(existing, request).equals(next));
+            var admitted = existing.ledger().reads.get(request.readId());
+            require(existing.before().readAuthorized() && original(existing, request).equals(next)
+                    && (admitted.purpose() == null || qualification && DatasetLedger.Admission.PRIVATE.equals(admitted.purpose())));
             return next;
         }
-        return move(edit, next, TrainingDatasetReadState.PREPARING);
+        return move(edit, next, TrainingDatasetReadState.PREPARING, ByteString.EMPTY,
+                qualification ? DatasetLedger.Admission.PRIVATE : null);
     }
 
     @Override public Optional<ReadLease> findReadByExecution(String id) {
@@ -607,7 +706,8 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
         if (ledger.phase != Phase.RELEASING || ledger.reads.values().stream()
                 .anyMatch(lease -> lease.state() != TrainingDatasetReadState.DRAINED)) return false;
         if (ledger.export == null) return true;
-        if (edit.before().cancelledReceiptCount().isPresent()) return ledger.published == null;
+        if (edit.before().cancelledReceiptCount().isPresent() || edit.before().failedReceiptCount().isPresent()) return ledger.published==null;
+        if (!edit.before().publishedExportDrained()) return false;
         var accepted = builds(edit).published(edit.tenant(), ledger.export.jobId());
         if (accepted.isPresent()) {
             var manifest = accepted.orElseThrow().manifest();
@@ -624,13 +724,14 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
         var edit = edit(key);
         if (edit.definition().retentionUntil().isAfter(now) || !drained(edit)) return List.of();
         var ledger = edit.ledger();
-        if (ledger.claims.isEmpty()) {
+        if (ledger.claims.isEmpty() || ledger.export!=null && !Boolean.TRUE.equals(ledger.exportReleaseClaimed)) {
+            if(ledger.export!=null)ledger.exportReleaseClaimed=true;
             for (var member : sourceHolds(edit.before().row())) {
                 if (member.state() != TrainingDatasetPinState.ABSENT) {
                     var action = member.state() == TrainingDatasetPinState.PINNED
                             ? TrainingDatasetReleaseAction.UNPIN_CONFIRMED
                             : TrainingDatasetReleaseAction.REVOKE_UNCERTAIN;
-                    ledger.claims.put(member.hold().owner(),
+                    ledger.claims.putIfAbsent(member.hold().owner(),
                             new SourceReleaseClaim(key, member.hold(), UUID.randomUUID(), action, now));
                 }
             }
@@ -661,7 +762,8 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
         var export = ledger.export;
         Map<String, GenerationArtifactReportEvidence.VerifiedReport> reports;
         List<GenerationOutput> outputs;
-        if (edit.before().cancelledReceiptCount().isPresent()) {
+        boolean failed=edit.before().failedReceiptCount().isPresent();
+        if (edit.before().cancelledReceiptCount().isPresent() || failed) {
             require(ledger.published == null && expected.isEmpty());
             var jobs = builds(edit);
             var original = jobs.original(edit.tenant(), export.jobId()).orElseThrow();
@@ -669,8 +771,9 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
                     && original.job().stagingGeneration().equals(export.generation())
                     && original.job().sourceId().equals(edit.definition().source().id())
                     && original.job().sourceSnapshot().equals(edit.definition().source().snapshot()));
-            int count = edit.before().cancelledReceiptCount().orElseThrow();
-            var accepted = jobs.cancelledReceipts(edit.tenant(), export.jobId(), count);
+            var accepted = failed ? jobs.failedReceipts(edit.tenant(),export.jobId())
+                    : jobs.cancelledReceipts(edit.tenant(), export.jobId(),edit.before().cancelledReceiptCount().orElseThrow());
+            if(failed)require(accepted.size()==edit.before().failedReceiptCount().orElseThrow());
             reports = verifiedPages(edit, original, accepted, false);
             outputs = reports.values().stream().flatMap(report -> report.outputs().stream()).toList();
         } else {
@@ -759,8 +862,10 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
     @Override public Version finishRetirement(Key key, Instant now) {
         var edit = edit(key);
         if (!released(edit)) return edit.current();
-        if (edit.ledger().export != null
-                && artifacts(edit, Optional.empty()).size() != edit.ledger().reclaimed.size()) return edit.current();
+        if (edit.ledger().export != null) {
+            var job=builds(edit).findJob(edit.tenant(),edit.ledger().export.jobId()).orElseThrow();
+            if (job.state()==GenerationJobState.FAILED || artifacts(edit, Optional.empty()).size()!=edit.ledger().reclaimed.size()) return edit.current();
+        }
         edit.ledger().phase = Phase.RETIRED;
         return edit.commit();
     }

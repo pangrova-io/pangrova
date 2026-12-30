@@ -123,6 +123,55 @@ public final class OriginalSourceTaskSelection {
         return new OriginalSourceTaskSelection(bindingBytes, authorizationReceiptSha256, partitions);
     }
 
+    /** One locally retained original terminal; the server independently closes the same partition and frame. */
+    public static final class Released {
+        private final OriginalSourceTaskEvidence.Completed terminal;
+        private final com.google.protobuf.ByteString report;
+        private final String worker;
+
+        private Released(TaskRequest task, org.pangrova.protocol.rest.task.TaskStatusReport original, byte[] fragment) {
+            this.terminal = OriginalSourceTaskEvidence.released(task, original, fragment);
+            this.report = original.terminalEvidence().bytes();
+            this.worker = original.workerId();
+        }
+
+        public boolean same(Released other) {
+            return terminal.originalRequest().equals(other.terminal.originalRequest())
+                    && terminal.reportSequence() == other.terminal.reportSequence()
+                    && terminal.fragmentSha256().equals(other.terminal.fragmentSha256())
+                    && worker.equals(other.worker) && report.equals(other.report);
+        }
+
+        public String worker() { return worker; }
+        public TaskRequest request() { return terminal.originalRequest(); }
+    }
+
+    public record Elected(String fingerprint, String authorizationSha256, String cohortSha256,
+                          String fragmentsSha256, long rows) {}
+
+    public static Released released(TaskRequest task, org.pangrova.protocol.rest.task.TaskStatusReport report,
+            byte[] fragment) {
+        return new Released(task, report, fragment);
+    }
+
+    public static Elected electGenesis(org.pangrova.connector.api.metadata.SourceTableState empty,
+            org.pangrova.persistence.query.api.commit.WriteCommitEntry original, QualifiedTableName target,
+            List<Partition> roster, List<Released> releases) {
+        Objects.requireNonNull(empty, "original empty declaration");
+        var elected = OriginalSourceTaskEvidence.elect(original, target, roster,
+                releases.stream().map(r -> r.terminal).toList(), empty);
+        return new Elected(elected.fingerprint(), elected.authorizationReceiptSha256(),
+                elected.electedCohortSha256(), elected.electedFragmentsSha256(), elected.rows());
+    }
+
+    /** The original exact positive P2 parent has already been selected; re-elect only the real released winners. */
+    public static Elected electAppend(org.pangrova.connector.api.metadata.SourceTableState parent,
+            org.pangrova.persistence.query.api.commit.WriteCommitEntry original,QualifiedTableName target,List<Partition> roster,List<Released> releases) {
+        if (parent.version()<=0 || parent.version()!=original.baseSnapshotId()) throw new SecurityException("Original APPEND parent changed");
+        var elected=OriginalSourceTaskEvidence.elect(original,target,roster,releases.stream().map(r->r.terminal).toList());
+        return new Elected(elected.fingerprint(),elected.authorizationReceiptSha256(),elected.electedCohortSha256(),elected.electedFragmentsSha256(),elected.rows());
+    }
+
     private static QualifiedTableName target(String value) {
         String[] parts = value.split("\\.", -1);
         if (parts.length != 3 || parts[0].isBlank() || parts[1].isBlank() || parts[2].isBlank()) {

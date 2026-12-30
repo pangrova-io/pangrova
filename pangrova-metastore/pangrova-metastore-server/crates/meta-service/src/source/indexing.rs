@@ -60,7 +60,13 @@ pub(super) async fn read(
     if request.retained_generation.is_some_and(|v| !v || detail.is_none()) {
         return Err(invalid("retained history requires an exact generation"));
     }
+    let reference=request.index_reference_candidate.as_deref().map(meta_protocol::source::indexing::reference::observation::Lookup::decode)
+        .transpose().map_err(|_|invalid("exact index reference START"))?;
+    if reference.as_ref().is_some_and(|r|detail.as_ref()!=Some(&r.id)||request.retained_generation.is_some()){
+        return Err(invalid("conflicting exact index reference selector"));
+    }
     let query = Query {
+        reference,
         retained: request.retained_generation==Some(true),
         detail,
         name: TableIdentity {
@@ -137,6 +143,7 @@ pub(super) async fn read(
                         project(row, current)
                     })
                     .collect(),
+                index_reference_candidate:read.value.reference,
                 native_generation: read.value.native.map(|p| wire::NativeIndexGenerationObservation{
                     index_id:p.id.index.to_vec(),generation:p.id.generation,job_id:p.job,original_sha256:p.original.to_vec(),
                     declaration_revision:p.issued,publication_revision:p.published,manifest_sha256:p.manifest.to_vec(),

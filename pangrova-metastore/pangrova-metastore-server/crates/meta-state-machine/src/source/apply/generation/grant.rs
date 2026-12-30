@@ -7,6 +7,7 @@ use meta_protocol::source::generation::lease::Grant;
 pub(in crate::source) fn current(
     selected: &mut Selected<'_, '_>,
     input: &Submission,
+    now: InstantValue,
 ) -> io::Result<Option<Grant>> {
     let Some(AclCell::AuthorizationRevision(revision)) =
         selected.acl(AclIdentity::AuthorizationRevision)?
@@ -27,7 +28,9 @@ pub(in crate::source) fn current(
             return Ok(None);
         };
         if !iceberg::serving(&c, &input.tenant) {
-            return Ok(None);
+            let Some(proof) = super::super::lance_declaration::dataset_export_grant(selected,input,read,&c,revision,now)? else { return Ok(None); };
+            hashes.push(proof);
+            continue;
         }
         let Some(table) = iceberg::identity::resolve(
             selected,

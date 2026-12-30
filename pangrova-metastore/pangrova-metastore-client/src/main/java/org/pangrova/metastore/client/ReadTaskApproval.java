@@ -80,6 +80,31 @@ public final class ReadTaskApproval {
         return selected(target, input, task, IcebergReadTaskContract.prefix(task));
     }
 
+    /** A complete direct-result split roster has one independent projected-read purpose. */
+    public static ByteString projected(IcebergInputReader.Target target,IcebergInputReader.Input input,
+            TaskRequest task,String sql,long epoch) {
+        var physical=org.pangrova.protocol.catalog.IcebergProjectedTask.inspect(task);
+        var first=task.getSplits(0);
+        var originals=input.members().stream().filter(m->m.kind()==SourceBootstrapCodec.ReadMemberKind.DATA)
+                .map(m->m.object().revision()).collect(java.util.stream.Collectors.toSet());
+        var selected=task.getSplitsList().stream().map(ExactSourceReadContract::require)
+                .collect(java.util.stream.Collectors.toSet());
+        if(!originals.equals(selected)||selected.size()!=task.getSplitsCount()
+                ||input.members().stream().anyMatch(m->m.kind()==SourceBootstrapCodec.ReadMemberKind.DELETE)
+                ||!first.getSourceId().equals(String.join(".",target.catalog(),target.schema(),target.table()))
+                ||!input.table().location().equals(first.getIcebergExactTableRoot())
+                ||first.getFileDetail().getIceberg().getSnapshotId()!=input.snapshot().snapshotId()
+                ||physical.index().isPresent()!=(epoch>0)||sql.length()>1024||!sql.chars().allMatch(c->c>0&&c<128))
+            throw new IllegalArgumentException("Different projected read closure");
+        var purpose=binding(target,input,task,first.getCatalog(),physical.prefix(),false);
+        return purpose.concat(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
+            out.writeByte(physical.spatial()?2:1);out.writeLong(physical.value());text(out,sql);
+            if(physical.index().isEmpty())out.writeByte(0);
+            else {var i=physical.index().orElseThrow();out.writeByte(1);out.writeLong(i.id().getMostSignificantBits());
+                out.writeLong(i.id().getLeastSignificantBits());out.writeInt(i.generation());out.writeLong(epoch);i.files().writeTo(out);}
+        })));
+    }
+
     /** Bind the independently checked equality and retained remote index to the original physical read. */
     public static ByteString indexedIceberg(IcebergInputReader.Target target, IcebergInputReader.Input input,
             TaskRequest task, long epoch) {
@@ -219,7 +244,9 @@ public final class ReadTaskApproval {
     public static ByteString materialization(IcebergInputReader.Target target, IcebergInputReader.Input input,
             TaskRequest task, MaterializationDefinitionClient.Intent intent, String outputSha256,
             String authorizationSha256) {
-        var prefix = org.pangrova.protocol.catalog.MaterializationTaskContract.prefix(task);
+        boolean nativeInput=input.nativeEvidence().isPresent();
+        var prefix=nativeInput ? org.pangrova.protocol.catalog.MaterializationTaskContract.nativePrefix(task)
+                : org.pangrova.protocol.catalog.MaterializationTaskContract.prefix(task);
         if (!(intent.operation() instanceof MaterializationDefinitionClient.Refresh refresh)
                 || !intent.owner().anchor().executionId().equals(task.getAttempt().getQueryOrJobId())
                 || intent.scope().authorizationRevision() != target.authorizationRevision()
@@ -239,10 +266,80 @@ public final class ReadTaskApproval {
                         source, target.incarnation(), input.uuid())))) {
             throw new IllegalArgumentException("Changed materialization source or deployment");
         }
-        return selected(target, input, task, prefix).concat(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
+        var original=nativeInput ? nativeMaterializationSource(target,input,task,prefix) : selected(target,input,task,prefix);
+        return original.concat(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out -> {
             out.writeLong(refresh.prepared().tableUuid().getMostSignificantBits());
             out.writeLong(refresh.prepared().tableUuid().getLeastSignificantBits());
-            out.write(SourceCatalogIntentCodec.digestBytes(intent.statementSha256()));
+            out.write(SourceCatalogIntentCodec.digestBytes(intent.refreshOperationSha256()));
+            out.write(SourceCatalogIntentCodec.digestBytes(outputSha256));
+            out.write(SourceCatalogIntentCodec.digestBytes(authorizationSha256));
+        })));
+    }
+
+    private static ByteString nativeMaterializationSource(IcebergInputReader.Target target,IcebergInputReader.Input input,
+            TaskRequest task,ByteString prefix) {
+        var split=task.getSplits(0);
+        var deployment=split.getCatalog();
+        if(input.nativeEvidence().isEmpty() || input.membershipSha256().isEmpty()
+                || input.signedRosterSha256().isPresent() || !input.members().isEmpty()
+                || input.snapshot().snapshotId()!=split.getFileDetail().getIceberg().getSnapshotId()
+                || input.rowFilter().isPresent() || input.columns().stream().anyMatch(c->!c.readable()||c.requiresMask())
+                || !input.table().location().equals(split.getIcebergExactTableRoot())
+                || !input.uuid().toString().equals(input.table().tableUuid())
+                || !task.getSecurity().getTenantId().equals(target.tenant())||!task.getSecurity().getPrincipal().equals(target.principal())
+                || !deployment.getCatalogName().equals(target.catalog())||!deployment.getCatalogIncarnationId().equals(target.incarnation())
+                ||deployment.getCatalogRevision()!=target.catalogRevision()
+                ||!split.getSourceId().equals(String.join(".",target.catalog(),target.schema(),target.table()))) {
+            throw new SecurityException("Changed original native materialization source");
+        }
+        return ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
+            prefix.writeTo(out);
+            out.writeLong(target.authorizationRevision());out.writeLong(target.catalogRevision());
+            out.writeLong(input.uuid().getMostSignificantBits());out.writeLong(input.uuid().getLeastSignificantBits());
+            out.writeLong(input.snapshot().headRevision());
+            out.write(SourceCatalogIntentCodec.digestBytes(input.snapshot().headSha256()));
+            out.write(SourceCatalogIntentCodec.digestBytes(input.membershipSha256().orElseThrow()));
+            text(out,target.catalog());text(out,target.incarnation());text(out,target.schema());text(out,target.table());
+        }));
+    }
+
+    /** Original empty declaration + same exact reserved private output. No positive snapshot or split is serialized. */
+    public static ByteString emptyMaterialization(IcebergInputReader.Target target,IcebergInputReader.Input input,
+            TaskRequest task,MaterializationDefinitionClient.Intent intent,String outputSha256,String authorizationSha256) {
+        var source=String.join(".",target.catalog(),target.schema(),target.table());
+        var output=task.getExecutionOptions().getWrite().getOutputBinding();
+        var deployment=output.getConnector().getCatalog();
+        var prefix=org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.prefix(task);
+        if (!(intent.operation() instanceof MaterializationDefinitionClient.Refresh refresh)
+                || input.snapshot().emptyDeclarationProof().isEmpty() || input.snapshot().headRevision()!=1
+                || input.snapshot().writePolicy().isPresent() || input.membershipSha256().isPresent() || !input.members().isEmpty()
+                || input.rowFilter().isPresent() || input.columns().stream().anyMatch(c->!c.readable()||c.requiresMask())
+                || !intent.owner().anchor().executionId().equals(task.getAttempt().getQueryOrJobId())
+                || intent.scope().authorizationRevision()!=target.authorizationRevision()
+                || !intent.scope().tenant().equals(target.tenant()) || !intent.scope().principal().equals(target.principal())
+                || !task.getSecurity().getTenantId().equals(target.tenant()) || !task.getSecurity().getPrincipal().equals(target.principal())
+                || !intent.sources().equals(java.util.List.of(new MaterializationAuthorityClient.Source(
+                        new MaterializationAuthorityClient.Name(target.catalog(),target.schema(),target.table()),
+                        target.incarnation(),input.uuid()))) || !refresh.sourceHeads().equals(java.util.List.of(1L))
+                || !source.equals(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.source(task))
+                || !deployment.getCatalogName().equals(intent.name().catalog())
+                || !deployment.getCatalogIncarnationId().equals(intent.catalogIncarnation())
+                || deployment.getCatalogRevision()!=intent.catalogRevision()
+                || !Sha256Digests.sha256Hex(output.toByteArray()).equals(outputSha256)) {
+            throw new SecurityException("Changed original empty materialization source or output");
+        }
+        return prefix.concat(ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
+            out.writeLong(target.authorizationRevision());
+            out.writeLong(target.catalogRevision());
+            out.writeLong(input.uuid().getMostSignificantBits());
+            out.writeLong(input.uuid().getLeastSignificantBits());
+            out.write(SourceCatalogIntentCodec.digestBytes(input.snapshot().headSha256()));
+            out.write(SourceCatalogIntentCodec.digestBytes(input.snapshot().emptyDeclarationProof().orElseThrow()));
+            out.write(SourceCatalogIntentCodec.digestBytes(input.metadataSha256()));
+            text(out,target.catalog());text(out,target.incarnation());text(out,target.schema());text(out,target.table());
+            out.writeLong(refresh.prepared().tableUuid().getMostSignificantBits());
+            out.writeLong(refresh.prepared().tableUuid().getLeastSignificantBits());
+            out.write(SourceCatalogIntentCodec.digestBytes(intent.refreshOperationSha256()));
             out.write(SourceCatalogIntentCodec.digestBytes(outputSha256));
             out.write(SourceCatalogIntentCodec.digestBytes(authorizationSha256));
         })));
@@ -404,7 +501,7 @@ public final class ReadTaskApproval {
                         && !selection.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
-                        && !selection.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)
+                        && !org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(selection)
                         && !selection.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX))
                         || selection.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) {
@@ -477,6 +574,8 @@ public final class ReadTaskApproval {
         }
         if (selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)) return "pangrova.embedding-task.v1";
         if (selection.isEmpty()) return "pangrova.table-free-task.v1";
+        if (selection.startsWith(SubmitTaskRequest.PROJECTION_PREFIX)) return "pangrova.iceberg-projected-source-read-task.v1";
+        if (selection.startsWith(SubmitTaskRequest.NATIVE_ANN_PREFIX)) return "pangrova.iceberg-native-ann-read-task.v1";
         if (selection.startsWith(SubmitTaskRequest.ICEBERG_SCALAR_PREFIX)) return "pangrova.iceberg-scalar-read-task.v1";
         if (selection.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)) return "pangrova.remote-shuffle-task.v1";
         if (selection.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)) return "pangrova.lance-ordinary-task.v1";
@@ -488,7 +587,7 @@ public final class ReadTaskApproval {
         if (selection.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
             return "pangrova.materialization-reader-task.v1";
         }
-        if (selection.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)) {
+        if (org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(selection)) {
             return "pangrova.materialization-task.v1";
         }
         if (selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) return "pangrova.iceberg-write-task.v1";

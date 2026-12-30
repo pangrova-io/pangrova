@@ -31,13 +31,22 @@ final class MaterializationReadMarker {
     private static QualifiedMaterializationRead.Builder selected(SubmitTaskRequest submission) {
         var request = submission.taskRequest();
         var seal = MaterializationTaskContract.require(request, submission.taskApproval());
-        var source = request.getSplits(0);
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
-        return QualifiedMaterializationRead.newBuilder()
+        var marker=QualifiedMaterializationRead.newBuilder()
                 .setTaskSha256(seal.getCanonicalRequestChecksum().getDigest())
                 .setApprovalSha256(ProtocolChecksums.sha256(submission.taskApproval()).getDigest())
-                .setOutputBindingSha256(ProtocolChecksums.sha256(output.toByteString()).getDigest())
-                .setSourceSnapshotId(source.getFileDetail().getIceberg().getSnapshotId())
-                .setSourceScopeSha256(source.getExactSourceRevision().getScopeSha256());
+                .setOutputBindingSha256(ProtocolChecksums.sha256(output.toByteString()).getDigest());
+        if (submission.taskApproval().startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
+            var selected=org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.selected(request,submission.taskApproval());
+            marker.setEmptySourceDeclarationSha256(selected.emptyProof());
+        } else {
+            var source=request.getSplits(0);
+            marker.setSourceSnapshotId(source.getFileDetail().getIceberg().getSnapshotId())
+                    .setSourceScopeSha256(source.getExactSourceRevision().getScopeSha256());
+            if(submission.taskApproval().startsWith(MaterializationTaskContract.NATIVE_MARKER)){
+                marker.setNativeInputRosterSha256(MaterializationTaskContract.nativeRosterDigest(request));
+            }
+        }
+        return marker;
     }
 }

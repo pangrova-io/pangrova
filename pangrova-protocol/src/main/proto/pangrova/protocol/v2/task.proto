@@ -351,6 +351,9 @@ message QualifiedMaterializationRead {
   bytes output_binding_sha256 = 4;
   int64 source_snapshot_id = 5;
   bytes source_scope_sha256 = 6;
+  // Exact admitted empty source, only for a real no-input private refresh.
+  bytes empty_source_declaration_sha256 = 7;
+  bytes native_input_roster_sha256 = 8; // Complete exact ordered Native input roster for MNF only.
 }
 
 // Original managed Iceberg or append-only Paimon file admission. The data

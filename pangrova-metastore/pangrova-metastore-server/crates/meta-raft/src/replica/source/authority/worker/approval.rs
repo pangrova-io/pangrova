@@ -20,11 +20,15 @@ impl SignedReadTaskApproval {
     pub const MAX_BYTES: usize = 3072;
     const ICEBERG: &[u8] = b"\xffICE";
 
+    const PROJECTED: &[u8]=b"\xffIPR";
+    const NATIVE_ANN: &[u8] = b"\xffIAN";
     const INDEXED: &[u8] = b"\xffISC";
 
     const QUALITY: &[u8] = b"\xffQUA";
 
     const MATERIALIZATION: &[u8] = b"\xffMAT";
+    const MATERIALIZATION_EMPTY: &[u8] = b"\xffMAE";
+    const MATERIALIZATION_NATIVE:&[u8]=b"\xffMNF";
 
     const MATERIALIZATION_READER: &[u8] = b"\xffMRD";
 
@@ -54,10 +58,17 @@ impl SignedReadTaskApproval {
     }
 
     pub fn is_materialization(&self) -> bool {
-        self.raw.starts_with(Self::MATERIALIZATION)
+        self.raw.starts_with(Self::MATERIALIZATION)||self.raw.starts_with(Self::MATERIALIZATION_EMPTY)
+            || self.raw.starts_with(Self::MATERIALIZATION_NATIVE)
     }
 
     const INSERT: &[u8] = b"\xffIWR";
+
+    const PROTECTED_LANCE: &[u8] = b"\xffLPR";
+
+    pub fn is_protected_lance(&self) -> bool {
+        self.raw.starts_with(Self::PROTECTED_LANCE)
+    }
 
     const EXTERNAL_LANCE: &[u8] = b"\xffLXR";
 
@@ -91,7 +102,7 @@ impl SignedReadTaskApproval {
     }
 
     pub fn is_iceberg(&self) -> bool {
-        self.raw.starts_with(Self::ICEBERG) || self.raw.starts_with(Self::INDEXED)
+        self.raw.starts_with(Self::PROJECTED) || self.raw.starts_with(Self::ICEBERG) || self.raw.starts_with(Self::INDEXED) || self.raw.starts_with(Self::NATIVE_ANN)
     }
 
     pub(super) fn verify(
@@ -113,10 +124,15 @@ impl SignedReadTaskApproval {
         } else {
             None
         };
+        let mut native_ann=None;
+        let mut projected=None;
         let mut materialization = None;
+        let mut materialization_empty = None;
+        let materialization_native=self.raw.starts_with(Self::MATERIALIZATION_NATIVE);
         let mut materialization_reader = None;
         let mut insert = None;
         let mut indexed = None;
+        let mut protected_lance = None;
         let mut external_lance = None;
         let mut paimon = None;
         let mut paimon_read = None;
@@ -132,6 +148,10 @@ impl SignedReadTaskApproval {
             let port = u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?);
             remote_shuffle = Some((partition, port));
             (Some(Box::new(iceberg_selection(&mut input, false)?)), None)
+        } else if self.is_protected_lance() {
+            input=input.strip_prefix(Self::PROTECTED_LANCE)?;
+            protected_lance=Some(meta_protocol::source::lance::protected_task::Selection::decode(frame(&mut input)?).ok()?);
+            (None,None)
         } else if self.is_lance_ordinary() {
             input = input.strip_prefix(Self::LANCE_ORDINARY)?;
             let plan =
@@ -222,8 +242,34 @@ impl SignedReadTaskApproval {
                 roster_sha256: digest(&mut input)?, membership_sha256: digest(&mut input)?,
             });
             (None, None)
+        } else if self.raw.starts_with(Self::MATERIALIZATION_EMPTY) {
+            input=input.strip_prefix(Self::MATERIALIZATION_EMPTY)?;
+            digest(&mut input)?; // exact Native plan digest, independently verified by both hosts
+            let source_commitment=digest(&mut input)?;
+            let authorization_revision=number(&mut input)?;
+            let catalog_revision=number(&mut input)?;
+            let source_uuid=input.split_off(..16)?.try_into().ok()?;
+            let head_sha256=digest(&mut input)?;
+            let proof_sha256=digest(&mut input)?;
+            let metadata_sha256=digest(&mut input)?;
+            let catalog=text(&mut input)?;
+            let catalog_incarnation=text(&mut input)?;
+            let schema=text(&mut input)?;
+            let table=text(&mut input)?;
+            if <[u8;32]>::from(Sha256::digest(format!("{catalog}.{schema}.{table}").as_bytes()))!=source_commitment {
+                return None;
+            }
+            materialization_empty=Some(Box::new(meta_protocol::source::materialization::EmptyTaskSelection{
+                authorization_revision,catalog_revision,source_uuid,head_sha256,proof_sha256,metadata_sha256,
+                catalog,catalog_incarnation,schema,table,
+                output:meta_protocol::source::materialization::TaskSelection {
+                    table_uuid:input.split_off(..16)?.try_into().ok()?, reservation:digest(&mut input)?,
+                    output:digest(&mut input)?,authorization:digest(&mut input)?,
+                },
+            }));
+            (None,None)
         } else if self.is_materialization() {
-            input = input.strip_prefix(Self::MATERIALIZATION)?;
+            input=input.strip_prefix(if materialization_native{Self::MATERIALIZATION_NATIVE}else{Self::MATERIALIZATION})?;
             let source = iceberg_selection(&mut input, false)?;
             materialization = Some(meta_protocol::source::materialization::TaskSelection {
                 table_uuid: input.split_off(..16)?.try_into().ok()?,
@@ -257,6 +303,29 @@ impl SignedReadTaskApproval {
                 original_sha256: digest(&mut input)?,
             });
             (None, None)
+        } else if self.raw.starts_with(Self::PROJECTED) {
+            input=input.strip_prefix(Self::PROJECTED)?;
+            let reader=iceberg_selection(&mut input,false)?;
+            let spatial=match input.split_off_first()? {1=>false,2=>true,_=>return None};
+            let value=i64::from_be_bytes(input.split_off(..8)?.try_into().ok()?);
+            let sql=text(&mut input)?;
+            let index=match input.split_off_first()? {
+                0=>None,1=>Some((input.split_off(..16)?.try_into().ok()?,u32::from_be_bytes(input.split_off(..4)?.try_into().ok()?),
+                    number(&mut input)?,digest(&mut input)?)),_=>return None};
+            projected=Some(ReadTaskApproval::projected_selection(&reader,spatial,value,sql,index)?);
+            (Some(Box::new(reader)),None)
+        } else if self.raw.starts_with(Self::NATIVE_ANN) {
+            input=input.strip_prefix(Self::NATIVE_ANN)?;
+            let a=meta_protocol::source::generation::ann_task::Task{
+                index:input.split_off(..16)?.try_into().ok()?,
+                generation:u32::from_be_bytes(input.split_off(..4)?.try_into().ok()?),
+                plan:digest(&mut input)?,split:digest(&mut input)?,source:digest(&mut input)?,
+                outputs:digest(&mut input)?,manifest:digest(&mut input)?,query:digest(&mut input)?,hold:digest(&mut input)?,
+                rank:u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?),
+            };
+            if !a.valid(){return None}
+            native_ann=Some(a);
+            (None,None)
         } else if self.raw.starts_with(Self::INDEXED) {
             input=input.strip_prefix(Self::INDEXED)?;
             let selection=iceberg_selection(&mut input,false)?;
@@ -299,6 +368,8 @@ impl SignedReadTaskApproval {
             b"pangrova.embedding-task.v1\0".to_vec()
         } else if remote_shuffle.is_some() {
             b"pangrova.remote-shuffle-task.v1\0".to_vec()
+        } else if protected_lance.is_some() {
+            b"pangrova.protected-lance-read-task.v1\0".to_vec()
         } else if lance_ordinary.is_some() {
             b"pangrova.lance-ordinary-task.v1\0".to_vec()
         } else if iceberg_cdc {
@@ -321,6 +392,10 @@ impl SignedReadTaskApproval {
             b"pangrova.quality-read-task.v1\0".to_vec()
         } else if external_lance.is_some() {
             b"pangrova.external-lance-read-task.v1\0".to_vec()
+        } else if projected.is_some(){
+            b"pangrova.iceberg-projected-source-read-task.v1\0".to_vec()
+        } else if native_ann.is_some() {
+            b"pangrova.iceberg-native-ann-read-task.v1\0".to_vec()
         } else if indexed.is_some() {
             b"pangrova.iceberg-scalar-read-task.v1\0".to_vec()
         } else if iceberg.is_some() {
@@ -352,9 +427,12 @@ impl SignedReadTaskApproval {
         )
         .ok()?;
         Some(ReadTaskApproval {
+            native_ann,
+            projected,
             indexed,
             remote_shuffle,
             lance_ordinary,
+            protected_lance,
             realtime_event,
             iceberg_cdc,
             external_lance,
@@ -363,6 +441,8 @@ impl SignedReadTaskApproval {
             paimon,
             paimon_read,
             materialization,
+            materialization_empty,
+            materialization_native,
             materialization_reader,
             insert,
             quality,

@@ -279,10 +279,6 @@ pub(super) fn successor(
             // An explicit SQL REBUILD is not the successor issued for this original journal.
             return Ok(None);
         }
-        refresh_grant = b.grant != successor.grant;
-        if refresh_grant && b.claim.is_some() {
-            return Ok(None);
-        }
         if b.id != successor.id
             || b.target != successor.target
             || b.definition != successor.definition
@@ -291,6 +287,27 @@ pub(super) fn successor(
         {
             return Ok(None);
         }
+        // The durable publication is the completion acknowledgement. Renewing a
+        // finished build grant on every scan needlessly mutates a sole historical owner.
+        // Keep checking the actual work and lease above: their absence never means success.
+        let current = selected.table_cell::<SourceCell>(
+            indexing::publication::head_key(g,&successor.id.index).map_err(err)?)?;
+        let complete = match current {
+            Some((rev, SourceCell::IndexHead(h))) if h.id == successor.id => {
+                let Some((published,SourceCell::IndexHistory(history)))=selected.table_cell::<SourceCell>(
+                    indexing::publication::history_key(g,&successor.id).map_err(err)?)? else{return Ok(None)};
+                if rev!=published || rev!=h.revision || history.head().map_err(err)?!=h
+                    || history.intent.id!=b.id || history.intent.kind!=b.definition.kind
+                    || history.intent.snapshot!=b.definition.snapshot || history.intent.snapshot!=successor.definition.snapshot
+                    || history.intent.claim_revision<=v || history.revision<=history.intent.claim_revision {return Ok(None)}
+                true
+            }
+            Some((_,SourceCell::IndexHead(_)))|None=>false,
+            Some(_)=>return Err(err("wrong committed index head")),
+        };
+        refresh_grant = !complete && b.grant != successor.grant;
+        if refresh_grant && b.claim.is_some() { return Ok(None) }
+        if complete { successor=(*b).clone() }
     } else if existing.is_some() {
         return Ok(None);
     }

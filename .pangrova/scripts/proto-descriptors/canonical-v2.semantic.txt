@@ -2408,6 +2408,7 @@ file {
     field { name: "exact_read_receipts" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "exactReadReceipts" }
     field { name: "visible_rows" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "visibleRows" proto3_optional: true }
     field { name: "external_lance" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExternalLanceReadRegistration" json_name: "externalLance" }
+    field { name: "protected_lance_sql_pin" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "protectedLanceSqlPin" }
     oneof_decl { name: "_visible_rows" }
   }
   message_type {
@@ -3516,6 +3517,8 @@ file {
     field { name: "output_binding_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "outputBindingSha256" }
     field { name: "source_snapshot_id" number: 5 label: LABEL_OPTIONAL type: TYPE_INT64 json_name: "sourceSnapshotId" }
     field { name: "source_scope_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sourceScopeSha256" }
+    field { name: "empty_source_declaration_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "emptySourceDeclarationSha256" }
+    field { name: "native_input_roster_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "nativeInputRosterSha256" }
   }
   message_type {
     name: "QualifiedGeneratedValuesRead"
@@ -6321,6 +6324,7 @@ file {
     field { name: "member" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageInventory.Member" json_name: "member" }
     field { name: "inventory_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "inventorySha256" }
     field { name: "acknowledged_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "acknowledgedRevision" }
+    field { name: "original_meta_verifier" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "originalMetaVerifier" }
   }
   message_type {
     name: "LanceBlobStageMemberResult"

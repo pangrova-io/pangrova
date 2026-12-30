@@ -15,7 +15,7 @@ pub(super) fn authorized(
     mut expires_at: InstantValue,
     route: &MetaScopeRoute,
     provider: &rustls::crypto::CryptoProvider,
-) -> io::Result<Option<(InstantValue, Option<Box<IcebergWriteHead>>)>> {
+) -> io::Result<Option<(InstantValue, Option<Box<IcebergWriteHead>>,Option<Vec<u8>>)>> {
     let Some(mut request) = input.request(
         &approval.tenant,
         &approval.principal,
@@ -65,9 +65,18 @@ pub(super) fn authorized(
     }
     let expires = expires_at.min(actual.valid_through);
     if let Some(task) = &approval.materialization {
-        if !input.admits(&actual) {
-            return Ok(None);
-        }
+        let native_input=if approval.materialization_native {
+            use meta_protocol::managed::iceberg::IcebergInputProvenance;
+            let IcebergInputProvenance::NativeMembershipEvidence{namespace,..}=&actual.provenance else{return Ok(None);};
+            let Some(policy)=crate::source::apply::native_origin::current_installed(selected,route,now,provider)? else{return Ok(None);};
+            if policy.body.namespace(policy.original.clone()).map_err(err)?!=**namespace {return Ok(None);}
+            // The current Native root is only returned to the original Worker.
+            // Its actual provider archive and official SDK must prove that file.
+            Some(meta_protocol::source::materialization::native_input_evidence(input,&actual).map_err(err)?)
+        } else {
+            if !input.admits(&actual){return Ok(None);}
+            None
+        };
         let Some((until, head)) = crate::source::apply::refresh::task_authority(
             selected,
             parent,
@@ -81,7 +90,11 @@ pub(super) fn authorized(
         else {
             return Ok(None);
         };
-        return Ok(Some((expires.min(until), Some(head))));
+        return Ok(Some((expires.min(until), Some(head),native_input)));
+    }
+    if let Some(selection)=&approval.projected {
+        return Ok(super::projected::authorized(selected,&approval.principal,selection,input,&actual,now,expires)?
+                .map(|until|(until,None,None)));
     }
     if let Some(selection) = &approval.indexed {
         return Ok(super::scalar::authorized(
@@ -91,10 +104,10 @@ pub(super) fn authorized(
             input,
             &actual,
         )?
-        .then_some((expires, None)));
+        .then_some((expires,None,None)));
     }
     if !insert {
-        return Ok(input.admits(&actual).then_some((expires, None)));
+        return Ok(input.admits(&actual).then_some((expires,None,None)));
     }
     if !input.matches_write_target(&actual)
         || approval.iceberg_cdc && !input.matches_unfiltered_target(&actual)
@@ -107,7 +120,7 @@ pub(super) fn authorized(
         metadata_location: actual.table.metadata_location,
         format_version: actual.table.format_version,
     };
-    Ok(Some((expires, Some(Box::new(head)))))
+    Ok(Some((expires,Some(Box::new(head)),None)))
 }
 
 /// Reconstruct the signed partition directly from the frozen physical enrollment.

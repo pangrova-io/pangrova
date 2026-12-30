@@ -143,11 +143,16 @@ final class ImmutableRootRefCodec {
         if (bytes.length > MAX_OBJECT_REF_BYTES) throw invalid();
         byte[] owned = bytes.clone();
         try (var in = new DataInputStream(new ByteArrayInputStream(owned))) {
-            var target = new ObjectTarget(new ExactObjectRevision.Target(readProvider(in), readDigest(in),
-                    readText(in, MAX_OBJECT_TEXT), in.readLong()), readDigest(in));
+            var target = readBoundedTarget(in, maxObjectBytes);
             if (in.read() != -1 || !Arrays.equals(owned, encodeTarget(target, maxObjectBytes))) throw invalid();
             return target;
         }
+    }
+
+    static ObjectTarget readBoundedTarget(DataInputStream in,long maximum)throws IOException{
+        var value=new ObjectTarget(new ExactObjectRevision.Target(readProvider(in),readDigest(in),
+                readText(in,MAX_OBJECT_TEXT),in.readLong()),readDigest(in));
+        value.requireLimit(maximum);return value;
     }
 
     private static void writeDataset(DataOutputStream out, DatasetVersion dataset) throws IOException {

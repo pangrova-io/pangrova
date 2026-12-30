@@ -310,6 +310,7 @@ message ScanPartitionDetail {
   optional uint64 visible_rows = 7;
   // Mutually exclusive with accepted_snapshot. Never grants managed ownership.
   ExternalLanceReadRegistration external_lance = 8;
+  bytes protected_lance_sql_pin = 9; // Only the verified protected SQL task may consume this private pin.
 }
 
 message ExternalLanceReadRegistration {

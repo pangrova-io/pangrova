@@ -65,6 +65,12 @@ public interface ManagedIcebergDeclaration {
     ConnectorReadSelection bind(SchemaTableName table, UUID tableUuid, String tableRoot, long snapshotId,
             Map<Integer, String> fields, MetadataObject metadata);
 
+    /** An independently verified original CREATE has schema but no snapshot or files. */
+    default ConnectorReadSelection bindEmptyDeclaration(SchemaTableName table, UUID uuid, String tableRoot,
+            Map<Integer,String> fields, MetadataObject metadata) {
+        throw new UnsupportedOperationException("Original empty Iceberg declaration reader is unavailable");
+    }
+
     /** Immutable commit markers from a retained managed snapshot, independent of a catalog lookup. */
     record RetainedWrite(String executionId, String fingerprint, long baseSnapshot, long sequence) {
         public RetainedWrite {
@@ -105,6 +111,12 @@ public interface ManagedIcebergDeclaration {
     default Map<Integer, String> verifyNativeReadMember(UUID tableUuid, String tableRoot, long snapshotId,
             MetadataObject primary, NativeReadMembers original, MetadataReceipt proposed) throws IOException {
         throw new UnsupportedOperationException("Original native Iceberg member verification is not installed");
+    }
+
+    /** A complete private refresh must prove the entire live SDK data roster. */
+    default Map<Integer,String> verifyNativeReadRoster(UUID uuid,String tableRoot,long snapshotId,
+            MetadataObject primary,NativeReadMembers original,List<MetadataReceipt> proposed)throws IOException{
+        throw new UnsupportedOperationException("Original Native complete data roster verifier is not installed");
     }
 
     ConnectorSplit planSingleFile(SourceCatalogDeclaration catalog, SelectedTableRead selected,

@@ -1218,6 +1218,8 @@ message LanceBlobStageMemberRequest {
   LanceBlobStageInventory.Member member = 3;
   bytes inventory_sha256 = 4;
   ExactObjectRevisionRef acknowledged_revision = 5;
+  // Marker for the original independently nominated GENESIS member verifier; not an authorization itself.
+  WorkerExecutionIdentity original_meta_verifier = 6;
 }
 message LanceBlobStageMemberResult {
   enum State {

@@ -13,6 +13,7 @@ pub enum Action {
         after: InstantValue,
     },
     Cancel,
+    Fail { position:u16, fence:u64, epoch:u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +44,10 @@ impl Request {
         p.extend(self.reason);
         match self.action {
             Action::Cancel => p.push(3),
+            Action::Fail{position,fence,epoch} => {
+                if usize::from(position)>=MAX_PAGES || fence==0 || epoch==0 {return Err(CodecError::Bounds);}
+                p.push(4);p.extend(position.to_be_bytes());p.extend(fence.to_be_bytes());p.extend(epoch.to_be_bytes());
+            }
             Action::Defer(after) => {
                 p.push(1);
                 after.validate()?;
@@ -84,13 +89,17 @@ impl Request {
                     after: InstantValue::read(r)?,
                 },
                 3 => Action::Cancel,
+                4 => Action::Fail {position:r.u16()?,fence:r.u64()?,epoch:r.u64()?},
                 _ => return Err(CodecError::Kind),
             },
         })
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Failure { pub position:u16, pub fence:u64, pub reported:u16 }
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct State {
+    pub failure:Option<Failure>,
     pub at: InstantValue,
     pub after: Option<InstantValue>,
     pub returned: u64,
@@ -98,6 +107,8 @@ pub struct State {
 }
 impl State {
     pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
+        if self.failure.as_ref().is_some_and(|f| self.after.is_some() || usize::from(f.position)>=MAX_PAGES
+                || f.fence==0 || usize::from(f.reported)>=MAX_PAGES) {return Err(CodecError::Inconsistent);}
         if self.reason == [0; 32] {
             return Err(CodecError::Inconsistent);
         }
@@ -116,6 +127,7 @@ impl State {
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self> {
         Ok(Self {
+            failure:None,
             at: InstantValue::read(r)?,
             returned: r.u64()?,
             reason: digest(r)?,

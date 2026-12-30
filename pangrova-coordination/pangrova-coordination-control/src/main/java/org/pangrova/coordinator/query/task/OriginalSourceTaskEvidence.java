@@ -152,11 +152,17 @@ final class OriginalSourceTaskEvidence {
         }
         NativeWriteMetadataReceipts.require(task, report.canonicalStatus(), fragmentBytes);
         var fragment = OriginalArrowInputReceiptCodec.require(task, fragmentBytes);
-        return new Completed(issuance, selectedTerminal.reportSequence(), fragment, fragmentBytes);
+        return new Completed(task, selectedTerminal.reportSequence(), fragment, fragmentBytes);
     }
 
     static Election elect(WriteCommitEntry entry, QualifiedTableName target,
             List<Partition> selectedPlan, List<Completed> selectedCompleted) {
+        return elect(entry, target, selectedPlan, selectedCompleted, null);
+    }
+
+    static Election elect(WriteCommitEntry entry, QualifiedTableName target,
+            List<Partition> selectedPlan, List<Completed> selectedCompleted,
+            org.pangrova.connector.api.metadata.SourceTableState empty) {
         if (entry.state() != WriteCommitState.PENDING || entry.publication() != null
                 || !entry.writeMode().equals("INSERT") || entry.copyFile() != null || entry.cdcSource() != null
                 || entry.ownerId() == null || entry.executionFencingToken() <= 0
@@ -168,7 +174,7 @@ final class OriginalSourceTaskEvidence {
         }
         String authority = eagerInsertReceipt(entry.authorizationReceipt(), target);
         var original = logicalInput(entry.writeOutputBinding(), entry.queryId(), entry.tenantId(),
-                target, entry.baseSnapshotId());
+                target, entry.baseSnapshotId(), empty);
         String allocation = Sha256Digests.sha256Hex(original.getOriginalInputAllocation().toByteArray());
         var ordered = selectedCompleted.stream().sorted(Comparator.comparing(Completed::partition)).toList();
         var expected = selectedPlan.stream().sorted().toList();
@@ -188,7 +194,7 @@ final class OriginalSourceTaskEvidence {
         for (var winner : ordered) {
             var attempt = winner.fragment.getTaskAttempt();
             var owner = attempt.getExecutionOwner();
-            var actualRequest = winner.issuance.task;
+            var actualRequest = winner.originalRequest();
             var actualWrite = actualRequest.getExecutionOptions().getWrite();
             if (!actualRequest.getSecurity().getTenantId().equals(entry.tenantId())
                     || !actualRequest.getSecurity().getPrincipal().equals(entry.principal())
@@ -271,15 +277,31 @@ final class OriginalSourceTaskEvidence {
         }
     }
 
+    static Completed released(TaskRequest task, TaskStatusReport report, byte[] fragmentBytes) {
+        var attempt = task.getAttempt();
+        if (!attempt.hasWorkerExecutionIdentity() || !attempt.equals(report.reportedAttempt())
+                || !attempt.getTaskId().equals(report.taskId()) || !attempt.getQueryOrJobId().equals(report.queryId())
+                || attempt.getStageId() != report.stageId() || attempt.getPartitionId() != report.partitionId()
+                || report.workerId() == null || report.workerId().isBlank() || report.reportSequence() <= 0
+                || !"FINISHED".equals(report.state()) || !"WRITE".equals(report.taskType())
+                || report.canonicalStatus() == null || report.terminalEvidence() == null
+                || !Arrays.equals(report.canonicalTaskReport(), report.canonicalStatus().toByteArray())) {
+            throw new SecurityException("Missing exact original Worker release and sequence");
+        }
+        NativeWriteMetadataReceipts.require(task, report.canonicalStatus(), fragmentBytes);
+        return new Completed(task, report.reportSequence(), OriginalArrowInputReceiptCodec.require(task, fragmentBytes),
+                fragmentBytes);
+    }
+
     static final class Completed {
-        private final Issued issuance;
+        private final TaskRequest task;
         private final long reportSequence;
         private final LanceOriginalArrowInputFragment fragment;
         private final byte[] originalBytes;
 
-        private Completed(Issued issuance, long reportSequence, LanceOriginalArrowInputFragment fragment,
+        private Completed(TaskRequest task, long reportSequence, LanceOriginalArrowInputFragment fragment,
                 byte[] originalBytes) {
-            this.issuance = issuance;
+            this.task = task;
             this.reportSequence = reportSequence;
             this.fragment = fragment;
             this.originalBytes = originalBytes.clone();
@@ -290,7 +312,7 @@ final class OriginalSourceTaskEvidence {
         }
         String fragmentSha256() { return Sha256Digests.sha256Hex(originalBytes); }
         long reportSequence() { return reportSequence; }
-        TaskRequest originalRequest() { return issuance.task; }
+        TaskRequest originalRequest() { return task; }
     }
 
     record Election(String fingerprint, String authorizationReceiptSha256, String electedCohortSha256,

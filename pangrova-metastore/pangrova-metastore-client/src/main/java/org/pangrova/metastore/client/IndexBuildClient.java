@@ -137,6 +137,26 @@ public final class IndexBuildClient {
                 budget);
     }
 
+    public Result startReference(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, UUID attempt,
+            IndexSnapshotReference draft, Instant deadline, MetaCallDeadline budget) {
+        return mutate(enrollment,index,generation,attempt.toString(),15,encode(draft::append),deadline,budget);
+    }
+
+    /** Only the original provider's immutable version returned by the actual create-only write is acknowledged. */
+    public Result acknowledgeReference(CurrentCoordinatorEnrollment enrollment,UUID index,int generation,UUID attempt,
+            IndexSnapshotReference draft,long startedAt,org.pangrova.metastore.api.ImmutableRootRef.ObjectRef observed,
+            Instant deadline,MetaCallDeadline budget) {
+        if(startedAt<=0 || !draft.target().target().matchesUri(java.net.URI.create(draft.targetUri()))
+                || !observed.revision().matchesLocation(draft.targetUri(),draft.target().target().sizeBytes())
+                || !observed.contentSha256().equals(draft.target().contentSha256())
+                || !observed.revision().scopeSha256().equals(draft.target().target().scopeSha256()))
+            throw invalid("Provider acknowledgement differs from the original index reference START");
+        return mutate(enrollment,index,generation,attempt.toString(),16,encode(out->{
+            out.writeBoolean(draft.attach());out.write(SourceCatalogIntentCodec.digestBytes(draft.sha256()));
+            out.writeLong(startedAt);ImmutableRootRefCodec.writeObject(out,observed);
+        }),deadline,budget);
+    }
+
     public Result reservePin(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, UUID attempt,
             String logical, String physical, IndexAuthorityClient.Directory directory, Instant deadline,
             MetaCallDeadline budget) {
@@ -215,6 +235,19 @@ public final class IndexBuildClient {
             out.writeLong(nonce.getLeastSignificantBits());
             out.write(payload);
         });
+        return submitOriginal(action, body, deadline, budget);
+    }
+
+    /** Only the separate enrolled observer may return this action after independently decoding both immutable objects. */
+    public Result verifyReference(CurrentCoordinatorEnrollment enrollment,IndexReferenceObservation original,Instant deadline,MetaCallDeadline budget){
+        if(!enrollment.hasIdentity()||!enrollment.getCertificateSha256().equals(certificate)
+                ||enrollment.getEnrollmentRevision()!=original.observer().enrollment()
+                ||!certificate.equals(ByteString.copyFrom(SourceCatalogIntentCodec.digestBytes(original.observer().certificate()))))
+            throw invalid("Unqualified index reference observer");
+        return submitOriginal(17,original.witness(UUID.randomUUID()),deadline,budget).status();
+    }
+
+    private CommittedWork submitOriginal(int action, byte[] body, Instant deadline, MetaCallDeadline budget){
         var operation = ByteString.copyFrom(hash(ascii("PANGROVA-INDEX-BUILD-V1\0"), body));
         var command = SourcePublicationIntentCodec.command(
                 SourceIntentKind.SOURCE_INTENT_KIND_INDEX_BUILD_VALUE, operation, body, deadline);

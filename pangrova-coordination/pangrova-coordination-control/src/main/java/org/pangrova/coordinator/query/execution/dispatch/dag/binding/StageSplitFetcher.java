@@ -99,21 +99,33 @@ public final class StageSplitFetcher {
         var sourcePlan = fragment.prepareSplitSources();
         var sources = sourcePlan.descriptors();
         if (sources.stream().anyMatch(source -> source.relationAuthority().empty().isPresent())) {
-            if (sources.size() != 1 || materialization.isPresent() || writeMode != null || filter != null
+            if (sources.size() != 1 || materialization.isPresent()
+                    || writeMode != null && !"INSERT".equals(writeMode) || filter != null
                     || !overrides.isEmpty() || !session.sourceSnapshots().isEmpty()
                     || fileGranularity == null) {
                 throw new SecurityException("Selected empty reads require one original unversioned input");
             }
-            splitSource.requireSelectedEmpty(sources.get(0), session);
+            if ("INSERT".equals(writeMode)) {
+                var prepared=splitSource.prepareEmptyMaterialization(sources.get(0),session);
+                if (!prepared.verifiedEmpty() || !prepared.splits().isEmpty()) {
+                    throw new SecurityException("Changed original empty materialization scope");
+                }
+                sourcePlan.requireCurrent();
+                return new FetchedSplits(List.of(),sourcePlan,false,Optional.of(prepared));
+            }
+            splitSource.requireSelectedEmpty(sources.get(0),session);
             sourcePlan.requireCurrent();
             return new FetchedSplits(List.of(), sourcePlan, false);
         }
         if (sources.stream().anyMatch(source -> source.relationAuthority().selected().isPresent())) {
-            if (sources.size() != 1 || materialization.isPresent() || writeMode != null || filter != null
+            if (sources.size() != 1 || materialization.isPresent()
+                    || writeMode != null && !"INSERT".equals(writeMode) || filter != null
                     || !overrides.equals(session.sourceSnapshots()) || fileGranularity == null) {
                 throw new SecurityException("Selected table reads require one exact whole-file source");
             }
-            var prepared = splitSource.prepareSelected(sources.get(0), session, fragment.singleScanPredicates());
+            var prepared = "INSERT".equals(writeMode)
+                    ? splitSource.prepareSelectedMaterialization(sources.get(0),session)
+                    : splitSource.prepareSelected(sources.get(0), session, fragment.singleScanPredicates());
             // BYTE_RANGES denotes consumer capability. A selected Iceberg file remains one whole object
             // even when the exchange has several physical producers.
             if (fileGranularity == FileGranularity.BYTE_RANGES) {

@@ -47,6 +47,7 @@ pub(super) fn authorize(
         .initial_pages()
         .get(usize::from(lease.position))
         .is_none_or(|page| page.id != lease.id)
+        || !super::super::training::generated::export_dispatch(selected, &input, now, lease.until)?
         || !(if meta_protocol::source::indexing::native::is_index(&input){
               super::super::indexing::native::current(selected,&input,Some(lease.until))? && permits(selected,&input)?
            }else{authorized(selected,&input)?})
@@ -63,7 +64,7 @@ pub(super) fn authorize(
             return Ok(None);
         }
     }
-    let Some(grant) = grant::current(selected, &input)? else {
+    let Some(grant) = grant::current(selected, &input, now)? else {
         return Ok(None);
     };
     if grant.digest().map_err(err)? != lease.grant {

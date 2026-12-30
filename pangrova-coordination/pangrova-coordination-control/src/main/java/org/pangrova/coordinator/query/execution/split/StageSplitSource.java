@@ -17,14 +17,21 @@ import org.pangrova.planner.analysis.SplitSourceDescriptor;
 @FunctionalInterface
 public interface StageSplitSource {
     /** The final task plan must be recorded against the owner that prepared this exact split. */
-    record SelectedSplit(List<QuerySplit> splits, java.util.function.Consumer<byte[]> bindPlan) {
+    record SelectedSplit(List<QuerySplit> splits, java.util.function.Consumer<byte[]> bindPlan,
+            boolean verifiedEmpty) {
+        public SelectedSplit(List<QuerySplit> splits, java.util.function.Consumer<byte[]> bindPlan) {
+            this(splits,bindPlan,false);
+        }
+        public static SelectedSplit empty(java.util.function.Consumer<byte[]> bindPlan) {
+            return new SelectedSplit(List.of(),bindPlan,true);
+        }
         public SelectedSplit(QuerySplit single, java.util.function.Consumer<byte[]> bindPlan) {
             this(List.of(single), bindPlan);
         }
 
         public SelectedSplit {
             splits = List.copyOf(splits);
-            if (splits.isEmpty()) throw new IllegalArgumentException("A positive selection needs its physical input");
+            if (splits.isEmpty()!=verifiedEmpty) throw new IllegalArgumentException("A selected input needs exact physical or empty evidence");
             java.util.Objects.requireNonNull(bindPlan);
         }
     }
@@ -38,6 +45,17 @@ public interface StageSplitSource {
     default SelectedSplit prepareSelected(SplitSourceDescriptor source, QuerySession session,
             java.util.Optional<org.pangrova.planner.analysis.ScanPredicates> predicates) {
         return prepareSelected(source, session);
+    }
+
+    /** A selected native input may enter only the original private REFRESH writer. */
+    default SelectedSplit prepareSelectedMaterialization(SplitSourceDescriptor source, QuerySession session) {
+        throw new SecurityException("No original selected materialization INSERT authority");
+    }
+
+    /** A private empty source has no fabricated split. A host must prove the
+     * same frozen refresh and current original no-snapshot declaration. */
+    default SelectedSplit prepareEmptyMaterialization(SplitSourceDescriptor source, QuerySession session) {
+        throw new SecurityException("No original empty materialization INSERT authority");
     }
 
     /** Accepts a proven empty source under its original query owner, without inventing a split. */

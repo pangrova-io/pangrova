@@ -1,8 +1,9 @@
 //! Canonical Worker and issue fields shared by stage, input-frame and task
 //! records, and the durable bytes of one immutable transfer slot.
 use super::{
+    MAX_OBJECT_BYTES, MAX_PACK_BYTES, MAX_PREFIX, OriginalStageIssue, StageWorker,
     inventory::{MemberRole, OriginalStageMember, OriginalStageSlot, SlotState},
-    nonzero, OriginalStageIssue, StageWorker, MAX_OBJECT_BYTES, MAX_PACK_BYTES, MAX_PREFIX,
+    nonzero,
 };
 use crate::{
     command::{framed, read_frame, text},
@@ -164,6 +165,13 @@ impl OriginalStageSlot {
             return Err(CodecError::Bounds);
         }
         p.extend(self.fingerprint);
+        if let Some(v) = &self.verifier {
+            if matches!(self.state, SlotState::Reserved) {
+                return Err(CodecError::Inconsistent);
+            }
+            p.extend(u16::MAX.to_be_bytes());
+            v.append(p)?;
+        }
         p.extend(self.ordinal.to_be_bytes());
         member(&self.member, p)?;
         self.target.append(p, MAX_OBJECT_BYTES)?;
@@ -205,7 +213,10 @@ impl OriginalStageSlot {
 
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<OriginalStageSlot, CodecError> {
         let fingerprint = read_digest(r)?;
-        let ordinal = r.u16()?;
+        let (verifier, ordinal) = match r.u16()? {
+            u16::MAX => (Some(Box::new(StageWorker::read(r)?)), r.u16()?),
+            v => (None, v),
+        };
         let member = read_member(r)?;
         let target = ImmutableObjectTarget::read(r, MAX_OBJECT_BYTES)?;
         let state = match r.u8()? {
@@ -231,6 +242,7 @@ impl OriginalStageSlot {
             _ => return Err(CodecError::Kind),
         };
         let v = OriginalStageSlot {
+            verifier,
             fingerprint,
             ordinal,
             member,

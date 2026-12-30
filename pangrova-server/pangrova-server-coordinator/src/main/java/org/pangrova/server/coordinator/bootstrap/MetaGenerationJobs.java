@@ -172,10 +172,10 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         return client.work(tenant, job, deadline, workflow).map(work -> {
             var original = restore(work.original()).job();
             var reported = work.reported();
-            if (work.publication().isEmpty() && work.cancelled().isEmpty() && reported.isEmpty()) return original;
+            if (work.publication().isEmpty() && work.cancelled().isEmpty() && work.failed().isEmpty() && reported.isEmpty()) return original;
             var receipt = work.publication().map(ignored -> replayPublished(client, work, deadline, workflow));
             var proof = work.publication();
-            var state = proof.isPresent() ? GenerationJobState.PUBLISHED : work.cancelled().isPresent()
+            var state = proof.isPresent() ? GenerationJobState.PUBLISHED : work.failed().isPresent() ? GenerationJobState.FAILED : work.cancelled().isPresent()
                     ? GenerationJobState.CANCELLED : reported.orElseThrow().completed() == original.expectedPages()
                     ? GenerationJobState.READY_TO_PUBLISH : GenerationJobState.RUNNING;
             return new GenerationJob(original.tenantId(), original.jobId(), original.artifactId(), original.artifactType(),
@@ -183,11 +183,11 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
                     original.dependencySet(), original.emptyPartitionPolicy(), original.stagingUri(), original.formatId(),
                     original.formatMajor(), original.formatMinor(), original.schemaSha256(), original.writerBuildId(),
                     original.encryptionKeyRef(), original.idempotencyKey(), original.expectedPages(),
-                    receipt.map(v -> v.reports().size()).orElseGet(() -> reported.map(GenerationClient.ReportedProgress::completed).orElse(0)),
+                    receipt.map(v -> v.reports().size()).orElseGet(() -> reported.map(GenerationClient.ReportedProgress::completed).orElseGet(()->work.failed().map(GenerationClient.FailedPage::reported).orElse(0))),
                     state,
                     proof.map(GenerationClient.Publication::revision).orElse(0L), original.publicationExpectedUpdatedAt(),
                     original.createdAt(), proof.map(GenerationClient.Publication::publishedAt)
-                            .orElseGet(() -> work.cancelled().orElseGet(() -> reported.orElseThrow().lastCompletedAt())));
+                            .orElseGet(() -> work.cancelled().orElseGet(() -> work.failed().map(GenerationClient.FailedPage::at).orElseGet(()->reported.orElseThrow().lastCompletedAt()))));
         });
     }
 
@@ -296,6 +296,20 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         return change(tenant, job, Optional.empty(), Optional.empty(), GenerationClient.Change.CANCEL, reason, now);
     }
 
+    /** A verified failure before dispatch cannot invent an absent output or a Worker receipt. */
+    public boolean failPage(GenerationLease lease,String reason,Instant now) {
+        return change(lease.tenantId(),lease.jobId(),Optional.empty(),Optional.of(lease),
+                GenerationClient.Change.FAIL_UNISSUED,reason,now);
+    }
+
+    List<GenerationPageCompletion> failedReceipts(String tenant,String job) {
+        var deadline=MetaCallDeadline.absoluteAfter(BUDGET);
+        var wf=MetaCallDeadline.start(deadline,BUDGET);
+        var client=runtime.get().generationJobs();var work=client.work(tenant,job,deadline,wf).orElseThrow();
+        if(work.publication().isPresent()||work.cancelled().isPresent()) throw new IllegalStateException("Expected original failed Dataset export");
+        return MetaGenerationReceipts.cancelled(client,work,work.failed().orElseThrow().reported(),deadline,wf);
+    }
+
     @Override
     public boolean retryPage(GenerationLease lease, Instant available, String reason, Instant now) {
         return change(lease.tenantId(), lease.jobId(), Optional.empty(), Optional.of(lease),
@@ -309,7 +323,7 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         var active = runtime.get();
         var client = active.generationJobs();
         var work = client.work(tenant, job, deadline, workflow).orElseThrow();
-        if (work.publication().isPresent() || work.cancelled().isPresent()) return false;
+        if (work.publication().isPresent() || work.cancelled().isPresent() || work.failed().isPresent()) return false;
         if (observed.isPresent() && !observed.orElseThrow().equals(restore(work.original()).job())) return false;
         var execution = new GenerationJobKey(tenant, job).executionId();
         var anchor = active.currentReadOwner(execution, deadline, workflow);

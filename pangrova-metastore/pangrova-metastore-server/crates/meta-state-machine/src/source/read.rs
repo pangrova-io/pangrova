@@ -1,6 +1,6 @@
 use super::*;
 mod input;
-pub(in crate::source) use input::select as select_iceberg_input;
+pub(in crate::source) use input::{select as select_iceberg_input,select_empty_for_frozen_refresh};
 pub use input::{read_iceberg_input, IcebergInputContext};
 mod cdc;
 pub(super) use cdc::CdcWindow;

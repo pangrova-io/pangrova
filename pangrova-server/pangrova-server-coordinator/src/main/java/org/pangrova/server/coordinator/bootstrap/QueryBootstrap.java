@@ -721,7 +721,9 @@ final class QueryBootstrap {
                         .profileHistory(id, access), metricsProvider);
         this.publications = java.util.Objects.requireNonNull(publications, "publications");
         this.generation = publications.flatMap(PublicationServices::generation).orElse(null);
-        this.generationJobs = new MetaGenerationJobs(() -> metaRuntime);
+        this.generationJobs = new MetaGenerationJobs(() -> metaRuntime, metadataBootstrap == null ? null
+                : new MetaDatasetExportDispatch(metadataBootstrap.catalogRegistry(),
+                        () -> sourceObjects == null ? null : sourceObjects.orElse(null)));
         this.coordinationService = coordinationService;
         durableRecovery = new QueryDurableRecovery(config.shuffleMode(),
                 publications.flatMap(PublicationServices::shuffle), coordinationService);
@@ -784,11 +786,14 @@ final class QueryBootstrap {
         var compilerFactory = new SqlCompilerFactory(metadataBootstrap);
         source.paimon().ifPresent(reader -> reader.bindQueryStates(
                 id -> queryManager == null ? null : queryManager.getStateMachine(id)));
+        source.protectedLance().ifPresent(reader -> reader.bindQueryStates(
+                id -> queryManager == null ? null : queryManager.getStateMachine(id)));
         materializationReaderOwners = new MetaMaterializationReaderOwners(source, metaCatalogProjection,
                 secretResolver, id -> queryManager == null ? null : queryManager.getStateMachine(id), this::originalPublisher);
         taskTracker.addQueryRetirementListener(materializationReaderOwners::retire);
         SqlCompiler compiler = compilerFactory.buildSqlCompiler(source, metaCatalogProjection,
-                new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver), materializationReaderOwners::planning);
+                new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver,
+                        Optional.of(materializationReaderOwners::emptyPlanning)), materializationReaderOwners::planning);
         taskScheduler = QueryPlacementFactory.createShared(config.query().placementProvider());
         embeddingModelRegistry = config.embeddingEnabled() ? new MetaEmbeddingRegistry(metaRuntime) : null;
         auditEmitter = runtimeFactory.createAuditEmitter(new MetaSecurityAudit(metaRuntime));

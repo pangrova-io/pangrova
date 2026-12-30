@@ -6,6 +6,7 @@ pub(crate) mod admission;
 mod apply;
 pub(crate) use apply::materialization_reader::{plan_reader_retirement, ReaderRetirement};
 pub(crate) use apply::materialization_schedule_retirement::{plan_schedule_retirement, ScheduleRetirement};
+pub(crate) use apply::retained::{plan_retained_retirement, RetainedRetirement};
 mod generation;
 pub use generation::read_generation;
 pub(crate) use generation::authorize_generation_execution;

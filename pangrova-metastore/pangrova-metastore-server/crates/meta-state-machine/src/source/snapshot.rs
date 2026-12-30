@@ -11,6 +11,7 @@ mod lineage;
 mod materialization;
 mod iceberg_seed;
 mod paimon;
+mod lance_blob_reader;
 mod quality;
 mod security_audit;
 mod semantic;
@@ -221,6 +222,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
     }
     fn training_sources(&mut self, row: &meta_protocol::source::training::Row) -> io::Result<()> {
         use meta_protocol::source::{paimon::publication, training::Cell};
+        if row.control.export_release_claimed {self.check_dataset_release(row)?;}
 
         for original in row.holds.iter().filter_map(|hold| hold.paimon.as_ref()) {
             let key = publication::version_key(self.generation, &original.table, original.snapshot)
@@ -480,6 +482,7 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             return Err(err("managed native authority requires qualified original SDK and external recovery proof"));
         }
         match &record.value {
+            SourceRelativeValue::Source(SourceCell::LanceBlobReader(cell))=>{self.check_lance_blob_reader(record.revision,cell)?}
             SourceRelativeValue::Source(SourceCell::PaimonReader(cell)) => {
                 self.check_paimon_reader(record.revision, cell)?
             }
@@ -643,6 +646,33 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                                 ));
                             }
                         }
+                    }
+                }
+                AclCell::LanceProtectedRead(p) => {
+                    use meta_protocol::source::lance::{declaration_key,Slot};
+                    use meta_protocol::root::genesis::{RootGenesisCommitment,ROOT_GENESIS_KEY};
+                    let marker=RootGenesisCommitment::decode(&crate::preimage::need(self.view,Family::HardState,ROOT_GENESIS_KEY)?).map_err(err)?;
+                    p.verify(self.provider,marker.operator_signer_sha256).map_err(err)?;
+                    let AclCell::AuthorizationRevision(current)=self.acl(AclIdentity::AuthorizationRevision)? else{return Err(err("missing protected Lance ACL revision"));};
+                    let key=declaration_key(self.generation,p.source.table_uuid().map_err(err)?).map_err(err)?;
+                    let SourceCell::LanceDeclaration(d)=self.source(key)? else{return Err(err("missing original protected Lance declaration"));};
+                    let Slot::Document(d)=*d else{return Err(err("wrong protected Lance declaration kind"));};
+                    if current<=p.expected_authorization_revision || d.source!=p.source || d.schema_sha256!=p.schema_sha256
+                        || d.declaration_sha256!=p.declaration_sha256 {return Err(err("protected Lance ACL differs from its immutable declaration"));}
+                    let uuid=p.source.table_uuid().map_err(err)?;
+                    if p.original_is_blob {
+                        let SourceCell::BlobRetentionOrigin(o)=self.source(meta_protocol::source::lance::retention::Origin::key_for(
+                            self.generation,uuid,p.original_version).map_err(err)?)? else{return Err(err("missing protected accepted Blob origin"));};
+                        let SourceCell::Reservation(r)=self.source(source::original_reservation_key(self.generation,&o.fingerprint).map_err(err)?)? else{return Err(err("missing protected Blob acceptance"));};
+                        if o.table!=uuid || o.version!=p.original_version || o.fingerprint!=p.original_fingerprint || r.source!=p.source
+                            || !o.matches(&r).map_err(err)? || r.candidate.manifest.content_sha256!=p.original_manifest {return Err(err("protected Blob original changed"));}
+                    }else{
+                        use meta_protocol::source::ordinary;
+                        let SourceCell::LanceVersion(v)=self.source(ordinary::version_key(self.generation,uuid,p.original_version).map_err(err)?)? else{return Err(err("missing protected ordinary version"));};
+                        let SourceCell::LancePublication(row)=self.source(ordinary::publication_key(self.generation,&v.execution).map_err(err)?)? else{return Err(err("missing protected ordinary publication"));};
+                        let native=row.root().map_err(err)?;
+                        if row.source!=p.source || ordinary::Version::accepted(&row).map_err(err)?!=v || v.version!=p.original_version
+                            || native.fingerprint!=p.original_fingerprint || native.manifest.content_sha256!=p.original_manifest {return Err(err("protected ordinary original changed"));}
                     }
                 }
                 AclCell::PrivatePaimonCatalog(slot) => {
@@ -2213,6 +2243,22 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                         || build.definition.snapshot.head_revision >= work.committed_head || !build.matches(&directory) {
                         return Err(err("foreign declaration in committed work"));
                     }
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::IndexReference(row)) => {
+                use meta_protocol::source::indexing::pin;
+                let SourceCell::IndexBuild(build)=self.source(row.id.key(self.generation).map_err(err)?)?
+                    else{return Err(err("missing original index reference build"))};
+                let SourceCell::IndexPin(pin)=self.source(pin::key(self.generation,&row.id,&row.owner).map_err(err)?)?
+                    else{return Err(err("missing original index reference pin"))};
+                let draft=&row.draft;
+                if build.id!=row.id || build.target.table_uuid!=draft.table_uuid
+                    || build.definition.snapshot.snapshot_id!=draft.snapshot || build.definition.snapshot.head_revision!=draft.head_revision
+                    || pin.id!=row.id || pin.owner!=row.owner || pin.phase==pin::Phase::Reserved || pin.coverage.is_none()
+                    || pin.source.authorization_revision!=draft.authorization_revision || pin.source.catalog_revision!=draft.catalog_revision
+                    || row.started_at>record.revision || row.acknowledged.as_ref().is_some_and(|(cut,_)|*cut>record.revision)
+                    || row.verification.as_ref().is_some_and(|(cut,w)|*cut>record.revision || !w.matches(&row).unwrap_or(false)) || row.published.is_some() {
+                    return Err(err("index reference candidate differs from original custody"));
                 }
             }
             SourceRelativeValue::Source(SourceCell::IndexPin(row)) => {

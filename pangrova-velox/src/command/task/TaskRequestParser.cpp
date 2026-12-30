@@ -1207,9 +1207,11 @@ bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string
     return bytes.size() == 32 && bytes.find_first_not_of('\0') != std::string::npos;
   };
   const bool empty = !marker.empty_source_declaration_sha256().empty();
-  if (empty ? (request.splits_size() != 0 || marker.source_snapshot_id() != 0 ||
+  const bool nativeRoster = !marker.native_input_roster_sha256().empty();
+  if (empty ? (nativeRoster || request.splits_size() != 0 || marker.source_snapshot_id() != 0 ||
                    !marker.source_scope_sha256().empty() || !validDigest(marker.empty_source_declaration_sha256()))
-            : request.splits_size() != 1) {
+            : (nativeRoster ? (request.splits_size() < 1 || request.splits_size() > 512 ||
+                   !validDigest(marker.native_input_roster_sha256())) : request.splits_size() != 1)) {
     throw std::invalid_argument("No-snapshot materialization evidence cannot confer a scan");
   }
   std::vector<const google::protobuf::FieldDescriptor*> fields;
@@ -1224,11 +1226,32 @@ bool qualifiedMaterializationRead(const proto::TaskRequest& request, std::string
       local.catalog().SerializeAsString() != output.catalog().SerializeAsString()) {
     throw std::invalid_argument("Materialization differs from its original local catalog");
   }
-  if (!empty) {
-    const auto& split = request.splits(0);
+  if (nativeRoster) {
+    std::string roster("PANGROVA-MATERIALIZATION-NATIVE-ROSTER-V17");
+    roster.push_back('\0');
+    auto append32=[&roster](uint32_t value){
+      for(int shift=24;shift>=0;shift-=8) roster.push_back(static_cast<char>((value>>shift)&0xff));
+    };
+    append32(static_cast<uint32_t>(request.splits_size()));
+    std::unordered_set<std::string> members;
+    for(const auto& split:request.splits()){
+      const auto bytes=split.SerializeAsString();
+      append32(static_cast<uint32_t>(bytes.size()));
+      roster.append(bytes);
+      if(!members.emplace(split.opaque_location()).second) {
+        throw std::invalid_argument("Native materialization contains a repeated original member");
+      }
+    }
+    if(!constantTimeEqual(marker.native_input_roster_sha256(),sha256(roster.data(),roster.size()))) {
+      throw std::invalid_argument("Native materialization lost its complete original task roster");
+    }
+  }
+  for (const auto& split: request.splits()) {
+    const auto& first=request.splits(0);
     const auto& file = split.file_detail();
     const auto& revision = split.exact_source_revision();
     if (local.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
+      split.source_id()!=first.source_id() || split.iceberg_exact_table_root()!=first.iceberg_exact_table_root() ||
       !split.has_iceberg_exact_table_root() || split.has_external_iceberg_read() ||
       revision.provider() != proto::ExactObjectRevisionRef::PROVIDER_S3 ||
       file.file_format() != proto::FILE_FORMAT_PARQUET || !file.index_eval_hints().empty() ||

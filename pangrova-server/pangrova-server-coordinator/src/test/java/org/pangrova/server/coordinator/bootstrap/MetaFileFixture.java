@@ -127,6 +127,10 @@ public final class MetaFileFixture implements AutoCloseable {
         return new MetaFileFixture(directory, "dataset-export", source);
     }
 
+    static MetaFileFixture datasetExport(Path directory, Path source, Path tags) throws IOException, InterruptedException {
+        return new MetaFileFixture(directory, "dataset-export", source, tags);
+    }
+
     public static MetaFileFixture datasetStage(Path work, String scope) throws IOException, InterruptedException {
         return new MetaFileFixture(work, "dataset-stage:" + scope);
     }
@@ -140,11 +144,16 @@ public final class MetaFileFixture implements AutoCloseable {
     }
 
     private MetaFileFixture(Path directory, String scenario, Path source) throws IOException, InterruptedException {
+        this(directory, scenario, source, null);
+    }
+
+    private MetaFileFixture(Path directory, String scenario, Path source, Path tags) throws IOException, InterruptedException {
         tenant = "file-sql".equals(scenario) ? "e2e-tenant" :
                 "stage".equals(scenario) || scenario.startsWith("exact-stage:") ? "tenant" : "tenant-a";
         Path work = Files.createTempDirectory(directory, "file-meta-").toRealPath();
         var log = work.resolve("authority.log");
         if (source != null) Files.copy(source, work.resolve("dataset.source"));
+        if (tags != null) Files.copy(tags, work.resolve("dataset.tags"));
         child = MetaFixtureProcess.start(work, MAIN, scenario);
         replies = new DataInputStream(child.getInputStream());
         commands = new DataOutputStream(child.getOutputStream());
@@ -571,11 +580,13 @@ public final class MetaFileFixture implements AutoCloseable {
         }
     }
 
+    private volatile String signedLakeFingerprint;
+    String lakeFingerprint() { return java.util.Objects.requireNonNull(signedLakeFingerprint, "Signed lake not installed"); }
     void installManagedLake() {
         runtime.configureCatalogBaselineInstaller(new OriginalCatalog());
     }
 
-    private static final class OriginalCatalog implements CoordinatorCatalogSynchronizer.Installer {
+    private final class OriginalCatalog implements CoordinatorCatalogSynchronizer.Installer {
         @Override public CatalogPublication install(VerifiedCoordinatorCatalogBaseline baseline,
                 CatalogConfigProviderPolicy policy, int maximumCatalogs) {
             assertThat(baseline.records()).hasSize(1);
@@ -585,6 +596,7 @@ public final class MetaFileFixture implements AutoCloseable {
             assertThat(current.state()).isEqualTo(CatalogCellVerifier.CatalogState.ACTIVE);
             assertThat(current.tenants()).containsExactly("tenant-a");
             assertThat(current.nativeFormatOwner().orElseThrow().internalMetaManaged()).isTrue();
+            signedLakeFingerprint=current.configurationFingerprintSha256();
             return CatalogPublication.UNCHANGED;
         }
 

@@ -21,6 +21,7 @@ fn selection(
     let kind = match q.kind() {
         Kind::Refresh => HistoryKind::Refresh,
         Kind::Gc => HistoryKind::Gc,
+        Kind::Dependencies=>HistoryKind::Dependencies,
         _ => return Err(invalid("unsupported materialization history kind")),
     };
     let object = if q.catalog.is_empty() && q.schema.is_empty() && q.name.is_empty() {
@@ -44,23 +45,21 @@ fn selection(
     Ok(query)
 }
 fn attempt(row: history::RefreshHistory) -> Result<wire::MaterializationRefreshEvent, ReadFailure> {
-    let state = match (row.kind, row.trigger, row.state) {
-        (history::RefreshKind::Full, history::Trigger::Manual, history::AttemptState::Building) => {
-            "BUILDING"
-        }
-        (
-            history::RefreshKind::Full,
-            history::Trigger::Manual,
-            history::AttemptState::Published,
-        ) => "PUBLISHED",
-        _ => return Err(ReadFailure::Unavailable),
+    if row.kind != history::RefreshKind::Full {return Err(ReadFailure::Unavailable);}
+    let trigger=match row.trigger {
+        history::Trigger::Manual=>"MANUAL",history::Trigger::Scheduled=>"SCHEDULED",
+        history::Trigger::Creation=>"CREATION",_=>return Err(ReadFailure::Unavailable),
+    };
+    let state=match row.state {
+        history::AttemptState::Building=>"BUILDING",history::AttemptState::Published=>"PUBLISHED",
+        _=>return Err(ReadFailure::Unavailable),
     };
     Ok(wire::MaterializationRefreshEvent {
         incarnation: row.object.incarnation.to_vec(),
         attempt_id: row.attempt_id.to_vec(),
         definition_revision: row.definition_revision,
         refresh_kind: "FULL".into(),
-        trigger: "MANUAL".into(),
+        trigger: trigger.into(),
         state: state.into(),
         error_code: row.error_code,
         requesting: row.requesting,
@@ -68,6 +67,21 @@ fn attempt(row: history::RefreshHistory) -> Result<wire::MaterializationRefreshE
         created_at: Some(wire_time(row.time.created)),
         updated_at: Some(wire_time(row.time.updated)),
     })
+}
+
+fn schedule_status(s:meta_protocol::source::materialization::ScheduleRecord)->wire::MaterializationScheduleStatus{
+    use meta_protocol::source::materialization::SchedulePhase;
+    let phase=match s.phase {
+        SchedulePhase::Disabled=>"DISABLED",SchedulePhase::AwaitingPublication=>"AWAITING_PUBLICATION",
+        SchedulePhase::Active=>"ACTIVE",SchedulePhase::Suspended=>"SUSPENDED",
+        SchedulePhase::PolicySuspended=>"POLICY_SUSPENDED",SchedulePhase::Retired=>"RETIRED",
+    };
+    wire::MaterializationScheduleStatus {
+        object_epoch:s.object_epoch,schedule_version:s.version,target_lag_ms:s.target_lag_ms,phase:phase.into(),
+        consecutive_failures:s.consecutive_failures,last_success:s.last_success.map(wire_time),
+        next_due:s.next_due.map(wire_time),lease_execution_id:s.lease.map(|v|v.execution_id),
+        last_terminal_execution_id:s.last_terminal.map(|v|v.execution_id),
+    }
 }
 
 fn gc_event(row: history::GcHistory) -> Result<wire::MaterializationGcEvent, ReadFailure> {
@@ -108,7 +122,7 @@ fn project(head: MaterializationHead) -> Result<wire::MaterializationHead, ReadF
                 catalog_incarnation: source.catalog_incarnation,
                 schema: source.schema,
                 table: source.table,
-                table_uuid: source.table_uuid.to_vec(),
+                table_uuid: source.table_uuid.to_vec(),logical_incarnation:None,
             })
             .collect(),
     })
@@ -148,16 +162,15 @@ fn declaration(
         active,
         canonical_definition_ref: reference,
         dynamic_table: Some(identity.dynamic_table),
-        sources: identity
-            .sources
-            .into_iter()
-            .map(|source| wire::MaterializationSourceTable {
-                catalog: source.catalog,
-                catalog_incarnation: source.catalog_incarnation,
-                schema: source.schema,
-                table: source.table,
-                table_uuid: source.table_uuid.to_vec(),
-            })
+        sources: identity.sources.into_iter().map(|source|{
+            use meta_protocol::source::materialization::MaterializationSource;
+            match source {
+                MaterializationSource::Iceberg(source)=>wire::MaterializationSourceTable {catalog:source.catalog,catalog_incarnation:source.catalog_incarnation,
+                    schema:source.schema,table:source.table,table_uuid:source.table_uuid.to_vec(),logical_incarnation:None},
+                MaterializationSource::Logical(source)=>wire::MaterializationSourceTable {catalog:source.name.catalog,catalog_incarnation:source.catalog_incarnation,
+                    schema:source.name.schema,table:source.name.table,table_uuid:Vec::new(),logical_incarnation:Some(source.incarnation.to_vec())},
+            }
+        })
             .collect(),
     })
 }
@@ -175,7 +188,7 @@ pub(super) async fn read(
     if let Some(selector) = request.schedule_selector {
         if !request.tenant.is_empty() || !request.principal.is_empty()
             || request.expected_authorization_revision != 0 || request.minimum_publication_revision != 0
-            || request.history.is_some() || !request.reader_intent.is_empty()
+            || request.history.is_some() || request.physical_selector.is_some() || request.retained_selector.is_some() || !request.reader_intent.is_empty()
             || target.scope_id != meta_protocol::root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE
         {
             return Err(invalid("private materialization schedule selector"));
@@ -188,7 +201,24 @@ pub(super) async fn read(
         Some(meta_protocol::source::materialization::ReaderIntent::decode(&request.reader_intent)
             .map_err(|_| invalid("exact materialization reader intent"))?)
     };
+    let physical_selector=request.physical_selector.clone();
+    let physical=physical_selector.as_ref().map(|value| {
+        Ok::<_,Status>(meta_protocol::source::materialization::PhysicalQuery {
+            name:meta_protocol::source::acl::TableIdentity{tenant:request.tenant.clone(),catalog:value.catalog.clone(),
+                schema:value.schema.clone(),table:value.name.clone()},
+            generation:value.expected_generation_id.as_slice().try_into().map_err(|_|invalid("exact materialization generation"))?,
+        })
+    }).transpose()?;
+    let retained_selector=request.retained_selector.clone();
+    let retained=retained_selector.as_ref().map(|value| {
+        Ok::<_,Status>(meta_protocol::source::materialization::PhysicalQuery {
+            name:meta_protocol::source::acl::TableIdentity{tenant:request.tenant.clone(),catalog:value.catalog.clone(),
+                schema:value.schema.clone(),table:value.name.clone()},
+            generation:value.expected_generation_id.as_slice().try_into().map_err(|_|invalid("exact retained materialization generation"))?,
+        })
+    }).transpose()?;
     let query = PublicationQuery {
+        physical,retained,
         reader,
         history: request
             .history
@@ -215,6 +245,53 @@ pub(super) async fn read(
                 service.clock.clone(),
             )
             .await?;
+        if let Some(value)=read.value.retained {
+            let sources=value.sources.into_iter().map(|source| {
+                let retained_use_sha256=source.original_digest().map_err(|_|ReadFailure::Unavailable)?.to_vec();
+                let original_metadata_ref=source.metadata_reference().map_err(|_|ReadFailure::Unavailable)?;
+                let original_proof_sha256=source.proof_digest().to_vec();
+                let (terminal_event_id,terminal_revision,released_at)=match source.released {
+                    Some(terminal)=>(Some(terminal.terminal_event.to_vec()),Some(terminal.terminal_revision),Some(wire_time(terminal.settled_at))),
+                    None=>(None,None,None),
+                };
+                Ok::<_,ReadFailure>(wire::MaterializationRetainedSource {
+                    role:source.role as u32,source_catalog:source.source.catalog,source_schema:source.source.schema,
+                    source_table:source.source.table,source_table_uuid:source.source.table_uuid.to_vec(),head_revision:source.head_revision,
+                    snapshot_id:source.snapshot,source_head_sha256:source.head_sha256.to_vec(),retained_use_sha256,
+                    held_revision:source.held_at.index,terminal_event_id,terminal_revision,released_at,original_metadata_ref,
+                    source_root:source.root,original_metadata_uri:source.metadata_uri,original_proof_sha256,
+                })
+            }).collect::<Result<Vec<_>,_>>()?;
+            let response=wire::ReadMaterializationPublicationsResponse{result:Some(Reply::Retained(wire::MaterializationRetainedObservation {
+                route:Some(wire_route(read.route)),applied:Some(wire_log(read.applied)),observed_at:Some(wire_time(read.observed)),
+                observation_expires_at:Some(wire_time(read.expires_at)),selection:retained_selector,tenant:query.tenant,principal:query.principal,
+                authorization_revision:query.authorization_revision,publication_revision:read.value.revision,generation_id:value.generation.to_vec(),
+                materialization_incarnation:value.incarnation.to_vec(),original_attempt_id:value.attempt.attempt_id.to_vec(),sources,
+                attempt:Some(attempt(value.attempt)?),base_generation_id:None,
+            }))};
+            if prost::Message::encoded_len(&response)>SEMANTIC_RESPONSE_BYTES{return Err(ReadFailure::Unavailable);}
+            read.publication.check(service.clock.as_ref())?;
+            return Ok(response);
+        }
+        if let Some(value)=read.value.physical {
+            let response=wire::ReadMaterializationPublicationsResponse{
+                result:Some(Reply::Physical(wire::MaterializationPhysicalObservation{
+                    route:Some(wire_route(read.route)),applied:Some(wire_log(read.applied)),
+                    observed_at:Some(wire_time(read.observed)),observation_expires_at:Some(wire_time(read.expires_at)),
+                    selection:physical_selector,tenant:query.tenant,principal:query.principal,
+                    authorization_revision:query.authorization_revision,publication_revision:read.value.revision,
+                    canonical_generation:value.generation.wire_bytes().map_err(|_|ReadFailure::Unavailable)?,
+                    canonical_membership:value.canonical_membership,physical_root:value.physical_root,metadata_uri:value.metadata_uri,
+                    attempt:Some(attempt(value.attempt)?),
+                    base_generation_id:None,
+                    membership_sha256:value.membership_sha256.to_vec(),
+                    schedule:Some(schedule_status(*value.schedule)),
+                })),
+            };
+            if prost::Message::encoded_len(&response)>SEMANTIC_RESPONSE_BYTES{return Err(ReadFailure::Unavailable);}
+            read.publication.check(service.clock.as_ref())?;
+            return Ok(response);
+        }
         if let Some((revision, row)) = &read.value.reader {
             let response = wire::ReadMaterializationPublicationsResponse {
                 result: Some(Reply::Reader(wire::MaterializationReaderObservation {
@@ -246,6 +323,14 @@ pub(super) async fn read(
                 history: if let Some(selection) = request.history {
                     Some(wire::MaterializationHistoryPage {
                         selection: Some(selection),
+                        dependencies:read.value.dependencies.into_iter().map(|edge|wire::MaterializationDependencyEvent {
+                            downstream_incarnation:edge.downstream.incarnation.to_vec(),downstream_definition_revision:edge.downstream_definition_revision,
+                            downstream_catalog:edge.downstream.name.catalog,downstream_schema:edge.downstream.name.schema,downstream_name:edge.downstream.name.table,
+                            upstream_incarnation:edge.upstream.incarnation.to_vec(),upstream_catalog:edge.upstream.name.catalog,
+                            upstream_schema:edge.upstream.name.schema,upstream_name:edge.upstream.name.table,
+                            kind:match edge.kind{history::DependencyKind::Direct=>"DIRECT",history::DependencyKind::Indirect=>"INDIRECT"}.into(),
+                            downstream_catalog_incarnation:edge.downstream.catalog_incarnation,upstream_catalog_incarnation:edge.upstream.catalog_incarnation,
+                        }).collect(),
                         gc_entries: read
                             .value
                             .gc

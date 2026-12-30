@@ -197,7 +197,8 @@ record MetaMaterializationNativeRead(MetaCatalogDeploymentProjection projection,
                             split.estimatedScanBytes(), split.estimatedScanRows());
                 }).toList();
                 reselect();
-                if (splits.isEmpty()) throw denied();
+                // An empty list here is a positively verified original SDK
+                // snapshot closure, never a failed membership read.
                 return List.copyOf(splits);
             } catch (IOException failure) {
                 throw new IllegalStateException("Cannot verify original materialization snapshot members", failure);

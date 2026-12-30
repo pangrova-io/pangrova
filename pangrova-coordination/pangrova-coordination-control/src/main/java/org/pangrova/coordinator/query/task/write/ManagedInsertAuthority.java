@@ -99,11 +99,16 @@ public interface ManagedInsertAuthority {
         org.pangrova.connector.api.metadata.SourceTableState source();
     }
 
-    /** The actual empty-source approval, never an ordinary file or an inherited snapshot. */
-    interface BlobGenesisApproval extends LanceApproval {
+    /** Original eager Native winner, not the receipt of a different writer or a file slot. */
+    interface BlobExtentApproval extends LanceApproval {
         /** Real terminal from the original worker, after its source authority acknowledgement. */
         void requireReleased(org.pangrova.protocol.v2.TaskRequest task,
                 org.pangrova.protocol.rest.task.TaskStatusReport report, byte[] fragment);
+    }
+
+    interface BlobGenesisApproval extends BlobExtentApproval {}
+    interface BlobAppendApproval extends BlobExtentApproval {
+        org.pangrova.connector.api.metadata.AcceptedSourceSnapshot originalParent();
     }
 
     /** Only a revalidated original Stage import may authorize a sessionless FILE append. */

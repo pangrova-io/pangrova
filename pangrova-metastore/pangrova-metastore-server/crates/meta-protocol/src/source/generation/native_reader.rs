@@ -26,6 +26,15 @@ pub struct Request {
     pub sql: String,
 }
 impl Request {
+    pub fn task_shape(&self) -> Result<Hash> {
+        let (metric, k, vector) = exact_topk(&self.sql, &self.table, &self.column)?;
+        let mut out = b"PANGROVA-ANN-ORIGINAL-QUERY-V1\0".to_vec();
+        out.push(metric);
+        out.extend(k.to_be_bytes());
+        out.extend(((vector.len() / 4) as u16).to_be_bytes());
+        out.extend(vector);
+        Ok(sha256(&out))
+    }
     pub fn fingerprint(&self) -> Hash {
         let mut v = (self.sql.len() as u32).to_be_bytes().to_vec();
         v.extend(self.sql.as_bytes());
@@ -221,6 +230,9 @@ fn ident(s: &str) -> bool {
             .all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit()))
 }
 fn parse_topk(sql: &str, t: &ManagedTableTarget, column: &str) -> Result<(u8, u16)> {
+    exact_topk(sql, t, column).map(|(m, k, _)| (m, k))
+}
+fn exact_topk(sql: &str, t: &ManagedTableTarget, column: &str) -> Result<(u8, u16, Vec<u8>)> {
     if sql.len() > MAX_SQL
         || !sql.is_ascii()
         || ![&*t.catalog, &*t.schema, &*t.table, column]
@@ -281,6 +293,7 @@ fn parse_topk(sql: &str, t: &ManagedTableTarget, column: &str) -> Result<(u8, u1
     expect(&tokens, &mut i, ",")?;
     expect(&tokens, &mut i, "ARRAY")?;
     expect(&tokens, &mut i, "[")?;
+    let mut vector = Vec::new();
     let mut dims = 0;
     loop {
         let s = take(&tokens, &mut i)?;
@@ -292,6 +305,11 @@ fn parse_topk(sql: &str, t: &ManagedTableTarget, column: &str) -> Result<(u8, u1
         {
             return Err(CodecError::Bounds);
         }
+        vector.extend(
+            s.parse::<f32>()
+                .map_err(|_| CodecError::Bounds)?
+                .to_le_bytes(),
+        );
         dims += 1;
         if dims > 2048 {
             return Err(CodecError::Bounds);
@@ -328,7 +346,7 @@ fn parse_topk(sql: &str, t: &ManagedTableTarget, column: &str) -> Result<(u8, u1
     if k == 0 || k > 4096 || s != k.to_string() || i != tokens.len() {
         return Err(CodecError::Bounds);
     }
-    Ok((metric, k))
+    Ok((metric, k, vector))
 }
 #[cfg(test)]
 mod tests {
@@ -345,6 +363,18 @@ mod tests {
         };
         let sql = "SELECT id, L2_DISTANCE(embedding, ARRAY[0.1, -2.0E-3]) AS dist FROM store.default.vectors ORDER BY L2_DISTANCE(embedding, ARRAY[0.1, -2.0E-3]) ASC LIMIT 5";
         assert_eq!(parse_topk(sql, &t, "embedding"), Ok((1, 5)));
+        let (metric, k, vector) = exact_topk(sql, &t, "embedding").unwrap();
+        assert_eq!((metric, k), (1, 5));
+        assert_eq!(
+            vector,
+            [0.1f32.to_le_bytes(), (-2.0e-3f32).to_le_bytes()].concat()
+        );
+        assert_ne!(
+            exact_topk(&sql.replace("0.1", "0.2"), &t, "embedding")
+                .unwrap()
+                .2,
+            vector
+        );
         for bad in [
             sql.replace("store.default.vectors", "store.default.x"),
             sql.replace("FROM", "FROM (SELECT * FROM"),

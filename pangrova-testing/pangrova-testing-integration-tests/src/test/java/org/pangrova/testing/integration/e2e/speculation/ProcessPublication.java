@@ -11,7 +11,10 @@ import java.util.UUID;
 /** The declaration and its verified capture selected at one authorized Meta revision. */
 record ProcessPublication(UUID incarnation, long epoch, boolean suspended, long revision,
         String definitionDigest, Optional<Capture> active) {
-    record Source(String catalog, String schema, String table, UUID uuid, long headRevision) {}
+    record Source(String catalog,String schema,String table,UUID uuid,long headRevision,UUID logicalIncarnation) {
+        Source(String catalog,String schema,String table,UUID uuid,long headRevision){this(catalog,schema,table,uuid,headRevision,null);}
+        Source {if((uuid==null)==(logicalIncarnation==null))throw new IllegalArgumentException("Ambiguous original source identity");}
+    }
 
     record Capture(UUID id, String fingerprint, UUID tableUuid, String metadataLocationSha256,
             long revision, Instant publishedAt, List<Source> sources) {
@@ -49,8 +52,9 @@ record ProcessPublication(UUID incarnation, long epoch, boolean suspended, long 
             }
             var sources = new ArrayList<Source>();
             for (int i = 0; i < count; i++) {
-                sources.add(new Source(input.readUTF(), input.readUTF(), input.readUTF(),
-                        UUID.fromString(input.readUTF()), input.readLong()));
+                String catalog=input.readUTF(),schema=input.readUTF(),source=input.readUTF();
+                boolean logical=input.readBoolean();var identity=UUID.fromString(input.readUTF());long head=input.readLong();
+                sources.add(new Source(catalog,schema,source,logical?null:identity,head,logical?identity:null));
             }
             publication = Optional.of(new Capture(UUID.fromString(generation), digest, table, metadata,
                     published, at, sources));

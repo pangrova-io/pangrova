@@ -619,8 +619,10 @@ final class QuerySchedulingEngine {
                 || !java.util.Arrays.equals(write.schemaFenceSha256(), expected.schemaSha256())
                 || !sameLanceSource(expected, refreshed.source())
                 || (approval instanceof ManagedInsertAuthority.BlobGenesisApproval) != (current instanceof ManagedInsertAuthority.BlobGenesisApproval)
+                || (approval instanceof ManagedInsertAuthority.BlobAppendApproval) != (current instanceof ManagedInsertAuthority.BlobAppendApproval)
                 || !sameLanceSource(expected, (approval instanceof ManagedInsertAuthority.BlobGenesisApproval
-                        ? allocated.originalBlobGenesisSource() : allocated.nativeDatasetFileSource()).orElseThrow())) {
+                        ? allocated.originalBlobGenesisSource() : approval instanceof ManagedInsertAuthority.BlobAppendApproval
+                          ? allocated.originalBlobAppendSource() : allocated.nativeDatasetFileSource()).orElseThrow())) {
             throw new SecurityException("Managed Lance allocation differs from its authorized source");
         }
         if (approval instanceof ManagedInsertAuthority.StageApproval stage

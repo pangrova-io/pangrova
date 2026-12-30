@@ -1652,6 +1652,7 @@ pub(crate) async fn read_lance_declaration(
                 applied,
                 target,
                 &query,
+                inner.crypto_provider()?,
                 actor,
                 observed,
                 crate::codec::stored_from_library(&selected.applied.1),
@@ -1961,6 +1962,7 @@ pub(crate) async fn read_index_directory(
                 observed,
                 crate::codec::stored_from_library(&selected.applied.1),
                 inner.apply_limits,
+                inner.crypto_provider()?,
             )
         },
     )

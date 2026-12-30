@@ -114,6 +114,8 @@ public final class SourcePublicationAuthorityClient {
         return new LanceNamespaceClient(channel, route);
     }
 
+    public LanceBlobReaderClient originalBlobReaders() {return new LanceBlobReaderClient(channel,route);}
+
     public LanceDeclarationClient lanceDeclarations() {
         return new LanceDeclarationClient(channel, route);
     }

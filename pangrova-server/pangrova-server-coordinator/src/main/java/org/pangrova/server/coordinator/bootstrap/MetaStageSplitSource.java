@@ -42,7 +42,7 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
         var state = states.apply(session.queryId());
         var owner = session.queryAuthority().orElseThrow();
         var proof = source.relationAuthority().empty().orElseThrow();
-        var selected = proof.declaration();
+        var selected = proof;
         if (state == null || state.connectorAuthority() != owner || owner.isClosed()
                 || !state.hasJournalOwnership() || !state.isOwnedBy(selected.principal())
                 || !selected.tenant().equals(session.tenantId())
@@ -54,11 +54,100 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
             var binding = source.readBinding().orElseThrow();
             proof.requireBinding(binding);
             var access = catalogs.read(selected.tenant(), selected.principal());
-            var original = catalogs.paimon().orElseThrow().requireEmpty(access, proof, owner);
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection original;
+            if (proof instanceof org.pangrova.connector.api.metadata.EmptyPaimonReadProof paimon) {
+                original=catalogs.paimon().orElseThrow().requireEmpty(access,paimon,owner);
+            } else if (proof instanceof MetaIcebergEmptyRead iceberg) {
+                original=iceberg.recheck(access,owner);
+            } else {
+                throw new SecurityException("Unrecognized original empty source");
+            }
             if (!original.equals(binding)
                     || !source.tableColumns().equals(binding.declaration().requireExactDeclaration().columns())) {
-                throw new SecurityException("Empty Paimon read changed after original policy evaluation");
+                throw new SecurityException("Empty source changed after original policy evaluation");
             }
+        }
+    }
+
+    @Override
+    public SelectedSplit prepareSelectedMaterialization(SplitSourceDescriptor source,QuerySession session) {
+        var selected=source.relationAuthority().selected().orElseThrow();
+        requireMaterializationSource(session,selected.name(),selected.deployment().incarnation(),
+                java.util.UUID.fromString(selected.identity().formatTableUuid()),selected.headRevision());
+        // No generic read/index/AI optimizer may substitute a private write's
+        // original source. Actual SDK + original archive enumerates the member.
+        var state=states.apply(session.queryId());
+        var owner=session.queryAuthority().orElseThrow();
+        try(var ignored=owner.enterOperation()){
+            var revision=session.sqlSessionAdmission().map(admitted->{
+                admitted.requireQuery(session);
+                return admitted.state().selection();
+            });
+            var prepared=iceberg.prepareMaterialization(source,session,nativeMembership);
+            return new SelectedSplit(prepared.splits(),raw->{
+                if(states.apply(session.queryId())!=state||owner.isClosed()||raw.length==0)throw new SecurityException("Changed private write owner");
+                if(prepared.input().nativeEvidence().isPresent()){
+                    state.bindSelectedReadPlan(owner,new MetaNativeMaterializationInputEvidence(selected,prepared.target(),
+                            prepared.input(),Sha256Digests.sha256Hex(raw),prepared.splits().stream().map(QuerySplit::data).toList(),revision));
+                }else{
+                    if(prepared.splits().size()!=1)throw new SecurityException("Unexpected signed original roster");
+                    state.bindSelectedReadPlan(owner,new MetaIcebergReadEvidence(selected,prepared.target(),prepared.input(),
+                        Sha256Digests.sha256Hex(raw),prepared.splits().get(0).data(),revision,Optional.empty(),Optional.empty()));
+                }
+            });
+        }
+    }
+
+    @Override
+    public SelectedSplit prepareEmptyMaterialization(SplitSourceDescriptor source,QuerySession session) {
+        var proof=source.relationAuthority().empty().orElseThrow();
+        if (!(proof instanceof MetaIcebergEmptyRead empty)) {
+            throw new SecurityException("Unknown empty source for private materialization");
+        }
+        requireMaterializationSource(session,empty.name(),empty.deployment().incarnation(),
+                java.util.UUID.fromString(empty.identity().formatTableUuid()),1);
+        requireSelectedEmpty(source,session);
+        var state=states.apply(session.queryId());
+        var owner=session.queryAuthority().orElseThrow();
+        return SelectedSplit.empty(raw->{
+            if (states.apply(session.queryId())!=state || owner.isClosed() || raw.length==0) {
+                throw new SecurityException("Empty materialization stage lost its original owner");
+            }
+            state.bindEmptyMaterializationPlan(owner,new MetaEmptyMaterializationEvidence(empty,
+                    Sha256Digests.sha256Hex(raw)));
+        });
+    }
+
+    private void requireMaterializationSource(QuerySession session,QualifiedTableName name,String incarnation,
+            java.util.UUID uuid,long head) {
+        var state=states.apply(session.queryId());
+        var lifetime=session.queryAuthority().orElseThrow();
+        var authority=session.originalStatementAuthority().orElseThrow();
+        if (state==null || state.connectorAuthority()!=lifetime || lifetime.isClosed() || state.isTerminal()
+                || !state.hasJournalOwnership() || !state.hasJournalPublisher()
+                || session.stageImportWrite().isPresent() || session.internalMaterializationExecution()) {
+            throw new SecurityException("Missing original live materialization writer");
+        }
+        org.pangrova.metastore.client.MaterializationDefinitionClient.Intent intent;
+        if (authority instanceof MetaScheduledMaterializationRun run) {
+            if (state.scheduledMaterializationRefresh().orElse(null)!=run) throw new SecurityException("Changed refresh");
+            intent=run.refresh();
+        } else if (authority instanceof org.pangrova.query.api.session.SqlSessionAdmission admitted) {
+            admitted.requireQuery(session);
+            intent=CoordinatorMetaSqlSessionAdmission.requireRefresh(admitted);
+        } else {
+            throw new SecurityException("Unrecognized original materialization writer");
+        }
+        var source=new org.pangrova.metastore.client.MaterializationAuthorityClient.Source(
+                new org.pangrova.metastore.client.MaterializationAuthorityClient.Name(name.catalog(),name.schema(),name.table()),
+                incarnation,uuid);
+        if (!(intent.operation() instanceof org.pangrova.metastore.client.MaterializationDefinitionClient.Refresh refresh)
+                || !intent.owner().anchor().equals(state.journalGrant())
+                || !intent.owner().anchor().executionId().equals(session.queryId())
+                || !intent.scope().tenant().equals(session.tenantId())
+                || !intent.scope().principal().equals(session.userIdentity().principal())
+                || !intent.sources().equals(List.of(source)) || !refresh.sourceHeads().equals(List.of(head))) {
+            throw new SecurityException("Private writer source differs from its frozen refresh");
         }
     }
 
@@ -99,6 +188,16 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 }
                 var prepared = context.plan(selected, nativeMembership.orElseThrow(
                         () -> new SecurityException("Missing qualified read-only native proof archive")));
+                if (prepared.isEmpty()) {
+                    // Preserve the live generation pin and independently proven
+                    // zero-file SDK closure. No Worker scan permit is issued.
+                    return SelectedSplit.empty(raw->{
+                        if(states.apply(session.queryId())!=state || owner.isClosed() || raw.length==0) {
+                            throw new SecurityException("Empty generation lost its original reader pin");
+                        }
+                        context.reselect();
+                    });
+                }
                 var roster = prepared.stream().map(QuerySplit::data).toList();
                 return new SelectedSplit(prepared, raw -> {
                     if (states.apply(session.queryId()) != state || owner.isClosed() || raw.length == 0) {
@@ -164,6 +263,29 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                     state.bindSelectedReadPlan(owner, new MetaExternalLanceEvidence(catalogs, selected,
                             Sha256Digests.sha256Hex(raw), revision));
                 });
+            }
+            if (manual.isEmpty() && counted.isEmpty()) {
+                var original = MetaNativeAnnStage.select(state.getSql(), source, iceberg);
+                if (original.isPresent()) {
+                    var stage=original.orElseThrow();
+                    return new SelectedSplit(stage.splits(), raw -> {
+                        if (states.apply(session.queryId())!=state || owner.isClosed() || raw.length==0)
+                            throw new SecurityException("Native ANN stage lost its original query");
+                        state.bindSelectedReadPlan(owner,new MetaNativeAnnStage.Evidence(stage,Sha256Digests.sha256Hex(raw),revision));
+                    });
+                }
+            }
+            if (manual.isEmpty() && counted.isEmpty() && predicates.isPresent()
+                    && predicates.orElseThrow().table().equals(selected.name())) {
+                var projected=MetaProjectedPredicate.select(state.getSql(),predicates.orElseThrow());
+                if(projected.isPresent()){
+                    var stage=MetaProjectedStage.prepare(state.getSql(),projected.orElseThrow(),source,iceberg);
+                    return new SelectedSplit(stage.splits(),raw->{
+                        if(states.apply(session.queryId())!=state || owner.isClosed() || raw.length==0)
+                            throw new SecurityException("Lost original projected scan");
+                        state.bindSelectedReadPlan(owner,new MetaProjectedStage.Evidence(stage,Sha256Digests.sha256Hex(raw),revision));
+                    });
+                }
             }
             var predicate = manual.isEmpty() && counted.isEmpty() ? predicates.filter(p->p.table().equals(selected.name()))
                     .flatMap(p->MetaScalarSelection.predicate(state.getSql(),p)):Optional.<org.pangrova.connector.api.index.predicate.EqualTo>empty();

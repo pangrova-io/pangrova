@@ -48,6 +48,7 @@ impl JournalWriteCommit {
                 };
                 permit.selection(intent)?
             }
+            SourceIntent::Accept(i) if i.genesis_sql.is_some() => i.genesis_query()?,
             SourceIntent::PaimonPublication(intent) if intent.commit().is_some() => intent.query.clone(),
             SourceIntent::EventSlot(intent) => intent.commit().ok_or(CodecError::Kind)?.query.clone(),
             SourceIntent::LanceOrdinarySlot(intent) => intent.publication().ok_or(CodecError::Kind)?.query.clone(),
@@ -129,6 +130,10 @@ impl JournalWriteCommit {
                 (SourceIntent::ManagedIcebergCatalog(_), SourceOutcome::ManagedIcebergCatalog(outcome)) => (
                     outcome.head_revision, Some(outcome.namespace_revision),
                     Some(Sha256::digest(outcome.metadata_location.as_bytes()).into()), None,
+                ),
+                (SourceIntent::Accept(i), SourceOutcome::Accepted {head_revision,version,manifest_sha256,..})
+                        if i.genesis_sql.is_some() && *head_revision == 2 && *version == 1 => (
+                    *head_revision,None,None,Some(*manifest_sha256),
                 ),
                 (SourceIntent::PaimonPublication(i), SourceOutcome::PaimonPublication(_)) => (
                     if i.empty() { query.expected_head_revision } else { receipt.applied_revision },

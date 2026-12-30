@@ -2,7 +2,7 @@
 //! One stable refresh entry beneath its original object, ordered newest first.
 use super::{
     super::{refresh::execution_generation, scoped, Declaration, Refresh},
-    AttemptState, CodecError, GcDecision, GcHistory, GcState, HistoryFact, HistoryObject,
+    AttemptOrigin, AttemptState, CodecError, GcDecision, GcHistory, GcState, HistoryFact, HistoryObject,
     HistoryTime, InstantValue, RefreshHistory, RefreshKind, Trigger,
 };
 use crate::command::{framed, read_frame};
@@ -30,6 +30,10 @@ impl Attempt {
         accepted: InstantValue,
         published: Option<InstantValue>,
     ) -> Self {
+        Self::selected_origin(refresh,accepted,published,None)
+    }
+    pub fn selected_origin(refresh:&Refresh,accepted:InstantValue,published:Option<InstantValue>,
+        origin:Option<AttemptOrigin>)->Self {
         let request = &refresh.request;
         let id = &request.identity;
         Self {
@@ -41,9 +45,9 @@ impl Attempt {
                     catalog_incarnation: id.catalog_incarnation.clone(),
                     incarnation: id.incarnation,
                 },
-                definition_revision: 1,
+                definition_revision: origin.map_or(1,|v|v.definition_revision),
                 kind: RefreshKind::Full,
-                trigger: Trigger::Manual,
+                trigger: origin.map_or(Trigger::Manual,|v|v.trigger),
                 state: if published.is_some() {
                     AttemptState::Published
                 } else {
@@ -74,9 +78,9 @@ impl Attempt {
         if self.execution.is_empty()
             || self.execution.len() > 1024
             || self.fact.attempt_id != execution_generation(&self.execution)
-            || self.fact.definition_revision != 1
+            || !(1..=i64::MAX as u64).contains(&self.fact.definition_revision)
             || self.fact.kind != RefreshKind::Full
-            || self.fact.trigger != Trigger::Manual
+            || !matches!(self.fact.trigger,Trigger::Manual|Trigger::Scheduled|Trigger::Creation)
             || self.fact.error_code.is_some()
             || self.fact.requesting != self.fact.definer
             || (self.fact.state == AttemptState::Building
@@ -191,6 +195,7 @@ impl Deferral {
 pub enum HistoryKind {
     Refresh,
     Gc,
+    Dependencies,
 }
 
 #[derive(Clone, Debug)]

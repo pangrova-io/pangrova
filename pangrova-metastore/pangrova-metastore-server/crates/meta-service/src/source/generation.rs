@@ -119,6 +119,8 @@ pub(super) async fn read(
             generated_publication: v.value.generated_publication,
             dataset_publication: v.value.dataset_publication,
             native_index_reader:v.value.native_index_reader.unwrap_or_default(),
+            failed_page:v.value.failed.map(|(f,reason,at)| wire::GenerationFailedPage{rank:u32::from(f.position),
+                lease_fence:f.fence,reason_sha256:reason.to_vec(),failed_at:Some(wire_time(at)),reported_count:u32::from(f.reported)}),
             reported_progress: v.value.reported.map(|(completed_pages, expected_pages, revision, at)| wire::GenerationReportedProgress {
                 completed_pages, expected_pages, revision, last_completed_at: Some(wire_time(at)),
             }),

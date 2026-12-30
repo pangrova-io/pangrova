@@ -15,6 +15,13 @@ import java.util.UUID;
 /** Original process test observer of a committed R-tree. It cannot create a declaration, slot or object. */
 record LiveRemoteRTree(MetaClient client, MetaRoute source) {
     void observe(DataInputStream request, DataOutputStream reply) throws IOException {
+        observe(request, reply, false);
+    }
+    /** Independently signed positive current generation: original F41 Bloom on user_id only. */
+    void observeCommitDrivenBloom(DataInputStream request,DataOutputStream reply)throws IOException {
+        observe(request,reply,true);
+    }
+    private void observe(DataInputStream request, DataOutputStream reply,boolean commitDriven) throws IOException {
         String principal = request.readUTF(),
                 tenant = request.readUTF(),
                 catalog = request.readUTF(),
@@ -44,6 +51,8 @@ record LiveRemoteRTree(MetaClient client, MetaRoute source) {
         if (!(acl instanceof SourceCatalogAuthorityClient.VerifiedCatalogAcl current)
                 || !current.observation().authorized())
             throw new IOException("Unconfirmed index ACL");
+        if(commitDriven && !current.observation().canAlterAllTables(catalog,schema))
+            throw new IOException("Original Bloom observer lacks its table management authorization");
         var deployment = current.observation().findCatalog(catalog).orElseThrow();
         if (!deployment.incarnation().equals(incarnation)
                 || deployment.revision() != catalogRevision)
@@ -71,8 +80,10 @@ record LiveRemoteRTree(MetaClient client, MetaRoute source) {
         if (matches.size() != 1) throw new IOException("Ambiguous index declaration");
         var row = matches.get(0);
         var purpose = row.definition();
-        if (purpose.type() != 9
-                || !purpose.columns().equals(List.of("x", "y"))
+        if(commitDriven && purpose.type()==3 && purpose.columns().equals(List.of("user_id"))
+                && purpose.snapshot().headRevision()<headRevision){reply.writeBoolean(false);return;}
+        if (purpose.type() != (commitDriven?3:9)
+                || !purpose.columns().equals(commitDriven?List.of("user_id"):List.of("x", "y"))
                 || purpose.snapshot().headRevision() != headRevision
                 || purpose.snapshot().snapshotId() != snapshot
                 || !purpose.snapshot().headSha256().equals(headSha))

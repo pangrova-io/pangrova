@@ -119,6 +119,47 @@ final class MetaWorkerRegistry implements FileCustodyPeerAuthority, WorkerManage
                         ByteString.copyFrom(Sha256Digests.sha256().digest(inventory.toByteArray())));
     }
 
+    /** A still registered original Native-stage peer. A proof here is never permission to dispatch. */
+    org.pangrova.metastore.client.SourcePublicationIntentCodec.StageWorker existingNativeStage(
+            ByteString leaf, WorkerRegistrationIdentity expected, ByteString requiredInventory, Instant deadline) {
+        RegistryDiscovery selected;
+        synchronized (this) { selected = discovery; }
+        if (selected == null || leaf.size() != 32 || requiredInventory.size() != 32) {
+            throw new IllegalStateException("Missing Native stage discovery or inventory");
+        }
+        var coordinator = readyCoordinator.get();
+        var identity = WorkerProcessIdentity.newBuilder().setWorkerId(expected.workerId())
+                .setAdmissionDomainId(expected.admissionDomainId()).setIncarnationId(expected.incarnationId()).build();
+        var purpose = WorkerPrivatePeerPurpose.WORKER_PRIVATE_PEER_PURPOSE_EXISTING_NATIVE_STAGE;
+        var result = selected.verifyWorkerPrivatePeer(leaf, coordinator, Optional.of(identity), purpose, deadline);
+        if (!(result instanceof WorkerPrivatePeerVerification.Verified verified) || !coordinator.equals(readyCoordinator.get())) {
+            throw new SecurityException("Original Native stage peer is no longer current");
+        }
+        var observed = verified.claim();
+        var view = selected.selected().orElseThrow();
+        var member = view.members().get(expected.workerId());
+        var lease = observed.getLease();
+        if (member == null || member.transportFenced() || member.lease().lifecycle() != Lifecycle.READY
+                || !member.lease().expiresAt().isAfter(Instant.now()) || observed.getPurpose() != purpose
+                || !observed.getCoordinator().equals(coordinator) || !observed.getOriginalLeafSha256().equals(leaf)
+                || !observed.getCapabilityInventorySha256().equals(requiredInventory)
+                || !requiredInventory.equals(ByteString.copyFrom(Sha256Digests.sha256().digest(
+                        member.registration().registration().getCapabilityInventory().toByteArray())))
+                || observed.getCut().getGeneration() != view.cut().generation()
+                || observed.getCut().getActivationVersion() != view.cut().activation()
+                || !lease.getFence().equals(member.lease().fence().wireFence())
+                || !identity.equals(lease.getFence().getIdentity())
+                || lease.getRegistrationRevision() != member.lease().staticRevision()
+                || !lease.getRegistrationRecordSha256().equals(member.lease().staticSha256())
+                || Long.compareUnsigned(lease.getRevision(), member.lease().revision()) < 0) {
+            throw new SecurityException("Native stage peer changed in the selected discovery view");
+        }
+        return new org.pangrova.metastore.client.SourcePublicationIntentCodec.StageWorker(expected.workerId(),
+                java.util.UUID.fromString(expected.admissionDomainId()), java.util.UUID.fromString(expected.incarnationId()),
+                lease.getFence().getGeneration(), lease.getFence().getFencingToken(),
+                HexFormat.of().formatHex(leaf.toByteArray()), observed.getRootEnrollmentRevision(), lease.getRegistrationRevision());
+    }
+
     /** Installs the sole selected discovery only after the current Ready membership can resolve its route. */
     synchronized void install(RegistryDiscovery selected) {
         Objects.requireNonNull(selected, "discovery");

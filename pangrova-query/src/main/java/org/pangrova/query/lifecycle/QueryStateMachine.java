@@ -548,10 +548,36 @@ public class QueryStateMachine {
 
     private SelectedReadPlan selectedReadPlan;
 
+    /** Separate proof type: zero-member private DML has no positive source snapshot. */
+    public interface EmptyMaterializationPlan {
+        org.pangrova.connector.api.metadata.EmptySelectedRead selection();
+    }
+    private EmptyMaterializationPlan emptyMaterializationPlan;
+
+    public synchronized void bindEmptyMaterializationPlan(
+            org.pangrova.connector.api.query.ConnectorQueryAuthority owner,EmptyMaterializationPlan plan) {
+        if (connectorAuthority==null || connectorAuthority!=owner || selectedReadPlan!=null
+                || emptyMaterializationPlan!=null || !isOwnedBy(plan.selection().principal())
+                || !plan.selection().tenant().equals(getTenantId()) || connectorAdmissionClosed()
+                || journalGrant==null || !hasJournalOwnership()
+                || !connectorAuthority.queryId().equals(journalGrant.executionId())) {
+            throw new SecurityException("Empty materialization requires its original live query owner");
+        }
+        emptyMaterializationPlan=plan;
+    }
+
+    public synchronized EmptyMaterializationPlan requireEmptyMaterializationPlan() {
+        if (emptyMaterializationPlan==null || connectorAdmissionClosed() || !hasJournalOwnership()
+                || journalGrant==null || !connectorAuthority.queryId().equals(journalGrant.executionId())) {
+            throw new SecurityException("Missing original empty materialization plan");
+        }
+        return emptyMaterializationPlan;
+    }
+
     /** Admit the final protected stage only once, before task approval. */
     public synchronized void bindSelectedReadPlan(
             org.pangrova.connector.api.query.ConnectorQueryAuthority owner, SelectedReadPlan plan) {
-        if (connectorAuthority == null || connectorAuthority != owner || selectedReadPlan != null
+        if (connectorAuthority == null || connectorAuthority != owner || selectedReadPlan != null || emptyMaterializationPlan!=null
                 || !isOwnedBy(plan.selection().principal()) || !plan.selection().tenant().equals(getTenantId())
                 || connectorAdmissionClosed() || journalGrant == null || !hasJournalOwnership()
                 || !connectorAuthority.queryId().equals(journalGrant.executionId())) {

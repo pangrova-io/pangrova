@@ -61,7 +61,7 @@ final class MetaNativeIndexReads implements QueryDispatcher.PhysicalIndexLookup,
         a.requireLive();return Optional.of(new Bound(a,directory,input,owner,acceptance,sql));
     }
     /** Local shape filter only. Meta independently verifies the complete raw request fingerprint and original physical source. */
-    private static boolean supported(String sql,String fqn,String column){
+    static boolean supported(String sql,String fqn,String column){
         if (!column.matches("[a-zA-Z_][a-zA-Z_0-9]{0,127}"))return false;
         String id="[a-zA-Z_][a-zA-Z_0-9]{0,127}", c=Pattern.quote(column);
         var m=Pattern.compile("(?i)\\A\\s*SELECT\\s+"+id+"\\s*,\\s*(?<e>(?:L2_DISTANCE|COSINE_DISTANCE)\\s*\\(\\s*"+c+
@@ -78,7 +78,7 @@ final class MetaNativeIndexReads implements QueryDispatcher.PhysicalIndexLookup,
                 IndexType.fromStableId(d.type()),d.properties(),ready?IndexState.READY:IndexState.BUILDING,null,row.generation(),snapshot,
                 ready?snapshot:null,row.created(),row.updated(),scope.tenant());
     }
-    private Optional<NativeIndexWindow> verify(Bound b,IndexAuthorityClient.Row row) throws IOException {
+    private Optional<NativeIndexWindow> verify(Bound b,IndexAuthorityClient.Row row,boolean acquire) throws IOException {
         var s=b.directory().scope();var a=b.access();var d=row.definition();
         if(d.type()!=11||d.columns().size()!=1||!d.snapshot().equals(b.input().snapshot())
                 ||!supported(b.sql(),String.join(".",s.catalog(),s.schema(),s.table()),d.columns().get(0)))return Optional.empty();
@@ -86,7 +86,7 @@ final class MetaNativeIndexReads implements QueryDispatcher.PhysicalIndexLookup,
                 d.snapshot(),b.input().signedRosterSha256().orElseThrow(),d.columns().get(0),b.sql());
         var jobs=a.runtime().generationJobs();var end=a.deadline();var wf=a.workflow();
         if(!jobs.nativeIndexPublished(request,end,wf)){a.requireLive();return Optional.empty();}
-        var held=jobs.retainNativeIndex(request,end,wf);
+        var held=acquire?jobs.retainNativeIndex(request,end,wf):jobs.heldNativeIndex(request,end,wf);
         var original=MetaGenerationJobs.restore(held.original());
         var v=MetaNativeIndexEvidence.replayHeld(held,rank->Optional.of(jobs.nativeIndexReceipt(held,rank,end,wf)));
         var window=new NativeIndexWindow(v.manifest(),original.dispatch(),v.splits(),v.outputs());
@@ -102,7 +102,7 @@ final class MetaNativeIndexReads implements QueryDispatcher.PhysicalIndexLookup,
             var selected=b.orElseThrow();
             var rows=selected.directory().rows().stream().filter(r->r.id().toString().equals(artifact)&&Integer.toString(r.generation()).equals(generation)
                     && Long.toString(r.definition().snapshot().snapshotId()).equals(snapshot)).toList();
-            if(rows.size()>1)throw denied();return rows.isEmpty()?Optional.empty():verify(selected,rows.get(0));
+            if(rows.size()>1)throw denied();return rows.isEmpty()?Optional.empty():verify(selected,rows.get(0),false);
         }catch(IOException e){throw new UncheckedIOException(e);}
     }
     @Override public List<IndexDescriptor> candidates(String query,String tenant,String principal,String table,String column,List<SplitSourceDescriptor> sources,Map<String,Long> snapshots){
@@ -113,7 +113,7 @@ final class MetaNativeIndexReads implements QueryDispatcher.PhysicalIndexLookup,
             for(var row:selected.directory().rows()){
                 if(row.definition().type()!=11||!row.definition().columns().equals(List.of(column)))continue;
                 var planned=descriptor(selected,row,false);
-                if(IndexAwareSplitFetcher.originalPhysicalIndex(planned,sources,snapshots)&&verify(selected,row).isPresent())entries.add(descriptor(selected,row,true));
+                if(IndexAwareSplitFetcher.originalPhysicalIndex(planned,sources,snapshots)&&verify(selected,row,true).isPresent())entries.add(descriptor(selected,row,true));
             }
             return List.copyOf(entries);
         }catch(IOException e){throw new UncheckedIOException(e);}

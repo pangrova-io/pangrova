@@ -377,6 +377,7 @@ impl OriginalQualifiedStageSeal {
 pub enum SourcePrepareAction {
     Allocate,
     Seal { selected_stage_sha256: Hash },
+    SealGenesisObservation { original_response: Vec<u8> },
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourcePrepareIntent {
@@ -435,6 +436,17 @@ impl SourcePrepareIntent {
         p.extend(self.expected_base_version.to_be_bytes());
         match &self.action {
             SourcePrepareAction::Allocate => p.push(1),
+            SourcePrepareAction::SealGenesisObservation { original_response } => {
+                if self.expected_base_version.checked_add(1)!=Some(self.expected_base_head_revision)
+                    || original_response.is_empty()
+                    || original_response.len() > 1024
+                {
+                    return Err(CodecError::Inconsistent);
+                }
+                p.push(3);
+                p.extend((original_response.len() as u16).to_be_bytes());
+                p.extend(original_response);
+            }
             SourcePrepareAction::Seal {
                 selected_stage_sha256,
             } => {
@@ -462,6 +474,15 @@ impl SourcePrepareIntent {
             expected_base_version: r.u64()?,
             action: match r.u8()? {
                 1 => SourcePrepareAction::Allocate,
+                3 => {
+                    let n = usize::from(r.u16()?);
+                    if n == 0 || n > 1024 {
+                        return Err(CodecError::Bounds);
+                    }
+                    SourcePrepareAction::SealGenesisObservation {
+                        original_response: r.take(n)?.to_vec(),
+                    }
+                }
                 2 => SourcePrepareAction::Seal {
                     selected_stage_sha256: hash(r)?,
                 },
@@ -476,10 +497,10 @@ impl SourcePrepareIntent {
         let mut p = Vec::new();
         framed(&mut p, self.execution_id.as_bytes())?;
         p.extend(self.fingerprint);
-        p.push(if matches!(self.action, SourcePrepareAction::Allocate) {
-            1
-        } else {
-            2
+        p.push(match &self.action {
+            SourcePrepareAction::Allocate => 1,
+            SourcePrepareAction::Seal { .. } => 2,
+            SourcePrepareAction::SealGenesisObservation { .. } => 3,
         });
         Ok(digest(b"PANGROVA-META-ORIGINAL-SOURCE-PREPARATION-OP-V17\0", &p).to_vec())
     }
@@ -488,6 +509,7 @@ impl SourcePrepareIntent {
 /// alternate metadata authority. Seal comes from the original selected
 /// independently verified stage record, not the request.
 pub struct CurrentSourcePrepare<'a> {
+    pub observed_genesis_stage: Option<&'a crate::source::stage::state::SourceStageState>,
     pub empty_declaration: Option<Hash>,
     pub route: &'a MetaScopeRoute,
     pub execution_route: &'a MetaScopeRoute,
@@ -554,6 +576,47 @@ impl SourcePrepareIntent {
         }
         Ok(())
     }
+    pub fn selected_seal(
+        &self,
+        current: &CurrentSourcePrepare<'_>,
+        allocation: &OriginalPublicationAllocation,
+    ) -> Result<Hash, CodecError> {
+        let stage = current.selected_stage.ok_or(CodecError::Inconsistent)?;
+        let commitment = stage.commitment()?;
+        match &self.action {
+            SourcePrepareAction::Seal {
+                selected_stage_sha256,
+            } if *selected_stage_sha256 == commitment => Ok(commitment),
+            SourcePrepareAction::SealGenesisObservation { original_response }
+                if (allocation.base_version == 0 && current.empty_declaration.is_some()) || (allocation.base_version>0 && current.observed_genesis_stage.is_some()) =>
+            {
+                let owner = current
+                    .observed_genesis_stage
+                    .ok_or(CodecError::Inconsistent)?;
+                if owner.fingerprint != allocation.fingerprint
+                    || owner.phase() != 6
+                    || owner.observed_seal_sha256 != Some(commitment)
+                    || owner.issue.allocation_sha256 != allocation.commitment()?
+                {
+                    return Err(CodecError::Inconsistent);
+                }
+                let observer = owner.observer.as_ref().ok_or(CodecError::Inconsistent)?;
+                let terminal = owner.terminal.as_deref().ok_or(CodecError::Inconsistent)?;
+                let proof = crate::source::stage::observation::original_observation_digest(
+                    allocation,
+                    observer,
+                    &stage.candidate,
+                    terminal,
+                    original_response,
+                )?;
+                if proof != stage.original_candidate_observation_sha256 {
+                    return Err(CodecError::Inconsistent);
+                }
+                Ok(commitment)
+            }
+            _ => Err(CodecError::Inconsistent),
+        }
+    }
     pub fn plan(&self, current: &CurrentSourcePrepare<'_>) -> Result<SourceCell, CodecError> {
         self.require(current)?;
         let allocation = OriginalPublicationAllocation::from_original(
@@ -569,16 +632,13 @@ impl SourcePrepareIntent {
             {
                 Ok(SourceCell::Allocated(allocation))
             }
-            SourcePrepareAction::Seal {
-                selected_stage_sha256,
-            } => {
+            SourcePrepareAction::Seal { .. }
+            | SourcePrepareAction::SealGenesisObservation { .. } => {
                 if current.allocation != Some(&allocation) || current.sealed.is_some() {
                     return Err(CodecError::Inconsistent);
                 }
                 let stage = current.selected_stage.ok_or(CodecError::Inconsistent)?;
-                if &stage.commitment()? != selected_stage_sha256 {
-                    return Err(CodecError::Inconsistent);
-                }
+                self.selected_seal(current, &allocation)?;
                 Ok(SourceCell::Reservation(stage.prepare(&allocation)?))
             }
             _ => Err(CodecError::Inconsistent),

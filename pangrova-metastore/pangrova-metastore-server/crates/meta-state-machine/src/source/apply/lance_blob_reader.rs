@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One exact foreground query claim. Dataset leases are not foreground grants.
+use super::*;
+use meta_protocol::command::InstantValue;
+use meta_protocol::source::lance::reader::{self, Cell, Intent as ReaderIntent, Pin};
+use meta_protocol::source::lance::{self, Slot};
+
+pub(in crate::source) fn authorize(
+    selected: &mut Selected<'_, '_>,
+    intent: &ReaderIntent,
+    route: &MetaScopeRoute,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+) -> io::Result<Option<SourceAuthorization>> {
+    let Some(owner) = selected.ddl_owner(&intent.owner, route, now)? else {
+        return Ok(None);
+    };
+    if owner.anchor.query_tenant.as_deref() != Some(&intent.actor.tenant)
+        || owner.anchor.coordinator_work.is_some()
+        || selected
+            .subject(intent.owner.execution_id.as_bytes())?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    let Some(admitted) = selected.admission(intent.owner.execution_id.as_bytes())? else {
+        return Ok(None);
+    };
+    if admitted.owner != intent.actor
+        || admitted.expires_at <= now
+        || !journal::permits_ddl_statement(
+            selected,
+            &intent.owner,
+            intent.acceptance,
+            &admitted,
+            now,
+            provider,
+        )?
+        || selected.acl(AclIdentity::AuthorizationRevision)?
+            != Some(AclCell::AuthorizationRevision(
+                intent.authorization_revision,
+            ))
+    {
+        return Ok(None);
+    }
+    let expiry = owner
+        .member_expires_at
+        .min(owner.anchor.anchor.expires_at)
+        .min(admitted.expires_at);
+    Ok(
+        (expiry > now && !selected.exhausted).then_some(SourceAuthorization {
+            expires_at: Some(expiry),
+        }),
+    )
+}
+
+// Both current exact table grant and committed native version are selected in the same state cut.
+// The internal retained lookup has already verified UUID, incarnation, schema, source membership and pointer.
+pub(in crate::source) fn raw_source(
+    selected: &mut Selected<'_, '_>,
+    intent: &ReaderIntent,
+    now: InstantValue,
+) -> io::Result<
+    Option<(
+        lance::Declaration,
+        published::SourceHead,
+        lance::PositiveBlobHead,
+    )>,
+> {
+    let t = &intent.table;
+    let g = selected.generation;
+    let Some(owned) = load_acl(selected, &t.tenant, &intent.actor.principal)? else {
+        return Ok(None);
+    };
+    let refs = owned.refs();
+    let acl = owned.view(&refs);
+    let principal = &intent.actor.principal;
+    if acl.require_active(principal, &t.tenant).is_err()
+        || !read::semantic::visible_catalog(selected, &t.tenant, &t.catalog)?
+        || acl
+            .require_scope_privilege(
+                principal,
+                &t.tenant,
+                &t.catalog,
+                Some(&t.schema),
+                Some(&t.table),
+                "SELECT",
+            )
+            .is_err()
+        || intent.purpose == 2 && acl.require_insert(principal, t).is_err()
+        || owned.grants.iter().flat_map(|r| &r.grants).any(|grant| {
+            grant.column.as_deref().is_some_and(|c| c != "*")
+                && [&grant.catalog, &grant.schema, &grant.table]
+                    .into_iter()
+                    .zip([&t.catalog, &t.schema, &t.table])
+                    .all(|(scope, expected)| {
+                        scope.as_ref().is_none_or(|v| v == "*" || v == expected)
+                    })
+        })
+        || selected
+            .acl(AclIdentity::PaimonRead(t.clone(), principal.clone()))?
+            .is_some()
+        || selected
+            .acl(AclIdentity::GeneratedWrite(t.clone(), principal.clone()))?
+            .is_some()
+        || selected
+            .acl(AclIdentity::IcebergRead(t.tenant.clone(),intent.uuid,principal.clone()))?
+            .is_some()
+        || selected
+            .acl(AclIdentity::LanceProtectedRead(
+                t.clone(),
+                intent.incarnation.clone(),
+            ))?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    let Some(CatalogCell::Current(c)) =
+        selected.catalog(catalog::catalog_current_key(g, &t.catalog).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    let Some(SourceCell::Head(head)) = selected
+        .source(published::source_head_identity_key(g, t, &intent.incarnation).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    let source = &head.source;
+    let name = lance::namespace::Name::for_source(source);
+    if head.version < intent.version
+        || head.ordinary.is_some()
+        || source.table != *t
+        || source.deployment_incarnation != intent.incarnation
+        || source.deployment_revision != intent.catalog_revision
+        || source.table_uuid().map_err(err)? != intent.uuid
+        || c.require_lance_source(
+            t,
+            &intent.incarnation,
+            intent.catalog_revision,
+            &source.dataset_uri,
+        )
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let Some(SourceCell::LanceNamespace(ns)) = selected.source(name.key(g).map_err(err)?)? else {
+        return Ok(None);
+    };
+    let physical = Slot::Physical(source.clone());
+    if !ns.live
+        || ns.name != name
+        || selected.source(physical.key(g).map_err(err)?)?
+            != Some(SourceCell::LanceDeclaration(Box::new(physical)))
+    {
+        return Ok(None);
+    }
+    let Some(SourceCell::LanceDeclaration(row)) =
+        selected.source(lance::declaration_key(g, intent.uuid).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    let Slot::Document(declaration) = *row else {
+        return Ok(None);
+    };
+    if declaration.source != *source || declaration.schema_sha256 != head.schema_sha256 {
+        return Ok(None);
+    }
+    let Some(historical) = accepted(selected, &head, intent.version)? else {
+        return Ok(None);
+    };
+    let Some(original) =
+        super::lance_declaration::positive_blob::select(selected, &historical, now)?
+    else {
+        return Ok(None);
+    };
+    if !historical
+        .accepted
+        .as_ref()
+        .is_some_and(|r| r.blob_field_id == intent.field)
+        || selected.exhausted
+    {
+        return Ok(None);
+    }
+    Ok(Some((declaration, historical, original)))
+}
+
+/// Lookup the immutable origin index inserted by the same commit, never provider HEAD or a version guessed from a name.
+fn accepted(
+    selected: &mut Selected<'_, '_>,
+    head: &published::SourceHead,
+    version: u64,
+) -> io::Result<Option<published::SourceHead>> {
+    if version == 0 || version > head.version {
+        return Ok(None);
+    }
+    if version == head.version {
+        return Ok(Some(head.clone()));
+    }
+    let g = selected.generation;
+    let Some((revision, SourceCell::BlobRetentionOrigin(origin))) = selected
+        .table_cell::<SourceCell>(
+            lance::retention::Origin::key_for(g, head.source.table_uuid().map_err(err)?, version)
+                .map_err(err)?,
+        )?
+    else {
+        return Ok(None);
+    };
+    if origin.accepted_revision != revision || origin.version != version {
+        return Ok(None);
+    }
+    let Some(SourceCell::Reservation(r)) = selected
+        .source(published::original_reservation_key(g, &origin.fingerprint).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    if r.source != head.source
+        || r.fingerprint != origin.fingerprint
+        || r.candidate.version != version
+        || r.candidate.schema_sha256 != head.schema_sha256
+        || r.candidate.commitment(&r.source).map_err(err)? != origin.root
+    {
+        return Ok(None);
+    }
+    Ok(Some(published::SourceHead {
+        source: r.source,
+        head_revision: r
+            .base_head_revision
+            .checked_add(1)
+            .ok_or_else(|| err("head overflow"))?,
+        version,
+        rows: r.candidate.rows,
+        schema_sha256: r.candidate.schema_sha256,
+        ordinary: None,
+        accepted: Some(r.candidate),
+    }))
+}
+
+fn observed(
+    selected: &mut Selected<'_, '_>,
+    intent: &ReaderIntent,
+    now: InstantValue,
+) -> io::Result<Option<Pin>> {
+    let Some((d, h, original)) = raw_source(selected, intent, now)? else {
+        return Ok(None);
+    };
+    let Some(root) = h.accepted else {
+        return Ok(None);
+    };
+    Ok(Some(Pin {
+        intent: intent.clone(),
+        fingerprint: root.membership_id,
+        root: original.origin.root,
+        manifest: root.manifest.content_sha256,
+        declaration: d.declaration_sha256,
+        schema: d.schema_sha256,
+        accepted_at: original.origin.accepted_revision,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::source) fn read(
+    s: &mut Selected<'_, '_>,
+    q: &lance::Query,
+    who: &reader::Selection,
+    route: &MetaScopeRoute,
+    cap: InstantValue,
+    now: InstantValue,
+    provider: &rustls::crypto::CryptoProvider,
+    transport: &meta_protocol::source::transport::SourceTransportActor,
+) -> io::Result<Option<lance::Observation>> {
+    if q.by_name()
+        || q.original.is_some()
+        || q.dataset.is_some()
+        || q.maintenance.is_some()
+        || q.protected.is_some()
+        || q.append.is_some()
+    {
+        return Ok(None);
+    }
+    let mut selected = None;
+    for purpose in [1, 2] {
+        let key = reader::selected_key(
+            s.generation,
+            &who.execution,
+            &q.table,
+            who.version,
+            who.field,
+            purpose,
+        )
+        .map_err(err)?;
+        let Some(SourceCell::LanceBlobReader(v)) = s.source(key)? else {
+            continue;
+        };
+        let Cell::Owner(pin) = *v else {
+            return Err(err("Lance Blob reader key changed kind"));
+        };
+        if pin.digest().map_err(err)? == who.pin {
+            if selected.is_some() {
+                return Ok(None);
+            }
+            selected = Some(pin);
+        }
+    }
+    let Some(pin) = selected else { return Ok(None) };
+    let i = &pin.intent;
+    if i.owner.execution_id != who.execution
+        || i.acceptance != who.acceptance
+        || i.actor.principal != q.principal
+        || i.table != q.table
+        || i.uuid != q.table_uuid
+        || i.incarnation != q.catalog_incarnation
+        || i.catalog_revision != q.catalog_revision
+        || i.version != who.version
+        || i.field != who.field
+        || i.authorization_revision != q.authorization_revision
+        || i.owner.owner_id != q.coordinator
+        || i.owner.owner_incarnation != q.incarnation
+        || i.owner.coordinator_certificate_sha256 != transport.certificate_sha256
+        || i.owner.coordinator_enrollment_revision != transport.enrollment_revision
+    {
+        return Ok(None);
+    }
+    let Some(auth) = authorize(s, i, route, now, provider)? else {
+        return Ok(None);
+    };
+    let Some(expiry) = auth.expires_at else {
+        return Ok(None);
+    };
+    let reverse = cell(Cell::Version(pin.clone()));
+    let forward = cell(Cell::Owner(pin.clone()));
+    let Some((at, f)) = s.table_cell::<SourceCell>(forward.key(s.generation).map_err(err)?)? else {
+        return Ok(None);
+    };
+    if f != forward
+        || s.table_cell::<SourceCell>(reverse.key(s.generation).map_err(err)?)?
+            != Some((at, reverse))
+    {
+        return Ok(None);
+    }
+    let Some((d, held, origin)) = raw_source(s, i, now)? else {
+        return Ok(None);
+    };
+    if d.declaration_sha256 != pin.declaration
+        || d.schema_sha256 != pin.schema
+        || held.source.table_id != q.physical_id
+        || held.source.dataset_uri != q.dataset_uri
+        || origin.origin.fingerprint != pin.fingerprint
+        || origin.origin.root != pin.root
+        || origin.origin.accepted_revision != pin.accepted_at
+        || !held
+            .accepted
+            .as_ref()
+            .is_some_and(|v| v.manifest.content_sha256 == pin.manifest)
+        || s.exhausted
+    {
+        return Ok(None);
+    }
+    if let Some((v, exact)) = &who.exact {
+        return super::lance_declaration::append::exact(
+            s,
+            held,
+            d,
+            *v,
+            exact,
+            cap.min(expiry),
+            now,
+        );
+    }
+    Ok(Some(lance::Observation {
+        protected_policy: None,
+        positive_blob: Some(origin),
+        data: Vec::new(),
+        head: held,
+        declaration: d,
+        valid_through: cap.min(expiry),
+    }))
+}
+
+fn cell(value: Cell) -> SourceCell {
+    SourceCell::LanceBlobReader(Box::new(value))
+}
+
+pub(in crate::source) fn current(
+    selected: &mut Selected<'_, '_>,
+    intent: &ReaderIntent,
+    now: InstantValue,
+) -> io::Result<Option<(u64, Pin)>> {
+    let g = selected.generation;
+    let Some((at, SourceCell::LanceBlobReader(v))) =
+        selected.table_cell::<SourceCell>(intent.key(g).map_err(err)?)?
+    else {
+        return Ok(None);
+    };
+    let Cell::Owner(pin) = *v else {
+        return Err(err("Lance Blob reader owner key changed kind"));
+    };
+    if pin.intent != *intent || observed(selected, intent, now)?.as_ref() != Some(&pin) {
+        return Ok(None);
+    }
+    let reverse = cell(Cell::Version(pin.clone()));
+    if selected.table_cell::<SourceCell>(reverse.key(g).map_err(err)?)? != Some((at, reverse))
+        || selected.exhausted
+    {
+        return Ok(None);
+    }
+    Ok(Some((at, pin)))
+}
+
+impl Transition<'_> {
+    pub(super) fn lance_blob_reader(
+        &mut self,
+        selected: &mut Selected<'_, '_>,
+        intent: &ReaderIntent,
+    ) -> Result<Mutation, PlanError> {
+        let cmd = self.cmd;
+        if authorize(selected, intent, &cmd.route, cmd.observed_at, self.provider)?.is_none() {
+            return Err(PlanError::Denied);
+        }
+        if let Some(replay) = self.admit_ddl(selected)? {
+            if current(selected, intent, cmd.observed_at)?.is_none() {
+                return Err(PlanError::Denied);
+            }
+            return Ok(replay);
+        }
+        let g = selected.generation;
+        let prefix = reader::owner_prefix(g, &intent.owner.execution_id).map_err(err)?;
+        let mut count = 0usize;
+        let complete = selected.table_range::<SourceCell>(
+            &prefix,
+            reader::MAX_PER_EXECUTION,
+            |_, batch| {
+                count += batch.rows.len();
+                Ok(())
+            },
+        )?;
+        if !complete || selected.exhausted || count >= reader::MAX_PER_EXECUTION {
+            return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+        }
+        let pin = observed(selected, intent, cmd.observed_at)?.ok_or(PlanError::Denied)?;
+        let pin_sha256 = pin.digest().map_err(err)?;
+        let revision = self.applied.index;
+        let mut changes = Vec::with_capacity(2);
+        for entry in [cell(Cell::Owner(pin.clone())), cell(Cell::Version(pin))] {
+            let key = entry.key(g).map_err(err)?;
+            if selected.source(key.clone())?.is_some() {
+                return Err(super::refresh::conflict());
+            }
+            changes.push(Change::Put(key, entry.encode(revision).map_err(err)?));
+        }
+        if selected.exhausted {
+            return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+        }
+        Ok(Mutation {
+            changes,
+            entered_now: false,
+            receipt: SourceAuthorityReceipt {
+                operation_id: cmd.operation_id.clone(),
+                intent_sha256: cmd.intent_sha256,
+                applied_revision: revision,
+                absolute_deadline: cmd.absolute_deadline,
+                outcome: SourceOutcome::LanceBlobReader((
+                    intent.digest().map_err(err)?,
+                    pin_sha256,
+                )),
+            },
+        })
+    }
+}
+
+/// Return the exact two-row preimages for the common terminal-retirement CAS, never on clock expiry alone.
+pub(super) fn retire(
+    view: &ReadView<'_>,
+    generation: u64,
+    applied: meta_protocol::storage::PersistedLogId,
+    original: &meta_protocol::command::AnchorReceipt,
+) -> io::Result<(Vec<(Vec<u8>, Vec<u8>)>, Vec<ReaderIntent>)> {
+    use meta_storage::{ScanStart, StateFamily};
+    let prefix = reader::owner_prefix(generation, &original.execution_id).map_err(err)?;
+    let end = meta_protocol::state::prefix_upper_bound(&prefix).map_err(err)?;
+    let mut cursor = view
+        .state_cursor(
+            StateFamily::State,
+            ScanStart::Inclusive(&prefix),
+            Some(&end),
+        )
+        .map_err(err)?;
+    let mut rows = Vec::new();
+    let mut intents = Vec::new();
+    loop {
+        let page = cursor
+            .next_page(
+                super::super::SOURCE_PAGE_RECORDS,
+                super::super::SOURCE_PAGE_BYTES,
+            )
+            .map_err(err)?;
+        if page.records.is_empty() && page.has_more {
+            return Err(err("Lance Blob reader retirement stalled"));
+        }
+        for record in page.records {
+            let (at, SourceCell::LanceBlobReader(v)) =
+                SourceCell::decode(&record.value).map_err(err)?
+            else {
+                return Err(err("Lance Blob reader retirement owner key changed kind"));
+            };
+            let Cell::Owner(pin) = *v else {
+                return Err(err("unexpected Lance Blob reverse index"));
+            };
+            let owner = &pin.intent.owner;
+            if at > applied.index
+                || pin.intent.key(generation).map_err(err)? != record.key
+                || owner.execution_id != original.execution_id
+                || owner.owner_id != original.owner_id
+                || owner.owner_incarnation != original.owner_incarnation
+                || owner.fence != original.fencing_token
+            {
+                return Err(err(
+                    "Lance Blob reader retirement is not the original execution",
+                ));
+            }
+            let intent = pin.intent.clone();
+            let reverse = cell(Cell::Version(pin));
+            let key = reverse.key(generation).map_err(err)?;
+            let bytes = view
+                .read(Family::State, &key)
+                .map_err(err)?
+                .ok_or_else(|| err("Lance Blob reader lost its reverse index"))?;
+            if SourceCell::decode(&bytes).map_err(err)? != (at, reverse) {
+                return Err(err("Lance Blob reader changed its held version"));
+            }
+            rows.push((record.key, record.value));
+            rows.push((key, bytes));
+            intents.push(intent);
+            if intents.len() > reader::MAX_PER_EXECUTION {
+                return Err(err("Lance Blob query reader capacity exceeded"));
+            }
+        }
+        if !page.has_more {
+            break;
+        }
+    }
+    Ok((rows, intents))
+}

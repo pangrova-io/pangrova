@@ -324,19 +324,18 @@ pub(super) fn plan_prepare(
                 }
                 SourceOutcome::SourceAllocated { allocation_sha256 }
             }
-            SourcePrepareAction::Seal {
-                selected_stage_sha256,
-            } => {
+            SourcePrepareAction::Seal {..} | SourcePrepareAction::SealGenesisObservation{..} => {
+                let selected_stage_sha256=i.selected_seal(current,&allocation)?;
                 let stage = current.selected_stage.ok_or(CodecError::Inconsistent)?;
                 let prepared = stage.prepare(&allocation)?;
                 if current.sealed != Some(&prepared)
-                    || stage.commitment() != Ok(*selected_stage_sha256)
+                    || stage.commitment() != Ok(selected_stage_sha256)
                 {
                     return Err(CodecError::Inconsistent);
                 }
                 SourceOutcome::SourcePrepared {
                     allocation_sha256,
-                    stage_sha256: *selected_stage_sha256,
+                    stage_sha256: selected_stage_sha256,
                     candidate_sha256: prepared.candidate.commitment(&prepared.source)?,
                 }
             }

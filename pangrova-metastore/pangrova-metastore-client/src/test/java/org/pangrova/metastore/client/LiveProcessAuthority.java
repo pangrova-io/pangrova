@@ -112,6 +112,18 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
         throw new IllegalStateException("Independent processes own their restart");
     }
 
+    /** Only the two original F27 rules, on the actual registered table in this isolated suite. */
+    @FunctionalInterface
+    interface LanceRuleInstallation {
+        long install(LanceDeclarationClient.Name name,LanceDeclarationClient.Observed original,boolean mask,
+                     java.util.List<LanceProtectedRead.Field> fields) throws Exception;
+    }
+    private LanceRuleInstallation lanceRules;
+    void lanceRules(LanceRuleInstallation rules) {
+        if(lanceRules!=null)throw new IllegalStateException("Lance rule installer already registered");
+        lanceRules=java.util.Objects.requireNonNull(rules);
+    }
+
     @FunctionalInterface
     interface Enrollment {
         void issue(String name, int sequence, boolean worker) throws Exception;
@@ -139,6 +151,11 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                         NativeIndexAcceptance.write(replies,cut);
                     }
                 }
+                case 75 -> {
+                    var enrolled=coordinators.get(requests.readUTF());
+                    if(enrolled==null)throw new IOException("Missing authenticated original commit observer");
+                    try(var client=new MetaClient(enrolled)){new LiveRemoteRTree(client,source).observeCommitDrivenBloom(requests,replies);}
+                }
                 case 65 -> {
                     var enrolled = coordinators.get(requests.readUTF());
                     if (enrolled == null) throw new IOException("Missing original index observer");
@@ -158,6 +175,8 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 50 -> catalog(true);
                 case 40 -> stream();
                 case 41 -> publication();
+                case 72 -> materializationPhysical(false);
+                case 76 -> materializationPhysical(true);
                 case 42 -> eventHead();
                 case 43 -> generationReports();
                 case 64 -> new LiveGeneratedAppend(registry, source, execution, coordinators, coordinatorIds)
@@ -175,7 +194,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 68 -> history(false, true);
                 case 31 -> securityEvents();
                 case 32 -> shuffle();
-                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 71, 67 -> files(command);
+                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 71, 67, 74 -> files(command);
                 default -> throw new IOException("Unexpected process command");
             }
             replies.flush();
@@ -434,6 +453,26 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     return;
                 }
                 var head = declarations.read(actor, target, end, workflow);
+                if(command==74){
+                    boolean masked=requests.readBoolean();long version=requests.readLong();String fingerprint=requests.readUTF();
+                    String manifest=requests.readUTF();int count=requests.readUnsignedShort();
+                    if(count==0||count>256)throw new IOException("Expected an exact native field roster");
+                    var fields=new java.util.ArrayList<LanceProtectedRead.Field>(count);
+                    for(int i=0;i<count;i++)fields.add(new LanceProtectedRead.Field(requests.readInt(),requests.readUTF()));
+                    if(lanceRules==null || !"lance_physical".equals(catalogName) || !"default".equals(schema) || !"records".equals(table)
+                            || head.version()!=version || version<=0) {
+                        throw new IOException("Invalid F27 scope or original version");
+                    }
+                    if(masked){
+                        var p=head.parent().orElseThrow();if(!p.fingerprint().equals(fingerprint)||!p.manifest().sha256().equals(manifest))throw new IOException("Ordinary parent changed");
+                    }else{
+                        var p=head.blobParent().orElseThrow();if(!p.fingerprint().equals(fingerprint)||!p.manifest().sha256().equals(manifest))throw new IOException("Blob parent changed");
+                    }
+                    current.requireLive();workflow.requireLive();
+                    try {replies.writeLong(lanceRules.install(target,head,masked,fields));}
+                    catch(Exception failure){throw new IOException("Original signed F27 rule was not installed",failure);}
+                    return;
+                }
                 if (command == 71) {
                     current.requireLive();
                     workflow.requireLive();
@@ -526,6 +565,32 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
         }
     }
 
+    private void materializationPhysical(boolean retained) throws IOException {
+        var coordinator=coordinators.get(requests.readUTF());
+        if(coordinator==null)throw new IOException("Missing original physical publication Coordinator");
+        String principal=requests.readUTF(),tenant=requests.readUTF();
+        var name=new MaterializationAuthorityClient.Name(requests.readUTF(),requests.readUTF(),requests.readUTF());
+        var expected=java.util.UUID.fromString(requests.readUTF());
+        try(var client=new MetaClient(coordinator)){
+            var limit=Duration.ofSeconds(20);
+            var end=MetaCallDeadline.absoluteAfter(limit);
+            var budget=MetaCallDeadline.start(end,limit);
+            var membership=client.sourceCatalogAuthority(source).readTenantMembership(principal,
+                    OptionalLong.empty(),end,budget);
+            if(!(membership instanceof SourceCatalogAuthorityClient.ActiveTenantMembership active)
+                    ||!tenant.equals(active.tenant()))throw new IOException("Missing current materialization tenant");
+            var scope=new MaterializationAuthorityClient.Scope(tenant,principal,active.authorizationRevision(),0);
+            var authority=client.materializationAuthority(source);
+            if(retained){
+                var original=authority.retained(scope,name,expected,end,budget);
+                active.requireLive();budget.requireLive();original.wire().writeDelimitedTo(replies);
+            }else{
+                var physical=authority.physical(scope,name,expected,end,budget);
+                active.requireLive();budget.requireLive();physical.wire().writeDelimitedTo(replies);
+            }
+        }
+    }
+
     private void publication() throws IOException {
         var coordinator = coordinators.get(requests.readUTF());
         if (coordinator == null) throw new IOException("Missing publication Coordinator");
@@ -577,7 +642,8 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     replies.writeUTF(input.name().catalog());
                     replies.writeUTF(input.name().schema());
                     replies.writeUTF(input.name().table());
-                    replies.writeUTF(input.tableUuid().toString());
+                    replies.writeBoolean(input.logical());
+                    replies.writeUTF((input.logical()?input.logicalIncarnation():input.tableUuid()).toString());
                     replies.writeLong(selected.sourceHeadRevisions().get(i));
                 }
             }

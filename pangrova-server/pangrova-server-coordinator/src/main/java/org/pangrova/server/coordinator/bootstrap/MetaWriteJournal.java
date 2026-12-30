@@ -182,7 +182,7 @@ final class MetaWriteJournal implements ManagedWriteJournal {
             recordCandidate(proposal, deadline, workflow);
         }
 
-        void genesisCandidate(ManagedInsertAuthority.BlobGenesisApproval approved, EncodedIntent proposal,
+        void genesisCandidate(ManagedInsertAuthority.BlobExtentApproval approved, EncodedIntent proposal,
                 Instant deadline, MetaCallDeadline workflow) {
             if (!originalStarted.get() || authorization.lance().orElseThrow().selected() != approved
                     || proposal.discriminator() != org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_ACCEPT_VALUE
@@ -190,7 +190,7 @@ final class MetaWriteJournal implements ManagedWriteJournal {
             recordCandidate(proposal,deadline,workflow);
         }
 
-        void confirmGenesis(EncodedIntent proposal, String fingerprint, Instant deadline, MetaCallDeadline workflow) throws java.io.IOException {
+        void confirmExtent(ManagedInsertAuthority.BlobExtentApproval approved,EncodedIntent proposal,String fingerprint,long expectedHead, Instant deadline, MetaCallDeadline workflow) throws java.io.IOException {
             if (!entered.get() || committed) throw new IllegalStateException("No pending original SQL GENESIS proposal");
             var record=journal.resolveWrite(permit().original(),deadline,workflow).orElseThrow(
                     () -> new IllegalStateException("Original SQL GENESIS finalization remains unknown"));
@@ -198,7 +198,8 @@ final class MetaWriteJournal implements ManagedWriteJournal {
                     proposal.canonicalOriginalBody().toByteArray());
             var head=record.committedSourceHead();
             if (head.sourceKind()!=org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_ACCEPT
-                    || !record.commitFingerprint().equals(fingerprint) || head.expectedRevision()!=1 || head.committedRevision()!=2)
+                    || !record.commitFingerprint().equals(fingerprint) || expectedHead<=0 || head.expectedRevision()!=expectedHead
+                    || head.committedRevision()!=Math.addExact(expectedHead,1) || !head.table().equals(MetaLanceInsert.stableId(approved)))
                 throw new SecurityException("SQL journal did not commit original GENESIS");
             workflow.requireLive();confirm();
         }

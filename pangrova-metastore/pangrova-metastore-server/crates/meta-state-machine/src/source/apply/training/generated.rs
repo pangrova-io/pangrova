@@ -212,6 +212,131 @@ pub(super) fn transitions(
     }
     Ok(changes)
 }
+pub(in crate::source) fn reader_authorized(
+    selected: &mut Selected<'_, '_>,
+    row: &Row,
+    now: InstantValue,
+) -> io::Result<bool> {
+    let Some(owned) = load_acl(selected, &row.id.tenant, &row.principal)? else {
+        return Ok(false);
+    };
+    let refs = owned.refs();
+    let acl = owned.view(&refs);
+    let Ok(grants) = acl.scope_privileges(&row.principal, &row.id.tenant) else {
+        return Ok(false);
+    };
+    if grants
+        .require(
+            &row.id.catalog,
+            Some(&row.id.schema),
+            Some(&row.id.dataset),
+            "ALTER",
+        )
+        .is_err()
+        || !allowed(row, &grants)
+        || !media_authorized(selected, row, &acl)?
+        || !lineage::sources(selected, row, &acl, &grants)?
+        || !lineage::authorized(selected, row, &acl, now, false)?
+    {
+        return Ok(false);
+    }
+    Ok(!selected.exhausted)
+}
+
+fn held_pair(
+    selected: &mut Selected<'_, '_>,
+    binding: &Binding,
+    original: &dataset::Hold,
+    revision: u64,
+) -> io::Result<bool> {
+    let mut cut = None;
+    for c in pair(binding, original).0 {
+        let Some((at, SourceCell::Generation(actual))) =
+            selected.table_cell::<SourceCell>(c.key(selected.generation).map_err(err)?)?
+        else {
+            return Ok(false);
+        };
+        if *actual != c || cut.is_some_and(|old| old != at) || at > revision {
+            return Ok(false);
+        }
+        cut = Some(at);
+    }
+    Ok(!selected.exhausted && cut.is_some())
+}
+
+/// The revision-bound reverse index and actual primary must agree; a name prefix is not ownership.
+fn owned_export(selected:&mut Selected<'_, '_>,input:&gen::Submission)->io::Result<Option<(u64,Row)>> {
+    let k=Selection::Job(input.tenant.clone(),input.job.clone()).key(selected.generation).map_err(err)?;
+    let Some((revision,cell))=selected.table_cell::<SourceCell>(k)? else{return Ok(None);};
+    let SourceCell::TrainingDataset(index)=cell else{return Err(err("wrong Dataset reverse index"));};
+    let Cell::Job(id,job)=index.as_ref() else{return Err(err("wrong Dataset job selector"));};
+    let Some((at,row))=lookup(selected,id)? else{return Err(err("dangling Dataset export"));};
+    if at!=revision || id.tenant!=input.tenant || job!=&input.job
+        || row.control.job!=input.job || row.principal!=input.principal || !row.revision_indexes().contains(&index) {
+        return Err(err("foreign Dataset export index"));
+    }
+    Ok(Some((at,row)))
+}
+pub(in crate::source) fn can_fail_unissued(selected:&mut Selected<'_, '_>,input:&gen::Submission,now:InstantValue)->io::Result<bool>{
+    if input.execution_kind!="EXPORT" || input.artifact_type!="TABULAR_EXPORT" || !input.artifact.starts_with("training-dataset/") {
+        return Ok(false);
+    }
+    let Some((_,row))=owned_export(selected,input)? else{return Ok(false)};
+    Ok(row.control.stage==2 && !row.intent.is_empty() && row.expires>now && row.holds.iter().all(|h| h.phase==3)
+        && reader_authorized(selected,&row,now)? && !selected.exhausted)
+}
+
+/// Recheck the original Dataset at the Raft decision that authorizes a Worker lease / issue / completion.
+/// The former planner's positive read, or a different Dataset's pin, never authorizes dispatch.
+pub(in crate::source) fn export_dispatch(
+    selected: &mut Selected<'_, '_>,
+    input: &gen::Submission,
+    now: InstantValue,
+    until: InstantValue,
+) -> io::Result<bool> {
+    if input.execution_kind != "EXPORT"
+        || input.artifact_type != "TABULAR_EXPORT"
+        || !input.artifact.starts_with("training-dataset/")
+    {
+        return Ok(true);
+    }
+    let Some((revision, row)) = owned_export(selected,input)? else {
+        // Independent Generation jobs never acquire a Dataset hold by sharing an artifact prefix.
+        return Ok(!selected.exhausted);
+    };
+    if !row
+        .holds
+        .iter()
+        .any(|h| h.lance.is_some() || h.iceberg.as_ref().is_some_and(|i| !i.targets.is_empty()))
+    {
+        return Ok(true);
+    }
+    if input.principal != row.principal
+        || row.control.stage != 2
+        || row.control.job != input.job
+        || row.intent.is_empty()
+        || row.expires <= now
+        || until > row.expires
+        || row.holds.iter().any(|h| h.phase != 3)
+        || !reader_authorized(selected, &row, now)?
+    {
+        return Ok(false);
+    }
+    for h in &row.holds {
+        if let Some(source) = &h.iceberg {
+            for target in &source.targets {
+                let Some((binding, original)) = live(selected, &row, h, target)? else {
+                    return Ok(false);
+                };
+                if !held_pair(selected, &binding, &original, revision)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(!selected.exhausted)
+}
+
 pub(in crate::source) fn read(
     selected: &mut Selected<'_, '_>,
     s: &dataset::Selection,
@@ -247,27 +372,7 @@ pub(in crate::source) fn read(
     {
         return Ok(None);
     }
-    let Some(owned) = load_acl(selected, &row.id.tenant, &row.principal)? else {
-        return Ok(None);
-    };
-    let refs = owned.refs();
-    let acl = owned.view(&refs);
-    let Ok(grants) = acl.scope_privileges(&row.principal, &row.id.tenant) else {
-        return Ok(None);
-    };
-    if grants
-        .require(
-            &row.id.catalog,
-            Some(&row.id.schema),
-            Some(&row.id.dataset),
-            "ALTER",
-        )
-        .is_err()
-        || !allowed(&row, &grants)
-        || !media_authorized(selected, &row, &acl)?
-        || !lineage::sources(selected, &row, &acl, &grants)?
-        || !lineage::authorized(selected, &row, &acl, now, false)?
-    {
+    if !reader_authorized(selected, &row, now)? {
         return Ok(None);
     }
     let Some(h) = row
@@ -280,17 +385,8 @@ pub(in crate::source) fn read(
     let Some((b, original)) = live(selected, &row, h, &s.target)? else {
         return Ok(None);
     };
-    let mut cut = None;
-    for c in pair(&b, &original).0 {
-        let Some((at, SourceCell::Generation(actual))) =
-            selected.table_cell::<SourceCell>(c.key(selected.generation).map_err(err)?)?
-        else {
-            return Ok(None);
-        };
-        if *actual != c || cut.is_some_and(|old| old != at) || at > revision {
-            return Ok(None);
-        }
-        cut = Some(at);
+    if !held_pair(selected, &b, &original, revision)? {
+        return Ok(None);
     }
     let Some(bytes) = crate::source::generation::original(selected, &b.tenant, &b.job)? else {
         return Ok(None);

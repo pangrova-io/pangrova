@@ -25,6 +25,7 @@ public final class IcebergReadTaskContract {
 
     /** Checks the actual network task, independently of the Coordinator's selection. */
     public static TaskAdmissionSealRequest require(TaskRequest task, ByteString approval) {
+        if(approval.startsWith(SubmitTaskRequest.PROJECTION_PREFIX))return IcebergProjectedTask.require(task,approval);
         if (approval.startsWith(SubmitTaskRequest.ICEBERG_SCALAR_PREFIX)) {
             IcebergScalarTaskContract.require(task,approval);
             return CanonicalTaskAdmissionSeals.create(task);

@@ -200,6 +200,60 @@ final class ProcessMetaAuthority implements AutoCloseable {
         return ProcessPublication.read(replies);
     }
 
+    synchronized org.pangrova.metastore.client.MaterializationAuthorityClient.Physical materializationPhysical(
+            String coordinator,String name,java.util.UUID expected)throws IOException{
+        var parts=name.split("[.]",-1);
+        if(parts.length!=3)throw new IllegalArgumentException("Expected qualified logical materialization");
+        commands.write(72);
+        commands.writeUTF(coordinator);
+        commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT);
+        for(var part:parts)commands.writeUTF(part);
+        commands.writeUTF(expected.toString());
+        commands.flush();
+        response();
+        var wire=org.pangrova.protocol.meta.v1.MaterializationPhysicalObservation.parseDelimitedFrom(replies);
+        if(wire==null)throw new IOException("Missing original Native publication");
+        var physical=org.pangrova.metastore.client.MaterializationAuthorityClient.decodePhysicalOriginal(wire);
+        if(!physical.generation().generation().equals(expected)
+                ||!wire.getTenant().equals(ProcessSecurityAuthority.TENANT)
+                ||!wire.getPrincipal().equals(ProcessSecurityAuthority.USER)
+                ||!String.join(".",wire.getSelection().getCatalog(),wire.getSelection().getSchema(),
+                        wire.getSelection().getName()).equals(name))throw new IOException("Changed original publication");
+        return physical;
+    }
+
+    synchronized org.pangrova.metastore.client.MaterializationAuthorityClient.Retained materializationRetained(
+            String coordinator,String name,java.util.UUID expected)throws IOException{
+        var parts=name.split("[.]",-1);
+        if(parts.length!=3)throw new IllegalArgumentException("Expected qualified logical materialization");
+        commands.write(76);commands.writeUTF(coordinator);commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT);for(var part:parts)commands.writeUTF(part);
+        commands.writeUTF(expected.toString());commands.flush();response();
+        var wire=org.pangrova.protocol.meta.v1.MaterializationRetainedObservation.parseDelimitedFrom(replies);
+        if(wire==null)throw new IOException("Missing retained source publication");
+        var original=org.pangrova.metastore.client.MaterializationAuthorityClient.decodeRetainedOriginal(wire);
+        if(!original.generation().equals(expected)||!wire.getTenant().equals(ProcessSecurityAuthority.TENANT)
+                ||!wire.getPrincipal().equals(ProcessSecurityAuthority.USER)||!String.join(".",wire.getSelection().getCatalog(),
+                wire.getSelection().getSchema(),wire.getSelection().getName()).equals(name))throw new IOException("Changed retained source publication");
+        return original;
+    }
+
+    /** Independent official provider GET by exact object version only, never latest/HEAD or local catalog. */
+    byte[] readMaterializationObject(String uri,ExactObjectRevision ref,String digest)throws IOException{
+        if(ref.provider()!=StorageType.S3 ||ref.sizeBytes()<=0||ref.sizeBytes()>64L*1024*1024
+                ||!ref.matchesLocation(uri,ref.sizeBytes()))throw new IOException("Unsupported original physical receipt");
+        var location=org.pangrova.common.file.StorageObjectScope.canonical("s3",uri);
+        var response=objects.objects().getObjectAsBytes(software.amazon.awssdk.services.s3.model.GetObjectRequest.builder()
+                .bucket(location.getRawAuthority()).key(ref.objectKey()).versionId(ref.versionId()).build());
+        var body=response.asByteArray();
+        if(!ref.versionId().equals(response.response().versionId()) ||body.length!=ref.sizeBytes()
+                ||!org.pangrova.common.crypto.Sha256Digests.sha256Hex(body).equals(digest)){
+            throw new IOException("Materialization READ differed from original provider version");
+        }
+        return body;
+    }
+
     synchronized org.pangrova.protocol.meta.v1.RealtimeEventPublicationObservation eventHead(
             String coordinator, String name) throws IOException {
         target(42, coordinator, name);
@@ -354,6 +408,16 @@ final class ProcessMetaAuthority implements AutoCloseable {
         return org.pangrova.metastore.client.NativeIndexAcceptance.read(replies);
     }
 
+    synchronized java.util.Optional<RemoteRTreeEvidence> commitDrivenBloom(String coordinator,String schema,String table,
+            String index,IcebergHead head)throws IOException{
+        commands.write(75);
+        for(String part:List.of(coordinator,ProcessSecurityAuthority.USER,ProcessSecurityAuthority.TENANT,
+                head.deployment().catalog(),schema,table,index,head.deployment().incarnation(),head.table().toString(),head.digest()))
+            commands.writeUTF(part);
+        commands.writeLong(head.deployment().revision());commands.writeLong(head.revision());commands.writeLong(head.snapshot());
+        commands.flush();response();return RemoteRTreeEvidence.read(replies);
+    }
+
     synchronized java.util.Optional<RemoteRTreeEvidence> remoteRTree(String coordinator, String index, IcebergHead head)
             throws IOException {
         commands.write(65);
@@ -485,6 +549,18 @@ final class ProcessMetaAuthority implements AutoCloseable {
         if (head.version() < 0 || head.rows() < 0 || head.revision() <= 0
                 || head.version() == 0 && head.rows() != 0) throw new IOException("Invalid original Lance head");
         return head;
+    }
+
+    synchronized long installProtectedLance(String coordinator,String catalog,boolean mask,long version,String fingerprint,
+            String manifestSha256,Map<String,Integer> fields)throws IOException {
+        commands.write(74);commands.writeUTF(coordinator);commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT);commands.writeUTF(catalog);commands.writeUTF("default");commands.writeUTF("records");
+        commands.writeBoolean(mask);commands.writeLong(version);commands.writeUTF(fingerprint);commands.writeUTF(manifestSha256);
+        if(fields.isEmpty() || fields.size()>256)throw new IOException("Expected exact SDK fields");
+        commands.writeShort(fields.size());
+        for(var field:fields.entrySet().stream().sorted(Map.Entry.comparingByValue()).toList()){commands.writeInt(field.getValue());commands.writeUTF(field.getKey());}
+        commands.flush();response();
+        var revision=replies.readLong();if(revision<=0)throw new IOException("Missing original policy receipt");return revision;
     }
 
     synchronized OriginalLance lance(String coordinator, String catalog, String schema, String table) throws IOException {

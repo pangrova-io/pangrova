@@ -116,10 +116,11 @@ impl Transition<'_> {
                 if let Some(sql) = &i.genesis_sql {
                     let q=i.genesis_query().map_err(err)?;
                     if !selected.permits_quality_commit(route,&q,sql.rule_revision,sql.quality.as_ref(),clock,self.provider)?
-                        || selected.elected_lance_genesis(&head,&journal)?.is_none() {
+                        || !(if head.version==0 {selected.elected_lance_genesis(&head,&journal)?.is_some()}
+                        else {selected.positive_sql_blob(&head,clock)? && selected.has_sql_blob_election(&head,&journal)?}) {
                         return Err(PlanError::Denied);
                     }
-                } else if i.expected_base_version == 0 || !selected.lance_rules_absent(&i.source)? {
+                } else if i.expected_base_version == 0 || selected.positive_sql_blob(&head,clock)? || !selected.lance_rules_absent(&i.source)? {
                     // Never turn an unbound new version zero into an accepted foreground write.
                     return Err(PlanError::Denied);
                 }
@@ -233,6 +234,9 @@ impl Transition<'_> {
             // Only the actual elected-input stage lifecycle can create ObservedStage.
             // SourcePrepare contains no provider or worker receipt body to manufacture it.
             let genesis_stage=if matches!(&i.action,meta_protocol::source::prepare::SourcePrepareAction::SealGenesisObservation{..}){
+                if head.version>0 && !(selected.positive_sql_blob(&head,clock)? && selected.has_sql_blob_election(&head,&journal)?) {
+                    return Err(PlanError::Denied);
+                }
                 let Some(SourceCell::Stage(stage))=selected.source(published::original_stage_key(g,&i.fingerprint).map_err(err)?)? else{return Err(PlanError::Denied);};Some(stage)
             }else{None};
             let current = CurrentSourcePrepare {
@@ -374,6 +378,10 @@ impl Transition<'_> {
                 _ => return Err(err("source stage observation key wrong kind").into()),
             };
             let nominated=selected.original_stage_verifier(&w.fingerprint,&i.action)?;
+            let sql_extent_parent=head.version>0 && selected.positive_sql_blob(&head,clock)?;
+            if sql_extent_parent && !selected.has_sql_blob_election(&head,&journal)? {return Err(PlanError::Denied);}
+            if matches!(&i.action,SourceStageAction::Start{..}|SourceStageAction::Verify{..})
+                && nominated.is_some()!=(head.version==0 || sql_extent_parent) {return Err(PlanError::Denied);}
             let expected = match &i.action {
                 SourceStageAction::Start{..}|SourceStageAction::Verify{..} if nominated.is_some()=>nominated.as_deref().ok_or(PlanError::Denied)?,
                 SourceStageAction::Issue(issue) => &issue.producer,

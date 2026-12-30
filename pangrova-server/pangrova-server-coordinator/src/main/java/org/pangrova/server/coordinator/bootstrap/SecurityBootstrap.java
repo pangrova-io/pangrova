@@ -48,7 +48,8 @@ final class SecurityBootstrap {
         }
         config.requireAuthenticatedTenancy();
         var catalogs = new CoordinatorMetaCatalogAuthority(runtime, external, declarations.map(read ->
-                new MetaPaimonRead(read.projection(), read.secrets(), config.core().pluginDirectory())));
+                new MetaPaimonRead(read.projection(), read.secrets(), config.core().pluginDirectory())), declarations.map(read ->
+                new MetaProtectedLanceRead(read.projection(), config.core().pluginDirectory())));
         return new SecurityBootstrap(config, () -> new CoordinatorMetaAccessControl(catalogs, declarations));
     }
 

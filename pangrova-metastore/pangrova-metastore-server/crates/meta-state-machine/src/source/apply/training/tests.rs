@@ -29,7 +29,7 @@ fn create() -> Command {
                 source: "raw.lab.files".into(),
                 identity: [2; 32],
                 phase: 0,
-                paimon: None, iceberg: None,
+                paimon: None, iceberg: None, lance: None,
             }],
             intent: vec![],
             control: Control::default(),

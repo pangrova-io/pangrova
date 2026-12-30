@@ -1,12 +1,12 @@
 //! One selected stage or frame and its deterministic state changes.
 use super::{
+    CurrentStageWorker,
     inventory::{OriginalStageInitial, OriginalStageSlot, OriginalStageTerminal},
     observation::{
-        issue_observer, observe_candidate, stage_verified_objects,
-        verify_original_candidate_selection, OriginalStageRetirement,
+        OriginalStageRetirement, issue_observer, observe_candidate, stage_verified_objects,
+        verify_original_candidate_selection,
     },
     state::{SourceStageAction, SourceStageIntent, SourceStageState},
-    CurrentStageWorker,
 };
 use crate::storage::CodecError;
 
@@ -16,6 +16,7 @@ use crate::storage::CodecError;
 /// the shared receipt never itself grants a second dispatch.
 pub struct CurrentSourceStage<'a> {
     pub original: &'a crate::source::prepare::CurrentSourcePrepare<'a>,
+    pub nominated_verifier: Option<&'a super::StageWorker>,
     pub current_worker: CurrentStageWorker<'a>,
     pub stage: Option<&'a SourceStageState>,
     pub selected_input_frame: &'a crate::source::input::OriginalStageInputFrame,
@@ -52,7 +53,25 @@ impl SourceStageIntent {
         current
             .selected_input_frame
             .require_issue(allocation, issue)?;
+        let independent = matches!(
+            self.action,
+            SourceStageAction::Start { .. } | SourceStageAction::Verify { .. }
+        ) && (allocation.base_version == 0 || current.nominated_verifier.is_some());
+        if independent != current.nominated_verifier.is_some() {
+            return Err(CodecError::Inconsistent);
+        }
+        if let Some(v) = current.nominated_verifier {
+            if v.fence.identity == issue.producer.fence.identity
+                || v.certificate_sha256 == issue.producer.certificate_sha256
+                || matches!(&self.action,SourceStageAction::Start{verifier,..} if verifier.as_deref()!=Some(v))
+            {
+                return Err(CodecError::Inconsistent);
+            }
+        }
         let worker = match &self.action {
+            SourceStageAction::Start { .. } | SourceStageAction::Verify { .. } if independent => {
+                current.nominated_verifier.ok_or(CodecError::Inconsistent)?
+            }
             SourceStageAction::Issue(i) => &i.producer,
             SourceStageAction::IssueObserver { observer, .. } => &observer.observer,
             SourceStageAction::ObserveCandidate { .. } => {
@@ -148,6 +167,7 @@ impl SourceStageIntent {
                     SourceStageAction::Start {
                         ordinal,
                         original_start_sha256,
+                        ..
                     }
                     | SourceStageAction::Ack {
                         ordinal,
@@ -177,8 +197,13 @@ impl SourceStageIntent {
                             return Err(CodecError::Inconsistent);
                         }
                         let next = match action {
-                            SourceStageAction::Start { .. } => {
-                                slot.start(*original_start_sha256)?
+                            SourceStageAction::Start { verifier, .. } => {
+                                if verifier.as_deref() != current.nominated_verifier {
+                                    return Err(CodecError::Inconsistent);
+                                }
+                                let mut started = slot.start(*original_start_sha256)?;
+                                started.verifier = verifier.clone();
+                                started
                             }
                             SourceStageAction::Ack {
                                 original_response, ..
@@ -217,7 +242,7 @@ impl SourceStageIntent {
                         )?;
                         let pack =
                             terminal.verify(a, &state.issue, initial, current.slots, worker)?;
-                        state.terminal = Some(terminal);
+                        state.terminal = Some(Box::new(terminal));
                         cells.push(SourceCell::StageSlot(pack));
                     }
                     SourceStageAction::Retire { original_response } if state.phase() == 3 => {
@@ -261,6 +286,16 @@ impl SourceStageIntent {
                             observer,
                             worker,
                         )?;
+                        if let Some(frame)=&observer.selection_frame {
+                            let expected=crate::object::ImmutableObjectTarget{
+                                provider:frame.provider,scope_sha256:frame.scope_sha256,object_key:frame.object_key.clone(),
+                                size_bytes:frame.size_bytes,content_sha256:frame.content_sha256,
+                            };
+                            worker.selected_signed_source_release.frame_provider.require_target(&a.fingerprint,&expected)?;
+                            if frame.content_sha256!=observer.selection_sha256 || usize::try_from(frame.size_bytes).ok()!=Some(original_selection.len()) {
+                                return Err(CodecError::Inconsistent);
+                            }
+                        }
                         state.observer = Some(observer.clone());
                     }
                     SourceStageAction::ObserveCandidate { original_response }
@@ -286,7 +321,9 @@ impl SourceStageIntent {
                         // Bind the two provider metadata versions while their original verified slots still exist.
                         // This row cannot authorize deletion and never includes DATA, MEDIA or the Native pack.
                         let metadata = crate::source::lance::retention::Custody::observed(
-                            &observed, &state.issue, current.slots,
+                            &observed,
+                            &state.issue,
+                            current.slots,
                         )?;
                         cells.push(SourceCell::BlobMetadataCustody(Box::new(metadata)));
                         cells.push(SourceCell::ObservedStage(observed));

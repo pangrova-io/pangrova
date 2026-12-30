@@ -119,6 +119,13 @@ public abstract sealed class MetadataListRequest<R, E extends Exception>
                         org.pangrova.protocol.meta.v1.MaterializationHistoryRequest.Kind.GC)));
     }
 
+    public static MetadataListRequest<MaterializationAuthorityClient.Result,RuntimeException> materializationDependencyHistory(
+            MetadataReadSchema schema,MaterializationAuthorityClient.Scope scope,Optional<MaterializationAuthorityClient.Name> object,int limit){
+        if(!MATERIALIZATION_PUBLICATIONS.equals(schema))throw new IllegalArgumentException("Unsupported materialization publications read schema");
+        return new MaterializationPublications(schema,scope,Optional.of(new MaterializationAuthorityClient.HistorySelection(
+                object,limit,org.pangrova.protocol.meta.v1.MaterializationHistoryRequest.Kind.DEPENDENCIES)));
+    }
+
     private static final class MaterializationPublications
             extends MetadataListRequest<MaterializationAuthorityClient.Result, RuntimeException> {
         private final MaterializationAuthorityClient.Scope scope;

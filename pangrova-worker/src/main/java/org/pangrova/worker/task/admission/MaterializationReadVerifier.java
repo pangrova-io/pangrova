@@ -13,4 +13,9 @@ import java.io.IOException;
 public interface MaterializationReadVerifier {
     void verify(TaskRequest task, ByteString approval, TaskAdmissionProof.MaterializationReaderEvidence evidence,
             Runnable requireSameOriginalAuthorization) throws IOException;
+
+    default void verifyNativeInput(TaskRequest task,ByteString approval,ByteString evidence,
+            Runnable requireSameOriginalAuthorization)throws IOException {
+        throw new SecurityException("No independent original native materialization input reader");
+    }
 }

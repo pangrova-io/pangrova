@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.metadata.EmptyPaimonReadProof;
+import org.pangrova.connector.api.metadata.EmptySelectedRead;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
@@ -27,6 +28,7 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     private final UserIdentity user;
     private final CoordinatorMetaCatalogAuthority catalogs;
     private final Map<QualifiedTableName, Policy> selected = new HashMap<>();
+    private final Map<QualifiedTableName,SelectedTableRead> protectedLance = new HashMap<>();
     private final Map<QualifiedTableName, EmptyPolicy> empty = new HashMap<>();
     private final Map<QualifiedTableName, MetaReadPolicyScopes.ScopedPolicyReader> metadata;
     private CoordinatorMetaCatalogAuthority.Access access;
@@ -46,6 +48,11 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     public void requireSelected(SelectedTableRead read) {
         var key = read.name();
         if (metadata.containsKey(key) || empty.containsKey(key)) throw denied();
+        var restricted = protectedLance.get(key);
+        if(restricted!=null) {
+            if(!restricted.equals(read))throw denied();
+            catalogs.protectedLance().orElseThrow(MetaTableReadAuthorization::denied).require(access,read);return;
+        }
         var previous = selected.get(key);
         if (previous != null) {
             if (!previous.read().equals(read)) throw denied();
@@ -72,6 +79,10 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
             return;
         }
         if (ConnectorFormat.LANCE.formatName().equals(read.identity().format())) {
+            var restrictedReader=catalogs.protectedLance().filter(role->role.owns(read));
+            if(restrictedReader.isPresent()){
+                restrictedReader.orElseThrow().require(access,read);protectedLance.put(key,read);return;
+            }
             var current = catalogs.externalLance().orElseThrow(MetaTableReadAuthorization::denied)
                     .require(access, read);
             // Only an explicit whole-table GRANT bound to this exact signed registration
@@ -85,14 +96,14 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         selected.put(key, load(read, access).policy());
     }
 
-    private record EmptyPolicy(EmptyPaimonReadProof proof, ConnectorQueryAuthority owner,
+    private record EmptyPolicy(EmptySelectedRead proof, ConnectorQueryAuthority owner,
             Map<String, Column> columns) {}
 
     @Override
-    public void requireEmpty(EmptyPaimonReadProof proof, ConnectorQueryAuthority owner) {
-        var identity = proof.declaration();
+    public void requireEmpty(EmptySelectedRead proof, ConnectorQueryAuthority owner) {
+        var identity = proof;
         var key = identity.name();
-        if (metadata.containsKey(key) || selected.containsKey(key) || user == null
+        if (metadata.containsKey(key) || selected.containsKey(key) || protectedLance.containsKey(key) || user == null
                 || !identity.principal().equals(user.principal())
                 || !identity.tenant().equals(user.attributes().getOrDefault("tenant_id", identity.tenant()))) {
             throw denied();
@@ -100,8 +111,14 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         if (access == null) access = catalogs.read(identity.tenant(), user.principal());
         var previous = empty.get(key);
         if (previous != null && (previous.proof() != proof || previous.owner() != owner)) throw denied();
-        var binding = catalogs.paimon().orElseThrow(MetaTableReadAuthorization::denied)
-                .requireEmpty(access, proof, owner);
+        org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding;
+        if (proof instanceof EmptyPaimonReadProof paimon) {
+            binding=catalogs.paimon().orElseThrow(MetaTableReadAuthorization::denied).requireEmpty(access,paimon,owner);
+        } else if (proof instanceof MetaIcebergEmptyRead iceberg) {
+            binding=iceberg.recheck(access,owner);
+        } else {
+            throw denied();
+        }
         proof.requireBinding(binding);
         var columns = binding.schemaIdentity().orElseThrow().fields().stream()
                 .map(field -> new Column(field.fieldId().orElseThrow(MetaTableReadAuthorization::denied),
@@ -185,13 +202,25 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         return result;
     }
 
+    private MetaProtectedLanceRead.Rules restricted(QualifiedTableName key){
+        var issued=protectedLance.get(key);
+        return issued==null?null:catalogs.protectedLance().orElseThrow(MetaTableReadAuthorization::denied).require(access,issued);
+    }
+
     @Override public Optional<String> rowFilter(String catalog, String schema, String table) {
+        var restricted=restricted(new QualifiedTableName(catalog,schema,table));
+        if(restricted!=null)return Optional.of(restricted.row());
         if (emptyPolicy(new QualifiedTableName(catalog, schema, table)) != null) return Optional.empty();
         return policy(catalog, schema, table).rowFilter();
     }
 
     @Override public TableColumnMasks columnMasks(String catalog, String schema, String table) {
         var key = new QualifiedTableName(catalog, schema, table);
+        var protectedRead=restricted(key);
+        if(protectedRead!=null)return column->{
+            var actual=restricted(key);if(actual==null || !actual.names().contains(column))throw denied();
+            return actual.replacement().filter(v->v.name().equals(column)).map(v->Long.toString(v.constant()));
+        };
         var emptyRead = emptyPolicy(key);
         if (emptyRead != null) return column -> {
             if (!emptyRead.columns().containsKey(column) || emptyPolicy(key) == null) throw denied();
@@ -207,7 +236,7 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
     @Override public void requireSelect(String catalog, String schema, String table) {
         var key = new QualifiedTableName(catalog, schema, table);
         var binding = metadata.get(key);
-        if (user == null || binding == null || empty.containsKey(key)) throw denied();
+        if (user == null || binding == null || empty.containsKey(key) || protectedLance.containsKey(key)) throw denied();
         if (access == null) access = catalogs.read(user);
         access.requireLive();
         selected.computeIfAbsent(key, name -> binding.select(user.principal(), name, access));

@@ -55,6 +55,11 @@ public final class LanceManagedDeclarationFormat implements LanceDeclarationForm
     }
 
     @Override
+    public boolean stableTakeEligible(String catalog, SourceTableState original, long selectedVersion) {
+        return initial(catalog, original).stableTakeAt(selectedVersion);
+    }
+
+    @Override
     public SourceTableState project(String catalog, SourceTableState original, long version, long rows) {
         var base = initial(catalog, original);
         if (version < 0 || rows < 0 || version == 0 && rows != 0) {
@@ -85,6 +90,21 @@ public final class LanceManagedDeclarationFormat implements LanceDeclarationForm
         if (!LanceManagedBlobDeclaration.declared(table.properties())) return Optional.empty();
         return Optional.of(new LanceBlobGenesisSelection(initial(catalog, original), session, requireCurrent,
                 requireQualified, observation));
+    }
+
+    @Override
+    public ConnectorMetadata extentAppend(String catalog, SourceTableState head, AcceptedSourceSnapshot snapshot,
+            ConnectorSession session, Runnable requireCurrent, Runnable requireQualified,
+            Function<java.util.List<String>, org.pangrova.connector.api.metadata.NativeDatasetInputSchema> observation) {
+        var table=LanceCatalogStore.decode(head);
+        if (!catalog.equals(table.catalog()) || !catalog.equals(snapshot.deployment().catalog())
+                || !table.tableId().equals(snapshot.tableId()) || !table.datasetUri().equals(snapshot.datasetUri())
+                || !table.tenantId().equals(snapshot.tenant()) || table.version()!=snapshot.version()
+                || !java.util.Arrays.equals(table.schemaFence(),snapshot.schemaSha256())
+                || !LanceManagedBlobDeclaration.declared(table.properties())) {
+            throw new IllegalArgumentException("Expected original SQL-accepted Blob APPEND parent");
+        }
+        return new LanceBlobAppendSelection(table,session,snapshot,requireCurrent,requireQualified,observation);
     }
 
     @Override

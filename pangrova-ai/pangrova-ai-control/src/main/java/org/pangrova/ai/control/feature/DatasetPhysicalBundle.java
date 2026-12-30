@@ -100,7 +100,10 @@ public final class DatasetPhysicalBundle implements AutoCloseable {
         bundlePath = second;
     }
 
-    public void add(Member member) {
+    public void add(Member member) { addVerified(member); }
+
+    /** Returns precisely the locator verified and added to this bundle, without reparsing the descriptor. */
+    public DatasetPhysicalLocator addVerified(Member member) {
         if (closed || root != null || slots.size() >= DatasetPhysicalManifest.MAX_ROOT_MEMBERS) throw invalid();
         var verified = verifier.verify(member);
         if (!locators.add(locationKey(verified))) throw invalid();
@@ -114,6 +117,7 @@ public final class DatasetPhysicalBundle implements AutoCloseable {
             members.seek(offset);
             members.write(bytes);
             slots.put(member.memberId(), new Slot(offset, bytes.length, cost));
+            return verified.locator();
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }

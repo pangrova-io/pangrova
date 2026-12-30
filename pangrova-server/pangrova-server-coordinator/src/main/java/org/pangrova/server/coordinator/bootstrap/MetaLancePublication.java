@@ -75,6 +75,14 @@ final class MetaLancePublication implements OrdinaryFileCustodyExchange.Publicat
             MetaWriteJournal.Selected selected) {
         if (!selected.permit().equals(permit)) throw new SecurityException("Changed Lance write authorization");
         selected.requireCommit(intent.commitContext());
+        if (approval instanceof org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.BlobExtentApproval genesis) {
+            try (var client=controls.get()) {
+                var stage=MetaLanceInsert.accepted(approval).genesisStage(runtime,intent,roster,client);
+                return stage.publish(stage.prepare(),genesis,selected);
+            } catch (java.io.IOException unresolved) {
+                throw new java.io.UncheckedIOException("Original GENESIS publication could not be confirmed", unresolved);
+            }
+        }
         var frozen = frozenStage(approval, intent);
         var owner = permit.original().owner().anchor();
         var limit = MetaCallDeadline.absoluteAfter(BUDGET);

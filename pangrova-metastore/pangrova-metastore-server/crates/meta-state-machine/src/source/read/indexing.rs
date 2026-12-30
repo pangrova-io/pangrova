@@ -2,6 +2,7 @@
 //! Resolve the tenant, ACL, table UUID and declarations from the same Meta cut.
 use super::*;
 mod retained;
+mod reference;
 mod native;
 use meta_protocol::{
     command::InstantValue,
@@ -23,6 +24,7 @@ pub fn read_index_directory(
     now: InstantValue,
     membership: PersistedStoredMembership,
     limits: crate::ApplyLimits,
+    provider:&rustls::crypto::CryptoProvider,
 ) -> io::Result<Option<Observation>> {
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
     let Some(valid_through) = selected_reader_deadline(&mut selected, route, actor, now)? else {
@@ -53,6 +55,10 @@ pub fn read_index_directory(
         table: q.name.table.clone(),
         table_uuid,
     };
+    if let Some(lookup)=&q.reference {
+        if q.retained || q.detail.as_ref()!=Some(&lookup.id){return Ok(None)}
+        return reference::read(&mut selected,q,&target,route,actor,lookup,now,valid_through,provider);
+    }
     if q.retained {
         return retained::read(&mut selected,q,&target,now,valid_through);
     }
@@ -186,7 +192,7 @@ pub fn read_index_directory(
         publication = Some(*record);
     }
     Ok((!selected.exhausted).then_some(Observation {
-        native:None,
+        reference:None,native:None,
         retention: None,
         active,
         publication,

@@ -18,6 +18,7 @@ pub mod publication;
 pub mod remote;
 pub mod native;
 pub mod rebuild;
+pub mod reference;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -292,6 +293,7 @@ impl Directory {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Query {
+    pub reference: Option<reference::observation::Lookup>,
     pub retained: bool,
     pub detail: Option<build::Id>,
     pub name: crate::source::acl::TableIdentity,
@@ -308,6 +310,7 @@ pub struct Retention {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Observation {
+    pub reference: Option<Vec<u8>>,
     pub native:Option<native::ResultPointer>,
     pub retention: Option<Retention>,
     pub active: Vec<publication::Head>,

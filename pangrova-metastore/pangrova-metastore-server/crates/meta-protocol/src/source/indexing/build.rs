@@ -208,6 +208,9 @@ pub enum Action {
     AckObject(Slot, crate::object::ImmutableObjectRef),
     SealObject(Mapping),
     ReconcileCommit(super::rebuild::Reconcile),
+    StartReference(Box<super::reference::Draft>),
+    VerifyReference(Box<super::reference::observation::Witness>),
+    AckReference { attach: bool, draft: Hash, started_at: u64, original: crate::object::ImmutableObjectRef },
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Intent {
@@ -230,6 +233,9 @@ impl Intent {
         Ok(value)
     }
     pub fn transport_subject(&self) -> (RootActorRole, Hash, Option<u64>) {
+        if let Action::VerifyReference(w)=&self.action {
+            return (RootActorRole::Coordinator,w.observer.certificate_sha256,Some(w.observer.enrollment_revision));
+        }
         (
             RootActorRole::Coordinator,
             self.owner.certificate,
@@ -259,12 +265,22 @@ impl Intent {
             Action::AckObject(..) => 12,
             Action::SealObject(_) => 13,
             Action::ReconcileCommit(_) => 14,
+            Action::StartReference(_) => 15,
+            Action::AckReference{..} => 16,
+            Action::VerifyReference(_) => 17,
         });
         if self.nonce == [0; 16] {
             return Err(CodecError::Bounds);
         }
         p.extend(self.nonce);
         match &self.action {
+            Action::StartReference(d) => d.append(p)?,
+            Action::VerifyReference(w) => w.append(p)?,
+            Action::AckReference{attach,draft,started_at,original} => {
+                require_hash(draft)?; if *started_at==0{return Err(CodecError::Bounds)}
+                p.push(u8::from(*attach));p.extend(draft);p.extend(started_at.to_be_bytes());
+                original.append(p,super::reference::MAX)?;
+            }
             Action::ReconcileCommit(proof) => proof.append(p)?,
             Action::Reserve(slot) => slot.append(p)?,
             Action::Seal(mapping) if mapping.original.is_none() => mapping.append(p)?,
@@ -319,6 +335,10 @@ impl Intent {
             ),
             13 => Action::SealObject(Mapping::read(r)?),
             14 => Action::ReconcileCommit(super::rebuild::Reconcile::read(r)?),
+            17 => Action::VerifyReference(Box::new(super::reference::observation::Witness::read(r)?)),
+            15 => Action::StartReference(Box::new(super::reference::Draft::read(r)?)),
+            16 => Action::AckReference{attach:match r.u8()?{0=>false,1=>true,_=>return Err(CodecError::Kind)},draft:hash(r)?,started_at:r.u64()?,
+                original:crate::object::ImmutableObjectRef::read(r,super::reference::MAX)?},
             _ => return Err(CodecError::Kind),
         };
         Ok(Self {

@@ -10,6 +10,7 @@ pub(super) enum Export {
     Waiting,
     Published,
     Cancelled(u32),
+    Failed(u32),
 }
 
 pub(super) fn disposition(selected: &mut Selected<'_, '_>, row: &Row) -> io::Result<Export> {
@@ -19,6 +20,14 @@ pub(super) fn disposition(selected: &mut Selected<'_, '_>, row: &Row) -> io::Res
         return Ok(Export::Waiting);
     }
     let g = selected.generation;
+    use meta_protocol::source::generation::execution_digest;
+    use std::fmt::Write;
+    let mut execution=String::from("artifact:");
+    for b in execution_digest(tenant,job){write!(&mut execution,"{b:02x}").map_err(err)?;}
+    // Neither wall-clock expiry nor worker completion is an execution-retirement receipt.
+    if !selected.execution_anchor(&execution,|_|true)?.is_some_and(|(_,a)|a.retired) {
+        return Ok(Export::Waiting);
+    }
     let published = publication_key(g, tenant, job).map_err(err)?;
     if let Some(cell) = selected.source(published)? {
         return match cell {
@@ -76,6 +85,9 @@ pub(super) fn disposition(selected: &mut Selected<'_, '_>, row: &Row) -> io::Res
             return Ok(Export::Waiting);
         }
         receipts += 1;
+    }
+    if let Some(f)=state.failure {
+        return Ok(if u32::from(f.reported)==receipts{Export::Failed(receipts)}else{Export::Waiting});
     }
     Ok(Export::Cancelled(receipts))
 }

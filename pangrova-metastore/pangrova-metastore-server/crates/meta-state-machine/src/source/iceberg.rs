@@ -850,6 +850,9 @@ fn plan_inner(selected:&mut Selected<'_,'_>,intent:&ManagedIcebergCatalogIntent,
             {
                 return Ok(PlanDecision::Conflict);
             }
+            if crate::source::apply::retained::has_source_holds(selected, existing.table_uuid)? {
+                return Ok(PlanDecision::Conflict);
+            }
             let outcome = ManagedIcebergCatalogOutcome {
                 action: 7,
                 catalog: intent.catalog.clone(),
@@ -967,7 +970,7 @@ pub(crate) fn read(
             names: Vec::new(),
         });
     }
-    if implicit_schemas && !matches!(query, ManagedIcebergCatalogQuery::PaimonSchema { .. } | ManagedIcebergCatalogQuery::PaimonReader { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDataset { .. }) {
+    if implicit_schemas && !matches!(query, ManagedIcebergCatalogQuery::PaimonSchema { .. } | ManagedIcebergCatalogQuery::PaimonReader { .. } | ManagedIcebergCatalogQuery::PaimonPrivateDataset { .. } | ManagedIcebergCatalogQuery::PaimonPrivateWriter { .. }) {
         // Only the names-only SQL projection is common across formats.
         let Some(names) = read.visible_names.as_mut() else {
             return Ok(None);
@@ -986,6 +989,14 @@ pub(crate) fn read(
         return Ok(Some(read));
     }
     match query {
+        ManagedIcebergCatalogQuery::PaimonPrivateWriter { namespace, table, query_id } => {
+            use super::table::declaration::private_writer::{parent, Issuer};
+            let Some(schema) = parent(&mut selected, tenant, principal, catalog, &descriptor.incarnation,
+                    descriptor.revision, namespace, table, query_id, Issuer::Coordinator(transport), target, now)?
+                else { return Ok(None); };
+            read.paimon_schema = Some(schema);
+            read.present = true;
+        }
         ManagedIcebergCatalogQuery::PaimonPrivateDataset { namespace, table, owner, purpose } => {
             let Some(schema) = super::table::declaration::private_dataset::authorized(
                 &mut selected, &descriptor, tenant, &privileges, namespace, table, &acl.direct_roles,

@@ -84,20 +84,34 @@ public final class TrainingDatasetClient {
         }
     }
 
-    public record Hold(String source, ByteString identity, Phase phase, Optional<PaimonHold> paimon, Optional<IcebergHold> iceberg) {
+    public record LanceHold(String owner, String physicalId, long snapshot,
+            ByteString membership, ByteString manifest, ByteString schema) {
+        public LanceHold {
+            if (owner.isBlank() || physicalId.isBlank() || snapshot <= 0) throw invalid(INVALID);
+            for (var hash : List.of(membership, manifest, schema))
+                SourceAuthorityChecks.requireNonzeroDigest(hash.toByteArray(), "Dataset ordinary Lance source");
+        }
+    }
+
+    public record Hold(String source, ByteString identity, Phase phase, Optional<PaimonHold> paimon,
+            Optional<IcebergHold> iceberg, Optional<LanceHold> lance) {
+        public Hold(String source, ByteString identity, Phase phase, Optional<PaimonHold> paimon,
+                Optional<IcebergHold> iceberg) { this(source, identity, phase, paimon, iceberg, Optional.empty()); }
+
         public Hold(String source, ByteString identity, Phase phase, Optional<PaimonHold> paimon) {
             this(source, identity, phase, paimon, Optional.empty());
         }
 
         public Hold {
             Objects.requireNonNull(paimon); Objects.requireNonNull(iceberg);
-            if (paimon.isPresent() && iceberg.isPresent()) throw invalid(INVALID);
+            Objects.requireNonNull(lance);
+            if ((paimon.isPresent() ? 1 : 0) + (iceberg.isPresent() ? 1 : 0) + (lance.isPresent() ? 1 : 0) > 1) throw invalid(INVALID);
             if (source.isBlank() || phase == null) throw invalid(INVALID);
             identity = MetaWireCodec.snapshot(identity);
             SourceAuthorityChecks.requireNonzeroDigest(identity.toByteArray(), "Dataset source");
         }
 
-        public Hold at(Phase next) { return new Hold(source, identity, next, paimon, iceberg); }
+        public Hold at(Phase next) { return new Hold(source, identity, next, paimon, iceberg, lance); }
     }
 
     public record Lease(String id, String principal, String owner, String incarnation,
@@ -127,8 +141,13 @@ public final class TrainingDatasetClient {
 
     public record Control(int stage, String job, ByteString records, List<Lease> reads, List<MediaSource> media,
             List<MediaStage> stages, List<ByteString> pins, List<ByteString> reservations,
-            Optional<TrainingMediaRelease> publication) {
+            Optional<TrainingMediaRelease> publication,boolean exportReleaseClaimed) {
+        public Control(int stage,String job,ByteString records,List<Lease> reads,List<MediaSource> media,List<MediaStage> stages,
+                List<ByteString> pins,List<ByteString> reservations,Optional<TrainingMediaRelease> publication){
+            this(stage,job,records,reads,media,stages,pins,reservations,publication,false);
+        }
         public Control {
+            if(exportReleaseClaimed && (stage<5 || job.isEmpty())) throw invalid(INVALID);
             records = MetaWireCodec.snapshot(records);
             reads = List.copyOf(reads);
             media = List.copyOf(media);
@@ -224,7 +243,7 @@ public final class TrainingDatasetClient {
                         case ENTERED -> 2;
                         case PINNED -> 3;
                     };
-                    out.writeByte(phase | (hold.paimon().isPresent() ? 0x80 : hold.iceberg().isPresent() ? (hold.iceberg().orElseThrow().targets().isEmpty() ? 0x40 : 0x60) : 0));
+                    out.writeByte(phase | (hold.paimon().isPresent() ? 0x80 : hold.iceberg().isPresent() ? (hold.iceberg().orElseThrow().targets().isEmpty() ? 0x40 : 0x60) : hold.lance().isPresent() ? 0x20 : 0));
                     if (hold.paimon().isPresent()) {
                         var original = hold.paimon().orElseThrow();
                         text(out, original.owner(), MAX_TEXT);
@@ -246,11 +265,18 @@ public final class TrainingDatasetClient {
                             out.writeShort(original.targets().size());for(var target:original.targets())text(out,target,MAX_TEXT);
                         }
                     }
+                    if (hold.lance().isPresent()) {
+                        var original = hold.lance().orElseThrow();
+                        text(out, original.owner(), MAX_TEXT);
+                        text(out, original.physicalId(), MAX_TEXT);
+                        out.writeLong(original.snapshot());
+                        original.membership().writeTo(out); original.manifest().writeTo(out); original.schema().writeTo(out);
+                    }
                 }
                 out.writeShort(intent.size());
                 out.write(intent.toByteArray());
                 boolean custody = !control.pins().isEmpty() || !control.reservations().isEmpty();
-                int tag = control.stage() | (control.publication().isPresent() ? 0x20 : 0)
+                int tag = control.stage() | (control.exportReleaseClaimed()?0x10:0) | (control.publication().isPresent() ? 0x20 : 0)
                         | (custody ? 0x40 : 0) | (control.media().isEmpty() ? 0 : 0x80);
                 out.writeByte(tag);
                 if (!control.media().isEmpty()) {
@@ -306,7 +332,14 @@ public final class TrainingDatasetClient {
     }
 
     public record Observed(long revision, Row row, boolean readAuthorized, boolean retired,
-            long authorizationRevision, boolean lineageAvailable, boolean physicalReadAuthorized, OptionalInt cancelledReceiptCount) {}
+            long authorizationRevision, boolean lineageAvailable, boolean physicalReadAuthorized, OptionalInt cancelledReceiptCount,
+            OptionalInt failedReceiptCount,boolean publishedExportDrained) {
+        public Observed(long revision,Row row,boolean readAuthorized,boolean retired,long authorizationRevision,boolean lineageAvailable,
+                boolean physicalReadAuthorized,OptionalInt cancelledReceiptCount){
+            this(revision,row,readAuthorized,retired,authorizationRevision,lineageAvailable,physicalReadAuthorized,cancelledReceiptCount,
+                    OptionalInt.empty(),false);
+        }
+    }
 
     /** Only a proven conflict permits IF NOT EXISTS to compare retained content. */
     public static final class Conflict extends IllegalStateException {
@@ -352,7 +385,8 @@ public final class TrainingDatasetClient {
                 var source = string(in);
                 var identity = ByteString.copyFrom(in.readNBytes(32));
                 int phase = in.readUnsignedByte();
-                if ((phase & 0x20)!=0 && (phase & 0x40)==0) throw invalid(INVALID);
+                int kind = phase & 0xe0;
+                if (kind != 0 && kind != 0x20 && kind != 0x40 && kind != 0x60 && kind != 0x80) throw invalid(INVALID);
                 holds.add(new Hold(source, identity, switch (phase & 0x1f) {
                     case 0 -> Phase.ABSENT;
                     case 1 -> Phase.INTENDED;
@@ -364,11 +398,13 @@ public final class TrainingDatasetClient {
                         ByteString.copyFrom(in.readNBytes(32)))), (phase & 0x40)==0 ? Optional.empty() : Optional.of(new IcebergHold(
                         string(in),new UUID(in.readLong(),in.readLong()),in.readLong(),string(in),in.readLong(),
                         ByteString.copyFrom(in.readNBytes(32)),ByteString.copyFrom(in.readNBytes(32)),ByteString.copyFrom(in.readNBytes(32)),
-                        (phase&0x20)==0?List.of():targetColumns(in)))));
+                        (phase&0x20)==0?List.of():targetColumns(in))), kind != 0x20 ? Optional.empty() : Optional.of(
+                                new LanceHold(string(in), string(in), in.readLong(), ByteString.copyFrom(in.readNBytes(32)),
+                                        ByteString.copyFrom(in.readNBytes(32)), ByteString.copyFrom(in.readNBytes(32))))));
             }
             var intent = bytes(in, MAX_INTENT);
             int tag = in.readUnsignedByte();
-            int stage = tag & 0x1f;
+            int stage = tag & 0x0f;
             var media = new ArrayList<MediaSource>();
             if ((tag & 0x80) != 0) {
                 int size = in.readUnsignedShort();
@@ -406,7 +442,7 @@ public final class TrainingDatasetClient {
                         ByteString.copyFrom(in.readNBytes(32)), bytes(in, MAX_INTENT)));
             }
             var row = new Row(id, principal, expires, document, holds, intent,
-                    new Control(stage, job, records, reads, media, stages, pins, reservations, publication));
+                    new Control(stage, job, records, reads, media, stages, pins, reservations, publication,(tag&0x10)!=0));
             if (!value.equals(ByteString.copyFrom(row.canonical()))) throw invalid(INVALID);
             return row;
         } catch (IOException malformed) {
@@ -417,6 +453,12 @@ public final class TrainingDatasetClient {
     /** A missing row is returned only from a successful and unexpired ReadIndex observation. */
     public Optional<Observed> find(Key key, Instant deadline, MetaCallDeadline workflow) {
         return select(at(key), deadline, workflow, row -> key.equals(row.key()));
+    }
+
+    /** The authoritative clock from the same ReadIndex as the selected original (not local wall time). */
+    public record Timed(Observed value, Instant observedAt) {}
+    public Optional<Timed> findAt(Key key, Instant deadline, MetaCallDeadline workflow) {
+        return selectAt(at(key), deadline, workflow, row -> key.equals(row.key()));
     }
 
     /** Explicit expensive original-source authorization; ordinary reads never run this proof. */
@@ -462,6 +504,11 @@ public final class TrainingDatasetClient {
 
     private Optional<Observed> select(ReadTrainingDatasetRequest.Builder selector, Instant deadline,
             MetaCallDeadline workflow, java.util.function.Predicate<Row> matches) {
+        return selectAt(selector,deadline,workflow,matches).map(Timed::value);
+    }
+
+    private Optional<Timed> selectAt(ReadTrainingDatasetRequest.Builder selector, Instant deadline,
+            MetaCallDeadline workflow, java.util.function.Predicate<Row> matches) {
         var request = selector.setRoute(route).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).build();
         var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadTrainingDatasetMethod(),
                 ReadTrainingDatasetResponse.parser(), MAX_FRAME);
@@ -481,8 +528,11 @@ public final class TrainingDatasetClient {
         if (!request.hasReadId() && (result.getReadAuthorized() || result.getExecutionRetired())
                 || request.getVersion() == 0 && result.getLineageAvailable()
                 || !request.getPhysicalSnapshot() && result.getPhysicalReadAuthorized()) throw invalid(INVALID);
-        if (result.hasCancelledReceiptCount() && (request.getVersion() == 0 || result.getRevision() == 0
-                || result.getCancelledReceiptCount() < 0)) throw invalid(INVALID);
+        int terminalProofs=(result.hasCancelledReceiptCount()?1:0)+(result.hasFailedReceiptCount()?1:0)+(result.getPublishedExportDrained()?1:0);
+        if(terminalProofs>1 || terminalProofs>0 && (request.getSelectorCase()!=ReadTrainingDatasetRequest.SelectorCase.SELECTOR_NOT_SET
+                || request.getVersion()<=0 || result.getRevision()<=0 || result.getCancelledReceiptCount()<0 || result.getFailedReceiptCount()<0)) {
+            throw invalid(INVALID);
+        }
         if (result.getRevision() == 0) {
             if (result.getReadAuthorized() || result.getExecutionRetired() || result.getLineageAvailable()
                     || result.getPhysicalReadAuthorized()) {
@@ -497,13 +547,14 @@ public final class TrainingDatasetClient {
         var row = decode(value);
         if (!matches.test(row) || result.getPhysicalReadAuthorized() && (row.control().stage() != 1
                 || row.holds().isEmpty() || row.holds().stream().anyMatch(hold -> hold.phase() != Phase.PINNED))
-                || result.hasCancelledReceiptCount()
+                || terminalProofs>0
                 && (row.control().stage() < 5 || row.control().job().isEmpty())) throw invalid(INVALID);
         workflow.requireLive();
         if (result.getAuthorizationRevision() <= 0) throw invalid(INVALID);
-        return Optional.of(new Observed(result.getRevision(), row, result.getReadAuthorized(),
+        return Optional.of(new Timed(new Observed(result.getRevision(), row, result.getReadAuthorized(),
                 result.getExecutionRetired(), result.getAuthorizationRevision(), result.getLineageAvailable(), result.getPhysicalReadAuthorized(),
-                result.hasCancelledReceiptCount() ? OptionalInt.of(result.getCancelledReceiptCount()) : OptionalInt.empty()));
+                result.hasCancelledReceiptCount() ? OptionalInt.of(result.getCancelledReceiptCount()) : OptionalInt.empty(),
+                result.hasFailedReceiptCount()?OptionalInt.of(result.getFailedReceiptCount()):OptionalInt.empty(),result.getPublishedExportDrained()),observed));
     }
 
     /** Conditional transitions. Only a fresh ENTERED response permits an external source pin. */

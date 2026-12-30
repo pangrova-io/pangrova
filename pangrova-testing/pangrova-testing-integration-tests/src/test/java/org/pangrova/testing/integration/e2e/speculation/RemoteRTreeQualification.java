@@ -85,6 +85,8 @@ final class RemoteRTreeQualification {
             String dropped = sql.unwrap(org.pangrova.client.jdbc.PangrovaStatement.class)
                     .lastAcceptedSubmission().orElseThrow().queryId();
             ScalarIndexReadAssertions.requireCounts(processes, dropped, 0, 0);
+            assertThat(dropped).isNotEqualTo(indexed).isNotEqualTo(baseline);
+            assertThat(indexed).isNotEqualTo(baseline);
             if (wire != null) assertThat(wire.requests()).noneMatch(request -> request.path().endsWith(".idx")
                     && ("GET".equals(request.method()) || "HEAD".equals(request.method())));
         }

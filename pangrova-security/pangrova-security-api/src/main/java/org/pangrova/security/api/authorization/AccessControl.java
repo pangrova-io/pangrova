@@ -1,7 +1,7 @@
 package org.pangrova.security.api.authorization;
 
 import org.pangrova.connector.api.metadata.SelectedTableRead;
-import org.pangrova.connector.api.metadata.EmptyPaimonReadProof;
+import org.pangrova.connector.api.metadata.EmptySelectedRead;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.common.api.annotation.Stable;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
@@ -71,7 +71,7 @@ public interface AccessControl
         }
 
         /** Recheck an original query-bound empty declaration; never infer it from a missing snapshot. */
-        default void requireEmpty(EmptyPaimonReadProof proof, ConnectorQueryAuthority owner) {
+        default void requireEmpty(EmptySelectedRead proof, ConnectorQueryAuthority owner) {
             throw new AuthorizationDeniedException("Selected empty table authorization is unavailable");
         }
 

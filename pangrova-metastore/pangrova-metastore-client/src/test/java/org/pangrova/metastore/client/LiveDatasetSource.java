@@ -34,7 +34,11 @@ record LiveDatasetSource(String root, UUID uuid, String first, SourceBootstrapCo
     }
 
     static LiveDatasetSource read(Path directory) throws IOException {
-        try (var in = new DataInputStream(Files.newInputStream(directory.resolve("dataset.source")))) {
+        return readFile(directory.resolve("dataset.source"));
+    }
+
+    static LiveDatasetSource readFile(Path receipt) throws IOException {
+        try (var in = new DataInputStream(Files.newInputStream(receipt))) {
             String root = in.readUTF();
             var uuid = UUID.fromString(in.readUTF());
             long id = in.readLong();
@@ -52,25 +56,34 @@ record LiveDatasetSource(String root, UUID uuid, String first, SourceBootstrapCo
         }
     }
 
-    SourceBootstrapCodec.Row policy() {
-        return SourceBootstrapCodec.aclIcebergRead("tenant-a", "lake", "raw", "source", "iceberg-inc", uuid,
+    SourceBootstrapCodec.Row policy() { return policy("source"); }
+
+    SourceBootstrapCodec.Row policy(String table) {
+        return SourceBootstrapCodec.aclIcebergRead("tenant-a", "lake", "raw", table, "iceberg-inc", uuid,
                 new SourceBootstrapCodec.ReadSubject("owner", 1, List.of("dataset-owner")), snapshot, Optional.empty(),
                 List.of(new SourceBootstrapCodec.ReadColumn(1, "label", true, Optional.empty())));
     }
 
     void register(ManagedIcebergCatalogAuthorityClient client) {
         commit(client, new ManagedIcebergCatalogIntentCodec.CreateNamespace("raw", Map.of()));
+        registerTable(client, "source");
+    }
+
+    void registerTable(ManagedIcebergCatalogAuthorityClient client, String table) {
         long prior = commit(client, new ManagedIcebergCatalogIntentCodec.CreateTable(
-                "raw", "source", uuid, root, first, 2, Optional.empty()));
+                "raw", table, uuid, root, first, 2, Optional.empty()), table);
         assertEquals(snapshot.headRevision(), commit(client, new ManagedIcebergCatalogIntentCodec.CommitTable(
-                "raw", "source", uuid, prior, first, 2, snapshot.metadataLocation(), Optional.empty())));
+                "raw", table, uuid, prior, first, 2, snapshot.metadataLocation(), Optional.empty()), table));
     }
 
     private static long commit(ManagedIcebergCatalogAuthorityClient client, ManagedIcebergCatalogIntentCodec.Action action) {
+        return commit(client,action,"source");
+    }
+    private static long commit(ManagedIcebergCatalogAuthorityClient client, ManagedIcebergCatalogIntentCodec.Action action, String table) {
         var intent = client.intent("tenant-a", "lake-owner", "lake", "iceberg-inc", 1, action);
         var timeout = Duration.ofSeconds(10);
         var end = MetaCallDeadline.absoluteAfter(timeout);
-        var result = client.mutate(intent, ByteString.copyFromUtf8("dataset-" + action.tag()), end,
+        var result = client.mutate(intent, ByteString.copyFromUtf8("dataset-" + action.tag() + ("source".equals(table) ? "" : "-" + table)), end,
                 MetaCallDeadline.start(end, timeout));
         return assertInstanceOf(ManagedIcebergCatalogAuthorityClient.Committed.class, result,
                 result::toString).receipt().headRevision();

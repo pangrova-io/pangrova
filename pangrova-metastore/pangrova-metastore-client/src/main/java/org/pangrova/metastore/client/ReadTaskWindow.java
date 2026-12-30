@@ -133,7 +133,8 @@ public final class ReadTaskWindow {
         private boolean externalWrite() {
             return window.startsWith(ByteString.copyFromUtf8("lance-ordinary/v1/"))
                     || remoteShuffle() || compaction || this == INSERT || this == PAIMON_INSERT || event != null
-                    || window.equals(ByteString.copyFromUtf8(MATERIALIZATION));
+                    || (window.equals(ByteString.copyFromUtf8(MATERIALIZATION))
+                    || window.equals(ByteString.copyFromUtf8("materialization-empty-output/v1")));
         }
 
         private Source(TaskRequest event) {
@@ -155,6 +156,8 @@ public final class ReadTaskWindow {
         }
 
         /** Keep the admitted source for the terminal Native report, including its original split ID. */
+        public static Source nativeAnn(DataSplit split) { return managed(split, "native-ann-read-output/v1"); }
+
         public static Source iceberg(DataSplit split) {
             return managed(split, "iceberg-read-output/v1");
         }
@@ -162,6 +165,16 @@ public final class ReadTaskWindow {
         /** A private output window preserves the exact source split through the terminal report. */
         public static Source materialization(DataSplit split) {
             return managed(split, MATERIALIZATION);
+        }
+
+        public static Source nativeMaterialization(TaskRequest task){
+            org.pangrova.protocol.catalog.MaterializationTaskContract.nativePrefix(task);
+            return task.getSplitsCount()==1?managed(task.getSplits(0),MATERIALIZATION)
+                    :new Source(MATERIALIZATION,task.getSplitsList());
+        }
+
+        public static Source emptyMaterialization() {
+            return new Source(null,"materialization-empty-output/v1");
         }
 
         /** The original reader pin has its own task window, never a private output write window. */
@@ -172,15 +185,20 @@ public final class ReadTaskWindow {
         public static Source paimonRead(TaskRequest task) {
             var splits = org.pangrova.protocol.catalog.PaimonReadTaskContract.requireSplits(task);
             if (splits.size() == 1) return new Source(splits.get(0), "paimon-read-output/v1");
-            return new Source(splits);
+            return new Source("paimon-read-roster/v2",splits);
         }
 
-        private Source(java.util.List<DataSplit> physical) {
+        public static Source projected(TaskRequest task) {
+            org.pangrova.protocol.catalog.IcebergProjectedTask.inspect(task);
+            return new Source("iceberg-projected-roster/v1",task.getSplitsList());
+        }
+
+        private Source(String purpose,java.util.List<DataSplit> physical) {
             this.split = physical.get(0);
             this.roster = physical.stream().map(DataSplit::getSplitId).toList();
             this.event = null;
             this.compaction = false;
-            this.window = ByteString.copyFromUtf8("paimon-read-roster/v2");
+            this.window = ByteString.copyFromUtf8(purpose);
         }
 
         private int workUnits() { return roster.isEmpty() ? 1 : roster.size(); }

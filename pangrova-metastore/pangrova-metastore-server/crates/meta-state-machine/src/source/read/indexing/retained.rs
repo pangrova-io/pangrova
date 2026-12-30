@@ -160,6 +160,7 @@ pub(super) fn read(
     };
     // Retention is never active evidence. The exact known row is included solely for verification.
     Ok((!selected.exhausted).then_some(Observation {
+        reference:None,
         native:None,
         retention: Some(Retention {
             dropped: row.identity.dropped,

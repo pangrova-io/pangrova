@@ -9,7 +9,9 @@ import java.util.List;
 
 /** Original query-local SDK traversal, not an independently forgeable task source. */
 record MetaMaterializationReadEvidence(SelectedTableRead selected, MetaMaterializationNativeRead.Context context,
-        String planSha256, List<DataSplit> splits) {
+        String planSha256, List<DataSplit> splits) implements QueryStateMachine.SelectedReadPlan {
+    @Override public SelectedTableRead selection() { return selected; }
+
     MetaMaterializationReadEvidence {
         Sha256Digests.requireSha256(planSha256, "materialization plan");
         splits = List.copyOf(splits);

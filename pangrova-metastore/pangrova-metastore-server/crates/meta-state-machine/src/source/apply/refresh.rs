@@ -135,6 +135,7 @@ pub(super) fn active(
         return Err(conflict());
     }
     for (source, expected) in id.sources.iter().zip(&refresh.source_heads) {
+        let Some(source)=source.ordinary() else{return Err(conflict());};
         let key = table_key(
             g,
             &source.tenant,
@@ -217,6 +218,7 @@ fn current_seed(
         Err(PlanError::Storage(error)) => return Err(error),
         Err(_) => return Ok(None),
     }
+    if !super::retained::target_held(selected,refresh,revision,now,expires,route,provider)?{return Ok(None);}
     let key = refresh.prepared_key(selected.generation).map_err(err)?;
     if !matches!(selected.table_cell::<SourceCell>(key)?,Some((at,SourceCell::ManagedIcebergTable(row)))
             if at==revision && row==refresh.prepared)
@@ -253,6 +255,7 @@ pub(in crate::source) fn task_authority(
     let [source] = req.identity.sources.as_slice() else {
         return Ok(None);
     };
+    let Some(source)=source.ordinary() else{return Ok(None)};
     if req.owner != *owner
         || req.acceptance != acceptance
         || req.revision != input.authorization_revision
@@ -290,6 +293,7 @@ pub(in crate::source) fn empty_task_authority(
     let Some((revision,Cell::Refresh{original:refresh,..}))=selected.table_cell(key)? else {return Ok(None);};
     let req=&refresh.request;
     let [source]=req.identity.sources.as_slice() else {return Ok(None);};
+    let Some(source)=source.ordinary() else{return Ok(None)};
     if req.owner!=*owner || req.acceptance!=acceptance || req.revision!=empty.authorization_revision
         || req.identity.catalog_revision!=empty.catalog_revision || refresh.operation_id().map_err(err)?!=empty.output.reservation
         || refresh.prepared.table_uuid!=empty.output.table_uuid || source.table_uuid!=empty.source_uuid
@@ -373,17 +377,8 @@ impl Transition<'_> {
         refresh: &Refresh,
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
-        if authorize(
-            selected,
-            refresh,
-            &cmd.route,
-            cmd.observed_at,
-            self.provider,
-        )?
-        .is_none()
-        {
-            return Err(PlanError::Denied);
-        }
+        let Some(auth)=authorize(selected,refresh,&cmd.route,cmd.observed_at,self.provider)? else{return Err(PlanError::Denied)};
+        let Some(through)=auth.expires_at else{return Err(PlanError::Denied)};
         if let Some(replay) = self.admit_ddl(selected)? {
             return Ok(replay);
         }
@@ -407,10 +402,12 @@ impl Transition<'_> {
         {
             return Err(conflict());
         }
+        let (retained_target_sha256,retention)=super::retained::freeze_target(selected,refresh,schedule.definition_revision,self.applied,cmd.observed_at,through,&cmd.route,self.provider)?;
         let entry = Cell::Refresh {
             original: Box::new(refresh.clone()),
             accepted_at: cmd.observed_at,
             history_origin,
+            retained_target_sha256:Some(retained_target_sha256),
         };
         if selected
             .table_cell::<Cell>(entry.key(g).map_err(err)?)?
@@ -421,7 +418,8 @@ impl Transition<'_> {
         let applied_revision = self.applied.index;
         Ok(Mutation {
             changes: {
-                let mut changes = super::seed::consume(selected, refresh)?;
+                let mut changes = retention;
+                changes.extend(super::seed::consume(selected, refresh)?);
                 changes.extend(prepare(selected, &refresh.prepared, applied_revision)?);
                 changes.push(put(entry, g, applied_revision)?);
                 changes.push(put(Cell::Attempt(Box::new(history)), g, applied_revision)?);
@@ -484,6 +482,7 @@ pub(super) fn public_mutation(
         | CommitTable {
             namespace, table, ..
         }
+        | IndexReference {namespace,table,..}
         | ColumnTag {
             namespace, table, ..
         } => !reserved(namespace, table),
@@ -548,6 +547,7 @@ pub(super) fn publish(
             original: refresh,
             accepted_at,
             history_origin,
+            retained_target_sha256,
         },
     )) = selected.table_cell::<Cell>(key.clone())?
     else {
@@ -563,7 +563,7 @@ pub(super) fn publish(
         output,
     };
     if !original.matches(&refresh)
-        || authorize(selected, &refresh, &cmd.route, cmd.observed_at, provider)?.is_none()
+        || current_seed(selected,&refresh,frozen,&cmd.route,cmd.observed_at,provider)?.is_none()
     {
         return Err(PlanError::Denied);
     }
@@ -598,6 +598,7 @@ pub(super) fn publish(
         applied,
         accepted_at,
         history_origin,
+        retained_target_sha256,
         redo: original(&references.canonical_redo_ref)?,
         published_at: cmd.observed_at,
         proposal: original(&references.canonical_proposal_ref)?,

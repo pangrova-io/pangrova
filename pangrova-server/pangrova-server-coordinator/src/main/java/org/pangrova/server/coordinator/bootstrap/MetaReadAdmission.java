@@ -31,6 +31,8 @@ final class MetaReadAdmission {
             requireFingerprint(event, subject, MetaIcebergReadEvidence.require(state).session());
         } else if (task.getSplitsCount() == 0) {
             requireFingerprint(event, subject, Optional.empty());
+        } else if (state.requireSelectedReadPlan() instanceof MetaNativeAnnStage.Evidence ann) {
+            requireFingerprint(event,subject,ann.session(),16384);
         } else if (state.requireSelectedReadPlan() instanceof MetaPaimonReadEvidence paimon) {
             requireFingerprint(event, subject, paimon.session());
         } else if (state.requireSelectedReadPlan() instanceof MetaExternalLanceEvidence registered) {
@@ -72,8 +74,13 @@ final class MetaReadAdmission {
 
     static void requireFingerprint(QueryStateEvent event, SourceIssuerIntentCodec.Owner subject,
             Optional<SqlSessionState.Selection> session) {
+        requireFingerprint(event,subject,session,MAX_SQL_LENGTH);
+    }
+
+    private static void requireFingerprint(QueryStateEvent event,SourceIssuerIntentCodec.Owner subject,
+            Optional<SqlSessionState.Selection> session,int maxSqlLength) {
         String sql = event.sql();
-        if (sql == null || sql.length() > MAX_SQL_LENGTH) {
+        if (sql == null || sql.length() > maxSqlLength) {
             throw denied();
         }
         var origin = session.<SourceIssuerIntentCodec.QueryOrigin>map(

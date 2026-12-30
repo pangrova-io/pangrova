@@ -498,6 +498,8 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             proof = writes.verifyMaterialization(seal, approval);
             if (approval.startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
                 verifyMaterializationEmptyOriginal(task,approval,seal,writes,proof);
+            } else if(approval.startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER)){
+                verifyMaterializationNativeOriginal(task,approval,seal,writes,proof);
             }
         } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)) {
             if (!(authority instanceof TaskAdmissionAuthority.IcebergWrite writes)
@@ -583,6 +585,10 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                 != approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Materialization original membership is private to its selected reader");
+        }
+        if(proof!=null&&proof.materializationNativeInput().isPresent()
+                !=approval.startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER)){
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Changed original Native source purpose");
         }
         if (proof!=null && proof.materializationEmptyDeclaration().isPresent()
                 != approval.startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
@@ -1002,7 +1008,45 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
         }
     }
 
+    private void requireOriginalMaterializationNative(SubmitTaskRequest request){
+        var task=request.taskRequest();var approval=request.taskApproval();
+        if(!(metaTaskAdmissionAuthority instanceof TaskAdmissionAuthority.Materialization writes)){
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing original Native input authority");
+        }
+        var seal=org.pangrova.protocol.catalog.MaterializationTaskContract.require(task,approval);
+        verifyWorkerExecutionIdentity(task.getAttempt());verifyAdmissionDeadline(task.getDeadlineEpochMs());
+        var proof=writes.verifyMaterialization(seal,approval);
+        verifyMaterializationNativeOriginal(task,approval,seal,writes,proof);
+    }
+
+    private void verifyMaterializationNativeOriginal(TaskRequest task,com.google.protobuf.ByteString approval,
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest seal,TaskAdmissionAuthority.Materialization writes,
+            TaskAdmissionProof proof){
+        var verifier=materializationReadVerifier;
+        if(verifier==null||proof==null||proof.materializationNativeInput().isEmpty()){
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Missing independent Native proof reader");
+        }
+        var evidence=proof.materializationNativeInput().orElseThrow();
+        Runnable guard=()->{
+            proof.requireFresh();verifyWorkerExecutionIdentity(task.getAttempt());
+            var live=writes.verifyMaterialization(seal,approval);live.requireFresh();
+            if(!live.materializationNativeInput().filter(evidence::equals).isPresent()
+                    ||!live.writeHead().equals(proof.writeHead())||live.originalControlEpoch()!=proof.originalControlEpoch()){
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Native source or sink proof changed");
+            }
+        };
+        try{
+            guard.run();verifier.verifyNativeInput(task,approval,evidence,guard);guard.run();
+        }catch(java.io.IOException failure){
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,"Cannot prove original Native input member",failure);
+        }
+    }
+
     public void requireOriginalMaterializationRead(SubmitTaskRequest request) {
+        if(request.taskApproval().startsWith(org.pangrova.protocol.catalog.MaterializationTaskContract.NATIVE_MARKER)){
+            requireOriginalMaterializationNative(request);return;
+        }
+
         var task = request.taskRequest();
         var approval = request.taskApproval();
         if (!(metaTaskAdmissionAuthority instanceof TaskAdmissionAuthority.MaterializationReader readers)) {

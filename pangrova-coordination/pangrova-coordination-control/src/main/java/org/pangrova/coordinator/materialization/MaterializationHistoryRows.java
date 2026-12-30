@@ -34,7 +34,7 @@ public final class MaterializationHistoryRows {
                 Map.of("definition_revision", PangrovaType.BIGINT));
     }
 
-    static StatementResult dependencies(List<Dependency> entries) {
+    public static StatementResult dependencies(List<Dependency> entries) {
         return result(entries.stream().map(MaterializationHistoryRows::dependencyRow).toList(), DEPENDENCY_COLUMNS,
                 Map.of("downstream_definition_revision", PangrovaType.BIGINT));
     }

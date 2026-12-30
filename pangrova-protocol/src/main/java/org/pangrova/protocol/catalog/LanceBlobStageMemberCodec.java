@@ -34,6 +34,12 @@ public final class LanceBlobStageMemberCodec {
     public static ExactObjectRevision.Target requireRequest(RuntimeCommandType type,
             LanceBlobStageMemberRequest value) {
         boolean extent = value.getStage().getClosureProfileValue() == 2;
+        if (value.hasOriginalMetaVerifier() && (!extent || type != RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY
+                || value.getOriginalMetaVerifier().getIncarnationId().isBlank()
+                || value.getOriginalMetaVerifier().getAdmissionDomainId().isBlank()
+                || !value.getOriginalMetaVerifier().getUnknownFields().asMap().isEmpty())) {
+            throw new IllegalArgumentException("Independent GENESIS verifier is only valid for a specific exact-read worker");
+        }
         if (extent) {
             LanceBlobStageControlCodec.requireExtentMemberStage(value.getStage());
         } else {

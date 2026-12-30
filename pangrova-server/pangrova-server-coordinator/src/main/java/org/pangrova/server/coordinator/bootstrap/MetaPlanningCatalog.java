@@ -87,6 +87,8 @@ final class MetaPlanningCatalog implements PlanningCatalog {
                     || MetaCatalogDeploymentProjection.managedPaimon(descriptor) && (insert(name).isPresent()
                             || authority instanceof CoordinatorMetaCatalogAuthority managed && managed.paimon().isPresent())
                     || "lance".equals(descriptor.provider()) && lanceInsert(name).isPresent()
+                    || session.getQueryAuthority().isPresent() && authority instanceof CoordinatorMetaCatalogAuthority local
+                            && local.protectedLance().filter(role->role.supports(descriptor)).isPresent()
                     || authority instanceof CoordinatorMetaCatalogAuthority source
                             && source.externalLance().filter(role -> role.supports(descriptor)).isPresent();
         });
@@ -213,6 +215,11 @@ final class MetaPlanningCatalog implements PlanningCatalog {
                 }
                 return external.select(access, session.getUser())
                         .map(current -> new ExternalLancePlanning(external.role(), current).declaration());
+            }
+            if(authority instanceof CoordinatorMetaCatalogAuthority managed && managed.protectedLance().isPresent()
+                    && projection.getCatalogDescriptor(key.catalog()).filter(managed.protectedLance().orElseThrow()::supports).isPresent()) {
+                var owner=session.getQueryAuthority().orElseThrow(()->new AccessDeniedException("Protected Lance read requires original SQL"));
+                return Optional.of(managed.protectedLance().orElseThrow().select(access,key,snapshot,catalog,owner));
             }
             var selected = read.select(session, key, snapshot, catalog, access);
             selected.ifPresent(binding -> {

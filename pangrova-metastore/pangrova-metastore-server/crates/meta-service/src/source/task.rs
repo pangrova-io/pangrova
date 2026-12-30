@@ -1,13 +1,13 @@
 //! Exact registration binds the original canonical task, seal and write binding.
+use super::SourceAuthorityService;
 use super::codec::{failure, receipt, rejected};
 use super::transport::MAX_REGISTER_ORIGINAL_TASK_BYTES;
-use super::SourceAuthorityService;
 use crate::codec::{invalid, require_sha256_bytes, required, route, time};
 use crate::error::source_authority_reason;
 use meta_protocol::command::{InstantValue, MetaScopeRoute, TypedResponse};
 use meta_protocol::rpc as wire;
 use meta_protocol::source::task::{
-    frames::decode_canonical_original_task_frames, OriginalTaskSelectionRequest,
+    OriginalTaskSelectionRequest, frames::decode_canonical_original_task_frames,
 };
 use meta_raft::replica::{ReadDeadline, ReadFailure};
 use sha2::{Digest, Sha256};
@@ -190,6 +190,49 @@ pub(super) async fn finish(
     .await
 }
 
+pub(super) async fn stage_result(
+    service: &SourceAuthorityService,
+    certificate: [u8; 32],
+    w: wire::RecordOriginalStageResultRequest,
+) -> Result<Response<wire::SourceAuthorityMutationResponse>, Status> {
+    use prost::Message;
+    if w.encoded_len() > 300 * 1024 + 4096 {
+        return Err(Status::resource_exhausted("original native response bound"));
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"PANGROVA-META-ORIGINAL-NATIVE-STAGE-RESULT-V17\0");
+    hash.update(w.encode_to_vec());
+    let route = route(required(w.route, "stage result route")?)?;
+    let absolute = time(required(w.absolute_deadline, "stage result deadline")?)?;
+    let input = meta_protocol::source::stage::result::OriginalStageResult {
+        operation_id: hash.finalize().to_vec(),
+        execution_id: w.execution_id,
+        absolute_deadline: absolute,
+        fingerprint: w
+            .commit_fingerprint
+            .try_into()
+            .map_err(|_| invalid("stage result fingerprint"))?,
+        invocation: w.invocation_id,
+        action: w.action,
+        ordinal: w
+            .ordinal
+            .map(u16::try_from)
+            .transpose()
+            .map_err(|_| invalid("stage ordinal"))?,
+        response: w.native_response,
+    };
+    input
+        .validate()
+        .map_err(|_| invalid("stage result selector or response bounds"))?;
+    submit(
+        service,
+        certificate,
+        route,
+        absolute,
+        meta_protocol::source::task::OriginalTaskEvidence::StageResult(input),
+    )
+    .await
+}
 async fn submit(
     service: &SourceAuthorityService,
     certificate: [u8; 32],
@@ -206,6 +249,19 @@ async fn submit(
                 service
                     .root
                     .register_original_source_task(
+                        route,
+                        input,
+                        None,
+                        certificate,
+                        d,
+                        service.clock.clone(),
+                    )
+                    .await
+            }
+            OriginalTaskEvidence::StageResult(input) => {
+                service
+                    .root
+                    .record_original_stage_result(
                         route,
                         input,
                         None,

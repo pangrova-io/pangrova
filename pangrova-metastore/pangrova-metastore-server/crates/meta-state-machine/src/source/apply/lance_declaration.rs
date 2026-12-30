@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A declared table, its physical root and its ordered name must be reserved
 //! together. The published head starts empty. No manifest is synthesized.
+mod dataset;
+pub(in crate::source) mod append;
+mod dataset_export;
+pub(in crate::source) use dataset_export::grant as dataset_export_grant;
+pub(in crate::source) mod positive_blob;
 use super::*;
 use meta_protocol::{
     command::InstantValue,
@@ -65,6 +70,12 @@ impl Transition<'_> {
             return Ok(replay);
         }
         let mut changes = self.lance_parent(selected, intent)?;
+        // Establish inventory completeness only at a new physical declaration. No backfill from history.
+        let coverage = lance::retention::Coverage::at_creation(&intent.declaration, self.applied.index).map_err(err)?;
+        let key = coverage.key(selected.generation).map_err(err)?;
+        if selected.source(key)?.is_some() || selected.exhausted { return Err(PlanError::Denied); }
+        changes.extend(source_rows(selected.generation, self.applied.index,
+            vec![SourceCell::BlobRetentionCoverage(coverage)])?);
         changes.extend(selected
             .plan_row(
                 None,
@@ -107,7 +118,8 @@ pub fn read_lance_blob_acceptance(
     use lance::BlobOriginal;
     use meta_protocol::source::publication::{NativeWriteFinalization, WriteState};
     let q = &request.selection;
-    if request.version == 0 || !q.by_name() || q.maintenance.is_some() {
+    let current_request = matches!(request.original, BlobOriginal::AcceptedCurrent);
+    if (request.version == 0) != current_request || !q.by_name() || q.maintenance.is_some() {
         return Ok(None);
     }
     let mut selected = Selected::at_prior(view, generation, applied, membership, limits);
@@ -179,17 +191,36 @@ pub fn read_lance_blob_acceptance(
         return Ok(None);
     }
     // Preserve the rule-free source contract. This selection is metadata, never a signed object-read grant.
-    if !selected.lance_rules_absent(s)? {
+    if selected.acl(AclIdentity::LanceProtectedRead(q.table.clone(), q.catalog_incarnation.clone()))?.is_some()
+        || !selected.lance_rules_absent(s)? {
         return Ok(None);
     }
+    let version = if current_request { head.version } else { request.version };
+    let retention_head = if current_request {
+        if head.version == 0 || head.ordinary.is_some() || !s.dataset_uri.starts_with("s3://")
+            || acl.require_scope_privilege(&q.principal,&q.table.tenant,&q.table.catalog,Some(&q.table.schema),
+                Some(&q.table.table),"ALTER").is_err() { return Ok(None); }
+        let name=lance::namespace::Name::for_source(s);
+        let Some(SourceCell::LanceNamespace(ns))=selected.source(name.key(generation).map_err(err)?)?
+            else { return Ok(None); };
+        let physical=Slot::Physical(s.clone());
+        if !ns.live || ns.name!=name || selected.source(physical.key(generation).map_err(err)?)? !=
+            Some(SourceCell::LanceDeclaration(Box::new(physical))) { return Ok(None); }
+        let Some(SourceCell::LanceDeclaration(row))=selected.source(
+            lance::declaration_key(generation,s.table_uuid().map_err(err)?).map_err(err)?)? else {return Ok(None)};
+        let Slot::Document(d)=*row else{return Ok(None)};
+        if d.source!=*s || d.schema_sha256!=head.schema_sha256
+            || !head.accepted.as_ref().is_some_and(|root| root.schema_sha256==d.schema_sha256) {return Ok(None)}
+        Some((d,head.head_revision,head.version))
+    } else {None};
     let mut authorized_origin = None;
     let fingerprint = match &request.original {
-        BlobOriginal::AcceptedVersion => {
+        BlobOriginal::AcceptedVersion | BlobOriginal::AcceptedCurrent => {
             let key = lance::retention::Origin::key_for(generation, s.table_uuid().map_err(err)?,
-                request.version).map_err(err)?;
+                version).map_err(err)?;
             let Some((revision, SourceCell::BlobRetentionOrigin(origin))) =
                 selected.table_cell::<SourceCell>(key)? else { return Ok(None); };
-            if origin.accepted_revision != revision || origin.accepted_at > now || origin.version != request.version
+            if origin.accepted_revision != revision || origin.accepted_at > now || origin.version != version
                 || origin.table != s.table_uuid().map_err(err)? || revision > applied.index {
                 return Ok(None);
             }
@@ -230,7 +261,7 @@ pub fn read_lance_blob_acceptance(
         || r.source != *s || j.source != *s
         || j.principal != q.principal || j.execution_id != r.execution_id
         || j.fingerprint != fingerprint || r.fingerprint != fingerprint
-        || root.membership_id != fingerprint || root.version != request.version
+        || root.membership_id != fingerprint || root.version != version
         || root.version > head.version || r.base_head_revision >= head.head_revision
         || r.base_version.checked_add(1) != Some(root.version)
         || j.state != WriteState::Accepted || r.state != WriteState::Accepted
@@ -265,7 +296,7 @@ pub fn read_lance_blob_acceptance(
     } else { None };
     Ok(Some(lance::BlobAcceptance {
         valid_through,
-        retention,
+        retention, retention_head,
         fingerprint,
         execution_id: r.execution_id,
         rows: root.rows,
@@ -284,6 +315,7 @@ pub fn read_lance_declaration(
     applied: meta_protocol::storage::PersistedLogId,
     target: &MetaScopeRoute,
     q: &Query,
+    provider: &rustls::crypto::CryptoProvider,
     transport: &meta_protocol::source::transport::SourceTransportActor,
     now: InstantValue,
     membership: meta_protocol::storage::PersistedStoredMembership,
@@ -307,6 +339,7 @@ pub fn read_lance_declaration(
     {
         return Ok(None);
     }
+    if let Some(who)=&q.reader{return super::lance_blob_reader::read(&mut selected,q,who,target,valid_through,now,provider,transport);}
     let Some(owned) = load_acl(&mut selected, &q.table.tenant, &q.principal)? else {
         return Ok(None);
     };
@@ -318,7 +351,7 @@ pub fn read_lance_declaration(
         return Ok(None);
     }
     let valid_through = if let Some(claim) = q.maintenance.as_ref() {
-        if q.by_name() || q.original.is_some() || ["SELECT", "ALTER"].iter().any(|privilege| {
+        if q.by_name() || q.original.is_some() || q.dataset.is_some() || ["SELECT", "ALTER"].iter().any(|privilege| {
             acl.require_scope_privilege(
                 &q.principal,
                 &q.table.tenant,
@@ -334,6 +367,11 @@ pub fn read_lance_declaration(
             return Ok(None);
         };
         expires.min(valid_through)
+    } else if q.dataset.is_some() || q.protected.is_some() {
+        if acl.require_scope_privilege(&q.principal,&q.table.tenant,&q.table.catalog,Some(&q.table.schema),Some(&q.table.table),"SELECT").is_err() {
+            return Ok(None);
+        }
+        valid_through
     } else {
         if acl.require_insert(&q.principal, &q.table).is_err() {
             return Ok(None);
@@ -388,10 +426,67 @@ pub fn read_lance_declaration(
     {
         return Ok(None);
     }
+    let restricted=selected.acl(AclIdentity::LanceProtectedRead(q.table.clone(),q.catalog_incarnation.clone()))?;
+    if let Some(AclCell::LanceProtectedRead(policy))=restricted {
+        let Some((query,acceptance,requested))=&q.protected else{return Ok(None);};
+        // CURRENT means this Raft-cut positive accepted version. No provider latest-object read.
+        let version=if *requested==0 {&head.version} else {requested};
+        if q.original.is_some() || q.dataset.is_some() || q.maintenance.is_some() || *version>head.version
+            || *version==0 || policy.source!=*s || policy.schema_sha256!=declaration.schema_sha256
+            || policy.declaration_sha256!=declaration.declaration_sha256 || policy.expected_authorization_revision>=q.authorization_revision
+            || owned.grants.iter().flat_map(|role| &role.grants).any(|grant|grant.column.as_deref().is_some_and(|v|v!="*")
+                && [&grant.catalog,&grant.schema,&grant.table].into_iter().zip([&q.table.catalog,&q.table.schema,&q.table.table])
+                  .all(|(scope,name)|scope.as_ref().is_none_or(|v|v=="*"||v==name))) {return Ok(None);}
+        let Some(admitted)=selected.admission(query.as_bytes())? else{return Ok(None);};
+        if admitted.owner.tenant!=q.table.tenant || admitted.owner.principal!=q.principal || admitted.expires_at<=now
+            || !matches!(admitted.origin,meta_protocol::source::query::QueryOrigin::Session{..}|meta_protocol::source::query::QueryOrigin::Ordinary)
+            || selected.subject(query.as_bytes())?.is_some() {return Ok(None);}
+        let Some((issuer,original))=journal::accepted_foreground_original(&mut selected,query,&admitted)? else{return Ok(None);};
+        if original!=*acceptance || issuer.coordinator_certificate_sha256!=transport.certificate_sha256
+            || issuer.coordinator_enrollment_revision!=transport.enrollment_revision || issuer.owner_id!=q.coordinator
+            || issuer.owner_incarnation!=q.incarnation {return Ok(None);}
+        let Some(lease)=selected.ddl_owner(&issuer,target,now)? else{return Ok(None);};
+        if lease.anchor.query_tenant.as_deref()!=Some(&q.table.tenant) || lease.anchor.coordinator_work.is_some()
+            || !journal::permits_ddl_statement(&mut selected,&issuer,original,&admitted,now,provider)? {return Ok(None);}
+        let selected_head=if head.ordinary.is_some() {
+            use meta_protocol::source::ordinary;
+            let Some(SourceCell::LanceVersion(idx))=selected.source(ordinary::version_key(generation,id,*version).map_err(err)?)? else{return Ok(None);};
+            let Some(SourceCell::LancePublication(v))=selected.source(ordinary::publication_key(generation,&idx.execution).map_err(err)?)? else{return Ok(None);};
+            let Some(link)=journal::write::committed(&mut selected,&idx.execution)? else{return Ok(None);};
+            if idx.table!=id || idx.version!=*version || v.source!=*s || ordinary::Version::accepted(&v).map_err(err)?!=idx
+                || link.require_lance_pair(&v).is_err() || v.original.query.expected_head_revision!=idx.version {return Ok(None);}
+            published::SourceHead{source:s.clone(),schema_sha256:declaration.schema_sha256,head_revision:idx.version+1,version:idx.version,
+                rows:v.original.rows,ordinary:Some(Box::new(v.root().map_err(err)?)),accepted:None}
+        }else if head.accepted.is_some() && head.version==*version && positive_blob::select(&mut selected,&head,now)?.is_some(){head}
+        else{return Ok(None);};
+        if selected.exhausted {return Ok(None);}
+        let (fingerprint,native_manifest)=match (&selected_head.ordinary,&selected_head.accepted){
+            (Some(v),None)=>(v.fingerprint,v.manifest.content_sha256),
+            (None,Some(v))=>(v.membership_id,v.manifest.content_sha256),_=>return Ok(None),
+        };
+        // A digest identifies the selected original, but unlike a URI/version/receipt grants no raw file access.
+        let mut evidence=b"PLP1".to_vec();
+        let sealed=policy.canonical().map_err(err)?;
+        evidence.extend(u16::try_from(sealed.len()).map_err(err)?.to_be_bytes());evidence.extend(sealed);
+        evidence.extend(fingerprint);evidence.extend(native_manifest);
+        return Ok(Some(Observation{protected_policy:Some(evidence),positive_blob:None,data:Vec::new(),head:selected_head,
+            declaration,valid_through:valid_through.min(admitted.expires_at).min(lease.member_expires_at).min(lease.anchor.anchor.expires_at)}));
+    }
+    if q.protected.is_some() || restricted.is_some() {return Ok(None);}
+    if let Some(a)=q.append.as_deref() {
+        if q.by_name() || q.protected.is_some() || q.original.is_some() || q.dataset.is_some() || q.maintenance.is_some() ||
+             acl.require_insert(&q.principal,&q.table).is_err() || !selected.lance_rules_absent(s)? {return Ok(None);}
+        return append::read(&mut selected,q,a,head,declaration,valid_through,now,transport);
+    }
+    let mut positive_blob=None;
     if head.version == 0 {
         if head != declaration.initial() {
             return Ok(None);
         }
+    } else if head.accepted.is_some() {
+        if q.original.is_some() || q.dataset.is_some() || q.maintenance.is_some() {return Ok(None);}
+        let Some(original)=positive_blob::select(&mut selected,&head,now)? else{return Ok(None);};
+        positive_blob=Some(original);
     } else {
         let Some(root) = &head.ordinary else {
             return Ok(None);
@@ -408,6 +503,9 @@ pub fn read_lance_declaration(
         {
             return Ok(None);
         }
+    }
+    if let Some(held) = &q.dataset {
+        return dataset::read(&mut selected, q, held, head, declaration, valid_through, now);
     }
     let data = if let Some(claim) = &q.maintenance {
         let id = maintenance_page(q, claim);
@@ -453,6 +551,8 @@ pub fn read_lance_declaration(
         Vec::new()
     };
     Ok(Some(Observation {
+        protected_policy:None,
+        positive_blob,
         data,
         valid_through,
         declaration,

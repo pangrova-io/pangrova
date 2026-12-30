@@ -668,3 +668,22 @@ fn publication_recovery_never_exposes_arbitrary_native_builds() {
     x.artifact_type = "VECTOR_INDEX".into();
     assert!(!x.recoverable_publication());
 }
+
+#[test]
+fn failed_unissued_page_is_not_a_legacy_cancel_or_a_native_receipt() {
+    use crate::command::InstantValue;
+    use control::{Failure,State};
+    let input=input();
+    let b=input.records().unwrap().remove(0).binding;
+    let cancel=State{at:InstantValue{epoch_second:44,nano:4},after:None,returned:0,reason:[9;32],failure:None};
+    let legacy=Cell{binding:b.clone(),record:Record::Control(cancel.clone())};
+    let failed=Cell{binding:b,record:Record::Control(State{failure:Some(Failure{position:1,fence:9,reported:1}),..cancel})};
+    let mut previous=vec![]; legacy.append(&mut previous).unwrap();
+    let mut bytes=vec![]; failed.append(&mut bytes).unwrap();
+    assert_ne!(previous,bytes);
+    assert_eq!(legacy.key(2).unwrap(),failed.key(2).unwrap());
+    assert_eq!(Cell::read(&mut Cursor::new(&previous)).unwrap(),legacy);
+    assert_eq!(Cell::read(&mut Cursor::new(&bytes)).unwrap(),failed);
+    bytes.pop();
+    assert!(Cell::read(&mut Cursor::new(&bytes)).is_err());
+}

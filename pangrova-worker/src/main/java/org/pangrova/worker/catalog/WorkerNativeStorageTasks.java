@@ -84,7 +84,7 @@ public final class WorkerNativeStorageTasks {
             throw new IllegalStateException("Missing managed Iceberg read owner");
         }
         var request = submission.taskRequest();
-        var materialization = submission.taskApproval().startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX);
+        var materialization = org.pangrova.protocol.catalog.MaterializationTaskContract.isApproval(submission.taskApproval());
         if (submission.taskApproval().startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
             org.pangrova.protocol.catalog.MaterializationReaderTaskContract.require(request, submission.taskApproval());
         } else if (!materialization && submission.taskApproval().startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)) {
@@ -93,6 +93,19 @@ public final class WorkerNativeStorageTasks {
             IcebergReadTaskContract.require(request, submission.taskApproval());
         }
         requireCurrent(request, owner);
+        if (submission.taskApproval().startsWith(org.pangrova.protocol.catalog.MaterializationEmptyTaskContract.MARKER)) {
+            // No source split, path, or scan grant. The independently verified
+            // original empty proof binds the same pre-enrolled sink marker.
+            var writer=catalogs.resolve(request.getAttempt().getTaskId());
+            var marker=writer.materialization().orElseThrow(()->new SecurityException("Missing original empty output"));
+            MaterializationReadMarker.require(submission,marker);
+            var deployment=request.getExecutionOptions().getWrite().getOutputBinding().getConnector().getCatalog();
+            try(var lease=catalogs.leaseControl(deployment,request.getSecurity(),java.util.Optional.empty())){
+                var binding=lease.storageBinding().toBuilder().setQualifiedMaterializationRead(marker).build();
+                requireCurrent(request,owner);
+                return request.toBuilder().addWorkerLocalStorageBindings(binding).build();
+            }
+        }
         var split = request.getSplits(0);
         try (var lease = catalogs.leaseManagedIceberg(split, request.getSecurity().getTenantId())) {
             requireSplitLocations(request, split.getCatalog(), lease, null);

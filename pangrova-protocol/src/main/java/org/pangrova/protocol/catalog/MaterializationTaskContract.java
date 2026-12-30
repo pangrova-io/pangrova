@@ -20,6 +20,7 @@ public final class MaterializationTaskContract {
     private static final String PRIVATE_SCHEMA = "__pangrova_materializations";
     private static final int PREFIX_BYTES = 4 + 32 + 32 + Long.BYTES;
     private static final UUID ZERO = new UUID(0, 0);
+    public static final ByteString NATIVE_MARKER=ByteString.copyFrom(new byte[]{(byte)0xff,'M','N','F'});
 
     private MaterializationTaskContract() {}
 
@@ -39,7 +40,7 @@ public final class MaterializationTaskContract {
         if (task.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE || !isPrivateOutput(task)) {
             return false;
         }
-        prefix(task);
+        if(task.getSplitsCount()>1)nativePrefix(task);else prefix(task);
         return true;
     }
 
@@ -93,16 +94,69 @@ public final class MaterializationTaskContract {
     }
 
     /** Parse only for local comparisons. Meta independently checks the signature and both tables. */
+    /** Same final plan/split shape, distinct actual Native membership authority. */
+    public static ByteString nativePrefix(TaskRequest task) {
+        var roster=nativeRosterDigest(task);
+        return ByteString.copyFrom(ByteBuffer.allocate(PREFIX_BYTES).put(NATIVE_MARKER.toByteArray())
+                .put(task.getSubstraitPlanChecksum().getDigest().toByteArray()).put(roster.toByteArray())
+                .putLong(task.getSplits(0).getFileDetail().getIceberg().getSnapshotId()).array());
+    }
+
+    /** Every physical member of one original Native snapshot belongs to the one signed external-write task. */
+    public static ByteString nativeRosterDigest(TaskRequest task) {
+        int n=task.getSplitsCount();
+        if(n<1||n>512||task.getResourceGrant().getObjectStoreReadBytes()<=0
+                ||task.getResourceGrant().getObjectStoreWriteBytes()<=0
+                ||!LiteralInsertTask.envelope(task,"iceberg").toBuilder().addAllSplits(task.getSplitsList()).build().equals(task))throw denied();
+        var first=task.getSplits(0);
+        var snapshot=first.getFileDetail().getIceberg().getSnapshotId();
+        var root=first.getIcebergExactTableRoot();
+        var scope=org.pangrova.protocol.source.ExactSourceReadContract.require(first).scopeSha256();
+        var ids=new java.util.HashSet<String>();
+        var members=new java.util.HashSet<String>();
+        var digest=Sha256Digests.sha256();
+        digest.update("PANGROVA-MATERIALIZATION-NATIVE-ROSTER-V17\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        digest.update(ByteBuffer.allocate(4).putInt(n).array());
+        for(var split:task.getSplitsList()){
+            var file=split.getFileDetail();
+            var exact=org.pangrova.protocol.source.ExactSourceReadContract.require(split);
+            if(snapshot<=0||file.getIceberg().getSnapshotId()!=snapshot||!split.getSourceId().equals(first.getSourceId())
+                    ||!split.getCatalog().equals(first.getCatalog())||!split.getIcebergExactTableRoot().equals(root)
+                    ||!exact.scopeSha256().equals(scope)||split.getStartOffset()!=0||split.getLength()!=exact.sizeBytes()
+                    ||file.getFileFormat()!=org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_PARQUET
+                    ||file.getIceberg().getDeleteFilesCount()!=0||split.hasExternalIcebergRead()
+                    ||split.getPartitionValuesCount()!=0
+                    ||!ids.add(split.getSplitId())||!members.add(split.getOpaqueLocation()))throw denied();
+            var bytes=split.toByteArray();
+            digest.update(ByteBuffer.allocate(4).putInt(bytes.length).array());digest.update(bytes);
+        }
+        var plan=ManagedReadPlan.parse(task.getSubstraitPlan());
+        if(plan.getRelationsCount()!=1||plan.getExtensionsCount()!=0||plan.getExtensionUrnsCount()!=0
+                ||plan.hasAdvancedExtensions()||!plan.getUnknownFields().asMap().isEmpty())throw denied();
+        var rootRel=plan.getRelations(0).getRoot();
+        var read=rootRel.getInput().getRead();
+        ManagedReadPlan.requireNamedTable(read,first.getSourceId());
+        var write=task.getExecutionOptions().getWrite();
+        var deployment=write.getOutputBinding().getConnector();
+        var names=deployment.getOutputHandle().getWriteColumnNamesList();
+        if(names.isEmpty()||!names.equals(rootRel.getNamesList())||!names.equals(read.getBaseSchema().getNamesList())
+                ||read.getCommon().hasEmit()||!deployment.getCatalog().equals(first.getCatalog())
+                ||!String.join(".",deployment.getCatalog().getCatalogName(),PRIVATE_SCHEMA,
+                        candidate(task.getAttempt().getQueryOrJobId())).equals(write.getTargetTable()))throw denied();
+        return ByteString.copyFrom(digest.digest());
+    }
+
     public static boolean isApproval(ByteString approval) {
         return approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)
-                || approval.startsWith(MaterializationEmptyTaskContract.MARKER);
+                || approval.startsWith(MaterializationEmptyTaskContract.MARKER) || approval.startsWith(NATIVE_MARKER);
     }
 
     public static IcebergWriteTaskContract.Target selected(TaskRequest task, ByteString approval) {
         if (approval.startsWith(MaterializationEmptyTaskContract.MARKER)) {
             return MaterializationEmptyTaskContract.selected(task,approval).output();
         }
-        if (!approval.startsWith(prefix(task)) || approval.size() > SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES
+        var expected=approval.startsWith(NATIVE_MARKER)?nativePrefix(task):prefix(task);
+        if (!approval.startsWith(expected) || approval.size() > SubmitTaskRequest.MAX_WRITE_APPROVAL_BYTES
                 || approval.size() < PREFIX_BYTES + 5 * Long.BYTES + 64) throw denied();
         var bytes = approval.asReadOnlyByteBuffer();
         bytes.position(PREFIX_BYTES);
@@ -136,6 +190,20 @@ public final class MaterializationTaskContract {
         }
         return new IcebergWriteTaskContract.Target(target, -1, PRIVATE_SCHEMA,
                 candidate(task.getAttempt().getQueryOrJobId()));
+    }
+
+    public record NativeInput(UUID uuid,long headRevision,ByteString headSha256,ByteString membershipSha256) {}
+
+    /** Source identity/commitment from the already signed native subpurpose. */
+    public static NativeInput nativeInput(TaskRequest task,ByteString approval) {
+        if(!approval.startsWith(NATIVE_MARKER))throw denied();
+        selected(task,approval);
+        var b=approval.asReadOnlyByteBuffer();
+        b.position(PREFIX_BYTES);
+        b.getLong();b.getLong();
+        var id=new UUID(b.getLong(),b.getLong());
+        long head=b.getLong();
+        return new NativeInput(id,head,digest(b),digest(b));
     }
 
     private static IllegalArgumentException denied() {

@@ -190,6 +190,30 @@ public final class IndexAuthorityClient {
         return result.retained().orElseThrow(()->invalid("Missing original retained index receipt"));
     }
 
+    /** A known original START is visible solely to its distinct, currently enrolled native observer. */
+    public Optional<IndexReferenceObservation> readReference(Scope scope,Generation id,UUID attempt,boolean attach,long start,
+            Instant deadline,MetaCallDeadline workflow){
+        workflow.limit(deadline);var request=ReadIndexDirectoryRequest.newBuilder().setRoute(route)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setTenant(scope.tenant()).setPrincipal(scope.principal())
+                .setAuthorizationRevision(scope.authorizationRevision()).setCatalog(scope.catalog()).setCatalogIncarnation(scope.incarnation())
+                .setCatalogRevision(scope.catalogRevision()).setSchema(scope.schema()).setTable(scope.table())
+                .setPublicationIndex(ByteString.copyFrom(encode(out->{out.writeLong(id.index().getMostSignificantBits());out.writeLong(id.index().getLeastSignificantBits());})))
+                .setPublicationGeneration(id.generation()).setIndexReferenceCandidate(ByteString.copyFrom(IndexReferenceObservation.lookup(id,attempt,attach,start))).build();
+        var response=MetaClient.unary(channel,READ,request,64*1024,workflow);
+        if(response.hasUnavailable()){SourceAuthorityChecks.requireReason(response.getUnavailable());return Optional.empty();}
+        var o=response.getObservation();var actual=new Scope(o.getTenant(),o.getPrincipal(),o.getAuthorizationRevision(),o.getCatalog(),
+                o.getCatalogIncarnation(),o.getCatalogRevision(),o.getSchema(),o.getTable());
+        if(!scope.equals(actual)||!o.hasIndexReferenceCandidate()||o.hasPublication()||o.hasNativeGeneration()||o.getRowsCount()!=0
+                ||!o.hasDirectoryRevision())throw invalid("Foreign index reference response");
+        var at=ReadObservationChecks.requireReadCut(route,o.getRoute(),o.getApplied(),o.getObservedAt(),deadline);
+        ReadObservationChecks.requireExpiry(at,o.getObservationExpiresAt(),deadline,"Stale index reference observation");
+        var v=IndexReferenceObservation.decode(o.getIndexReferenceCandidate(),id,attempt,attach,start);
+        if(!uuid(o.getTableUuid()).equals(v.draft().tableUuid())||v.acknowledgedAt()!=o.getDirectoryRevision()
+                || v.acknowledgedAt()>o.getApplied().getIndex() ||v.draft().authorizationRevision()!=scope.authorizationRevision()
+                ||v.draft().catalogRevision()!=scope.catalogRevision())throw invalid("Stale index reference ACK");
+        return Optional.of(v);
+    }
+
     private Projected observe(Scope scope, Optional<Generation> detail,boolean retained,boolean nativeDetail,Instant deadline, MetaCallDeadline workflow) {
         workflow.limit(deadline);
         var request = ReadIndexDirectoryRequest.newBuilder().setRoute(route)
@@ -207,7 +231,7 @@ public final class IndexAuthorityClient {
             return new Projected(new Refused(SourceAuthorityChecks.requireReason(response.getUnavailable())),Optional.empty(),Optional.empty());
         }
         var observed = response.getObservation();
-        if (!observed.hasDirectoryRevision() || observed.getDirectoryRevision() > observed.getApplied().getIndex()
+        if (observed.hasIndexReferenceCandidate() || !observed.hasDirectoryRevision() || observed.getDirectoryRevision() > observed.getApplied().getIndex()
                 || !scope.equals(new Scope(observed.getTenant(), observed.getPrincipal(),
                 observed.getAuthorizationRevision(), observed.getCatalog(), observed.getCatalogIncarnation(),
                 observed.getCatalogRevision(), observed.getSchema(), observed.getTable()))) {

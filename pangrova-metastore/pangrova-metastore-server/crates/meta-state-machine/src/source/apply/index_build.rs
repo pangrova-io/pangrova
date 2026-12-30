@@ -10,6 +10,15 @@ use meta_protocol::{
     },
 };
 
+/// An ordinary index holder is not automatically the installed native namespace writer.
+pub(in crate::source) fn require_reference_writer(selected:&mut Selected<'_,'_>,i:&Intent,
+    route:&MetaScopeRoute,now:InstantValue,provider:&rustls::crypto::CryptoProvider)->io::Result<bool>{
+    if !matches!(i.action,Action::StartReference(_)|Action::AckReference{..}|Action::VerifyReference(_)) {return Ok(true)}
+    let Some(policy)=super::native_origin::current_installed(selected,route,now,provider)? else{return Ok(false)};
+    Ok(policy.body.writer.certificate_sha256==i.owner.certificate && policy.body.writer.enrollment_revision==i.owner.enrollment
+       && !matches!(&i.action,Action::VerifyReference(w) if !w.selected(&policy)) && !selected.exhausted)
+}
+
 pub(in crate::source) fn authorize(
     selected: &mut Selected<'_, '_>,
     i: &Intent,
@@ -35,8 +44,8 @@ pub(in crate::source) fn authorize(
     else {
         return Ok(None);
     };
-    let Some(SourceCell::IndexBuild(build)) =
-        selected.source(i.id.key(selected.generation).map_err(err)?)?
+    let Some((build_revision,SourceCell::IndexBuild(build))) =
+        selected.table_cell(i.id.key(selected.generation).map_err(err)?)?
     else {
         return Ok(None);
     };
@@ -82,14 +91,25 @@ pub(in crate::source) fn authorize(
             Action::HoldPin
             | Action::CoverPin(_)
             | Action::Reserve(_)
+            | Action::StartReference(_) | Action::AckReference{..} | Action::VerifyReference(_)
             | Action::StartObject(..)
             | Action::AckObject(..)
             | Action::SealObject(_)
             | Action::Seal(_)
             | Action::Heartbeat => {
                 let key = indexing::pin::key(selected.generation, &i.id, &i.owner).map_err(err)?;
-                match selected.source(key)? {
-                    Some(SourceCell::IndexPin(pin)) if pin.id == i.id && pin.owner == i.owner => {
+                match selected.table_cell::<SourceCell>(key)? {
+                    Some((pin_cut,SourceCell::IndexPin(pin))) if pin.id == i.id && pin.owner == i.owner => {
+                        if let Action::StartReference(d)=&i.action {
+                            // Versioned protection of the selected original is a prerequisite, not selected from this draft.
+                            // Historical detach has a separate publication/reader drain precondition; do not grant it here.
+                            if !d.attach || build_revision!=d.claim_revision || pin_cut!=d.pin_revision
+                                || pin.coverage.is_none() || pin.source.catalog_revision!=d.catalog_revision
+                                || pin.source.authorization_revision!=d.authorization_revision || build.target.table_uuid!=d.table_uuid
+                                || build.definition.snapshot.snapshot_id!=d.snapshot || build.definition.snapshot.head_revision!=d.head_revision {
+                                return Ok(None);
+                            }
+                        }
                         let phase = if matches!(&i.action, Action::HoldPin | Action::CoverPin(_)) {
                             indexing::pin::Phase::Reserved
                         } else {
@@ -142,6 +162,9 @@ pub(in crate::source) fn authorize(
             };
             if data.is_some_and(|path| !current.data.contains(path)) {
                 return Ok(None);
+            }
+            if let Action::StartReference(d)=&i.action {
+                if current.table!=d.root || current.metadata!=d.previous || current.roster.is_none() {return Ok(None)}
             }
             let roster = current.roster;
             let expires = current.expires;
@@ -364,6 +387,34 @@ fn pin(
     )))
 }
 
+// This record is only transfer custody. It cannot change a table, prove an SDK read or grant cleanup.
+fn reference(selected:&mut Selected<'_,'_>,build:&Build,i:&Intent,revision:u64,now:InstantValue)->Result<Option<Change>,PlanError>{
+    use indexing::reference::{self,Transfer};
+    if !build.claim.as_ref().is_some_and(|c|c.owner==i.owner){return Ok(None)}
+    let attach=match &i.action{Action::StartReference(d)=>d.attach,Action::AckReference{attach,..}=>*attach,Action::VerifyReference(w)=>w.attach,_=>return Ok(None)};
+    let key=reference::key(selected.generation,&i.id,&i.owner,attach).map_err(err)?;
+    let old=selected.source(key.clone())?;
+    let row=match (&i.action,old) {
+        (Action::StartReference(d),None) if d.attach => Box::new(Transfer{id:i.id.clone(),owner:i.owner.clone(),draft:(**d).clone(),
+            started_at:revision,acknowledged:None,verification:None,published:None}),
+        (Action::VerifyReference(w),Some(SourceCell::IndexReference(mut row))) if row.id==i.id && row.owner==i.owner &&
+            row.verification.is_none() && row.published.is_none() && w.matches(&row).map_err(err)? => {
+            let g=selected.generation;
+            if !matches!(selected.table_cell::<SourceCell>(i.id.key(g).map_err(err)?)?,Some((r,SourceCell::IndexBuild(_))) if r==row.draft.claim_revision) ||
+                !matches!(selected.table_cell::<SourceCell>(indexing::pin::key(g,&i.id,&i.owner).map_err(err)?)?,Some((r,SourceCell::IndexPin(pin)))
+                    if r==row.draft.pin_revision && pin.phase==indexing::pin::Phase::Held && pin.coverage.as_ref().is_some_and(|c|c.through>now)){return Ok(None)}
+            row.verification=Some((revision,w.clone()));row
+        }
+        (Action::AckReference{draft,started_at,original,..},Some(SourceCell::IndexReference(mut row)))
+            if row.id==i.id && row.owner==i.owner && row.started_at==*started_at && row.draft.digest().map_err(err)?==*draft
+                && row.acknowledged.is_none() && row.draft.target.require_matches(original,reference::MAX).is_ok() => {
+            row.acknowledge(revision,original.clone()).map_err(err)?;row
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Change::Put(key,SourceCell::IndexReference(row).encode(revision).map_err(err)?)))
+}
+
 impl Transition<'_> {
     pub(super) fn index_build(
         &mut self,
@@ -371,6 +422,7 @@ impl Transition<'_> {
         i: &Intent,
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
+        if !require_reference_writer(selected,i,&cmd.route,cmd.observed_at,self.provider)?{return Err(PlanError::Denied)}
         let Some((_, (mut build, successor))) = authorize(selected, i, &cmd.route, cmd.observed_at)? else {
             return Err(PlanError::Denied);
         };
@@ -386,6 +438,7 @@ impl Transition<'_> {
                 true
             }
             Action::Reserve(_)
+            | Action::StartReference(_) | Action::AckReference{..} | Action::VerifyReference(_)
             | Action::StartObject(..)
             | Action::AckObject(..)
             | Action::SealObject(_)
@@ -394,7 +447,9 @@ impl Transition<'_> {
             | Action::HoldPin
             | Action::CoverPin(_)
             | Action::DrainPin => {
-                let write = if matches!(
+                let write = if matches!(&i.action,Action::StartReference(_) | Action::AckReference{..} | Action::VerifyReference(_)){
+                    reference(selected,&build,i,revision,cmd.observed_at)?
+                } else if matches!(
                     &i.action,
                     Action::Reserve(_)
                         | Action::Seal(_)
@@ -418,7 +473,7 @@ impl Transition<'_> {
         let mut heartbeat = None;
         if accepted && !matches!(i.action,Action::ReconcileCommit(_)) {
             heartbeat = build.claim.as_ref().map(|c| c.heartbeat);
-            if i.action != Action::Inspect {
+            if !matches!(i.action,Action::Inspect|Action::StartReference(_)|Action::AckReference{..}|Action::VerifyReference(_)) {
                 changes.push(Change::Put(
                     i.id.key(selected.generation).map_err(err)?,
                     SourceCell::IndexBuild(build)

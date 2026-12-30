@@ -254,7 +254,7 @@ pub(super) fn append_prepared(
         || row.head_revision != 1
         || row.column_tags != Default::default()
         || row.generated.is_some()
-        || id.sources.iter().any(|s| s.table_uuid == row.table_uuid)
+        || id.sources.iter().any(|s| s.ordinary().is_some_and(|t|t.table_uuid==row.table_uuid))
         || !owns_metadata(row, &row.metadata_location)
         || provider != crate::object::ObjectProvider::S3
         || !row
@@ -281,6 +281,7 @@ pub struct Capture {
     /// The original Meta freeze acceptance, not SQL submission or declaration creation.
     pub accepted_at: InstantValue,
     pub history_origin:Option<history::AttemptOrigin>,
+    pub retained_target_sha256:Option<Hash>,
     pub published_at: InstantValue,
     pub redo: ImmutableObjectRef,
     pub proposal: ImmutableObjectRef,
@@ -354,7 +355,8 @@ impl Capture {
         self.published_at.append(p);
         self.redo.append(p, MAX_BODY)?;
         self.proposal.append(p, MAX_BODY)?;
-        history::AttemptOrigin::append_optional(self.history_origin,p)
+        history::AttemptOrigin::append_optional(self.history_origin,p)?;
+        super::retained::append_commitment(self.retained_target_sha256,self.history_origin,p)
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         Ok(Self {
@@ -370,6 +372,7 @@ impl Capture {
             redo: ImmutableObjectRef::read(r, MAX_BODY)?,
             proposal: ImmutableObjectRef::read(r, MAX_BODY)?,
             history_origin:history::AttemptOrigin::read_optional(r)?,
+            retained_target_sha256:super::retained::read_commitment(r)?,
         })
     }
 }
@@ -426,7 +429,7 @@ mod tests {
                         schema: "raw".into(),
                         table: "items".into(),
                         table_uuid: uuid(3, 4),
-                    }],
+                    }.into()],
                 },
             },
             definition_sha256: [0x26; 32],
@@ -498,6 +501,7 @@ mod tests {
             original: Box::new(generation.clone()),
             accepted_at: at,
             history_origin: None,
+            retained_target_sha256:None,
         };
         assert_eq!(
             MaterializationCell::decode(&frozen.encode(11).unwrap()).unwrap(),
@@ -516,7 +520,7 @@ mod tests {
         let selected=history::AttemptOrigin{definition_revision:7,trigger:history::Trigger::Scheduled};
         let now=InstantValue{epoch_second:101,nano:0};
         let cell=MaterializationCell::Refresh{original:Box::new(refresh.clone()),accepted_at:now,
-            history_origin:Some(selected)};
+            history_origin:Some(selected),retained_target_sha256:Some([11;32])};
         assert_eq!(MaterializationCell::decode(&cell.encode(9).unwrap()).unwrap(),(9,cell));
         let attempt=Attempt::selected_origin(&refresh,now,None,Some(selected));
         assert_eq!(attempt.fact.definition_revision,7);
@@ -617,6 +621,7 @@ mod tests {
             original: Box::new(original.clone()),
             accepted_at,
             history_origin:None,
+            retained_target_sha256:None,
         };
         assert_eq!(
             cell.key(1).unwrap(),
@@ -759,6 +764,7 @@ mod tests {
             original: Box::new(request.clone()),
             accepted_at: at(103),
             history_origin:None,
+            retained_target_sha256:None,
         };
         let accepted_key = accepted.key(1).unwrap();
         let accepted_bytes = accepted.encode(11).unwrap();
@@ -783,6 +789,7 @@ mod tests {
             applied: cut(12),
             accepted_at,
             history_origin:None,
+            retained_target_sha256:None,
             published_at: at(109),
             redo: reference("redo", 7),
             proposal: reference("proposal", 6),
