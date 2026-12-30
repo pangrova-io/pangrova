@@ -45,7 +45,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Real SDK format output and real PostgreSQL receipt transaction fixture; no production catalog publication. */
+/** Real SDK format output and durable original receipts; no production catalog publication. */
 final class IcebergReservedWriterScenario {
     private static final String ROOT = "oss://fixture-bucket/root";
     private static final String DATA = ROOT + "/data/direct.parquet";
@@ -57,8 +57,8 @@ final class IcebergReservedWriterScenario {
 
     private IcebergReservedWriterScenario() {}
 
-    static void run(String url, String user, String password, Path directory) throws Exception {
-        try (var ledger = new IcebergReceiptLedgerFixture(url, user, password);
+    static void run(Path directory) throws Exception {
+        try (var ledger = new IcebergReceiptLedgerFixture(directory.resolve("receipts"));
                 var ca = new TestTlsAuthority(directory);
                 var wire = new OssVersionedObjectFixture(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("reserved-sdk", "localhost", false)), bytes -> {
