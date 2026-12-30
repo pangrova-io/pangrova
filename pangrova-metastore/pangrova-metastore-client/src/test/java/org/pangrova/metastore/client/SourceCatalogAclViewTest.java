@@ -157,6 +157,21 @@ final class SourceCatalogAclViewTest {
     }
 
     @Test
+    void catalogCreationAndRemovalRequireDistinctGrants() {
+        var roster = List.of(catalog("lake", List.of("tenant-a")));
+        var create = observation(List.of(), List.of(),
+                List.of(grant(1, "CREATE_CATALOG", "CATALOG", "*", null, null, null)), roster);
+        assertTrue(create.canCreateCatalog("new_catalog"));
+        assertFalse(create.canDropCatalog("lake"));
+        var drop = observation(List.of(), List.of(),
+                List.of(grant(1, "DROP_CATALOG", "CATALOG", "*", null, null, null)), roster);
+        assertTrue(drop.canDropCatalog("lake"));
+        assertFalse(drop.canDropCatalog("absent"));
+        assertFalse(drop.canCreateCatalog("new_catalog"));
+        assertFalse(drop.canAlterCatalog("lake"));
+    }
+
+    @Test
     void alterationRequiresCatalogGrantAndVisibleOriginal() {
         var roster = List.of(catalog("lake", List.of("tenant-a")));
         for (String privilege : List.of("OWNER", "ALL", "ALTER_CATALOG")) {

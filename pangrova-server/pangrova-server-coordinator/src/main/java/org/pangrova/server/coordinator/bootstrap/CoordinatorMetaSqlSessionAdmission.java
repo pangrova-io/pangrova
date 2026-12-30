@@ -71,6 +71,13 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
         return original(selected).binding;
     }
 
+    static void requireOriginal(org.pangrova.parser.api.ast.Statement statement, StatementExecutionContext context) {
+        String sql = context.stateMachine().getSql();
+        if (sql == null || !statement.equals(new org.pangrova.parser.syntax.AntlrSqlParser().parse(sql))) {
+            throw new SecurityException("Managed DDL differs from the admitted SQL");
+        }
+    }
+
     /** Bind DDL to the admitted identity, owner and immutable initial event across every mutation. */
     static InitialQueryEvent requireDdl(StatementExecutionContext context) {
         var session = context.session();
@@ -99,7 +106,7 @@ final class CoordinatorMetaSqlSessionAdmission implements MetaSqlSessionStore.Se
 
     /** Only the original authenticated SQL session can attest the exact new descriptor. */
     static String attestCatalog(SqlSessionAdmission selection, SourceIssuerAuthorityClient client,
-            SourceCatalogIntentCodec.DraftIntent draft, Instant expires, MetaCallDeadline workflow) {
+            SourceCatalogIntentCodec.CatalogIntent draft, Instant expires, MetaCallDeadline workflow) {
         return attestDdl(selection, client, draft.owner(), draft.tenant(), draft.principal(), draft.queryId(),
                 SourceCatalogIntentCodec.statementSha256(draft), expires, workflow);
     }

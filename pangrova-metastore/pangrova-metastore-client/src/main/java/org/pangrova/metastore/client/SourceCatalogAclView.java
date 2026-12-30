@@ -416,12 +416,24 @@ public final class SourceCatalogAclView {
                     .toList();
         }
 
-        /** Match catalog administration grants only, excluding schema, table and column grants. */
-        public boolean canAlterCatalog(String catalog) {
-            if (catalog == null || catalog.isBlank() || findCatalog(catalog).isEmpty()) return false;
+        /** Creation cannot depend on a descriptor that does not yet exist. */
+        public boolean canCreateCatalog(String name) {
+            return catalogGrant(name, "CREATE_CATALOG");
+        }
+
+        public boolean canDropCatalog(String name) {
+            return catalogGrant(name, "DROP_CATALOG") && findCatalog(name).isPresent();
+        }
+
+        public boolean canAlterCatalog(String name) {
+            return catalogGrant(name, "ALTER_CATALOG") && findCatalog(name).isPresent();
+        }
+
+        private boolean catalogGrant(String name, String action) {
+            if (name == null || name.isBlank()) return false;
             return grants.roles().stream().flatMap(role -> role.grants().stream())
-                    .anyMatch(grant -> "CATALOG".equals(grant.objectType()) && grant.implies("ALTER_CATALOG")
-                            && grant.coversScope(catalog, null, null));
+                    .anyMatch(grant -> "CATALOG".equals(grant.objectType()) && grant.implies(action)
+                            && grant.coversScope(name, null, null));
         }
 
         public boolean canAccessCatalog(String catalog) {

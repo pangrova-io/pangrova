@@ -155,12 +155,16 @@ final class CoordinatorMetaAccessControl implements AccessControl {
 
     @Override
     public void checkCanCreateCatalog(UserIdentity user, String catalog) {
-        throw unsupported("CREATE CATALOG");
+        requireTarget(catalog);
+        if (!catalogs.requireCreate(user, catalog).runtime().hasCatalogConfigProvider()) {
+            throw unsupported("CREATE CATALOG");
+        }
     }
 
     @Override
     public void checkCanDropCatalog(UserIdentity user, String catalog) {
-        throw unsupported("DROP CATALOG");
+        requireTarget(catalog);
+        catalogs.requireDrop(user, catalog);
     }
 
     @Override

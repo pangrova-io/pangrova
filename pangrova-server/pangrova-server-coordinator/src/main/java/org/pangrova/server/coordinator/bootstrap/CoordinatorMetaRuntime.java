@@ -617,6 +617,11 @@ public final class CoordinatorMetaRuntime implements AutoCloseable {
         return catalogs.writer();
     }
 
+    void refreshPublishedCatalog(boolean removed) {
+        requireLive();
+        catalogs.refreshPublication(removed);
+    }
+
     /** Whether dedicated catalog configuration custody is available in this deployment. */
     public boolean hasCatalogConfigProvider() {
         return catalogConfigClient != null && !stopping && !closed && !retired;

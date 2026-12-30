@@ -92,6 +92,21 @@ public final class CoordinatorCatalogSynchronizer implements Runnable, AutoClose
         next = Next.POLL;
     }
 
+    /** Return a committed DDL to the caller only after installing a fresh authoritative cut. */
+    public synchronized void refreshPublication(boolean removed) {
+        if (closed || session.hasUnresolvedOperation() || !session.registeredLeaseLive()) {
+            throw new IllegalStateException("Cannot confirm the local catalog publication");
+        }
+        if (removed || next == Next.BASELINE) {
+            // A deleted binding has no current descriptor for the incremental reader.
+            next = Next.BASELINE;
+            session.invalidateCatalogReadiness();
+            installBaseline();
+        } else {
+            refreshInterval();
+        }
+    }
+
     @Override
     public synchronized void run() {
         if (closed || session.hasUnresolvedOperation() || !session.registeredLeaseLive()) return;

@@ -3305,6 +3305,12 @@ Worker remain required security work.
 
 ### 6.1 Catalog DDL
 
+A foreground SQL session binds the authenticated user and active tenant to the
+accepted query. MetaServer publishes a new connector catalog at revision one
+after the configured provider has stored and verified the immutable declaration.
+`ALTER CATALOG` compares the selected descriptor digest before advancing the
+revision. A SQL `NULL` in `SET PROPERTIES` removes that property.
+
 `DROP CATALOG` detaches a serving connector binding belonging exclusively to
 the active tenant. The state machine checks the original execution, current
 `DROP_CATALOG` privilege, incarnation, revision and descriptor digest in the

@@ -54,7 +54,10 @@ public final class CatalogConfigPublication {
             throw new IllegalArgumentException("Catalog alteration requires non-provider properties");
         }
         var properties = new TreeMap<>(original.properties());
-        properties.putAll(changes);
+        changes.forEach((key, value) -> {
+            if (value == null) properties.remove(key);
+            else properties.put(key, value);
+        });
         var next = new CatalogDescriptor(name, original.type(), original.provider(), original.state(),
                 properties, original.comment(), original.allowedTenants(), original.incarnationId(),
                 Math.incrementExact(original.revision()), original.deploymentUse(), original.storageContract());
@@ -62,11 +65,33 @@ public final class CatalogConfigPublication {
                 != CatalogDescriptorMaterializer.selectsMetaCatalogType(properties)) {
             throw new IllegalArgumentException("Catalog alteration cannot change the native format owner");
         }
+        publish(next, entry.nativeOwner(), Optional.of(commitment), request, coordinator, provider);
+    }
+
+    /** The original execution identifies a new incarnation. The first revision requires absence at apply. */
+    public void create(CatalogDescriptor descriptor, Request request, SourceCatalogAuthorityClient coordinator,
+            SourceCatalogAuthorityClient provider) throws IOException {
+        if (descriptor.revision() != 1 || !descriptor.allowedTenants().equals(java.util.Set.of(request.tenant()))) {
+            throw new IllegalArgumentException("Creation requires a tenant-local first revision");
+        }
+        Optional<CatalogCellVerifier.NativeFormatOwner> owner = Optional.empty();
+        if ("iceberg".equals(descriptor.provider()) || "paimon".equals(descriptor.provider())) {
+            boolean managed = CatalogDescriptorMaterializer.selectsMetaCatalogType(descriptor.properties());
+            owner = Optional.of(new CatalogCellVerifier.NativeFormatOwner(managed, managed
+                    ? com.google.protobuf.ByteString.copyFromUtf8(descriptor.incarnationId())
+                    : com.google.protobuf.ByteString.EMPTY));
+        }
+        publish(descriptor, owner, Optional.empty(), request, coordinator, provider);
+    }
+
+    private void publish(CatalogDescriptor next, Optional<CatalogCellVerifier.NativeFormatOwner> owner,
+            Optional<String> expectedPrevious, Request request, SourceCatalogAuthorityClient coordinator,
+            SourceCatalogAuthorityClient provider) throws IOException {
         var prepared = CatalogConfigTransferObjects.prepare(next, accessor, location, policy);
         var target = new TransferTarget(prepared.intent().target(), prepared.intent().sha256());
-        var draft = new CatalogDraft(projection(next, entry), target, CatalogDescriptorMaterializer.fingerprint(next));
+        var draft = new CatalogDraft(projection(next, owner), target, CatalogDescriptorMaterializer.fingerprint(next));
         var intent = new DraftIntent(request.owner().anchor().executionId(), request.tenant(), request.principal(),
-                request.owner(), Optional.of(commitment), draft);
+                request.owner(), expectedPrevious, draft);
         String subject = request.attest().apply(intent);
         var authority = new CatalogTransferReservation.TransferAuthorization(intent, subject,
                 policy.commitment(), acceptance, request.deadline());
@@ -96,7 +121,8 @@ public final class CatalogConfigPublication {
         }
     }
 
-    private static CatalogProjection projection(CatalogDescriptor next, MetaCatalogDeploymentProjection.Entry entry) {
+    private static CatalogProjection projection(CatalogDescriptor next,
+            Optional<CatalogCellVerifier.NativeFormatOwner> owner) {
         var storage = Optional.ofNullable(next.storageContract()).map(contract ->
                 new CatalogCellVerifier.CatalogStorageContract(contract.provider(), contract.revision(),
                         CatalogCellVerifier.CatalogRouting.valueOf(contract.routes().get(WarehouseRoute.S3).name()),
@@ -107,6 +133,6 @@ public final class CatalogConfigPublication {
                 CatalogCellVerifier.CatalogType.valueOf(next.type().name()),
                 CatalogCellVerifier.CatalogState.valueOf(next.state().name()),
                 CatalogCellVerifier.CatalogUse.valueOf(next.deploymentUse().name()), next.revision(),
-                CatalogDescriptorMaterializer.tenants(next), storage, entry.nativeOwner());
+                CatalogDescriptorMaterializer.tenants(next), storage, owner);
     }
 }

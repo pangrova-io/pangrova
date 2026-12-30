@@ -226,6 +226,22 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         }
     }
 
+    Access requireCreate(UserIdentity user, String name) {
+        var access = read(user);
+        if (!access.evaluate(acl -> acl.canCreateCatalog(name))) {
+            throw new AuthorizationDeniedException("Catalog creation requires CREATE_CATALOG");
+        }
+        return access;
+    }
+
+    Access requireDrop(UserIdentity user, String name) {
+        var access = read(user);
+        if (!access.evaluate(acl -> acl.canDropCatalog(name))) {
+            throw new AuthorizationDeniedException("Catalog removal requires DROP_CATALOG");
+        }
+        return access;
+    }
+
     Access requireAlter(UserIdentity user, String name) {
         if (user == null || user.principal() == null || user.principal().isBlank()) {
             throw new AccessDeniedException("Catalog alteration requires an authenticated principal");
@@ -303,6 +319,7 @@ final class CoordinatorMetaCatalogAuthority implements CatalogMetadataAuthority 
         Instant deadline() { return evaluate(SourceCatalogAclView.Observation::expiresAt); }
         MetaCallDeadline workflow() { return workflow; }
         String tenant() { return evaluate(SourceCatalogAclView.Observation::tenant); }
+        String principal() { return evaluate(SourceCatalogAclView.Observation::principal); }
 
         boolean canChangeRegistration(String catalog, String schema, boolean register) {
             return evaluate(acl -> acl.canChangeRegistration(catalog, schema, register));
