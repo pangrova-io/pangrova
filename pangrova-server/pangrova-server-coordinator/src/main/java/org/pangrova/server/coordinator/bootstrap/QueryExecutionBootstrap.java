@@ -341,6 +341,10 @@ final class QueryExecutionBootstrap {
                 tasks.put(org.pangrova.parser.api.ast.CreateCatalogStatement.class, publication);
                 tasks.put(org.pangrova.parser.api.ast.statement.AlterCatalogStatement.class, publication);
                 tasks.put(org.pangrova.parser.api.ast.statement.DropCatalogStatement.class, publication);
+                var lifecycle = new MetaTableLifecycle(authority, metaCatalogProjection);
+                tasks.put(org.pangrova.parser.api.ast.statement.CreateSchemaStatement.class, lifecycle);
+                tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.RenameTable.class, lifecycle);
+                tasks.put(org.pangrova.parser.api.ast.statement.DropTableStatement.class, lifecycle);
                 var paimon = new MetaPaimonTables(authority, metaCatalogProjection, metaSecrets,
                         config.core().pluginDirectory());
                 tasks.put(org.pangrova.parser.api.ast.statement.CreateTableStatement.class,
