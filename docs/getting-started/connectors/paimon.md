@@ -27,7 +27,12 @@ DESCRIBE TABLE lake.sales.orders;
 Use a fully qualified name. The connector generates schema zero using
 the Paimon SDK. The serialized schema must fit in 48 KiB. MetaServer
 records it together with the table name, UUID and reserved warehouse
-root in one operation. Reuse the original request key if the reply
+root in one operation. An explicit `VARCHAR(n)` or `CHAR(n)` is recorded in
+the native Paimon schema and shown by `DESCRIBE TABLE` as `VARCHAR(n)`.
+`CHAR` is a variable-length alias in Pangrova SQL; it does not add padding.
+Without a declared length, `VARCHAR`, `CHAR` and `STRING` stay unbounded.
+This applies to new declarations; existing SDK schemas are not rewritten.
+Reuse the original request key if the reply
 is lost. A new request for an occupied name fails.
 
 `DESCRIBE TABLE` requires `SELECT` covering the schema. Before the first

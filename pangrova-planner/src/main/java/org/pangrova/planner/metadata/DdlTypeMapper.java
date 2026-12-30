@@ -13,6 +13,7 @@ import org.pangrova.types.mapping.PangrovaTypeConverter;
 import org.pangrova.types.RowField;
 import org.pangrova.types.RowType;
 import org.pangrova.types.Type;
+import org.pangrova.types.primitive.VarcharType;
 
 import java.util.List;
 import java.util.Map;
@@ -85,6 +86,11 @@ public final class DdlTypeMapper {
     }
 
     static Type parameterizedType(DataTypeSpec spec) {
+        if (spec instanceof DataTypeSpec.PrimitiveType primitive && primitive.declaredLength().isPresent()
+                && (primitive.baseType() == BaseType.VARCHAR || primitive.baseType() == BaseType.CHAR)) {
+            // CHAR is the SQL VARCHAR alias, not a fixed-width padded value.
+            return new VarcharType(primitive.declaredLength().getAsInt());
+        }
         if (spec instanceof DataTypeSpec.StructType struct) {
             List<RowField> fields = struct.fields().stream()
                     .map(field -> new RowField(

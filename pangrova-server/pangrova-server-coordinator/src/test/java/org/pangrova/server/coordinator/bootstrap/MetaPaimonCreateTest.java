@@ -3,11 +3,14 @@ package org.pangrova.server.coordinator.bootstrap;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.coordinator.query.statement.ShowDescribeExecutor;
 import org.pangrova.metastore.client.PaimonCatalogClient;
 import org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -43,6 +46,22 @@ class MetaPaimonCreateTest {
         assertThat(PaimonInitialSchema.restore(schema.fingerprint(), schema.objectUri(),
                 schema.wire(), schema.sha256()))
                 .isEqualTo(schema);
+    }
+
+    @Test
+    void sdkUnpublishedDescriptionKeepsExplicitSqlCharacterWidths() {
+        var statement = parse("CREATE TABLE lake.db.events (id BIGINT, code VARCHAR(7), tag CHAR(3), "
+                + "label STRING, plain VARCHAR, alias CHAR, bytes VARBINARY)");
+        var created = PaimonCreateDeclaration.build(statement, TABLE, PROPERTIES, Optional.empty());
+        var columns = PaimonSchema.installed(Optional.empty(), format -> {
+            var root = new PaimonRetainedPublication.Root(new SourceCatalogDeployment("lake", "first", 1),
+                    "tenant", TABLE, "main", "db", "events", format.scope(PROPERTIES, created.root()),
+                    0, created.schema().fingerprint());
+            return format.describeUnpublished(root, created.schema());
+        });
+        assertThat(ShowDescribeExecutor.describeRows(columns)).extracting(row -> row.getString("data_type"))
+                .containsExactly("BIGINT", "VARCHAR(7)", "VARCHAR(3)", "VARCHAR", "VARCHAR", "VARCHAR",
+                        "VARBINARY");
     }
 
     @Test
