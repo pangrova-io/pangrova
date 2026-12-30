@@ -51,11 +51,11 @@ fn allocation() -> OriginalPublicationAllocation {
         base_rows: 2,
         base_schema_sha256: [12; 32],
         base_root_sha256: [13; 32],
-        base_pack_sha256: [14; 32],
+        base_pack_sha256: Some([14; 32]),
         base_data_objects: 4,
         base_data_bytes: 128,
-        blob_field_id: 1,
-        semantic_schema_sha256: [15; 32],
+        blob_field_id: Some(1),
+        semantic_schema_sha256: Some([15; 32]),
         exact_elected_journal_sha256: [16; 32],
         elected_cohort_sha256: [17; 32],
         elected_rows: 2,
@@ -127,7 +127,30 @@ fn worker(id: &str, inc: &str, cert: u8) -> (StageWorker, RootActorEnrollment, W
 /// facts. This is not a signed production qualification or provider IO test.
 #[test]
 fn exact_original_prefix_pack_and_distinct_independent_observer() {
-    let a = allocation();
+    run_stage(false);
+}
+
+#[test]
+fn genesis_has_no_parent_and_requires_the_same_independent_native_join() {
+    run_stage(true);
+}
+
+fn run_stage(genesis: bool) {
+    let mut a = allocation();
+    let (field, semantic) = (a.blob_field_id.unwrap(), a.semantic_schema_sha256.unwrap());
+    if genesis {
+        a.base_version = 0;
+        a.base_head_revision = 1;
+        a.base_rows = 0;
+        a.base_data_objects = 0;
+        a.base_data_bytes = 0;
+        a.base_pack_sha256 = None;
+        a.blob_field_id = None;
+        a.semantic_schema_sha256 = None;
+        let mut detached = a.clone();
+        detached.base_pack_sha256 = Some([33; 32]);
+        assert!(detached.commitment().is_err());
+    }
     let (producer, producer_enrollment, producer_member) =
         worker("producer", "12345678-89ab-cdef-0123-456789abcdef", 3);
     let (observer, observer_enrollment, observer_member) =
@@ -211,7 +234,11 @@ fn exact_original_prefix_pack_and_distinct_independent_observer() {
         },
         OriginalStageMember {
             role: MemberRole::Transaction,
-            relative_path: format!("_transactions/1-{}.txn", uuid_text(issue.transaction_uuid)),
+            relative_path: format!(
+                "_transactions/{}-{}.txn",
+                a.base_version,
+                uuid_text(issue.transaction_uuid)
+            ),
             bytes: 40,
             sha256: [22; 32],
         },
@@ -226,10 +253,10 @@ fn exact_original_prefix_pack_and_distinct_independent_observer() {
         original_response_sha256: [24; 32],
         inventory_sha256: original_inventory_digest(&members, false).unwrap(),
         original_delta_rows: 2,
-        semantic_schema_sha256: a.semantic_schema_sha256,
+        semantic_schema_sha256: semantic,
         physical_schema_sha256: a.base_schema_sha256,
         producer_row_root_sha256: [25; 32],
-        blob_field_id: a.blob_field_id,
+        blob_field_id: field,
         members,
     };
     let (header, slots) = initial.verify(&a, &issue, &current).unwrap();
@@ -278,17 +305,19 @@ fn exact_original_prefix_pack_and_distinct_independent_observer() {
         index_sha256: [30; 32],
         index_bytes: 20,
         parent_pack_sha256: a.base_pack_sha256,
-        cumulative_rows: 4,
-        cumulative_objects: 5,
-        cumulative_bytes: 160,
-        blob_field_id: a.blob_field_id,
+        cumulative_rows: a.base_rows + 2,
+        cumulative_objects: a.base_data_objects + 1,
+        cumulative_bytes: a.base_data_bytes + 32,
+        blob_field_id: field,
         pack,
     };
     let mut wrong = terminal.clone();
-    wrong.parent_pack_sha256 = [99; 32];
-    assert!(wrong
-        .verify(&a, &issue, &header, &verified, &current)
-        .is_err());
+    wrong.parent_pack_sha256 = Some([99; 32]);
+    assert!(
+        wrong
+            .verify(&a, &issue, &header, &verified, &current)
+            .is_err()
+    );
     let pack_slot = terminal
         .verify(&a, &issue, &header, &verified, &current)
         .unwrap();
@@ -302,13 +331,15 @@ fn exact_original_prefix_pack_and_distinct_independent_observer() {
             state: 2,
             inventory: None,
         };
-    assert!(OriginalStageRetirement::from_original_response(
-        &a,
-        &issue,
-        &current,
-        &raw_retirement.encode_to_vec()
-    )
-    .is_err());
+    assert!(
+        OriginalStageRetirement::from_original_response(
+            &a,
+            &issue,
+            &current,
+            &raw_retirement.encode_to_vec()
+        )
+        .is_err()
+    );
     raw_retirement.state = 3;
     let retirement = OriginalStageRetirement::from_original_response(
         &a,
@@ -333,17 +364,19 @@ fn exact_original_prefix_pack_and_distinct_independent_observer() {
         selected_signed_source_release: &release,
         current_at: t(3),
     };
-    assert!(issue_observer(
-        &a,
-        &issue,
-        &header,
-        &terminal,
-        &verified,
-        &retirement,
-        &observer_call,
-        &current
-    )
-    .is_err());
+    assert!(
+        issue_observer(
+            &a,
+            &issue,
+            &header,
+            &terminal,
+            &verified,
+            &retirement,
+            &observer_call,
+            &current
+        )
+        .is_err()
+    );
     issue_observer(
         &a,
         &issue,
@@ -356,8 +389,8 @@ fn exact_original_prefix_pack_and_distinct_independent_observer() {
     )
     .unwrap();
     use meta_capability::original_v2::pangrova::protocol::v2::{
-        lance_blob_candidate_observe_result::FieldRows, LanceBlobCandidateObserveResult,
-        LanceBlobExtentRoot, LanceBlobObserverInvocation, WorkerExecutionIdentity,
+        LanceBlobCandidateObserveResult, LanceBlobExtentRoot, LanceBlobObserverInvocation,
+        WorkerExecutionIdentity, lance_blob_candidate_observe_result::FieldRows,
     };
     let original_root = LanceBlobExtentRoot {
         format_version: 1,
@@ -367,29 +400,29 @@ fn exact_original_prefix_pack_and_distinct_independent_observer() {
             .unwrap()
             .to_vec(),
         publication_intent_sha256: a.fingerprint.to_vec(),
-        version: 2,
-        rows: 4,
+        version: a.base_version + 1,
+        rows: a.base_rows + 2,
         data_objects: terminal.cumulative_objects,
         data_bytes: terminal.cumulative_bytes,
-        blob_field_id: Some(a.blob_field_id as i32),
+        blob_field_id: Some(field as i32),
         row_root_sha256: terminal.row_root_sha256.to_vec(),
         member_root_sha256: terminal.member_root_sha256.to_vec(),
         pack_index_sha256: terminal.index_sha256.to_vec(),
         pack_index_bytes: terminal.index_bytes,
         pack_bytes: pack.size_bytes as u64,
         pack_sha256: pack.content_sha256.to_vec(),
-        parent_pack_sha256: a.base_pack_sha256.to_vec(),
+        parent_pack_sha256: a.base_pack_sha256.map_or_else(Vec::new, |h| h.to_vec()),
     };
     let mut original = LanceBlobCandidateObserveResult {
         selection_sha256: observer_call.selection_sha256.to_vec(),
         inventory_sha256: terminal.terminal_inventory_sha256.to_vec(),
         physical_schema_sha256: a.base_schema_sha256.to_vec(),
-        semantic_schema_sha256: a.semantic_schema_sha256.to_vec(),
-        rows: 4,
+        semantic_schema_sha256: semantic.to_vec(),
+        rows: a.base_rows + 2,
         sdk_joined: true,
         closure_profile: 2,
         field_rows: vec![FieldRows {
-            field_id: Some(a.blob_field_id as i32),
+            field_id: Some(field as i32),
             rows_sha256: Vec::new(),
             segment_seal: None,
             tree_seal: None,
@@ -409,18 +442,20 @@ fn exact_original_prefix_pack_and_distinct_independent_observer() {
         .as_mut()
         .unwrap()
         .row_root_sha256 = [99; 32].to_vec();
-    assert!(observe_candidate(
-        &a,
-        &issue,
-        &header,
-        &terminal,
-        &verified,
-        &retirement,
-        &observer_call,
-        &observer_current,
-        &original.encode_to_vec()
-    )
-    .is_err());
+    assert!(
+        observe_candidate(
+            &a,
+            &issue,
+            &header,
+            &terminal,
+            &verified,
+            &retirement,
+            &observer_call,
+            &observer_current,
+            &original.encode_to_vec()
+        )
+        .is_err()
+    );
     original.field_rows[0].extent_root = Some(original_root);
     let sealed = observe_candidate(
         &a,
@@ -466,6 +501,6 @@ fn exact_original_prefix_pack_and_distinct_independent_observer() {
         assert!(source::SourceCell::decode(&bytes[..bytes.len() - 1]).is_err());
     }
     assert_eq!(sealed.candidate.manifest, manifest);
-    assert_eq!(sealed.prepare(&a).unwrap().candidate.rows, 4);
+    assert_eq!(sealed.prepare(&a).unwrap().candidate.rows, a.base_rows + 2);
     assert_eq!(sealed.candidate.extent_pack.provider, ObjectProvider::S3);
 }

@@ -32,14 +32,22 @@ final class MetaPlanningCatalog implements PlanningCatalog {
     private final CatalogMetadataAuthority authority;
     private final MetaCatalogDeploymentProjection projection;
     private final Read read;
+    private final Optional<org.pangrova.coordinator.materialization.MaterializationReadPins> materializations;
     private CoordinatorMetaCatalogAuthority.Access observation;
 
     MetaPlanningCatalog(ConnectorSession session, CatalogMetadataAuthority authority,
             MetaCatalogDeploymentProjection projection, Read read) {
+        this(session, authority, projection, read, Optional.empty());
+    }
+
+    MetaPlanningCatalog(ConnectorSession session, CatalogMetadataAuthority authority,
+            MetaCatalogDeploymentProjection projection, Read read,
+            Optional<org.pangrova.coordinator.materialization.MaterializationReadPins> materializations) {
         this.session = session;
         this.authority = Objects.requireNonNull(authority);
         this.projection = Objects.requireNonNull(projection);
         this.read = Objects.requireNonNull(read);
+        this.materializations = Objects.requireNonNull(materializations);
     }
 
     private synchronized <T> T authorized(Function<CoordinatorMetaCatalogAuthority.Access, T> operation) {
@@ -108,6 +116,7 @@ final class MetaPlanningCatalog implements PlanningCatalog {
     @Override
     public boolean hasSchema(String catalog, String schema) {
         if (InternalNamespace.SCHEMA_NAME.equalsIgnoreCase(schema)) {
+            if (materializations.filter(pins -> !pins.physicalNames(catalog, schema).isEmpty()).isPresent()) return true;
             return InternalNamespace.isReservedSchema(schema) && refresh(catalog).map(lease ->
                     authorized(access -> {
                         lease.requirePlanning(session, current(access, catalog).orElseThrow(), access);
@@ -119,7 +128,10 @@ final class MetaPlanningCatalog implements PlanningCatalog {
 
     @Override
     public List<String> tables(String catalog, String schema) {
-        if (InternalNamespace.SCHEMA_NAME.equalsIgnoreCase(schema)) return List.of();
+        if (InternalNamespace.SCHEMA_NAME.equalsIgnoreCase(schema)) {
+            // No enumeration of the private namespace; only names already pinned by this compilation.
+            return materializations.map(pins -> pins.physicalNames(catalog, schema)).orElse(List.of());
+        }
         return authorized(access -> access.canAccessSchema(catalog, schema) && access.canShowTables(catalog, schema)
                 ? current(access, catalog).map(snapshot -> access.visibleNames(snapshot, Optional.of(schema)))
                         .orElse(List.of())
@@ -167,6 +179,10 @@ final class MetaPlanningCatalog implements PlanningCatalog {
 
     @Override
     public Optional<Selection> select(QualifiedTableName key, OptionalLong snapshot) {
+        if (InternalNamespace.isReservedSchema(key.schema())
+                && materializations.filter(pins -> pins.ownsPhysical(key)).isPresent()) {
+            return Optional.of(materializations.orElseThrow().selectPhysical(key, snapshot));
+        }
         return authorized(access -> {
             if (insert(key.catalog()).isPresent()) {
                 throw new AccessDeniedException("Unpublished INSERT cannot authorize a physical read");

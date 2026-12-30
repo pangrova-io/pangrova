@@ -431,6 +431,27 @@ final class MetaQueryJournalPublisher {
                 Optional.of(recordedState(accepted.record())));
     }
 
+    org.pangrova.coordinator.materialization.MaterializationReadPins.Released materializationReaderRetirement(
+            org.pangrova.coordinator.materialization.MaterializationReadPins.Query reader) {
+        var anchor = reader.anchor();
+        return readHistory(anchor.executionId(), reader.principal(), reader.tenant(), (accepted, actor, selection) -> {
+            var record = accepted.record();
+            var owner = record.owner();
+            var workflow = selection.workflow();
+            if (!owner.queryId().equals(anchor.executionId()) || !owner.coordinatorId().equals(anchor.ownerId())
+                    || !owner.coordinatorIncarnation().equals(anchor.ownerIncarnation())
+                    || owner.originalFence() != anchor.fencingToken()
+                    || !record.subject().tenant().equals(reader.tenant())
+                    || !record.subject().principal().equals(reader.principal())
+                    || !record.accepted().acceptanceSha256().equals(reader.acceptanceSha256())
+                    || !accepted.executionRetired(workflow).orElse(false) || record.terminal().isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.of(new org.pangrova.coordinator.materialization.MaterializationReadPins.Released(reader,
+                    record.terminal().orElseThrow().eventId(), accepted.appliedRevision(workflow)));
+        }).orElseThrow(() -> new IllegalStateException("Original reader terminal drain is not confirmed"));
+    }
+
     static QueryAcceptanceRequest stageRequest(SourceIssuerIntentCodec.Owner subject, QueryAcceptanceRequest request) {
         if (!request.explicitKey() || request.ownerEndpoint() != null
                 || !subject.principal().equals(request.principal())) {

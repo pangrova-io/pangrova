@@ -189,7 +189,7 @@ fn only_original_frames_can_initiate_registration() {
     // The dedicated RPC can still reach the live selection and authorization checks.
     let dedicated = SourceMutation::Register {
         route: route(),
-        request,
+        request: OriginalTaskEvidence::Issued(request),
         original_deadline: DEADLINE,
         archive_evidence: None,
         expected_digest: None,
@@ -223,13 +223,14 @@ fn ordinary_task_actions_and_frame_reservation_keep_their_command_path() {
         } else {
             plan.coordinator_certificate_sha256
         };
-        command(SourceIntent::Task(SourceTaskIntent {
+        let derived_only = matches!(action, SourceTaskAction::Finish {..});
+        let checked=command(SourceIntent::Task(SourceTaskIntent {
             plan: plan.clone(),
             accepted_actor_certificate_sha256: actor,
             action,
         }))
-        .require_registration_inputs()
-        .unwrap();
+        .require_registration_inputs();
+        if derived_only { assert_eq!(checked, Err(ReadFailure::PermissionDenied)); } else { checked.unwrap(); }
     }
 
     // Reserve also has tag 5 under the same wire discriminator as Register.

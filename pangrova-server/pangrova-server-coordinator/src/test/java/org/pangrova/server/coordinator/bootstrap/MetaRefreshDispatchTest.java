@@ -43,7 +43,8 @@ class MetaRefreshDispatchTest {
     void configuredRefreshRequiresTheOriginalSessionBeforePreparingOrWriting() {
         var writer = new MetaManagedInsert(null, null, null, Optional.empty(), Optional.empty(), Optional.empty(),
                 () -> { throw new AssertionError("Unexpected Worker selection"); },
-                () -> { throw new AssertionError("Unexpected Stage admission"); });
+                () -> { throw new AssertionError("Unexpected Stage admission"); },
+                () -> { throw new AssertionError("No Blob source in a refresh"); });
         var plans = statements.plans((state, session, insert) -> {
             throw new AssertionError("Unexpected Worker dispatch");
         }, writer);

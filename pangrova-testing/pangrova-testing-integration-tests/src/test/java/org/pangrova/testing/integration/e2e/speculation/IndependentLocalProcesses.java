@@ -2610,6 +2610,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return security.meta().history(coordinatorId(), id, false);
     }
 
+    ProcessMetaAuthority.OriginalWriteProgress originalWriteProgress(String id) throws IOException {
+        return security.meta().originalWriteProgress(coordinatorId(), id);
+    }
+
     ProcessMetaAuthority.History audit(String id) throws IOException {
         return security.meta().history(coordinatorId(), id, true);
     }

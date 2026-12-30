@@ -51,8 +51,14 @@ pub struct IcebergWriteHead {
 }
 
 #[derive(Clone, Debug)]
+pub struct MaterializationReaderProof {
+    pub canonical_membership: Vec<u8>,
+    pub canonical_generation: Vec<u8>,
+}
+#[derive(Clone, Debug)]
 pub struct SelectedWorkerExecutionProof {
     pub write_head: Option<Box<IcebergWriteHead>>,
+    pub materialization_reader: Option<MaterializationReaderProof>,
     pub expires_at: InstantValue,
     pub task_revision: u64,
     pub worker_enrollment_revision: u64,
@@ -189,6 +195,8 @@ pub fn read_worker_execution_authority(
     else {
         return Ok(None);
     };
+    if matches!(p.source, meta_protocol::source::task::OriginalTaskSource::LanceGenesis(_))
+        && s.original_lance_genesis(&head)?.is_none() {return Ok(None);}
     let Some(CatalogCell::Current(catalog)) =
         s.catalog(catalog::catalog_current_key(g, &lance.table.catalog).map_err(err)?)?
     else {
@@ -250,6 +258,7 @@ pub fn read_worker_execution_authority(
     };
     Ok(Some(SelectedWorkerExecutionProof {
         write_head: None,
+        materialization_reader: None,
         expires_at,
         task_revision,
         worker_enrollment_revision: worker.enrollment_revision,

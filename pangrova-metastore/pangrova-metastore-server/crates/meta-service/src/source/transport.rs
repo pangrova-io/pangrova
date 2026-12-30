@@ -89,6 +89,7 @@ const MATERIALIZATION_READ_PATH: &str =
 const SEMANTIC_READ_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/ReadSemanticView";
 pub(super) const SEMANTIC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const FINISH_TASK_PATH: &str = "/pangrova.protocol.meta.v1.SourceAuthorityService/FinishOriginalSourceTask";
 const REGISTER_TASK_PATH: &str =
     "/pangrova.protocol.meta.v1.SourceAuthorityService/RegisterOriginalSourceTask";
 pub(super) const ORDINARY_BYTES: usize = 16 * 1024;
@@ -213,7 +214,7 @@ where
             INDEX_READ_PATH | MATERIALIZATION_READ_PATH | SEMANTIC_READ_PATH => &mut self.semantic,
             NATIVE_ORIGIN_OBSERVATION_PATH => &mut self.origin_observer,
             MANAGED_ICEBERG_READ_PATH => &mut self.managed_iceberg,
-            REGISTER_TASK_PATH => &mut self.register,
+            REGISTER_TASK_PATH | FINISH_TASK_PATH => &mut self.register,
             _ => &mut self.source,
         };
         service.call(req)

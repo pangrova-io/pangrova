@@ -351,4 +351,11 @@ impl wire::source_authority_service_server::SourceAuthorityService for SourceAut
         let (certificate, _permit) = self.admit(&request)?;
         task::register(self, certificate, request.into_inner()).await
     }
+    async fn finish_original_source_task(
+        &self,
+        request: Request<wire::FinishOriginalSourceTaskRequest>,
+    ) -> Result<Response<wire::SourceAuthorityMutationResponse>, Status> {
+        let (certificate, _permit) = self.admit(&request)?;
+        task::finish(self, certificate, request.into_inner()).await
+    }
 }

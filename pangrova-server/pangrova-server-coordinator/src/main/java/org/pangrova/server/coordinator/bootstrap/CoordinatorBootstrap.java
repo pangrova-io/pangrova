@@ -652,6 +652,7 @@ public final class CoordinatorBootstrap {
                 ha.haService(),
                 secretResolver, dataCatalog.stores(), paimonSourceAuthority,
                 releasePolicies, metaRuntime);
+        result.bindMetaBlobGenesis(nativeDatasetControl);
         var blobRoles = snapshotBlobReadRoles();
         if (blobRoles.flight() != null) {
             if (dataCatalog.stores() == null || ha.haService() == null) {

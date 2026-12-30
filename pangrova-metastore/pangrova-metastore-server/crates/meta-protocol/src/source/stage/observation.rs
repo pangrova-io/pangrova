@@ -1,12 +1,13 @@
 //! Producer retirement and independent observation of the selected original candidate.
-use super::{inventory::OriginalStageSlot, u32_len, StageWorker, MAX_PREFIX};
 use super::{
+    CurrentStageWorker, MAX_OBJECT_BYTES, OriginalStageIssue,
     inventory::{
-        encode_original_receipt, verified_prefix_digest, MemberRole, OriginalStageMember,
-        OriginalStageTerminal, SlotState, VerifiedInitial,
+        MemberRole, OriginalStageMember, OriginalStageTerminal, SlotState, VerifiedInitial,
+        encode_original_receipt, verified_prefix_digest,
     },
-    nonzero, CurrentStageWorker, OriginalStageIssue, MAX_OBJECT_BYTES,
+    nonzero,
 };
+use super::{MAX_PREFIX, StageWorker, inventory::OriginalStageSlot, u32_len};
 use crate::{index::Hash, storage::CodecError};
 use crate::{
     object::ImmutableObjectRef,
@@ -174,7 +175,7 @@ pub fn original_observation_digest(
         || v.selection_sha256 != observer.selection_sha256
         || v.inventory_sha256 != terminal.terminal_inventory_sha256
         || v.physical_schema_sha256 != a.base_schema_sha256
-        || v.semantic_schema_sha256 != a.semantic_schema_sha256
+        || v.semantic_schema_sha256 != candidate.semantic_schema_sha256
         || v.rows != candidate.rows
         || !v.sdk_joined
         || v.closure_profile != 2
@@ -202,7 +203,10 @@ pub fn original_observation_digest(
         || root.pack_index_bytes != candidate.pack_index_bytes
         || root.pack_bytes != candidate.extent_pack.size_bytes as u64
         || root.pack_sha256 != candidate.extent_pack.content_sha256
-        || root.parent_pack_sha256 != a.base_pack_sha256
+        || root.parent_pack_sha256.as_slice()
+            != a.base_pack_sha256
+                .as_ref()
+                .map_or(&[][..], |h| h.as_slice())
     {
         return Err(CodecError::Inconsistent);
     }
@@ -271,14 +275,14 @@ pub fn observe_candidate(
         extent_member_count: terminal.cumulative_objects,
         extent_row_root_sha256: terminal.row_root_sha256,
         extent_data_bytes: terminal.cumulative_bytes,
-        blob_field_id: a.blob_field_id,
+        blob_field_id: initial.original_shape(a)?.0,
         pack_index_sha256: terminal.index_sha256,
         pack_index_bytes: terminal.index_bytes,
-        parent_pack_sha256: Some(a.base_pack_sha256),
+        parent_pack_sha256: a.base_pack_sha256,
         version: a.base_version.checked_add(1).ok_or(CodecError::Bounds)?,
         rows: terminal.cumulative_rows,
         schema_sha256: a.base_schema_sha256,
-        semantic_schema_sha256: a.semantic_schema_sha256,
+        semantic_schema_sha256: initial.original_shape(a)?.1,
         native_metadata_sha256,
     };
     let observation =
@@ -337,7 +341,6 @@ pub fn verify_original_candidate_selection(
         || v.closure_profile != 2
         || v.retained_media.is_some()
         || v.retained_file.is_some()
-        || v.create_reservation.is_some()
         || v.segment_manifest.is_some()
         || v.retirement_response_sha256 != retirement.response_sha256
         || v.metadata_budget_bytes != issue.metadata_bytes
@@ -383,12 +386,47 @@ pub fn verify_original_candidate_selection(
     {
         return Err(CodecError::Inconsistent);
     }
-    require_original_append_base(
+    require_original_base(
         a,
         head,
         selected_catalog,
-        v.append_base.as_ref().ok_or(CodecError::Inconsistent)?,
+        v.append_base.as_ref(),
+        v.create_reservation.as_ref(),
     )
+}
+
+pub fn require_original_base(
+    a: &OriginalPublicationAllocation,
+    head: &crate::source::publication::SourceHead,
+    selected_catalog: &crate::source::catalog::CatalogDescriptor,
+    parent: Option<&meta_capability::original_v2::pangrova::protocol::v2::LanceBlobAppendBase>,
+    genesis: Option<
+        &meta_capability::original_v2::pangrova::protocol::v2::SourcePublicationReservation,
+    >,
+) -> Result<(), CodecError> {
+    match (parent, genesis, a.base_version) {
+        (Some(parent), None, 1..) => {
+            require_original_append_base(a, head, selected_catalog, parent)
+        }
+        (None, Some(create), 0)
+            if head.source == a.source
+                && head.version == 0
+                && head.rows == 0
+                && head.head_revision == 1
+                && head.accepted.is_none()
+                && head.ordinary.is_none()
+                && head.schema_sha256 == a.base_schema_sha256
+                && create.base_snapshot.is_none()
+                && create.table_id == a.source.table_id
+                && create.table_generation == a.source.generation
+                && create.tenant_id == a.source.table.tenant
+                && create.manifest_relative_path == a.manifest_relative_path
+                && create.exact_revision_scope_sha256 == a.source.exact_storage_scope_sha256 =>
+        {
+            Ok(())
+        }
+        _ => Err(CodecError::Inconsistent),
+    }
 }
 
 pub fn require_original_append_base(
@@ -406,8 +444,9 @@ pub fn require_original_append_base(
     if accepted.commitment(&a.source)? != a.base_root_sha256
         || parent.closure_profile != 2
         || parent.rows != a.base_rows
-        || parent.blob_field_id != Some(a.blob_field_id as i32)
-        || parent.semantic_schema_sha256 != a.semantic_schema_sha256
+        || parent.blob_field_id != Some(a.blob_field_id.ok_or(CodecError::Inconsistent)? as i32)
+        || parent.semantic_schema_sha256
+            != a.semantic_schema_sha256.ok_or(CodecError::Inconsistent)?
         || !parent.field_rows_sha256.is_empty()
         || parent.field_segment_seal.is_some()
         || parent.field_tree_seal.is_some()
@@ -460,7 +499,7 @@ pub fn require_original_append_base(
         || root.rows != a.base_rows
         || root.data_objects != a.base_data_objects
         || root.data_bytes != a.base_data_bytes
-        || root.blob_field_id != Some(a.blob_field_id as i32)
+        || root.blob_field_id != Some(a.blob_field_id.ok_or(CodecError::Inconsistent)? as i32)
         || root.row_root_sha256 != accepted.extent_row_root_sha256
         || root.member_root_sha256 != accepted.extent_root_sha256
         || root.pack_index_sha256 != accepted.pack_index_sha256

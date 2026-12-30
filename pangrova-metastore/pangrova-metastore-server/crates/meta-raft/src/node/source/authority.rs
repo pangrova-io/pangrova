@@ -372,7 +372,27 @@ impl RunningGroup {
     ) -> SourceResult<TypedResponse> {
         let mutation = SourceMutation::Register {
             route,
-            request,
+            request: meta_protocol::source::task::OriginalTaskEvidence::Issued(request),
+            original_deadline: deadline.absolute_deadline(),
+            archive_evidence,
+            expected_digest: None,
+        };
+        self.submit_source_mutation(mutation, certificate, deadline, clock)
+            .await
+    }
+
+    pub async fn finish_original_source_task(
+        &self,
+        route: MetaScopeRoute,
+        request: meta_protocol::source::task::OriginalTaskFinishRequest,
+        archive_evidence: Option<ArchiveAdmissionEvidence>,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> SourceResult<TypedResponse> {
+        let mutation = SourceMutation::Register {
+            route,
+            request: meta_protocol::source::task::OriginalTaskEvidence::Finished(request),
             original_deadline: deadline.absolute_deadline(),
             archive_evidence,
             expected_digest: None,
@@ -834,6 +854,21 @@ impl RunningGroup {
         ReadFailure,
     > {
         authority::read_ordinary_iceberg_append(&self.raft, route, query, certificate, deadline, clock)
+            .await
+    }
+
+    pub async fn read_ordinary_iceberg_preparation(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::managed::iceberg::OrdinaryAppendPreparation,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::managed::iceberg::OrdinaryAppendObservation>,
+        ReadFailure,
+    > {
+        authority::read_ordinary_iceberg_preparation(&self.raft, route, query, certificate, deadline, clock)
             .await
     }
 

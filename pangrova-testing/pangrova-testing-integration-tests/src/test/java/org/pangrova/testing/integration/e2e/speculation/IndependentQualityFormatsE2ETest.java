@@ -38,6 +38,31 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
     @ParameterizedTest
     @ValueSource(strings = {"paimon", "lance"})
     void qualityRulesReadTheRealFormatAndVetoPublication(String format) throws Exception {
+        if ("lance".equals(format)) {
+            // Native managed Lance is a versioned provider contract; never recover its head through internal PG.
+            try (var objects = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
+                    var processes = new IndependentLocalProcesses()) {
+                var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(objects);
+                processes.allowCatalog("spec_catalog", "default");
+                processes.enableOrdinaryWriteReceipts();
+                try {
+                    processes.startCoordinatorAndFirstWorker();
+                    processes.command("CREATE CATALOG spec_catalog WITH ('connector'='lance',"
+                            + "'warehouse'='s3://fixture-bucket/warehouse',"
+                            + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
+                            + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
+                            + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')",
+                            ResultProtocol.GRPC_TLS);
+                    processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", ResultProtocol.GRPC_TLS);
+                    processes.startSecondWorker();
+                    verifyQuality(processes, format, endpoint);
+                } catch (Exception | Error failure) {
+                    failure.addSuppressed(new IllegalStateException("Quality diagnostics: " + processes.retainDiagnostics()));
+                    throw failure;
+                }
+            }
+            return;
+        }
         try (var processes = new IndependentLocalProcesses()) {
             try {
                 processes.startCoordinatorAndFirstWorker();
@@ -45,7 +70,7 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
                         + processes.warehouse().toString().replace("'", "''") + "')", ResultProtocol.GRPC_TLS);
                 processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", ResultProtocol.GRPC_TLS);
                 processes.startSecondWorker();
-                verifyQuality(processes, format);
+                verifyQuality(processes, format, null);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Quality diagnostics: " + processes.retainDiagnostics()));
                 throw failure;
@@ -53,7 +78,7 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
         }
     }
 
-    private void verifyQuality(IndependentLocalProcesses processes, String format) throws Exception {
+    private void verifyQuality(IndependentLocalProcesses processes, String format, URI endpoint) throws Exception {
         processes.command("CREATE TABLE " + TABLE + " (id BIGINT, score BIGINT, payload BIGINT)",
                 ResultProtocol.GRPC_TLS);
         var seed = processes.command("INSERT INTO " + TABLE + " VALUES (1, 15, 100), (2, -10, 100)",
@@ -89,7 +114,7 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
             assertThat(measured.failedRows()).isOne();
             assertThat(measured.passed()).isFalse();
         }
-        var snapshot = format.equals("paimon") ? paimon(processes) : lance(processes);
+        var snapshot = format.equals("paimon") ? paimon(processes) : lance(processes, endpoint, seed.queryId(), tableId);
         LoggerFactory.getLogger(IndependentQualityFormatsE2ETest.class).info(
                 "event=quality_format_verified format={} seed={} manual={} tableId={} ruleId={} snapshot={} sha256={}",
                 format, seed.queryId(), manual, tableId, ruleId, snapshot.version(), snapshot.digest());
@@ -119,42 +144,63 @@ class IndependentQualityFormatsE2ETest extends ContainerTestBase {
         }
     }
 
-    private Snapshot lance(IndependentLocalProcesses processes) throws Exception {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var sql = connection.createStatement();
-                var rows = sql.executeQuery("""
-                        SELECT h.dataset_uri,h.visible_version,p.manifest_relative_path,encode(p.manifest_sha256,'hex')
-                        FROM managed_source_heads h JOIN managed_source_publications p
-                          ON h.table_id=p.table_id AND h.dataset_uri=p.dataset_uri AND h.tenant_id=p.tenant_id
-                          AND h.visible_version=p.published_version
-                        WHERE h.catalog_name='spec_catalog' AND h.schema_name='default'
-                          AND h.table_name='quality_scores' AND p.state='ACCEPTED'
-                        """)) {
-            assertThat(rows.next()).isTrue();
-            String location = rows.getString(1);
-            Path root = location.startsWith("file:") ? Path.of(URI.create(location)) : Path.of(location);
-            long version = rows.getLong(2);
-            assertThat(root.toRealPath().startsWith(processes.warehouse().toRealPath())).isTrue();
-            String relative = rows.getString(3);
-            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.requireRelativePath(relative);
-            byte[] manifest = Files.readAllBytes(root.resolve(relative));
+    private Snapshot lance(IndependentLocalProcesses processes, URI endpoint, String seedQuery, UUID tableId)
+            throws Exception {
+        var original = processes.lance("spec_catalog", "default", "quality_scores");
+        var accepted = original.reference();
+        var receipt = processes.stageAuthority().originalWriteReceipt(seedQuery).orElseThrow();
+        assertThat(original.table()).isEqualTo(tableId).isEqualTo(receipt.table());
+        assertThat(original.rows()).isEqualTo(SCORES.size());
+        assertThat(receipt.fingerprint()).isEqualTo(accepted.membershipId());
+        assertThat(accepted.version()).isPositive();
+        var credentials = software.amazon.awssdk.auth.credentials.StaticCredentialsProvider.create(
+                software.amazon.awssdk.auth.credentials.AwsBasicCredentials.create("minioadmin", "minioadmin"));
+        try (var client = software.amazon.awssdk.services.s3.S3Client.builder().endpointOverride(endpoint)
+                .forcePathStyle(true).region(software.amazon.awssdk.regions.Region.US_EAST_1)
+                .credentialsProvider(credentials).build()) {
+            var manifest = readExact(client, original.manifest(), accepted.datasetUri());
             String digest = Sha256Digests.sha256Hex(manifest);
-            assertThat(digest).isEqualTo(rows.getString(4));
-            assertThat(rows.next()).isFalse();
-            // Give the independent SDK its own version lookup without publishing into the source warehouse.
-            Path lookup = oracle.resolve(PublishedLanceSchemaOracle.sdkManifestPath(version));
+            assertThat(digest).isEqualTo(original.manifest().sha256())
+                    .isEqualTo(java.util.HexFormat.of().formatHex(accepted.manifestSha256()));
+            // Only the exact original accepted manifest and exact native member versions are copied.
+            Path lookup = oracle.resolve(PublishedLanceSchemaOracle.sdkManifestPath(accepted.version()));
             Files.createDirectories(lookup.getParent());
-            Files.write(lookup, manifest);
-            for (String folder : java.util.List.of("data", "_transactions")) {
-                Path destination = Files.createDirectory(oracle.resolve(folder));
-                try (var files = Files.list(root.resolve(folder))) {
-                    for (Path file : files.toList()) {
-                        Files.copy(file, destination.resolve(file.getFileName()));
-                    }
-                }
+            Files.write(lookup, manifest, java.nio.file.StandardOpenOption.CREATE_NEW);
+            var seen = new java.util.HashSet<String>();
+            for (var member : original.members()) {
+                String relative = member.uri().substring(accepted.datasetUri().length() + 1);
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.requireRelativePath(relative);
+                if (!seen.add(relative)) throw new IllegalStateException("Repeated original source object");
+                var destination = oracle.resolve(relative).normalize();
+                assertThat(destination).startsWith(oracle.toAbsolutePath().normalize());
+                Files.createDirectories(destination.getParent());
+                Files.write(destination, readExact(client, member, accepted.datasetUri()),
+                        java.nio.file.StandardOpenOption.CREATE_NEW);
             }
-            LanceBtreeRowsOracle.read(oracle, version, SCORES);
-            return new Snapshot(version, digest);
+            assertThat(seen).isNotEmpty();
+            LanceBtreeRowsOracle.read(oracle, accepted.version(), SCORES);
+            return new Snapshot(accepted.version(), digest);
+        }
+    }
+
+    private static byte[] readExact(software.amazon.awssdk.services.s3.S3Client client,
+            org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt receipt, String originalRoot)
+            throws java.io.IOException {
+        var revision = receipt.revision();
+        URI source = URI.create(receipt.uri());
+        assertThat(receipt.uri()).startsWith(originalRoot + "/");
+        assertThat(source.getScheme()).isEqualTo("s3");
+        assertThat(source.getHost()).isEqualTo("fixture-bucket");
+        assertThat(revision.objectKey()).isEqualTo(source.getRawPath().substring(1));
+        if (revision.sizeBytes() <= 0 || revision.sizeBytes() > 16L * 1024 * 1024
+                || revision.versionId().isBlank()) throw new IllegalStateException("Unbounded original quality object");
+        try (var reply = client.getObject(software.amazon.awssdk.services.s3.model.GetObjectRequest.builder()
+                .bucket(source.getHost()).key(revision.objectKey()).versionId(revision.versionId()).build())) {
+            assertThat(reply.response().versionId()).isEqualTo(revision.versionId());
+            byte[] bytes = reply.readNBytes(Math.toIntExact(revision.sizeBytes() + 1));
+            assertThat(bytes.length).isEqualTo(revision.sizeBytes());
+            assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(receipt.sha256());
+            return bytes;
         }
     }
 }

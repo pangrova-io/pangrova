@@ -70,6 +70,19 @@ record MetaCompactionPages(CoordinatorMetaRuntime runtime, TaskWindowObjects win
                         row.original().contentSha256()));
     }
 
+    /** Read only the original already settled positive first page; expiry alone authorizes nothing. */
+    Optional<Issued> firstSettled(org.pangrova.connector.api.metadata.ConnectorMaintenanceRun run) {
+        var call = new Call();
+        var key = new Key(run.tableId(), run.runId(), run.epoch(), 0);
+        return call.page(key).filter(row -> row.settlement().isPresent() && !row.attempts().isEmpty()).map(row -> {
+            var first = call.original(row);
+            if (!first.page().cursor().plan().run().equals(run) || first.page().cursor().ordinal() != 0) {
+                throw new SecurityException("Compaction first page differs from the original run");
+            }
+            return first;
+        });
+    }
+
     CompactionPlan originalPlan(ConnectorMaintenanceRun run, MetaCompactionObjectSession.Recovery recovery) {
         var key = new Key(run.tableId(), run.runId(), run.epoch(), 0);
         var call = new Call();

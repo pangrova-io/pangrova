@@ -28,6 +28,28 @@ public final class LanceManagedDeclarationFormat implements LanceDeclarationForm
     }
 
     @Override
+    public SourceTableState declareForPublication(String catalog, String tenant, String physicalId, String uri,
+            ConnectorTableMetadata table, Function<NativeDatasetSchemaProfile, byte[]> ordinary,
+            Function<java.util.List<String>, org.pangrova.connector.api.metadata.NativeDatasetInputSchema> blob) {
+        if (!LanceManagedBlobDeclaration.declared(table.properties())) {
+            return declare(catalog, tenant, physicalId, uri, table, ordinary);
+        }
+        LanceMetadata.requireManagedLocation(table);
+        if (LanceRealtimeTableDeclaration.declared(table.properties())
+                || !uri.startsWith("s3://") && !uri.startsWith("oss://") || !uri.endsWith("/" + physicalId + ".lance")) {
+            throw new IllegalArgumentException("Invalid managed Blob source declaration");
+        }
+        var columns = LanceMetadata.createColumns(table);
+        var names = LanceManagedBlobDeclaration.qualifiedWriteColumns(table.properties(), columns);
+        var observed = blob.apply(names);
+        var empty = new LanceTableHandle(catalog, tenant, table.table(), physicalId, uri, columns,
+                table.properties(), observed.physicalSchemaSha256(), 0, 1, 0);
+        // Reopen and validate the official typed Arrow schema before committing the original definition.
+        LanceManagedBlobDeclaration.requireLogicalSchema(empty, observed.arrowSchemaIpc(), table.columns());
+        return LanceCatalogStore.state(empty);
+    }
+
+    @Override
     public ConnectorTableMetadata restore(String catalog, SourceTableState original) {
         return LanceReadSelection.declaration(initial(catalog, original));
     }
@@ -53,6 +75,16 @@ public final class LanceManagedDeclarationFormat implements LanceDeclarationForm
             throw new IllegalArgumentException("Missing original managed Lance parent");
         }
         return new LanceManagedInsert(table, session, parent, manifest, revalidate);
+    }
+
+    @Override
+    public Optional<ConnectorMetadata> genesisInsert(String catalog, SourceTableState original, ConnectorSession session,
+            Runnable requireCurrent, Runnable requireQualified,
+            Function<java.util.List<String>, org.pangrova.connector.api.metadata.NativeDatasetInputSchema> observation) {
+        var table = LanceCatalogStore.decode(original);
+        if (!LanceManagedBlobDeclaration.declared(table.properties())) return Optional.empty();
+        return Optional.of(new LanceBlobGenesisSelection(initial(catalog, original), session, requireCurrent,
+                requireQualified, observation));
     }
 
     @Override

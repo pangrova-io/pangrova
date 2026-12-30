@@ -91,6 +91,9 @@ public interface ConnectorOutputTableHandle {
         return Optional.empty();
     }
 
+    /** Only a typed original Blob CREATE exposes its actual empty definition under this contract. */
+    default Optional<SourceTableState> originalBlobGenesisSource() { return Optional.empty(); }
+
     /** Opt-in to one bounded ordinary file, distinct from the private original-input producer. */
     default Optional<NativeDatasetFileLimits> nativeDatasetFileLimits() {
         return Optional.empty();

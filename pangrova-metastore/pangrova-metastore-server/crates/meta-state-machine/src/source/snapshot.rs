@@ -2277,6 +2277,17 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                             if !matches!(self.source(key)?,SourceCell::TrainingDataset(c) if matches!(*c,Cell::IcebergOriginal(ref o) if o.dataset==row.id && o.source==hold.source && o.hold==hold.identity)){
                                 return Err(err("missing Dataset generated source capture"));
                             }
+                            if hold.phase==3 && row.control.stage<6 {
+                                let id=hold.iceberg.as_ref().ok_or_else(||err("missing generated Dataset source selection"))?;
+                                for target in &id.targets {
+                                    use meta_protocol::source::generation::{dataset,Record as GenerationRecord};
+                                    let k=dataset::Hold::primary(self.generation,&row.id,&hold.source,target).map_err(err)?;
+                                    if !matches!(self.source(k)?,SourceCell::Generation(v) if matches!(&v.record,GenerationRecord::Dataset(false,d) if d.dataset==row.id
+                                        && d.source==hold.source && d.target==*target && d.source_hold==hold.identity && d.intent==meta_common::digest::sha256(&row.intent))){
+                                        return Err(err("confirmed Dataset source lacks its generated publication"));
+                                    }
+                                }
+                            }
                         }
                         for index in row.indexes(){
                             let SourceCell::TrainingDataset(actual)=self.source(index.key(self.generation).map_err(err)?)?

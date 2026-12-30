@@ -18,6 +18,8 @@ pub(super) fn checked_acl(raw: &[u8], id: AclIdentity, previous: u64) -> io::Res
     Ok(cell)
 }
 
+mod lance_genesis;
+
 impl<'a, 'b> Selected<'a, 'b> {
     pub(super) fn at_prior(
         view: &'a ReadView<'b>,

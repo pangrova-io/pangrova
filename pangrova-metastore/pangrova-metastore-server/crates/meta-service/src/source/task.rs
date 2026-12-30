@@ -139,21 +139,96 @@ pub(super) async fn register(
     certificate: [u8; 32],
     request: wire::RegisterOriginalSourceTaskRequest,
 ) -> Result<Response<wire::SourceAuthorityMutationResponse>, Status> {
-    use wire::source_authority_mutation_response::Result as R;
     let (route, absolute, original) = decode_registration(request)?;
+    submit(
+        service,
+        certificate,
+        route,
+        absolute,
+        meta_protocol::source::task::OriginalTaskEvidence::Issued(original),
+    )
+    .await
+}
+
+pub(super) async fn finish(
+    service: &SourceAuthorityService,
+    certificate: [u8; 32],
+    w: wire::FinishOriginalSourceTaskRequest,
+) -> Result<Response<wire::SourceAuthorityMutationResponse>, Status> {
+    use meta_protocol::source::task::{OriginalTaskEvidence, OriginalTaskFinishRequest};
+    use prost::Message;
+    if w.encoded_len() > MAX_REGISTER_ORIGINAL_TASK_BYTES {
+        return Err(Status::resource_exhausted("original terminal input bound"));
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"PANGROVA-META-ORIGINAL-SOURCE-TASK-FINISH-OP-V17\0");
+    digest.update(w.encode_to_vec());
+    let operation_id = digest.finalize().to_vec();
+    let route = route(required(w.route, "original terminal route")?)?;
+    let absolute = time(required(w.absolute_deadline, "original terminal deadline")?)?;
+    let input = OriginalTaskFinishRequest {
+        operation_id,
+        execution_id: w.execution_id,
+        task_id: w.task_id,
+        absolute_deadline: absolute,
+        report_sequence: w.report_sequence,
+        raw_request: w.task_request,
+        raw_report: w.task_report,
+        raw_winner: w.original_winner,
+        winner_frame: task_frame_reference(required(w.winner_frame, "original winner frame")?)?,
+    };
+    input
+        .validate_selector()
+        .map_err(|_| invalid("invalid original terminal selector"))?;
+    submit(
+        service,
+        certificate,
+        route,
+        absolute,
+        OriginalTaskEvidence::Finished(input),
+    )
+    .await
+}
+
+async fn submit(
+    service: &SourceAuthorityService,
+    certificate: [u8; 32],
+    route: MetaScopeRoute,
+    absolute: InstantValue,
+    evidence: meta_protocol::source::task::OriginalTaskEvidence,
+) -> Result<Response<wire::SourceAuthorityMutationResponse>, Status> {
+    use meta_protocol::source::task::OriginalTaskEvidence;
+    use wire::source_authority_mutation_response::Result as R;
     let result = async {
         let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
-        let (outcome, publication, clock) = service
-            .root
-            .register_original_source_task(
-                route,
-                original,
-                None,
-                certificate,
-                d,
-                service.clock.clone(),
-            )
-            .await?;
+        let (outcome, publication, clock) = match evidence {
+            OriginalTaskEvidence::Issued(input) => {
+                service
+                    .root
+                    .register_original_source_task(
+                        route,
+                        input,
+                        None,
+                        certificate,
+                        d,
+                        service.clock.clone(),
+                    )
+                    .await
+            }
+            OriginalTaskEvidence::Finished(input) => {
+                service
+                    .root
+                    .finish_original_source_task(
+                        route,
+                        input,
+                        None,
+                        certificate,
+                        d,
+                        service.clock.clone(),
+                    )
+                    .await
+            }
+        }?;
         let reply = match outcome {
             TypedResponse::SourceAuthority(r) => Ok(R::Receipt(receipt(r)?)),
             TypedResponse::SourceAuthorityRejected { reason, .. } => {

@@ -71,6 +71,12 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 this::currentScalarIndexQualification, this::currentBlobExtentQualification, readyForPrivateControl);
     }
 
+    /** This capability does not expose the legacy private source or its repositories. */
+    synchronized MetaBlobGenesis metaBlobGenesis() {
+        if (closed || meta.isEmpty()) throw new IllegalStateException("Missing current Meta dataset authority");
+        return new MetaBlobGenesis(dependencies, client);
+    }
+
     synchronized MetaNativeDatasetAuthorities meta() {
         if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
         return meta.orElseThrow(() -> new IllegalStateException("Missing Meta dataset authority"));

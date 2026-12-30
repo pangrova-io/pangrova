@@ -2,7 +2,7 @@
 //! independent observer evidence. Only the selected original elected task/
 //! stage producers can write these cells; a structural digest is not a grant.
 use crate::{
-    command::{framed, opaque, read_frame, InstantValue, MetaScopeRoute},
+    command::{InstantValue, MetaScopeRoute, framed, opaque, read_frame},
     index::Hash,
     source::acl::CurrentAcl,
     source::catalog::CatalogDescriptor,
@@ -51,12 +51,13 @@ pub struct OriginalPublicationAllocation {
     pub base_version: u64,
     pub base_rows: u64,
     pub base_schema_sha256: Hash,
+    /// APPEND: original accepted root. GENESIS: original empty declaration commitment, never a pack.
     pub base_root_sha256: Hash,
-    pub base_pack_sha256: Hash,
+    pub base_pack_sha256: Option<Hash>,
     pub base_data_objects: u64,
     pub base_data_bytes: u64,
-    pub blob_field_id: u32,
-    pub semantic_schema_sha256: Hash,
+    pub blob_field_id: Option<u32>,
+    pub semantic_schema_sha256: Option<Hash>,
     pub exact_elected_journal_sha256: Hash,
     pub elected_cohort_sha256: Hash,
     pub elected_rows: u64,
@@ -68,7 +69,6 @@ impl OriginalPublicationAllocation {
         text(p, &self.execution_id)?;
         nonzero(&self.fingerprint)?;
         if self.base_head_revision == 0
-            || self.base_version == 0
             || self.base_version >= i64::MAX as u64
             || self.base_rows > i64::MAX as u64
             || self.elected_rows == 0
@@ -85,48 +85,71 @@ impl OriginalPublicationAllocation {
         p.extend(self.base_head_revision.to_be_bytes());
         p.extend(self.base_version.to_be_bytes());
         p.extend(self.base_rows.to_be_bytes());
-        if self.base_data_objects == 0
+        if self.base_version == 0 {
+            if self.base_head_revision != 1
+                || self.base_rows != 0
+                || self.base_data_bytes != 0
+                || self.base_data_objects != 0
+                || self.base_pack_sha256.is_some()
+                || self.semantic_schema_sha256.is_some()
+                || self.blob_field_id.is_some()
+            {
+                return Err(CodecError::Inconsistent);
+            }
+        } else if self.base_data_objects == 0
             || self.base_data_objects > 4096 * 512
             || self.base_data_bytes == 0
-            || self.blob_field_id > i32::MAX as u32
+            || self.base_pack_sha256.is_none()
+            || self.semantic_schema_sha256.is_none()
+            || !self.blob_field_id.is_some_and(|v| v <= i32::MAX as u32)
         {
             return Err(CodecError::Inconsistent);
         }
         for h in [
-            &self.base_schema_sha256,
-            &self.base_root_sha256,
-            &self.base_pack_sha256,
-            &self.semantic_schema_sha256,
-            &self.exact_elected_journal_sha256,
-            &self.elected_cohort_sha256,
-        ] {
-            nonzero(h)?;
+            Some(self.base_schema_sha256),
+            Some(self.base_root_sha256),
+            self.base_pack_sha256,
+            self.semantic_schema_sha256,
+            Some(self.exact_elected_journal_sha256),
+            Some(self.elected_cohort_sha256),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            nonzero(&h)?;
             p.extend(h);
         }
         p.extend(self.elected_rows.to_be_bytes());
         p.extend(self.base_data_objects.to_be_bytes());
         p.extend(self.base_data_bytes.to_be_bytes());
-        p.extend(self.blob_field_id.to_be_bytes());
+        if let Some(field) = self.blob_field_id {
+            p.extend(field.to_be_bytes());
+        }
         text(p, &self.manifest_relative_path)
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let source = SourceIdentity::read(r)?;
+        let execution_id = read_text(r)?;
+        let fingerprint = hash(r)?;
+        let base_head_revision = r.u64()?;
+        let base_version = r.u64()?;
         let v = Self {
-            source: SourceIdentity::read(r)?,
-            execution_id: read_text(r)?,
-            fingerprint: hash(r)?,
-            base_head_revision: r.u64()?,
-            base_version: r.u64()?,
+            source,
+            execution_id,
+            fingerprint,
+            base_head_revision,
+            base_version,
             base_rows: r.u64()?,
             base_schema_sha256: hash(r)?,
             base_root_sha256: hash(r)?,
-            base_pack_sha256: hash(r)?,
-            semantic_schema_sha256: hash(r)?,
+            base_pack_sha256: (base_version > 0).then(|| hash(r)).transpose()?,
+            semantic_schema_sha256: (base_version > 0).then(|| hash(r)).transpose()?,
             exact_elected_journal_sha256: hash(r)?,
             elected_cohort_sha256: hash(r)?,
             elected_rows: r.u64()?,
             base_data_objects: r.u64()?,
             base_data_bytes: r.u64()?,
-            blob_field_id: r.u32()?,
+            blob_field_id: (base_version > 0).then(|| r.u32()).transpose()?,
             manifest_relative_path: read_text(r)?,
         };
         v.append(&mut Vec::new())?;
@@ -141,8 +164,13 @@ impl OriginalPublicationAllocation {
         ))
     }
     pub fn new(head: &SourceHead, journal: &OriginalWriteJournal) -> Result<Self, CodecError> {
-        // First tranche is an existing accepted P2 source. CREATE and retained
-        // FILE/media go through their own actual original admission, never this one.
+        Self::from_original(head, journal, None)
+    }
+    pub fn from_original(
+        head: &SourceHead,
+        journal: &OriginalWriteJournal,
+        empty_declaration: Option<Hash>,
+    ) -> Result<Self, CodecError> {
         if head.source != journal.source
             || journal.state != WriteState::Pending
             || journal.finalization.is_some()
@@ -151,7 +179,21 @@ impl OriginalPublicationAllocation {
         {
             return Err(CodecError::Inconsistent);
         }
-        let base = head.accepted.as_ref().ok_or(CodecError::Inconsistent)?;
+        let base = head.accepted.as_ref();
+        let base_root = match (base, empty_declaration) {
+            (Some(base), None) if head.version > 0 && head.ordinary.is_none() => {
+                base.commitment(&head.source)?
+            }
+            (None, Some(hash))
+                if head.version == 0
+                    && head.ordinary.is_none()
+                    && head.head_revision == 1
+                    && head.rows == 0 =>
+            {
+                hash
+            }
+            _ => return Err(CodecError::Inconsistent),
+        };
         let v = Self {
             source: head.source.clone(),
             execution_id: journal.execution_id.clone(),
@@ -160,12 +202,12 @@ impl OriginalPublicationAllocation {
             base_version: head.version,
             base_rows: head.rows,
             base_schema_sha256: head.schema_sha256,
-            base_root_sha256: base.commitment(&head.source)?,
-            base_pack_sha256: base.extent_pack.content_sha256,
-            base_data_objects: base.extent_member_count,
-            base_data_bytes: base.extent_data_bytes,
-            blob_field_id: base.blob_field_id,
-            semantic_schema_sha256: base.semantic_schema_sha256,
+            base_root_sha256: base_root,
+            base_pack_sha256: base.map(|p| p.extent_pack.content_sha256),
+            base_data_objects: base.map_or(0, |p| p.extent_member_count),
+            base_data_bytes: base.map_or(0, |p| p.extent_data_bytes),
+            blob_field_id: base.map(|p| p.blob_field_id),
+            semantic_schema_sha256: base.map(|p| p.semantic_schema_sha256),
             exact_elected_journal_sha256: journal.commitment()?,
             elected_cohort_sha256: journal.elected_cohort_sha256,
             elected_rows: journal.elected_rows,
@@ -294,9 +336,13 @@ impl OriginalQualifiedStageSeal {
                     .ok_or(CodecError::Bounds)?
             || allocation.base_rows.checked_add(self.delta_rows) != Some(self.candidate.rows)
             || self.candidate.schema_sha256 != allocation.base_schema_sha256
-            || self.candidate.semantic_schema_sha256 != allocation.semantic_schema_sha256
-            || self.candidate.blob_field_id != allocation.blob_field_id
-            || self.candidate.parent_pack_sha256 != Some(allocation.base_pack_sha256)
+            || allocation
+                .semantic_schema_sha256
+                .is_some_and(|s| self.candidate.semantic_schema_sha256 != s)
+            || allocation
+                .blob_field_id
+                .is_some_and(|f| self.candidate.blob_field_id != f)
+            || self.candidate.parent_pack_sha256 != allocation.base_pack_sha256
             || allocation
                 .base_data_objects
                 .checked_add(self.delta_data_objects)
@@ -371,7 +417,7 @@ impl SourcePrepareIntent {
         if self.fence <= 0
             || self.coordinator_enrollment_revision == 0
             || self.expected_base_head_revision == 0
-            || self.expected_base_version == 0
+            || self.expected_base_version == 0 && self.expected_base_head_revision != 1
         {
             return Err(CodecError::Bounds);
         }
@@ -442,6 +488,7 @@ impl SourcePrepareIntent {
 /// alternate metadata authority. Seal comes from the original selected
 /// independently verified stage record, not the request.
 pub struct CurrentSourcePrepare<'a> {
+    pub empty_declaration: Option<Hash>,
     pub route: &'a MetaScopeRoute,
     pub execution_route: &'a MetaScopeRoute,
     pub effective_at: InstantValue,
@@ -496,6 +543,12 @@ impl SourcePrepareIntent {
             || j.commitment()? != self.exact_elected_journal_sha256
             || h.head_revision != self.expected_base_head_revision
             || h.version != self.expected_base_version
+            || (h.version == 0) != current.empty_declaration.is_some()
+            || current.allocation.is_some_and(|allocation| {
+                current
+                    .empty_declaration
+                    .is_some_and(|d| d != allocation.base_root_sha256)
+            })
         {
             return Err(CodecError::Inconsistent);
         }
@@ -503,7 +556,11 @@ impl SourcePrepareIntent {
     }
     pub fn plan(&self, current: &CurrentSourcePrepare<'_>) -> Result<SourceCell, CodecError> {
         self.require(current)?;
-        let allocation = OriginalPublicationAllocation::new(current.head, current.journal)?;
+        let allocation = OriginalPublicationAllocation::from_original(
+            current.head,
+            current.journal,
+            current.empty_declaration,
+        )?;
         match &self.action {
             SourcePrepareAction::Allocate
                 if current.allocation.is_none()

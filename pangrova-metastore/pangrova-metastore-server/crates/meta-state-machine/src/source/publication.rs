@@ -309,7 +309,7 @@ pub(super) fn plan_prepare(
     if i.operation_id()? != cmd.operation_id {
         return Err(CodecError::Inconsistent);
     }
-    let allocation = OriginalPublicationAllocation::new(current.head, current.journal)?;
+    let allocation = OriginalPublicationAllocation::from_original(current.head, current.journal, current.empty_declaration)?;
     let allocation_sha256 = allocation.commitment()?;
     if let Some(previous) = existing {
         receipt_matches(cmd, previous)?;

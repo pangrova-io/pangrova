@@ -161,6 +161,18 @@ public final class MaterializationReadPins {
         }
     }
 
+    /** Internal planner visibility only after a concrete logical resolution acquired its original pin. */
+    public synchronized boolean ownsPhysical(QualifiedTableName name) {
+        requireOpen();
+        return physical.containsKey(name);
+    }
+
+    public synchronized java.util.List<String> physicalNames(String catalog, String schema) {
+        requireOpen();
+        return physical.keySet().stream().filter(n -> n.catalog().equals(catalog) && n.schema().equals(schema))
+                .map(QualifiedTableName::table).sorted().toList();
+    }
+
     /**
      * The ordinary planning entry point remains closed to the reserved namespace. A rewritten reference
      * may enter here only if its confirmed pin belongs to this exact compilation.

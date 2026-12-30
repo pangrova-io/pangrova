@@ -8,6 +8,8 @@ use super::{
 use crate::source::publication::{OriginalPublicationReservation, SourceHead, WriteState};
 
 mod custody;
+mod coverage;
+pub use coverage::Coverage;
 mod window;
 pub use window::Window;
 pub use custody::Custody;

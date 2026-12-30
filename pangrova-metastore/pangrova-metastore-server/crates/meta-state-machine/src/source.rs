@@ -28,6 +28,8 @@ mod semantic;
 mod statement;
 mod stream;
 mod table;
+mod task_terminal;
+pub use task_terminal::prepare_original_task_terminal;
 pub(crate) mod worker;
 
 pub(crate) mod bootstrap;
@@ -40,7 +42,7 @@ pub use apply::lance_ordinary_slot::read_lance_ordinary_slot;
 pub use apply::lance_namespace::read_lance_namespace;
 pub use apply::lance_declaration::{read_lance_blob_acceptance, read_lance_declaration};
 pub use apply::training::read_training_dataset;
-pub use apply::iceberg_append::read_ordinary_iceberg_append;
+pub use apply::iceberg_append::{read_ordinary_iceberg_append,read_ordinary_iceberg_preparation};
 pub use apply::native_origin::read_native_origin_observation;
 pub use apply::feature::read_feature_catalog;
 pub use apply::stage_import::work::read_stage_work;

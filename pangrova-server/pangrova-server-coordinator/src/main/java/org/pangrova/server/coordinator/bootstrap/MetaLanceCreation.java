@@ -80,9 +80,11 @@ record MetaLanceCreation(MetaCatalogDeploymentProjection catalogs, Optional<Path
             ConnectorTableMetadata definition, SourceIdentity source, Instant deadline) {
         var connector = SessionContextConverter.toConnectorSession(context.session(), source.catalog(), source.schema());
         try (var client = controls.get()) {
-            return installed(plugins, format -> format.declare(source.catalog(), source.tenant(), source.tableId(),
+            return installed(plugins, format -> format.declareForPublication(source.catalog(), source.tenant(), source.tableId(),
                     source.datasetUri(), definition, profile -> WorkerNativeDatasetControl.observeManagedSchema(
-                            descriptor, connector, definition.typedColumns(), profile, active.get(), client, deadline)));
+                            descriptor, connector, definition.typedColumns(), profile, active.get(), client, deadline),
+                    names -> WorkerNativeDatasetControl.observeManagedBlobSchema(descriptor, connector,
+                            definition.typedColumns(), names, active.get(), client, deadline)));
         }
     }
 

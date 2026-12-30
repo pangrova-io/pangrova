@@ -41,11 +41,54 @@ pub const MAX_WINNER_FRAME_BYTES: u64 = 4 * 1024 * 1024;
 
 pub mod frames;
 
+/// Inputs to the dedicated Worker terminal preflight, never replicated raw.
+pub struct OriginalTaskFinishRequest {
+    pub operation_id: Vec<u8>,
+    pub execution_id: String,
+    pub task_id: String,
+    pub absolute_deadline: InstantValue,
+    pub report_sequence: u64,
+    pub raw_request: Vec<u8>,
+    pub raw_report: Vec<u8>,
+    pub raw_winner: Vec<u8>,
+    pub winner_frame: ImmutableObjectRef,
+}
+impl OriginalTaskFinishRequest {
+    pub fn validate_selector(&self) -> Result<(), CodecError> {
+        st(&mut Vec::new(), &self.execution_id)?;
+        st(&mut Vec::new(), &self.task_id)?;
+        self.absolute_deadline.validate()?;
+        self.winner_frame.validate(MAX_WINNER_FRAME_BYTES)?;
+        if self.operation_id.len() != 32
+            || self.operation_id.iter().all(|b| *b == 0)
+            || self.report_sequence == 0
+            || self.raw_request.is_empty()
+            || self.raw_request.len() as u64 > MAX_INPUT_FRAME_BYTES
+            || self.raw_report.is_empty()
+            || self.raw_report.len() > 64 * 1024
+            || self.raw_winner.is_empty()
+            || self.raw_winner.len() as u64 > MAX_WINNER_FRAME_BYTES
+            || self.winner_frame.size_bytes != self.raw_winner.len() as i64
+            || self.winner_frame.content_sha256 != sha(&self.raw_winner)
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        Ok(())
+    }
+}
+/// The transport selects a different enrolled process for each input type.
+pub enum OriginalTaskEvidence {
+    Issued(OriginalTaskSelectionRequest),
+    Finished(OriginalTaskFinishRequest),
+}
+
 /// Format discriminator on the SAME original task owner and partition journal.
 /// The current Lance issuer cannot authorize a native task or a synthetic SourceIdentity.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OriginalTaskSource {
     Lance(SourceIdentity),
+    /// Explicit CREATE writer following an original empty managed declaration, not APPEND.
+    LanceGenesis(SourceIdentity),
     ManagedNative {
         format: crate::managed::format::ManagedFormat,
         identity: Box<crate::managed::format::ManagedFormatIdentity>,
@@ -67,6 +110,10 @@ impl OriginalTaskSource {
         match self {
             Self::Lance(v) => {
                 p.push(1);
+                v.append(p)
+            }
+            Self::LanceGenesis(v) => {
+                p.push(3);
                 v.append(p)
             }
             Self::ManagedNative {
@@ -92,6 +139,7 @@ impl OriginalTaskSource {
     fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
         let v = match r.u8()? {
             1 => Self::Lance(SourceIdentity::read(r)?),
+            3 => Self::LanceGenesis(SourceIdentity::read(r)?),
             2 => {
                 let format = match r.u8()? {
                     1 => crate::managed::format::ManagedFormat::Iceberg,
@@ -112,7 +160,7 @@ impl OriginalTaskSource {
     }
     pub fn lance(&self) -> Result<&SourceIdentity, CodecError> {
         match self {
-            Self::Lance(v) => Ok(v),
+            Self::Lance(v) | Self::LanceGenesis(v) => Ok(v),
             _ => Err(CodecError::Kind),
         }
     }
@@ -157,6 +205,8 @@ impl OriginalTaskOwner {
             || self.coordinator_enrollment_revision == 0
             || self.base_head_revision == 0
             || matches!(self.source, OriginalTaskSource::Lance(_)) && self.base_version == 0
+            || matches!(self.source, OriginalTaskSource::LanceGenesis(_))
+                && (self.base_version != 0 || self.base_head_revision != 1)
         {
             return Err(CodecError::Bounds);
         }
@@ -219,7 +269,13 @@ impl OriginalTaskOwner {
             || self.base_head_revision != head.head_revision
             || self.base_version != head.version
             || self.base_schema_sha256 != head.schema_sha256
-            || head.accepted.is_none()
+            || head.ordinary.is_some()
+            || matches!(self.source, OriginalTaskSource::Lance(_)) && head.accepted.is_none()
+            || matches!(self.source, OriginalTaskSource::LanceGenesis(_))
+                && (head.accepted.is_some()
+                    || head.rows != 0
+                    || head.version != 0
+                    || head.head_revision != 1)
         {
             return Err(CodecError::Inconsistent);
         }
@@ -797,16 +853,44 @@ pub fn verify_original_task_issue(
         .output_handle
         .as_ref()
         .ok_or(CodecError::Inconsistent)?;
-    let base = original
-        .base_snapshot
-        .as_ref()
-        .ok_or(CodecError::Inconsistent)?;
     let catalog = original.catalog.as_ref().ok_or(CodecError::Inconsistent)?;
-    let accepted = current
-        .head
-        .accepted
-        .as_ref()
-        .ok_or(CodecError::Inconsistent)?;
+    match (
+        &plan.source,
+        &original.base_snapshot,
+        &current.head.accepted,
+    ) {
+        (OriginalTaskSource::LanceGenesis(_), None, None)
+            if original.operation == 1
+                && plan.base_version == 0
+                && plan.base_head_revision == 1
+                && current.head.rows == 0
+                && current.head.ordinary.is_none() => {}
+        (OriginalTaskSource::Lance(_), Some(base), Some(accepted))
+            if original.operation == 2
+                && base.closure_profile == 2
+                && base.dataset_uri == lance.dataset_uri
+                && base.version == plan.base_version
+                && base.table_id == lance.table_id
+                && base.tenant_id == lance.table.tenant
+                && base.table_generation == lance.generation
+                && base.catalog.as_ref() == Some(catalog)
+                && base.membership_id
+                    == crate::source::publication::hex(&accepted.membership_id)
+                && base.manifest_relative_path == accepted.manifest_relative_path
+                && base.size_bytes == accepted.manifest.size_bytes as u64
+                && matches(
+                    base.manifest_sha256.as_ref(),
+                    &accepted.manifest.content_sha256,
+                )
+                && base.naming_scheme == "V2"
+                && base.accepted_origin_catalog_revision == lance.deployment_revision
+                && base.exact_revision_scope_sha256 == lance.exact_storage_scope_sha256
+                && matches(
+                    base.physical_schema_sha256.as_ref(),
+                    &plan.base_schema_sha256,
+                ) => {}
+        _ => return Err(CodecError::Inconsistent),
+    }
     let attempt_sha = sha(&canonical_attempt(attempt));
     let issued_sha = sha(&issued.encode_to_vec());
     let prefix = format!(
@@ -827,7 +911,6 @@ pub fn verify_original_task_issue(
     if original.original_input_task.is_some()
         || original.ordinary_file.is_some()
         || !original.ordinary_file_vectors.is_empty()
-        || original.operation != 2
         || original.expected_read_version != plan.base_version
         || original.dataset_uri != lance.dataset_uri
         || original.write_id.is_empty()
@@ -835,27 +918,6 @@ pub fn verify_original_task_issue(
         || original.allocation_staging_prefix.is_empty()
         || !matches(
             original.schema_fence_sha256.as_ref(),
-            &plan.base_schema_sha256,
-        )
-        || base.closure_profile != 2
-        || base.dataset_uri != lance.dataset_uri
-        || base.version != plan.base_version
-        || base.table_id != lance.table_id
-        || base.tenant_id != lance.table.tenant
-        || base.table_generation != lance.generation
-        || base.catalog.as_ref() != Some(catalog)
-        || base.membership_id != crate::source::publication::hex(&accepted.membership_id)
-        || base.manifest_relative_path != accepted.manifest_relative_path
-        || base.size_bytes != accepted.manifest.size_bytes as u64
-        || !matches(
-            base.manifest_sha256.as_ref(),
-            &accepted.manifest.content_sha256,
-        )
-        || base.naming_scheme != "V2"
-        || base.accepted_origin_catalog_revision != lance.deployment_revision
-        || base.exact_revision_scope_sha256 != lance.exact_storage_scope_sha256
-        || !matches(
-            base.physical_schema_sha256.as_ref(),
             &plan.base_schema_sha256,
         )
         || catalog.catalog_name != lance.table.catalog
@@ -1151,6 +1213,13 @@ pub enum SourceTaskAction {
         task_id: String,
         terminal: OriginalTaskTerminal,
     },
+    /// Derived by the original Worker-only canonical report verifier. Unlike tag 3,
+    /// also records its provider-verified winner revision in the same transaction.
+    FinishOriginal {
+        task_id: String,
+        terminal: OriginalTaskTerminal,
+        original_operation: Hash,
+    },
     Elect {
         fingerprint: Hash,
     },
@@ -1170,6 +1239,7 @@ impl SourceTaskIntent {
             SourceTaskAction::FreezePlan => 1,
             SourceTaskAction::Issue { .. } => 2,
             SourceTaskAction::Finish { .. } => 3,
+            SourceTaskAction::FinishOriginal { .. } => 9,
             SourceTaskAction::Elect { .. } => 4,
             SourceTaskAction::Register { .. } => 5,
         }
@@ -1190,6 +1260,17 @@ impl SourceTaskIntent {
             SourceTaskAction::Finish { task_id, terminal } => {
                 st(p, task_id)?;
                 terminal.append(p)
+            }
+            SourceTaskAction::FinishOriginal {
+                task_id,
+                terminal,
+                original_operation,
+            } => {
+                st(p, task_id)?;
+                terminal.append(p)?;
+                nz(original_operation)?;
+                p.extend(original_operation);
+                Ok(())
             }
             SourceTaskAction::Elect { fingerprint } => {
                 nz(fingerprint)?;
@@ -1217,6 +1298,11 @@ impl SourceTaskIntent {
                 terminal: OriginalTaskTerminal::read(r)?,
             },
             4 => SourceTaskAction::Elect { fingerprint: h(r)? },
+            9 => SourceTaskAction::FinishOriginal {
+                task_id: rs(r)?,
+                terminal: OriginalTaskTerminal::read(r)?,
+                original_operation: h(r)?,
+            },
             5 => SourceTaskAction::Register {
                 task: Box::new(OriginalSourceTask::read(r)?),
             },
@@ -1493,7 +1579,8 @@ impl SourceTaskIntent {
                 }
                 self.plan.coordinator_certificate_sha256
             }
-            SourceTaskAction::Finish { task_id, .. } => {
+            SourceTaskAction::Finish { task_id, .. }
+            | SourceTaskAction::FinishOriginal { task_id, .. } => {
                 let t = c.task.ok_or(CodecError::Inconsistent)?;
                 if &t.task_id != task_id {
                     return Err(CodecError::Inconsistent);
@@ -1561,6 +1648,41 @@ impl SourceTaskIntent {
                     SourceCell::Task(task.clone()),
                     SourceCell::TaskPartition(index),
                 ]
+            }
+            SourceTaskAction::FinishOriginal {
+                terminal,
+                original_operation,
+                ..
+            } => {
+                let task = c.task.ok_or(CodecError::Inconsistent)?;
+                c.partition
+                    .ok_or(CodecError::Inconsistent)?
+                    .require_task(task)?;
+                let worker = c.worker.as_ref().ok_or(CodecError::Inconsistent)?;
+                let role = TaskFrameRole::Winner {
+                    stage: task.stage,
+                    partition: task.partition,
+                    task: task.task_id.clone(),
+                };
+                let proof = verified_task_frame(
+                    &self.plan.authority,
+                    &role,
+                    worker.selected_signed_source_release,
+                    original_operation,
+                    &terminal.winner,
+                )?;
+                let mut cells = Vec::with_capacity(2);
+                match c.selected_frame {
+                    None => cells.push(SourceCell::TaskFrame(proof)),
+                    Some(old) => {
+                        old.require_verified(&self.plan.authority, &role, &terminal.winner)?;
+                        if old.provider_authority_sha256 != proof.provider_authority_sha256 {
+                            return Err(CodecError::Inconsistent);
+                        }
+                    }
+                }
+                cells.push(SourceCell::Task(task.complete(terminal.clone())?));
+                cells
             }
             SourceTaskAction::Finish { terminal, .. } => {
                 let task = c.task.ok_or(CodecError::Inconsistent)?;

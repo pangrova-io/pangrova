@@ -68,7 +68,7 @@ pub fn source_custody_completion(
             SourceStageAction::Ack { .. } | SourceStageAction::FrameAck { .. }
         ),
         SourceIntent::TaskFrame(i) => matches!(&i.action, TaskFrameAction::Ack { .. }),
-        SourceIntent::Task(i) => matches!(&i.action, SourceTaskAction::Finish { .. }),
+        SourceIntent::Task(i) => matches!(&i.action, SourceTaskAction::Finish { .. } | SourceTaskAction::FinishOriginal { .. }),
         SourceIntent::QualityResult(i) => i.custody_only(),
         SourceIntent::Materialization(i) => i.custody_only(),
         SourceIntent::OrdinaryIcebergAppend(i) => matches!(i.action, meta_protocol::object::transfer::OriginalAction::Ack(_)),

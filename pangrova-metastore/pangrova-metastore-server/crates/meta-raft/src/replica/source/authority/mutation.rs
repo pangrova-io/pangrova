@@ -19,7 +19,7 @@ use meta_protocol::{
     root::directory::{RootActorRole, SECURITY_SOURCE_PUBLICATION_SCOPE},
     source::{
         publication::{SourceAuthorityCommand, SourceAuthorityReceipt, SourceIntent},
-        task::{OriginalTaskSelectionRequest, SourceTaskAction, SourceTaskIntent},
+        task::{OriginalTaskEvidence, SourceTaskAction, SourceTaskIntent},
     },
     state::OperationReceipt,
 };
@@ -32,7 +32,7 @@ pub(crate) enum SourceMutation {
     Command(SourceAuthorityOriginal),
     Register {
         route: MetaScopeRoute,
-        request: OriginalTaskSelectionRequest,
+        request: OriginalTaskEvidence,
         original_deadline: InstantValue,
         archive_evidence: Option<ArchiveAdmissionEvidence>,
         expected_digest: Option<[u8; 32]>,
@@ -46,12 +46,21 @@ impl SourceMutation {
         let Self::Command(original) = self else {
             return Ok(());
         };
-        if let SourceIntent::Task(SourceTaskIntent {
-            action: SourceTaskAction::Register { .. },
-            ..
-        }) = &original.intent
-        {
-            return Err(ReadFailure::PermissionDenied);
+        if let SourceIntent::Task(task) = &original.intent {
+            if matches!(
+                task.action,
+                SourceTaskAction::Register { .. }
+                    | SourceTaskAction::Finish { .. }
+                    | SourceTaskAction::FinishOriginal { .. }
+            ) || matches!(
+                task.plan.source,
+                meta_protocol::source::task::OriginalTaskSource::LanceGenesis(_)
+            ) && matches!(
+                task.action,
+                SourceTaskAction::FreezePlan | SourceTaskAction::Issue { .. }
+            ) {
+                return Err(ReadFailure::PermissionDenied);
+            }
         }
         Ok(())
     }
@@ -62,7 +71,7 @@ pub(crate) enum SourceAuthorityPrepared {
     New(SourceAuthorityCommand),
     Cold {
         original: SourceAuthorityOriginal,
-        registration: Option<OriginalTaskSelectionRequest>,
+        registration: Option<OriginalTaskEvidence>,
         actor: meta_protocol::receipt::admission::ReceiptAdmissionActorCut,
         activation_version: u64,
     },
@@ -118,7 +127,10 @@ pub(crate) async fn prepare(
                         applied,
                         observed,
                         &route,
-                        &RootActorRole::Coordinator,
+                        &match &request {
+                            OriginalTaskEvidence::Issued(_) => RootActorRole::Coordinator,
+                            OriginalTaskEvidence::Finished(_) => RootActorRole::Worker,
+                        },
                         caller.certificate,
                         None,
                     )? {
@@ -126,35 +138,78 @@ pub(crate) async fn prepare(
                         Err(e) => return Ok(Err(e)),
                     };
                     let membership = crate::codec::stored_from_library(&selected.applied.1);
-                    let Some((plan, task)) =
-                        meta_state_machine::source::prepare_original_task_selection(
-                            view,
-                            selected.generation,
-                            applied,
-                            &route,
-                            &transport_actor,
-                            &request,
-                            observed,
-                            membership,
-                            inner.apply_limits,
-                            inner.crypto_provider()?,
-                        )?
-                    else {
-                        return Ok(Err(ReadFailure::PermissionDenied));
+                    let (operation_id, plan, action) = match &request {
+                        OriginalTaskEvidence::Issued(input) => {
+                            let Some((plan, task)) =
+                                meta_state_machine::source::prepare_original_task_selection(
+                                    view,
+                                    selected.generation,
+                                    applied,
+                                    &route,
+                                    &transport_actor,
+                                    input,
+                                    observed,
+                                    membership,
+                                    inner.apply_limits,
+                                    inner.crypto_provider()?,
+                                )?
+                            else {
+                                return Ok(Err(ReadFailure::PermissionDenied));
+                            };
+                            (
+                                input.operation_id.clone(),
+                                plan,
+                                SourceTaskAction::Register {
+                                    task: Box::new(task),
+                                },
+                            )
+                        }
+                        OriginalTaskEvidence::Finished(input) => {
+                            let Some((plan, terminal)) =
+                                meta_state_machine::source::prepare_original_task_terminal(
+                                    view,
+                                    selected.generation,
+                                    applied,
+                                    &route,
+                                    &transport_actor,
+                                    input,
+                                    observed,
+                                    membership,
+                                    inner.apply_limits,
+                                    inner.crypto_provider()?,
+                                )?
+                            else {
+                                return Ok(Err(ReadFailure::PermissionDenied));
+                            };
+                            (
+                                input.operation_id.clone(),
+                                plan,
+                                SourceTaskAction::FinishOriginal {
+                                    original_operation: match input
+                                        .operation_id
+                                        .as_slice()
+                                        .try_into()
+                                    {
+                                        Ok(v) => v,
+                                        Err(_) => return Ok(Err(ReadFailure::PermissionDenied)),
+                                    },
+                                    task_id: input.task_id.clone(),
+                                    terminal,
+                                },
+                            )
+                        }
                     };
                     let intent = SourceIntent::Task(SourceTaskIntent {
                         plan,
                         accepted_actor_certificate_sha256: caller.certificate,
-                        action: SourceTaskAction::Register {
-                            task: Box::new(task),
-                        },
+                        action,
                     });
                     if intent.transport_subject().1 != caller.certificate {
                         return Ok(Err(ReadFailure::PermissionDenied));
                     }
                     let mut command = SourceAuthorityCommand {
                         route,
-                        operation_id: request.operation_id.clone(),
+                        operation_id,
                         absolute_deadline: original_deadline,
                         intent,
                         intent_sha256: [0; 32],

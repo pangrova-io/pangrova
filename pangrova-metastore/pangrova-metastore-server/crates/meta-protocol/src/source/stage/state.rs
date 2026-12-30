@@ -1,11 +1,11 @@
 //! Durable stage state and its canonical command bodies. Live placement
 //! selection and transition planning are owned by the ingress path.
 use super::{
+    MAX_PREFIX, OriginalStageIssue, StageWorker,
     codec::{member, read_digest, read_member, read_string, string},
     inventory::{MemberRole, OriginalStageTerminal, VerifiedInitial},
     nonzero,
     observation::{OriginalObserverIssue, OriginalStageRetirement},
-    OriginalStageIssue, StageWorker, MAX_PREFIX,
 };
 use crate::{
     command::opaque,
@@ -82,6 +82,7 @@ fn read_initial(r: &mut Cursor<'_>) -> Result<VerifiedInitial, CodecError> {
     let inventory_sha256 = read_digest(r)?;
     let row_root_sha256 = read_digest(r)?;
     let v = VerifiedInitial {
+        genesis_shape: None,
         original_response_sha256,
         inventory_sha256,
         row_root_sha256,
@@ -104,10 +105,13 @@ fn terminal(v: &OriginalStageTerminal, p: &mut Vec<u8>) -> Result<(), CodecError
         &v.row_root_sha256,
         &v.member_root_sha256,
         &v.index_sha256,
-        &v.parent_pack_sha256,
     ] {
         nonzero(f)?;
         p.extend(f);
+    }
+    if let Some(parent) = v.parent_pack_sha256 {
+        nonzero(&parent)?;
+        p.extend(parent);
     }
     if v.index_bytes == 0
         || v.index_bytes > 64 * 1024
@@ -134,7 +138,7 @@ fn terminal(v: &OriginalStageTerminal, p: &mut Vec<u8>) -> Result<(), CodecError
     member(&v.pack, p)
 }
 
-fn read_terminal(r: &mut Cursor<'_>) -> Result<OriginalStageTerminal, CodecError> {
+fn read_terminal(r: &mut Cursor<'_>, genesis: bool) -> Result<OriginalStageTerminal, CodecError> {
     let v = OriginalStageTerminal {
         original_response_sha256: read_digest(r)?,
         original_initial_sha256: read_digest(r)?,
@@ -143,7 +147,7 @@ fn read_terminal(r: &mut Cursor<'_>) -> Result<OriginalStageTerminal, CodecError
         row_root_sha256: read_digest(r)?,
         member_root_sha256: read_digest(r)?,
         index_sha256: read_digest(r)?,
-        parent_pack_sha256: read_digest(r)?,
+        parent_pack_sha256: (!genesis).then(|| read_digest(r)).transpose()?,
         index_bytes: r.u64()?,
         cumulative_rows: r.u64()?,
         cumulative_objects: r.u64()?,
@@ -259,7 +263,28 @@ impl SourceStageState {
                 return Err(CodecError::Inconsistent);
             }
         }
-        optional(p, self.initial.as_ref(), initial)?;
+        match &self.initial {
+            None => p.push(0),
+            Some(i) => {
+                p.push(if i.genesis_shape.is_some() { 2 } else { 1 });
+                initial(i, p)?;
+                if let Some((id, sha)) = i.genesis_shape {
+                    if id > i32::MAX as u32 {
+                        return Err(CodecError::Bounds);
+                    }
+                    nonzero(&sha)?;
+                    p.extend(id.to_be_bytes());
+                    p.extend(sha);
+                }
+            }
+        }
+        if let (Some(i), Some(t)) = (&self.initial, &self.terminal) {
+            if i.genesis_shape.is_some() != t.parent_pack_sha256.is_none()
+                || i.genesis_shape.is_some_and(|(id, _)| id != t.blob_field_id)
+            {
+                return Err(CodecError::Inconsistent);
+            }
+        }
         optional(p, self.terminal.as_ref(), terminal)?;
         optional(p, self.retirement.as_ref(), retirement)?;
         optional(p, self.observer.as_ref(), observer)?;
@@ -271,11 +296,24 @@ impl SourceStageState {
     }
 
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
+        let fingerprint = read_digest(r)?;
+        let issue = OriginalStageIssue::read(r)?;
+        let initial = match r.u8()? {
+            0 => None,
+            1 => Some(read_initial(r)?),
+            2 => {
+                let mut i = read_initial(r)?;
+                i.genesis_shape = Some((r.u32()?, read_digest(r)?));
+                Some(i)
+            }
+            _ => return Err(CodecError::NonCanonical),
+        };
+        let genesis = initial.as_ref().is_some_and(|i| i.genesis_shape.is_some());
         let v = Self {
-            fingerprint: read_digest(r)?,
-            issue: OriginalStageIssue::read(r)?,
-            initial: read_optional(r, read_initial)?,
-            terminal: read_optional(r, read_terminal)?,
+            fingerprint,
+            issue,
+            initial,
+            terminal: read_optional(r, |r| read_terminal(r, genesis))?,
             retirement: read_optional(r, read_retirement)?,
             observer: read_optional(r, read_observer)?,
             observed_seal_sha256: read_optional(r, read_digest)?,

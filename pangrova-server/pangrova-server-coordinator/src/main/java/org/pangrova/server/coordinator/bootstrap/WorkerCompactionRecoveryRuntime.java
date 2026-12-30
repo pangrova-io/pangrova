@@ -20,6 +20,12 @@ final class WorkerCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
     private final MetaTableMaintenanceStore store;
     private final String coordinator;
     private volatile boolean serving;
+    private volatile MetaPaimonSealedRecovery sealedPaimon;
+
+    synchronized void installSealedPaimon(MetaPaimonSealedRecovery resolver) {
+        if (serving || sealedPaimon != null) throw new IllegalStateException("Sealed Paimon recovery already installed");
+        sealedPaimon = java.util.Objects.requireNonNull(resolver);
+    }
     private final java.util.Set<String> publishing = java.util.concurrent.ConcurrentHashMap.newKeySet();
     // Confined to the single expiry reconciler. Resolve a failed yield before
     // acquiring another execution, without repeating any settlement operation.
@@ -110,14 +116,33 @@ final class WorkerCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
             var closed = store.recoverUnissued(original, claim);
             if (closed.isEmpty()) {
                 String tenant = original.details().get("maintenance_tenant");
-                return original.state() == MaintenanceRunState.RUNNING
-                        && history.hasWorkerCompactionPage(original.tableId(), tenant, original.runId())
-                        ? CompactionVisit.COLLECT_DRAINS : CompactionVisit.RETRY;
-            }
-            var result = closed.orElseThrow();
-            if (!result.tableId().equals(original.tableId()) || !successor(claim, result)
-                    || result.state() != MaintenanceRunState.FAILED) {
-                throw new IllegalStateException("Unexpected compaction retirement receipt");
+                if (original.state() != MaintenanceRunState.RUNNING
+                        || !history.hasWorkerCompactionPage(original.tableId(), tenant, original.runId())) {
+                    return CompactionVisit.RETRY;
+                }
+                var resolver = sealedPaimon;
+                if (resolver == null) return CompactionVisit.COLLECT_DRAINS;
+                if (!publishing.add(claim.executionId())) return CompactionVisit.DEFERRED;
+                try {
+                    if (!resolver.publish(original, claim, () -> {
+                        if (!serving || !claim.expiresAt().isAfter(java.time.Instant.now())
+                                || !coordination.validateDurableExecutionToken(claim.executionId(), claim.fencingToken())) {
+                            throw new IllegalStateException("Paimon recovery no longer owns its execution");
+                        }
+                    })) return CompactionVisit.COLLECT_DRAINS;
+                    var terminal = history.confirmedTerminal(original).orElseThrow();
+                    if (terminal.state() != MaintenanceRunState.SUCCEEDED || !successor(claim, terminal)) {
+                        throw new IllegalStateException("Sealed Paimon publication lacks its exact terminal run");
+                    }
+                } finally {
+                    publishing.remove(claim.executionId());
+                }
+            } else {
+                var result = closed.orElseThrow();
+                if (!result.tableId().equals(original.tableId()) || !successor(claim, result)
+                        || result.state() != MaintenanceRunState.FAILED) {
+                    throw new IllegalStateException("Unexpected compaction retirement receipt");
+                }
             }
         }
         // Retire compares the terminal run and all physical windows with this exact

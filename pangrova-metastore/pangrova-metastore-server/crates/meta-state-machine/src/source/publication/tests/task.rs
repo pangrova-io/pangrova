@@ -568,6 +568,7 @@ fn original_task_election_precedes_frame_reserve_and_exact_start_replay_cannot_r
         action: SourcePrepareAction::Allocate,
     };
     let prepare = CurrentSourcePrepare {
+        empty_declaration: None,
         route: &route,
         execution_route: &source.execution_route,
         effective_at: at(10),

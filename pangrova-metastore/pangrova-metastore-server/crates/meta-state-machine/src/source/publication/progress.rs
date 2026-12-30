@@ -190,6 +190,9 @@ pub(in crate::source) fn plan_task(
     let SourceIntent::Task(i) = &cmd.intent else {
         return Err(CodecError::Kind);
     };
+    if let meta_protocol::source::task::SourceTaskAction::FinishOriginal { original_operation, .. }=&i.action {
+        if cmd.operation_id.as_slice()!=original_operation {return Err(CodecError::Inconsistent)}
+    }
     i.require_current(current)?;
     if let Some(r) = existing {
         receipt_matches(cmd, r)?;

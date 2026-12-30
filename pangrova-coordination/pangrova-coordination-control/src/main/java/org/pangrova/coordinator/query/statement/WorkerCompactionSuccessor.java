@@ -63,7 +63,7 @@ public record WorkerCompactionSuccessor(WorkerCompactionRunHost.Authorities auth
     }
 
     /** Meta compares the acquired table attempt with this exact recovery token at apply. */
-    static UUID tableAttempt(ExecutionAnchor claim) {
+    public static UUID tableAttempt(ExecutionAnchor claim) {
         var digest = Sha256Digests.sha256();
         digest.update("PANGROVA-ICEBERG-RECOVERY-V1\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
         var execution = UUID.fromString(claim.executionId());

@@ -19,6 +19,13 @@ public interface LanceDeclarationFormat {
     SourceTableState declare(String catalog, String tenant, String physicalId, String uri,
             ConnectorTableMetadata table, Function<NativeDatasetSchemaProfile, byte[]> fingerprint);
 
+    /** Only an authenticated Native Blob target observation may supply the initial Blob schema fence. */
+    default SourceTableState declareForPublication(String catalog, String tenant, String physicalId, String uri,
+            ConnectorTableMetadata table, Function<NativeDatasetSchemaProfile, byte[]> ordinary,
+            Function<java.util.List<String>, org.pangrova.connector.api.metadata.NativeDatasetInputSchema> blob) {
+        return declare(catalog, tenant, physicalId, uri, table, ordinary);
+    }
+
     /** Decode an original schema under its exact catalog, tenant, physical identity and native fingerprint. */
     ConnectorTableMetadata restore(String catalog, SourceTableState original);
 
@@ -28,6 +35,13 @@ public interface LanceDeclarationFormat {
     /** Only a recorded manifest version can be supplied for an APPEND. */
     ConnectorMetadata insert(String catalog, SourceTableState head, Optional<AcceptedSourceSnapshot> parent,
             Optional<ExactObjectRevision> manifest, ConnectorSession session, Runnable revalidate);
+
+    /** The explicitly declared format alone recognizes a managed Blob. No APPEND or retained-input fallback. */
+    default Optional<ConnectorMetadata> genesisInsert(String catalog, SourceTableState original, ConnectorSession session,
+            Runnable requireCurrent, Runnable requireQualified,
+            Function<java.util.List<String>, org.pangrova.connector.api.metadata.NativeDatasetInputSchema> observation) {
+        return Optional.empty();
+    }
 
     /** A real declared, versioned S3 Blob selected only within its original controlled expiry. */
     default ConnectorMetadata retention(String catalog, SourceTableState head, AcceptedSourceSnapshot snapshot,

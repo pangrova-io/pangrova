@@ -134,6 +134,8 @@ service SourceAuthorityService {
   // Exact original task admission selection for one canonical network TaskRequest
   // and its externally uploaded immutable write/request frames. No new authority.
   rpc RegisterOriginalSourceTask(RegisterOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
+  // Only the original admitted Worker may retain its actual terminal source result.
+  rpc FinishOriginalSourceTask(FinishOriginalSourceTaskRequest) returns (SourceAuthorityMutationResponse);
   rpc ReadEmbeddingModels(ReadEmbeddingModelsRequest) returns (ReadEmbeddingModelsResponse);
   rpc ReadRealtimeEventPublication(ReadRealtimeEventPublicationRequest) returns (ReadRealtimeEventPublicationResponse);
   rpc ReadRealtimeEventSlot(ReadRealtimeEventSlotRequest) returns (ReadRealtimeEventSlotResponse);
@@ -168,6 +170,18 @@ message OriginalTaskFrameReference {
 message OriginalTaskPartition {
   int32 stage = 1;
   int32 partition = 2;
+}
+
+message FinishOriginalSourceTaskRequest {
+  ReadRoute route = 1;
+  AnchorInstant absolute_deadline = 2;
+  string execution_id = 3;
+  string task_id = 4;
+  uint64 report_sequence = 5;
+  bytes task_request = 6;
+  bytes task_report = 7;
+  bytes original_winner = 8;
+  OriginalTaskFrameReference winner_frame = 9;
 }
 
 message RegisterOriginalSourceTaskRequest {
@@ -1249,6 +1263,7 @@ message ReadManagedIcebergCatalogRequest {
     ManagedPaimonSchemaQuery paimon_schema = 13;
     // Bounded private canonical slot page for the exact live journal owner.
     bytes ordinary_iceberg_append = 14;
+    bytes ordinary_iceberg_preparation = 15;
   }
 }
 
@@ -1385,6 +1400,7 @@ message ManagedIcebergCatalogObservation {
   ManagedPaimonSchemaObservation paimon_schema = 13;
   // Original request commitment and exact immutable slot replies.
   optional bytes ordinary_iceberg_append = 14;
+  optional bytes ordinary_iceberg_preparation = 15;
 }
 
 message ReadManagedIcebergCatalogResponse {
@@ -2352,6 +2368,7 @@ message ReadGenerationRequest {
     GenerationAppendTarget append_target = 8;
     bytes generated_reader = 9;
     bytes dataset_reader = 10;
+    bytes native_index_reader = 11;
   }
 }
 message GenerationCandidate {
@@ -2381,6 +2398,7 @@ message GenerationObservation {
   optional bytes generated_source_hold = 14;
   optional bytes generated_publication = 15;
   optional bytes dataset_publication = 16;
+  bytes native_index_reader = 17;
 }
 message ReadGenerationResponse {
   oneof result {

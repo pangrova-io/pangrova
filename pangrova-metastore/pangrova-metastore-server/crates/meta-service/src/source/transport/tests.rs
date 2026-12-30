@@ -190,6 +190,15 @@ impl SourceRpc for Probe {
             result: None,
         }))
     }
+    async fn finish_original_source_task(
+        &self,
+        _: Request<wire::FinishOriginalSourceTaskRequest>,
+    ) -> Result<Response<wire::SourceAuthorityMutationResponse>, Status> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(wire::SourceAuthorityMutationResponse {
+            result: None,
+        }))
+    }
     async fn read_embedding_models(
         &self,
         _: Request<wire::ReadEmbeddingModelsRequest>,

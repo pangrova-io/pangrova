@@ -95,13 +95,20 @@ public final class OriginalSourceTaskSelection {
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed original source write binding", malformed);
         }
-        if (!binding.hasLance() || binding.getLance().getExpectedReadVersion() <= 0) {
-            throw new IllegalArgumentException("Original source task requires an unissued append write binding");
+        if (!binding.hasLance()) throw new IllegalArgumentException("Original source task is not a Lance binding");
+        long baseVersion = binding.getLance().getExpectedReadVersion();
+        org.pangrova.connector.api.metadata.SourceTableState empty = null;
+        if (baseVersion == 0) {
+            var approved = writeTracker.managedApproval(executionId, state);
+            if (!(approved instanceof org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.BlobGenesisApproval genesis)
+                    || genesis.requireCurrent() != genesis || !genesis.receipt().equals(state.authorizationReceipt())) {
+                throw new SecurityException("No original empty-source approval for this exact Native task");
+            }
+            empty = genesis.source();
         }
         LanceWriteBinding original = OriginalSourceTaskEvidence.logicalInput(
-                bindingBytes, executionId, tenant, target, binding.getLance().getExpectedReadVersion());
-        var parent = SourceSnapshotCodec.decodeCurrentExtent(original.getBaseSnapshot(), original.getCatalog());
-        if (!"V2".equals(parent.namingScheme())) {
+                bindingBytes, executionId, tenant, target, baseVersion, empty);
+        if (baseVersion > 0 && !"V2".equals(SourceSnapshotCodec.decodeCurrentExtent(original.getBaseSnapshot(), original.getCatalog()).namingScheme())) {
             throw new IllegalArgumentException("Original source task registration requires V2 naming");
         }
         if (!OriginalArrowInputTaskPlan.reopen(original, issued).equals(bound)) {

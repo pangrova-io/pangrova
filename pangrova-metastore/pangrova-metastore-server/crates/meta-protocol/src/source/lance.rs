@@ -156,6 +156,7 @@ pub struct Observation {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BlobOriginal {
+    AcceptedCurrent,
     AcceptedVersion,
     Fingerprint(Hash),
     Execution(String),
@@ -179,6 +180,7 @@ pub struct BlobAcceptance {
     pub storage_scope_sha256: Hash,
     pub manifest: crate::object::ImmutableObjectRef,
     pub retention: Option<BlobOrigin>,
+    pub retention_head: Option<(Declaration,u64,u64)>,
     pub current_head: bool,
 }
 

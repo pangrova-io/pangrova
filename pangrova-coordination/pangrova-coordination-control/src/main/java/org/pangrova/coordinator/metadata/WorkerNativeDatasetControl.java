@@ -834,6 +834,24 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
+    /** Narrow Meta owner: compare the real empty declaration and signed release before issuing any original input. */
+    public static List<WorkerInfo> requireMetaBlobGenesis(CatalogDescriptor catalog, ConnectorSession session,
+            org.pangrova.connector.api.metadata.OriginalBlobCreateScope source, Dependencies dependencies) {
+        var owner = session.getQueryAuthority().orElseThrow();
+        var binding = CatalogExecutionBindingFactory.from(catalog);
+        if (owner.isClosed() || !source.table().key().tenant().equals(security(catalog, session).getTenantId())
+                || !source.deployment().catalog().equals(binding.getCatalogName())
+                || !source.deployment().incarnation().equals(binding.getCatalogIncarnationId())
+                || source.deployment().revision() != binding.getCatalogRevision()) {
+            throw new SecurityException("Meta Blob GENESIS differs from the current query and deployment");
+        }
+        try (var operation = owner.enterOperation()) {
+            var role = dependencies.blobExtentQualification.get().filter(value -> value.matches(source))
+                    .orElseThrow(() -> new SecurityException("No current release for this exact Blob genesis"));
+            return role.eligible(dependencies.workers().get().stream().filter(dependencies.blobExtentReady).toList());
+        }
+    }
+
     /** A real version-zero definition is metadata only; it cannot stand in for an accepted snapshot. */
     @Override
     public boolean supportsOriginalBlobExtentCreate(ConnectorSession session,
@@ -876,6 +894,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             ConnectorSession session, List<ConnectorTableMetadata.Column> columns, List<String> managedBlobColumns,
             org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile) {
         var observed = schemaObservation(session, columns, true, managedBlobColumns, profile);
+        return verifiedInputSchema(observed, managedBlobColumns);
+    }
+
+    private static org.pangrova.connector.api.metadata.NativeDatasetInputSchema verifiedInputSchema(
+            DatasetSchemaFingerprintResult observed, List<String> managedBlobColumns) {
         if (observed.getInputArrowSchemaIpc().isEmpty()
                 || !ProtocolChecksums.sha256(observed.getInputArrowSchemaIpc())
                         .equals(observed.getInputArrowSchemaSha256())) {
@@ -913,6 +936,23 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var observed = observeSchema(catalog, session, columns, false, List.of(), profile, client,
                 workerEndpoint(worker), Math.min(deadline(), expiresAt.toEpochMilli()));
         return observed.getPhysicalSchemaSha256().getDigest().toByteArray();
+    }
+
+    /** Schema-only: the target is the official managed Blob representation, not the input ROW. */
+    public static org.pangrova.connector.api.metadata.NativeDatasetInputSchema observeManagedBlobSchema(
+            CatalogDescriptor catalog, ConnectorSession session, List<ConnectorTableMetadata.Column> columns,
+            List<String> blobColumns, List<WorkerInfo> active, NativeDatasetControlClient client, java.time.Instant expiresAt) {
+        var names = List.copyOf(blobColumns);
+        if (names.size() != 1 || columns.stream().filter(c -> c.name().equals(names.get(0))).count() != 1) {
+            throw new IllegalArgumentException("Expected exactly one declared managed Blob field");
+        }
+        var worker = active.stream().filter(w -> w.healthState() == HealthState.ACTIVE && w.workerExecutionIdentity() != null)
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        var response = observeSchema(catalog, session, columns, true, names,
+                org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD, client, workerEndpoint(worker),
+                Math.min(deadline(), expiresAt.toEpochMilli()));
+        return verifiedInputSchema(response, names);
     }
 
     private static DatasetSchemaFingerprintResult observeSchema(CatalogDescriptor catalog, ConnectorSession session,

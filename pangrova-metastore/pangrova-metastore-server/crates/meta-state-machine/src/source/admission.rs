@@ -307,7 +307,7 @@ pub fn qualify_source_transport(
                     }
                     Some((task.worker.clone(), true))
                 }
-                SourceTaskAction::Finish { task_id, .. } => {
+                SourceTaskAction::Finish { task_id, .. } | SourceTaskAction::FinishOriginal {task_id,..} => {
                     let Some(SourceCell::Task(t)) = selected.source(
                         published::original_task_key(g, &p.execution, task_id).map_err(err)?,
                     )?
@@ -879,7 +879,6 @@ pub fn prepare_original_task_selection(
 > {
     use meta_capability::original_v2::pangrova::protocol::v2::write_output_binding::Binding;
     use meta_protocol::source::acl::TableIdentity;
-    use meta_protocol::source::publication::SourceIdentity;
     use meta_protocol::source::task::{
         frames, CurrentSourceTask, OriginalSourceTaskPlan, OriginalTaskOwner, OriginalTaskSource,
         TaskFrameRole,
@@ -968,21 +967,8 @@ pub fn prepare_original_task_selection(
     {
         no!()
     }
-    let Some(base) = original.base_snapshot.as_ref() else {
-        no!()
-    };
-    let Some(catalog_ref) = original.catalog.as_ref() else {
-        no!()
-    };
-    if base.exact_revision_scope_sha256.len() != 32
-        || base.table_id.is_empty()
-        || base.dataset_uri.is_empty()
-        || base.table_generation == 0
-        || catalog_ref.catalog_incarnation_id.is_empty()
-        || catalog_ref.catalog_revision == 0
-    {
-        no!()
-    }
+    let Some(catalog_ref) = original.catalog.as_ref() else { no!() };
+    if catalog_ref.catalog_incarnation_id.is_empty() || catalog_ref.catalog_revision == 0 { no!() }
     let Some(allocation) = original.original_input_allocation.as_ref() else {
         no!()
     };
@@ -1005,24 +991,9 @@ pub fn prepare_original_task_selection(
     {
         no!()
     }
-    let exact_storage: [u8; 32] = base
-        .exact_revision_scope_sha256
-        .as_slice()
-        .try_into()
-        .map_err(|_| err("exact source scope digest length"))?;
-    let source = SourceIdentity {
-        table: TableIdentity {
-            tenant: sec.tenant_id.clone(),
-            catalog: catalog_name.to_owned(),
-            schema: schema_name.to_owned(),
-            table: table_name.to_owned(),
-        },
-        table_id: base.table_id.clone(),
-        dataset_uri: base.dataset_uri.clone(),
-        generation: base.table_generation,
-        deployment_incarnation: catalog_ref.catalog_incarnation_id.clone(),
-        deployment_revision: catalog_ref.catalog_revision,
-        exact_storage_scope_sha256: exact_storage,
+    let table = TableIdentity {
+        tenant: sec.tenant_id.clone(), catalog: catalog_name.to_owned(),
+        schema: schema_name.to_owned(), table: table_name.to_owned(),
     };
     let mut selected = Selected {
         view,
@@ -1037,13 +1008,19 @@ pub fn prepare_original_task_selection(
         applied,
     };
     let Some(SourceCell::Head(head)) =
-        selected.source(published::source_head_key(g, &source).map_err(err)?)?
-    else {
-        no!()
+        selected.source(published::source_head_identity_key(g, &table, &catalog_ref.catalog_incarnation_id).map_err(err)?)?
+    else { no!() };
+    let source = head.source.clone();
+    if source.table != table || source.deployment_incarnation != catalog_ref.catalog_incarnation_id
+        || source.deployment_revision != catalog_ref.catalog_revision || source.dataset_uri != original.dataset_uri { no!() }
+    let task_source = match (original.operation, &original.base_snapshot, &head.accepted) {
+        (1, None, None) if original.expected_read_version == 0 && selected.original_lance_genesis(&head)?.is_some() =>
+            OriginalTaskSource::LanceGenesis(source.clone()),
+        (2, Some(base), Some(_)) if base.exact_revision_scope_sha256 == source.exact_storage_scope_sha256
+            && base.table_id == source.table_id && base.dataset_uri == source.dataset_uri
+            && base.table_generation == source.generation => OriginalTaskSource::Lance(source.clone()),
+        _ => no!(),
     };
-    if head.source != source || head.accepted.is_none() {
-        no!()
-    }
     let Some((execution_route, _)) =
         selected.active_route(meta_protocol::root::directory::EXECUTION_OWNER_SCOPE)?
     else {
@@ -1164,7 +1141,7 @@ pub fn prepare_original_task_selection(
         .frame_provider
         .require_task_target(
             &OriginalTaskOwner {
-                source: OriginalTaskSource::Lance(source.clone()),
+                source: task_source.clone(),
                 execution_scope: meta_protocol::root::directory::EXECUTION_OWNER_SCOPE.to_vec(),
                 execution: request.execution_id.clone(),
                 principal: sec.principal.clone(),
@@ -1196,7 +1173,7 @@ pub fn prepare_original_task_selection(
         content_sha256: request.request_frame.content_sha256,
     };
     let authority = OriginalTaskOwner {
-        source: OriginalTaskSource::Lance(source.clone()),
+        source: task_source.clone(),
         execution_scope: meta_protocol::root::directory::EXECUTION_OWNER_SCOPE.to_vec(),
         execution: request.execution_id.clone(),
         principal: sec.principal.clone(),

@@ -60,6 +60,8 @@ impl Transition<'_> {
             else {
                 return Err(PlanError::Denied);
             };
+            if matches!(p.source, meta_protocol::source::task::OriginalTaskSource::LanceGenesis(_))
+                && selected.original_lance_genesis(&head)?.is_none() { return Err(PlanError::Denied); }
             let Some(CatalogCell::Current(catalog)) = selected
                 .catalog(catalog::catalog_current_key(g, &lance.table.catalog).map_err(err)?)?
             else {
@@ -80,7 +82,7 @@ impl Transition<'_> {
             {
                 return Err(PlanError::Denied);
             }
-            if !matches!(i.action, SourceTaskAction::Finish { .. }) {
+            if !matches!(i.action, SourceTaskAction::Finish { .. } | SourceTaskAction::FinishOriginal {..}) {
                 stage_import::require_parent(
                     selected, route, clock, &p.execution, lance, &p.principal, p.base_version,
                 )?;
@@ -234,7 +236,7 @@ impl Transition<'_> {
                         worker =
                             selected.stage_worker(&t.worker, stable, route, clock, provider)?;
                     }
-                    SourceTaskAction::Finish { task_id, .. } => {
+                    SourceTaskAction::Finish { task_id, .. } | SourceTaskAction::FinishOriginal {task_id,..} => {
                         let Some(SourceCell::Task(t)) = selected.source(
                             published::original_task_key(g, &p.execution, task_id).map_err(err)?,
                         )?
@@ -299,7 +301,7 @@ impl Transition<'_> {
                         partition: t.partition,
                         task: t.task_id.clone(),
                     }),
-                    SourceTaskAction::Finish { .. } => {
+                    SourceTaskAction::Finish { .. } | SourceTaskAction::FinishOriginal {..} => {
                         task.as_ref().map(|t| TaskFrameRole::Winner {
                             stage: t.stage,
                             partition: t.partition,
@@ -421,6 +423,8 @@ impl Transition<'_> {
             else {
                 return Err(PlanError::Denied);
             };
+            if matches!(p.source, meta_protocol::source::task::OriginalTaskSource::LanceGenesis(_))
+                && selected.original_lance_genesis(&head)?.is_none() { return Err(PlanError::Denied); }
             let Some(CatalogCell::Current(catalog)) = selected
                 .catalog(catalog::catalog_current_key(g, &lance.table.catalog).map_err(err)?)?
             else {

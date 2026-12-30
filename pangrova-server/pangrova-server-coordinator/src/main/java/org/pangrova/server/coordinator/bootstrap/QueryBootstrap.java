@@ -324,6 +324,12 @@ final class QueryBootstrap {
     }
     private QueryDispatcher queryDispatcher;
     private MetaManagedInsert managedInserts;
+    private MetaMaterializationReaderOwners materializationReaderOwners;
+    private java.util.function.Supplier<MetaBlobGenesis> blobGenesis;
+    synchronized void bindMetaBlobGenesis(NativeDatasetControlBootstrap controls) {
+        if (blobGenesis != null || managedInserts != null) throw new IllegalStateException("Blob GENESIS already bound");
+        blobGenesis = java.util.Objects.requireNonNull(controls)::metaBlobGenesis;
+    }
     private MetaWriteQualityGate managedQuality;
     private MetaWriteJournal managedJournal;
     private java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites =
@@ -516,7 +522,11 @@ final class QueryBootstrap {
         grants = new PaimonLookupMorPlacement(deployment.paimonLookupMor()).grants(grants);
         installWorkerCompaction(policy, grants, deployment.maxActiveRuns(),
                 deployment.leaseTtl());
-        if (compactionRecovery != null) compactionRecovery.enable();
+        if (compactionRecovery != null) {
+            factory.ifPresent(paimon -> compactionRecovery.installSealedPaimon(
+                    new MetaPaimonSealedRecovery(paimon, moduleBootstrap.tableMaintenanceLease(), deployment.leaseTtl())));
+            compactionRecovery.enable();
+        }
     }
 
     /** Checks that SQL and scheduled compaction can share one Worker host and report receiver. */
@@ -742,7 +752,8 @@ final class QueryBootstrap {
         managedInserts = new MetaManagedInsert(
                 source, metaCatalogProjection, secretResolver, config.core().pluginDirectory(),
                 icebergWriteDeployment, paimonWriteDeployment, () -> queryDispatcher.workerSelector(),
-                () -> java.util.Objects.requireNonNull(stageImports, "No Stage authority").writeAdmission());
+                () -> java.util.Objects.requireNonNull(stageImports, "No Stage authority").writeAdmission(),
+                () -> java.util.Objects.requireNonNull(blobGenesis, "No Meta Blob GENESIS authority").get());
         writeCommitTracker = new NativeWriteCommitTracker(managedInserts);
         initializeQueryAuthorities(runtimeFactory, processIdentity);
         moduleBootstrap.startGovernance(config, () -> LineageBackendConfiguration.createEmitter(metaRuntime));
@@ -757,8 +768,11 @@ final class QueryBootstrap {
         var compilerFactory = new SqlCompilerFactory(metadataBootstrap);
         source.paimon().ifPresent(reader -> reader.bindQueryStates(
                 id -> queryManager == null ? null : queryManager.getStateMachine(id)));
+        materializationReaderOwners = new MetaMaterializationReaderOwners(source, metaCatalogProjection,
+                secretResolver, id -> queryManager == null ? null : queryManager.getStateMachine(id), this::originalPublisher);
+        taskTracker.addQueryRetirementListener(materializationReaderOwners::retire);
         SqlCompiler compiler = compilerFactory.buildSqlCompiler(source, metaCatalogProjection,
-                new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver));
+                new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver), materializationReaderOwners::planning);
         taskScheduler = QueryPlacementFactory.createShared(config.query().placementProvider());
         embeddingModelRegistry = config.embeddingEnabled() ? new MetaEmbeddingRegistry(metaRuntime) : null;
         auditEmitter = runtimeFactory.createAuditEmitter(new MetaSecurityAudit(metaRuntime));
@@ -1465,6 +1479,13 @@ final class QueryBootstrap {
 
     MetaQueryJournalPublisher originalPublisher() {
         return java.util.Objects.requireNonNull(metaQueryJournal, "Meta journal").publisher();
+    }
+
+    org.pangrova.coordinator.materialization.MaterializationReadPins.Pin materializationPin(
+            org.pangrova.connector.api.query.ConnectorQueryAuthority lifetime,
+            org.pangrova.connector.api.metadata.SelectedTableRead selected) {
+        return java.util.Objects.requireNonNull(materializationReaderOwners, "Missing original reader owner")
+                .pin(lifetime, selected);
     }
 
     MetaWriteJournal managedJournal() {

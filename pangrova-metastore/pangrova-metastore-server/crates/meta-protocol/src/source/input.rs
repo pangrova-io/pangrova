@@ -2,8 +2,8 @@
 //! only the exact immutable request reference after verified original IO.
 use crate::{
     index::Hash,
-    object::transfer::{OriginalAction, OriginalTransferCuts, OriginalTransferPhase},
     object::ImmutableObjectRef,
+    object::transfer::{OriginalAction, OriginalTransferCuts, OriginalTransferPhase},
     source::prepare::OriginalPublicationAllocation,
     source::stage::{OriginalStageIssue, StageWorker},
     storage::PersistedLogId,
@@ -220,16 +220,16 @@ pub fn verify_original_frame(
         || v.metadata_bytes != issue.metadata_bytes
         || v.rows != a.elected_rows
         || v.closure_profile != 2
-        || v.create_reservation.is_some()
         || cohort != a.elected_cohort_sha256
     {
         return Err(CodecError::Inconsistent);
     }
-    crate::source::stage::observation::require_original_append_base(
+    crate::source::stage::observation::require_original_base(
         a,
         head,
         catalog,
-        v.append_base.as_ref().ok_or(CodecError::Inconsistent)?,
+        v.append_base.as_ref(),
+        v.create_reservation.as_ref(),
     )?;
     let alloc = v.allocation.as_ref().ok_or(CodecError::Inconsistent)?;
     let matches = |c: Option<&Checksum>, h: &Hash| {

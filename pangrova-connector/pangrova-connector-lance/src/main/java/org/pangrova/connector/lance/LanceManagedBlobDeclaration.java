@@ -111,10 +111,14 @@ final class LanceManagedBlobDeclaration {
                 || !MessageDigest.isEqual(allocation.schemaFenceSha256(), output.schemaFenceSha256())) {
             throw new IllegalArgumentException("Managed Blob original input belongs to another connector allocation");
         }
+        requireLogicalSchema(table, input.logicalSchemaIpc(), output.writeColumnNames());
+    }
+
+    static void requireLogicalSchema(LanceTableHandle table, byte[] arrowSchemaIpc, List<String> writeColumnNames) {
         var selected = qualifiedWriteColumns(table.properties(), table.columns()).get(0);
-        var schema = OriginalArrowInputAllocationCodec.openSchema(input.logicalSchemaIpc());
+        var schema = OriginalArrowInputAllocationCodec.openSchema(arrowSchemaIpc);
         if (!"true".equals(schema.getCustomMetadata().get(MANAGED))
-                || !schema.getFields().stream().map(Field::getName).toList().equals(output.writeColumnNames())) {
+                || !schema.getFields().stream().map(Field::getName).toList().equals(writeColumnNames)) {
             throw new IllegalArgumentException("Managed Blob original input differs from the declared table shape");
         }
         for (var field : schema.getFields()) {

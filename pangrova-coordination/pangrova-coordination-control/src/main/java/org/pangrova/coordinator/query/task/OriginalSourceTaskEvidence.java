@@ -70,7 +70,12 @@ final class OriginalSourceTaskEvidence {
 
     static LanceWriteBinding logicalInput(byte[] bytes, String queryId, String tenant,
             QualifiedTableName target, long expectedVersion) {
-        if (bytes.length == 0 || bytes.length > MAX_FRAME_BYTES || expectedVersion <= 0 || queryId.isBlank()) {
+        return logicalInput(bytes, queryId, tenant, target, expectedVersion, null);
+    }
+
+    static LanceWriteBinding logicalInput(byte[] bytes, String queryId, String tenant,
+            QualifiedTableName target, long expectedVersion, org.pangrova.connector.api.metadata.SourceTableState empty) {
+        if (bytes.length == 0 || bytes.length > MAX_FRAME_BYTES || expectedVersion < 0 || (expectedVersion == 0) != (empty != null) || queryId.isBlank()) {
             throw new IllegalArgumentException("Original source write binding exceeds its exact append scope");
         }
         try {
@@ -81,12 +86,16 @@ final class OriginalSourceTaskEvidence {
                     || !write.getUnknownFields().asMap().isEmpty() || !source.getUnknownFields().asMap().isEmpty()
                     || source.hasOriginalInputTask() || source.hasOrdinaryFile()
                     || source.getOrdinaryFileVectorsCount() != 0
-                    || source.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                    || empty == null && (source.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                        || !source.getBaseSnapshot().getTenantId().equals(tenant) || source.getBaseSnapshot().getClosureProfileValue() != 2)
+                    || empty != null && (empty.version() != 0 || empty.revision() != 1 || empty.rows() != 0
+                        || !empty.key().tenant().equals(tenant) || !empty.key().table().schema().equals(target.schema())
+                        || !empty.key().table().table().equals(target.table()) || !empty.datasetUri().equals(source.getDatasetUri())
+                        || !java.util.Arrays.equals(empty.schemaSha256(),source.getSchemaFenceSha256().getDigest().toByteArray())
+                        || source.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE || source.hasBaseSnapshot())
                     || source.getExpectedReadVersion() != expectedVersion
                     || source.getWriteId().isBlank()
                     || !source.getCatalog().getCatalogName().equals(target.catalog())
-                    || !source.getBaseSnapshot().getTenantId().equals(tenant)
-                    || source.getBaseSnapshot().getClosureProfileValue() != 2
                     || allocation.hasRetainedMedia() || allocation.hasRetainedFile()) {
                 throw new IllegalArgumentException("Typed source requires its original eager P2 append allocation");
             }

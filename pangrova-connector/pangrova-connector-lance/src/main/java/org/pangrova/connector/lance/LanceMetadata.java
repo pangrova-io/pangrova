@@ -704,7 +704,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
         requireManagedLocation(metadata);
     }
 
-    private static void requireManagedLocation(ConnectorTableMetadata metadata) {
+    static void requireManagedLocation(ConnectorTableMetadata metadata) {
         for (String property : metadata.properties().keySet()) {
             if ("location".equalsIgnoreCase(property) || "external".equalsIgnoreCase(property)) {
                 throw new IllegalArgumentException(

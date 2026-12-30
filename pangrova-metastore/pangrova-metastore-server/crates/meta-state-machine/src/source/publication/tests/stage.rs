@@ -53,6 +53,7 @@ fn original_reserve_precedes_selected_independent_stage_and_is_exactly_replayabl
         cmd
     );
     let current = CurrentSourcePrepare {
+        empty_declaration: None,
         route: &route,
         execution_route: &original.execution_route,
         effective_at: at(10),

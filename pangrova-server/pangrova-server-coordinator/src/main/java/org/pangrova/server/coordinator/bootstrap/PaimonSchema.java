@@ -39,9 +39,16 @@ record PaimonSchema(PaimonRetainedPublication.Root root, PaimonInitialSchema see
         var tableRoot = root(resolved, row.uuid());
         if (!tableRoot.equals(row.root())) throw new SecurityException("Paimon root differs from its deployment");
         var scope = format.scope(resolved, tableRoot);
+        return restoreOriginal(scope, row);
+    }
+
+    /** Reopen Meta's original native namespace without resolving a tenant's provider credentials. */
+    static PaimonSchema restoreOriginal(org.pangrova.protocol.catalog.CatalogObjectMembership.Scope scope,
+            PaimonCatalogClient.Schema row) {
+        String tableRoot = row.root();
         if (!scope.tableRoot().equals(tableRoot) || !Sha256Digests.equalSha256(
                 Sha256Digests.sha256Hex(scope.namespaceId()), row.storageNamespaceSha256())) {
-            throw new SecurityException("Paimon storage namespace changed");
+            throw new SecurityException("Paimon retained namespace differs from the declaration");
         }
         var deployment = new SourceCatalogDeployment(row.catalog(), row.incarnation(), row.catalogRevision());
         var root = new PaimonRetainedPublication.Root(deployment, row.tenant(), row.uuid(), "main",

@@ -1,8 +1,8 @@
 //! Ordered original members, verified prefix and immutable terminal inventory.
 mod slot;
 use super::{
-    nonzero, u32_len, uuid_text, CurrentStageWorker, OriginalStageIssue, MAX_DELTA_DATA_OBJECTS,
-    MAX_OBJECT_BYTES, MAX_PACK_BYTES, MAX_PREFIX, MAX_ROWS,
+    CurrentStageWorker, MAX_DELTA_DATA_OBJECTS, MAX_OBJECT_BYTES, MAX_PACK_BYTES, MAX_PREFIX,
+    MAX_ROWS, OriginalStageIssue, nonzero, u32_len, uuid_text,
 };
 use crate::source::publication as source;
 use crate::{
@@ -121,6 +121,8 @@ pub struct OriginalStageInitial {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedInitial {
+    /// First observed on the authentic empty-source producer and reverified by the independent Native observer.
+    pub genesis_shape: Option<(u32, Hash)>,
     pub original_response_sha256: Hash,
     pub inventory_sha256: Hash,
     pub delta_rows: u64,
@@ -129,6 +131,26 @@ pub struct VerifiedInitial {
     pub metadata_bytes: u64,
     pub row_root_sha256: Hash,
     pub count: u16,
+}
+
+impl VerifiedInitial {
+    pub fn original_shape(
+        &self,
+        a: &OriginalPublicationAllocation,
+    ) -> Result<(u32, Hash), CodecError> {
+        match (
+            a.base_version,
+            a.blob_field_id,
+            a.semantic_schema_sha256,
+            self.genesis_shape,
+        ) {
+            (0, None, None, Some((id, sha))) if id <= i32::MAX as u32 && sha != [0; 32] => {
+                Ok((id, sha))
+            }
+            (1.., Some(id), Some(sha), None) => Ok((id, sha)),
+            _ => Err(CodecError::Inconsistent),
+        }
+    }
 }
 
 fn exact_inventory(
@@ -182,8 +204,12 @@ fn exact_original_inventory_identity(
         || v.version != a.base_version.checked_add(1).ok_or(CodecError::Bounds)?
         || a.base_rows.checked_add(a.elected_rows) != Some(v.rows)
         || v.physical_schema_sha256 != a.base_schema_sha256
-        || v.semantic_schema_sha256 != a.semantic_schema_sha256
-        || v.blob_field_ids.as_slice() != [a.blob_field_id as i32]
+        || digest_field(&v.semantic_schema_sha256).is_err()
+        || !matches!(v.blob_field_ids.as_slice(), [id] if *id >= 0)
+        || a.semantic_schema_sha256
+            .is_some_and(|sha| v.semantic_schema_sha256 != sha)
+        || a.blob_field_id
+            .is_some_and(|id| v.blob_field_ids.as_slice() != [id as i32])
         || v.producer_segment_seal.is_some()
         || v.producer_tree_seal.is_some()
     {
@@ -221,10 +247,10 @@ impl OriginalStageInitial {
             original_response_sha256: Sha256::digest(raw).into(),
             inventory_sha256: digest_field(&v.inventory_sha256)?,
             original_delta_rows: a.elected_rows,
-            semantic_schema_sha256: a.semantic_schema_sha256,
+            semantic_schema_sha256: digest_field(&v.semantic_schema_sha256)?,
             physical_schema_sha256: a.base_schema_sha256,
             producer_row_root_sha256: digest_field(&v.producer_extent_row_root_sha256)?,
-            blob_field_id: a.blob_field_id,
+            blob_field_id: u32::try_from(v.blob_field_ids[0]).map_err(|_| CodecError::Bounds)?,
             members,
         })
     }
@@ -253,8 +279,11 @@ impl OriginalStageInitial {
                 .checked_add(self.original_delta_rows)
                 .is_none_or(|v| v > MAX_ROWS)
             || self.physical_schema_sha256 != a.base_schema_sha256
-            || self.semantic_schema_sha256 != a.semantic_schema_sha256
-            || self.blob_field_id != a.blob_field_id
+            || self.semantic_schema_sha256 == [0; 32]
+            || self.blob_field_id > i32::MAX as u32
+            || a.semantic_schema_sha256
+                .is_some_and(|sha| self.semantic_schema_sha256 != sha)
+            || a.blob_field_id.is_some_and(|id| self.blob_field_id != id)
             || self.members.len() < 3
             || self.members.len() > MAX_PREFIX
             || self
@@ -317,6 +346,8 @@ impl OriginalStageInitial {
         }
         Ok((
             VerifiedInitial {
+                genesis_shape: (a.base_version == 0)
+                    .then_some((self.blob_field_id, self.semantic_schema_sha256)),
                 original_response_sha256: self.original_response_sha256,
                 inventory_sha256: self.inventory_sha256,
                 delta_rows: self.original_delta_rows,
@@ -408,7 +439,7 @@ pub struct OriginalStageTerminal {
     pub member_root_sha256: Hash,
     pub index_sha256: Hash,
     pub index_bytes: u64,
-    pub parent_pack_sha256: Hash,
+    pub parent_pack_sha256: Option<Hash>,
     pub cumulative_rows: u64,
     pub cumulative_objects: u64,
     pub cumulative_bytes: u64,
@@ -426,6 +457,12 @@ impl OriginalStageTerminal {
     ) -> Result<Self, CodecError> {
         let v = exact_inventory(raw, 300 * 1024)?;
         exact_original_inventory_identity(&v, a, issue)?;
+        let (field_id, semantic) = initial.original_shape(a)?;
+        if v.blob_field_ids.as_slice() != [field_id as i32] || v.semantic_schema_sha256 != semantic
+        {
+            return Err(CodecError::Inconsistent);
+        }
+
         if v.members.len() != slots.len() + 1
             || v.members.len() > MAX_PREFIX + 1
             || v.original_initial_inventory_sha256 != initial.original_response_sha256
@@ -462,7 +499,7 @@ impl OriginalStageTerminal {
             || root.rows != v.rows
             || root.pack_sha256 != pack.sha256
             || root.pack_bytes != pack.bytes
-            || root.blob_field_id != Some(a.blob_field_id as i32)
+            || root.blob_field_id != Some(field_id as i32)
         {
             return Err(CodecError::Inconsistent);
         }
@@ -475,11 +512,15 @@ impl OriginalStageTerminal {
             member_root_sha256: digest_field(&root.member_root_sha256)?,
             index_sha256: digest_field(&root.pack_index_sha256)?,
             index_bytes: root.pack_index_bytes,
-            parent_pack_sha256: digest_field(&root.parent_pack_sha256)?,
+            parent_pack_sha256: if root.parent_pack_sha256.is_empty() {
+                None
+            } else {
+                Some(digest_field(&root.parent_pack_sha256)?)
+            },
             cumulative_rows: root.rows,
             cumulative_objects: root.data_objects,
             cumulative_bytes: root.data_bytes,
-            blob_field_id: a.blob_field_id,
+            blob_field_id: field_id,
             pack,
         })
     }
@@ -508,7 +549,7 @@ impl OriginalStageTerminal {
             || self.verified_prefix_sha256 != verified_prefix_digest(a, initial, slots)?
             || self.row_root_sha256 != initial.row_root_sha256
             || self.parent_pack_sha256 != a.base_pack_sha256
-            || self.blob_field_id != a.blob_field_id
+            || self.blob_field_id != initial.original_shape(a)?.0
             || a.base_rows.checked_add(initial.delta_rows) != Some(self.cumulative_rows)
             || a.base_data_objects.checked_add(initial.data_objects)
                 != Some(self.cumulative_objects)

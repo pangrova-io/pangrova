@@ -87,7 +87,7 @@ public final class PangrovaCoordinatorMain {
             var iceberg = VerifiedSdkWriteDeployment.coordinator(
                     OriginalSdkWriter.ICEBERG_112, args, coordinatorArtifact)
                     .map(role -> new IcebergOriginalSdkWriteDeployment(
-                            role.qualification()::supports, 1024L * 1024 * 1024));
+                            role.qualification()::supports, 1024L * 1024 * 1024, role.drafts()));
             CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config, paimon, iceberg, release);
             var localWitness = CoordinatorGeneratedInputWitnessDeployment.load(args, coordinatorArtifact);
             var versionedWitness = CoordinatorGeneratedInputWitnessVersionedDeployment.load(args, coordinatorArtifact);

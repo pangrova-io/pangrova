@@ -389,7 +389,7 @@ final class QuerySchedulingEngine {
                     qualifiedName, metadata, tableHandle, connectorSession, dmlCtx.writeMode(), observation,
                     session.internalMaterializationExecution(), queryId, admittedInput, approval);
             var reservation = writeCommitTracker.reserveWriteContext(queryId, session.sqlSessionAdmission(),
-                    approval);
+                    session.maintenanceStatementAuthority(), approval);
             if (!reservation.owner()) {
                 if (materialization.isPresent()) {
                     throw new IllegalStateException(
@@ -616,7 +616,9 @@ final class QuerySchedulingEngine {
                 || write.operation() != operation
                 || !java.util.Arrays.equals(write.schemaFenceSha256(), expected.schemaSha256())
                 || !sameLanceSource(expected, refreshed.source())
-                || !sameLanceSource(expected, allocated.nativeDatasetFileSource().orElseThrow())) {
+                || (approval instanceof ManagedInsertAuthority.BlobGenesisApproval) != (current instanceof ManagedInsertAuthority.BlobGenesisApproval)
+                || !sameLanceSource(expected, (approval instanceof ManagedInsertAuthority.BlobGenesisApproval
+                        ? allocated.originalBlobGenesisSource() : allocated.nativeDatasetFileSource()).orElseThrow())) {
             throw new SecurityException("Managed Lance allocation differs from its authorized source");
         }
         if (approval instanceof ManagedInsertAuthority.StageApproval stage
@@ -948,8 +950,8 @@ final class QuerySchedulingEngine {
             var selected = writeCommitTracker.managedApproval(session.queryId(), admitted);
             if (!(selected instanceof ManagedInsertAuthority.OriginalSdk original)
                     || !selected.receipt().equals(admitted.authorizationReceipt())
-                    || writeCommitTracker.requireAdmission(session.queryId(), admitted)
-                            != session.sqlSessionAdmission().orElseThrow()) {
+                    || writeCommitTracker.requireStatementAuthority(session.queryId(), admitted)
+                            != session.originalStatementAuthority().orElseThrow()) {
                 throw new SecurityException("Managed SDK write lost its original statement");
             }
             var plan = original.prepare(owner, session.tenantId(), admitted.writeOutputBinding());

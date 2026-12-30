@@ -119,15 +119,19 @@ impl Transition<'_> {
             let version_key = meta_protocol::source::lance::retention::Origin::key_for(
                 g, i.source.table_uuid().map_err(err)?, reservation.candidate.version,
             ).map_err(err)?;
-            let index = selected.source(version_key)?;
-            if replay.is_none() && index.is_some() || replay.is_some() && index.as_ref().is_some_and(|stored|
-                !matches!(stored, SourceCell::BlobRetentionOrigin(v) if v.matches(&reservation).is_ok_and(|same| same))) {
+            let index = selected.table_cell::<SourceCell>(version_key)?;
+            if replay.is_none() && index.is_some() || replay.is_some() && index.as_ref().is_some_and(|(row_revision, stored)|
+                !matches!(stored, SourceCell::BlobRetentionOrigin(v) if v.matches(&reservation).is_ok_and(|same| same)
+                    && v.accepted_revision == *row_revision && replay.as_ref().is_some_and(|r| r.applied_revision == *row_revision))) {
                 return Err(PlanError::Denied);
             }
             let old = replay.as_ref();
-            let Ok(plan) = publication::plan_accept(cmd, &current, old, revision) else {
+            let Ok(mut plan) = publication::plan_accept(cmd, &current, old, revision) else {
                 return Err(PlanError::Denied);
             };
+            if old.is_none() {
+                track_blob_candidate(selected, &head, true, &mut plan.source_changes)?;
+            }
             Mutation {
                 changes: source_rows(g, revision, plan.source_changes)?,
                 receipt: plan.receipt,
@@ -216,6 +220,7 @@ impl Transition<'_> {
             // Only the actual elected-input stage lifecycle can create ObservedStage.
             // SourcePrepare contains no provider or worker receipt body to manufacture it.
             let current = CurrentSourcePrepare {
+                empty_declaration: if head.version == 0 { selected.original_lance_genesis(&head)? } else { None },
                 route: route,
                 execution_route: &execution_route,
                 effective_at: clock,
@@ -238,11 +243,14 @@ impl Transition<'_> {
                 return Err(PlanError::Denied);
             }
             let old = replay.as_ref();
-            let Ok((changes, receipt)) =
+            let Ok((mut changes, receipt)) =
                 publication::plan_prepare(cmd, &current, old, revision, activation)
             else {
                 return Err(PlanError::Denied);
             };
+            if old.is_none() && changes.iter().any(|c| matches!(c, SourceCell::Allocated(_))) {
+                track_blob_candidate(selected, &head, false, &mut changes)?;
+            }
             Mutation {
                 changes: source_rows(g, revision, changes)?,
                 receipt,
@@ -382,6 +390,7 @@ impl Transition<'_> {
                 return Err(PlanError::Denied);
             };
             let original = CurrentSourcePrepare {
+                empty_declaration: if head.version == 0 { selected.original_lance_genesis(&head)? } else { None },
                 route: route,
                 execution_route: &execution_route,
                 effective_at: clock,
@@ -614,4 +623,21 @@ impl Transition<'_> {
             }
         })
     }
+}
+
+/// Every allocated physical candidate counts, even after abort or a lost acknowledgement. Only a
+/// genuine accepted transition closes that original allocation. Replays/skipped history never count.
+fn track_blob_candidate(selected: &mut Selected<'_, '_>, head: &published::SourceHead, accepted: bool,
+    changes: &mut Vec<SourceCell>) -> Result<(),PlanError> {
+    use meta_protocol::source::lance::retention::Coverage;
+    let key=Coverage::key_for(selected.generation,head.source.table_uuid().map_err(err)?).map_err(err)?;
+    match selected.source(key)? {
+        Some(SourceCell::BlobRetentionCoverage(mut c)) => {
+            if accepted { c.accepted(head) } else { c.allocated(head) }.map_err(err)?;
+            changes.push(SourceCell::BlobRetentionCoverage(c));
+        }
+        None if !selected.exhausted => {} // A legacy table is not qualified for a complete history claim.
+        _ => return Err(PlanError::Denied),
+    }
+    Ok(())
 }

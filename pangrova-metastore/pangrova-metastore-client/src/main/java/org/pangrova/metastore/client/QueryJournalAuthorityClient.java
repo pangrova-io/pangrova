@@ -461,6 +461,11 @@ public final class QueryJournalAuthorityClient {
             return Optional.of(progress);
         }
 
+        public long appliedRevision(MetaCallDeadline sameWorkflow) {
+            requireLive(sameWorkflow);
+            return observation.getApplied().getIndex();
+        }
+
         /** Only an ID lookup can prove retirement. Missing evidence does not establish a drain. */
         public Optional<Boolean> executionRetired(MetaCallDeadline sameWorkflow) {
             requireLive(sameWorkflow);

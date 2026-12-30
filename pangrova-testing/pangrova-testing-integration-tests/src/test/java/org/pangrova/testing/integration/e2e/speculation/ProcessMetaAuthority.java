@@ -693,6 +693,40 @@ final class ProcessMetaAuthority implements AutoCloseable {
                      long timestamp, String keyDigest, String requestDigest, boolean explicitKey) {}
     record History(Admission admission, java.util.Optional<Boolean> retired, String state, long completed) {}
 
+    record OriginalWriteProgress(String query,
+            org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase phase, String fingerprint,
+            java.util.Optional<Boolean> retired, String terminalState, long observedRevision) {}
+
+    synchronized OriginalWriteProgress originalWriteProgress(String coordinator, String id) throws IOException {
+        commands.write(68);
+        commands.writeUTF(coordinator);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT);
+        commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(id);
+        commands.writeBoolean(false);
+        commands.flush();
+        response();
+        if (!replies.readBoolean()) throw new IOException("Original write progress unavailable: " + replies.readUTF());
+        String query = replies.readUTF();
+        var phase = org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.forNumber(replies.readInt());
+        String fingerprint = replies.readUTF();
+        var retired = switch (replies.readByte()) {
+            case -1 -> java.util.Optional.<Boolean>empty();
+            case 0 -> java.util.Optional.of(false);
+            case 1 -> java.util.Optional.of(true);
+            default -> throw new IOException("Invalid original retirement");
+        };
+        String terminal = replies.readUTF();
+        long revision = replies.readLong();
+        if (!query.equals(id) || phase == null || revision <= 0 || retired.isEmpty()
+                || phase == org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.PHASE_UNSPECIFIED
+                || (phase == org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.NO_MANAGED_INTENT
+                        ? !fingerprint.isEmpty() : !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(fingerprint))) {
+            throw new IOException("Changed original write progress");
+        }
+        return new OriginalWriteProgress(query, phase, fingerprint, retired, terminal, revision);
+    }
+
     synchronized History history(String coordinator, String id, boolean audit) throws IOException {
         commands.write(30);
         commands.writeUTF(coordinator);

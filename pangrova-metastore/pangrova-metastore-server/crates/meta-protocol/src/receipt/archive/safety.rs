@@ -613,7 +613,7 @@ fn terminal_source_receipt(r: &crate::source::publication::SourceAuthorityReceip
   |O::PaimonAddColumn(_)
   |O::PaimonCreate(_)
   |O::Privilege(_)
-  |O::TaskProgress{action:3|4|5,..}|O::QualityAudit(_)|O::LineageDelivery(_)
+  |O::TaskProgress{action:3|4|5|9,..}|O::QualityAudit(_)|O::LineageDelivery(_)
     )
 }
 /// Required hot retention/deadline before an eligible terminal receipt may be

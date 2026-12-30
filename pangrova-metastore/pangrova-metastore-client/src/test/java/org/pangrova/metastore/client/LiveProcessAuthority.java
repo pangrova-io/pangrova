@@ -171,6 +171,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     }
                 }
                 case 30, 33 -> history(command == 33);
+                case 68 -> history(false, true);
                 case 31 -> securityEvents();
                 case 32 -> shuffle();
                 case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 67 -> files(command);
@@ -791,6 +792,10 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
     }
 
     private void history(boolean write) throws IOException {
+        history(write, false);
+    }
+
+    private void history(boolean write, boolean progress) throws IOException {
         var deployment = deployments.get(requests.readUTF());
         if (deployment == null) throw new IOException("Missing enrolled query reader");
         var subject = new SourceIssuerIntentCodec.Owner(requests.readUTF(), requests.readUTF());
@@ -825,6 +830,24 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
             var owner = record.owner();
             if (!owner.queryId().equals(id) || !record.subject().equals(subject) || !record.equals(frame.record())) {
                 throw new IOException("Unexpected query journal identity");
+            }
+            if (progress) {
+                if (audit) throw new IOException("Write progress requires an original query ID");
+                var original = accepted.originalWriteProgress(workflow)
+                        .orElseThrow(() -> new IOException("Original managed-write custody is unavailable"));
+                var retired = accepted.executionRetired(workflow);
+                frame.requireLive(workflow);
+                replies.writeBoolean(true);
+                replies.writeUTF(id);
+                replies.writeInt(original.getPhaseValue());
+                replies.writeUTF(java.util.HexFormat.of().formatHex(original.getOriginalCommitFingerprint().toByteArray()));
+                replies.writeByte(retired.map(value -> value ? 1 : 0).orElse(-1));
+                replies.writeUTF(record.terminal().map(event -> java.util.Arrays.stream(
+                        QueryJournalIntentCodec.TerminalState.values())
+                        .filter(candidate -> candidate.tag() == event.state()).findFirst().orElseThrow().name())
+                        .orElse("QUEUED"));
+                replies.writeLong(accepted.appliedRevision(workflow));
+                return;
             }
             if (write) {
                 var committed = frame.committedWriteOriginals(workflow);

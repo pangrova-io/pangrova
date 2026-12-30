@@ -42,7 +42,7 @@ public final class SourceTaskIntentCodec {
         public Owner {
             Objects.requireNonNull(source);
             Objects.requireNonNull(coordinator);
-            if (baseHeadRevision <= 0 || baseVersion <= 0) {
+            if (baseHeadRevision <= 0 || baseVersion < 0 || baseVersion == 0 && baseHeadRevision != 1) {
                 throw invalid();
             }
             digestBytes(admissionSha256);
@@ -215,7 +215,7 @@ public final class SourceTaskIntentCodec {
         // The sole current task authority encodes explicit original Lance
         // ownership. Native SDK ownership is a separate typed variant, not
         // an alias of this SourceIdentity or an untagged compatibility path.
-        out.writeByte(1);
+        out.writeByte(owner.baseVersion() == 0 ? 3 : 1);
         SourcePublicationIntentCodec.writeSourceSubject(out, owner.source(), owner.coordinator(), owner.principal());
         out.writeLong(owner.coordinator().anchor().fencingToken());
         out.writeLong(owner.coordinator().enrollmentRevision());

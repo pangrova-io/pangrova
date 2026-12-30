@@ -2945,6 +2945,18 @@ file {
     field { name: "partition" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "partition" }
   }
   message_type {
+    name: "FinishOriginalSourceTaskRequest"
+    field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
+    field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
+    field { name: "execution_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "task_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "taskId" }
+    field { name: "report_sequence" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "reportSequence" }
+    field { name: "task_request" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskRequest" }
+    field { name: "task_report" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskReport" }
+    field { name: "original_winner" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalWinner" }
+    field { name: "winner_frame" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.OriginalTaskFrameReference" json_name: "winnerFrame" }
+  }
+  message_type {
     name: "RegisterOriginalSourceTaskRequest"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "absolute_deadline" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "absoluteDeadline" }
@@ -3955,6 +3967,7 @@ file {
     field { name: "visible_tables" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergVisibleTables" oneof_index: 0 json_name: "visibleTables" }
     field { name: "paimon_schema" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonSchemaQuery" oneof_index: 0 json_name: "paimonSchema" }
     field { name: "ordinary_iceberg_append" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryIcebergAppend" }
+    field { name: "ordinary_iceberg_preparation" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryIcebergPreparation" }
     oneof_decl { name: "query" }
   }
   message_type {
@@ -4097,7 +4110,9 @@ file {
     field { name: "visible_tables" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedIcebergTableNames" json_name: "visibleTables" }
     field { name: "paimon_schema" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ManagedPaimonSchemaObservation" json_name: "paimonSchema" }
     field { name: "ordinary_iceberg_append" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryIcebergAppend" proto3_optional: true }
+    field { name: "ordinary_iceberg_preparation" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 1 json_name: "ordinaryIcebergPreparation" proto3_optional: true }
     oneof_decl { name: "_ordinary_iceberg_append" }
+    oneof_decl { name: "_ordinary_iceberg_preparation" }
   }
   message_type {
     name: "ReadManagedIcebergCatalogResponse"
@@ -5105,6 +5120,7 @@ file {
     field { name: "append_target" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.GenerationAppendTarget" oneof_index: 0 json_name: "appendTarget" }
     field { name: "generated_reader" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "generatedReader" }
     field { name: "dataset_reader" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "datasetReader" }
+    field { name: "native_index_reader" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "nativeIndexReader" }
     oneof_decl { name: "selector" }
   }
   message_type {
@@ -5136,6 +5152,7 @@ file {
     field { name: "generated_source_hold" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 2 json_name: "generatedSourceHold" proto3_optional: true }
     field { name: "generated_publication" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 3 json_name: "generatedPublication" proto3_optional: true }
     field { name: "dataset_publication" number: 16 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 4 json_name: "datasetPublication" proto3_optional: true }
+    field { name: "native_index_reader" number: 17 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "nativeIndexReader" }
     oneof_decl { name: "_original" }
     oneof_decl { name: "_next_page" }
     oneof_decl { name: "_generated_source_hold" }
@@ -5967,6 +5984,7 @@ file {
     method { name: "ReadMaterializationPublications" input_type: ".pangrova.protocol.meta.v1.ReadMaterializationPublicationsRequest" output_type: ".pangrova.protocol.meta.v1.ReadMaterializationPublicationsResponse" }
     method { name: "ReadSemanticView" input_type: ".pangrova.protocol.meta.v1.ReadSemanticViewRequest" output_type: ".pangrova.protocol.meta.v1.ReadSemanticViewResponse" }
     method { name: "RegisterOriginalSourceTask" input_type: ".pangrova.protocol.meta.v1.RegisterOriginalSourceTaskRequest" output_type: ".pangrova.protocol.meta.v1.SourceAuthorityMutationResponse" }
+    method { name: "FinishOriginalSourceTask" input_type: ".pangrova.protocol.meta.v1.FinishOriginalSourceTaskRequest" output_type: ".pangrova.protocol.meta.v1.SourceAuthorityMutationResponse" }
     method { name: "ReadEmbeddingModels" input_type: ".pangrova.protocol.meta.v1.ReadEmbeddingModelsRequest" output_type: ".pangrova.protocol.meta.v1.ReadEmbeddingModelsResponse" }
     method { name: "ReadRealtimeEventPublication" input_type: ".pangrova.protocol.meta.v1.ReadRealtimeEventPublicationRequest" output_type: ".pangrova.protocol.meta.v1.ReadRealtimeEventPublicationResponse" }
     method { name: "ReadRealtimeEventSlot" input_type: ".pangrova.protocol.meta.v1.ReadRealtimeEventSlotRequest" output_type: ".pangrova.protocol.meta.v1.ReadRealtimeEventSlotResponse" }

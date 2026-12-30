@@ -2420,7 +2420,7 @@ impl SourceIntent {
                 }
             }
             Self::Task(i) => {
-                if matches!(i.action, Task::Finish { .. }) {
+                if matches!(i.action, Task::Finish { .. } | Task::FinishOriginal { .. }) {
                     (Role::Worker, i.accepted_actor_certificate_sha256, None)
                 } else {
                     (
@@ -3171,7 +3171,7 @@ impl SourceAuthorityReceipt {
                 action,
                 state_sha256,
             } => {
-                if !(1..=8).contains(&action) {
+                if !(1..=9).contains(&action) {
                     return Err(CodecError::Bounds);
                 }
                 nonzero(&state_sha256)?;

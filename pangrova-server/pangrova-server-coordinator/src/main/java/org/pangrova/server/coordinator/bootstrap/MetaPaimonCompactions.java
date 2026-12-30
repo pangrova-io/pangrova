@@ -13,6 +13,7 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metastore.client.CompactionObjectLedger;
 import org.pangrova.metastore.client.CompactionPageClient;
 import org.pangrova.metastore.client.PaimonCatalogClient.SchemaPurpose;
+import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority.Admission;
@@ -37,6 +38,20 @@ record MetaPaimonCompactions(MetaPaimonTables tables, PluginConnectorHandleFacto
 
     private Selected select(SourceCatalogDeployment catalog, SourceTableKey key, String principal,
             ConnectorMaintenanceRun run, Optional<MetaCompactionObjectSession.Recovery> recovery) {
+        return select(catalog, key, principal, run, recovery, false);
+    }
+
+    MetaPaimonCompactionAuthority sealedSource(CompactionPlanningRequest request,
+            Optional<MetaCompactionObjectSession.Recovery> recovery) {
+        var selection = select(request.deployment(), request.key(), request.principal(), request.run(), recovery, true);
+        if (!request.matchesDeployment(selection.authority().admission().declaration())) {
+            throw new SecurityException("Paimon sealed catalog differs from the exact signed declaration");
+        }
+        return selection.authority();
+    }
+
+    private Selected select(SourceCatalogDeployment catalog, SourceTableKey key, String principal,
+            ConnectorMaintenanceRun run, Optional<MetaCompactionObjectSession.Recovery> recovery, boolean sealedOnly) {
         var access = tables.authority().compactionAccess(key.tenant(), principal, catalog.catalog(),
                 key.table().schema(), key.table().table());
         var projection = tables.projection();
@@ -49,13 +64,26 @@ record MetaPaimonCompactions(MetaPaimonTables tables, PluginConnectorHandleFacto
                 projection.requirePaimonNamespace(descriptor));
         var row = selected.read(SchemaPurpose.DESCRIBE, access.deadline());
         if (!run.tableId().equals(row.uuid())) throw new SecurityException("Paimon maintenance table changed");
-        var resolved = tables.resolved(selected);
-        PaimonSchema schema;
-        try (var service = plugins.acquireService(descriptor.provider(), PaimonCatalogFormat.class).orElseThrow()) {
-            schema = service.call(format -> PaimonSchema.restore(format, resolved, row));
-        }
         var head = row.published().orElseThrow();
         var original = access.runtime().paimonCatalog().retained(row, access.deadline(), access.workflow());
+        var resolved = sealedOnly ? Map.<String, String>of() : tables.resolved(selected);
+        PaimonSchema schema;
+        if (sealedOnly) {
+            var members = original.members();
+            if (members.isEmpty() || !PaimonSchema.root(descriptor.properties(), row.uuid()).equals(row.root())) {
+                throw new SecurityException("Paimon sealed source lost its original physical namespace");
+            }
+            String namespace = members.get(0).namespaceId();
+            if (members.stream().anyMatch(member -> !namespace.equals(member.namespaceId()))) {
+                throw new SecurityException("Paimon sealed membership changed physical namespace");
+            }
+            schema = PaimonSchema.restoreOriginal(new org.pangrova.protocol.catalog.CatalogObjectMembership.Scope(
+                    namespace, row.root()), row);
+        } else {
+            try (var service = plugins.acquireService(descriptor.provider(), PaimonCatalogFormat.class).orElseThrow()) {
+                schema = service.call(format -> PaimonSchema.restore(format, resolved, row));
+            }
+        }
         var parent = new MetaPaimonParent(original.bind(head.bind(schema.root())), original.members());
         var admission = new Admission(key, principal, run, parent.accepted(), schema.seed(),
                 descriptor.sourceDeclaration());

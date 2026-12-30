@@ -22,12 +22,25 @@ final class SqlCompilerFactory {
     /** A dedicated Meta host resolves only selections admitted by its managed catalog. */
     SqlCompiler buildSqlCompiler(CatalogMetadataAuthority authority, MetaCatalogDeploymentProjection projection,
             MetaPlanningCatalog.Read read) {
+        return buildSqlCompiler(authority, projection, read, (session, revision) -> java.util.Optional.empty());
+    }
+
+    SqlCompiler buildSqlCompiler(CatalogMetadataAuthority authority, MetaCatalogDeploymentProjection projection,
+            MetaPlanningCatalog.Read read, java.util.function.BiFunction<ConnectorSession, java.util.OptionalLong,
+                    java.util.Optional<org.pangrova.coordinator.materialization.MaterializationReadPins>> ownerPins) {
         if (metadataBootstrap != null) {
             metadataBootstrap.catalogRegistry().requireDeploymentOwner(projection);
         }
-        return baseCompiler().withSessionPlanner((session, ignored) -> {
-            var catalog = new MetaPlanningCatalog(session, authority, projection, read);
-            return new PangrovaPlanner(MetadataSchemaBuilder.buildPlanningRoot(session, catalog), path(session));
+        return baseCompiler().withSessionPlanner((session, revision) -> {
+            var pins = ownerPins.apply(session, revision);
+            var catalog = new MetaPlanningCatalog(session, authority, projection, read, pins);
+            var root = MetadataSchemaBuilder.buildPlanningRoot(session, catalog);
+            if (pins.isEmpty()) return new PangrovaPlanner(root, path(session));
+            var resolver = new org.pangrova.coordinator.dynamictable.DurableDynamicTableResolver(
+                    pins.orElseThrow(), session.getCatalog().orElse(null), session.getSchema().orElse(null));
+            var context = new org.pangrova.planner.analysis.PlannerContext(null, null,
+                    new org.pangrova.planner.mv.DynamicTableRewriter(resolver), null);
+            return new PangrovaPlanner(root, path(session), context);
         });
     }
 
