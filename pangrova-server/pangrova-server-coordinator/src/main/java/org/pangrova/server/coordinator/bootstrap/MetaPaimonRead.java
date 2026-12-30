@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataR
 import org.pangrova.connector.api.metadata.SelectedTableRead;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.metadata.api.exception.CatalogBackendException;
 import org.pangrova.metastore.client.PaimonCatalogClient.Schema;
 import org.pangrova.metastore.client.PaimonCatalogClient.SchemaPurpose;
@@ -100,27 +101,35 @@ record MetaPaimonRead(MetaCatalogDeploymentProjection projection, SecretResolver
         var target = target(access, expected.name());
         var row = current(target, expected);
         var properties = new MetaPaimonTables(catalogs, projection, secrets, plugins).resolved(target);
-        return PaimonSchema.installed(plugins, format -> {
+        // The Meta RPC and its callbacks belong to the host, never the SDK plugin class loader.
+        var original = access.runtime().paimonCatalog().retained(row, access.deadline(), access.workflow());
+        var host = ConnectorServiceLease.captureHostContext();
+        var requireOriginal = host.callback(() -> current(target, expected));
+        var checkpoint = host.callback(target::requireCurrent);
+        var result = PaimonSchema.installed(plugins, format -> {
             var schema = PaimonSchema.restore(format, properties, row);
-            var parent = parent(target, schema, row);
+            var parent = new MetaPaimonParent(original.bind(row.published().orElseThrow().bind(schema.root())),
+                    original.members());
             if (!expected.metadata().equals(schemaReceipt(parent, schema, row))) throw denied();
             var descriptor = target.descriptor();
             var declaration = new SourceCatalogDeclaration(schema.root().deployment(), descriptor.provider(),
                     descriptor.properties(), descriptor.allowedTenants(), descriptor.storageContract());
-            return inspect(format, parent, selected, declaration, properties, target);
+            return inspect(format, parent, selected, declaration, properties, requireOriginal, checkpoint);
         });
+        requireOriginal.run();
+        return result;
     }
 
     private static PaimonRetainedFileRead inspect(org.pangrova.protocol.catalog.PaimonCatalogFormat format,
             MetaPaimonParent parent, Selection selected, SourceCatalogDeclaration declaration,
-            Map<String, String> properties, MetaPaimonTables.Selection target) {
+            Map<String, String> properties, Runnable requireOriginal, Runnable checkpoint) {
         var files = new ArrayList<PaimonRetainedFileRead>(1);
         try {
-            var actual = format.inspect(parent.accepted(), parent.members().iterator(), properties, declaration,
-                    publication -> {
+            var actual = format.inspectPaged(parent.accepted(), parent.members().iterator(), parent::member,
+                    properties, declaration, publication -> {
                         if (!parent.publication().equals(publication)) throw denied();
-                        current(target, selected.evidence());
-                    }, target::requireCurrent, candidates -> {
+                        requireOriginal.run();
+                    }, checkpoint, candidates -> {
                         for (var candidate : candidates) {
                             // A single-output window must never silently skip a second split.
                             if (!files.isEmpty() || candidate.ordinals().size() != 1
@@ -134,7 +143,6 @@ record MetaPaimonRead(MetaCatalogDeploymentProjection projection, SecretResolver
                     || !actual.schemaIdentity().equals(expected.schemaIdentity())
                     || !actual.snapshotId().equals(expected.snapshotId())
                     || !actual.declaration().equals(expected.declaration())) throw denied();
-            current(target, selected.evidence());
             return files.get(0);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
