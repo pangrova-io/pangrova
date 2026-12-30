@@ -27,7 +27,9 @@ import org.pangrova.metastore.client.IcebergInputReader;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Declaration;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Name;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Observation;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Result;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Scope;
+import org.pangrova.metastore.client.MaterializationAuthorityClient.Unavailable;
 import org.pangrova.metastore.client.MaterializationAuthorityClient.Source;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Change;
 import org.pangrova.metastore.client.MaterializationDefinitionClient.Draft;
@@ -149,13 +151,22 @@ final class MetaMaterializationSession {
         }
     }
 
+    private Observation requireObservation(Result result) {
+        if (result instanceof Unavailable rejection) throw MetaMaterializationRejection.classify(rejection.reason());
+        var observed = (Observation) result;
+        if (observed.revision() != scope.minimumPublicationRevision()) {
+            throw new PangrovaException(PangrovaErrorCode.MATERIALIZATION_FENCE_REJECTED,
+                    "Materialization observation does not match the SQL session publication revision");
+        }
+        return observed;
+    }
+
     private Observation directory() {
         requireCurrent();
         var result = access.runtime().metadataScope().readList(
                 MetadataListRequest.materializationPublications(MaterializationDeclaration.READ_SCHEMA, scope),
                 deadline, access.workflow());
-        if (!(result instanceof Observation observed)
-                || observed.revision() != scope.minimumPublicationRevision()) throw denied();
+        var observed = requireObservation(result);
         requireCurrent();
         return observed;
     }
@@ -166,8 +177,7 @@ final class MetaMaterializationSession {
         var request = MetadataListRequest.materializationRefreshHistory(
                 MaterializationDeclaration.READ_SCHEMA, scope, selected, 1000);
         var result = access.runtime().metadataScope().readList(request, deadline, access.workflow());
-        if (!(result instanceof Observation observed)
-                || observed.revision() != scope.minimumPublicationRevision()) throw denied();
+        var observed = requireObservation(result);
         var entries = new ArrayList<RefreshHistoryEntry>();
         var ids = new HashMap<UUID, MaterializationId>();
         var catalogs = new HashMap<String, CatalogSnapshot>();
@@ -191,8 +201,7 @@ final class MetaMaterializationSession {
         var request = MetadataListRequest.materializationGcHistory(
                 MaterializationDeclaration.READ_SCHEMA, scope, selected, 1000);
         var result = access.runtime().metadataScope().readList(request, deadline, access.workflow());
-        if (!(result instanceof Observation observed)
-                || observed.revision() != scope.minimumPublicationRevision()) throw denied();
+        var observed = requireObservation(result);
         var entries = new ArrayList<GcHistoryEntry>();
         var ids = new HashMap<UUID, MaterializationId>();
         var catalogs = new HashMap<String, CatalogSnapshot>();
@@ -269,7 +278,7 @@ final class MetaMaterializationSession {
 
     private Input source(Query query) {
         if (query.from().size() != 1 || query.selectItems().isEmpty() || query.distinct() || !query.joins().isEmpty()
-                || query.where().isPresent() || !query.groupBy().isEmpty() || query.having().isPresent()
+                || !query.groupBy().isEmpty() || query.having().isPresent()
                 || query.qualify().isPresent() || !query.windowDefinitions().isEmpty() || !query.orderBy().isEmpty()
                 || query.rerankBy().isPresent() || query.limit().isPresent() || query.offset().isPresent()) {
             throw unavailable();
@@ -285,7 +294,11 @@ final class MetaMaterializationSession {
                 catalog.name(), catalog.incarnationId(), catalog.revision(), table.schema(), table.table());
         var response = access.runtime().managedIcebergCatalogAuthority().inputs().read(target,
                 Optional.empty(), Optional.empty(), Optional.empty(), deadline, access.workflow());
-        if (!(response instanceof IcebergInputReader.Input input) || input.rowFilter().isPresent()) throw denied();
+        if (response instanceof IcebergInputReader.Unavailable rejection) {
+            throw MetaMaterializationRejection.classify(rejection.reason());
+        }
+        var input = (IcebergInputReader.Input) response;
+        if (input.rowFilter().isPresent()) throw denied();
         access.workflow().limit(input.expiresAt());
         var declaration = new MetaIcebergPlanningRead(config.projection(), config.secrets())
                 .declaration(table, catalog, access, input);

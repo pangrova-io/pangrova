@@ -112,19 +112,15 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
         var dependent = assertPublished(processes, VIEW, "FULL", null, 2L, 2L, 7L);
 
         processes.restartQueryCoordinator();
-        try (var connection = processes.metadataDataSource().getConnection();
-                var dependency = connection.prepareStatement("""
-                        SELECT dependency_kind FROM materialization.dependencies
-                        WHERE tenant_id = ? AND downstream_object = ? AND upstream_object = ?
-                        """)) {
-            dependency.setString(1, ProcessSecurityAuthority.TENANT);
-            dependency.setString(2, VIEW);
-            dependency.setString(3, DYNAMIC);
-            try (var result = dependency.executeQuery()) {
-                assertThat(result.next()).isTrue();
-                assertThat(result.getString(1)).isEqualTo("DIRECT");
-                assertThat(result.next()).isFalse();
-            }
+        try (var connection = processes.openJdbc();
+                var statement = connection.createStatement();
+                var result = statement.executeQuery("SHOW MATERIALIZATION DEPENDENCIES FOR " + VIEW)) {
+            assertThat(result.next()).isTrue();
+            assertThat(result.getString("downstream")).isEqualTo(VIEW);
+            assertThat(result.getLong("downstream_definition_revision")).isPositive();
+            assertThat(result.getString("upstream")).isEqualTo(DYNAMIC);
+            assertThat(result.getString("kind")).isEqualTo("DIRECT");
+            assertThat(result.next()).isFalse();
         }
         processes.command("INSERT INTO " + SOURCE + " VALUES (7), (11)", GRPC_TLS);
         processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", GRPC_TLS);

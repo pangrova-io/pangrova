@@ -34,7 +34,7 @@ final class MetaRefreshAdmission {
         // query must never issue another mutation, including after an exception.
         var result = submit.get();
         if (result instanceof Rejected rejected) {
-            throw new SecurityException("Materialization freeze rejected by MetaServer: " + rejected.reason());
+            throw MetaMaterializationRejection.classify(rejected.reason());
         }
         if (!(result instanceof Frozen frozen) || frozen.revision() <= 0) {
             throw new IllegalStateException("Materialization freeze outcome is unconfirmed");

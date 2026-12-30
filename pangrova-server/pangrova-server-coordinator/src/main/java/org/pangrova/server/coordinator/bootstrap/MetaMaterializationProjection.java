@@ -3,10 +3,13 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
 import org.pangrova.metastore.client.IcebergInputReader;
 import org.pangrova.parser.api.ast.AllColumns;
+import org.pangrova.parser.api.ast.Expression;
 import org.pangrova.parser.api.ast.ExpressionItem;
 import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.Query;
 import org.pangrova.parser.api.ast.TableRef;
+import org.pangrova.parser.api.ast.expression.BinaryExpression;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.security.api.exception.AccessDeniedException;
 
@@ -14,6 +17,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 
 import static org.pangrova.server.coordinator.bootstrap.MetaMaterializations.unavailable;
 
@@ -59,11 +63,45 @@ final class MetaMaterializationProjection {
             }
         }
         if (names.isEmpty()) throw denied();
-        for (var name : names) {
-            var field = fields.get(name);
-            if (field == null || !field.readable() || field.requiresMask()) throw denied();
-        }
+        for (var name : names) requireReadable(name, fields);
+        // A predicate can reveal the value of a column even if it is never returned.
+        query.where().ifPresent(predicate -> requirePredicate(predicate, fields, 0));
         return List.copyOf(names);
+    }
+
+    /** Only bounded comparisons to scalar literals; the original AST executes on the frozen input. */
+    private static void requirePredicate(Expression expression, Map<String, IcebergInputReader.Column> fields,
+            int depth) {
+        if (depth >= 8 || !(expression instanceof BinaryExpression binary)) throw unavailable();
+        switch (binary.operator()) {
+            case AND, OR -> {
+                requirePredicate(binary.left(), fields, depth + 1);
+                requirePredicate(binary.right(), fields, depth + 1);
+            }
+            case EQUAL, NOT_EQUAL, LESS_THAN, GREATER_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN_OR_EQUAL -> {
+                if (binary.left() instanceof Identifier id && binary.right() instanceof Literal literal) {
+                    requireComparison(id, literal, fields);
+                } else if (binary.right() instanceof Identifier id && binary.left() instanceof Literal literal) {
+                    requireComparison(id, literal, fields);
+                } else {
+                    throw unavailable();
+                }
+            }
+            default -> throw unavailable();
+        }
+    }
+
+    private static void requireComparison(Identifier id, Literal literal, Map<String, IcebergInputReader.Column> fields) {
+        if (id.parts().size() != 1) throw unavailable();
+        switch (literal.literalType()) {
+            case INTEGER, DECIMAL, STRING, BOOLEAN -> requireReadable(id.parts().get(0), fields);
+            default -> throw unavailable();
+        }
+    }
+
+    private static void requireReadable(String name, Map<String, IcebergInputReader.Column> fields) {
+        var field = fields.get(name);
+        if (field == null || !field.readable() || field.requiresMask()) throw denied();
     }
 
     private static AccessDeniedException denied() {

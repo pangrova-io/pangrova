@@ -64,6 +64,30 @@ class MetaMaterializationProjectionTest {
         }
     }
 
+    @Test
+    void filtersUseTheOriginalFieldsWithoutAddingThemToPrivateOutput() {
+        var parser = new AntlrSqlParser();
+        var query = (Query) parser.parse("SELECT id FROM orders WHERE price > 10 AND (3 < id OR price = 5)");
+        var bound = MetaMaterializationProjection.bind(query, "lake", "sales");
+        assertEquals(query.where(), bound.where());
+        assertEquals(List.of("id"), MetaMaterializationProjection.select(bound, SCHEMA, List.of(ID, PRICE)));
+        for (var field : List.of(new IcebergInputReader.Column(2, "price", false, Optional.empty(), Map.of()),
+                new IcebergInputReader.Column(2, "price", true, Optional.of("mask"), Map.of()))) {
+            assertThrows(AccessDeniedException.class,
+                    () -> MetaMaterializationProjection.select(bound, SCHEMA, List.of(ID, field)));
+        }
+    }
+
+    @Test
+    void doesNotWidenAnUnprovedFilterToAnUnfilteredScan() {
+        var parser = new AntlrSqlParser();
+        for (var predicate : List.of("id + price > 1", "abs(price) > 1", "price = id", "price IS NULL")) {
+            var query = (Query) parser.parse("SELECT id FROM orders WHERE " + predicate);
+            assertThrows(PangrovaException.class,
+                    () -> MetaMaterializationProjection.select(query, SCHEMA, List.of(ID, PRICE)));
+        }
+    }
+
     private static List<String> select(String projection, List<IcebergInputReader.Column> fields) {
         var query = (Query) new AntlrSqlParser().parse("SELECT " + projection + " FROM lake.sales.orders");
         return MetaMaterializationProjection.select(query, SCHEMA, fields);

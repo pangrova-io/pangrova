@@ -1,6 +1,8 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.ManagedObservation;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Observation;
 import org.pangrova.metastore.client.ManagedIcebergCatalogAuthorityClient.Table;
@@ -122,12 +124,9 @@ class MetaRefreshSeedTest {
     @Test
     void unknownRejectedAndLateOutcomesNeverExposeOrReissueThePrivateWrite() {
         var intent = refresh(1, List.of(7L));
-        for (var failure : List.of(new Unconfirmed(), new Frozen(0),
-                new Rejected(SourceAuthorityUnavailable.Reason.UNAVAILABLE))) {
+        for (var failure : List.of(new Unconfirmed(), new Frozen(0))) {
             var admission = new MetaRefreshAdmission();
-            Class<? extends RuntimeException> expected = failure instanceof Rejected
-                    ? SecurityException.class : IllegalStateException.class;
-            assertThrows(expected, () -> admission.freeze(intent, () -> failure));
+            assertThrows(IllegalStateException.class, () -> admission.freeze(intent, () -> failure));
             assertThrows(IllegalStateException.class, admission::get);
             assertThrows(IllegalStateException.class, () -> admission.freeze(intent, () -> new Frozen(10)));
         }
@@ -137,6 +136,25 @@ class MetaRefreshSeedTest {
         }));
         assertThrows(IllegalStateException.class, expired::get);
         assertThrows(IllegalStateException.class, () -> expired.freeze(intent, () -> new Frozen(10)));
+    }
+
+    @Test
+    void refreshRejectionsPreserveAuthorityMeaningAndNeverAdmitWrites() {
+        var intent = refresh(1, List.of(7L));
+        var reasons = java.util.Map.of(
+                SourceAuthorityUnavailable.Reason.PERMISSION_DENIED, PangrovaErrorCode.ACCESS_DENIED,
+                SourceAuthorityUnavailable.Reason.NO_QUORUM, PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE,
+                SourceAuthorityUnavailable.Reason.DEADLINE, PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE,
+                SourceAuthorityUnavailable.Reason.CONFLICT, PangrovaErrorCode.MATERIALIZATION_REQUEST_REJECTED,
+                SourceAuthorityUnavailable.Reason.STALE_PUBLICATION_EPOCH, PangrovaErrorCode.MATERIALIZATION_FENCE_REJECTED);
+        reasons.forEach((reason, code) -> {
+            var admission = new MetaRefreshAdmission();
+            var error = assertThrows(PangrovaException.class,
+                    () -> admission.freeze(intent, () -> new Rejected(reason)));
+            assertEquals(code, error.getErrorCode());
+            assertThrows(IllegalStateException.class, admission::get);
+            assertThrows(IllegalStateException.class, () -> admission.freeze(intent, () -> new Frozen(10)));
+        });
     }
 
     private static Target target(String tenant, String principal, long revision, String table) {
