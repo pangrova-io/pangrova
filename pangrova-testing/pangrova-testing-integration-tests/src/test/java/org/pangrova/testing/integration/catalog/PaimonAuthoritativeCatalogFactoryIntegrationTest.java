@@ -1,5 +1,7 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.planner.analysis.AuthorizedRelation;
+import java.util.function.Function;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.task.TaskJournalEventContext;
 import org.pangrova.coordinator.task.TaskPhysicalWriteInventory;
@@ -588,8 +590,15 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
                 publication.root().schema(), publication.root().table());
         // Compile the actual pure selected metadata before the new Dataset owner exists.
         var factory = discover(db);
-        var protectedRelation = PaimonExactProtectedCompilationTests.verify(db, source, metadata, publication.root().deployment(),
-                factory.datasetSourceAuthority());
+        PaimonExactProtectedCompilationTests.verify(db, source, metadata, publication.root().deployment(),
+                factory.datasetSourceAuthority(), (protectedRelation, compile) -> inspectWithLiveCompiler(db, catalog,
+                        publication, metadata, source, protectedRelation, compile));
+    }
+
+    private static void inspectWithLiveCompiler(DataSource db, PaimonCatalogFixture.Catalog catalog,
+            PaimonRetainedPublication publication, ConnectorReadSelection metadata, QualifiedTableName source,
+            AuthorizedRelation protectedRelation, Function<ConnectorReadSelection, AuthorizedRelation> compile)
+            throws Exception {
         var retained = new JdbcPaimonRetainedPublications(db);
         try (var held = PaimonDatasetReferenceTests.enroll(db, retained, publication)) {
             var restored = held.restore();
@@ -603,7 +612,8 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
                     protectedRelation.sourceSchemas().get(source.toString()));
             assertThat(selected).hasSize(1).allMatch(file -> file.publication().equals(publication));
             var splits = selected.stream().map(file -> file.candidate().descriptor()).toList();
-            PaimonRetainedSelectionTests.verifySelected(db, declaration, publication, held.status().hold(), splits);
+            PaimonRetainedSelectionTests.verifySelected(compile.apply(declaration), declaration, publication,
+                    held.status().hold(), splits);
             for (var split : splits) {
                 assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(split))
                         .isInstanceOf(IllegalArgumentException.class);

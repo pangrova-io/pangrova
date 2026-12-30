@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import java.util.function.Function;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -78,10 +79,16 @@ final class PaimonExactProtectedCompilationTests {
 
     private PaimonExactProtectedCompilationTests() {}
 
-    static AuthorizedRelation verify(DataSource db, QualifiedTableName source, ConnectorReadSelection paimon,
+    @FunctionalInterface
+    interface PhysicalInspection {
+        void verify(AuthorizedRelation metadata,
+                Function<ConnectorReadSelection, AuthorizedRelation> compile) throws Exception;
+    }
+
+    static void verify(DataSource db, QualifiedTableName source, ConnectorReadSelection paimon,
             org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
-            org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSourceAuthority observer)
-            throws Exception {
+            org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSourceAuthority observer,
+            PhysicalInspection physical) throws Exception {
         Path warehouse = Files.createTempDirectory("selected-iceberg");
         try (var sdk = new HadoopCatalog(new Configuration(), warehouse.toString())) {
             sdk.createNamespace(Namespace.of(ICEBERG.schema()));
@@ -169,7 +176,10 @@ final class PaimonExactProtectedCompilationTests {
                             .orElseThrow();
                     assertThat(current.state()).isEqualTo(org.pangrova.table.api.enums.TableControlState.ACTIVE);
                     assertThat(current.formatTableUuid()).isEqualTo(replacement.formatTableUuid());
-                    return relation;
+                    // Reuse this still-admitted dispatcher and the original selected snapshot for physical evidence.
+                    var original = admitted.withSourceSnapshots(Map.of(key(source), paimon.snapshotId().orElseThrow()));
+                    physical.verify(relation, selected -> dispatcher.compileSelectedAuthorizedRelation(
+                            "SELECT id, region FROM " + source, original, Map.of(source, selected), Map.of(source, deployment)));
                 } finally {
                     state.tryTransition(QueryState.CANCELLED);
                     tracker.sealQueryIssuance(actor.queryId());
