@@ -752,6 +752,20 @@ final class ProcessMetaAuthority implements AutoCloseable {
     }
 
     record BlobAuditedVersion(long version,long rows,long verifiedMedia) {}
+    record BlobDatasetRead(String read,int phase,boolean drained) {}
+    synchronized java.util.Optional<BlobDatasetRead> blobDatasetRead(String coordinator,
+            org.pangrova.common.client.dataset.DatasetVersionId id,String catalog,String schema,String table,String fingerprint,String original)throws IOException {
+        if(!fingerprint.matches("[0-9a-f]{64}"))throw new IOException("Invalid original Blob source");
+        commands.write(84);commands.writeUTF(coordinator);commands.writeUTF(ProcessSecurityAuthority.TENANT);
+        commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(id.catalog());commands.writeUTF(id.schema());commands.writeUTF(id.name());commands.writeLong(id.version());
+        commands.writeUTF(catalog);commands.writeUTF(schema);commands.writeUTF(table);commands.writeUTF(fingerprint);commands.writeUTF(original);commands.flush();
+        if(!replies.readBoolean())return java.util.Optional.empty();
+        String read=replies.readUTF();int phase=replies.readUnsignedByte();boolean drained=replies.readBoolean();
+        if(read.isBlank()||!original.isEmpty()&&!read.equals(original)||phase>3||drained!=(phase==3))throw new IOException("Changed original Dataset read");
+        return java.util.Optional.of(new BlobDatasetRead(read,phase,drained));
+    }
+
     record OriginalReleasedInput(long acquired,long retired,long terminalMillis) {}
     record BlobVersionAudit(long head,long retainedMediaPins,List<BlobAuditedVersion> versions,java.util.Optional<OriginalReleasedInput> release) {}
     synchronized BlobVersionAudit blobVersionAudit(String coordinator, String schema, String table, OriginalLanceHead source)

@@ -183,14 +183,22 @@ fn selection(
         use wire::lance_blob_reader_selection::Exact;
         let h=|v:&[u8]|->Result<[u8;32],Status>{let a:[u8;32]=v.try_into().map_err(|_|invalid("invalid reader digest"))?;
             if a==[0;32]{return Err(invalid("empty reader digest"));}Ok(a)};
-        if append.is_some() || maintenance.is_some() || schema_only || selection_id(request)?==[0;16]
+        let logical=match &a.exact {
+            Some(Exact::OriginalSqlFieldName(name)) if !name.is_empty() && name.len()<=256 && !name.contains(char::is_control)
+                && name!="*" && selection_id(request)?==[0;16] && a.field_id==0 && a.pin_sha256.is_empty() => Some(name.clone()),
+            Some(Exact::OriginalSqlFieldName(_)) => return Err(invalid("invalid original logical Blob field")),
+            _=>None,
+        };
+        if append.is_some() || maintenance.is_some() || schema_only || logical.is_none() && selection_id(request)?==[0;16]
             || request.dataset_original.is_some() || request.protected_selection.is_some() || request.original_version!=0
             || !request.original_fingerprint.is_empty() || !(1..=i64::MAX as u64).contains(&a.retained_version)
             || a.field_id>i32::MAX as u32 || meta_protocol::state::execution_owner_scope(&a.execution_id).is_err(){
             return Err(invalid("invalid exclusive SQL reader selection"));
         }
         let exact=match &a.exact{
-            Some(Exact::RetainedRoot(true))=>None,
+            Some(Exact::RetainedRoot(true))|Some(Exact::OriginalSqlFieldName(_))=>None,
+            Some(Exact::ReleasedPublicRoot(v)) if v.original_authorization_revision>0 && v.original_authorization_revision<=i64::MAX as u64
+                && !request.physical_id.is_empty() && !request.dataset_uri.is_empty() =>None,
             Some(Exact::Ancestor(p)) if p.source_version>0 && p.source_version<a.retained_version=>
                 Some((p.source_version,AppendExact::Ancestor(h(&p.expected_pack_receipt_sha256)?))),
             Some(Exact::Member(m)) if m.created_version>0 && m.created_version<=a.retained_version
@@ -202,7 +210,8 @@ fn selection(
             _=>return Err(invalid("unknown original reader selection")),
         };
         Some(Box::new(Selection{execution:a.execution_id.clone(),acceptance:h(&a.original_acceptance_sha256)?,
-            pin:h(&a.pin_sha256)?,version:a.retained_version,field:a.field_id,exact}))
+            released:match &a.exact { Some(Exact::ReleasedPublicRoot(v))=>Some((v.original_authorization_revision,h(&v.expected_source_fingerprint)?)), _=>None },
+            pin:if logical.is_none(){h(&a.pin_sha256)?}else{[0;32]},logical_field:logical,version:a.retained_version,field:a.field_id,exact}))
     }else{None};
     let audit = request.original_blob_version_audit.as_ref().map(|q| {
         let hash: [u8;32] = q.expected_head_fingerprint.as_slice().try_into()
@@ -276,7 +285,7 @@ pub(super) async fn namespace(
         4 => Purpose::CreateTable,
         _ => return Err(invalid("unknown Lance namespace purpose")),
     };
-    if original.protected_selection.is_some() || original.original_blob_version_audit.is_some() { return Err(invalid("protected SQL is not a namespace authority")); }
+    if original.original_blob_reader.is_some() || original.protected_selection.is_some() || original.original_blob_version_audit.is_some() { return Err(invalid("protected SQL is not a namespace authority")); }
     let (target, absolute, selected) = selection(original, None, change != Purpose::DropTable)?;
     if !selected.by_name() { return Err(invalid("expected a Lance name lookup")); }
     let result = async {
@@ -425,6 +434,27 @@ pub(super) async fn read(
             .root
             .read_lance_declaration(target, query, worker, certificate, d, service.clock.clone())
             .await?;
+        if let Some(wire::lance_blob_reader_selection::Exact::ReleasedPublicRoot(_))=request.original_blob_reader.as_ref().and_then(|r|r.exact.as_ref()) {
+            let [acquired_revision,retired_anchor_revision,terminal_timestamp_ms]=v.value.sql_release.ok_or(ReadFailure::Unavailable)?;
+            let observation=wire::LanceDeclarationObservation{selection:Some(request),applied:Some(wire_log(v.applied)),
+                observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
+                original_sql_blob_release:Some(wire::lance_blob_version_audit::ReleasedInput{acquired_revision,retired_anchor_revision,terminal_timestamp_ms}),
+                ..Default::default()};
+            v.publication.check(service.clock.as_ref())?;return Ok(R::Observation(observation));
+        }
+        if v.value.sql_release.is_some(){return Err(ReadFailure::Unavailable);}
+        if let Some(wire::lance_blob_reader_selection::Exact::OriginalSqlFieldName(_)) =
+                request.original_blob_reader.as_ref().and_then(|r|r.exact.as_ref()) {
+            let root=v.value.head.accepted.as_ref().ok_or(ReadFailure::Unavailable)?;
+            if v.value.positive_blob.is_none() || v.value.head.ordinary.is_some() || root.version!=v.value.head.version
+                || root.version!=request.original_blob_reader.as_ref().unwrap().retained_version {return Err(ReadFailure::Unavailable);}
+            let field=wire::LanceBlobLogicalField{source_table_uuid:v.value.head.source.table_uuid().map_err(|_|ReadFailure::Unavailable)?.to_vec(),
+                native_field_id:root.blob_field_id};
+            let observed=wire::LanceDeclarationObservation{selection:Some(request),applied:Some(wire_log(v.applied)),
+                observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
+                original_sql_blob_field:Some(field),..Default::default()};
+            v.publication.check(service.clock.as_ref())?;return Ok(R::Observation(observed));
+        }
         if request.original_blob_version_audit.is_some() {
             use prost::Message;
             use sha2::{Digest,Sha256};
@@ -509,7 +539,7 @@ pub(super) async fn read(
                 size_bytes: file.size_bytes as u64,
                 sha256: file.content_sha256.to_vec(),
             }).collect(),
-            original_extent_receipt_frame:frame,
+            original_sql_blob_release:None,original_sql_blob_field:None, original_extent_receipt_frame:frame,
             original_blob_version_audit:None, blob_custody_counts:None, protected_policy:v.value.protected_policy,
             blob_head,
             manifest,
@@ -547,6 +577,21 @@ pub(super) async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_blob_reader_only_resolves_physical_root_of_stable_uuid() {
+        use wire::lance_blob_reader_selection::Exact;
+        let mut request=wire::ReadLanceDeclarationRequest { table_uuid:vec![4;16], original_blob_reader:Some(
+            wire::LanceBlobReaderSelection{exact:Some(Exact::RetainedRoot(true)),..Default::default()}), ..Default::default() };
+        assert_eq!(selection_id(&request).unwrap(),[4;16]);
+        for other in [Exact::RetainedRoot(false),Exact::Member(Default::default()), Exact::Ancestor(Default::default())] {
+            request.original_blob_reader.as_mut().unwrap().exact=Some(other);
+            assert!(selection_id(&request).is_err());
+        }
+        request.original_blob_reader.as_mut().unwrap().exact=Some(Exact::RetainedRoot(true));
+        request.physical_id="foreign".into();
+        assert!(selection_id(&request).is_err());
+    }
 
     #[test]
     fn lance_declaration_allows_name_or_complete_identity_only() {

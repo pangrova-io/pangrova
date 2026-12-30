@@ -25,7 +25,7 @@ import org.pangrova.protocol.v2.LanceBlobMemberProof;
 /** Private bounded original receipts under the same current and elected SQL append allocation.
  * The observer pointer never leaves this owner. Only the requested, root-verified member is returned. */
 final class MetaBlobOriginalReceipts implements org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.ElectedExtentReceipts {
-    @FunctionalInterface private interface Select {
+    @FunctionalInterface interface Select {
         LanceDeclarationClient.AppendRead original(long version,java.util.Optional<LanceBlobExtentPriorNeed> ancestor,
                 java.util.Optional<LanceBlobAppendMember> member);
     }
@@ -69,6 +69,11 @@ final class MetaBlobOriginalReceipts implements org.pangrova.coordinator.metadat
         };
     }
 
+    MetaBlobOriginalReceipts(MetaSourceObjects frames,LanceDeclarationClient.Observed base,
+            SourceExactClosureAuthority.ExtentReadSnapshot held,Function<LanceDeclarationClient.Observed,SourceExactClosureAuthority.ExtentReadSnapshot> reopen,
+            Select select,Runnable live,MetaCallDeadline workflow) {
+        this.frames=frames;this.base=base;this.held=held;this.reopen=reopen;this.select=select;this.live=live;this.workflow=workflow;
+    }
     @Override public LanceBlobExtentPackReference ancestor(CatalogExecutionBinding catalog,LanceBlobExtentPriorNeed need) {
         if (!need.getUnknownFields().asMap().isEmpty() || need.getVersion()<=0 || need.getVersion()>=base.version()
                 || need.getReceiptSha256().size()!=32) throw invalid();

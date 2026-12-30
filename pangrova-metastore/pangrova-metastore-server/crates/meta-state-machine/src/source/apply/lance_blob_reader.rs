@@ -275,6 +275,60 @@ pub(in crate::source) fn read(
     provider: &rustls::crypto::CryptoProvider,
     transport: &meta_protocol::source::transport::SourceTransportActor,
 ) -> io::Result<Option<lance::Observation>> {
+    if let Some((old_acl,fp))=who.released {
+        if q.by_name() || old_acl==0 || old_acl>q.authorization_revision || who.logical_field.is_some() || who.exact.is_some() || q.custody_counts
+            || q.blob_audit.is_some() || q.original.is_some() || q.dataset.is_some() || q.maintenance.is_some() || q.protected.is_some()
+            || q.append.is_some() || who.pin==[0;32] || q.physical_id.is_empty() || q.dataset_uri.is_empty(){return Ok(None);}
+        let Some((owner,acceptance,retired,terminal))=journal::retired_foreground_reader_owner(s,&who.execution,&q.principal,&q.table.tenant,now)?
+            else{return Ok(None);};
+        if acceptance!=who.acceptance || owner.owner_id!=q.coordinator || owner.owner_incarnation!=q.incarnation
+            || owner.coordinator_certificate_sha256!=transport.certificate_sha256 || owner.coordinator_enrollment_revision!=transport.enrollment_revision {
+            return Ok(None);
+        }
+        let i=ReaderIntent{owner,acceptance,actor:meta_protocol::source::session::SqlOwner{principal:q.principal.clone(),tenant:q.table.tenant.clone()},
+            authorization_revision:old_acl,table:q.table.clone(),incarnation:q.catalog_incarnation.clone(),catalog_revision:q.catalog_revision,
+            uuid:q.table_uuid,version:who.version,field:who.field,purpose:1};
+        let Some((declaration,held,original))=raw_source(s,&i,now)? else{return Ok(None);};
+        let Some(root)=held.accepted.as_ref() else{return Ok(None);};
+        if root.membership_id!=fp || original.origin.fingerprint!=fp || held.source.table_id!=q.physical_id
+            || held.source.dataset_uri!=q.dataset_uri || root.commitment(&held.source).map_err(err)?!=original.origin.root {return Ok(None);}
+        let pin=Pin{intent:i.clone(),fingerprint:fp,root:original.origin.root,manifest:root.manifest.content_sha256,
+            declaration:declaration.declaration_sha256,schema:declaration.schema_sha256,accepted_at:original.origin.accepted_revision};
+        let op=i.operation_id().map_err(err)?;
+        let Some(receipt)=read::retained_lance_reader_receipt(s,route,&op)? else{return Ok(None);};
+        if pin.digest().map_err(err)?!=who.pin || receipt.operation_id!=op || receipt.intent_sha256!=published::SourceAuthorityCommand::intent_digest(
+                &route.scope_id,&op,receipt.absolute_deadline,&published::SourceIntent::LanceBlobReader(Box::new(i.clone()))).map_err(err)?
+            || receipt.outcome!=SourceOutcome::LanceBlobReader((i.digest().map_err(err)?,who.pin)) || receipt.applied_revision<=pin.accepted_at
+            || receipt.applied_revision>=retired {return Ok(None);}
+        for entry in [Cell::Owner(pin.clone()),Cell::Version(pin)] {if s.source(entry.key(s.generation).map_err(err)?)?.is_some() || s.exhausted{return Ok(None);}}
+        return Ok(Some(lance::Observation{sql_release:Some([receipt.applied_revision,retired,terminal]),custody_counts:None,blob_audit:None,protected_policy:None,
+            positive_blob:None,data:Vec::new(),declaration,head:held,valid_through:cap}));
+    }
+    if let Some(name)=&who.logical_field {
+        if !q.by_name() || who.pin != [0;32] || who.field!=0 || who.exact.is_some() || q.custody_counts || q.blob_audit.is_some()
+            || q.original.is_some() || q.dataset.is_some() || q.maintenance.is_some() || q.protected.is_some() || q.append.is_some()
+            || name.is_empty() || name.len()>256 || name=="*" || name.chars().any(char::is_control) {return Ok(None);}
+        let Some(admission)=s.admission(who.execution.as_bytes())? else{return Ok(None);};
+        if admission.owner.principal!=q.principal || admission.owner.tenant!=q.table.tenant || admission.expires_at<=now
+            || !matches!(admission.origin,meta_protocol::source::query::QueryOrigin::Session{..}|meta_protocol::source::query::QueryOrigin::Ordinary)
+            || s.subject(who.execution.as_bytes())?.is_some(){return Ok(None);}
+        let Some((owner,accepted_query))=journal::accepted_foreground_original(s,&who.execution,&admission)? else{return Ok(None);};
+        if accepted_query!=who.acceptance || owner.owner_id!=q.coordinator || owner.owner_incarnation!=q.incarnation
+            || owner.coordinator_certificate_sha256!=transport.certificate_sha256
+            || owner.coordinator_enrollment_revision!=transport.enrollment_revision{return Ok(None);}
+        let Some(SourceCell::Head(head))=s.source(published::source_head_identity_key(s.generation,&q.table,&q.catalog_incarnation).map_err(err)?)?
+            else{return Ok(None);};
+        let Some(h)=accepted(s,&head,who.version)? else{return Ok(None);};
+        let Some(root)=h.accepted.as_ref() else{return Ok(None);};
+        let intent=ReaderIntent{owner,acceptance:who.acceptance,actor:admission.owner,authorization_revision:q.authorization_revision,
+            table:q.table.clone(),incarnation:q.catalog_incarnation.clone(),catalog_revision:q.catalog_revision,
+            uuid:head.source.table_uuid().map_err(err)?,version:who.version,field:root.blob_field_id,purpose:1};
+        let Some(expiry)=authorize(s,&intent,route,now,provider)?.and_then(|a|a.expires_at)else{return Ok(None);};
+        let Some((declaration,held,origin))=raw_source(s,&intent,now)? else{return Ok(None);};
+        if held!=h || !lance::dataset_blob::unique_blob(&declaration.document,name) || s.exhausted{return Ok(None);}
+        return Ok(Some(lance::Observation{sql_release:None, custody_counts:None,blob_audit:None,protected_policy:None,positive_blob:Some(origin),
+            data:Vec::new(),declaration,head:held,valid_through:cap.min(expiry)}));
+    }
     if q.by_name()
         || q.original.is_some()
         || q.dataset.is_some()
@@ -374,7 +428,7 @@ pub(in crate::source) fn read(
         );
     }
     Ok(Some(lance::Observation {
-        blob_audit:None, custody_counts: None, protected_policy: None,
+        sql_release:None, blob_audit:None, custody_counts: None, protected_policy: None,
         positive_blob: Some(origin),
         data: Vec::new(),
         head: held,

@@ -2123,6 +2123,29 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         private OriginalExtentReader(ConnectorSession session,JoinedExtentReads activity,int purpose) {
             this.session=session;this.activity=activity;this.purpose=purpose;
         }
+        /** Existing SQL acceptance alone owns this read; callers cannot choose a physical key, field number or Worker. */
+        OriginalJoinedCell logicalCell(BlobWindow window,int expectedFragments) {
+            if(purpose!=1 || expectedFragments<1 || expectedFragments>256) throw new SecurityException("Invalid original SQL read");
+            try(var op=session.getQueryAuthority().orElseThrow().enterOperation()) {
+                activity.current();
+                var observed=activity.manifestObservation(OptionalLong.empty(),OptionalLong.empty(),Math.max(2,expectedFragments),
+                        0,activity.expires());
+                if(observed.consumedBytes()<activity.snapshot.manifestSize() || observed.consumedBytes()>org.pangrova.protocol.catalog.NativeRetainedManifestScan.MAX_METADATA_BYTES)
+                    throw new IllegalStateException("Invalid Native original manifest charge");
+                var manifest=observed.manifest();
+                var scan=manifest.getScan();
+                if(scan.getTotalPartitions()!=expectedFragments || scan.getPartitionsCount()!=expectedFragments
+                        || scan.getHasMore() || scan.getPartitionsList().stream().anyMatch(p->p.getPhysicalRows()!=1)
+                        || window.rowId()>=expectedFragments || !manifest.getBlobFieldName().equals(window.column()))
+                    throw new IllegalStateException("Native original fragment cohort differs");
+                var cell=activity.cell(window);
+                if(cell.selection().getPartitionId()!=scan.getPartitions((int)window.rowId()).getPartitionId()
+                        || cell.selection().getStableRowId()!=window.rowId() || cell.selection().getPhysicalOffset()!=0
+                        || !cell.plan().getFieldName().equals(window.column()))throw new SecurityException("Original Native row differs");
+                activity.current();return new OriginalJoinedCell(session,activity,cell);
+            }
+        }
+
         public Optional<BlobPage> window(BlobWindow window) {
             if (purpose!=1 && purpose!=4) throw new SecurityException("Not the original active range owner");
             try(var op=session.getQueryAuthority().orElseThrow().enterOperation()) {
@@ -2261,6 +2284,45 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         .reversed()).toList());
         activity.current();
         return builder.build();
+    }
+
+    /** One private physical cell behind a checked logical selection. No endpoint or provider material escapes to SQL. */
+    static final class OriginalJoinedCell implements QualifiedRangeCell {
+        private final ConnectorSession session;private final JoinedExtentReads activity;private final ExtentCell cell;
+        private OriginalJoinedCell(ConnectorSession session,JoinedExtentReads activity,ExtentCell cell) {
+            this.session=session;this.activity=activity;this.cell=cell;
+        }
+        public boolean isNull(){return cell.plan().getIsNull();}
+        public long size(){if(isNull())throw new IllegalStateException("Null Blob has no size");return cell.plan().getBlobDescriptor().getLength();}
+        long partition(){return cell.selection().getPartitionId();}
+        int field(){return cell.selection().getFieldId();}
+        public java.io.InputStream openStream(ConnectorSession caller,long offset,long length,int window) {
+            return open(caller,(checkpoint,done)->RetainedBlobTransfer.open(size(),offset,length,window,
+                    (pos,count)->activity.read(cell,pos,count),checkpoint,done));
+        }
+        public java.nio.channels.SeekableByteChannel openChannel(ConnectorSession caller,long offset,long length,int window) {
+            return open(caller,(checkpoint,done)->RetainedBlobTransfer.openChannel(size(),offset,length,window,
+                    (pos,count)->activity.read(cell,pos,count),checkpoint,done));
+        }
+        public long transfer(ConnectorSession caller,long o,long n,int w,java.io.OutputStream sink)throws java.io.IOException {
+            try(var stream=openStream(caller,o,n,w)){return stream.transferTo(sink);}
+        }
+        private <T>T open(ConnectorSession caller,java.util.function.BiFunction<Runnable,Runnable,T> make) {
+            if(session!=caller)throw new SecurityException("Original SQL Blob caller changed");
+            var owner=session.getQueryAuthority().orElseThrow();var op=owner.enterOperation();
+            try{
+                Runnable current=()->{if(owner.isClosed() || Thread.currentThread().isInterrupted())throw new IllegalStateException("Original Blob read closed");
+                    if(!activity.execution().equals(owner.queryId()))throw new SecurityException("Different original read");activity.current();};
+                current.run();return make.apply(current,op::close);
+            }catch(RuntimeException|Error e){op.close();throw e;}
+        }
+    }
+
+    interface QualifiedRangeCell {
+        boolean isNull();long size();
+        long transfer(ConnectorSession s,long offset,long n,int w,java.io.OutputStream sink)throws java.io.IOException;
+        java.io.InputStream openStream(ConnectorSession s,long offset,long n,int w);
+        java.nio.channels.SeekableByteChannel openChannel(ConnectorSession s,long offset,long n,int w);
     }
 
     private record ExtentCell(LanceBlobSelection selection, LanceBlobPlanResult plan,
@@ -3331,7 +3393,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     /** A cell contains its original joined plan only; each read gets current authorization and ownership. */
-    final class BlobCell {
+    final class BlobCell implements QualifiedRangeCell {
         private final SourceTableKey key;
         private final SnapshotPinOwner pin;
         private final AcceptedSourceSnapshot snapshot;
@@ -3354,9 +3416,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             this.selectedWorker = selectedWorker;
         }
 
-        boolean isNull() { return plan.getIsNull(); }
+        @Override public boolean isNull() { return plan.getIsNull(); }
 
-        long size() {
+        @Override public long size() {
             if (isNull()) throw new IllegalStateException("Null Blob has no size");
             return plan.getBlobDescriptor().getLength();
         }
@@ -3409,7 +3471,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
 
         /** Stream an admitted exact range while retaining the original query operation through sink delivery. */
-        long transfer(ConnectorSession session, long offset, long length, int windowBytes,
+        @Override public long transfer(ConnectorSession session, long offset, long length, int windowBytes,
                 java.io.OutputStream sink) throws java.io.IOException {
             // Use the same owner and cancellation checks before and after each joined Native range.
             try (var stream = openStream(session, offset, length, windowBytes)) {
@@ -3421,13 +3483,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
          * Lazy pull-based range stream; its operation retains the original pin owner until
          * EOF, early close or a failed read. Each entered Native range still checks its own fence.
          */
-        java.io.InputStream openStream(ConnectorSession session, long offset, long length, int windowBytes) {
+        @Override public java.io.InputStream openStream(ConnectorSession session, long offset, long length, int windowBytes) {
             return openOwnedRange(session, (checkpoint, release) -> RetainedBlobTransfer.open(size(), offset, length,
                     windowBytes, (position, count) -> read(session, position, count), checkpoint, release));
         }
 
         /** Private seekable view of the same exact admitted extent and its fixed Native read byte allowance. */
-        java.nio.channels.SeekableByteChannel openChannel(ConnectorSession session, long offset, long length,
+        @Override public java.nio.channels.SeekableByteChannel openChannel(ConnectorSession session, long offset, long length,
                 int windowBytes) {
             return openOwnedRange(session, (checkpoint, release) -> RetainedBlobTransfer.openChannel(size(), offset,
                     length, windowBytes, (position, count) -> read(session, position, count), checkpoint, release));

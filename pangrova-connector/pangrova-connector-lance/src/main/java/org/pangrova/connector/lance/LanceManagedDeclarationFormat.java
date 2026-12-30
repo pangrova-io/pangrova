@@ -71,6 +71,25 @@ public final class LanceManagedDeclarationFormat implements LanceDeclarationForm
     }
 
     @Override
+    public org.pangrova.connector.api.metadata.table.ConnectorReadSelection originalBlobSelection(String catalog,SourceTableState head,
+            AcceptedSourceSnapshot snapshot,String column,long stableRow) {
+        var table=LanceCatalogStore.decode(head);
+        if (!table.catalog().equals(catalog) || !catalog.equals(snapshot.deployment().catalog())
+                || !head.key().tenant().equals(snapshot.tenant()) || !table.datasetUri().equals(snapshot.datasetUri())
+                || !table.tableId().equals(snapshot.tableId()) || table.version()!=snapshot.version()
+                || !java.util.Arrays.equals(table.schemaFence(),snapshot.schemaSha256()) || !table.supportsBlobWindow(column,stableRow)) {
+            throw new SecurityException("Invalid exact managed Blob schema selection");
+        }
+        return new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(table,
+                new org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata(LanceReadSelection.declaration(table),
+                        org.pangrova.connector.api.enums.TableDeclarationEvidence.EXACT),
+                new org.pangrova.connector.api.metadata.table.TableStatistics(table.rowCount(),-1),
+                org.pangrova.connector.api.enums.ReadSnapshotState.SNAPSHOT,java.util.OptionalLong.of(table.version()),
+                "lance-v1:"+snapshot.membershipId()+":"+java.util.HexFormat.of().formatHex(snapshot.manifestSha256()),
+                Optional.empty(),Optional.of(LanceReadSelection.version(table)),Optional.empty());
+    }
+
+    @Override
     public ConnectorMetadata insert(String catalog, SourceTableState head, Optional<AcceptedSourceSnapshot> parent,
             Optional<ExactObjectRevision> manifest, ConnectorSession session, Runnable revalidate) {
         var table = LanceCatalogStore.decode(head);

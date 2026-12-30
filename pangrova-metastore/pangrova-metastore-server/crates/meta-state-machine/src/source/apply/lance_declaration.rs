@@ -457,10 +457,10 @@ pub fn read_lance_declaration(
         if let Some(request)=&q.blob_audit {
             if c.allocated!=c.accepted {return Ok(None);}
             let Some(audit)=physical_audit::select(&mut selected,&head,&declaration,request,&q.principal,target,now)? else {return Ok(None);};
-            return Ok(Some(Observation{blob_audit:Some(audit),custody_counts:None,protected_policy:None,positive_blob:None,
+            return Ok(Some(Observation{sql_release:None, blob_audit:Some(audit),custody_counts:None,protected_policy:None,positive_blob:None,
                 data:Vec::new(),head,declaration,valid_through}));
         }
-        return Ok(Some(Observation{blob_audit:None,custody_counts:Some([born,c.allocated,c.accepted]),protected_policy:None,
+        return Ok(Some(Observation{sql_release:None, blob_audit:None,custody_counts:Some([born,c.allocated,c.accepted]),protected_policy:None,
             positive_blob:None,data:Vec::new(),head,declaration,valid_through}));
     }
     let restricted=selected.acl(AclIdentity::LanceProtectedRead(q.table.clone(),q.catalog_incarnation.clone()))?;
@@ -506,7 +506,7 @@ pub fn read_lance_declaration(
         let sealed=policy.canonical().map_err(err)?;
         evidence.extend(u16::try_from(sealed.len()).map_err(err)?.to_be_bytes());evidence.extend(sealed);
         evidence.extend(fingerprint);evidence.extend(native_manifest);
-        return Ok(Some(Observation{blob_audit:None, custody_counts: None, protected_policy:Some(evidence),positive_blob:None,data:Vec::new(),head:selected_head,
+        return Ok(Some(Observation{sql_release:None, blob_audit:None, custody_counts: None, protected_policy:Some(evidence),positive_blob:None,data:Vec::new(),head:selected_head,
             declaration,valid_through:valid_through.min(admitted.expires_at).min(lease.member_expires_at).min(lease.anchor.anchor.expires_at)}));
     }
     if q.protected.is_some() || restricted.is_some() {return Ok(None);}
@@ -593,7 +593,7 @@ pub fn read_lance_declaration(
         Vec::new()
     };
     Ok(Some(Observation {
-        blob_audit:None, custody_counts: None, protected_policy:None,
+        sql_release:None, blob_audit:None, custody_counts: None, protected_policy:None,
         positive_blob,
         data,
         valid_through,

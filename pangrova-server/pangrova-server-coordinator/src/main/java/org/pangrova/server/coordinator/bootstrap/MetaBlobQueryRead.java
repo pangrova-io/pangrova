@@ -21,6 +21,15 @@ final class MetaBlobQueryRead {
             CatalogDescriptor descriptor, QualifiedTableName table, ConnectorSession session,
             QueryStateMachine original, Observed expected, int field, int purpose, MetaSourceObjects frames,
             Function<Observed, ExtentReadSnapshot> reopen, MetaBlobGenesis deployment) {
+        var observed = expected.blobParent().orElseThrow(MetaBlobQueryRead::denied);
+        if (observed.field() != field || expected.version() <= 0) throw denied();
+        var claimed=acquire(access,descriptor,table,session,original,expected.uuid(),expected.version(),field,purpose);
+        return openHeld(access,descriptor,table,session,original,claimed,expected,purpose,frames,reopen,deployment);
+    }
+
+    record Claimed(LanceBlobReaderClient.Pin pin,Runnable local) {}
+    static Claimed acquire(CoordinatorMetaCatalogAuthority.Access access,CatalogDescriptor descriptor,QualifiedTableName table,
+            ConnectorSession session,QueryStateMachine original,java.util.UUID uuid,long version,int field,int purpose) {
         var owner = session.getQueryAuthority().orElseThrow();
         var runtime = access.runtime();
         var grant = original.journalGrant();
@@ -39,13 +48,22 @@ final class MetaBlobQueryRead {
                     || !access.canSelectTable(table.catalog(), table.schema(), table.table())) throw denied();
         };
         local.run();
-        var observed = expected.blobParent().orElseThrow(MetaBlobQueryRead::denied);
-        if (observed.field() != field || expected.version() <= 0) throw denied();
         var actor = MetaQueryOwner.from(runtime).requireOwner(grant,owner.queryId(),access.deadline());
         var claim = new LanceBlobReaderClient.Request(actor, acceptance, access.principal(), access.tenant(),
                 access.revision(), descriptor.name(), descriptor.incarnationId(), descriptor.revision(),
-                table.schema(), table.table(), expected.uuid(), expected.version(), field, purpose);
+                table.schema(), table.table(), uuid, version, field, purpose);
         var pin = runtime.sourcePublicationAuthority().originalBlobReaders().acquire(claim,access.deadline(),access.workflow());
+        return new Claimed(pin,local);
+    }
+
+    static WorkerNativeDatasetControl.OriginalExtentReader openHeld(CoordinatorMetaCatalogAuthority.Access access,
+            CatalogDescriptor descriptor, QualifiedTableName table, ConnectorSession session,QueryStateMachine original,
+            Claimed claimed,Observed expected,int purpose,MetaSourceObjects frames,Function<Observed,ExtentReadSnapshot> reopen,
+            MetaBlobGenesis deployment) {
+        var pin=claimed.pin();var local=claimed.local();var runtime=access.runtime();var grant=original.journalGrant();
+        if(!pin.request().uuid().equals(expected.uuid()) || pin.request().snapshot()!=expected.version()
+                || pin.request().purpose()!=purpose || expected.blobParent().orElseThrow().field()!=pin.request().field()
+                || !pin.request().table().equals(table.table()) || !pin.request().schema().equals(table.schema()))throw denied();
         Runnable current = () -> {
             local.run();
             var checked = runtime.sourcePublicationAuthority().lanceDeclarations().originalReader(

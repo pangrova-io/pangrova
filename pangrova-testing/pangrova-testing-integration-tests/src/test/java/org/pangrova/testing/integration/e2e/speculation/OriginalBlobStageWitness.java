@@ -83,5 +83,12 @@ record OriginalBlobStageWitness(ManagedBlobConfirmationFixture.Original captured
         return new OriginalBlobStageWitness(event,kept,reply,root,actual);
     }
 
+    org.pangrova.common.file.ExactObjectRevision media(byte[] expected) {
+        var matches=members.stream().filter(m->m.getRelativePath().startsWith("_blobs/")
+                && m.getRevision().getSizeBytes()==expected.length
+                && m.getContentSha256().getDigest().equals(com.google.protobuf.ByteString.copyFrom(org.pangrova.common.crypto.Sha256Digests.sha256().digest(expected)))).toList();
+        assertThat(matches).hasSize(1);
+        return org.pangrova.protocol.storage.ObjectRevisionCodec.decode(matches.get(0).getRevision());
+    }
     static String hex(com.google.protobuf.ByteString value) {return HexFormat.of().formatHex(value.toByteArray());}
 }

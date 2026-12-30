@@ -199,6 +199,7 @@ pub struct BlobVersionAudit {
 pub struct Observation {
     pub blob_audit: Option<BlobVersionAudit>,
     pub custody_counts: Option<[u64;3]>,
+    pub sql_release: Option<[u64;3]>,
     /// Only policy and schema are observable; the service withholds raw object receipts.
     pub protected_policy: Option<Vec<u8>>,
     pub positive_blob:Option<PositiveBlobHead>,

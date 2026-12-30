@@ -19,7 +19,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /** A single resolved table and its original session. No authority to list sibling tables or mutate schemas. */
-abstract sealed class LanceWriteSelection implements ConnectorMetadata permits LanceManagedInsert, LanceEventWriter, LanceRetentionSelection, LanceBlobGenesisSelection {
+abstract sealed class LanceWriteSelection implements ConnectorMetadata permits LanceManagedInsert, LanceEventWriter, LanceRetentionSelection, LanceBlobGenesisSelection, LanceBlobAppendSelection {
     final LanceTableHandle table;
     private final ConnectorSession original;
 

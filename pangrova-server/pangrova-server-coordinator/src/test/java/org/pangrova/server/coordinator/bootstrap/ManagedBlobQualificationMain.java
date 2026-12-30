@@ -2,13 +2,10 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.coordinator.metadata.ManagedBlobRetainedQualification;
-import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.metastore.client.LanceDeclarationClient.BlobAcceptance;
 import org.pangrova.connector.api.metadata.table.NativeOriginalInputLimits;
-import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmission;
@@ -20,12 +17,6 @@ import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.lifecycle.QueryDispatchOutcome;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
-import org.pangrova.table.api.identity.CatalogDeploymentIdentity;
-import org.pangrova.types.RowField;
-import org.pangrova.types.RowType;
-import org.pangrova.types.enums.PangrovaType;
-import org.pangrova.types.primitive.VarbinaryType;
-import org.pangrova.types.primitive.VarcharType;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,7 +27,6 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -62,7 +52,7 @@ public final class ManagedBlobQualificationMain {
     }
 
     public record Receipt(String executionId, String fingerprint, String readOwner, long readBytes, String readSha256,
-            List<ManagedBlobRetainedQualification.RangeRead> ranges, long partitionId) {}
+            List<ManagedBlobRetainedQualification.RangeRead> ranges, long partitionId, long acquiredRevision,long retiredRevision,long terminalMillis) {}
 
     public record Generations(Receipt initial, Receipt appended, Receipt inherited, Receipt referenced) {}
 
@@ -158,7 +148,7 @@ public final class ManagedBlobQualificationMain {
             if (!input.initialOssOnly()) {
                 throw new IllegalArgumentException("Original genesis setup must be metadata-only");
             }
-            createDefinition(bootstrap, caller, true);
+            createDefinition(bootstrap, caller);
             var cut = originalGenesisCut(bootstrap,input);
             Path ready = directory.resolve("definition-ready.staging");
             JsonMapperFactory.shared().writeValue(ready.toFile(),cut);
@@ -177,7 +167,7 @@ public final class ManagedBlobQualificationMain {
         if (input.initialOssOnly()) {
             throw new IllegalStateException("An OSS write needs its allocated genesis or continuation");
         }
-        createDefinition(bootstrap, caller, false);
+        createDefinition(bootstrap, caller);
         var initial = submitWrite(bootstrap, caller, input.tenant(), 1, Optional.empty());
         var appended = submitWrite(bootstrap, caller, input.tenant(), 2, Optional.empty());
         // Source row is actually selected by the official SDK, not guessed
@@ -346,11 +336,17 @@ public final class ManagedBlobQualificationMain {
     private static Receipt receipt(CoordinatorBootstrap bootstrap, QuerySession caller, BlobAcceptance entry,
             int version, int row) throws Exception {
         var read = readRetainedBlob(bootstrap, caller, entry.commitFingerprint(), version, row);
+        var observed=new AtomicReference<org.pangrova.metastore.client.LanceDeclarationClient.ReleasedInput>();
+        await(()->bootstrap.runningQuery().originalSqlBlob().release(read.held()).map(proof->{
+            observed.set(proof);return true;
+        }).orElse(false),"original SQL pin retirement");
+        var release=observed.get();
         return new Receipt(entry.queryId(), entry.commitFingerprint(), read.owner(), read.payload().bytes(),
-                read.payload().sha256(), read.payload().ranges(), read.payload().partitionId());
+                read.payload().sha256(), read.payload().ranges(), read.payload().partitionId(),
+                release.acquiredRevision(),release.retiredAnchorRevision(),release.terminalTimestampMillis());
     }
 
-    private record RetainedRead(String owner, ManagedBlobRetainedQualification.Read payload) {}
+    private record RetainedRead(String owner, ManagedBlobRetainedQualification.Read payload,MetaOriginalSqlBlobRead.Held held) {}
 
     private static RetainedRead readRetainedBlob(CoordinatorBootstrap bootstrap, QuerySession caller,
             String fingerprint, int version, int row) throws Exception {
@@ -363,7 +359,7 @@ public final class ManagedBlobQualificationMain {
                     if (!state.hasJournalOwnership() || !state.tryTransition(QueryState.PLANNING)) {
                         throw new IllegalStateException("Retained Blob read requires its ordinary query owner");
                     }
-                    result.set(readWithHold(bootstrap, session, select, fingerprint, fieldId, version, row));
+                    result.set(readWithHold(bootstrap, state, session, fingerprint, fieldId, version, row));
                     state.markNoResult();
                     state.toFinisher().run();
                     return CompletableFuture.completedFuture(QueryDispatchOutcome.none());
@@ -377,65 +373,56 @@ public final class ManagedBlobQualificationMain {
 
     private static String selectedOssCohort(CoordinatorBootstrap bootstrap, QuerySession session,
             String fingerprint, int version, org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity observed) {
-        var catalog = bootstrap.getMetadataBootstrap().catalogRegistry().getCatalog(CATALOG);
-        var connector = SessionContextConverter.toConnectorSession(session, CATALOG, SCHEMA);
-        var metadata = catalog.getMetadata(connector);
-        var table = new SchemaTableName(SCHEMA, TABLE);
-        var selected = metadata.bindRead(connector, metadata.getTableHandle(connector, table)
-                .withTimeTravelSnapshot(Integer.toString(version)));
-        var snapshot = metadata.retainedPublication(connector, selected).orElseThrow();
-        if (snapshot.version() != version || !snapshot.membershipId().equals(fingerprint)
-                || !snapshot.tenant().equals(session.tenantId())) {
-            throw new IllegalStateException("Selected OSS evidence differs from the original accepted publication");
-        }
-        var identity = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
-                observed.ownershipDomainId(), observed.incarnationId());
-        var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(catalog.getDescriptor());
-        return org.pangrova.protocol.catalog.LanceOssSelectedReadQualification.cohort(snapshot, binding, identity);
+        String id = UUID.randomUUID().toString();
+        var cohort = new AtomicReference<String>();
+        var name = new QualifiedTableName(CATALOG, SCHEMA, TABLE);
+        String sql = "SELECT payload FROM " + name;
+        var run = bootstrap.getQueryManager().submitAdmittedRead(id,sql,session.withQueryId(id),(state,admitted) -> {
+            if (!state.hasJournalOwnership() || !state.tryTransition(QueryState.PLANNING))
+                throw new IllegalStateException("Missing original selection owner");
+            state.bindOriginalInputDefinition(new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(
+                    id,admitted.tenantId(),name));
+            var catalog = bootstrap.getMetadataBootstrap().catalogRegistry().getCatalog(CATALOG);
+            var connector = SessionContextConverter.toConnectorSession(admitted, CATALOG, SCHEMA);
+            var context = new org.pangrova.query.dispatch.StatementExecutionContext(state,id,admitted);
+            var logical = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow("payload",0,0,0);
+            // This prepares evidence for an OSS Worker role that has NOT yet been enrolled. Acquire
+            // the real original SQL pin; never issue Worker I/O or borrow an existing writer grant.
+            var selected = bootstrap.runningQuery().originalSqlBlob().select(name,version,logical,context,connector,
+                    bootstrap.originalInputQualificationDispatcher()).orElseThrow();
+            var snapshot = selected.snapshot();
+            if(snapshot.version()!=version || !snapshot.membershipId().equals(fingerprint)
+                    || !snapshot.tenant().equals(admitted.tenantId())) throw new SecurityException("OSS source changed");
+            var identity = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                    observed.ownershipDomainId(), observed.incarnationId());
+            var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(catalog.getDescriptor());
+            selected.current().run();
+            cohort.set(org.pangrova.protocol.catalog.LanceOssSelectedReadQualification.cohort(snapshot,binding,identity));
+            selected.current().run();state.markNoResult();state.toFinisher().run();
+            return CompletableFuture.completedFuture(QueryDispatchOutcome.none());
+        }).toCompletableFuture().orTimeout(TIMEOUT.toSeconds(),TimeUnit.SECONDS).join();
+        if(!id.equals(run.queryId()) || run.state()!=QueryState.FINISHED || run.resultDisposition()!=ResultDisposition.NONE)
+            throw new IllegalStateException("Original OSS cohort selection did not finish");
+        return java.util.Objects.requireNonNull(cohort.get(),"Original OSS selection was not observed");
     }
 
-    private static RetainedRead readWithHold(CoordinatorBootstrap bootstrap, QuerySession session, String select,
-            String fingerprint, int fieldId, int version, int row) {
-        var name = new QualifiedTableName(CATALOG, SCHEMA, TABLE);
-        var table = new SchemaTableName(SCHEMA, TABLE);
-        var catalog = bootstrap.getMetadataBootstrap().catalogRegistry().getCatalog(CATALOG);
-        var connector = SessionContextConverter.toConnectorSession(session, CATALOG, SCHEMA);
-        var metadata = catalog.getMetadata(connector);
-        var selected = metadata.bindRead(connector, metadata.getTableHandle(connector, table)
-                .withTimeTravelSnapshot(Integer.toString(version)));
-        var snapshot = metadata.retainedPublication(connector, selected).orElseThrow();
-        if (snapshot.version() != version || !snapshot.membershipId().equals(fingerprint)) {
-            throw new IllegalStateException("Retained fixture read differs from its original accepted publication");
-        }
-        var bound = session.withSourceSnapshots(Map.of(
-                PlanningSnapshotSelectors.tableKey(CATALOG, SCHEMA, TABLE), snapshot.version()));
-        var relation = bootstrap.originalInputQualificationDispatcher()
-                .compileSelectedAuthorizedRelation(select, bound, Map.of(name, selected), Map.of());
-        var permissions = relation.requireReadPermissions();
-        if (permissions.size() != 1 || !permissions.get(0).table().equals(name)
-                || !permissions.get(0).columns().contains("payload")
-                || permissions.get(0).observedPolicy().rowFilter().isPresent()
-                || permissions.get(0).observedPolicy().columnMasks().values().stream().anyMatch(Optional::isPresent)) {
-            throw new IllegalStateException("Raw media fixture requires its exact untransformed SELECT authorization");
-        }
-        var identity = selected.schemaIdentity().map(field -> field.tableIdentity())
-                .or(selected.handle()::tableIdentity).orElseThrow();
-        var owner = new SnapshotPinOwner("managed-blob-qualification-" + session.queryId(), 0, "read");
-        var pins = metadata.getRetainedSnapshotPinProvider(connector).orElseThrow();
-        String snapshotVersion = Long.toString(snapshot.version());
-        pins.pinRetainedSnapshot(CATALOG, SCHEMA, TABLE, snapshotVersion, owner, identity);
-        ManagedBlobRetainedQualification.Read media;
+    private static RetainedRead readWithHold(CoordinatorBootstrap bootstrap,org.pangrova.query.lifecycle.QueryStateMachine state,
+            QuerySession session,String fingerprint,int fieldId,int version,int row) {
+        var name=new QualifiedTableName(CATALOG,SCHEMA,TABLE);
+        state.bindOriginalInputDefinition(new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(session.queryId(),session.tenantId(),name));
+        var context=new org.pangrova.query.dispatch.StatementExecutionContext(state,session.queryId(),session);
+        var connector=SessionContextConverter.toConnectorSession(session,CATALOG,SCHEMA);
+        var window=new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow("payload",row,0,0);
+        var held=bootstrap.runningQuery().originalSqlBlob().open(name,version,window,context,connector,bootstrap.originalInputQualificationDispatcher())
+                .orElseThrow(()->new IllegalStateException("Missing original SQL Blob reader"));
+        if(held.field()!=fieldId || held.snapshot().version()!=version || !held.snapshot().membershipId().equals(fingerprint))
+            throw new IllegalStateException("Retained fixture differs from actual original publication");
         try {
-            media = ManagedBlobRetainedQualification.read(
-                    bootstrap.originalInputQualificationStorage(catalog.getDescriptor()), connector,
-                    new SourceTableKey(session.tenantId(), table), owner, snapshot, fieldId, row, version);
-        } catch (java.io.IOException failure) {
-            throw new java.io.UncheckedIOException(failure);
-        }
-        // Retain uncertain failures for lifecycle reconciliation. Release only after joined Worker
-        // reads and the owning sink have both completed, never merely because a request ended.
-        pins.unpinRetainedSnapshot(CATALOG, SCHEMA, TABLE, snapshotVersion, owner, identity);
-        return new RetainedRead(owner.indexId(), media);
+            var payload=ManagedBlobRetainedQualification.readOriginal(held.reader(),connector,fieldId,row,version);
+            held.current().run();
+            // The real query finisher/terminal-retirement CAS owns release, never a test unpin or the end of a request.
+            return new RetainedRead(session.queryId(),payload,held);
+        } catch(java.io.IOException error){throw new java.io.UncheckedIOException(error);}
     }
 
     private static int acceptedFieldId(CoordinatorBootstrap bootstrap, QuerySession caller,
@@ -469,48 +456,21 @@ public final class ManagedBlobQualificationMain {
         return receipt;
     }
 
-    private static void createDefinition(CoordinatorBootstrap bootstrap, QuerySession caller,
-            boolean initialOssOnly) throws Exception {
+    private static void createDefinition(CoordinatorBootstrap bootstrap, QuerySession caller) throws Exception {
+        // Use the ordinary parser, MetaCreateTableTask and signed Native schema observation. The
+        // declaration starts empty; no test-side connector registration, synthetic output or old DB.
         String queryId = UUID.randomUUID().toString();
-        var registry = bootstrap.getMetadataBootstrap().catalogRegistry();
-        var result = bootstrap.getQueryManager().submitAdmittedWrite(queryId, "CREATE MANAGED BLOB TEST FIXTURE",
-                caller.withQueryId(queryId), (state, session) -> {
-                    if (!state.hasJournalOwnership() || !state.tryTransition(QueryState.PLANNING)) {
-                        throw new IllegalStateException("Fixture definition requires the ordinary query owner");
-                    }
-                    var catalog = registry.getCatalog(CATALOG);
-                    if (initialOssOnly) {
-                        state.bindOriginalInputDefinition(
-                                new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(
-                                session.queryId(), session.tenantId(), new QualifiedTableName(CATALOG, SCHEMA, TABLE)));
-                    }
-                    var connector = SessionContextConverter.toConnectorSession(session, CATALOG, SCHEMA);
-                    var metadata = catalog.getMetadata(connector);
-                    var row = new RowType(List.of(new RowField("data", VarbinaryType.INSTANCE),
-                            new RowField("uri", VarcharType.UNBOUNDED)));
-                    var definition = new ConnectorTableMetadata(new SchemaTableName(SCHEMA, TABLE),
-                            List.of("id", "payload"), List.of(
-                                    new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT),
-                                    new ConnectorTableMetadata.Column("payload", PangrovaType.STRUCT,
-                                            OptionalInt.empty(), row)),
-                            Map.of("lance.blob.managed", "true", "lance.blob.column.payload", "true"));
-                    var registrations = registry.tableControl().registrations();
-                    registrations.requireCreatableName(CATALOG, SCHEMA, TABLE);
-                    var output = metadata.createOriginalInputTable(connector, definition, LIMITS);
-                    if (output.nativeOriginalArrowInputAllocation().isEmpty()) {
-                        throw new IllegalStateException("Actual connector did not freeze original input");
-                    }
-                    var deployment = catalog.getDescriptor();
-                    registrations.registerCreatedFromConnector(metadata, connector, CATALOG, SCHEMA, TABLE,
-                            session.userIdentity().principal(), new CatalogDeploymentIdentity(
-                                    deployment.incarnationId(), deployment.revision()));
-                    state.markNoResult();
-                    state.toFinisher().run();
-                    return CompletableFuture.completedFuture(QueryDispatchOutcome.none());
-                }).toCompletableFuture().get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
-        if (result.state() != QueryState.FINISHED || result.resultDisposition() != ResultDisposition.NONE) {
-            throw new IllegalStateException("Private fixture definition did not complete");
-        }
+        String sql = "CREATE TABLE " + CATALOG + "." + SCHEMA + "." + TABLE
+                + " (id BIGINT, payload STRUCT(data VARBINARY, uri VARCHAR))"
+                + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')";
+        var queries = bootstrap.getQueryManager();
+        var submitted = queries.submitQuery(queryId, sql, caller.withQueryId(queryId));
+        if (!submitted.queryId().equals(queryId)) throw new IllegalStateException("Definition query identity changed");
+        await(() -> queries.getQueryStateWithJournalFallback(queryId)
+                .filter(s -> s == QueryState.FINISHED || s == QueryState.FAILED || s == QueryState.CANCELLED)
+                .isPresent(), "original CREATE TABLE and Native declaration");
+        if (queries.getQueryStateWithJournalFallback(queryId).orElseThrow() != QueryState.FINISHED)
+            throw new IllegalStateException("Original managed Blob CREATE did not finish: " + queryId);
     }
 
     private static String referenceSql(int id) {

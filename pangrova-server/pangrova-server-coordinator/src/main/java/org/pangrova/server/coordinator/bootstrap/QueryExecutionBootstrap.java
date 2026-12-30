@@ -129,6 +129,11 @@ final class QueryExecutionBootstrap {
     private java.util.function.LongSupplier metaControlEpoch;
     private org.pangrova.coordinator.scheduler.MetaTaskSelectionEmitter metaTaskSelectionEmitter;
     private CatalogMetadataAuthority metaCatalogAuthority;
+    private java.util.function.Supplier<MetaBlobGenesis> originalBlobControls;
+    void configureOriginalSqlBlob(java.util.function.Supplier<MetaBlobGenesis> original) {
+        if(originalBlobControls!=null)throw new IllegalStateException("Original SQL Blob controls already installed");
+        originalBlobControls=java.util.Objects.requireNonNull(original);
+    }
     private MetaCatalogDeploymentProjection metaCatalogProjection;
     private org.pangrova.security.api.secret.SecretResolver metaSecrets;
 
@@ -579,7 +584,10 @@ final class QueryExecutionBootstrap {
         // CALL procedure
         tasks.put(org.pangrova.parser.api.ast.statement.maintenance.CallStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CallProcedureTask(
-                        catalogRegistry, controlledMaintenance, dispatcher));
+                        catalogRegistry, controlledMaintenance, dispatcher,
+                        metaCatalogAuthority instanceof CoordinatorMetaCatalogAuthority authority
+                                ? new MetaOriginalSqlBlobRead(authority,metaCatalogProjection,originalBlobControls,config.core().pluginDirectory())
+                                : (table,version,window,context,session,provider)->java.util.Optional.empty()));
         // Views
         tasks.put(org.pangrova.parser.api.ast.statement.CreateViewStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CreateViewTask(catalogRegistry));

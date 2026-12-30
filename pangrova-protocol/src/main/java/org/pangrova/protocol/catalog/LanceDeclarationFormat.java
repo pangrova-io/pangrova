@@ -35,6 +35,12 @@ public interface LanceDeclarationFormat {
     /** Project an exact committed head from its original immutable declaration. */
     SourceTableState project(String catalog, SourceTableState declaration, long version, long rows);
 
+    /** SQL policy compilation only: this selection contains no physical read or writer authorization. */
+    default org.pangrova.connector.api.metadata.table.ConnectorReadSelection originalBlobSelection(String catalog,
+            SourceTableState selected,AcceptedSourceSnapshot snapshot,String column,long stableRow) {
+        throw new UnsupportedOperationException("No original managed Blob schema");
+    }
+
     /** Only a recorded manifest version can be supplied for an APPEND. */
     ConnectorMetadata insert(String catalog, SourceTableState head, Optional<AcceptedSourceSnapshot> parent,
             Optional<ExactObjectRevision> manifest, ConnectorSession session, Runnable revalidate);

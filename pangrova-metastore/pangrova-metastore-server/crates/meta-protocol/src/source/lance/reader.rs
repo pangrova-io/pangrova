@@ -13,7 +13,11 @@ pub struct Selection {
     pub pin: Hash,
     pub version: u64,
     pub field: u32,
-    /// None selects only the original held root.
+    /// Identity-only original foreground SQL preflight. Never a held root.
+    pub logical_field: Option<String>,
+    /// Positive historical receipt proof only; never a new reader or a read token.
+    pub released: Option<(u64,Hash)>,
+    /// None selects only the original held root when a pin is present.
     pub exact: Option<(u64, super::AppendExact)>,
 }
 pub fn selected_key(

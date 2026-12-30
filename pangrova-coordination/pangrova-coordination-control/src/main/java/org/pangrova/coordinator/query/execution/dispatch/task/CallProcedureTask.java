@@ -44,6 +44,14 @@ public final class CallProcedureTask implements MetadataTask<CallStatement> {
             "page_settled_groups", PangrovaType.BIGINT,
             "page_settled", PangrovaType.BOOLEAN);
 
+    /** Successful selection returns the single joined original window. Empty is only for a non-managed deployment. */
+    public interface ManagedBlobRead {
+        java.util.Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.JoinedBlobWindow> read(
+                org.pangrova.connector.api.metadata.table.QualifiedTableName table,long version,
+                org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobWindow window,StatementExecutionContext context,
+                org.pangrova.connector.api.session.ConnectorSession session,org.pangrova.coordinator.query.execution.QueryDispatcher dispatcher);
+    }
+    private final ManagedBlobRead managedBlob;
     private final CatalogRegistry catalogRegistry;
     private final ControlledTableMaintenance maintenance;
 
@@ -58,6 +66,12 @@ public final class CallProcedureTask implements MetadataTask<CallStatement> {
     /** Resolve the protected query dispatcher after both task registries have been assembled. */
     public CallProcedureTask(CatalogRegistry catalogRegistry, ControlledTableMaintenance maintenance,
             java.util.function.Supplier<org.pangrova.coordinator.query.execution.QueryDispatcher> dispatcher) {
+        this(catalogRegistry,maintenance,dispatcher,(table,version,window,context,session,d)->java.util.Optional.empty());
+    }
+
+    public CallProcedureTask(CatalogRegistry catalogRegistry,ControlledTableMaintenance maintenance,
+            java.util.function.Supplier<org.pangrova.coordinator.query.execution.QueryDispatcher> dispatcher,ManagedBlobRead managedBlob) {
+        this.managedBlob=java.util.Objects.requireNonNull(managedBlob);
         this.dispatcher = java.util.Objects.requireNonNull(dispatcher, "dispatcher");
         this.catalogRegistry = catalogRegistry;
         this.maintenance = java.util.Objects.requireNonNull(maintenance, "maintenance");
@@ -69,7 +83,7 @@ public final class CallProcedureTask implements MetadataTask<CallStatement> {
         LOG.info("event=call_procedure catalog={} procedure={} argCount={}",
                 call.target().catalog(), call.procedureName(), call.arguments().size());
         if (call.isBlobRead()) {
-            return ReadBlobProcedure.execute(call, context, catalogRegistry, dispatcher.get());
+            return ReadBlobProcedure.execute(call, context, catalogRegistry, dispatcher.get(),managedBlob);
         }
         if (call.isWarmup()) {
             TableWarmupExecutor warmup = new TableWarmupExecutor(catalogRegistry);

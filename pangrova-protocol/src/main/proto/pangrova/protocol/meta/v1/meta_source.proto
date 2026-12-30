@@ -3134,7 +3134,18 @@ message LanceBlobReaderSelection {
     bool retained_root = 6;
     LanceBlobReaderAncestor ancestor = 7;
     LanceBlobAppendMember member = 8;
+    // Resolve the logical column identity only. No existing pin or physical read is implied.
+    string original_sql_field_name = 9;
+    LanceBlobSqlReleased released_public_root = 10;
   }
+}
+message LanceBlobSqlReleased {
+  uint64 original_authorization_revision = 1;
+  bytes expected_source_fingerprint = 2;
+}
+message LanceBlobLogicalField {
+  bytes source_table_uuid = 1;
+  uint32 native_field_id = 2;
 }
 message LanceBlobReaderAncestor {
   uint64 source_version = 1;
@@ -3233,6 +3244,8 @@ message LanceDeclarationObservation {
   optional bytes protected_policy = 22; // Exact verified original policy under the selected SQL acceptance.
   OriginalTaskFrameReference original_extent_receipt_frame = 23; // Only the original verified receipt frame selected by append.
   LanceBlobVersionAudit original_blob_version_audit = 25;
+  LanceBlobLogicalField original_sql_blob_field = 26;
+  LanceBlobVersionAudit.ReleasedInput original_sql_blob_release = 27;
   LanceBlobCustodyCounts blob_custody_counts = 24; // Exclusive business projection: no object receipts or declaration.
 }
 message LanceBlobCustodyCounts {
