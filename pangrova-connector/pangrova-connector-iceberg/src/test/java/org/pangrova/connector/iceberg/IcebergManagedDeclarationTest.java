@@ -288,7 +288,8 @@ class IcebergManagedDeclarationTest {
     @Test
     void ossOriginalCreateAndFirstAppendRemainOnTheirExactRoute() throws Exception {
         String warehouse = "oss://bucket/lake";
-        var properties = Map.of("native.storage.oss.endpoint", "https://oss.example.invalid",
+        var properties = Map.of("type", "meta", "warehouse", warehouse,
+                "native.storage.oss.endpoint", "https://oss.example.invalid",
                 "native.storage.oss.path-style-access", "true", "native.storage.oss.tls-enabled", "true",
                 "native.storage.oss.region", "cn-hangzhou", "native.storage.oss.sse-type", "AES256");
         try (var catalog = new InMemoryCatalog()) {
@@ -308,20 +309,43 @@ class IcebergManagedDeclarationTest {
             long snapshot = table.currentSnapshot().snapshotId();
             assertThat(decoder.publication(uuid, table.location(), appended, java.util.Optional.of(initial)).snapshot())
                     .hasValue(snapshot);
-            assertThat(decoder.bind(TABLE, uuid, table.location(), snapshot, FIELDS, appended).snapshotId())
-                    .hasValue(snapshot);
+            var selected = decoder.bind(TABLE, uuid, table.location(), snapshot, FIELDS, appended);
+            assertThat(selected.snapshotId()).hasValue(snapshot);
+            var deployment = new SourceCatalogDeclaration(CATALOG.deployment(), "iceberg", properties,
+                    CATALOG.allowedTenants(), CATALOG.storageContract());
+            var read = new SelectedTableRead("tenant-a", "lake-owner", 1, deployment.deployment(),
+                    new QualifiedTableName("lake", "sales", "orders"),
+                    selected.schemaIdentity().orElseThrow().tableIdentity(), 2, snapshot,
+                    Sha256Digests.sha256Hex("head"), appended.receipt());
+            var list = ossObject(table, properties, table.currentSnapshot().manifestListLocation());
+            var manifest = ossObject(table, properties, table.currentSnapshot().allManifests(table.io()).get(0).path());
+            var uri = table.location() + "/data/first.parquet";
+            var data = new MetadataReceipt(uri, new ExactObjectRevision(StorageType.OSS,
+                    appended.receipt().revision().scopeSha256(), URI.create(uri).getPath().substring(1), "v-data",
+                    100), Sha256Digests.sha256Hex(new byte[100]));
+            var split = CanonicalConnectorSplit.from(decoder.planSingleFile(deployment, read, appended,
+                    list, manifest, data));
+            assertThat(ExactSourceReadContract.require(split)).isEqualTo(data.revision());
+            assertThat(split.getIcebergExactTableRoot()).isEqualTo(table.location());
             assertThatThrownBy(() -> decoder.publication(uuid, table.location().replace("oss://", "s3://"),
                     appended, java.util.Optional.of(initial))).isInstanceOf(IllegalArgumentException.class);
             var otherRoute = new java.util.HashMap<>(properties);
             otherRoute.put("native.storage.oss.region", "cn-shanghai");
             var rebound = ossHead(table, otherRoute);
+            var foreignManifest = ossObject(table, otherRoute, manifest.receipt().uri());
+            assertThatThrownBy(() -> decoder.planSingleFile(deployment, read, appended, list, foreignManifest, data))
+                    .isInstanceOf(PangrovaException.class);
             assertThatThrownBy(() -> decoder.publication(uuid, table.location(), rebound,
                     java.util.Optional.of(initial))).isInstanceOf(IllegalArgumentException.class);
         }
     }
 
     private static MetadataObject ossHead(BaseTable table, Map<String, String> properties) throws Exception {
-        var uri = table.operations().current().metadataFileLocation();
+        return ossObject(table, properties, table.operations().current().metadataFileLocation());
+    }
+
+    private static MetadataObject ossObject(BaseTable table, Map<String, String> properties, String uri)
+            throws Exception {
         var route = IcebergStorageProfile.exactTableLocation(table.location(), StorageType.OSS, properties);
         try (var input = table.io().newInputFile(uri).newStream()) {
             var bytes = input.readAllBytes();

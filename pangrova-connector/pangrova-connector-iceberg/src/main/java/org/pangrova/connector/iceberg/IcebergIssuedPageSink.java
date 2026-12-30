@@ -174,8 +174,7 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
         }
     }
 
-    private static void requireBase(IcebergIssuedWrite a, IcebergOutputTableHandle h, TableMetadata base) {
-        long snapshot = base.currentSnapshot() == null ? -1 : base.currentSnapshot().snapshotId();
+    static void requireHandle(IcebergIssuedWrite a, IcebergOutputTableHandle h) {
         var codec = new IcebergOutputHandleCodec();
         String handleSha = Sha256Digests.sha256Hex(codec.serialize(h));
         if (!Sha256Digests.equalSha256(a.outputHandleSha256(), handleSha)
@@ -184,6 +183,11 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
                                 h, IcebergOutputHandleCodec.ISSUED_ORDINARY_VERSION))))) {
             throw new IllegalArgumentException("Issued Iceberg Worker handle differs from its original allocation");
         }
+    }
+
+    private static void requireBase(IcebergIssuedWrite a, IcebergOutputTableHandle h, TableMetadata base) {
+        long snapshot = base.currentSnapshot() == null ? -1 : base.currentSnapshot().snapshotId();
+        requireHandle(a, h);
         if (base.formatVersion() != 2 || base.spec().isPartitioned() || !base.encryptionKeys().isEmpty()
                 || !a.tableUuid().toString().equals(base.uuid())
                 || !a.tableUuid().toString().equals(h.tableUuid())

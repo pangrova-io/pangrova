@@ -43,8 +43,8 @@ public class IcebergConnectorFactory implements ConnectorFactory,
             org.pangrova.connector.api.session.ConnectorSession session,
             org.pangrova.connector.api.metadata.ConnectorOutputTableHandle handle, long deadlineEpochMs) {
         var properties = normalizeCatalogProperties(resolved);
-        if (!"meta".equals(properties.get("type")) || !IcebergScopedFileIO.isS3(properties)) {
-            throw new IllegalArgumentException("Managed INSERT requires the selected Meta S3 deployment");
+        if (!"meta".equals(properties.get("type")) || !IcebergScopedFileIO.isScoped(properties)) {
+            throw new IllegalArgumentException("Managed INSERT requires its selected Meta object-store deployment");
         }
         IcebergScopedFileIO.validate(properties);
         return new IcebergManagedInsert(properties, metadata, session,

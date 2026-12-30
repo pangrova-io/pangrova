@@ -1,6 +1,7 @@
 package org.pangrova.connector.iceberg;
 
 import org.apache.iceberg.TableMetadata;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.data.ConnectorPageSink;
@@ -23,6 +24,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.IcebergIssuedWrite;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -46,16 +48,32 @@ final class IcebergManagedInsert implements ManagedInsertFactory.Sink {
         this.handle = handle;
         this.deadline = deadline;
         active();
-        StorageObjectScope.object("s3", resolved.get("warehouse"), head.tableLocation());
-        if (!head.tableLocation().equals(handle.tableLocation()) || !head.metadataLocation().startsWith(
-                head.tableLocation() + "/metadata/") || !IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode())
+        if (head.formatVersion() != 2 || !Sha256Digests.isSha256Hex(head.sha256())
+                || !head.tableLocation().equals(handle.tableLocation())
+                || !IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode())
                 || handle.requiresOriginalSdkPublication()
                 || handle.baseSnapshotId() <= 0 && handle.baseSnapshotId() != -1
+                || head.revision().sizeBytes() <= 0
                 || head.revision().sizeBytes() > IcebergPublicationMetadata.MAX_METADATA_BYTES) {
             throw new IllegalArgumentException("Managed INSERT requires its exact table and metadata scope");
         }
-        var profile = IcebergStorageProfile.from(head.tableLocation(), StorageType.S3, resolved);
-        location = new ObjectLocation(profile, profile.prefix());
+        location = originalLocation(resolved, head);
+        var issuance = head.issuance();
+        spool = issuance.spool();
+        allocation = new IcebergIssuedWrite(issuance.taskSeal(), issuance.deployment(), issuance.tenant(),
+                handle.schemaName(), handle.tableName(), UUID.fromString(handle.tableUuid()), handle.baseSnapshotId(),
+                location.profile().type(), new CatalogObjectMembership.Scope(location.revisionScopeSha256(),
+                        head.tableLocation()),
+                issuance.outputSha256());
+        if (allocation.seal().getDeadlineEpochMs() != deadline) {
+            throw new IllegalArgumentException("Managed INSERT task deadline differs from its seal");
+        }
+        IcebergIssuedPageSink.requireHandle(allocation, handle);
+        long readback = Math.subtractExact(issuance.readBytes(), Math.multiplyExact(2L, head.revision().sizeBytes()));
+        long bytes = IcebergReservedFileIO.Limits.boundedSpool(issuance.spillBytes(),
+                Math.min(readback, issuance.writeBytes()));
+        limits = new IcebergReservedFileIO.Limits(bytes, bytes, WINDOW_BYTES, 1);
+        active();
         metadata = read(head);
         active();
         if (metadata.formatVersion() != head.formatVersion()
@@ -64,25 +82,30 @@ final class IcebergManagedInsert implements ManagedInsertFactory.Sink {
                         metadata, IcebergTableHandleFactory.parseSchema(handle)))) {
             throw new IllegalStateException("Managed INSERT differs from its selected Iceberg head");
         }
-        var issuance = head.issuance();
-        spool = issuance.spool();
-        allocation = new IcebergIssuedWrite(issuance.taskSeal(), issuance.deployment(), issuance.tenant(),
-                handle.schemaName(), handle.tableName(), UUID.fromString(handle.tableUuid()), handle.baseSnapshotId(),
-                StorageType.S3, new CatalogObjectMembership.Scope(location.revisionScopeSha256(), head.tableLocation()),
-                issuance.outputSha256());
-        if (allocation.seal().getDeadlineEpochMs() != deadline) {
-            throw new IllegalArgumentException("Managed INSERT task deadline differs from its seal");
+    }
+
+    /** Resolve only the declared provider and the previously selected immutable primary. Never open a catalog. */
+    static ObjectLocation originalLocation(Map<String, String> resolved, ManagedInsertFactory.Metadata head) {
+        var provider = StorageObjectScope.requireRemoteProvider(head.tableLocation());
+        String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
+        StorageObjectScope.object(scheme, resolved.get("warehouse"), head.tableLocation());
+        StorageObjectScope.object(scheme, head.tableLocation() + "/metadata", head.metadataLocation());
+        if (provider == StorageType.OSS) {
+            CatalogStorageRoutingContract.originalOssEncryptionOptions(resolved);
         }
-        long readback = Math.subtractExact(issuance.readBytes(), Math.multiplyExact(2L, head.revision().sizeBytes()));
-        long bytes = IcebergReservedFileIO.Limits.boundedSpool(issuance.spillBytes(),
-                Math.min(readback, issuance.writeBytes()));
-        limits = new IcebergReservedFileIO.Limits(bytes, bytes, WINDOW_BYTES, 1);
+        var profile = IcebergStorageProfile.from(head.tableLocation(), provider, resolved);
+        var route = new ObjectLocation(profile, profile.prefix());
+        var relative = route.requireRevisionPath(provider, head.revision());
+        if (!head.metadataLocation().equals(head.tableLocation() + "/" + relative)) {
+            throw new IllegalArgumentException("Managed INSERT receipt differs from its primary metadata location");
+        }
+        return route;
     }
 
     private TableMetadata read(ManagedInsertFactory.Metadata head) {
         var profile = location.profile();
-        var path = StorageObjectScope.object("s3", head.tableLocation(), head.metadataLocation());
-        var relative = path.substring(head.tableLocation().length() + 1);
+        var path = head.metadataLocation();
+        var relative = location.requireRevisionPath(profile.type(), head.revision());
         var revision = head.revision();
         try (var stores = ObjectStoreProviders.openExplicit(profile)) {
             var target = location.exactTarget(relative, revision.sizeBytes());

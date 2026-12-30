@@ -36,19 +36,24 @@ final class IcebergManagedSplit {
             throw new IllegalArgumentException("Expected one managed unpartitioned Iceberg declaration");
         }
         String root = original.location();
-        StorageObjectScope.object("s3", catalog.properties().get("warehouse"), root);
-        CatalogStorageRoutingContract.requireS3Routing(catalog.properties());
+        var provider = StorageObjectScope.requireRemoteProvider(root);
+        if (provider == StorageType.OSS) {
+            CatalogStorageRoutingContract.requireOssRouting(catalog.properties());
+        } else {
+            CatalogStorageRoutingContract.requireS3Routing(catalog.properties());
+        }
+        var route = IcebergReservedWritePlan.location(catalog, root);
+        String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
         var snapshot = original.currentSnapshot();
         if (!manifestList.receipt().uri().equals(snapshot.manifestListLocation())) {
             throw new IllegalArgumentException("Iceberg manifest list differs from the selected snapshot");
         }
-        var route = IcebergStorageProfile.exactTableLocation(root, StorageType.S3, catalog.properties());
         var roster = Map.of(metadata.receipt().uri(), metadata.receipt(),
                 manifestList.receipt().uri(), manifestList.receipt(), manifest.receipt().uri(), manifest.receipt(),
                 data.uri(), data);
         for (var member : roster.values()) {
-            StorageObjectScope.object("s3", root, member.uri());
-            route.requireRevisionPath(StorageType.S3, member.revision());
+            StorageObjectScope.object(scheme, root, member.uri());
+            route.requireRevisionPath(provider, member.revision());
         }
         var bodies = Map.of(metadata.receipt().uri(), metadata, manifestList.receipt().uri(), manifestList,
                 manifest.receipt().uri(), manifest);
