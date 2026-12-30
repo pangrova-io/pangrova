@@ -79,6 +79,12 @@ class ScopeTest(unittest.TestCase):
     def test_missing_before(self):
         self.assert_scope("f" * 40, self.base, None)
 
+    def test_ready_includes_earlier_draft_commits(self):
+        draft = self.commit(".pangrova/metastore-v17/qualification/rust/Cargo.lock", "changed")
+        final = self.commit("notes.md", "unrelated")
+        self.assert_scope(draft, final, False)
+        self.assert_scope(self.base, final, True, action="ready_for_review")
+
     def test_manual(self):
         self.assert_scope("", self.base, True, action="", event="workflow_dispatch")
 

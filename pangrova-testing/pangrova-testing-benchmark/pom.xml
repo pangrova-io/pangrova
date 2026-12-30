@@ -122,7 +122,7 @@
                             <goal>shade</goal>
                         </goals>
                         <configuration>
-                            <!-- CI launches this standalone JMH file; the reactor installs the thin module. -->
+                            <!-- Build the standalone harness for manual measurements. -->
                             <outputFile>${project.build.directory}/${uberjar.name}.jar</outputFile>
                             <createDependencyReducedPom>false</createDependencyReducedPom>
                             <transformers>

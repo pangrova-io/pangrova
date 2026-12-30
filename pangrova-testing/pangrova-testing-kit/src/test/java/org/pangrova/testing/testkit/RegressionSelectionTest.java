@@ -323,7 +323,7 @@ class RegressionSelectionTest {
         var workflow = Files.readString(ROOT.resolve(".github/workflows/ci.yml"));
         var imageStart = workflow.indexOf("  production-image:");
         var start = workflow.indexOf("  production-regression:");
-        var end = workflow.indexOf("  tpch-performance:", start);
+        var end = workflow.indexOf("  tpc-contracts:", start);
         assertThat(imageStart).isGreaterThanOrEqualTo(0);
         assertThat(start).isGreaterThan(imageStart);
         assertThat(end).isGreaterThan(start);
@@ -336,7 +336,8 @@ class RegressionSelectionTest {
                 "image-id=$image_id", "artifact=production-image-$GITHUB_RUN_ATTEMPT",
                 "name: ${{ steps.build.outputs.artifact }}");
         assertThat(production).contains(
-                "needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk]",
+                "needs: [change-scope, iceberg-sdk, linux-native, production-image, python-sdk, "
+                        + "historical-production-image, historical-oss-linked]",
                         "needs.iceberg-sdk.result == 'success'", "needs.linux-native.result == 'success'",
                         "needs.production-image.result == 'success'", "needs.python-sdk.result == 'success'",
                         "name: ${{ needs.production-image.outputs.artifact }}", "digest-mismatch: error",

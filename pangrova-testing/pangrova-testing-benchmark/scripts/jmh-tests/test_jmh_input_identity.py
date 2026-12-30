@@ -6,7 +6,7 @@ import unittest
 import warnings
 from zipfile import ZipFile
 
-spec = importlib.util.spec_from_file_location("recorder", Path(__file__).resolve().parents[3] / "pangrova-testing/pangrova-testing-benchmark/scripts/record-jmh-inputs.py")
+spec = importlib.util.spec_from_file_location("recorder", Path(__file__).resolve().parents[1] / "record-jmh-inputs.py")
 assert spec.loader
 r = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(r)

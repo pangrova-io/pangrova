@@ -100,7 +100,7 @@ jobs:
           CACHE_ID: ${{ needs.core.outputs.cached_sdk_id }}
         run: |
           set -euo pipefail
-          [[ "$CORE_RESULT" == success ]]
+          [[ "$CORE_RESULT" == success ]] || exit 1
           if [[ -n "$CACHE_RUN" ]]; then
             [[ "$SDK_RESULT" == skipped && -z "$CORE$SDK" &&
                "$CACHE_RUN" =~ ^[0-9]+$ && "$CACHE_REV" =~ ^[0-9a-f]{40}$ &&

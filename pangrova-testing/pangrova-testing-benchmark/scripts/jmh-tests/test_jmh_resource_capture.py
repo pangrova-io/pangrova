@@ -6,8 +6,8 @@ import sys
 import unittest
 
 
-RECORDER = Path(__file__).resolve().parents[3] / (
-    "pangrova-testing/pangrova-testing-benchmark/scripts/record-jmh-resources.py"
+RECORDER = Path(__file__).resolve().parents[1] / (
+    "record-jmh-resources.py"
 )
 
 

@@ -167,19 +167,21 @@ results. Full qualification remains separate from the closest regression.
 
 ### Reading a pull request run
 
-Each push to an open PR evaluates the cumulative PR diff. A later push may
-cancel an unfinished run. Start with **Validation result** on the current
-revision. Its dependencies show which checks ran.
+During development, **Draft checks** exercises the scope selector and checks
+shell syntax. Marking a PR ready for review starts
+validation of the complete PR diff, including edits made while it was a draft.
+Each subsequent push to a ready PR refreshes that selection and can cancel
+an unfinished run. Use **Validation result** on the current revision for review.
 Open **Select validation scope** to inspect the inputs. A failed, cancelled,
 missing or skipped required job blocks the result.
 
 | Change or failure | Where to look |
 |---|---|
-| Repository policy, doc references or behaviour | **Repository tooling checks** also runs dead-stub detection for runtime changes. |
+| Protocol compatibility or tooling | **Protocol and tooling tests** checks descriptors on runtime changes and runs tool tests when their inputs change. |
 | Documentation or site changes | **Website publication and links** builds the site and checks TypeScript. Pages deployment uses the same build steps on `main`. |
 | Lance compatibility | The SDK job compares its checkout with the commit that passed both protocol descriptor checks. |
 | Native function catalogue | Open the platform's retained catalogue and capture receipt. CI compares the original export byte for byte with the recorded inventory after binding the reference to the current protocol. The packaged Worker handshake runs separately. |
-| CLI packaging or static analysis | JDK 17 runs the packaged CLI against a local HTTP session. Java static analysis checks positive and negative SpotBugs filter matches. |
+| CLI packaging | JDK 17 runs the packaged CLI against a local HTTP session. |
 | Independent process tests | The production job runs each tagged selection in isolation and installs the tested Python 3.12 wheel for its SQL and Flight probes. |
 
 When adding an isolated test, apply `@Tag("native-runtime-owner")` to the
@@ -187,7 +189,17 @@ specific method or to the entire class if all its tests require a separate
 process. Update the corresponding image or linked OSS selection and run
 `RegressionSelectionTest`. Keep the other methods in the ordinary reactor.
 
-JMH builds the base and candidate on one runner and can start as soon as the
-Iceberg dependency check passes. The TPC transport check waits for the CLI
-artifact. Scheduled measurements use dedicated hardware. For a manual run,
-select the default branch and configure `TPC_BENCHMARK_CONFIG_DIR` first.
+### What runs separately
+
+Use local review tools for source layout, names, Checkstyle, SpotBugs and
+Rust formatting. CI checks results, test execution and compatibility across
+the selected environments. The TPC check verifies workload data, conversion
+and real HTTP and Flight behavior. SQL latency thresholds use the separate
+`latency-baseline` tag. Scheduled scale experiments use dedicated hardware.
+
+Build the JMH harness and check its measurement tools manually when needed.
+
+```bash
+mvn -pl :pangrova-testing-benchmark -am package -DskipTests
+python3 -B -m unittest discover -s pangrova-testing/pangrova-testing-benchmark/scripts/jmh-tests
+```

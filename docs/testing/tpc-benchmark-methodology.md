@@ -315,7 +315,7 @@ not generate reference truth or replace baselines automatically. For external
 Trino/Spark comparisons, stop competing engines and run their manifests sequentially
 under the same hardware lease; rotate the engine order between campaigns.
 
-PR check ID `tpch-performance` now verifies full workload, real Parquet, evidence
+PR check ID `tpc-contracts` now verifies full workload, real Parquet, evidence
 and persistent HTTP/Flight transport contracts. It does not claim a shared-runner
 SQL timing result. Actual scale regressions belong to the exclusive-host workflow.
 Existing Java latency smoke budgets and strict tail validation remain active.

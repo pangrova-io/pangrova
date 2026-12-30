@@ -94,8 +94,26 @@ def needs_lance_sdk(paths):
     return False
 
 
+def needs_tooling(paths):
+    return any(name.startswith((".pangrova/scripts/", ".github/workflows/", ".github/actions/",
+                                "pangrova-velox/test/PatchFlightTypes", "pangrova-velox/bin/"))
+               or name == ".pangrova/setup.sh" for name in paths)
+
+
+def is_local_policy(name):
+    return name.startswith(("config/checkstyle/", "config/spotbugs/")) or name == ".pangrova/modules.yaml"
+
+
+def is_manual_benchmark(name):
+    base = "pangrova-testing/pangrova-testing-benchmark/"
+    return name.startswith(base + "src/main/java/org/pangrova/testing/benchmark/jmh/") or (
+        name.startswith(base + "scripts/") and "jmh" in name[len(base):])
+
+
 def needs_runtime(paths):
     for name in paths:
+        if is_local_policy(name) or is_manual_benchmark(name):
+            continue
         # The SDK gate also owns documentation and fixtures inside its input trees.
         if needs_lance_sdk([name]):
             return True
@@ -104,15 +122,11 @@ def needs_runtime(paths):
         # These tools have their own checks in the lightweight lint job.
         if (name == ".pangrova/setup.sh" or name.startswith(".pangrova/scripts/")) and not name.startswith((
                 ".pangrova/scripts/tests/packaged-cli-runtime-test.py",
-                ".pangrova/scripts/tests/spotbugs-immutable-filter-test.py",
-                ".pangrova/scripts/tests/checkstyle-boundaries-test.py",
                 ".pangrova/scripts/stage-java-native-test-runtime.sh",
                 ".pangrova/scripts/stage-production-regression-native.sh",
                 ".pangrova/scripts/prepare-e2e-ai-image.py",
                 ".pangrova/scripts/record-feature-acceptance.py",
                 ".pangrova/scripts/run-oss-materialized-qualification.sh",
-                ".pangrova/scripts/check-native-boundaries.sh",
-                ".pangrova/scripts/check-native-includes.py",
                 ".pangrova/scripts/check-jni-declaration-symmetry.py",
                 ".pangrova/scripts/jni-symbol-symmetry.sh",
                 ".pangrova/scripts/record-native-capability-capture.py",
@@ -123,8 +137,6 @@ def needs_runtime(paths):
                 ".pangrova/scripts/linux-asan-stage.sh",
                 ".pangrova/scripts/tests/proto-descriptor-semantic-test.sh")):
             continue
-        if name.startswith("config/checkstyle/") or name.startswith("config/spotbugs/"):
-            return True
         if name in {".github/workflows/deploy-website.yml",
                     ".github/workflows/nightly-operator-fuzzer.yml"}:
             continue
@@ -155,8 +167,10 @@ def needs_native_checks(paths):
     return False
 
 
-def needs_performance(paths):
+def needs_tpc(paths):
     for name in paths:
+        if is_local_policy(name) or is_manual_benchmark(name):
+            continue
         path = PurePosixPath(name)
         # Runtime resources can be Markdown, and a source package may be named docs.
         if "/src/main/" in f"/{name}" or path.name == "pom.xml":
@@ -202,11 +216,12 @@ def needs_python_sdk(paths):
         for name in paths)
 
 
-def emit_scope(*, runtime, native, performance, python_sdk, lance_sdk, website):
+def emit_scope(*, runtime, native, tpc, python_sdk, lance_sdk, website, tooling):
+    print(f"tooling={str(tooling).lower()}")
     print(f"website={str(website).lower()}")
     print(f"runtime={str(runtime).lower()}")
     print(f"native={str(native).lower()}")
-    print(f"performance={str(performance).lower()}")
+    print(f"tpc={str(tpc).lower()}")
     print(f"python_sdk={str(python_sdk).lower()}")
     print(f"lance_sdk={str(lance_sdk).lower()}")
     print('linux_native=' + json.dumps(NATIVE_PLATFORMS[0], separators=(',', ':')))
@@ -222,7 +237,7 @@ def main():
     parser.add_argument("--head-ref", default="HEAD")
     args = parser.parse_args()
     if args.full:
-        emit_scope(runtime=True, native=True, performance=False, python_sdk=True, lance_sdk=True, website=False)
+        emit_scope(runtime=True, native=True, tpc=False, python_sdk=True, lance_sdk=True, website=False, tooling=True)
         return 0
     if not args.base_ref:
         parser.error("--base-ref is required unless --full is used")
@@ -239,8 +254,8 @@ def main():
         print(f"Cannot determine CI change scope: {error}", file=sys.stderr)
         return 1
     emit_scope(runtime=needs_runtime(paths), native=needs_native_checks(paths),
-               performance=needs_performance(paths), python_sdk=needs_python_sdk(paths),
-               lance_sdk=needs_lance_sdk(paths), website=needs_website(paths))
+               tpc=needs_tpc(paths), python_sdk=needs_python_sdk(paths),
+               lance_sdk=needs_lance_sdk(paths), website=needs_website(paths), tooling=needs_tooling(paths))
     return 0
 
 

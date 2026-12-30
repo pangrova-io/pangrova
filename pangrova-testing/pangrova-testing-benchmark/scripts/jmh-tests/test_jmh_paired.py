@@ -5,9 +5,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("paired", ROOT /
-    "pangrova-testing/pangrova-testing-benchmark/scripts/run-jmh-paired.py")
+    "run-jmh-paired.py")
 p = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(p)
 

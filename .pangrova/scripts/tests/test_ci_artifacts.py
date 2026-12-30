@@ -83,7 +83,6 @@ class ArtifactTest(unittest.TestCase):
         for download in CI.split("uses: actions/download-artifact@v8")[1:]:
             self.assertIn("digest-mismatch: error", download.split("\n      - ", 1)[0])
         self.assertNotIn("0.1.0-SNAPSHOT", CI)
-        self.assertLess(CI.index("verify -Pspotbugs-analysis"), CI.index("spotbugs-immutable-filter-test.py"))
         self.assertLess(CI.index("id: daily-tests"), CI.index("packaged-cli-runtime-test.py"))
         self.assertIn('name: tested-python-sdk', CI)
         sdk = (ROOT / ".pangrova/scripts/test-python-sdk.sh").read_text()

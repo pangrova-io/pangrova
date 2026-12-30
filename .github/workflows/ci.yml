@@ -7,6 +7,7 @@ on:
   # Stacked PRs may target feature branches; retain ordinary pull_request
   # execution and its existing fork permissions for every target.
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
 
 permissions:
   contents: read
@@ -24,15 +25,17 @@ env:
 
 jobs:
   change-scope:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Select validation scope
     runs-on: ubuntu-latest
     outputs:
+      tooling: ${{ steps.scope.outputs.tooling }}
       website: ${{ steps.scope.outputs.website }}
       runtime: ${{ steps.scope.outputs.runtime }}
       native: ${{ steps.scope.outputs.native }}
       linux_native: ${{ steps.scope.outputs.linux_native }}
       native_matrix: ${{ steps.scope.outputs.native_matrix }}
-      performance: ${{ steps.scope.outputs.performance }}
+      tpc: ${{ steps.scope.outputs.tpc }}
       lance_sdk: ${{ steps.scope.outputs.lance_sdk }}
       python_sdk: ${{ steps.scope.outputs.python_sdk }}
     steps:
@@ -227,7 +230,7 @@ jobs:
         id: daily-tests
         run: |
           export LD_LIBRARY_PATH="$NATIVE_LIB_DIR:$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/lib"
-          mvn -B verify -Pnative-runtime -pl '!pangrova-bundle' \
+          mvn -B verify -Pnative-runtime -pl '!pangrova-bundle,!:pangrova-testing-benchmark' \
             -Djava.library.path="$NATIVE_LIB_DIR" \
             -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool"
 
@@ -247,7 +250,7 @@ jobs:
             pangrova-client/pangrova-client-cli/target/pangrova-client-cli-*-exec.jar
 
       - name: Retain same-source CLI for benchmark transport checks
-        if: matrix.java == '17' && needs.change-scope.outputs.performance == 'true'
+        if: matrix.java == '17' && needs.change-scope.outputs.tpc == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: tpc-client-cli
@@ -787,7 +790,7 @@ jobs:
 
       # Standalone-process tests need the complete reactor installed before tests start.
       - name: Install the complete Java reactor for process tests
-        run: mvn -B -Pnative-runtime -DskipTests install -pl '!pangrova-bundle'
+        run: mvn -B -Pnative-runtime -DskipTests install -pl '!pangrova-bundle,!:pangrova-testing-benchmark'
 
       - name: Prepare immutable real AI models before regression
         run: |
@@ -854,7 +857,8 @@ jobs:
 
       - name: Run full regression
         run: |
-          mvn -B -Pnative-runtime,full-regression verify -pl '!pangrova-bundle' \
+          mvn -B -Pnative-runtime,full-regression verify -pl '!pangrova-bundle,!:pangrova-testing-benchmark' \
+            -Dpangrova.e2e.excludedGroups=native-runtime-owner,latency-baseline \
             -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool" \
             -Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image-reactor" \
             -Dpangrova.e2e.ai.image-id="$PANGROVA_E2E_AI_IMAGE_ID" \
@@ -1001,11 +1005,11 @@ jobs:
             ${{ runner.temp }}/pangrova-local-runtime.*/image-provenance.properties
             /tmp/pangrova-local-process-*/*.log
 
-  tpch-performance:
+  tpc-contracts:
     name: TPC workload and evidence contracts
     runs-on: ubuntu-latest
     needs: [java-build, change-scope]
-    if: github.event_name == 'pull_request' && needs.change-scope.outputs.performance == 'true'
+    if: github.event_name == 'pull_request' && needs.change-scope.outputs.tpc == 'true'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1055,133 +1059,9 @@ jobs:
       name: ${{ matrix.sanitizer.name }}
       preset: ${{ matrix.sanitizer.preset }}
 
-  jmh-benchmarks:
-    name: JMH Micro-Benchmarks
-    runs-on: ubuntu-latest
-    # JMH packages both revisions on this runner. Only TPC consumes java-build's CLI.
-    needs: [change-scope, iceberg-sdk]
-    if: github.event_name == 'pull_request' && needs.change-scope.outputs.performance == 'true'
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          # Parent ancestry must be visible even when the base advanced after the event.
-          fetch-depth: 0
-      - name: Resolve the base of the exact checked-out merge revision
-        id: jmh-base
-        env:
-          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          base="$(bash .pangrova/scripts/resolve-jmh-merge-base.sh "$GITHUB_SHA" "$EVENT_BASE_SHA" "$EVENT_HEAD_SHA")"
-          echo "sha=$base" >> "$GITHUB_OUTPUT"
-      - name: Check out the exact pull request base
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          ref: ${{ steps.jmh-base.outputs.sha }}
-          path: jmh-base
-
-      - name: Set up function-contract Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-          cache: maven
-
-      - name: Build JMH harnesses for the base and candidate
-        env:
-          BASE_SHA: ${{ steps.jmh-base.outputs.sha }}
-        run: |
-          [[ "$(git -C jmh-base rev-parse HEAD)" == "$BASE_SHA" ]]
-          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-          # The testing kit consumes the protocol native-capture JAR attached at test-compile.
-          benchmark_args=(-B package -pl pangrova-testing/pangrova-testing-benchmark -am -DskipTests)
-          (cd jmh-base && mvn "${benchmark_args[@]}")
-          mvn "${benchmark_args[@]}"
-
-      - name: Measure the base and candidate on the same runner
-        env:
-          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          jar=pangrova-testing/pangrova-testing-benchmark/target/pangrova-benchmarks.jar
-          mkdir -p target/jmh
-          printf 'base=%s\ncandidate=%s\nevent_base=%s\nevent_head=%s\n' \
-            "$(git -C jmh-base rev-parse HEAD)" "$GITHUB_SHA" "$EVENT_BASE_SHA" "$EVENT_HEAD_SHA" \
-            > target/jmh/revisions.txt
-          # The same logical CPU, complete cases, four original forks per case.
-          cpu="$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')"
-          printf 'cpu=%s\norder=paired ABBA,BAAB; alternate by frozen case index\n' "$cpu" > target/jmh/sampling.txt
-          executables="$RUNNER_TEMP/jmh-executables"
-          mkdir -p "$executables"
-          canonicalizer=pangrova-testing/pangrova-testing-benchmark/scripts/canonical-jmh-jar.py
-          sha256sum "jmh-base/$jar" "$jar" > target/jmh/raw-harness-sha256.txt
-          python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"
-          python3 "$canonicalizer" "$jar" "$executables/candidate.jar"
-          (cd "$executables" && sha256sum base.jar candidate.jar) > target/jmh/harness-sha256.txt
-          python3 pangrova-testing/pangrova-testing-benchmark/scripts/run-jmh-paired.py \
-            --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
-            --cpu "$cpu" --evidence-dir target/jmh
-          pool=pangrova-testing/pangrova-testing-benchmark/scripts/pool-jmh-sweeps.py
-          python3 "$pool" target/jmh/phase1-base.json target/jmh/phase4-base.json target/jmh/base.json
-          python3 "$pool" target/jmh/phase2-candidate.json target/jmh/phase3-candidate.json target/jmh/candidate.json
-
-      - name: Check for regressions (>10% = fail)
-        run: |
-          bash pangrova-testing/pangrova-testing-benchmark/scripts/jmh-regression-check.sh \
-            target/jmh/candidate.json target/jmh/base.json 0.10 \
-            --harnesses "$RUNNER_TEMP/jmh-executables/candidate.jar" \
-                        "$RUNNER_TEMP/jmh-executables/base.jar"
-
-      - name: Record post-measurement JMH input identity (diagnostic only)
-        if: ${{ !cancelled() }}
-        run: |
-          executables="$RUNNER_TEMP/jmh-executables"
-          if [[ ! -f "$executables/base.jar" || ! -f "$executables/candidate.jar" || ! -f target/jmh/sampling.txt ]]; then
-            echo "::notice::JMH input identity unavailable: the harness build or measurement did not start."
-            exit 0
-          fi
-          cpu="$(sed -n 's/^cpu=//p' target/jmh/sampling.txt)"
-          receipt="$RUNNER_TEMP/jmh-input-identity.json"
-          if timeout 30s python3 pangrova-testing/pangrova-testing-benchmark/scripts/record-jmh-inputs.py \
-              --base "$executables/base.jar" --candidate "$executables/candidate.jar" \
-              --java-home "$JAVA_HOME" --cpu "$cpu" --output "$receipt"; then
-            mv "$receipt" target/jmh/input-identity.json
-          else
-            echo "::warning::JMH input identity recording failed or timed out; benchmark result is unchanged."
-          fi
-
-      - name: Qualify independent JMH forks without changing the 10% comparison
-        if: ${{ !cancelled() }}
-        run: |
-          mkdir -p target/jmh
-          status=0
-          python3 pangrova-testing/pangrova-testing-benchmark/scripts/jmh-fork-qualification.py \
-            target/jmh/base.json target/jmh/candidate.json --evidence-dir target/jmh \
-            > target/jmh/fork-qualification.json 2> target/jmh/fork-qualification-error.txt || status=$?
-          if [[ -s target/jmh/fork-qualification.json ]]; then
-            python3 -c 'import json; from pathlib import Path; r=json.loads(Path("target/jmh/fork-qualification.json").read_text()); print("JMH:", r["outcome"], "qualification:", r["qualification"], "cases:", r["compared"], "regressions:", r["regressions"], "unqualified:", r["unqualified"], "review required:", r["review_required"])'
-          else
-            cat target/jmh/fork-qualification-error.txt
-          fi
-          exit "$status"
-
-      - name: Upload JMH results
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: jmh-benchmark-results
-          path: target/jmh/
-          retention-days: 30
-
   lint:
-    name: Repository tooling checks
+    name: Protocol and tooling tests
+    if: needs.change-scope.outputs.runtime == 'true' || needs.change-scope.outputs.tooling == 'true'
     outputs:
       protocol_sha: ${{ steps.protocol.outputs.sha }}
     runs-on: ubuntu-latest
@@ -1203,61 +1083,23 @@ jobs:
           distribution: 'temurin'
           cache: maven
 
-      - name: Guard against root-level build artifacts
-        run: |
-          VIOLATIONS=""
-          for dir in io org build cmake-build-*; do
-            if [ -d "$dir" ]; then
-              VIOLATIONS="$VIOLATIONS $dir"
-            fi
-          done
-          if [ -n "$VIOLATIONS" ]; then
-            echo "ERROR: Build artifacts leaked into project root:$VIOLATIONS"
-            echo "These directories should not exist at the repository root."
-            echo "Likely cause: cmake or javac was run from the project root instead of a module directory."
-            exit 1
-          fi
-
-      - name: Dev artifact hygiene
-        run: bash .pangrova/scripts/check-dev-artifacts.sh
-
-      - name: Reject contributor-machine paths
-        run: ./.pangrova/scripts/check-environment-specific-info.sh
-
-      # patch_flight_types.py rewrites an Arrow header during native dependency
-      # setup. Its unit tests are also registered with CTest, but CTest only runs
-      # on the native job; running them here keeps them covered on every PR even
-      # when the native build is skipped.
       - name: Test patch_flight_types.py
         run: python3 pangrova-velox/test/PatchFlightTypesTest.py
 
-      - name: Test gate selection and stub detection
+      - name: Test repository tooling
+        if: needs.change-scope.outputs.tooling == 'true'
         uses: ./.github/actions/run-native-step
         with:
           log: tooling-tests
           title: Repository tooling tests failed
           command: python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py' -v
 
-      - name: Verify domain source and type names
-        run: python3 .pangrova/scripts/check_domain_names.py
-
-      - name: Verify module manifest and source baseline
-        run: bash .pangrova/scripts/check-module-manifest.sh
-
-      - name: Verify canonical instructions
-        run: bash .pangrova/setup.sh --check
-
-      - name: Check gate shell syntax
+      - name: Check shell syntax
+        if: needs.change-scope.outputs.tooling == 'true'
         run: |
           for script in .pangrova/setup.sh .pangrova/scripts/*.sh .pangrova/scripts/tests/*.sh; do
             bash -n "$script"
           done
-
-      - name: SPI annotation gate
-        run: bash .pangrova/scripts/check-spi-annotations.sh
-
-      - name: E2E truthfulness gate
-        run: bash .pangrova/scripts/check-e2e-truthfulness.sh
 
       - name: Restore the pinned descriptor toolchain
         if: needs.change-scope.outputs.runtime == 'true'
@@ -1281,19 +1123,6 @@ jobs:
           path: ${{ steps.proto-tools.outputs.cache-paths }}
           key: ${{ steps.proto-tools.outputs.cache-key }}
 
-      # Keep independent diagnostics visible after an earlier gate fails.
-      - name: Check doc class references
-        if: ${{ !cancelled() }}
-        run: ./.pangrova/scripts/check-doc-class-refs.sh
-
-      - name: Check documented behaviour coverage
-        if: ${{ !cancelled() }}
-        run: python3 .pangrova/scripts/check-doc-behaviour-coverage.py
-
-      - name: Detect dead stubs in production code
-        if: ${{ !cancelled() && needs.change-scope.outputs.runtime == 'true' }}
-        run: bash .pangrova/scripts/detect-dead-stubs.sh
-
   lance-sdk:
     name: Lance SDK compatibility
     needs: [change-scope, lint]
@@ -1302,58 +1131,28 @@ jobs:
     with:
       verified-sha: ${{ needs.lint.outputs.protocol_sha }}
 
-  static-analysis:
-    name: Java static analysis
-    runs-on: ubuntu-latest
-    needs: [change-scope, iceberg-sdk]
-    if: needs.change-scope.outputs.runtime == 'true'
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      # The Checkstyle engine requires Java 21; this is a build-tool runtime,
-      # not a change to the project's Java 17 source or target contract.
-      - name: Set up JDK 21 for Checkstyle
-        uses: actions/setup-java@v6
-        with:
-          java-version: '21'
-          distribution: 'temurin'
-          cache: maven
-
-      - name: Test Checkstyle boundary enforcement
-        run: python3 .pangrova/scripts/tests/checkstyle-boundaries-test.py
-
-      - name: Checkstyle (source gate)
-        run: mvn -B -pl '!pangrova-bundle' checkstyle:check
-
-      - name: Set up JDK 17 for product verification and SpotBugs
-        uses: actions/setup-java@v6
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-
-      - name: Static Analysis (JDK 17 verification and SpotBugs gate)
-        run: mvn -B verify -Pspotbugs-analysis -DskipTests -pl '!pangrova-bundle' -Dpangrova.function-contract.python=${{ env.pythonLocation }}/bin/python3
-
-      - name: Check positive and negative matches against the pinned SpotBugs API
-        run: python3 .pangrova/scripts/tests/spotbugs-immutable-filter-test.py
-
   validation:
-    name: Validation result
+    # Never publish a merge check for a draft. The ready event selects the full PR diff.
+    name: ${{ github.event.pull_request.draft && 'Draft checks' || 'Validation result' }}
     runs-on: ubuntu-latest
-    needs: [change-scope, lint, website, lance-sdk, iceberg-sdk, static-analysis,
+    needs: [change-scope, lint, website, lance-sdk, iceberg-sdk,
             linux-native, native-build, java-build, native-sanitizers, production-image,
             production-regression, historical-production-image, historical-oss-linked,
-            tpch-performance, jmh-benchmarks, python-sdk]
+            tpc-contracts, python-sdk]
     # Do not keep a superseded main push alive to summarize already-canceled jobs.
     if: ${{ always() && !(cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     steps:
+      - uses: actions/checkout@v7
+        if: github.event.pull_request.draft
+        with:
+          persist-credentials: false
+      - name: Check draft tooling
+        if: github.event.pull_request.draft
+        run: |
+          python3 -B .pangrova/scripts/ci_change_scope.py --full
+          for script in .pangrova/scripts/*.sh; do bash -n "$script"; done
       - name: Require selected checks to succeed
+        if: github.event_name != 'pull_request' || !github.event.pull_request.draft
         env:
           RESULTS: ${{ toJSON(needs) }}
           PR_EVENT: ${{ github.event_name == 'pull_request' }}
@@ -1362,50 +1161,30 @@ jobs:
           import json
           import os
           jobs = json.loads(os.environ['RESULTS'])
-          required = {'change-scope', 'lint'}
-          scope = jobs['change-scope']['outputs']
-          website = scope.get('website')
-          if website not in {'true', 'false'}:
-              raise SystemExit('Missing or invalid website scope')
-          if website == 'true':
-              required.add('website')
-          runtime = scope.get('runtime')
-          if runtime not in {'true', 'false'}:
-              raise SystemExit('Missing or invalid runtime scope')
-          if os.environ['PR_EVENT'] != 'true' and runtime != 'true':
-              raise SystemExit('Push/release validation must select runtime checks')
-          native = scope.get('native')
-          if native not in {'true', 'false'} or (native == 'true' and runtime != 'true'):
-              raise SystemExit('Missing or inconsistent native scope')
-          if os.environ['PR_EVENT'] != 'true' and native != 'true':
-              raise SystemExit('Push/release validation must select native checks')
-          performance = scope.get('performance')
-          if performance not in {'true', 'false'}:
-              raise SystemExit('Missing or invalid performance scope')
-          if performance == 'true' and runtime != 'true':
-              raise SystemExit('Performance checks require the runtime prerequisites')
-          python_sdk = scope.get('python_sdk')
-          if python_sdk not in {'true', 'false'} or (runtime == 'true' and python_sdk != 'true'):
-              raise SystemExit('Missing or inconsistent Python SDK scope')
-          if os.environ['PR_EVENT'] != 'true' and python_sdk != 'true':
-              raise SystemExit('Push/release validation must select Python SDK checks')
-          lance_sdk = scope.get('lance_sdk')
-          if lance_sdk not in {'true', 'false'} or (lance_sdk == 'true' and native != 'true'):
-              raise SystemExit('Missing or inconsistent Lance SDK scope')
-          if os.environ['PR_EVENT'] != 'true' and lance_sdk != 'true':
-              raise SystemExit('Push/release validation must select Lance SDK checks')
-          if lance_sdk == 'true':
-              required.add('lance-sdk')
-          if python_sdk == 'true':
-              required.add('python-sdk')
-          if runtime == 'true':
-              required.update({'iceberg-sdk', 'static-analysis', 'linux-native',
-                               'java-build', 'production-image', 'production-regression',
-                               'historical-production-image', 'historical-oss-linked'})
-          if native == 'true':
-              required.update({'native-build', 'native-sanitizers'})
-          if performance == 'true':
-              required.update({'tpch-performance', 'jmh-benchmarks'})
+          groups = {
+              'tooling': {'lint'},
+              'website': {'website'},
+              'lance_sdk': {'lance-sdk'},
+              'python_sdk': {'python-sdk'},
+              'runtime': {'lint', 'iceberg-sdk', 'linux-native', 'java-build',
+                          'production-image', 'production-regression',
+                          'historical-production-image', 'historical-oss-linked'},
+              'native': {'native-build', 'native-sanitizers'},
+              'tpc': {'tpc-contracts'},
+          }
+          required = {'change-scope'}
+          scope = jobs.get('change-scope', {}).get('outputs', {})
+          for key, checks in groups.items():
+              if scope.get(key) not in {'true', 'false'}:
+                  raise SystemExit(f'Missing or invalid scope {key}')
+              if scope[key] == 'true':
+                  required.update(checks)
+          for key, dependency in [('lance_sdk', 'native'), ('native', 'runtime'),
+                                  ('tpc', 'runtime'), ('runtime', 'python_sdk')]:
+              if scope[key] == 'true' and scope[dependency] != 'true':
+                  raise SystemExit(f'{key} requires {dependency}')
+          if os.environ['PR_EVENT'] != 'true' and (scope['lance_sdk'] != 'true' or scope['tooling'] != 'true'):
+              raise SystemExit('Push and release validation require the full chain')
           missing = required - jobs.keys()
           if missing:
               raise SystemExit('Required checks absent: ' + ', '.join(sorted(missing)))

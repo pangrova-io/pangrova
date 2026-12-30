@@ -77,7 +77,7 @@ class ProtoToolchainCacheTest(unittest.TestCase):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         lance = (ROOT / ".github/workflows/lance-sdk-compatibility.yml").read_text()
         lint, sdk = ci.split("  lint:\n", 1)[1].split("  lance-sdk:\n", 1)
-        sdk = sdk.split("  static-analysis:\n", 1)[0]
+        sdk = sdk.split("  validation:\n", 1)[0]
         restore = lint.index("uses: ./.github/actions/prepare-proto-toolchain")
         verify = lint.index("bash .pangrova/scripts/proto-descriptor-diff.sh", restore)
         semantic = lint.index("bash .pangrova/scripts/tests/proto-descriptor-semantic-test.sh", verify)

@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-spec = importlib.util.spec_from_file_location("qualification", Path(__file__).resolve().parents[3] / "pangrova-testing/pangrova-testing-benchmark/scripts/jmh-fork-qualification.py")
+spec = importlib.util.spec_from_file_location("qualification", Path(__file__).resolve().parents[1] / "jmh-fork-qualification.py")
 q = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(q)
 

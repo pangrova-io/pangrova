@@ -4,9 +4,13 @@ actual="$(git rev-parse HEAD)"
 [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
 test "$actual" = "$EXPECTED_SHA"
 echo "tested-sha=$actual" >> "$GITHUB_OUTPUT"
-if [[ "$EVENT_NAME" == pull_request && "$EVENT_ACTION" == synchronize ]]; then
+if [[ "$EVENT_NAME" == pull_request ]]; then
   [[ "$BEFORE_SHA" =~ ^[0-9a-f]{40}$ ]]
   git cat-file -e "$BEFORE_SHA^{commit}"
+  # Use the whole branch on readiness, including draft work and large diffs.
+  if [[ "$EVENT_ACTION" != synchronize ]]; then
+    BEFORE_SHA="$(git merge-base "$BEFORE_SHA" "$actual")"
+  fi
   status=0
   git diff --quiet "$BEFORE_SHA" "$actual" -- \
     .pangrova/metastore-v17/qualification/rust \

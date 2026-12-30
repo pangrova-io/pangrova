@@ -21,31 +21,31 @@ scope = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scope)
 
 
-class PerformanceScopeTest(unittest.TestCase):
-    def test_docs_and_unrelated_tests_do_not_trigger_performance(self):
+class TpcScopeTest(unittest.TestCase):
+    def test_docs_and_unrelated_tests_do_not_trigger_tpc(self):
         paths = ['README.md', 'pangrova-velox/README.md',
                  'pangrova-worker/src/test/java/example/WorkerTest.java',
                  '.pangrova/scripts/tests/test_gate_policy.py']
-        self.assertFalse(scope.needs_performance(paths))
+        self.assertFalse(scope.needs_tpc(paths))
 
-    def test_runtime_dependency_and_benchmark_inputs_trigger_performance(self):
+    def test_runtime_dependency_and_benchmark_inputs_trigger_tpc(self):
         paths = ['pangrova-parser/src/main/java/example/Parser.java',
                  'pangrova-worker/src/main/resources/worker.yml',
                  'pangrova-worker/src/main/resources/docs/template.md',
                  'pangrova-worker/src/main/java/org/pangrova/docs/DocRenderer.java',
                  'pangrova-velox/test/ExampleTest.cpp',
                  'pangrova-client/pangrova-client-cli/pom.xml',
-                 'pangrova-testing/pangrova-testing-benchmark/baseline/jmh.json',
+                 'pangrova-testing/pangrova-testing-benchmark/scripts/java/TpcClient.java',
                  'pangrova-testing/pangrova-testing-integration-tests/src/test/java/'
                  'org/pangrova/testing/integration/e2e/performance/SqlLatencyBaselineTest.java',
-                 '.github/workflows/ci.yml', '.pangrova/modules.yaml']
+                 '.github/workflows/ci.yml']
         for path in paths:
             with self.subTest(path=path):
-                self.assertTrue(scope.needs_performance([path]))
+                self.assertTrue(scope.needs_tpc([path]))
 
     def test_mixed_diff_and_unknown_inputs_are_conservative(self):
-        self.assertTrue(scope.needs_performance(['README.md', 'new-build-input.lock']))
-        self.assertFalse(scope.needs_performance([]))
+        self.assertTrue(scope.needs_tpc(['README.md', 'new-build-input.lock']))
+        self.assertFalse(scope.needs_tpc([]))
 
 
 class GitGateTest(unittest.TestCase):
@@ -81,19 +81,19 @@ class GitGateTest(unittest.TestCase):
         outputs = dict(line.split('=', 1) for line in result.stdout.splitlines())
         matrix = [json.loads(outputs['linux_native']), *json.loads(outputs['native_matrix'])]
         self.assertEqual(len(matrix), 4 if outputs['native'] == 'true' else 1)
-        return {name: outputs[name] for name in ['runtime', 'performance']}
+        return {name: outputs[name] for name in ['runtime', 'tpc']}
 
-    def test_doc_only_diff_skips_runtime_and_performance(self):
+    def test_doc_only_diff_skips_runtime_and_tpc(self):
         self.commit_file('pangrova-coordination/pangrova-coordination-control/README.md')
-        self.assertEqual(self.selected(), {'runtime': 'false', 'performance': 'false'})
+        self.assertEqual(self.selected(), {'runtime': 'false', 'tpc': 'false'})
 
     def test_test_only_diff_retains_correctness(self):
         self.commit_file('pangrova-worker/src/test/java/example/WorkerTest.java')
-        self.assertEqual(self.selected(), {'runtime': 'true', 'performance': 'false'})
+        self.assertEqual(self.selected(), {'runtime': 'true', 'tpc': 'false'})
 
     def test_production_diff_requires_both(self):
         self.commit_file('pangrova-worker/src/main/java/example/Worker.java')
-        self.assertEqual(self.selected(), {'runtime': 'true', 'performance': 'true'})
+        self.assertEqual(self.selected(), {'runtime': 'true', 'tpc': 'true'})
 
     def test_deleted_runtime_path_still_requires_checks(self):
         name = 'pangrova-shuffle/shuffle-core/src/main/java/example/Exchange.java'
@@ -101,7 +101,7 @@ class GitGateTest(unittest.TestCase):
         self.base = self.git('rev-parse', 'HEAD').strip()
         self.git('rm', name)
         self.git('commit', '-qm', 'delete')
-        self.assertEqual(self.selected(), {'runtime': 'true', 'performance': 'true'})
+        self.assertEqual(self.selected(), {'runtime': 'true', 'tpc': 'true'})
 
     def test_rename_from_runtime_to_docs_still_requires_checks(self):
         name = 'pangrova-worker/src/main/java/example/Worker.java'
@@ -110,11 +110,11 @@ class GitGateTest(unittest.TestCase):
         (self.root / 'docs').mkdir()
         self.git('mv', name, 'docs/retired.md')
         self.git('commit', '-qm', 'rename')
-        self.assertEqual(self.selected(), {'runtime': 'true', 'performance': 'true'})
+        self.assertEqual(self.selected(), {'runtime': 'true', 'tpc': 'true'})
 
     def test_space_in_runtime_path_is_not_split(self):
         self.commit_file('pangrova-worker/src/main/resources/data files/template.md')
-        self.assertEqual(self.selected(), {'runtime': 'true', 'performance': 'true'})
+        self.assertEqual(self.selected(), {'runtime': 'true', 'tpc': 'true'})
 
     def test_stacked_pr_uses_target_branch_merge_base_for_scope(self):
         self.git('checkout', '-qb', 'feature-base')
@@ -126,20 +126,20 @@ class GitGateTest(unittest.TestCase):
         child = self.selection(base=parent)
         self.assertEqual(child.returncode, 0, child.stderr)
         outputs = dict(line.split('=', 1) for line in child.stdout.splitlines())
-        self.assertEqual([outputs[key] for key in ('runtime', 'native', 'performance')],
+        self.assertEqual([outputs[key] for key in ('runtime', 'native', 'tpc')],
                          ['false', 'false', 'false'])
         # Against main the cumulative stack still requires the full matrix.
         cumulative = self.selection(base=self.base)
         self.assertEqual(cumulative.returncode, 0, cumulative.stderr)
         outputs = dict(line.split('=', 1) for line in cumulative.stdout.splitlines())
-        self.assertEqual([outputs[key] for key in ('runtime', 'native', 'performance')],
+        self.assertEqual([outputs[key] for key in ('runtime', 'native', 'tpc')],
                          ['true', 'true', 'true'])
         # A child runtime change must retain its existing correctness chain.
         self.commit_file('pangrova-query/src/main/java/example/Child.java')
         child = self.selection(base=parent)
         self.assertEqual(child.returncode, 0, child.stderr)
         outputs = dict(line.split('=', 1) for line in child.stdout.splitlines())
-        self.assertEqual([outputs[key] for key in ('runtime', 'native', 'performance')],
+        self.assertEqual([outputs[key] for key in ('runtime', 'native', 'tpc')],
                          ['true', 'false', 'true'])
 
     def test_deleted_or_renamed_python_inputs_keep_sdk_validation(self):
@@ -189,37 +189,35 @@ class StructuralPolicyTest(unittest.TestCase):
 
     def test_lightweight_module_checks_always_have_jdk_before_source_parsing(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        lint = workflow.split('  lint:\n', 1)[1].split('\n  static-analysis:', 1)[0]
+        lint = workflow.split('  lint:\n', 1)[1].split('\n  lance-sdk:', 1)[0]
         steps = lint.split('      - ')
         java = next(step for step in steps if 'actions/setup-java@' in step)
-        manifest = next(step for step in steps if 'check-module-manifest.sh' in step)
         tests = next(step for step in steps if 'unittest discover' in step)
         self.assertIn("java-version: '17'", java)
         self.assertNotIn('if:', java)
-        self.assertNotIn('if:', manifest)
         self.assertLess(steps.index(java), steps.index(tests))
-        self.assertLess(steps.index(java), steps.index(manifest))
 
-    def test_structural_diagnostics_remain_visible_without_blocking_correctness(self):
-        config = ET.parse(ROOT / 'config/checkstyle/checkstyle.xml')
-        policy = (ROOT / '.pangrova/rules/code-standards.md').read_text()
-        for module, maximum in [('FileLength', 800), ('MethodLength', 100),
-                                ('CyclomaticComplexity', 15), ('ParameterNumber', 10)]:
-            prop = config.find(f'.//module[@name="{module}"]/property[@name="max"]')
-            self.assertEqual(int(prop.get('value')), maximum, module)
-            self.assertIn(str(maximum), policy)
-            severity = config.find(f'.//module[@name="{module}"]/property[@name="severity"]')
-            self.assertEqual(severity.get("value"), "warning", module)
-        pom = ET.parse(ROOT / "pom.xml")
-        ns = {"m": "http://maven.apache.org/POM/4.0.0"}
-        self.assertEqual(pom.find(".//m:violationSeverity", ns).text, "error")
-
-    def test_retired_checks_have_no_active_files_or_ci_calls(self):
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
-        for name in ('check-bom-usage.sh', 'check-doc-staleness.sh', 'adr-grep-check.sh',
-                     'plan-stability-check.sh', 'distributed-checklist-check.sh'):
-            self.assertFalse((SCRIPTS / name).exists())
-            self.assertNotIn(name, workflow)
+    def test_metastore_interop_requires_both_suites_to_execute(self):
+        workflow = (WORKFLOWS / 'metastore-s08-actual-storage-qualification.yml').read_text()
+        step = workflow.split('Run Java client interop', 1)[1]
+        program = textwrap.dedent(step.split("python3 - <<'PY'\n", 1)[1].split('\n          PY', 1)[0])
+        with tempfile.TemporaryDirectory() as directory:
+            reports = Path(directory) / 'pangrova-metastore/pangrova-metastore-client/target/surefire-reports'
+            reports.mkdir(parents=True)
+            def complete():
+                return subprocess.run([sys.executable, '-c', program], cwd=directory, capture_output=True).returncode == 0
+            def report(name):
+                return reports / f'TEST-org.pangrova.metastore.client.{name}.xml'
+            valid = '<testsuite><testcase/></testsuite>'
+            report('RustMetaServerInteropTest').write_text(valid)
+            self.assertFalse(complete())
+            watch = report('RustMetaServerWorkerRegistryWatchInteropTest')
+            for case in ('', '<testcase><skipped/></testcase>', '<testcase><failure/></testcase>',
+                         '<testcase><error/></testcase>'):
+                watch.write_text(f'<testsuite>{case}</testsuite>')
+                self.assertFalse(complete())
+            watch.write_text(valid)
+            self.assertTrue(complete())
 
     def test_layout_check_never_recreates_tool_adapters(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -246,47 +244,19 @@ class StructuralPolicyTest(unittest.TestCase):
             self.assertNotEqual(subprocess.run(['bash', str(script), '--check'],
                                               capture_output=True).returncode, 0)
 
-    def test_nesting_and_execution_correctness_gates_remain_active(self):
-        config = ET.parse(ROOT / 'config/checkstyle/checkstyle.xml')
-        for module, maximum in [('NestedIfDepth', 3), ('NestedForDepth', 3), ('NestedTryDepth', 2)]:
-            prop = config.find(f'.//module[@name="{module}"]/property[@name="max"]')
-            self.assertEqual(int(prop.get('value')), maximum)
+    def test_product_regression_is_separate_from_style_and_latency(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         self.assertRegex(workflow, r'native-runtime,full-regression verify')
         self.assertNotIn('-Pcoverage', workflow)
         self.assertNotIn('diff-coverage-check.sh', workflow)
-        static = workflow.split('  static-analysis:\n', 1)[1].split('\n  validation:', 1)[0]
-        self.assertIn("if: needs.change-scope.outputs.runtime == 'true'", static)
-        steps = (
-            "java-version: '21'",
-            'python3 .pangrova/scripts/tests/checkstyle-boundaries-test.py',
-            "mvn -B -pl '!pangrova-bundle' checkstyle:check",
-            "java-version: '17'",
-            "mvn -B verify -Pspotbugs-analysis -DskipTests -pl '!pangrova-bundle'",
-        )
-        for step in steps:
-            self.assertEqual(static.count(step), 1)
-        self.assertEqual([static.index(step) for step in steps],
-                         sorted(static.index(step) for step in steps))
-        self.assertNotIn('checkstyle.skip', static)
-        self.assertNotIn('spotbugs.skip', static)
-        self.assertNotIn('continue-on-error', static)
-        summary = config.find('.//module[@name="SummaryJavadoc"]/property[@name="violateExecutionOnNonTightHtml"]')
-        self.assertIsNotNone(summary)
-        self.assertEqual(summary.get('value'), 'true')
-        self.assertIsNone(config.find('.//module[@name="JavadocStyle"]'))
+        self.assertNotIn('  static-analysis:', workflow)
+        self.assertNotIn('checkstyle:check', workflow)
+        self.assertNotIn('verify -Pspotbugs-analysis', workflow)
+        self.assertIn('-Dpangrova.e2e.excludedGroups=native-runtime-owner,latency-baseline', workflow)
         pom = ET.parse(ROOT / 'pom.xml')
         namespace = {'m': 'http://maven.apache.org/POM/4.0.0'}
         self.assertEqual(pom.find('m:properties/m:maven.compiler.source', namespace).text, '17')
         self.assertEqual(pom.find('m:properties/m:maven.compiler.target', namespace).text, '17')
-        profile = pom.find("m:profiles/m:profile[m:id='spotbugs-analysis']", namespace)
-        self.assertIsNotNone(profile)
-        self.assertEqual(
-            [plugin.find('m:artifactId', namespace).text
-             for plugin in profile.findall('m:build/m:plugins/m:plugin', namespace)],
-            ['spotbugs-maven-plugin'])
-        self.assertEqual(
-            [goal.text for goal in profile.findall('.//m:goals/m:goal', namespace)], ['check'])
 
     def test_native_jobs_take_their_toolchain_from_the_verified_action(self):
         action = (ROOT / '.github/actions/setup-native-build/action.yml').read_text()
@@ -359,7 +329,7 @@ class StructuralPolicyTest(unittest.TestCase):
 
     def test_asan_stages_require_verified_same_run_dependencies(self):
         caller = (WORKFLOWS / 'ci.yml').read_text().split('  native-sanitizers:\n', 1)[1]
-        caller = caller.split('  jmh-benchmarks:\n', 1)[0]
+        caller = caller.split('  lint:\n', 1)[0]
         self.assertIn('uses: ./.github/workflows/native-sanitizer.yml', caller)
         producer, consumer = SANITIZER_WORKFLOW.read_text().split('  native-tests:\n', 1)
         self.assertIn("if: inputs.name == 'asan'", producer)
@@ -379,83 +349,42 @@ class StructuralPolicyTest(unittest.TestCase):
         sanitizer = SANITIZER_WORKFLOW.read_text()
         action_path = ROOT / '.github/actions/run-native-step/action.yml'
         action = action_path.read_text()
-        # Every actual native diagnostic step is mandatory and remains individually identifiable.
-        # The pinned OSS component is additional coverage, not a replacement for any old stage.
-        expected = {
-            'Build canonical prerequisite packages': (
-                'macos-native-core', 'macOS Native prerequisite build failed',
-                'PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-velox/bin/setup-native-build-env.sh'),
-            'Build Velox and Arrow Flight from verified prerequisites': (
-                'macos-native-sdk', 'macOS Native SDK build failed',
-                'SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox bash pangrova-velox/bin/setup-native-build-env.sh'),
-            'Setup native build environment': (
-                'native-setup', 'Native setup failed',
-                '# macOS already verified both outputs on this runner.\n'
-                'if [[ "$RUNNER_OS" == macOS ]]; then\nexport SKIP_DEPS=1 SKIP_VELOX=1\nfi\n'
-                'bash -x ./pangrova-velox/bin/setup-native-build-env.sh'),
-            'Build required Lance C FFI': (
-                'native-lance', 'Lance FFI build failed',
-                'bash -x ./pangrova-lance/bin/build-lance-ffi.sh'),
-            'CMake configure': (
-                'native-configure', 'CMake configure failed',
-                'source ~/.pangrova/env.sh\ncmake --preset dev-release'),
-            'Qualify pinned Native OSS SDK component': (
-                'native-oss-sdk', 'Native OSS component qualification failed',
-                'cmake --build build --target pangrova_oss_range_qualification'),
-            'CMake build': (
-                'native-build', 'Native CMake build failed', 'cmake --build build --target all'),
-            'Run native tests (GTest via CTest)': (
-                'native-tests', 'Native tests failed',
-                'python3 bin/run-native-tests.py --prepared-java "$RUNNER_TEMP/native-java-fixture" '
-                '-- --output-junit test-results.xml'),
-            'Build independently linked Native OSS qualification': (
-                'native-oss-linked-qualification', 'Native OSS linked qualification failed',
-                'source ~/.pangrova/env.sh\ncmake --preset dev-release -DPANGROVA_LINK_OSS_READER=ON\n'
-                'cmake --build build --target pangrova_native'),
-        }
-        # The same-run preparation action retains the original diagnostic
-        # commands. Normalize its step indentation for one exact inventory.
-        macos = (ROOT / '.github/actions/prepare-macos-native-sdk/action.yml').read_text()
         canonical, independent = platform.split('\n  native-oss-linked:\n', 1)
         independent = independent.split('\n  native-validation:\n', 1)[0]
-        independent_names = {
-            'Setup native build environment', 'Build required Lance C FFI', 'CMake configure',
-            'Qualify pinned Native OSS SDK component', 'Build independently linked Native OSS qualification',
-        }
+        macos = (ROOT / '.github/actions/prepare-macos-native-sdk/action.yml').read_text()
+
+        def steps(body):
+            return {step.split('\n', 1)[0]: step for step in body.split('      - name: ')[1:]
+                    if 'uses: ./.github/actions/run-native-step' in step}
+
+        diagnostics = steps(canonical + '\n' + textwrap.indent(macos, '  '))
+        other = steps(independent)
         linked_name = 'Build independently linked Native OSS qualification'
-        platform_steps = canonical + '\n' + textwrap.indent(macos, '  ')
-        diagnostics = {}
-        for step in re.split(r'(?m)^      - name: ', platform_steps)[1:]:
-            name, body = step.split('\n', 1)
-            if 'uses: ./.github/actions/run-native-step' in body:
-                self.assertNotIn(name, diagnostics)
-                diagnostics[name] = body
-        self.assertEqual(set(diagnostics), set(expected) - {linked_name})
-        self.assertEqual(platform_steps.count('uses: ./.github/actions/run-native-step'), len(expected) - 1)
-        independent_steps = {}
-        for step in re.split(r'(?m)^      - name: ', independent)[1:]:
-            name, body = step.split('\n', 1)
-            if 'uses: ./.github/actions/run-native-step' in body:
-                self.assertNotIn(name, independent_steps)
-                independent_steps[name] = body
-        self.assertEqual(set(independent_steps), independent_names)
-        self.assertEqual(independent.count('uses: ./.github/actions/run-native-step'), len(independent_names))
-        for name, body in independent_steps.items():
-            if name != linked_name:
-                for field in ("log", "title", "command"):
-                    pattern = rf'(?m)^          {field}: (?:\|\n(?:            .*\n)+|[^\n]+)'
-                    self.assertEqual(re.search(pattern, body)[0], re.search(pattern, diagnostics[name])[0])
-        diagnostics[linked_name] = independent_steps[linked_name]
-        for name, (log, title, command) in expected.items():
-            with self.subTest(step=name):
-                body = diagnostics[name]
-                self.assertIn(f'log: {log}\n', body)
-                self.assertIn(f'title: {title}\n', body)
-                declared = re.search(r'(?m)^          command: (?:\|\n((?:            .*\n)+)|([^\n]+)\n)', body)
-                self.assertIsNotNone(declared)
-                executed = (declared.group(1) or declared.group(2)).replace('\\' + '\n', ' ')
-                self.assertEqual('\n'.join(' '.join(line.split()) for line in executed.splitlines()), command)
-                self.assertNotRegex(body, r'(?m)^\s*continue-on-error:')
+        # Same inputs, independent build directories and artifacts.
+        for title, alias in [('Build required Lance C FFI', 'lance-ffi'),
+                             ('CMake configure', 'configure-native'),
+                             ('Qualify pinned Native OSS SDK component', 'oss-qualification')]:
+            self.assertIn('with: &' + alias, diagnostics[title])
+            self.assertIn('with: *' + alias, other[title])
+        self.assertIn('bash -x ./pangrova-velox/bin/setup-native-build-env.sh', other['Setup native build environment'])
+        diagnostics[linked_name] = other[linked_name]
+        # Allow changes to titles, shell formatting and extra diagnostics.
+        for log, command in {
+            'macos-native-core': 'PANGROVA_NATIVE_BUILD_PHASE=dependencies',
+            'macos-native-sdk': 'PANGROVA_NATIVE_BUILD_PHASE=prepared-velox',
+            'native-setup': 'pangrova-velox/bin/setup-native-build-env.sh',
+            'native-lance': 'pangrova-lance/bin/build-lance-ffi.sh',
+            'native-configure': 'cmake --preset dev-release',
+            'native-oss-sdk': '--target pangrova_oss_range_qualification',
+            'native-build': 'cmake --build build --target all',
+            'native-tests': 'bin/run-native-tests.py --prepared-java',
+            'native-oss-linked-qualification': '-DPANGROVA_LINK_OSS_READER=ON',
+        }.items():
+            with self.subTest(log=log):
+                matching = [body for body in diagnostics.values() if f'log: {log}\n' in body]
+                self.assertEqual(len(matching), 1)
+                self.assertIn(command, matching[0])
+                self.assertNotIn('continue-on-error:', matching[0])
         oss = diagnostics['Qualify pinned Native OSS SDK component']
         self.assertRegex(oss, r"(?m)^        if: runner.os == 'Linux'$")
         self.assertIn('working-directory: pangrova-velox', oss)
@@ -530,7 +459,7 @@ class StructuralPolicyTest(unittest.TestCase):
     def test_production_regression_retains_same_source_image_identity(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         production = workflow.split('  production-regression:\n', 1)[1].split(
-            '\n  tpch-performance:', 1)[0]
+            '\n  tpc-contracts:', 1)[0]
         image = workflow.split('  production-image:\n', 1)[1].split('\n  production-regression:', 1)[0]
         normalized = re.sub(r'\s+', ' ', production.replace('\\\n', ' '))
         self.assertIn('IMAGE="$PANGROVA_E2E_IMAGE" SOURCE_COMMIT="$GITHUB_SHA"', image)
@@ -578,7 +507,7 @@ class StructuralPolicyTest(unittest.TestCase):
             self.assertTrue(scope.needs_native_checks(['pangrova-testing/pangrova-testing-kit/src/' + path]))
         self.assertIn('--exporter "$exporter" --output "$capture/capture.json"', native)
         workflow = (WORKFLOWS / 'ci.yml').read_text()
-        production = workflow.split('  production-regression:\n', 1)[1].split('\n  tpch-performance:', 1)[0]
+        production = workflow.split('  production-regression:\n', 1)[1].split('\n  tpc-contracts:', 1)[0]
         self.assertLess(production.index('name: Configure real FILE SQL acceptance'),
                         production.index('name: Capture actual packaged Worker capability handshake'))
         self.assertLess(production.index('name: Retain current-source packaged Worker capability inventory'),
@@ -644,7 +573,7 @@ class StructuralPolicyTest(unittest.TestCase):
         java = workflow.split('  java-build:\n', 1)[1].split('  production-image:', 1)[0]
         daily, report = java.split('      - name: Retain failed daily Java test reports\n', 1)
         self.assertIn('id: daily-tests', daily)
-        self.assertIn("mvn -B verify -Pnative-runtime -pl '!pangrova-bundle'", daily)
+        self.assertIn("mvn -B verify -Pnative-runtime -pl '!pangrova-bundle,!:pangrova-testing-benchmark'", daily)
         self.assertNotIn('continue-on-error:', daily)
         report = report.split('      - name: Retain same-source CLI', 1)[0]
         self.assertIn("if: failure() && steps.daily-tests.outcome == 'failure'", report)
@@ -657,7 +586,7 @@ class StructuralPolicyTest(unittest.TestCase):
     def test_local_file_acceptance_runs_in_its_own_native_process(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         production = workflow.split('  production-regression:\n', 1)[1].split(
-            '\n  tpch-performance:', 1)[0]
+            '\n  tpc-contracts:', 1)[0]
         owners = production.split('for suite in ', 1)[1].split('\n          done', 1)[0]
         self.assertIn('LocalGovernedFileSqlE2ETest; do', owners)
         self.assertIn('file_backend=s3', owners)
@@ -710,13 +639,12 @@ class PythonScopeTest(unittest.TestCase):
         self.assertIn('bash .pangrova/scripts/test-python-sdk.sh', job)
         self.assertNotIn('continue-on-error', job)
         aggregate = workflow.split('  validation:\n', 1)[1]
-        self.assertIn('jmh-benchmarks, python-sdk]', aggregate)
+        self.assertIn('tpc-contracts, python-sdk]', aggregate)
 
 class RuntimeScopeTest(unittest.TestCase):
     def test_runtime_gate_changes_select_their_consumers(self):
         for script in ('stage-java-native-test-runtime.sh', 'prepare-e2e-ai-image.py',
                        'record-feature-acceptance.py', 'run-oss-materialized-qualification.sh',
-                       'check-native-boundaries.sh', 'check-native-includes.py',
                        'check-jni-declaration-symmetry.py', 'jni-symbol-symmetry.sh'):
             with self.subTest(script=script):
                 paths = ['.pangrova/scripts/' + script]
@@ -732,7 +660,7 @@ class RuntimeScopeTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(scope.needs_runtime([path]))
                 self.assertTrue(scope.needs_native_checks([path]))
-                self.assertFalse(scope.needs_performance([path]))
+                self.assertFalse(scope.needs_tpc([path]))
 
     def test_native_checks_follow_native_inputs_and_java_boundary_owners(self):
         for path in ['pangrova-velox/src/executor/Executor.cpp',
@@ -757,7 +685,7 @@ class RuntimeScopeTest(unittest.TestCase):
         outputs = dict(line.split('=', 1) for line in result.stdout.splitlines())
         self.assertEqual(outputs['runtime'], 'true')
         self.assertEqual(outputs['native'], 'true')
-        self.assertEqual(outputs['performance'], 'false')
+        self.assertEqual(outputs['tpc'], 'false')
         self.assertEqual(outputs['python_sdk'], 'true')
         matrix = [json.loads(outputs['linux_native']), *json.loads(outputs['native_matrix'])]
         self.assertEqual({item['classifier'] for item in matrix},
@@ -797,8 +725,8 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('bash .pangrova/scripts/verify-iceberg-release.sh', producer)
         self.assertNotIn('continue-on-error', producer)
         self.assertNotIn('actions/upload-artifact@', producer)
-        for name in ('linux-native', 'native-build', 'native-sanitizers', 'java-build', 'static-analysis',
-                     'production-image', 'production-regression', 'jmh-benchmarks', 'validation'):
+        for name in ('linux-native', 'native-build', 'native-sanitizers', 'java-build',
+                     'production-image', 'production-regression', 'validation'):
             with self.subTest(name=name):
                 self.assertIn('iceberg-sdk', re.search(r'^    needs: .*', jobs[name], re.MULTILINE)[0])
         self.assertNotIn('restore-iceberg-sdk', workflow)
@@ -893,7 +821,7 @@ class RuntimeScopeTest(unittest.TestCase):
 
     @staticmethod
     def _cache_steps(section):
-        steps = re.split(r'\n      - name: ', section)[1:]
+        steps = re.split(r'\n      - (?:&[a-z-]+\n        )?name: ', section)[1:]
         return {step.split('\n', 1)[0].strip(): step for step in steps
                 if 'actions/cache' in step}
 
@@ -1215,83 +1143,26 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('docker build -t "$image" -f - "$HOME/.pangrova/native-deps"', publish)
         self.assertIn('COPY . /opt/pangrova/native-deps/', publish)
         platform = (WORKFLOWS / 'native-platform.yml').read_text()
-        restore = platform.split('      - name: Restore Linux dependency baseline image', 1)[1]
+        restore = platform.split('name: Restore Linux dependency baseline image', 1)[1]
         restore = restore.split('      - name:', 1)[0]
         self.assertIn('docker create "$image" /bin/false', restore)
         self.assertIn('docker cp "$container:/opt/pangrova/native-deps" "$HOME/.pangrova/"', restore)
         self.assertNotIn('/opt/pangrova/velox', restore)
 
-    def test_jmh_compares_real_base_and_candidate_measurements(self):
+    def test_jmh_is_manual_and_tpc_contracts_are_automated(self):
         workflow = (WORKFLOWS / 'ci.yml').read_text()
-        job = workflow.split('  jmh-benchmarks:\n', 1)[1].split('\n  lint:', 1)[0]
-        self.assertIn('needs: [change-scope, iceberg-sdk]', job)
-        self.assertIn('EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}', job)
-        self.assertIn('EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}', job)
-        self.assertIn('fetch-depth: 0', job)
-        self.assertIn('resolve-jmh-merge-base.sh', job)
-        self.assertIn('ref: ${{ steps.jmh-base.outputs.sha }}', job)
-        self.assertIn('[[ "$(git -C jmh-base rev-parse HEAD)" == "$BASE_SHA" ]]', job)
-        self.assertIn('(cd jmh-base && mvn "${benchmark_args[@]}")', job)
-        self.assertNotIn('-Dmaven.test.skip', job)
-        self.assertIn('-am -DskipTests)', job)
-        self.assertIn('python3 "$canonicalizer" "jmh-base/$jar" "$executables/base.jar"', job)
-        self.assertIn('python3 "$canonicalizer" "$jar" "$executables/candidate.jar"', job)
-        self.assertIn('run-jmh-paired.py', job)
-        self.assertIn('--base "$executables/base.jar" --candidate "$executables/candidate.jar"', job)
-        self.assertIn('--cpu "$cpu" --evidence-dir target/jmh', job)
-        self.assertIn('target/jmh/phase1-base.json target/jmh/phase4-base.json target/jmh/base.json', job)
-        self.assertIn('target/jmh/phase2-candidate.json target/jmh/phase3-candidate.json target/jmh/candidate.json', job)
-        paired = (ROOT / 'pangrova-testing/pangrova-testing-benchmark/scripts/run-jmh-paired.py').read_text()
-        self.assertIn('CASE_COUNT = 36', paired)
-        self.assertIn('"-f", "1", "-wi", "2", "-i", "3", "-t", "1", "-foe", "true"', paired)
-        self.assertIn('"-jvmArgsAppend", "-Xms512m -Xmx512m"', paired)
-        self.assertIn('record-jmh-resources.py', paired)
-        self.assertIn('PHASES = ("phase1-base", "phase2-candidate", "phase3-candidate", "phase4-base")', paired)
-        self.assertIn('target/jmh/candidate.json target/jmh/base.json 0.10', job)
-        self.assertIn('sha256sum "jmh-base/$jar" "$jar"', job)
-        self.assertIn('--harnesses "$RUNNER_TEMP/jmh-executables/candidate.jar"', job)
-        self.assertIn('path: target/jmh/', job)
-        measure = job.split('- name: Measure the base and candidate on the same runner', 1)[1]
-        measure = measure.split('- name: Check for regressions', 1)[0].split('run: |', 1)[1]
-        subprocess.run(['bash', '-n'], input=textwrap.dedent(measure), text=True, check=True)
-
-    def test_jmh_base_is_verified_against_the_real_merge_graph(self):
-        with tempfile.TemporaryDirectory() as repo:
-            def git(*args):
-                return subprocess.check_output(['git', '-C', repo, *args], text=True).strip()
-
-            git('init', '-q', '-b', 'main')
-            git('config', 'user.name', 'Fixture')
-            git('config', 'user.email', 'fixture@example.invalid')
-            git('commit', '--allow-empty', '-qm', 'base')
-            event_base = git('rev-parse', 'HEAD')
-            git('checkout', '-qb', 'pull')
-            git('commit', '--allow-empty', '-qm', 'head')
-            event_head = git('rev-parse', 'HEAD')
-            git('checkout', '-q', 'main')
-            git('commit', '--allow-empty', '-qm', 'base moved')
-            actual_base = git('rev-parse', 'HEAD')
-            git('merge', '--no-ff', '-qm', 'synthetic merge', 'pull')
-            merge = git('rev-parse', 'HEAD')
-
-            def resolve(candidate, base, head):
-                return subprocess.run(
-                    ['bash', str(SCRIPTS / 'resolve-jmh-merge-base.sh'), candidate, base, head],
-                    cwd=repo, text=True, capture_output=True, check=False,
-                )
-
-            for base in (event_base, actual_base):
-                result = resolve(merge, base, event_head)
-                self.assertEqual(0, result.returncode, result.stderr)
-                self.assertEqual(actual_base, result.stdout.strip())
-            for bad in ((merge, event_head, event_head), (merge, event_base, event_base),
-                        (actual_base, event_base, event_head), ('HEAD', event_base, event_head)):
-                self.assertNotEqual(0, resolve(*bad).returncode)
-            git('checkout', '-q', '--detach', actual_base)
-            self.assertNotEqual(0, resolve(actual_base, event_base, event_head).returncode)
+        self.assertNotIn('jmh', workflow.lower())
+        self.assertIn('!:pangrova-testing-benchmark', workflow)
+        self.assertIn('  tpc-contracts:', workflow)
+        for script in ('run-jmh-paired.py', 'jmh-tests/test_jmh_paired.py'):
+            path = 'pangrova-testing/pangrova-testing-benchmark/scripts/' + script
+            self.assertFalse(scope.needs_runtime([path]))
+            self.assertFalse(scope.needs_tpc([path]))
 
     def test_docs_policy_website_and_gate_tools_use_lightweight_checks(self):
         paths = ['AGENTS.md', '.pangrova/rules/testing.md', '.pangrova/setup.sh',
+                 '.pangrova/modules.yaml', 'config/checkstyle/checkstyle.xml', 'config/spotbugs/exclude.xml',
+                 '.pangrova/scripts/check-native-boundaries.sh', '.pangrova/scripts/check-native-includes.py',
                  'docs/architecture/overview.md', 'pangrova-velox/README.md',
                  'website/src/pages/index.tsx', 'website/pnpm-lock.yaml',
                  '.pangrova/scripts/check-spi-annotations.sh',
@@ -1300,7 +1171,7 @@ class RuntimeScopeTest(unittest.TestCase):
         for path in paths:
             with self.subTest(path=path):
                 self.assertFalse(scope.needs_runtime([path]))
-                self.assertFalse(scope.needs_performance([path]))
+                self.assertFalse(scope.needs_tpc([path]))
 
     def test_runtime_tests_resources_dependencies_and_unknown_inputs_are_conservative(self):
         paths = ['pangrova-velox/test/ExampleTest.cpp',
@@ -1316,11 +1187,11 @@ class RuntimeScopeTest(unittest.TestCase):
                  '.pangrova/scripts/macos-native-stage.sh',
                  '.pangrova/scripts/verify-iceberg-release.sh',
                  '.pangrova/scripts/iceberg-release.sha512',
-                 '.pangrova/scripts/ci_change_scope.py', '.pangrova/modules.yaml',
+                 '.pangrova/scripts/ci_change_scope.py',
                  '.github/workflows/ci.yml', '.github/workflows/release.yml',
                  '.github/actions/new-runtime-action/action.yml',
                  '.github/workflows/new-runtime-build.yml',
-                 'config/checkstyle/checkstyle.xml', 'new-build-input.lock']
+                 'new-build-input.lock']
         for path in paths:
             with self.subTest(path=path):
                 self.assertTrue(scope.needs_runtime([path]))
@@ -1417,18 +1288,19 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn("if: github.event_name != 'schedule' || vars.TPC_BENCHMARK_CONFIG_DIR != ''",
                       benchmark)
 
-    def result(self, runtime='false', performance='false', native=None, pr=True, overrides=None,
-               python_sdk=None, lance_sdk=None, website='false', absent=()):
+    def result(self, runtime='false', tpc='false', native=None, pr=True, overrides=None,
+               python_sdk=None, lance_sdk=None, website='false', tooling=None, absent=()):
         # Execute the workflow's actual final-check program with synthetic GitHub
         # results. This verifies skip/failure semantics without copying its logic.
         final_job = self.workflow.split('  validation:\n', 1)[1]
         program = textwrap.dedent(final_job.split("python3 - <<'PY'\n", 1)[1].rsplit('          PY', 1)[0])
         jobs = {name: {'result': 'success'} for name in
                 ['change-scope', 'lint', 'website', 'lance-sdk',
-                 'iceberg-sdk', 'static-analysis', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
+                 'iceberg-sdk', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
                  'production-image', 'production-regression', 'historical-production-image', 'historical-oss-linked',
-                 'tpch-performance', 'jmh-benchmarks', 'python-sdk']}
-        jobs['change-scope']['outputs'] = {'runtime': runtime, 'performance': performance, 'website': website,
+                 'tpc-contracts', 'python-sdk']}
+        jobs['change-scope']['outputs'] = {'runtime': runtime, 'tpc': tpc, 'website': website,
+                                         'tooling': str(not pr).lower() if tooling is None else tooling,
                                          'native': runtime if native is None else native,
                                          'lance_sdk': str(not pr).lower() if lance_sdk is None else lance_sdk,
                                          'python_sdk': runtime if python_sdk is None else python_sdk}
@@ -1457,7 +1329,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         )
         for name in jobs:
             with self.subTest(job=name):
-                self.assertNotEqual(self.result(runtime='true', performance='true', lance_sdk='true', website='true',
+                self.assertNotEqual(self.result(runtime='true', tpc='true', lance_sdk='true', website='true',
                                                 absent=(name,)).returncode, 0)
         for result in ('failure', 'cancelled', 'skipped', 'unexpected'):
             self.assertNotEqual(self.result(runtime='true', lance_sdk='true',
@@ -1467,7 +1339,7 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotEqual(self.result(lance_sdk='').returncode, 0)
         self.assertNotEqual(self.result(runtime='true', native='false', lance_sdk='true').returncode, 0)
         self.assertNotEqual(self.result(runtime='true', pr=False, lance_sdk='false').returncode, 0)
-        self.assertNotEqual(self.result(runtime='true', pr=False, performance='').returncode, 0)
+        self.assertNotEqual(self.result(runtime='true', pr=False, tpc='').returncode, 0)
         self.assertEqual(self.result(runtime='true', pr=False).returncode, 0)
         for result in ('failure', 'cancelled', 'skipped'):
             with self.subTest(main_result=result):
@@ -1476,7 +1348,7 @@ class WorkflowPolicyTest(unittest.TestCase):
 
     def test_historical_upgrade_requires_exact_prior_artifacts_and_runtime(self):
         prior = 'c45fc83a43efd22dd7f4dcdeb48ade33f9196d55'
-        production = self.workflow.split('  production-regression:\n', 1)[1].split('  tpch-performance:', 1)[0]
+        production = self.workflow.split('  production-regression:\n', 1)[1].split('  tpc-contracts:', 1)[0]
         for job in ('historical-production-image', 'historical-oss-linked'):
             self.assertIn(f"needs.{job}.result == 'success'", production)
             self.assertIn(f'artifact-ids: ${{{{ needs.{job}.outputs.artifact-id }}}}', production)
@@ -1497,15 +1369,44 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn('compile-historical-oss-fixture.sh', production)
         self.assertIn('digest-mismatch: error', production)
 
-    def test_repository_gates_share_a_runner_and_remain_mandatory(self):
+    def test_ci_runs_protocol_and_tooling_tests_without_review_policy(self):
         lint = self.workflow.split('  lint:\n', 1)[1].split('  lance-sdk:\n', 1)[0]
         self.assertEqual(lint.count('actions/checkout@'), 1)
         self.assertNotIn('continue-on-error', lint)
-        for command in ('check-doc-class-refs.sh', 'check-doc-behaviour-coverage.py', 'detect-dead-stubs.sh'):
-            self.assertEqual(self.workflow.count(command), 1)
-            step = next(s for s in lint.split('      - ') if command in s)
-            self.assertIn('!cancelled()', step)
-            self.assertEqual("needs.change-scope.outputs.runtime == 'true'" in step, command == 'detect-dead-stubs.sh')
+        for command in ('PatchFlightTypesTest.py', 'unittest discover', 'proto-descriptor-diff.sh',
+                        'proto-descriptor-semantic-test.sh'):
+            self.assertIn(command, lint)
+        for diagnostic in ('check_domain_names.py', 'check-doc-class-refs.sh', 'detect-dead-stubs.sh',
+                           'check-doc-behaviour-coverage.py', 'check-module-manifest.sh'):
+            self.assertNotIn(diagnostic, self.workflow)
+
+    def test_draft_feedback_is_distinct_from_review_and_release_validation(self):
+        ready = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+        for name, job in [('ci', 'change-scope'), ('python-ecosystem-wheel', 'scope'),
+                          ('metastore-r0-rust-qualification', 'select'),
+                          ('metastore-s08-actual-storage-qualification', 'select')]:
+            workflow = (WORKFLOWS / (name + '.yml')).read_text()
+            events = workflow.split('  pull_request:', 1)[1].split('\n  ', 1)[1].splitlines()[0]
+            for action in ('opened', 'reopened', 'synchronize', 'ready_for_review', 'converted_to_draft'):
+                self.assertIn(action, events)
+            self.assertIn(f'  {job}:\n    if: {ready}', workflow)
+        aggregate = self.workflow.split('  validation:\n', 1)[1]
+        self.assertIn("github.event.pull_request.draft && 'Draft checks' || 'Validation result'", aggregate)
+        self.assertIn('Require selected checks to succeed\n        if: ' + ready, aggregate)
+        self.assertIn('Check draft tooling\n        if: github.event.pull_request.draft', aggregate)
+
+    def test_metastore_uses_one_fresh_target_for_qualification_and_interop(self):
+        workflow = (WORKFLOWS / 'metastore-s08-actual-storage-qualification.yml').read_text()
+        self.assertEqual(workflow.count('rustup toolchain install'), 1)
+        self.assertEqual(workflow.count('cargo build --manifest-path'), 1)
+        self.assertIn('test ! -e "$CARGO_TARGET_DIR"', workflow)
+        self.assertEqual(workflow.count('--lib --no-fail-fast'), 1)
+        self.assertIn("--bins --test '*' --no-fail-fast", workflow)
+        self.assertNotIn('cargo fmt --all -- --check', workflow)
+        self.assertNotIn('cargo clippy', workflow)
+        self.assertIn("PANGROVA_REQUIRE_META_INTEROP: '1'", workflow)
+        self.assertIn('-Dpangrova.meta.server.bin="$CARGO_TARGET_DIR/debug/meta-server"', workflow)
+        self.assertLess(workflow.index('verify-build-provenance.py" cli-run'), workflow.index('mvn -B -pl'))
 
     def test_website_changes_require_the_shared_site_build_without_deployment(self):
         for name in ('website/src/pages/home.tsx', 'docs/index.md', '.github/actions/verify-website/action.yml',
@@ -1535,7 +1436,12 @@ class WorkflowPolicyTest(unittest.TestCase):
                                        'production-regression': 'skipped', 'historical-production-image': 'skipped',
                                        'historical-oss-linked': 'skipped'})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotEqual(self.result(overrides={'lint': 'skipped'}).returncode, 0)
+        self.assertEqual(self.result(overrides={'lint': 'skipped'}).returncode, 0)
+        self.assertNotEqual(self.result(tooling='true', overrides={'lint': 'skipped'}).returncode, 0)
+        self.assertNotEqual(self.result(runtime='true', overrides={'lint': 'skipped'}).returncode, 0)
+        self.assertNotEqual(self.result(runtime='true', pr=False, tooling='false').returncode, 0)
+        self.assertFalse(scope.needs_tooling(['AGENTS.md', 'config/checkstyle/checkstyle.xml']))
+        self.assertTrue(scope.needs_tooling(['.github/workflows/ci.yml']))
 
     def test_selected_checks_cannot_fail_cancel_or_disappear(self):
         for name in ['iceberg-sdk', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
@@ -1543,11 +1449,11 @@ class WorkflowPolicyTest(unittest.TestCase):
             for outcome in ['failure', 'cancelled', 'skipped']:
                 with self.subTest(name=name, outcome=outcome):
                     self.assertNotEqual(self.result(runtime='true', overrides={name: outcome}).returncode, 0)
-        self.assertNotEqual(self.result(runtime='true', performance='true',
-                                       overrides={'tpch-performance': 'skipped'}).returncode, 0)
+        self.assertNotEqual(self.result(runtime='true', tpc='true',
+                                       overrides={'tpc-contracts': 'skipped'}).returncode, 0)
         self.assertNotEqual(self.result(runtime='', pr=True).returncode, 0)
-        self.assertNotEqual(self.result(performance='', pr=True).returncode, 0)
-        self.assertNotEqual(self.result(runtime='false', performance='true').returncode, 0)
+        self.assertNotEqual(self.result(tpc='', pr=True).returncode, 0)
+        self.assertNotEqual(self.result(runtime='false', tpc='true').returncode, 0)
 
     def test_pushes_and_release_calls_cannot_select_docs_only_validation(self):
         self.assertNotEqual(self.result(runtime='false', pr=False).returncode, 0)

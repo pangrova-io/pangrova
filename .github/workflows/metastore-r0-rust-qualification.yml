@@ -2,13 +2,7 @@ name: V17 R0 Rust candidate qualification
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize]
-    paths:
-      - '.pangrova/metastore-v17/qualification/rust/**'
-      - '.github/workflows/metastore-r0-rust-qualification.yml'
-      - 'pangrova-lance/rust-toolchain.toml'
-      - '.pangrova/scripts/proto-descriptor-diff.sh'
-      - 'pom.xml'
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
       expected-sha:
@@ -19,8 +13,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   select:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Select changed R0 probe or explicit exact-SHA qualification
     runs-on: ubuntu-24.04
     outputs:
@@ -38,7 +37,7 @@ jobs:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || inputs.expected-sha }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action }}
-          BEFORE_SHA: ${{ github.event.before }}
+          BEFORE_SHA: ${{ github.event.action == 'synchronize' && github.event.before || github.event.pull_request.base.sha }}
         shell: bash
         run: |
           python3 .pangrova/metastore-v17/qualification/rust/tests/test_r0_scope.py

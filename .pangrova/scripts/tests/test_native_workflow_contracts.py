@@ -84,10 +84,8 @@ class NativeWorkflowContractsTest(unittest.TestCase):
         self.assertNotIn("needs:", independent)
         self.assertNotIn("actions/cache/save", independent)
         seal = "Seal actual Native OSS qualification artifacts"
-        canonical_seal = workflow.split(seal, 1)[1].split("      - name:", 1)[0]
-        independent_seal = independent.split(seal, 1)[1].split("      - name:", 1)[0]
-        self.assertEqual(canonical_seal.split("        run: |", 1)[1],
-                         independent_seal.split("        run: |", 1)[1])
+        self.assertIn("run: &seal-oss |", canonical.split(seal, 1)[1])
+        self.assertIn("run: *seal-oss", independent.split(seal, 1)[1])
         self.assertLess(independent.index(seal), independent.index('(cd "$sdk/artifact" && sha256sum -c SHA256SUMS)'))
         self.assertNotIn("actions/download-artifact", independent)
         self.assertIn("Run native tests (GTest via CTest)", canonical)
