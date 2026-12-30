@@ -85,17 +85,26 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
     }
 
     @FunctionalInterface
-    private interface CatalogScenario {
+    interface CatalogScenario {
         void run(IndependentLocalProcesses processes, S3Client objects) throws Exception;
     }
 
-    private static void withVersionedCatalog(Path reports, CatalogScenario scenario) throws Exception {
+    static void withVersionedCatalog(Path reports, CatalogScenario scenario) throws Exception {
         withVersionedCatalog(reports, false, scenario);
     }
 
     private static final String INDEX_ROOT = "s3://fixture-bucket/warehouse/indexes";
 
     private static void withVersionedCatalog(Path reports, boolean scalar, CatalogScenario scenario) throws Exception {
+        withVersionedCatalog(reports, scalar, false, scenario);
+    }
+
+    static void withSequenceCatalog(Path reports, CatalogScenario scenario) throws Exception {
+        withVersionedCatalog(reports, false, true, scenario);
+    }
+
+    private static void withVersionedCatalog(Path reports, boolean scalar, boolean sequence, CatalogScenario scenario)
+            throws Exception {
         try (var minio = IndependentPaimonDatasetSnapshotE2ETest.minioFixture();
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var endpoint = IndependentPaimonDatasetSnapshotE2ETest.startVersionedMinio(minio);
@@ -107,7 +116,9 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
                 if (scalar) processes.configureScalarArtifacts(INDEX_ROOT);
                 processes.startCoordinatorAndFirstWorker();
                 IndependentPaimonDatasetSnapshotE2ETest.declarePaimonCatalog(processes, endpoint);
-                processes.enrollPaimonCompaction("lake", unqualifiedCreate(processes, reports, "lake"));
+                var signedInput = unqualifiedCreate(processes, reports, "lake");
+                if (sequence) processes.enrollPaimonSequence("lake", signedInput);
+                else processes.enrollPaimonCompaction("lake", signedInput);
                 scenario.run(processes, objects);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Paimon versioned catalog diagnostics at "
@@ -806,6 +817,11 @@ class IndependentPaimonCompactionE2ETest extends ContainerTestBase {
         var key = new SourceTableKey(ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
         IndependentPaimonDatasetSnapshotE2ETest.verifyManifestRelations(processes,
                 serving.select(key, OptionalLong.empty()).orElseThrow(), reports, before.snapshot(), initial, latest);
+    }
+
+    static Options exactMirror(ProcessPaimonCatalog catalog, S3Client objects, Path directory,
+            PaimonRetainedPublication publication) throws Exception {
+        return provenMirror(catalog, objects, directory, publication).options();
     }
 
     private static Oracle appendLayout(SdkMirror copy, PaimonRetainedPublication publication) throws Exception {
