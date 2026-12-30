@@ -332,6 +332,8 @@ pub(super) fn receipt(
         SourceOutcome::StreamCheckpoint(d) => O::StreamCheckpointSha256(d.to_vec()),
         SourceOutcome::MaterializationRefresh(d) => O::MaterializationRefreshSha256(d.to_vec()),
         SourceOutcome::IcebergCreateSeed(d) => O::IcebergCreateSeedSha256(d.to_vec()),
+        SourceOutcome::OrdinaryIcebergAppend(d) => O::OrdinaryIcebergAppendSha256(d.to_vec()),
+        SourceOutcome::PaimonReader(d) => O::PaimonReaderSha256(d.1.to_vec()),
         SourceOutcome::MaterializationReader(d) => O::MaterializationReaderSha256(d.to_vec()),
         SourceOutcome::Materialization(o) => {
             O::Materialization(wire::SourceMaterializationOutcome {

@@ -3,22 +3,24 @@
 use super::{
     acl::FEATURE_SOURCE_PUBLICATION,
     session::{
-        hash, id, key, require_hash, SessionActor, SqlOwner, SqlProperties, SqlProperty,
-        SqlSessionHead, SqlSessionRevision, MAX_RECORD, MAX_REVISION,
+        MAX_RECORD, MAX_REVISION, SessionActor, SqlOwner, SqlProperties, SqlProperty,
+        SqlSessionHead, SqlSessionRevision, hash, id, key, require_hash,
     },
     subject::OriginalSqlAdmissionEvidence,
 };
 use crate::{
-    command::{framed, opaque, read_frame, InstantValue},
+    command::{InstantValue, framed, opaque, read_frame},
     index::Hash,
     storage::{self, CodecError, Cursor, Kind},
 };
 use meta_common::{digest::sha256 as digest, hex::encode_lower};
 
 mod cdc;
+mod materialization;
 mod scheduled;
 pub use cdc::ScheduledCdc;
-pub use scheduled::{scheduled_query_id, scheduled_run_key, ScheduledRun};
+pub use materialization::ScheduledMaterialization;
+pub use scheduled::{ScheduledRun, scheduled_query_id, scheduled_run_key};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueryOrigin {
@@ -29,6 +31,7 @@ pub enum QueryOrigin {
     Ordinary,
     ScheduledRun(ScheduledRun),
     ScheduledCdc(ScheduledCdc),
+    ScheduledMaterialization(ScheduledMaterialization),
     ScheduledQuality {
         epoch: i64,
         holder_generation: u64,
@@ -43,6 +46,9 @@ impl QueryOrigin {
                 holder_generation,
                 holder_token,
             } => Some((epoch, holder_generation, holder_token)),
+            Self::ScheduledMaterialization(run) => {
+                Some((run.epoch, run.holder_generation, run.holder_token))
+            }
             Self::ScheduledRun(run) => Some((run.epoch, run.holder_generation, run.holder_token)),
             Self::ScheduledCdc(run) => Some((run.term, run.holder_generation, run.holder_token)),
             _ => None,
@@ -51,6 +57,7 @@ impl QueryOrigin {
     fn require_query(self, owner: &SqlOwner, query: &[u8]) -> Result<(), CodecError> {
         if matches!(self, Self::ScheduledRun(run) if run.query_id(&owner.tenant).as_bytes()!=query)
             || matches!(self, Self::ScheduledCdc(run) if run.query_id(&owner.tenant).as_bytes()!=query)
+            || matches!(self, Self::ScheduledMaterialization(run) if run.query_id().as_bytes()!=query)
         {
             return Err(CodecError::Inconsistent);
         }
@@ -68,6 +75,10 @@ impl QueryOrigin {
                 out.extend(revision.to_be_bytes());
             }
             Self::Ordinary => out.push(2),
+            Self::ScheduledMaterialization(run) => {
+                out.push(6);
+                run.append(out)?;
+            }
             Self::ScheduledCdc(run) => {
                 out.push(5);
                 run.append(out)?;
@@ -103,6 +114,9 @@ impl QueryOrigin {
                 revision: input.u64()?,
             }),
             2 => Ok(Self::Ordinary),
+            6 => Ok(Self::ScheduledMaterialization(
+                ScheduledMaterialization::read(input)?,
+            )),
             5 => Ok(Self::ScheduledCdc(ScheduledCdc::read(input)?)),
             4 => Ok(Self::ScheduledRun(ScheduledRun::read(input)?)),
             3 => Ok(Self::ScheduledQuality {
@@ -132,6 +146,7 @@ impl QueryOrigin {
                 owner.tenant, owner.principal, epoch, holder_generation, holder_token, request
             ),
             Self::ScheduledCdc(run) => run.scoped(owner, &request),
+            Self::ScheduledMaterialization(run) => run.scoped(owner, &request),
             Self::ScheduledRun(r) => format!(
                 "pangrova-scheduled-run-v1\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
                 owner.tenant,
@@ -192,6 +207,7 @@ impl OriginalQueryAdmission {
         self.origin
             .require_query(&self.owner, &self.query_operation_id)?;
         if matches!(self.origin,QueryOrigin::ScheduledRun(run) if run.occurrence()>self.admitted_at)
+            || matches!(self.origin, QueryOrigin::ScheduledMaterialization(run) if run.occurrence>self.admitted_at)
         {
             return Err(CodecError::Inconsistent);
         }

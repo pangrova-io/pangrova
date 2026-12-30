@@ -391,6 +391,7 @@ mod tests {
                 acceptance: [0x21; 32],
                 revision: 1,
                 epoch: 1,
+                initial_lag_ms: None,
                 identity: Identity {
                     subject: SqlOwner {
                         tenant: "tenant".into(),

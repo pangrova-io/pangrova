@@ -9,7 +9,7 @@ use crate::{
     source::{
         definition::{Decode, Parameters},
         publication::DdlExecutionOwner,
-        session::{hash, SqlOwner},
+        session::{SqlOwner, hash},
     },
     storage::PersistedLogId,
 };
@@ -100,6 +100,7 @@ pub struct Request {
     pub revision: u64,
     pub identity: Identity,
     pub epoch: u64,
+    pub initial_lag_ms: Option<u64>,
 }
 impl Parameters for Request {
     const TARGET_LAG: bool = true;
@@ -134,18 +135,39 @@ impl Parameters for Request {
         p.extend(self.revision.to_be_bytes());
         self.identity.append(p)?;
         p.extend(self.epoch.to_be_bytes());
+        if let Some(lag) = self.initial_lag_ms {
+            if self.epoch != 0 || !(1..=MAX_LAG_MS).contains(&lag) {
+                return Err(CodecError::Inconsistent);
+            }
+            p.push(0x7f);
+            p.extend(lag.to_be_bytes());
+        }
         Ok(())
     }
 }
 impl Decode for Request {
     fn read(r: &mut Cursor<'_>) -> Result<Self, CodecError> {
-        Ok(Self {
-            owner: DdlExecutionOwner::read(r)?,
-            acceptance: hash(r)?,
-            revision: r.u64()?,
-            identity: Identity::read(r)?,
-            epoch: r.u64()?,
-        })
+        let owner = DdlExecutionOwner::read(r)?;
+        let acceptance = hash(r)?;
+        let revision = r.u64()?;
+        let identity = Identity::read(r)?;
+        let epoch = r.u64()?;
+        let initial_lag_ms = if epoch == 0 && r.rest.first() == Some(&0x7f) {
+            r.u8()?;
+            Some(r.u64()?)
+        } else {
+            None
+        };
+        let value = Self {
+            owner,
+            acceptance,
+            revision,
+            identity,
+            epoch,
+            initial_lag_ms,
+        };
+        value.append(&mut Vec::new())?;
+        Ok(value)
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -167,11 +189,17 @@ pub struct Declaration {
     pub reserved: PersistedLogId,
     pub cuts: OriginalTransferCuts,
 }
+pub fn retired_key(g: u64, incarnation: &[u8; 16]) -> Result<Vec<u8>, CodecError> {
+    if *incarnation == [0; 16] {
+        return Err(CodecError::Inconsistent);
+    }
+    let mut key = prefix(g, RETIRED)?;
+    key.extend(incarnation);
+    Ok(key)
+}
 impl Declaration {
     pub fn retired_key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
-        let mut key = prefix(g, RETIRED)?;
-        key.extend(self.identity.incarnation);
-        Ok(key)
+        retired_key(g, &self.identity.incarnation)
     }
     pub fn reference(&self) -> Result<Vec<u8>, CodecError> {
         let mut p = Vec::new();
@@ -184,7 +212,8 @@ impl Declaration {
         }
         self.identity.append(p)?;
         p.extend(self.epoch.to_be_bytes());
-        let flags = u8::from(self.suspended) | (u8::from(self.target_lag_override_ms.is_some()) << 1);
+        let flags =
+            u8::from(self.suspended) | (u8::from(self.target_lag_override_ms.is_some()) << 1);
         p.push(flags);
         if let Some(millis) = self.target_lag_override_ms {
             if self.epoch == 0 {

@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.UUID;
 
 import static org.pangrova.metastore.client.SourceAuthorityChecks.invalid;
@@ -142,15 +143,20 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
 
     public record Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Scope scope,
                          Name name, String catalogIncarnation, long catalogRevision, UUID incarnation,
-                         boolean dynamicTable, List<Source> sources, long epoch, Operation operation)
+                         boolean dynamicTable, List<Source> sources, long epoch, Operation operation,
+                         OptionalLong initialLagMillis)
             implements Original {
         public Intent {
             digestBytes(acceptanceSha256);
             Objects.requireNonNull(scope);
             sources = List.copyOf(sources);
             Objects.requireNonNull(operation);
+            Objects.requireNonNull(initialLagMillis);
             if (sources.isEmpty() || sources.size() > MAX_SOURCES
                     || catalogRevision <= 0 || incarnation.equals(new UUID(0, 0)) || epoch < 0
+                    || (initialLagMillis.isPresent() && (!(operation instanceof Draft) || epoch != 0
+                            || initialLagMillis.getAsLong() <= 0
+                            || initialLagMillis.getAsLong() > Duration.ofDays(365).toMillis()))
                     || (operation instanceof Change && epoch == 0)
                     || (operation instanceof Seed seed && (epoch == 0 || seed.sourceHeads().size() != sources.size()))
                     || (operation instanceof Refresh r && (epoch == 0 || r.sourceHeads().size() != sources.size()))
@@ -158,6 +164,13 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
                             .equals(owner.coordinatorCertificate()))) {
                 throw invalid(INVALID);
             }
+        }
+
+        public Intent(SourceCatalogIntentCodec.DdlOwner owner, String acceptanceSha256, Scope scope,
+                      Name name, String catalogIncarnation, long catalogRevision, UUID incarnation,
+                      boolean dynamicTable, List<Source> sources, long epoch, Operation operation) {
+            this(owner, acceptanceSha256, scope, name, catalogIncarnation, catalogRevision, incarnation,
+                    dynamicTable, sources, epoch, operation, OptionalLong.empty());
         }
 
         /** Match the write gate to this SQL admission's sole private target. */
@@ -297,6 +310,10 @@ public final class MaterializationDefinitionClient extends SourceObjectTransfer<
             out.write(uuid(source.tableUuid()));
         }
         out.writeLong(intent.epoch());
+        if (intent.initialLagMillis().isPresent()) {
+            out.writeByte(0x7f);
+            out.writeLong(intent.initialLagMillis().getAsLong());
+        }
     }
 
     private static byte[] body(Intent intent, Action action) {

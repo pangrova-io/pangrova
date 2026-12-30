@@ -356,6 +356,21 @@ pub fn reader_hold_prefix(g: u64, generation: [u8; 16]) -> Result<Vec<u8>, Codec
     Ok(key)
 }
 
+/// Original signed Worker task selection. It cannot substitute a digest for
+/// the actual immutable file membership proof.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReaderTaskSelection {
+    pub intent: ReaderIntent,
+    pub pin_revision: u64,
+    pub plan_sha256: [u8; 32],
+    pub split_sha256: [u8; 32],
+    pub snapshot: u64,
+    pub native_head_sha256: [u8; 32],
+    pub metadata_sha256: [u8; 32],
+    pub roster_sha256: [u8; 32],
+    pub membership_sha256: [u8; 32],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

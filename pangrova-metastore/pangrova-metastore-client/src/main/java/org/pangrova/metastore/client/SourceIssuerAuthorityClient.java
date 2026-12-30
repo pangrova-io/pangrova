@@ -559,6 +559,26 @@ public final class SourceIssuerAuthorityClient {
     }
 
     private static boolean matchesOrigin(FreezeQuery query, SourceQueryAdmissionObservation value) {
+        if (query.origin() instanceof SourceIssuerIntentCodec.ScheduledMaterialization run) {
+            var row = value.getScheduledMaterialization();
+            return value.getOrigin() == SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SCHEDULED_MATERIALIZATION
+                    && value.hasScheduledMaterialization() && !value.hasScheduledCdc() && !value.hasScheduledRun()
+                    && value.getSessionId().isEmpty() && !value.hasSessionRevision()
+                    && value.hasMaintenanceEpoch() && value.getMaintenanceEpoch() == run.term().epoch()
+                    && value.hasHolderGeneration() && value.getHolderGeneration() == run.term().holderGeneration()
+                    && value.hasHolderToken() && value.getHolderToken() == run.term().holderToken()
+                    && SourceIssuerIntentCodec.sessionId(run.incarnation()).equals(row.getIncarnation())
+                    && row.hasOccurrence() && row.getOccurrence().hasEpochSecond() && row.getOccurrence().hasNano()
+                    && row.getOccurrence().getEpochSecond() == run.occurrence().getEpochSecond()
+                    && row.getOccurrence().getNano() == run.occurrence().getNano()
+                    && SourceAuthorityChecks.digestMatches(run.occurrenceSha256(), row.getOccurrenceSha256())
+                    && row.getDefinitionRevision() == run.definitionRevision()
+                    && row.getObjectEpoch() == run.objectEpoch()
+                    && SourceIssuerIntentCodec.sessionId(run.generation()).equals(row.getGeneration())
+                    && row.getScheduleVersion() == run.scheduleVersion()
+                    && row.getAuthorizationRevision() == run.authorizationRevision();
+        }
+        if (value.hasScheduledMaterialization()) return false;
         if (query.origin() instanceof SourceIssuerIntentCodec.ScheduledCdc run) {
             var row = value.getScheduledCdc();
             return value.getOrigin() == SourceQueryOrigin.SOURCE_QUERY_ORIGIN_SCHEDULED_CDC

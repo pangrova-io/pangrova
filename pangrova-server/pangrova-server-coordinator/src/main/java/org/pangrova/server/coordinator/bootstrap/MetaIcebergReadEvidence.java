@@ -12,11 +12,18 @@ import java.util.Optional;
 /** Exact protected plan retained on the issuing query owner. No lookup by query ID alone. */
 record MetaIcebergReadEvidence(SelectedTableRead selection, IcebergInputReader.Target target,
         IcebergInputReader.Input input, String planSha256, DataSplit split,
-        Optional<SqlSessionState.Selection> session, Optional<MetaQualityRead> quality)
+        Optional<SqlSessionState.Selection> session, Optional<MetaQualityRead> quality, Optional<MetaScalarSelection> index)
         implements QueryStateMachine.SelectedReadPlan {
+    MetaIcebergReadEvidence(SelectedTableRead selection, IcebergInputReader.Target target, IcebergInputReader.Input input,
+            String planSha256, DataSplit split, Optional<SqlSessionState.Selection> session, Optional<MetaQualityRead> quality) {
+        this(selection,target,input,planSha256,split,session,quality,Optional.empty());
+    }
+
     MetaIcebergReadEvidence {
         Sha256Digests.requireSha256(planSha256, "plan");
-        if (session.isPresent() && quality.isPresent()
+        if (split == null || index.isPresent() && (quality.isPresent() || !index.orElseThrow().split().equals(split))
+                || index.isPresent() != (split.getFileDetail().getIndexEvalHintsCount()>0)
+                || session.isPresent() && quality.isPresent()
                 || !selection.tenant().equals(target.tenant()) || !selection.principal().equals(target.principal())
                 || selection.authorizationRevision() != target.authorizationRevision()
                 || !selection.name().catalog().equals(target.catalog())
@@ -24,7 +31,7 @@ record MetaIcebergReadEvidence(SelectedTableRead selection, IcebergInputReader.T
                 || selection.deployment().revision() != target.catalogRevision()
                 || !selection.name().schema().equals(target.schema())
                 || !selection.name().table().equals(target.table())
-                || split == null || input.rowFilter().isPresent()
+                || input.rowFilter().isPresent()
                 || input.columns().stream().anyMatch(c -> c.requiresMask())) {
             throw new SecurityException("Different selected Iceberg read");
         }

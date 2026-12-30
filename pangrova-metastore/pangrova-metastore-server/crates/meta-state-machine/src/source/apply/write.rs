@@ -115,6 +115,15 @@ impl Transition<'_> {
             if replay.is_none() && !selected.lance_rules_absent(&i.source)? {
                 return Err(PlanError::Denied);
             }
+            // Replaying an old commit cannot create a missing index or refresh its acceptance time.
+            let version_key = meta_protocol::source::lance::retention::Origin::key_for(
+                g, i.source.table_uuid().map_err(err)?, reservation.candidate.version,
+            ).map_err(err)?;
+            let index = selected.source(version_key)?;
+            if replay.is_none() && index.is_some() || replay.is_some() && index.as_ref().is_some_and(|stored|
+                !matches!(stored, SourceCell::BlobRetentionOrigin(v) if v.matches(&reservation).is_ok_and(|same| same))) {
+                return Err(PlanError::Denied);
+            }
             let old = replay.as_ref();
             let Ok(plan) = publication::plan_accept(cmd, &current, old, revision) else {
                 return Err(PlanError::Denied);

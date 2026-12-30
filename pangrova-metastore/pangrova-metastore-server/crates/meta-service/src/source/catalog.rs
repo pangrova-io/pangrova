@@ -139,6 +139,28 @@ pub(super) async fn read_managed_iceberg(
             .ok_or_else(|| invalid("managed Iceberg authorization revision"))
     };
     let query = match required(w.query, "exact managed Iceberg read query")? {
+        Query::OrdinaryIcebergAppend(raw) => {
+            let page=meta_protocol::managed::iceberg::OrdinaryAppendPage::decode(&raw).map_err(|_|invalid("ordinary Iceberg append cursor"))?;
+            let scope=&page.owner.write.scope;
+            if scope.target.tenant!=w.tenant||scope.principal!=w.principal||scope.target.catalog!=w.catalog
+                ||page.owner.write.owner.coordinator_certificate_sha256!=certificate {
+                return Err(invalid("ordinary Iceberg append identity"));
+            }
+            let name=scope.target.catalog.clone();let inc=scope.target.catalog_incarnation.clone();let rev=scope.catalog_revision;
+            let response=async{
+                let deadline=ReadDeadline::for_request(service.clock.as_ref(),absolute)?;
+                let v=service.root.read_ordinary_iceberg_append(target,page,certificate,deadline,service.clock.clone()).await?;
+                let response=wire::ReadManagedIcebergCatalogResponse{result:Some(R::Observation(wire::ManagedIcebergCatalogObservation{
+                    route:Some(wire_route(v.route)),applied:Some(crate::codec::wire_log(v.applied)),
+                    observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
+                    catalog:name,catalog_incarnation:inc,catalog_revision:rev,present:true,ordinary_iceberg_append:Some(v.value.exact),
+                    ..Default::default()
+                }))};
+                if prost::Message::encoded_len(&response)>MAX_MANAGED_ICEBERG_RESPONSE_BYTES{return Err(ReadFailure::Unavailable)}
+                v.publication.check(service.clock.as_ref())?;Ok(response)
+            }.await.unwrap_or_else(|e|wire::ReadManagedIcebergCatalogResponse{result:Some(R::Unavailable(failure(e)))});
+            return Ok(Response::new(response));
+        }
         Query::ListNamespaces(_) => Q::ListNamespaces,
         Query::VisibleNamespaces(v) => Q::VisibleNamespaces {
             authorization_revision: revision(v.authorization_revision)?,
@@ -163,6 +185,27 @@ pub(super) async fn read_managed_iceberg(
                 return Err(invalid("managed Iceberg table UUID"));
             }
             Q::TableById { table_uuid }
+        }
+        Query::PaimonSchema(v) if v.query_reader.is_some() => {
+            let raw = v.query_reader.ok_or_else(|| invalid("missing Paimon foreground reader"))?;
+            if !v.for_read || v.for_append || v.for_alter || v.retained_snapshot != 0
+                || raw.pin_revision == 0 || raw.pin_revision > i64::MAX as u64 {
+                return Err(invalid("ambiguous Paimon foreground observation"));
+            }
+            let request = meta_protocol::source::paimon::reader::ReaderIntent::decode(&raw.canonical_intent)
+                .map_err(|_| invalid("invalid Paimon original query"))?;
+            let pin: [u8;32] = raw.pin_sha256.try_into().map_err(|_| invalid("invalid Paimon pin digest"))?;
+            if pin == [0;32] || request.table.schema != namespace(v.namespace)?
+                || request.table.table != namespace(v.table)? { return Err(invalid("wrong Paimon original table")); }
+            let purpose = if let Some(p) = v.publication {
+                if p.table_uuid.as_slice() != request.uuid || p.authorization_revision != request.authorization_revision {
+                    return Err(invalid("wrong Paimon original continuation"));
+                }
+                Purpose::Publication { retained: Some(request.snapshot), ordinal: p.ordinal, table_uuid: request.uuid,
+                    authorization_revision: p.authorization_revision, reference: p.published_reference.try_into()
+                        .map_err(|_| invalid("Paimon published reference"))? }
+            } else { Purpose::Dataset(request.snapshot) };
+            Q::PaimonReader { request: Box::new(request), revision: raw.pin_revision, pin, purpose }
         }
         Query::PaimonSchema(v) => Q::PaimonSchema {
             namespace: namespace(v.namespace)?,
@@ -288,6 +331,7 @@ pub(super) async fn read_managed_iceberg(
                 applied: Some(crate::codec::wire_log(v.applied)),
                 observed_at: Some(wire_time(v.observed)),
                 observation_expires_at: Some(wire_time(v.expires_at)),
+                ordinary_iceberg_append: None,
                 catalog: value.catalog.clone(),
                 catalog_incarnation: value.catalog_incarnation.clone(),
                 catalog_revision: value.catalog_revision,

@@ -103,6 +103,7 @@ fn exact_attempt_binds_both_processes_owner_and_epoch() {
 fn accepted_event_never_authorizes_another_principal_owner_assignment_or_terminal_query() {
     let intent = intent();
     let approval = ReadTaskApproval {
+        materialization_reader: None,
         external_lance: None,
         paimon_read: None,
         embedding: None,
@@ -111,6 +112,7 @@ fn accepted_event_never_authorizes_another_principal_owner_assignment_or_termina
         insert: None,
         realtime_event: None,
         iceberg_cdc: false,
+        indexed:None,
         remote_shuffle: None,
         lance_ordinary: None,
         materialization: None,

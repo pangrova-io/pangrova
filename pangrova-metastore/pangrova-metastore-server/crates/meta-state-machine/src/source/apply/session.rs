@@ -515,6 +515,15 @@ impl Transition<'_> {
                     }
                     None
                 }
+                QueryOrigin::ScheduledMaterialization(run) => {
+                    if selected
+                        .scheduled_materialization_until(run, &i.actor.owner, None, clock)?
+                        .is_none()
+                    {
+                        return Err(PlanError::Denied);
+                    }
+                    None
+                }
                 QueryOrigin::Ordinary | QueryOrigin::ScheduledQuality { .. } => None,
                 QueryOrigin::Session { id, revision } => {
                     let Some(SqlSessionCell::Head(head)) =

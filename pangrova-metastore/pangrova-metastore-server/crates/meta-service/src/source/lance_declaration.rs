@@ -181,6 +181,7 @@ pub(super) async fn accepted(
         return Err(invalid("invalid Lance Blob acceptance selection"));
     }
     let original = match request.original.as_ref() {
+        Some(Original::AcceptedVersion(true)) => BlobOriginal::AcceptedVersion,
         Some(Original::ExecutionId(id)) if !id.trim().is_empty() && id.len() <= 256 && id != "*" => {
             BlobOriginal::Execution(id.clone())
         }
@@ -194,7 +195,17 @@ pub(super) async fn accepted(
         let d = ReadDeadline::for_request(service.clock.as_ref(), absolute)?;
         let v = service.root.read_lance_blob_acceptance(target, claim, certificate, d, service.clock.clone()).await?;
         let value = v.value;
+        let retention_origin = value.retention.map(|proof| wire::LanceBlobRetentionOrigin {
+            accepted_at: Some(wire_time(proof.origin.accepted_at)), accepted_revision: proof.origin.accepted_revision,
+            parent_fingerprint: proof.origin.parent_fingerprint.map_or_else(Vec::new, |v| v.to_vec()),
+            parent_pack_sha256: proof.parent_pack.map_or_else(Vec::new, |v| v.to_vec()),
+            extent_pack: Some(wire::LanceClosedDataFile { object_key: proof.pack.object_key,
+                version_id: proof.pack.version_id, size_bytes: proof.pack.size_bytes as u64,
+                sha256: proof.pack.content_sha256.to_vec() }),
+            pack_index_sha256: proof.index.to_vec(), pack_index_bytes: proof.index_bytes,
+        });
         let response = wire::LanceBlobAcceptance {
+            retention_origin,
             original: Some(request),
             fingerprint: value.fingerprint.to_vec(),
             execution_id: value.execution_id,

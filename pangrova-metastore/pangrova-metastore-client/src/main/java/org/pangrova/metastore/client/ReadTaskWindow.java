@@ -159,6 +159,11 @@ public final class ReadTaskWindow {
             return managed(split, MATERIALIZATION);
         }
 
+        /** The original reader pin has its own task window, never a private output write window. */
+        public static Source materializationReader(DataSplit split) {
+            return managed(split, "materialization-reader-output/v1");
+        }
+
         public static Source paimonRead(TaskRequest task) {
             return new Source(org.pangrova.protocol.catalog.PaimonReadTaskContract.requireShape(task),
                     "paimon-read-output/v1");

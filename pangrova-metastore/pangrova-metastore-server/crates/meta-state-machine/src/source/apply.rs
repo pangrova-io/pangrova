@@ -21,8 +21,10 @@ mod external_window;
 mod file_registry;
 pub(super) mod generated;
 pub(super) mod iceberg_seed;
+pub(super) mod iceberg_append;
 pub(super) mod index_publication;
 pub(super) mod index_build;
+mod index_rebuild;
 pub(super) mod indexing;
 pub(super) mod lance_ordinary_slot;
 pub(super) mod lance_declaration;
@@ -33,6 +35,8 @@ mod lineage;
 mod managed;
 pub(super) mod materialization;
 pub(super) mod materialization_reader;
+pub(super) mod materialization_schedule_retirement;
+pub(super) mod paimon_reader;
 pub(super) mod paimon;
 pub(super) mod paimon_publication;
 pub(super) mod privilege;
@@ -216,8 +220,10 @@ impl Transition<'_> {
             SourceIntent::FeatureCatalog(i) => self.feature_catalog(selected, i),
             SourceIntent::StreamCheckpoint(i) => self.freeze_checkpoint(selected, i),
             SourceIntent::IcebergCreateSeed(i) => self.iceberg_create_seed(selected, i),
+            SourceIntent::OrdinaryIcebergAppend(i) => self.ordinary_iceberg_append(selected, i),
             SourceIntent::MaterializationSeed(i) => self.materialization_seed(selected, i),
             SourceIntent::MaterializationRefresh(i) => self.freeze_refresh(selected, i),
+            SourceIntent::PaimonReader(i) => self.paimon_reader(selected, i),
             SourceIntent::MaterializationReader(i) => {
                 let publication = selected.original_publication_revision(&i.owner)?;
                 self.materialization_reader(selected, i, publication)

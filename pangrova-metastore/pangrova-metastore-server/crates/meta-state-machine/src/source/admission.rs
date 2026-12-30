@@ -495,6 +495,14 @@ pub fn qualify_source_transport(
                     no!()
                 };
                 Some(until)
+            } else if let meta_protocol::source::query::QueryOrigin::ScheduledMaterialization(run) =
+                i.origin
+            {
+                let Some(until) = selected.scheduled_materialization_until(run, &i.actor.owner, None, now)?
+                else {
+                    no!()
+                };
+                Some(until)
             } else if let meta_protocol::source::query::QueryOrigin::ScheduledRun(run) =
                 i.origin
             {
@@ -756,6 +764,10 @@ pub fn qualify_source_transport(
                 expires_at: Some(until),
             }
         }
+        SourceIntent::OrdinaryIcebergAppend(i) => {
+            let Some(auth) = apply::iceberg_append::authorize_transfer(&mut selected,i,target,now,provider)? else {no!()};
+            auth
+        }
         SourceIntent::IcebergCreateSeed(i) => {
             let Some(auth)=apply::iceberg_seed::authorize(&mut selected,i,target,now,provider)? else {no!()};
             auth
@@ -765,6 +777,10 @@ pub fn qualify_source_transport(
             else {
                 no!()
             };
+            auth
+        }
+        SourceIntent::PaimonReader(i) => {
+            let Some(auth) = apply::paimon_reader::authorize(&mut selected, i, target, now, provider)? else { no!() };
             auth
         }
         SourceIntent::MaterializationReader(i) => {

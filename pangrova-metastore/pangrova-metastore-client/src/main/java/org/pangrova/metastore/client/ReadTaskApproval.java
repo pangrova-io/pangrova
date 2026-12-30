@@ -80,6 +80,19 @@ public final class ReadTaskApproval {
         return selected(target, input, task, IcebergReadTaskContract.prefix(task));
     }
 
+    /** Bind the independently checked equality and retained remote index to the original physical read. */
+    public static ByteString indexedIceberg(IcebergInputReader.Target target, IcebergInputReader.Input input,
+            TaskRequest task, long epoch) {
+        if (epoch<=0) throw new IllegalArgumentException("Missing original scalar publication revision");
+        var selected=org.pangrova.protocol.catalog.IcebergScalarTaskContract.inspect(task);
+        return selected(target,input,task,org.pangrova.protocol.catalog.IcebergScalarTaskContract.prefix(task)).concat(
+            ByteString.copyFrom(SourceCatalogIntentCodec.encode(out->{
+                out.writeLong(selected.id().getMostSignificantBits()); out.writeLong(selected.id().getLeastSignificantBits());
+                out.writeInt(selected.generation()); out.writeLong(epoch); selected.artifact().writeTo(out);
+                text(out,selected.field()); out.writeLong(selected.value());
+            })));
+    }
+
     /** Bind the child's sealed plan to the accepted original parent's exact rule and purpose. */
     public static ByteString quality(IcebergInputReader.Target target, IcebergInputReader.Input input,
             TaskRequest task, IcebergInputReader.Child child, int purpose, String expressionSha256) {
@@ -106,6 +119,37 @@ public final class ReadTaskApproval {
                 out.write(HexFormat.of().parseHex(child.writeCommitFingerprint().orElseThrow()));
             }
         }));
+    }
+
+    /** A confirmed logical generation pin selects the exact immutable Native output, not a write or COUNT grant. */
+    public static ByteString materializationReader(MaterializationReaderClient.Observation observed,
+            IcebergInputReader.Target target, IcebergInputReader.Input input, TaskRequest task) {
+        if (!(observed.selection() instanceof MaterializationReaderClient.Pinned generation)
+                || !target.tenant().equals(observed.request().scope().tenant())
+                || !target.principal().equals(observed.request().scope().principal())
+                || target.authorizationRevision() != observed.request().scope().authorizationRevision()
+                || !target.catalog().equals(observed.request().logical().catalog())
+                || !target.incarnation().equals(generation.catalogIncarnation())
+                || target.catalogRevision() != generation.catalogRevision()
+                || !"__pangrova_materializations".equals(target.schema())
+                || !target.table().equals(generation.physicalTable())
+                || !input.uuid().equals(generation.tableUuid())
+                || input.snapshot().snapshotId() != generation.nativeSnapshot()
+                || input.snapshot().headRevision() != generation.nativeHeadRevision()
+                || !input.snapshot().headSha256().equals(generation.nativeHeadSha256())
+                || !input.metadata().equals(generation.metadata().revision())
+                || !input.metadataSha256().equals(generation.metadata().contentSha256())
+                || input.signedRosterSha256().isPresent() || input.rowFilter().isPresent()
+                || input.columns().stream().anyMatch(c -> !c.readable() || c.requiresMask())) {
+            throw new IllegalArgumentException("Different original materialization reader evidence");
+        }
+        var fields = input.columns().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                IcebergInputReader.Column::id, IcebergInputReader.Column::name));
+        return org.pangrova.protocol.catalog.MaterializationReaderTaskContract.approval(
+                task, observed.request().body(), observed.pinRevision(), generation.nativeHeadSha256(),
+                generation.metadata().contentSha256(),
+                org.pangrova.protocol.catalog.MaterializationReaderTaskContract.rosterDigest(fields),
+                input.membershipSha256().orElseThrow());
     }
 
     /** Every partition, including a consumer, remains subject to the original Iceberg read authority. */
@@ -336,7 +380,7 @@ public final class ReadTaskApproval {
             var envelope = new ByteArrayOutputStream();
             var fields = new DataOutputStream(envelope);
             if (!selection.isEmpty()) {
-                if ((!selection.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)
+                if ((!SubmitTaskRequest.isIcebergRead(selection)
                         && !selection.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX)
@@ -347,6 +391,7 @@ public final class ReadTaskApproval {
                         && !selection.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)
+                        && !selection.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)
                         && !selection.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX))
                         || selection.size() > SubmitTaskRequest.MAX_READ_APPROVAL_BYTES) {
                     throw new IllegalArgumentException("Invalid task selection");
@@ -418,12 +463,16 @@ public final class ReadTaskApproval {
         }
         if (selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)) return "pangrova.embedding-task.v1";
         if (selection.isEmpty()) return "pangrova.table-free-task.v1";
+        if (selection.startsWith(SubmitTaskRequest.ICEBERG_SCALAR_PREFIX)) return "pangrova.iceberg-scalar-read-task.v1";
         if (selection.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)) return "pangrova.remote-shuffle-task.v1";
         if (selection.startsWith(SubmitTaskRequest.LANCE_ORDINARY_PREFIX)) return "pangrova.lance-ordinary-task.v1";
         if (selection.startsWith(SubmitTaskRequest.ICEBERG_CDC_PREFIX)) return "pangrova.iceberg-cdc-task.v1";
         if (selection.startsWith(SubmitTaskRequest.REALTIME_EVENT_PREFIX)) return "pangrova.realtime-event-task.v1";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)) return "pangrova.paimon-read-task.v1";
         if (selection.startsWith(SubmitTaskRequest.PAIMON_WRITE_PREFIX)) return "pangrova.paimon-write-task.v2";
+        if (selection.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+            return "pangrova.materialization-reader-task.v1";
+        }
         if (selection.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)) {
             return "pangrova.materialization-task.v1";
         }

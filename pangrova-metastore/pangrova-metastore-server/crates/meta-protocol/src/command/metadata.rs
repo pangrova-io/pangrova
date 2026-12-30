@@ -153,6 +153,7 @@ pub fn source_dispatch_time_mut(command: &mut SourceAuthorityCommand) -> Option<
             | SourceIntent::MaterializationSeed(_)
             | SourceIntent::MaterializationRefresh(_)
             | SourceIntent::IcebergCreateSeed(_)
+            | SourceIntent::OrdinaryIcebergAppend(_)
             | SourceIntent::MaterializationReader(_)
             | SourceIntent::Materialization(_)
             | SourceIntent::Stream(_)

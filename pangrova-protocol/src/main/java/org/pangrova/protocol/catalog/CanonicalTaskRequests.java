@@ -735,6 +735,10 @@ public final class CanonicalTaskRequests {
     public static void requireTaskReadersSupported(TaskRequest request) {
         PaimonAcceptedSnapshotReadContract.requireTask(request);
         if (MaterializationTaskContract.requireIfPrivate(request)) return;
+        if (org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(request)) {
+            org.pangrova.protocol.catalog.MaterializationReaderTaskContract.prefix(request);
+            return;
+        }
         if (request.getSplitsList().stream().anyMatch(NativeLanceExtentPartitionCodec::isCandidate)) {
             NativeLanceExtentPartitionCodec.requireTask(request);
             return;

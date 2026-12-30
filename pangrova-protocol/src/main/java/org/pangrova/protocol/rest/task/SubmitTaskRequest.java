@@ -34,10 +34,19 @@ public final class SubmitTaskRequest {
             ByteString.copyFrom(new byte[] {(byte) 0xff, 'P', 'R', 'D'});
     public static final ByteString EXTERNAL_LANCE_READ_PREFIX =
             ByteString.copyFrom(new byte[] {(byte) 0xff, 'L', 'X', 'R'});
+    public static final ByteString ICEBERG_SCALAR_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'S', 'C'});
+
+    /** Two disjoint signed purposes use the existing managed Iceberg read transport. */
+    public static boolean isIcebergRead(ByteString approval) {
+        return approval.startsWith(ICEBERG_READ_PREFIX) || approval.startsWith(ICEBERG_SCALAR_PREFIX);
+    }
+
     public static final ByteString ICEBERG_READ_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'C', 'E'});
     public static final ByteString EMBEDDING_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'E', 'M', 'B'});
     public static final ByteString QUALITY_READ_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'Q', 'U', 'A'});
     public static final ByteString ICEBERG_WRITE_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'W', 'R'});
+    public static final ByteString MATERIALIZATION_READER_PREFIX =
+            org.pangrova.protocol.catalog.MaterializationReaderTaskContract.MARKER;
     public static final ByteString MATERIALIZATION_PREFIX =
             ByteString.copyFrom(new byte[] {(byte) 0xff, 'M', 'A', 'T'});
     public static final ByteString REMOTE_SHUFFLE_PREFIX =
@@ -92,16 +101,19 @@ public final class SubmitTaskRequest {
         var approval = envelope.getTableFreeApproval();
         if (approval.startsWith(LANCE_ORDINARY_PREFIX) || approval.startsWith(REMOTE_SHUFFLE_PREFIX)
                 || approval.startsWith(ICEBERG_CDC_PREFIX)
-                || approval.startsWith(MATERIALIZATION_PREFIX) || approval.startsWith(REALTIME_EVENT_PREFIX)
+                || approval.startsWith(MATERIALIZATION_PREFIX) || approval.startsWith(MATERIALIZATION_READER_PREFIX)
+                || approval.startsWith(REALTIME_EVENT_PREFIX)
                 || approval.startsWith(PAIMON_READ_PREFIX)
                 || approval.startsWith(EMBEDDING_PREFIX) || approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)
-                || approval.startsWith(ICEBERG_READ_PREFIX) || approval.startsWith(QUALITY_READ_PREFIX)
+                || isIcebergRead(approval) || approval.startsWith(QUALITY_READ_PREFIX)
                 || approval.startsWith(ICEBERG_WRITE_PREFIX) || approval.startsWith(PAIMON_WRITE_PREFIX)) {
             throw new IllegalArgumentException("Conflicting task admission purposes");
         }
-        approval = exclusive(approval, envelope.getIcebergReadApproval(), ICEBERG_READ_PREFIX);
+        approval = exclusive(approval, envelope.getIcebergReadApproval(),
+                envelope.getIcebergReadApproval().startsWith(ICEBERG_SCALAR_PREFIX) ? ICEBERG_SCALAR_PREFIX : ICEBERG_READ_PREFIX);
         approval = exclusive(approval, envelope.getQualityReadApproval(), QUALITY_READ_PREFIX);
         approval = exclusive(approval, envelope.getMaterializationApproval(), MATERIALIZATION_PREFIX);
+        approval = exclusive(approval, envelope.getMaterializationReaderApproval(), MATERIALIZATION_READER_PREFIX);
         approval = exclusive(approval, envelope.getIcebergWriteApproval(), ICEBERG_WRITE_PREFIX);
         approval = exclusive(approval, envelope.getRemoteShuffleApproval(), REMOTE_SHUFFLE_PREFIX);
         approval = exclusive(approval, envelope.getLanceOrdinaryApproval(), LANCE_ORDINARY_PREFIX);
@@ -190,6 +202,14 @@ public final class SubmitTaskRequest {
     }
 
     private static void requireApprovalPurpose(TaskRequest task, ByteString approval) {
+        if (approval.startsWith(MATERIALIZATION_READER_PREFIX)
+                != org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(task)) {
+            throw new IllegalArgumentException("Private published generation requires its original reader pin");
+        }
+        if (approval.startsWith(MATERIALIZATION_READER_PREFIX)) {
+            org.pangrova.protocol.catalog.MaterializationReaderTaskContract.require(task, approval);
+            return;
+        }
         if (approval.startsWith(REMOTE_SHUFFLE_PREFIX)) {
             org.pangrova.protocol.catalog.RemoteShuffleAdmission.require(task, approval);
             return;
@@ -244,6 +264,8 @@ public final class SubmitTaskRequest {
             requireApprovalPurpose(taskRequest, approval);
             if (approval.startsWith(ICEBERG_WRITE_PREFIX)) {
                 envelope.setIcebergWriteApproval(approval);
+            } else if (approval.startsWith(MATERIALIZATION_READER_PREFIX)) {
+                envelope.setMaterializationReaderApproval(approval);
             } else if (approval.startsWith(MATERIALIZATION_PREFIX)) {
                 envelope.setMaterializationApproval(approval);
             } else if (approval.startsWith(ICEBERG_CDC_PREFIX)) {
@@ -260,7 +282,7 @@ public final class SubmitTaskRequest {
                 envelope.setPaimonReadApproval(approval);
             } else if (approval.startsWith(EXTERNAL_LANCE_READ_PREFIX)) {
                 envelope.setExternalLanceReadApproval(approval);
-            } else if (approval.startsWith(ICEBERG_READ_PREFIX)) {
+            } else if (isIcebergRead(approval)) {
                 envelope.setIcebergReadApproval(approval);
             } else if (approval.startsWith(EMBEDDING_PREFIX)) {
                 envelope.setEmbeddingApproval(approval);

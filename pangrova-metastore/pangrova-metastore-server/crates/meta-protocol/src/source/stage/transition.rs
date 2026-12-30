@@ -283,6 +283,12 @@ impl SourceStageIntent {
                             original_response,
                         )?;
                         state.observed_seal_sha256 = Some(observed.commitment()?);
+                        // Bind the two provider metadata versions while their original verified slots still exist.
+                        // This row cannot authorize deletion and never includes DATA, MEDIA or the Native pack.
+                        let metadata = crate::source::lance::retention::Custody::observed(
+                            &observed, &state.issue, current.slots,
+                        )?;
+                        cells.push(SourceCell::BlobMetadataCustody(Box::new(metadata)));
                         cells.push(SourceCell::ObservedStage(observed));
                         // Positive joined producer and independent observer close the transient
                         // roster. Provider object versions are never deleted by this operation.

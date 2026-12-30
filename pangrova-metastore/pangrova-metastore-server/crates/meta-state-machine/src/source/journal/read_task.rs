@@ -14,6 +14,7 @@ use meta_protocol::{
 
 mod iceberg;
 mod paimon;
+mod scalar;
 mod quality;
 mod window;
 pub(in crate::source) use quality::quality_expiry;
@@ -26,6 +27,7 @@ pub struct ReadTaskApproval {
     pub remote_shuffle: Option<([u8; 8], u16)>,
     pub realtime_event: Option<i64>,
     pub iceberg_cdc: bool,
+    pub indexed: Option<scalar::ScalarSelection>,
     pub lance_ordinary: Option<Box<meta_protocol::source::ordinary::Allocation>>,
     /// Name plus digest of the exact deployment, incarnation and configuration version.
     pub embedding: Option<(String, [u8; 32])>,
@@ -42,16 +44,43 @@ pub struct ReadTaskApproval {
     pub paimon: Option<Box<meta_protocol::source::paimon::PaimonAppendTarget>>,
     /// Digest of the exact output binding and of the original INSERT authorization.
     pub materialization: Option<meta_protocol::source::materialization::TaskSelection>,
+    pub materialization_reader: Option<meta_protocol::source::materialization::ReaderTaskSelection>,
     pub insert: Option<[[u8; 32]; 2]>,
     pub quality: Option<meta_protocol::managed::iceberg::QualityTaskApproval>,
 }
 
 impl ReadTaskApproval {
+    /// The transport parser must consume the complete independent purpose before reading the issuing subject.
+    pub fn scalar_selection(index:[u8;16], generation:u32, epoch:u64,artifact:[u8;32],field:String,value:i64)
+            ->Option<scalar::ScalarSelection> {
+        let s=scalar::ScalarSelection{id:meta_protocol::source::indexing::build::Id{index,generation},epoch,artifact,field,value};
+        s.valid().then_some(s)
+    }
+
     fn matches(
         &self,
         intent: &WorkerExecutionProofIntent,
         accepted: &journal::QueryJournalAcceptance,
     ) -> bool {
+        if let Some(reader) = &self.materialization_reader {
+            if self.iceberg.is_some() || self.indexed.is_some() || self.remote_shuffle.is_some()
+                || self.quality.is_some() || self.paimon.is_some() || self.paimon_read.is_some()
+                || self.external_lance.is_some() || self.embedding.is_some() || self.realtime_event.is_some()
+                || self.lance_ordinary.is_some() || self.iceberg_cdc || self.insert.is_some()
+                || self.materialization.is_some()
+                || reader.intent.owner != accepted.original_owner || reader.intent.subject != accepted.subject
+                || reader.intent.acceptance != self.acceptance_sha256
+                || reader.pin_revision <= reader.intent.publication_revision
+            {
+                return false;
+            }
+        }
+        if self.indexed.is_some() && (self.iceberg.is_none() || self.remote_shuffle.is_some()
+                || self.iceberg_cdc || self.realtime_event.is_some() || self.lance_ordinary.is_some()
+                || self.quality.is_some() || self.paimon.is_some() || self.external_lance.is_some()
+                || self.embedding.is_some() || self.insert.is_some() || self.materialization.is_some() || self.paimon_read.is_some()) {
+            return false;
+        }
         if self.paimon_read.is_some()
             && (self.iceberg.is_some()
                 || self.remote_shuffle.is_some()
@@ -622,9 +651,38 @@ pub fn read_accepted_task_authority(
             return Ok(None);
         };
         expires_at = expires_at.min(until);
+    } else if let QueryOrigin::ScheduledMaterialization(run) = admission.origin {
+        let Some(selection) = selected.scheduled_materialization(
+            run, &admission.owner, Some(&accepted.original_owner), now,
+        )? else { return Ok(None); };
+        if selection.schedule.lease.is_none()
+            || approval.quality.is_some() || approval.iceberg_cdc
+            || approval.materialization_reader.is_some() || approval.indexed.is_some()
+            || approval.paimon.is_some() || approval.paimon_read.is_some()
+            || approval.external_lance.is_some() || approval.lance_ordinary.is_some()
+            || approval.insert.is_some() || approval.embedding.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(input) = approval.iceberg.as_ref() else { return Ok(None); };
+        if input.authorization_revision != run.authorization_revision {
+            return Ok(None);
+        }
+        // The dedicated refresh writer is revalidated by iceberg::authorized
+        // against its exact private candidate and original SQL intent below.
+        if approval.materialization.is_none()
+            && !selection.declaration.identity.sources.iter().any(|source|
+                source.catalog == input.catalog && source.catalog_incarnation == input.catalog_incarnation
+                && source.schema == input.schema && source.table == input.table
+                && source.table_uuid == input.table_uuid && source.tenant == approval.tenant)
+        {
+            return Ok(None);
+        }
+        expires_at = expires_at.min(selection.until);
     } else if !foreground_origin(
         admission.origin,
         approval.iceberg.is_some()
+            || approval.materialization_reader.is_some()
             || approval.paimon_read.is_some()
             || approval.external_lance.is_some()
             || approval.lance_ordinary.is_some()
@@ -638,8 +696,32 @@ pub fn read_accepted_task_authority(
     {
         return Ok(None);
     }
+    if let Some(reader) = &approval.materialization_reader {
+        let publication = selected.original_publication_revision(&reader.intent.owner)?;
+        if crate::source::apply::materialization_reader::authorize(
+            &mut selected, &reader.intent, publication, source_route, now, provider,
+        )?.is_none() {
+            return Ok(None);
+        }
+        let Some((revision, row)) = crate::source::apply::materialization_reader::current(
+            &mut selected, &reader.intent, now,
+        )? else { return Ok(None); };
+        let meta_protocol::source::materialization::ReaderSelection::Pinned(generation) = row.selection
+            else { return Ok(None); };
+        if revision != reader.pin_revision || generation.native_snapshot != reader.snapshot
+            || generation.native_head_sha256 != reader.native_head_sha256
+            || generation.metadata.content_sha256 != reader.metadata_sha256
+        {
+            return Ok(None);
+        }
+        // FormatMembership is an external exact-receipt stream. No resolved,
+        // verified member version proof has reached this admission yet.
+        // Never substitute a matching root/scope digest or an ordinary approval.
+        return Ok(None);
+    }
     if let Some(target) = &approval.paimon_read {
-        if !paimon::read_allowed(&mut selected, approval, target)? {
+        if accepted.original_owner.execution_id != intent.execution
+            || !paimon::read_allowed(&mut selected, approval, target, &accepted.original_owner)? {
             return Ok(None);
         }
     }
@@ -713,7 +795,8 @@ fn foreground_origin(origin: QueryOrigin, managed: bool) -> bool {
         QueryOrigin::Session { .. } => managed,
         QueryOrigin::ScheduledQuality { .. }
         | QueryOrigin::ScheduledRun(_)
-        | QueryOrigin::ScheduledCdc(_) => false,
+        | QueryOrigin::ScheduledCdc(_)
+        | QueryOrigin::ScheduledMaterialization(_) => false,
     }
 }
 

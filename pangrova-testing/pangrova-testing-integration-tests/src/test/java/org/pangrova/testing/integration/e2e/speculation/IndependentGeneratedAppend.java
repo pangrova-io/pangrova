@@ -124,7 +124,7 @@ record IndependentGeneratedAppend(PublicationReceipt receipt, String stagingUri,
         for (int rank = 0; rank < pages; rank++) {
             var receipt = completions.get(rank);
             reportsDigest.update(Sha256Digests.sha256().digest(receipt.report()));
-            var report = IndependentMaterializedDatasetE2ETest.nativeReport(receipt, execution);
+            var report = IndependentMaterializedDatasetE2ETest.nativeReport(receipt, job);
             assertThat(report.getState()).isEqualTo(TaskState.TASK_STATE_FINISHED);
             var attempt = report.getAttempt();
             assertThat(attempt.getQueryOrJobId()).isEqualTo(execution);

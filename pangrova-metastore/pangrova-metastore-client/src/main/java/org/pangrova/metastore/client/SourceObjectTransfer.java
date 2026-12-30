@@ -75,7 +75,7 @@ public abstract sealed class SourceObjectTransfer<I extends SourceObjectTransfer
     }
 
     public sealed interface Original extends TransferIdentity permits SemanticDefinitionAuthorityClient.Intent,
-            QualityResultAuthorityClient.Intent, MaterializationDefinitionClient.Intent, StreamDefinitionClient.Intent, OrdinaryIcebergSeedClient.Intent {
+            QualityResultAuthorityClient.Intent, MaterializationDefinitionClient.Intent, StreamDefinitionClient.Intent, OrdinaryIcebergSeedClient.Intent, OrdinaryIcebergAppendClient.Slot {
         SourceCatalogIntentCodec.DdlOwner owner();
 
         @Override

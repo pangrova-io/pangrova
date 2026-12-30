@@ -1,6 +1,6 @@
 //! Original actor, frozen admission and SQL session observations.
-use super::codec::{decode, digest, failure, wire_properties};
 use super::SourceAuthorityService;
+use super::codec::{decode, digest, failure, wire_properties};
 use crate::codec::{invalid, required, route, time, wire_route, wire_time};
 use meta_protocol::rpc as wire;
 use meta_protocol::source::query::QueryOrigin;
@@ -57,6 +57,14 @@ pub(super) async fn read_admission(
                 None,
                 None,
             ),
+            QueryOrigin::ScheduledMaterialization(run) => (
+                wire::SourceQueryOrigin::ScheduledMaterialization,
+                Vec::new(),
+                None,
+                Some(run.epoch),
+                Some(run.holder_generation),
+                Some(run.holder_token),
+            ),
             QueryOrigin::ScheduledCdc(run) => (
                 wire::SourceQueryOrigin::ScheduledCdc,
                 Vec::new(),
@@ -88,6 +96,21 @@ pub(super) async fn read_admission(
         };
         let result = R::Observation(wire::SourceQueryAdmissionObservation {
             origin: origin as i32,
+            scheduled_materialization: match a.origin {
+                QueryOrigin::ScheduledMaterialization(run) => {
+                    Some(wire::ScheduledMaterializationSelection {
+                        incarnation: run.incarnation.to_vec(),
+                        occurrence: Some(wire_time(run.occurrence)),
+                        occurrence_sha256: run.occurrence_sha256.to_vec(),
+                        definition_revision: run.definition_revision,
+                        object_epoch: run.object_epoch,
+                        generation: run.generation.to_vec(),
+                        schedule_version: run.schedule_version,
+                        authorization_revision: run.authorization_revision,
+                    })
+                }
+                _ => None,
+            },
             scheduled_cdc: match a.origin {
                 QueryOrigin::ScheduledCdc(r) => Some(wire::ScheduledCdcSelection {
                     checkpoint: r.checkpoint.to_vec(),

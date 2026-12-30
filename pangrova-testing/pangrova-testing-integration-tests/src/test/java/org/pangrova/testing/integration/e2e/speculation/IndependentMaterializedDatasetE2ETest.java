@@ -211,7 +211,10 @@ class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
         assertThat(attempt.hasWorkerExecutionIdentity()).isTrue();
         assertThat(attempt.getFencingToken()).isPositive();
         assertThat(report.hasArtifactWork()).isTrue();
-        assertThat(report.getArtifactWork().getJobId()).isEqualTo(job);
+        // Metadata addresses the original tenant + job; Native signs its derived execution routing ID.
+        String execution = new org.pangrova.generation.api.identity.GenerationJobKey(
+                ProcessSecurityAuthority.TENANT, job).executionId();
+        assertThat(report.getArtifactWork().getJobId()).isEqualTo(execution);
         assertThat(report.getArtifactWork().getFencingToken()).isEqualTo(attempt.getFencingToken());
         return report;
     }

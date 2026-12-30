@@ -111,7 +111,7 @@ public final class SourceIssuerIntentCodec {
     }
 
     /** The origin describes one authenticated request. It does not grant authority to issue it. */
-    public sealed interface QueryOrigin permits Session, Ordinary, ScheduledQuality, ScheduledRun, ScheduledCdc {}
+    public sealed interface QueryOrigin permits Session, Ordinary, ScheduledQuality, ScheduledRun, ScheduledCdc, ScheduledMaterialization {}
 
     public record Session(UUID session, long revision) implements QueryOrigin {
         public Session {
@@ -162,6 +162,45 @@ public final class SourceIssuerIntentCodec {
         }
     }
 
+    /** One exact materialization window; the current maintenance holder is not its identity. */
+    public record ScheduledMaterialization(ScheduledQuality term, UUID incarnation, Instant occurrence,
+            String occurrenceSha256, long definitionRevision, long objectEpoch, UUID generation,
+            long scheduleVersion, long authorizationRevision) implements QueryOrigin {
+        public ScheduledMaterialization {
+            Objects.requireNonNull(term);
+            requireSession(incarnation);
+            requireSession(generation);
+            Objects.requireNonNull(occurrence);
+            digestBytes(occurrenceSha256);
+            if (occurrenceSha256.equals("0".repeat(64))) throw invalid();
+            if (occurrence.getEpochSecond() <= 0 || occurrence.getEpochSecond() > LAST_UTC_SECOND
+                    || occurrence.getNano() % 1_000 != 0 || definitionRevision <= 0 || objectEpoch <= 0
+                    || scheduleVersion <= 0 || authorizationRevision <= 0) throw invalid();
+        }
+
+        public String key() { return occurrenceSha256; }
+
+        public String queryId() { return scheduledId(key()); }
+    }
+
+    /** Mirrors the actual tenant schedule row's exact immutable occurrence. */
+    public static String materializationOccurrenceKey(String tenant, String catalog, String schema, String table,
+            UUID incarnation, Instant due) {
+        Objects.requireNonNull(due);
+        if (due.getEpochSecond() <= 0 || due.getEpochSecond() > LAST_UTC_SECOND || due.getNano() % 1_000 != 0) {
+            throw invalid();
+        }
+        return hex(hash("PANGROVA-META-MATERIALIZATION-OCCURRENCE-V17\0".getBytes(StandardCharsets.UTF_8),
+                encode(out -> {
+                    for (String part : List.of(tenant, catalog, schema, table)) {
+                        if (part.equals("*")) throw invalid();
+                        frame(out, utf8(part, 1024));
+                    }
+                    writeUuid(out, incarnation);
+                    writeInstant(out, due);
+                })));
+    }
+
     private static void requireOccurrence(Instant at) {
         if (at == null || at.getNano() != 0 || at.getEpochSecond() <= 0 || at.getEpochSecond() > LAST_UTC_SECOND) {
             throw invalid();
@@ -196,6 +235,9 @@ public final class SourceIssuerIntentCodec {
             digestBytes(rawRequestSha256);
             effectiveProperties = List.copyOf(effectiveProperties);
             requireProperties(origin, effectiveProperties);
+            if (origin instanceof ScheduledMaterialization run && !run.queryId().equals(query)) {
+                throw invalid();
+            }
             if (origin instanceof ScheduledCdc run && !run.queryId(issuer.owner().tenant()).equals(query)) {
                 throw invalid();
             }
@@ -217,6 +259,19 @@ public final class SourceIssuerIntentCodec {
             out.writeLong(selected.revision());
         } else if (origin instanceof Ordinary) {
             out.writeByte(2);
+        } else if (origin instanceof ScheduledMaterialization run) {
+            out.writeByte(6);
+            out.writeLong(run.term().epoch());
+            out.writeLong(run.term().holderGeneration());
+            out.writeLong(run.term().holderToken());
+            writeUuid(out, run.incarnation());
+            writeInstant(out, run.occurrence());
+            out.write(digestBytes(run.occurrenceSha256()));
+            out.writeLong(run.definitionRevision());
+            out.writeLong(run.objectEpoch());
+            writeUuid(out, run.generation());
+            out.writeLong(run.scheduleVersion());
+            out.writeLong(run.authorizationRevision());
         } else if (origin instanceof ScheduledCdc run) {
             out.writeByte(5);
             out.writeLong(run.term());
@@ -388,6 +443,8 @@ public final class SourceIssuerIntentCodec {
             String rawRequestSha256, List<Property> effectiveProperties, Instant admittedAt, Instant expiresAt) {
         requireProperties(origin, effectiveProperties);
         if (!admittedAt.isBefore(expiresAt)) throw invalid();
+        if (origin instanceof ScheduledMaterialization run
+                && (!run.queryId().equals(query) || run.occurrence().isAfter(admittedAt))) throw invalid();
         if (origin instanceof ScheduledCdc run && !run.queryId(owner.tenant()).equals(query)) throw invalid();
         if (origin instanceof ScheduledRun run && (run.scheduledAt().isAfter(admittedAt)
                 || !scheduledRunId(owner.tenant(), run.ruleId(), run.scheduledAt()).equals(query))) {
@@ -418,6 +475,14 @@ public final class SourceIssuerIntentCodec {
         if (origin instanceof Session selected) {
             prefix = "pangrova-sql-session-v1\0" + owner.tenant() + "\0"
                     + selected.session() + "\0" + selected.revision() + "\0";
+        } else if (origin instanceof ScheduledMaterialization run) {
+            var term = run.term();
+            prefix = "pangrova-materialization-scheduled-v1\0" + owner.tenant() + "\0" + owner.principal()
+                    + "\0" + term.epoch() + "\0" + term.holderGeneration() + "\0" + term.holderToken()
+                    + "\0" + run.incarnation() + "\0" + run.occurrence().getEpochSecond() + "\0"
+                    + run.occurrence().getNano() + "\0" + run.occurrenceSha256() + "\0"
+                    + run.definitionRevision() + "\0" + run.objectEpoch() + "\0" + run.generation()
+                    + "\0" + run.scheduleVersion() + "\0" + run.authorizationRevision() + "\0";
         } else if (origin instanceof ScheduledCdc run) {
             prefix = "pangrova-cdc-execution-v1\0" + owner.tenant() + "\0" + owner.principal() + "\0"
                     + run.key(owner.tenant()) + "\0" + run.term() + "\0" + run.generation() + "\0"

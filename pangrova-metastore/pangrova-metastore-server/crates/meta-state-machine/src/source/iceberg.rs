@@ -944,7 +944,7 @@ pub(crate) fn read(
             names: Vec::new(),
         });
     }
-    if implicit_schemas && !matches!(query, ManagedIcebergCatalogQuery::PaimonSchema { .. }) {
+    if implicit_schemas && !matches!(query, ManagedIcebergCatalogQuery::PaimonSchema { .. } | ManagedIcebergCatalogQuery::PaimonReader { .. }) {
         // Only the names-only SQL projection is common across formats.
         let Some(names) = read.visible_names.as_mut() else {
             return Ok(None);
@@ -963,6 +963,26 @@ pub(crate) fn read(
         return Ok(Some(read));
     }
     match query {
+        ManagedIcebergCatalogQuery::PaimonReader { request, revision, pin, purpose } => {
+            let intent = request.as_ref();
+            if intent.table.catalog != catalog || intent.table.tenant != tenant || intent.actor.principal != principal
+                || intent.incarnation != descriptor.incarnation || intent.catalog_revision != descriptor.revision
+                || transport.certificate_sha256 != intent.owner.coordinator_certificate_sha256
+                || transport.enrollment_revision != intent.owner.coordinator_enrollment_revision
+                || selected.ddl_owner(&intent.owner, target, now)?.is_none() { return Ok(None); }
+            let Some(admission) = selected.admission(intent.owner.execution_id.as_bytes())? else { return Ok(None); };
+            if admission.owner != intent.actor || admission.expires_at <= now { return Ok(None); }
+            let Some((at, original)) = super::apply::paimon_reader::current(&mut selected, intent)? else { return Ok(None); };
+            if at != *revision || original.digest().map_err(err)? != *pin { return Ok(None); }
+            let Some(schema) = super::table::declaration::authorized(&mut selected, &descriptor, tenant, &privileges,
+                &intent.table.schema, &intent.table.table, &acl.direct_roles, *purpose)? else { return Ok(None); };
+            if !schema.raw_read || schema.declaration.uuid != intent.uuid || schema.schema_sha256 != original.schema_sha256
+                || !schema.publication.as_ref().is_some_and(|p| p.snapshot == intent.snapshot && p.applied == original.head_revision
+                    && p.reference == original.reference && p.request_sha256 == original.request_sha256
+                    && p.membership == original.membership_sha256) { return Ok(None); }
+            read.paimon_schema = Some(schema);
+            read.present = true;
+        }
         ManagedIcebergCatalogQuery::PaimonSchema {
             namespace,
             table,

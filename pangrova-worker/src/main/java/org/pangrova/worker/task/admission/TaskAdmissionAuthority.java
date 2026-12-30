@@ -75,6 +75,10 @@ public interface TaskAdmissionAuthority {
     }
 
     /** Read-only membership proof for an approved Iceberg task on a single exact object version. */
+    interface MaterializationReader extends TaskAdmissionAuthority {
+        TaskAdmissionProof verifyMaterializationReader(TaskAdmissionSealRequest seal, ByteString approval);
+    }
+
     interface Iceberg extends TaskAdmissionAuthority {
         /** Verify the sealed original network read through the selected Worker membership. */
         TaskAdmissionProof verifyIceberg(TaskAdmissionSealRequest seal, ByteString approval);

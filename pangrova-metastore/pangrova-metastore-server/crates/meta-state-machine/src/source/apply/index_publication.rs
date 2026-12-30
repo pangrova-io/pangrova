@@ -35,6 +35,7 @@ pub(in crate::source) fn authorize(
     let Some(SourceCell::IndexBuild(b)) = selected.source(i.id.key(g).map_err(err)?)? else {
         return Ok(None);
     };
+    let Some(until)=super::index_rebuild::physical_term(selected,&b,o,route,now,until)? else{return Ok(None);};
     if !i.matches(&b) {
         return Ok(None);
     }
@@ -65,6 +66,7 @@ pub(in crate::source) fn authorize(
     let Some(AuthorizedSource {
         mut expires,
         roster,
+        data,
         ..
     }) = authorized_source(
         selected,
@@ -78,6 +80,14 @@ pub(in crate::source) fn authorize(
     else {
         return Ok(None);
     };
+    // A positive publication, including an empty one, needs the complete signed
+    // native roster. An unsigned or missing inventory is never evidence of zero.
+    if roster.is_none()
+        || data.len() != i.files.len()
+        || !i.files.iter().all(|file| data.contains(&file.data))
+    {
+        return Ok(None);
+    }
     if let Some(SourceCell::IndexPin(pin)) =
         selected.source(indexing::pin::key(g, &i.id, &i.owner).map_err(err)?)?
     {
@@ -102,6 +112,7 @@ pub(in crate::source) fn authorize(
 pub(super) struct AuthorizedSource {
     pub(super) expires: InstantValue,
     pub(super) roster: Option<[u8; 32]>,
+    pub(super) data: std::collections::BTreeSet<String>,
     pub(super) table: String,
     pub(super) metadata: meta_protocol::object::ImmutableObjectRef,
 }
@@ -161,10 +172,42 @@ pub(super) fn authorized_source(
     {
         return Ok(None);
     }
+    let mut data = std::collections::BTreeSet::new();
     let roster = if input.provenance
         == meta_protocol::managed::iceberg::IcebergInputProvenance::SignedMetadata
         && !input.policy.members.is_empty()
     {
+        use meta_protocol::source::acl::IcebergReadRole;
+        let Some((scheme, rest)) = input.table.location.split_once("://") else {
+            return Ok(None);
+        };
+        let Some((host, key)) = rest.split_once('/') else {
+            return Ok(None);
+        };
+        if !matches!(
+            (scheme, input.policy.metadata.provider),
+            ("s3", meta_protocol::object::ObjectProvider::S3)
+                | ("oss", meta_protocol::object::ObjectProvider::Oss)
+        ) || host.is_empty()
+            || key.is_empty()
+        {
+            return Ok(None);
+        }
+        let prefix = format!("{}/", key.trim_end_matches('/'));
+        for m in &input.policy.members {
+            if m.revision.provider != input.policy.metadata.provider
+                || m.revision.scope_sha256 != input.policy.metadata.scope_sha256
+                || !m.revision.object_key.starts_with(&prefix)
+                || m.role == IcebergReadRole::Delete
+            {
+                return Ok(None);
+            }
+            if m.role == IcebergReadRole::Data
+                && !data.insert(format!("{scheme}://{host}/{}", m.revision.object_key))
+            {
+                return Ok(None);
+            }
+        }
         Some(input.policy.roster_sha256().map_err(err)?)
     } else {
         None
@@ -172,6 +215,7 @@ pub(super) fn authorized_source(
     Ok((!selected.exhausted).then_some(AuthorizedSource {
         expires: until.min(input.valid_through),
         roster,
+        data,
         table: input.table.location,
         metadata: input.policy.metadata,
     }))

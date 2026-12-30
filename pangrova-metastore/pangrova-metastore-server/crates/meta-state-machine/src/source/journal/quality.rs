@@ -26,6 +26,14 @@ pub(super) fn initial_expiry(
             .scheduled_run_until(run, &admission.owner, Some(&current.owner), now)?
             .map(|v| until.min(v)));
     }
+    if let QueryOrigin::ScheduledMaterialization(run) = admission.origin {
+        if current.anchor.recovery_drain_state != 0 {
+            return Ok(None);
+        }
+        return Ok(selected
+            .scheduled_materialization_until(run, &admission.owner, Some(&current.owner), now)?
+            .map(|v| until.min(v)));
+    }
     let Some((epoch, holder_generation, holder_token)) = admission.origin.maintenance_term() else {
         return Ok(Some(until));
     };

@@ -29,7 +29,8 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
         TaskAdmissionAuthority.PaimonRead,
         TaskAdmissionAuthority.ExternalLance, TaskAdmissionAuthority.Iceberg, TaskAdmissionAuthority.Quality,
         TaskAdmissionAuthority.IcebergWrite, TaskAdmissionAuthority.PaimonWrite,
-        TaskAdmissionAuthority.Materialization, TaskAdmissionAuthority.RealtimeEvent,
+        TaskAdmissionAuthority.Materialization, TaskAdmissionAuthority.MaterializationReader,
+        TaskAdmissionAuthority.RealtimeEvent,
         TaskAdmissionAuthority.LanceOrdinary, TaskAdmissionAuthority.RemoteShuffle {
     static final Duration LEASE = Duration.ofSeconds(30);
     static final Duration CALL_CAP = Duration.ofSeconds(5);
@@ -165,8 +166,17 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
     }
 
     @Override
+    public TaskAdmissionProof verifyMaterializationReader(TaskAdmissionSealRequest seal, ByteString approval) {
+        if (approval == null || !approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Expected the exact original materialization reader approval");
+        }
+        return readSelection(seal, approval);
+    }
+
+    @Override
     public TaskAdmissionProof verifyIceberg(TaskAdmissionSealRequest seal, ByteString approval) {
-        if (approval == null || !approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)) {
+        if (approval == null || !SubmitTaskRequest.isIcebergRead(approval)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "Expected an Iceberg read approval");
         }
@@ -193,7 +203,7 @@ final class WorkerMetaMembership implements WorkerMembership, TaskAdmissionAutho
 
     @Override
     public TaskAdmissionProof verifyTableFree(TaskAdmissionSealRequest seal, ByteString approval) {
-        if (approval == null || approval.isEmpty() || approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)
+        if (approval == null || approval.isEmpty() || SubmitTaskRequest.isIcebergRead(approval)
                 || approval.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX)
                 || approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX)

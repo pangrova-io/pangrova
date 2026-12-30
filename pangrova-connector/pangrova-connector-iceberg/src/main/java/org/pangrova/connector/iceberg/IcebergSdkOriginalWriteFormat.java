@@ -182,6 +182,50 @@ public final class IcebergSdkOriginalWriteFormat implements IcebergOriginalSdkWr
         return new WorkerResources(handle, new IcebergOutputHandleCodec().writeColumnNames(handle), resources);
     }
 
+    @Override
+    public void verifyElectedAppendObjects(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan, Map<String, CatalogObjectMembership.Receipt> elected,
+            Map<String, String> resolvedCatalog, Runnable requireCurrent) throws java.io.IOException {
+        requireCurrent.run();
+        verifyPlan(intent, declaration, plan, null);
+        if (plan.baseSnapshot() != -1 || !"INSERT".equals(intent.writeMode()) || intent.cdcSource() != null
+                || intent.copyFile() != null || intent.authorizationReceipt().declaration().hasGeneratedColumns()) {
+            throw new IllegalArgumentException("Not an original foreground first Iceberg APPEND");
+        }
+        var actual = org.pangrova.protocol.catalog.IcebergAppendWinner.receipts(plan,
+                org.pangrova.protocol.catalog.IcebergIssuedWrite.originalOutputHandleSha256(intent.writeOutputBinding()),
+                intent.fragments());
+        if (!actual.equals(elected)) throw new IllegalArgumentException("Foreign or missing elected Worker object");
+        if (actual.isEmpty()) return;
+        var profile = IcebergReservedWritePlan.resolvedCompactionProfile(declaration, plan.scope(), resolvedCatalog);
+        var location = new org.pangrova.filesystem.api.object.ObjectLocation(profile, profile.prefix());
+        var revisions = IcebergPublicationProof.revisions(plan, actual);
+        byte[] buffer = new byte[64 * 1024];
+        try (var io = IcebergRetainedFileIO.open(plan.scope().tableRoot(), location, ObjectStoreProviders.openExplicit(profile),
+                revisions, 4 * 1024 * 1024, 1, requireCurrent)) {
+            for (var receipt : actual.values()) {
+                requireCurrent.run();
+                // Allocation and original format-specific content identity were checked before this I/O.
+                // Recheck exact provider/version/length on open and each bounded historical range.
+                try (var original = io.newInputFile(receipt.uri(), receipt.bytes()).newStream()) {
+                    var sha = org.pangrova.common.crypto.Sha256Digests.sha256();
+                    long remaining = receipt.bytes();
+                    while (remaining > 0) {
+                        int count = original.read(buffer, 0, (int) Math.min(remaining, buffer.length));
+                        if (count <= 0) throw new java.io.EOFException("Truncated Iceberg Worker object");
+                        sha.update(buffer, 0, count);
+                        remaining -= count;
+                    }
+                    if (original.read() != -1 || !org.pangrova.common.crypto.Sha256Digests.equalSha256(
+                            java.util.HexFormat.of().formatHex(sha.digest()),receipt.sha256())) {
+                        throw new java.io.IOException("Original Iceberg Worker bytes differ from the elected receipt");
+                    }
+                }
+            }
+        }
+        requireCurrent.run();
+    }
+
     @Override public void verifyEmptyAppend(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan plan) {
         verifyPlan(intent, declaration, plan, null);

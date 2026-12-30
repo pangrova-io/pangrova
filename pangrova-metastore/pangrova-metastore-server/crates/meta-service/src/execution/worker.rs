@@ -15,11 +15,12 @@ fn digest(v: Vec<u8>) -> Result<[u8; 32], Status> {
 
 fn task_approval(
     root: &meta_protocol::command::MetaScopeRoute,
-    fields: [Vec<u8>; 13],
+    fields: [Vec<u8>; 14],
 ) -> Result<(Option<SignedReadTaskApproval>, Vec<u8>), ReadFailure> {
-    let [table_free, iceberg, quality, write, external, embedding, paimon, materialization, event, ordinary, remote, cdc, paimon_read] =
+    let [table_free, iceberg, quality, write, external, embedding, paimon, materialization, event, ordinary, remote, cdc, paimon_read, materialization_reader] =
         fields;
     let read = !paimon_read.is_empty();
+    let reader = !materialization_reader.is_empty();
     let ingestion = !cdc.is_empty();
     let shuffle = !remote.is_empty();
     let lance_ordinary = !ordinary.is_empty();
@@ -45,6 +46,7 @@ fn task_approval(
         remote,
         cdc,
         paimon_read,
+        materialization_reader,
     ]
     .into_iter()
     .filter(|v| !v.is_empty());
@@ -71,6 +73,7 @@ fn task_approval(
         || signed.is_lance_ordinary() != lance_ordinary
         || signed.is_realtime_event() != realtime
         || signed.is_materialization() != refresh
+        || signed.is_materialization_reader() != reader
         || signed.is_paimon() != append
         || signed.is_paimon_read() != read
         || signed.is_external_lance() != lance
@@ -129,10 +132,11 @@ impl ExecutionOwnerService {
                 w.quality_read_approval,
                 w.iceberg_write_approval,
                 w.external_lance_read_approval,
-                w.embedding_approval, w.paimon_write_approval,w.materialization_approval, w.realtime_event_approval, w.lance_ordinary_approval, w.remote_shuffle_approval,w.iceberg_cdc_approval, w.paimon_read_approval],
+                w.embedding_approval, w.paimon_write_approval,w.materialization_approval, w.realtime_event_approval, w.lance_ordinary_approval, w.remote_shuffle_approval,w.iceberg_cdc_approval, w.paimon_read_approval, w.materialization_reader_approval],
             )?;
-            let mut digests: [Vec<u8>; 13] = Default::default();
+            let mut digests: [Vec<u8>; 14] = Default::default();
             let slot = match approval.as_ref() {
+                Some(a) if a.is_materialization_reader() => 13,
                 Some(a) if a.is_paimon_read() => 12,
                 Some(a) if a.is_iceberg_cdc() => 11,
                 Some(a) if a.is_remote_shuffle() => 10,
@@ -151,7 +155,7 @@ impl ExecutionOwnerService {
             let [table_free_approval_sha256, iceberg_read_approval_sha256, quality_read_approval_sha256,
                 iceberg_write_approval_sha256, external_lance_read_approval_sha256,
                 embedding_approval_sha256, paimon_write_approval_sha256,materialization_approval_sha256,realtime_event_approval_sha256,lance_ordinary_approval_sha256,
-                remote_shuffle_approval_sha256,iceberg_cdc_approval_sha256, paimon_read_approval_sha256] = digests;
+                remote_shuffle_approval_sha256,iceberg_cdc_approval_sha256, paimon_read_approval_sha256, materialization_reader_approval_sha256] = digests;
             // The state machine takes ownership of the task and its canonical
             // attempt body. Only these fixed-width fields are echoed.
             let WorkerExecutionProofIntent {
@@ -202,6 +206,7 @@ impl ExecutionOwnerService {
                 remote_shuffle_approval_sha256,
                 iceberg_cdc_approval_sha256,
                 paimon_read_approval_sha256,
+                materialization_reader_approval_sha256,
                 iceberg_write_head: v.selected.write_head.map(|h| wire::IcebergWriteHead {
                     canonical_metadata_ref: h.canonical_metadata_ref,
                     table_location: h.table_location,
@@ -240,14 +245,14 @@ mod tests {
         };
         // Each marker may occupy just its own field. Cover every pair, including
         // a repeated marker and a different valid marker in the second slot.
-        let markers: [&[u8]; 13] = [
+        let markers: [&[u8]; 14] = [
             &[1], b"\xffICE", b"\xffQUA", b"\xffIWR", b"\xffLXR", b"\xffEMB",
-            b"\xffPWR", b"\xffMAT", b"\xffEVT", b"\xffLOR", b"\xffSHF", b"\xffCDC", b"\xffPRD",
+            b"\xffPWR", b"\xffMAT", b"\xffEVT", b"\xffLOR", b"\xffSHF", b"\xffCDC", b"\xffPRD", b"\xffMRD",
         ];
         let (old, hash) = task_approval(&root, Default::default()).unwrap();
         assert!(old.is_none() && hash.is_empty());
         for (slot, marker) in markers.iter().enumerate() {
-            let mut fields: [Vec<u8>; 13] = Default::default();
+            let mut fields: [Vec<u8>; 14] = Default::default();
             fields[slot] = marker.to_vec();
             let (signed, hash) = task_approval(&root, fields.clone()).unwrap();
             let selected = signed.unwrap();
@@ -266,6 +271,7 @@ mod tests {
                 selected.is_remote_shuffle(),
                 selected.is_iceberg_cdc(),
                 selected.is_paimon_read(),
+                selected.is_materialization_reader(),
             ];
             for (index, active) in purposes.into_iter().enumerate() {
                 assert_eq!(active, slot == index + 1);
@@ -285,7 +291,7 @@ mod tests {
         }
         for size in [1, SignedReadTaskApproval::MAX_BYTES] {
             let raw = vec![5; size];
-            let mut fields: [Vec<u8>; 13] = Default::default();
+            let mut fields: [Vec<u8>; 14] = Default::default();
             fields[0] = raw.clone();
             let (signed, hash) = task_approval(&root, fields).unwrap();
             let signed = signed.unwrap();
@@ -296,7 +302,7 @@ mod tests {
                 root
             );
         }
-        let mut oversized: [Vec<u8>; 13] = Default::default();
+        let mut oversized: [Vec<u8>; 14] = Default::default();
         oversized[0] = vec![1; SignedReadTaskApproval::MAX_BYTES + 1];
         assert!(matches!(
             task_approval(&root, oversized),

@@ -399,7 +399,9 @@ final class MetaMaterializationSession {
             String digest = Sha256Digests.sha256Hex(bytes);
             String path = root() + Sha256Digests.sha256Hex(context.queryId()) + "/" + digest + ".json";
             var prepared = storage.prepare(path, bytes, digest, MAX_BYTES);
-            var intent = attest(original.identity(), 0, new Draft(prepared.target(), digest, actor));
+            var intent = attest(original.identity(), 0, new Draft(prepared.target(), digest, actor),
+                    original.lagMillis() == 0 ? java.util.OptionalLong.empty()
+                            : java.util.OptionalLong.of(original.lagMillis()));
             var authority = runtime.materializationDefinitions();
             MetaSourceObjects.committed(authority.mutateOrResolve(
                     intent, new SourceObjectTransfer.Reserve(), deadline, workflow));
@@ -410,9 +412,13 @@ final class MetaMaterializationSession {
     }
 
     private Intent attest(Identity id, long epoch, Operation operation) {
+        return attest(id, epoch, operation, java.util.OptionalLong.empty());
+    }
+
+    private Intent attest(Identity id, long epoch, Operation operation, java.util.OptionalLong initialLag) {
         requireCurrent();
         var intent = new Intent(binding.owner(), binding.acceptanceSha256(), scope, id.name(), id.catalog(),
-                id.revision(), id.incarnation(), id.dynamic(), id.sources(), epoch, operation);
+                id.revision(), id.incarnation(), id.dynamic(), id.sources(), epoch, operation, initialLag);
         CoordinatorMetaSqlSessionAdmission.attestMaterialization(context.session().sqlSessionAdmission().orElseThrow(),
                 access.runtime(), intent, deadline, access.workflow());
         requireCurrent();

@@ -480,6 +480,9 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             return Err(err("managed native authority requires qualified original SDK and external recovery proof"));
         }
         match &record.value {
+            SourceRelativeValue::Source(SourceCell::PaimonReader(cell)) => {
+                self.check_paimon_reader(record.revision, cell)?
+            }
             SourceRelativeValue::Source(SourceCell::PaimonEvolution(e)) => {
                 self.check_evolution(record.revision, e)?
             }
@@ -1293,6 +1296,50 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     }
                 }
             }
+            SourceRelativeValue::Source(SourceCell::BlobMetadataCustody(custody)) => {
+                let key = source::original_stage_seal_key(self.generation, &custody.fingerprint).map_err(err)?;
+                let stored = self.optional_record(key)?.ok_or_else(|| err("missing original Blob custody seal"))?;
+                let SourceRelativeValue::Source(SourceCell::ObservedStage(seal)) = stored.value else {
+                    return Err(err("invalid original Blob custody seal"));
+                };
+                let key = source::original_stage_key(self.generation, &custody.fingerprint).map_err(err)?;
+                let SourceCell::Stage(stage) = self.source(key)? else { return Err(err("missing original Blob custody stage")); };
+                if record.revision != stored.revision || stage.observed_seal_sha256 != Some(custody.sealed)
+                    || !custody.matches(&seal, &stage.issue).map_err(err)? {
+                    return Err(err("metadata custody is not the original observed transaction"));
+                }
+            }
+            SourceRelativeValue::Source(SourceCell::BlobRetentionOrigin(origin)) => {
+                let key = source::original_reservation_key(self.generation, &origin.fingerprint).map_err(err)?;
+                let record = self.optional_record(key)?.ok_or_else(|| err("missing accepted Blob origin"))?;
+                let SourceRelativeValue::Source(SourceCell::Reservation(current)) = record.value else {
+                    return Err(err("invalid accepted Blob origin"));
+                };
+                if !origin.matches(&current).map_err(err)? || origin.accepted_revision != record.revision {
+                    return Err(err("Blob retention origin differs from original source acceptance"));
+                }
+                let key = source::original_journal_key(self.generation, &current.execution_id).map_err(err)?;
+                let journal = self.optional_record(key)?.ok_or_else(|| err("missing original Blob acceptance"))?;
+                if journal.revision != origin.accepted_revision || !matches!(journal.value,
+                    SourceRelativeValue::Source(SourceCell::Journal(j))
+                        if j.state == WriteState::Accepted && j.source == current.source
+                        && j.execution_id == current.execution_id && j.fingerprint == origin.fingerprint
+                        && j.finalization == Some(NativeWriteFinalization { published_version: origin.version,
+                            manifest_sha256: current.candidate.manifest.content_sha256 })) {
+                    return Err(err("Blob retention origin lost original write finalization"));
+                }
+                if let Some(parent) = origin.parent_fingerprint {
+                    let SourceCell::Reservation(prev) = self.source(
+                        source::original_reservation_key(self.generation, &parent).map_err(err)?)? else {
+                        return Err(err("missing Blob retention ancestor"));
+                    };
+                    if prev.state != WriteState::Accepted || prev.source != current.source || prev.fingerprint != parent
+                        || prev.candidate.version != current.base_version
+                        || current.candidate.parent_pack_sha256 != Some(prev.candidate.extent_pack.content_sha256) {
+                        return Err(err("Blob retention ancestor changed"));
+                    }
+                }
+            }
             SourceRelativeValue::Source(SourceCell::LanceVersion(version)) => {
                 use meta_protocol::source::ordinary::{publication_key, Version};
                 let key = publication_key(self.generation, &version.execution).map_err(err)?;
@@ -2032,6 +2079,37 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     }
                 }
             }
+            SourceRelativeValue::Source(SourceCell::IndexRebuildWork(work)) => {
+                use meta_protocol::journal::{
+                    acceptance::{query_acceptance_key, QueryJournalRecord},
+                    provider::MAX_JOURNAL_EVENT_BYTES,
+                };
+                let key = query_acceptance_key(self.generation, &work.owner.execution_id).map_err(err)?;
+                let (_, journal) = QueryJournalRecord::decode(&self.raw(&key)?, MAX_JOURNAL_EVENT_BYTES).map_err(err)?;
+                journal.require_at(self.applied_log).map_err(err)?;
+                let link = journal.write_commit().ok_or_else(|| err("orphan committed index work"))?;
+                if link.committed_at.index != record.revision
+                    || !work.matches_original(link.generated_original().map_err(err)?).map_err(err)? {
+                    return Err(err("index work differs from original committed table write"));
+                }
+                let key = meta_protocol::source::indexing::key(self.generation, &work.target).map_err(err)?;
+                let SourceCell::Index(directory) = self.source(key)? else {
+                    return Err(err("missing committed index work directory"));
+                };
+                if !meta_protocol::source::indexing::rebuild::Work::physical(&directory.target, &work.target) || directory.root_sha256 != work.directory_root
+                    || directory.revision < work.directory_revision || work.directory_revision >= record.revision {
+                    return Err(err("wrong committed index directory cut"));
+                }
+                for id in &work.indices {
+                    let SourceCell::IndexBuild(build) = self.source(id.key(self.generation).map_err(err)?)? else {
+                        return Err(err("missing committed work declaration"));
+                    };
+                    if build.id != *id || !meta_protocol::source::indexing::rebuild::Work::physical(&build.target, &work.target) || build.root != work.directory_root
+                        || build.definition.snapshot.head_revision >= work.committed_head || !build.matches(&directory) {
+                        return Err(err("foreign declaration in committed work"));
+                    }
+                }
+            }
             SourceRelativeValue::Source(SourceCell::IndexPin(row)) => {
                 let key = row.id.key(self.generation).map_err(err)?;
                 let SourceCell::IndexBuild(build) = self.source(key)? else {
@@ -2155,6 +2233,17 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
             }
             SourceRelativeValue::Source(SourceCell::Embedding(model)) => {
                 model.digest().map_err(err)?;
+            }
+            SourceRelativeValue::Source(SourceCell::OrdinaryIcebergAppendSlot(slot)) => {
+                self.check_ordinary_append_slot(record.revision, slot)?;
+            }
+            SourceRelativeValue::Source(SourceCell::OrdinaryIcebergAppendClaim(claim)) => {
+                let SourceCell::OrdinaryIcebergAppendSlot(slot)=self.source(claim.key(self.generation).map_err(err)?)? else {
+                    return Err(err("orphan ordinary Iceberg APPEND metadata claim"));
+                };
+                if slot.reserved.index != record.revision || slot.slot != **claim {
+                    return Err(err("ordinary Iceberg APPEND claim differs from its original reservation"));
+                }
             }
             SourceRelativeValue::Source(SourceCell::IcebergCreateSeedSlot(slot)) => {
                 self.check_ordinary_iceberg_seed(record.revision, slot)?;

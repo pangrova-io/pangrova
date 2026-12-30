@@ -59,6 +59,12 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
 
     @Override
     public SelectedSplit prepareSelected(SplitSourceDescriptor source, QuerySession session) {
+        return prepareSelected(source, session,Optional.empty());
+    }
+
+    @Override
+    public SelectedSplit prepareSelected(SplitSourceDescriptor source, QuerySession session,
+            Optional<org.pangrova.planner.analysis.ScanPredicates> predicates) {
         var state = states.apply(session.queryId());
         var owner = session.queryAuthority().orElseThrow();
         var selected = source.relationAuthority().selected().orElseThrow();
@@ -88,6 +94,7 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                     throw new SecurityException("Paimon requires its complete selected foreground read");
                 }
                 var access = catalogs.read(selected.tenant(), selected.principal());
+                catalogs.paimon().orElseThrow().requireOwner(access, selected, owner);
                 var original = catalogs.paimon().orElseThrow().prepare(catalogs, access,
                         new org.pangrova.planner.metadata.catalog.PlanningCatalog.Selection(binding, selected));
                 var split = original.submissionSplit();
@@ -128,7 +135,9 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                             Sha256Digests.sha256Hex(raw), revision));
                 });
             }
-            var prepared = iceberg.prepare(source, session, manual);
+            var predicate = manual.isEmpty() && counted.isEmpty() ? predicates.filter(p->p.table().equals(selected.name()))
+                    .flatMap(p->MetaScalarSelection.predicate(state.getSql(),p)):Optional.<org.pangrova.connector.api.index.predicate.EqualTo>empty();
+            var prepared = iceberg.prepare(source, session, manual, predicate);
             counted.ifPresent(snapshot -> {
                 var data = prepared.split().data();
                 if (!snapshot.equals(new SourceSnapshot(data.getConnectorId(), data.getSourceSnapshot()))) {
@@ -141,7 +150,7 @@ record MetaStageSplitSource(CoordinatorMetaCatalogAuthority catalogs,
                 }
                 state.bindSelectedReadPlan(owner, new MetaIcebergReadEvidence(selected, prepared.target(),
                         prepared.input(), Sha256Digests.sha256Hex(bytes), prepared.split().data(), revision,
-                        prepared.quality()));
+                        prepared.quality(), prepared.index()));
             });
         }
     }

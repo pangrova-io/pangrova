@@ -57,6 +57,7 @@ pub(super) async fn mutate(
                     receipt: Some(receipt(r)?),
                 }))
             }
+            TypedResponse::OrdinaryIcebergAppendEntered {receipt: r} => Ok(R::Entered(wire::SourceAuthorityEntered {kind: wire::source_authority_entered::Kind::OrdinaryIcebergAppend as i32, receipt: Some(receipt(r)?)})),
             TypedResponse::IcebergCreateSeedEntered { receipt: r } => Ok(R::Entered(wire::SourceAuthorityEntered {
                 kind: wire::source_authority_entered::Kind::IcebergCreateSeed as i32, receipt: Some(receipt(r)?),
             })),

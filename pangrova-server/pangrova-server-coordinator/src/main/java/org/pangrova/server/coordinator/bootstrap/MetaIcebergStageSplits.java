@@ -27,13 +27,20 @@ import org.pangrova.server.coordinator.governance.CoordinatorQualityQueryRunner.
 record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
         SecretResolver secrets) {
     record Prepared(IcebergInputReader.Target target, Input input, QuerySplit split,
-                    Optional<MetaQualityRead> quality) {}
+                    Optional<MetaQualityRead> quality, Optional<MetaScalarSelection> index) {}
 
     Prepared prepare(SplitSourceDescriptor source, QuerySession session, Optional<ManualSelection> manual) {
+        return prepare(source, session, manual,Optional.empty());
+    }
+
+    Prepared prepare(SplitSourceDescriptor source,QuerySession session,Optional<ManualSelection> manual,
+            Optional<org.pangrova.connector.api.index.predicate.EqualTo> predicate) {
         var selected = source.relationAuthority().selected().orElseThrow();
         var binding = source.readBinding().orElseThrow();
         if (source.stableRowId() || source.constraint() == Constraint.NONE
-                || !source.constraint().getDomains().isEmpty()
+                || (!source.constraint().getDomains().isEmpty() && (predicate.isEmpty()
+                        || source.constraint().getDomains().keySet().stream().anyMatch(c->!c.columnName().equals(predicate.orElseThrow().column()))))
+                || (manual.isPresent() && predicate.isPresent())
                 || binding.snapshotId().orElseThrow() != selected.snapshot()
                 || !selected.identity().equals(binding.schemaIdentity().orElseThrow().tableIdentity())
                 || !source.tableColumns().equals(binding.declaration().requireExactDeclaration().columns())) {
@@ -58,8 +65,11 @@ record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCata
             if (!data.revision().equals(ExactSourceReadContract.require(wire)) || wire.getStartOffset() != 0
                     || wire.getLength() != data.revision().sizeBytes()) throw denied();
             access.requireLive();
-            return new Prepared(checked.target(), input, QuerySplit.fromScanMetadata(wire, List.of(data.uri()),
-                    split.estimatedScanBytes(), split.estimatedScanRows()), quality);
+            var index=predicate.flatMap(eq->MetaScalarSelection.select(access,checked.target(),input,source,eq,wire,split.estimatedScanRows()));
+            if (predicate.isPresent() && index.isEmpty()) throw denied();
+            var physical=index.map(MetaScalarSelection::split).orElse(wire);
+            return new Prepared(checked.target(), input, QuerySplit.fromScanMetadata(physical, List.of(data.uri()),
+                    split.estimatedScanBytes(), split.estimatedScanRows()), quality, index);
         } catch (IOException failure) {
             throw new CatalogBackendException("Cannot verify the selected Iceberg manifest closure", failure);
         }

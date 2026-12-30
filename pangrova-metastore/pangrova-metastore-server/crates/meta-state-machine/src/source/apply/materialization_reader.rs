@@ -28,12 +28,13 @@ pub(in crate::source) fn authorize(
     let Some(owner) = selected.ddl_owner(&intent.owner, route, now)? else {
         return Ok(None);
     };
+    // A foreground SELECT has no dedicated coordinator write reservation or
+    // attested source mutation. A private reader must not borrow either.
     if owner.anchor.query_tenant.as_deref() != Some(&intent.subject.tenant)
-        || owner
-            .anchor
-            .coordinator_work
-            .as_ref()
-            .is_none_or(|work| work.exited || work.token != intent.owner.fence)
+        || owner.anchor.coordinator_work.is_some()
+        || selected
+            .subject(intent.owner.execution_id.as_bytes())?
+            .is_some()
     {
         return Ok(None);
     }
@@ -480,7 +481,11 @@ pub(crate) fn plan_reader_retirement(
             break;
         }
     }
-    let terminal_preimage = if intents.is_empty() {
+    let (paimon_rows, paimon_intents) = super::paimon_reader::retire(view, generation, applied, original)?;
+    rows.extend(paimon_rows);
+    let (generated_rows, generated_intents) = super::generation::reader::retire(view, generation, applied, original)?;
+    rows.extend(generated_rows);
+    let terminal_preimage = if intents.is_empty() && paimon_intents.is_empty() && generated_intents.is_empty() {
         None
     } else {
         let Some((_, journal)) = journal::execution_journal(
@@ -498,6 +503,10 @@ pub(crate) fn plan_reader_retirement(
             return Err(err("materialization reader journal is not accepted"));
         };
         if accepted.terminal.is_none()
+            || generated_intents.iter().any(|r| r.owner != accepted.original_owner
+                || r.subject != accepted.subject || r.acceptance != accepted.accepted.acceptance_sha256)
+            || paimon_intents.iter().any(|intent| intent.owner != accepted.original_owner
+                || intent.actor != accepted.subject || intent.acceptance != accepted.accepted.acceptance_sha256)
             || intents.iter().any(|intent| {
                 intent.owner != accepted.original_owner
                     || intent.subject != accepted.subject

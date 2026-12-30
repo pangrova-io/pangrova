@@ -432,6 +432,10 @@ impl OriginalSource {
                 SourceCell::Head(h) => self.head = h,
                 SourceCell::Reservation(r) => self.reservation = r,
                 SourceCell::Journal(j) => self.journal = j,
+                SourceCell::BlobRetentionOrigin(origin) => {
+                    assert!(origin.matches(&self.reservation).unwrap());
+                    assert_eq!(origin.accepted_revision, plan.receipt.applied_revision);
+                }
                 _ => panic!("unexpected accept change"),
             }
         }

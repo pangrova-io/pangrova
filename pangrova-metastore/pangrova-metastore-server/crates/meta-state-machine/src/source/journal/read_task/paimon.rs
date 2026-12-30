@@ -42,11 +42,26 @@ pub(super) fn read_allowed(
     selected: &mut Selected<'_, '_>,
     approval: &ReadTaskApproval,
     target: &meta_protocol::source::paimon::PaimonReadTarget,
+    owner: &meta_protocol::source::publication::DdlExecutionOwner,
 ) -> io::Result<bool> {
     use meta_protocol::{
         managed::iceberg::PaimonSchemaPurpose,
         source::{paimon::publication as model, publication::SourceCell},
     };
+    // The source task envelope already signs the exact ordinal, snapshot and member. Its original
+    // accepted execution must also own this exact claimed version, not merely the table's current head.
+    use meta_protocol::source::{acl::TableIdentity, paimon::reader};
+    let table = TableIdentity { tenant: approval.tenant.clone(), catalog: target.catalog.clone(),
+        schema: target.schema.clone(), table: target.table.clone() };
+    let key = reader::owner_key(selected.generation, &owner.execution_id, &table, target.snapshot).map_err(err)?;
+    let Some(SourceCell::PaimonReader(raw)) = selected.source(key)? else { return Ok(false); };
+    let reader::Cell::Owner(pin) = *raw else { return Err(err("wrong Paimon reader primary kind")); };
+    if pin.intent.owner != *owner || pin.intent.acceptance != approval.acceptance_sha256
+        || pin.intent.actor.principal != approval.principal || pin.intent.actor.tenant != approval.tenant
+        || pin.intent.table != table || pin.intent.uuid != target.uuid || pin.intent.incarnation != target.incarnation
+        || pin.intent.authorization_revision != target.authorization_revision || pin.intent.catalog_revision != target.catalog_revision
+        || pin.intent.snapshot != target.snapshot || pin.head_revision != target.head_revision || pin.request_sha256 != target.request_sha256
+        || crate::source::apply::paimon_reader::current(selected, &pin.intent)?.is_none() { return Ok(false); }
     let Some(row) = declaration::current_parent(
         selected,
         &approval.tenant,
@@ -56,7 +71,7 @@ pub(super) fn read_allowed(
         target.catalog_revision,
         &target.schema,
         &target.table,
-        PaimonSchemaPurpose::Read,
+        PaimonSchemaPurpose::Dataset(target.snapshot),
     )? else {
         return Ok(false);
     };

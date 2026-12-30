@@ -20,9 +20,17 @@ impl SignedReadTaskApproval {
     pub const MAX_BYTES: usize = 3072;
     const ICEBERG: &[u8] = b"\xffICE";
 
+    const INDEXED: &[u8] = b"\xffISC";
+
     const QUALITY: &[u8] = b"\xffQUA";
 
     const MATERIALIZATION: &[u8] = b"\xffMAT";
+
+    const MATERIALIZATION_READER: &[u8] = b"\xffMRD";
+
+    pub fn is_materialization_reader(&self) -> bool {
+        self.raw.starts_with(Self::MATERIALIZATION_READER)
+    }
 
     const REMOTE_SHUFFLE: &[u8] = b"\xffSHF";
 
@@ -83,7 +91,7 @@ impl SignedReadTaskApproval {
     }
 
     pub fn is_iceberg(&self) -> bool {
-        self.raw.starts_with(Self::ICEBERG)
+        self.raw.starts_with(Self::ICEBERG) || self.raw.starts_with(Self::INDEXED)
     }
 
     pub(super) fn verify(
@@ -106,7 +114,9 @@ impl SignedReadTaskApproval {
             None
         };
         let mut materialization = None;
+        let mut materialization_reader = None;
         let mut insert = None;
+        let mut indexed = None;
         let mut external_lance = None;
         let mut paimon = None;
         let mut paimon_read = None;
@@ -164,6 +174,29 @@ impl SignedReadTaskApproval {
             input = input.strip_prefix(Self::PAIMON)?;
             paimon = Some(Box::new(paimon_selection(&mut input)?));
             (None, None)
+        } else if self.is_materialization_reader() {
+            input = input.strip_prefix(Self::MATERIALIZATION_READER)?;
+            let plan_sha256 = digest(&mut input)?;
+            let split_sha256 = digest(&mut input)?;
+            let snapshot = number(&mut input)?;
+            let size = u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?) as usize;
+            if size == 0 || size > 16 * 1024 { return None; }
+            let reader = meta_protocol::source::materialization::ReaderIntent::decode(input.split_off(..size)?).ok()?;
+            let pin_revision = number(&mut input)?;
+            if pin_revision <= reader.publication_revision
+                || reader.owner.execution_id != intent.execution
+                || reader.owner.owner_id != intent.owner_id
+                || reader.owner.owner_incarnation != intent.owner_incarnation
+                || reader.owner.fence != intent.fencing_token
+            {
+                return None;
+            }
+            materialization_reader = Some(meta_protocol::source::materialization::ReaderTaskSelection {
+                intent: reader, pin_revision, plan_sha256, split_sha256, snapshot,
+                native_head_sha256: digest(&mut input)?, metadata_sha256: digest(&mut input)?,
+                roster_sha256: digest(&mut input)?, membership_sha256: digest(&mut input)?,
+            });
+            (None, None)
         } else if self.is_materialization() {
             input = input.strip_prefix(Self::MATERIALIZATION)?;
             let source = iceberg_selection(&mut input, false)?;
@@ -199,6 +232,17 @@ impl SignedReadTaskApproval {
                 original_sha256: digest(&mut input)?,
             });
             (None, None)
+        } else if self.raw.starts_with(Self::INDEXED) {
+            input=input.strip_prefix(Self::INDEXED)?;
+            let selection=iceberg_selection(&mut input,false)?;
+            let index=input.split_off(..16)?.try_into().ok()?;
+            let generation=u32::from_be_bytes(input.split_off(..4)?.try_into().ok()?);
+            let epoch=number(&mut input)?;
+            let artifact=digest(&mut input)?;
+            let field=text(&mut input)?;
+            let value=i64::from_be_bytes(input.split_off(..8)?.try_into().ok()?);
+            indexed=Some(ReadTaskApproval::scalar_selection(index,generation,epoch,artifact,field,value)?);
+            (Some(Box::new(selection)),None)
         } else if self.is_iceberg() {
             input = input.strip_prefix(Self::ICEBERG)?;
             (Some(Box::new(iceberg_selection(&mut input, false)?)), None)
@@ -240,6 +284,8 @@ impl SignedReadTaskApproval {
             b"pangrova.paimon-read-task.v1\0".to_vec()
         } else if paimon.is_some() {
             b"pangrova.paimon-write-task.v2\0".to_vec()
+        } else if materialization_reader.is_some() {
+            b"pangrova.materialization-reader-task.v1\0".to_vec()
         } else if materialization.is_some() {
             b"pangrova.materialization-task.v1\0".to_vec()
         } else if insert.is_some() {
@@ -248,6 +294,8 @@ impl SignedReadTaskApproval {
             b"pangrova.quality-read-task.v1\0".to_vec()
         } else if external_lance.is_some() {
             b"pangrova.external-lance-read-task.v1\0".to_vec()
+        } else if indexed.is_some() {
+            b"pangrova.iceberg-scalar-read-task.v1\0".to_vec()
         } else if iceberg.is_some() {
             b"pangrova.iceberg-read-task.v1\0".to_vec()
         } else {
@@ -277,6 +325,7 @@ impl SignedReadTaskApproval {
         )
         .ok()?;
         Some(ReadTaskApproval {
+            indexed,
             remote_shuffle,
             lance_ordinary,
             realtime_event,
@@ -287,6 +336,7 @@ impl SignedReadTaskApproval {
             paimon,
             paimon_read,
             materialization,
+            materialization_reader,
             insert,
             quality,
             tenant,

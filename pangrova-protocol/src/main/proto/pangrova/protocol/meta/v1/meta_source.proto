@@ -769,6 +769,7 @@ enum SourceQueryOrigin {
   SOURCE_QUERY_ORIGIN_SCHEDULED_QUALITY = 3;
   SOURCE_QUERY_ORIGIN_SCHEDULED_RUN = 4;
   SOURCE_QUERY_ORIGIN_SCHEDULED_CDC = 5;
+  SOURCE_QUERY_ORIGIN_SCHEDULED_MATERIALIZATION = 6;
 }
 
 message SourceQueryAdmissionObservation {
@@ -797,6 +798,18 @@ message SourceQueryAdmissionObservation {
   // Only a scheduled RUN binds an immutable rule, ACL and exact UTC occurrence.
   ScheduledRunSelection scheduled_run = 20;
   ScheduledCdcSelection scheduled_cdc = 21;
+  ScheduledMaterializationSelection scheduled_materialization = 22;
+}
+
+message ScheduledMaterializationSelection {
+  bytes incarnation = 1;
+  AnchorInstant occurrence = 2;
+  bytes occurrence_sha256 = 3;
+  uint64 definition_revision = 4;
+  uint64 object_epoch = 5;
+  bytes generation = 6;
+  uint64 schedule_version = 7;
+  uint64 authorization_revision = 8;
 }
 
 message ScheduledCdcSelection {
@@ -2168,6 +2181,10 @@ message ReadTableMaintenanceRequest {
     bytes after_run_id = 6;
     // Select the run and its execution, lease and last page at one committed read cut.
     bytes worker_run_id = 8;
+    // Bounded discovery of an original committed index rebuild; does not grant a build.
+    bytes after_index_commit = 9;
+    // Exact current table maintenance holder and original commit work locator.
+    bytes index_commit_holder = 10;
   }
   optional uint32 limit = 7;
 }
@@ -2254,6 +2271,7 @@ message ReadGenerationRequest {
     GenerationCompletionSelector completion = 6;
     GenerationMultipartSelector multipart = 7;
     GenerationAppendTarget append_target = 8;
+    bytes generated_reader = 9;
   }
 }
 message GenerationCandidate {
@@ -2281,6 +2299,7 @@ message GenerationObservation {
   GenerationMultipartReceipts multipart = 13;
   // Canonical bounded hold for an exact original generated source identity; no object contents.
   optional bytes generated_source_hold = 14;
+  optional bytes generated_publication = 15;
 }
 message ReadGenerationResponse {
   oneof result {

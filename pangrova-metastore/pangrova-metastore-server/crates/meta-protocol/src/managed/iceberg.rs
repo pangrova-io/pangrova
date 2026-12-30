@@ -12,7 +12,7 @@ mod input;
 pub use input::*;
 mod namespace;
 mod ordinary;
-pub use ordinary::{OrdinaryCreateSeed, OrdinaryInitial, OrdinarySeedClaim, OrdinarySeedIntent, OrdinarySeedSlot};
+pub use ordinary::{OrdinaryAppendPage, OrdinaryAppendObservation, OrdinaryAppendObject, OrdinaryAppendOwner, OrdinaryAppendSlot, OrdinaryAppendTransfer, OrdinaryCreateSeed, OrdinaryInitial, OrdinarySeedClaim, OrdinarySeedIntent, OrdinarySeedSlot};
 mod permit;
 pub use permit::{GeneratedAppend, IcebergDdlPermit, IcebergWritePermit};
 mod table;
@@ -312,6 +312,12 @@ pub enum ManagedIcebergCatalogQuery {
     },
     TableById {
         table_uuid: [u8; 16],
+    },
+    PaimonReader {
+        request: Box<crate::source::paimon::reader::ReaderIntent>,
+        revision: u64,
+        pin: [u8; 32],
+        purpose: PaimonSchemaPurpose,
     },
     PaimonSchema {
         namespace: String,

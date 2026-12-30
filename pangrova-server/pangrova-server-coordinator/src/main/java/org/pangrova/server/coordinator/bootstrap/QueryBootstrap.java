@@ -754,6 +754,8 @@ final class QueryBootstrap {
         }
         var skipRatios = new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator();
         var compilerFactory = new SqlCompilerFactory(metadataBootstrap);
+        source.paimon().ifPresent(reader -> reader.bindQueryStates(
+                id -> queryManager == null ? null : queryManager.getStateMachine(id)));
         SqlCompiler compiler = compilerFactory.buildSqlCompiler(source, metaCatalogProjection,
                 new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver));
         taskScheduler = QueryPlacementFactory.createShared(config.query().placementProvider());

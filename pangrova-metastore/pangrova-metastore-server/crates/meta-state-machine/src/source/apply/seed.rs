@@ -237,6 +237,7 @@ mod tests {
                 acceptance: [33; 32],
                 revision: 1,
                 epoch: 1,
+                initial_lag_ms: None,
                 identity: Identity {
                     subject: definition.owner,
                     name: original.id.name,

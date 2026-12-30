@@ -603,6 +603,8 @@ fn terminal_source_receipt(r: &crate::source::publication::SourceAuthorityReceip
   |O::StreamCheckpoint(_)
   |O::MaterializationRefresh(_)
   |O::IcebergCreateSeed(_)
+  |O::OrdinaryIcebergAppend(_)
+  |O::PaimonReader(_)
   |O::MaterializationReader(_)
   |O::Materialization(_)
   |O::Stream(_)

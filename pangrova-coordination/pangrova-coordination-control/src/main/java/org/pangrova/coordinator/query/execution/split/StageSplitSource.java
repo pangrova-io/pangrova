@@ -29,6 +29,12 @@ public interface StageSplitSource {
         throw new SecurityException("No authority for selected physical reads");
     }
 
+    /** Optional predicates come from the same final live fragment; they grant no lookup or storage right. */
+    default SelectedSplit prepareSelected(SplitSourceDescriptor source, QuerySession session,
+            java.util.Optional<org.pangrova.planner.analysis.ScanPredicates> predicates) {
+        return prepareSelected(source, session);
+    }
+
     /** Accepts a proven empty source under its original query owner, without inventing a split. */
     default void requireSelectedEmpty(SplitSourceDescriptor source, QuerySession session) {
         throw new SecurityException("No authority for selected empty physical reads");

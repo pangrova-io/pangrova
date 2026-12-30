@@ -844,6 +844,14 @@ pub(crate) fn stage(
     } else {
         None
     };
+    let schedule_retirement = if reader_retirement.is_some() {
+        let (_, original) = anchor.as_ref().ok_or_else(|| err("missing original retired execution"))?;
+        crate::source::plan_schedule_retirement(
+            view, g, before, &original.anchor, now, revision, budget.max_journal_event_bytes,
+        )?
+    } else {
+        None
+    };
     let value = plan.anchor.encode(revision).map_err(err)?;
     let iv = OwnerIndex {
         token: plan.anchor.anchor.fencing_token,
@@ -979,6 +987,9 @@ pub(crate) fn stage(
     }
     if let Some(readers) = reader_retirement {
         readers.stage(batch)?;
+    }
+    if let Some(schedule) = schedule_retirement {
+        schedule.stage(batch)?;
     }
     charge.stage(batch)?;
     expiry.stage(batch)?;
@@ -1456,6 +1467,7 @@ struct ClaimChange {
     new_index: Vec<u8>,
     expiry: ExpiryChange,
     reader_retirement: Option<crate::source::ReaderRetirement>,
+    schedule_retirement: Option<crate::source::ScheduleRetirement>,
 }
 #[allow(clippy::too_many_arguments)]
 fn stage_claim(
@@ -1731,6 +1743,13 @@ fn stage_claim(
             } else {
                 None
             };
+            let schedule_retirement = if reader_retirement.is_some() {
+                crate::source::plan_schedule_retirement(
+                    view, g, before, &anchor.anchor, now, revision, policy.max_journal_event_bytes,
+                )?
+            } else {
+                None
+            };
             changes.push(ClaimChange {
                 key,
                 value,
@@ -1739,6 +1758,7 @@ fn stage_claim(
                 new_index: ni,
                 expiry: expiry_change,
                 reader_retirement,
+                schedule_retirement,
             });
         }
         if !page.has_more {
@@ -1790,6 +1810,9 @@ fn stage_claim(
     for c in changes {
         if let Some(readers) = c.reader_retirement {
             readers.stage(batch)?;
+        }
+        if let Some(schedule) = c.schedule_retirement {
+            schedule.stage(batch)?;
         }
         c.expiry.stage(batch)?;
         if c.old_owner != c.new_owner {

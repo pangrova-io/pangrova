@@ -15,7 +15,7 @@ pub(in crate::source) fn authorize(
     i: &Intent,
     route: &MetaScopeRoute,
     now: InstantValue,
-) -> io::Result<Option<(SourceAuthorization, Box<Build>)>> {
+) -> io::Result<Option<(SourceAuthorization, (Box<Build>, Option<super::index_rebuild::Successor>))>> {
     let owner = &i.owner;
     let closing = matches!(&i.action, Action::Release | Action::DrainPin);
     let purpose = if closing {
@@ -43,7 +43,15 @@ pub(in crate::source) fn authorize(
     if build.id != i.id {
         return Err(err("wrong scalar index build"));
     }
+    if let Action::ReconcileCommit(proof) = &i.action {
+        return Ok(super::index_rebuild::successor(selected,i,proof,&build,route,now,until)?
+            .map(|(expires, next)|(SourceAuthorization{expires_at:Some(expires)},(build,Some(next)))));
+    }
     let mut valid_through = until;
+    if !closing {
+        let Some(deadline)=super::index_rebuild::physical_term(selected,&build,owner,route,now,until)? else{return Ok(None);};
+        valid_through=deadline;
+    }
     if !closing {
         let key = indexing::key(selected.generation, &build.target).map_err(err)?;
         let Some(SourceCell::Index(directory)) = selected.source(key)? else {
@@ -119,12 +127,22 @@ pub(in crate::source) fn authorize(
                 source.authorization_revision,
                 source.catalog_revision,
                 &source.physical,
-                until,
+                valid_through,
                 now,
             )?
             else {
                 return Ok(None);
             };
+            let data = match &i.action {
+                Action::Reserve(slot)
+                | Action::StartObject(slot, ..)
+                | Action::AckObject(slot, _) => Some(&slot.data),
+                Action::Seal(mapping) | Action::SealObject(mapping) => Some(&mapping.data),
+                _ => None,
+            };
+            if data.is_some_and(|path| !current.data.contains(path)) {
+                return Ok(None);
+            }
             let roster = current.roster;
             let expires = current.expires;
             if let Action::StartObject(slot, route, target) = &i.action {
@@ -151,7 +169,7 @@ pub(in crate::source) fn authorize(
         SourceAuthorization {
             expires_at: Some(valid_through),
         },
-        build,
+        (build,None),
     )))
 }
 
@@ -353,7 +371,7 @@ impl Transition<'_> {
         i: &Intent,
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
-        let Some((_, mut build)) = authorize(selected, i, &cmd.route, cmd.observed_at)? else {
+        let Some((_, (mut build, successor))) = authorize(selected, i, &cmd.route, cmd.observed_at)? else {
             return Err(PlanError::Denied);
         };
         if let Some(replay) = self.admit_ddl(selected)? {
@@ -362,6 +380,11 @@ impl Transition<'_> {
         let revision = self.applied.index;
         let mut changes = Vec::new();
         let accepted = match &i.action {
+            Action::ReconcileCommit(_) => {
+                let plan=successor.ok_or(PlanError::Denied)?;
+                changes.extend(plan.changes(selected.generation,revision)?);
+                true
+            }
             Action::Reserve(_)
             | Action::StartObject(..)
             | Action::AckObject(..)
@@ -393,7 +416,7 @@ impl Transition<'_> {
             _ => change(&mut build, i, cmd.observed_at),
         };
         let mut heartbeat = None;
-        if accepted {
+        if accepted && !matches!(i.action,Action::ReconcileCommit(_)) {
             heartbeat = build.claim.as_ref().map(|c| c.heartbeat);
             if i.action != Action::Inspect {
                 changes.push(Change::Put(

@@ -113,7 +113,7 @@ public final class StageSplitFetcher {
                     || !overrides.equals(session.sourceSnapshots()) || fileGranularity == null) {
                 throw new SecurityException("Selected table reads require one exact whole-file source");
             }
-            var prepared = splitSource.prepareSelected(sources.get(0), session);
+            var prepared = splitSource.prepareSelected(sources.get(0), session, fragment.singleScanPredicates());
             // BYTE_RANGES denotes consumer capability. A selected Iceberg file remains one whole object
             // even when the exchange has several physical producers.
             if (fileGranularity == FileGranularity.BYTE_RANGES) {

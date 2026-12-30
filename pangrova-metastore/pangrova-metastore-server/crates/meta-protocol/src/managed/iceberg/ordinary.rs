@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Bounded evidence from the original empty v2 SDK CREATE. This is not a
 //! snapshot, a model declaration, a table-read policy, or permission to write.
+mod append;
+pub use append::{OrdinaryAppendPage, OrdinaryAppendObservation, OrdinaryAppendOwner, OrdinaryAppendObject, OrdinaryAppendTransfer, OrdinaryAppendSlot};
 mod seed;
 use super::catalog::{append_name, read_name};
 use crate::{

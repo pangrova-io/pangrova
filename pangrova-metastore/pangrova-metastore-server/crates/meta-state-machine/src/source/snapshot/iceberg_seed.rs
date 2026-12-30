@@ -58,3 +58,31 @@ impl SourceSnapshotContext<'_, '_> {
         Ok(())
     }
 }
+
+impl SourceSnapshotContext<'_, '_> {
+    pub(super) fn check_ordinary_append_slot(
+        &mut self,
+        revision: u64,
+        slot: &meta_protocol::managed::iceberg::OrdinaryAppendSlot,
+    ) -> io::Result<()> {
+        let last = slot.last();
+        if revision != last.index
+            || !slot.reserved.at_or_before(self.applied_log)
+            || !last.at_or_before(self.applied_log)
+        {
+            return Err(err("ordinary Iceberg APPEND slot outside original cut"));
+        }
+        slot.cuts.require_at(self.applied_log).map_err(err)?;
+        let claim = self
+            .optional_record(slot.slot.claim_key(self.generation).map_err(err)?)?
+            .ok_or_else(|| err("missing original Iceberg APPEND metadata custody"))?;
+        if claim.revision != slot.reserved.index
+            || !matches!(claim.value,SourceRelativeValue::Source(SourceCell::OrdinaryIcebergAppendClaim(ref value)) if **value==slot.slot)
+        {
+            return Err(err("changed original Iceberg APPEND metadata custody"));
+        }
+        // A later native commit/drop can retire the table head, but cannot
+        // change the historical reservation's owner, version or handed-off cut.
+        Ok(())
+    }
+}

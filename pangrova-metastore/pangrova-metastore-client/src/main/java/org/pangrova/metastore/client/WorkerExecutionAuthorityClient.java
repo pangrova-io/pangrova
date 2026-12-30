@@ -132,7 +132,7 @@ public final class WorkerExecutionAuthorityClient {
         }
         approval = MetaWireCodec.snapshot(approval);
         boolean external = approval.startsWith(SubmitTaskRequest.EXTERNAL_LANCE_READ_PREFIX);
-        boolean iceberg = approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX);
+        boolean iceberg = SubmitTaskRequest.isIcebergRead(approval);
         boolean write = approval.startsWith(SubmitTaskRequest.ICEBERG_WRITE_PREFIX);
         boolean refresh = approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX);
         boolean paimonRead = approval.startsWith(SubmitTaskRequest.PAIMON_READ_PREFIX);
@@ -146,8 +146,9 @@ public final class WorkerExecutionAuthorityClient {
         if (approval.size() > limit) throw denied();
         boolean embedding = approval.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX);
         boolean quality = approval.startsWith(SubmitTaskRequest.QUALITY_READ_PREFIX);
+        boolean reader = approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX);
         boolean literal = !(paimonRead || iceberg || quality || write || paimon || external || embedding
-                || refresh || event || ordinary || remote || cdc);
+                || refresh || reader || event || ordinary || remote || cdc);
         var approvalDigest = approval.isEmpty() ? ByteString.EMPTY
                 : ByteString.copyFrom(Sha256Digests.sha256().digest(approval.toByteArray()));
         if (!localLease.hasFence() || !localLease.hasRegistrationRevision()
@@ -203,6 +204,7 @@ public final class WorkerExecutionAuthorityClient {
                         .setExternalLanceReadApproval(external ? approval : ByteString.EMPTY)
                         .setIcebergReadApproval(iceberg ? approval : ByteString.EMPTY)
                         .setMaterializationApproval(refresh ? approval : ByteString.EMPTY)
+                        .setMaterializationReaderApproval(reader ? approval : ByteString.EMPTY)
                         .setIcebergWriteApproval(write ? approval : ByteString.EMPTY)
                         .setRemoteShuffleApproval(remote ? approval : ByteString.EMPTY)
                         .setLanceOrdinaryApproval(ordinary ? approval : ByteString.EMPTY)
@@ -273,6 +275,7 @@ public final class WorkerExecutionAuthorityClient {
                 || !v.getQualityReadApprovalSha256().equals(quality ? approvalDigest : ByteString.EMPTY)
                 || !v.getIcebergReadApprovalSha256().equals(iceberg ? approvalDigest : ByteString.EMPTY)
                 || !v.getMaterializationApprovalSha256().equals(refresh ? approvalDigest : ByteString.EMPTY)
+                || !v.getMaterializationReaderApprovalSha256().equals(reader ? approvalDigest : ByteString.EMPTY)
                 || !v.getIcebergWriteApprovalSha256().equals(write ? approvalDigest : ByteString.EMPTY)
                 || !v.getRemoteShuffleApprovalSha256().equals(remote ? approvalDigest : ByteString.EMPTY)
                 || !v.getLanceOrdinaryApprovalSha256().equals(ordinary ? approvalDigest : ByteString.EMPTY)

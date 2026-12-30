@@ -9,8 +9,9 @@ use meta_protocol::{
     source::{
         input::FrameTransferPhase,
         materialization::{
-            capture_key, clock_key, heads_prefix, pending_key, Action, Declaration, Deferral,
-            Identity, Intent, MaterializationCell as Cell, Outcome, Pending, MAX_HEADS,
+            Action, Declaration, Deferral, Identity, Intent, MAX_HEADS,
+            MaterializationCell as Cell, Outcome, Pending, SchedulePhase, ScheduleRecord,
+            capture_key, clock_key, heads_prefix, pending_key, schedule_key,
         },
     },
 };
@@ -50,6 +51,33 @@ pub(super) fn defer_generation(
         revision,
     )?);
     Ok(())
+}
+
+pub(super) fn schedule(
+    selected: &mut Selected<'_, '_>,
+    row: &Declaration,
+) -> Result<Option<Box<ScheduleRecord>>, PlanError> {
+    let id = &row.identity;
+    let key = schedule_key(selected.generation, &id.name.tenant, &id.incarnation).map_err(err)?;
+    match selected.table_cell(key)? {
+        None => Ok(None), // pre-schedule declarations cannot start an automatic refresh
+        Some((_, Cell::Schedule(record)))
+            if record.name == id.name
+                && record.incarnation == id.incarnation
+                && record.catalog_incarnation == id.catalog_incarnation
+                && record.object_epoch == row.epoch
+                && record.generation == row.active.as_ref().map(|active| active.id)
+                && record.last_success == row.active.as_ref().map(|active| active.published_at)
+                && record.phase != SchedulePhase::Retired
+                && (record.phase == SchedulePhase::Suspended) == row.suspended
+                && row
+                    .target_lag_override_ms
+                    .is_none_or(|lag| record.target_lag_ms == Some(lag)) =>
+        {
+            Ok(Some(record))
+        }
+        _ => Err(err("materialization schedule differs from declaration").into()),
+    }
 }
 
 fn pending(selected: &mut Selected<'_, '_>, query: &str) -> io::Result<Option<Box<Pending>>> {
@@ -346,6 +374,24 @@ impl Transition<'_> {
                             reserved: slot.reserved,
                             cuts: slot.cuts,
                         });
+                        let schedule = Box::new(
+                            ScheduleRecord::define(
+                                identity.name.clone(),
+                                identity.catalog_incarnation.clone(),
+                                identity.incarnation,
+                                revision,
+                                r.initial_lag_ms,
+                                now,
+                            )
+                            .map_err(err)?,
+                        );
+                        if selected
+                            .table_cell::<Cell>(schedule.key(g).map_err(err)?)?
+                            .is_some()
+                        {
+                            return Err(conflict());
+                        }
+                        changes.push(write(Cell::Schedule(schedule))?);
                         changes.push(write(Cell::Declared(row))?);
                         changes.push(Change::Delete(pending_key(g, query).map_err(err)?));
                         start = Some(start_sha256);
@@ -363,17 +409,64 @@ impl Transition<'_> {
             Action::Drop => {
                 let mut old = current.ok_or_else(conflict)?;
                 defer_generation(selected, &old, None, now, revision, &mut changes)?;
+                if let Some(schedule) = schedule(selected, &old)? {
+                    changes.push(write(Cell::Schedule(Box::new(
+                        schedule.retire(old.epoch).map_err(|_| conflict())?,
+                    )))?);
+                }
                 old.updated = now;
                 changes.push(retire(selected, old)?);
                 changes.push(Change::Delete(identity.key(g).map_err(err)?));
             }
             Action::Suspend | Action::Resume | Action::SetTargetLag(_) => {
                 let mut row = current.ok_or_else(conflict)?;
+                let mut current_schedule = schedule(selected, &row)?;
+                // An explicit SET TARGET_LAG may enroll an earlier unscheduled
+                // declaration using only its actual selected generation and time.
+                if current_schedule.is_none() && matches!(intent.action, Action::SetTargetLag(_)) {
+                    let mut record = ScheduleRecord::define(
+                        identity.name.clone(),
+                        identity.catalog_incarnation.clone(),
+                        identity.incarnation,
+                        revision,
+                        None,
+                        row.created,
+                    )
+                    .map_err(err)?;
+                    if let Some(active) = &row.active {
+                        record = record
+                            .publication(record.object_epoch, active.id, active.published_at, None)
+                            .map_err(err)?;
+                    }
+                    record.object_epoch = row.epoch;
+                    if row.suspended {
+                        record.phase = SchedulePhase::Suspended;
+                    }
+                    record.validate().map_err(err)?;
+                    current_schedule = Some(Box::new(record));
+                }
+                let resume_policy = current_schedule.as_ref().is_some_and(|prior| {
+                    prior.phase == SchedulePhase::PolicySuspended
+                        && matches!(intent.action, Action::Resume)
+                });
+                if let Some(prior) = current_schedule {
+                    let record = match intent.action {
+                        Action::SetTargetLag(lag) => prior.set_lag(lag, row.epoch, now),
+                        Action::Suspend => prior.suspend(row.epoch),
+                        Action::Resume => prior.resume(row.epoch, now),
+                        _ => unreachable!(),
+                    }
+                    .map_err(|_| conflict())?;
+                    if record.object_epoch != r.epoch {
+                        return Err(conflict());
+                    }
+                    changes.push(write(Cell::Schedule(Box::new(record)))?);
+                }
                 if let Action::SetTargetLag(millis) = intent.action {
                     row.target_lag_override_ms = Some(millis);
                 } else {
                     let suspend = matches!(intent.action, Action::Suspend);
-                    if row.suspended == suspend {
+                    if row.suspended == suspend && !resume_policy {
                         return Err(conflict());
                     }
                     row.suspended = suspend;

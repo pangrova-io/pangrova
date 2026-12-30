@@ -3524,11 +3524,23 @@ file {
     field { name: "holder_token" number: 19 label: LABEL_OPTIONAL type: TYPE_INT64 oneof_index: 4 json_name: "holderToken" proto3_optional: true }
     field { name: "scheduled_run" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ScheduledRunSelection" json_name: "scheduledRun" }
     field { name: "scheduled_cdc" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ScheduledCdcSelection" json_name: "scheduledCdc" }
+    field { name: "scheduled_materialization" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ScheduledMaterializationSelection" json_name: "scheduledMaterialization" }
     oneof_decl { name: "_cell_revision" }
     oneof_decl { name: "_session_revision" }
     oneof_decl { name: "_maintenance_epoch" }
     oneof_decl { name: "_holder_generation" }
     oneof_decl { name: "_holder_token" }
+  }
+  message_type {
+    name: "ScheduledMaterializationSelection"
+    field { name: "incarnation" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "incarnation" }
+    field { name: "occurrence" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "occurrence" }
+    field { name: "occurrence_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "occurrenceSha256" }
+    field { name: "definition_revision" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "definitionRevision" }
+    field { name: "object_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "objectEpoch" }
+    field { name: "generation" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "generation" }
+    field { name: "schedule_version" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "scheduleVersion" }
+    field { name: "authorization_revision" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "authorizationRevision" }
   }
   message_type {
     name: "ScheduledCdcSelection"
@@ -4904,6 +4916,8 @@ file {
     field { name: "summary_table_id" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "summaryTableId" }
     field { name: "after_run_id" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "afterRunId" }
     field { name: "worker_run_id" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "workerRunId" }
+    field { name: "after_index_commit" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "afterIndexCommit" }
+    field { name: "index_commit_holder" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "indexCommitHolder" }
     field { name: "limit" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 1 json_name: "limit" proto3_optional: true }
     oneof_decl { name: "lookup" }
     oneof_decl { name: "_limit" }
@@ -4999,6 +5013,7 @@ file {
     field { name: "completion" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.GenerationCompletionSelector" oneof_index: 0 json_name: "completion" }
     field { name: "multipart" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.GenerationMultipartSelector" oneof_index: 0 json_name: "multipart" }
     field { name: "append_target" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.GenerationAppendTarget" oneof_index: 0 json_name: "appendTarget" }
+    field { name: "generated_reader" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "generatedReader" }
     oneof_decl { name: "selector" }
   }
   message_type {
@@ -5028,9 +5043,11 @@ file {
     field { name: "cancelled_at" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.AnchorInstant" json_name: "cancelledAt" }
     field { name: "multipart" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.GenerationMultipartReceipts" json_name: "multipart" }
     field { name: "generated_source_hold" number: 14 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 2 json_name: "generatedSourceHold" proto3_optional: true }
+    field { name: "generated_publication" number: 15 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 3 json_name: "generatedPublication" proto3_optional: true }
     oneof_decl { name: "_original" }
     oneof_decl { name: "_next_page" }
     oneof_decl { name: "_generated_source_hold" }
+    oneof_decl { name: "_generated_publication" }
   }
   message_type {
     name: "ReadGenerationResponse"
@@ -5790,6 +5807,7 @@ file {
     value { name: "SOURCE_QUERY_ORIGIN_SCHEDULED_QUALITY" number: 3 }
     value { name: "SOURCE_QUERY_ORIGIN_SCHEDULED_RUN" number: 4 }
     value { name: "SOURCE_QUERY_ORIGIN_SCHEDULED_CDC" number: 5 }
+    value { name: "SOURCE_QUERY_ORIGIN_SCHEDULED_MATERIALIZATION" number: 6 }
   }
   enum_type {
     name: "SourceSqlSessionRejection"

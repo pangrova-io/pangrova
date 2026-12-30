@@ -2,18 +2,20 @@
 //! Tenant directory of published generations. Publication bodies remain immutable
 //! provider objects. The tenant clock survives deletion of the last head.
 use crate::{
-    command::{framed, read_frame, text, InstantValue},
-    managed::iceberg::{require_name as identifier, ManagedTableTarget, MAX_IDENTIFIER_BYTES},
+    command::{InstantValue, framed, read_frame, text},
+    managed::iceberg::{MAX_IDENTIFIER_BYTES, ManagedTableTarget, require_name as identifier},
     object::ImmutableObjectRef,
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
     source::{
-        acl::{TableIdentity, FEATURE_SOURCE_PUBLICATION},
+        acl::{FEATURE_SOURCE_PUBLICATION, TableIdentity},
         session::{id, require_hash},
     },
     state::generation_prefix,
     storage::{self, CodecError, Cursor, Kind},
 };
 
+mod schedule;
+pub use schedule::*;
 mod reader;
 pub use reader::*;
 mod claim;
@@ -25,8 +27,8 @@ pub use refresh::*;
 mod declaration;
 pub use declaration::*;
 pub mod history;
-pub use history::index::{Attempt, Deferral, HistoryKind, HistoryQuery};
 use history::index::{ATTEMPT, DEFERRAL};
+pub use history::index::{Attempt, Deferral, HistoryKind, HistoryQuery};
 const REFRESH: u8 = 7;
 const CAPTURE: u8 = 8;
 const SEED: u8 = 9;
@@ -243,6 +245,7 @@ impl MaterializationHead {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MaterializationCell {
     Clock(String),
+    Schedule(Box<ScheduleRecord>),
     Reader(Box<ReaderRow>),
     ReaderHold(Box<ReaderHold>),
     Attempt(Box<Attempt>),
@@ -264,6 +267,7 @@ pub enum MaterializationCell {
 impl MaterializationCell {
     pub fn key(&self, generation: u64) -> Result<Vec<u8>, CodecError> {
         match self {
+            Self::Schedule(v) => v.key(generation),
             Self::Reader(v) => v.key(generation),
             Self::ReaderHold(v) => v.key(generation),
             Self::Attempt(v) => v.key(generation),
@@ -288,6 +292,13 @@ impl MaterializationCell {
         }
         let mut p = Vec::new();
         match self {
+            Self::Schedule(v) => {
+                if v.definition_revision > revision {
+                    return Err(CodecError::Inconsistent);
+                }
+                p.push(schedule::SCHEDULE);
+                v.append(&mut p)?;
+            }
             Self::Reader(v) => {
                 if revision <= v.intent.publication_revision {
                     return Err(CodecError::Inconsistent);
@@ -371,6 +382,7 @@ impl MaterializationCell {
         )?;
         let mut r = Cursor::new(payload);
         let value = match r.u8()? {
+            schedule::SCHEDULE => Self::Schedule(Box::new(ScheduleRecord::read(&mut r)?)),
             reader::READER => Self::Reader(Box::new(ReaderRow::read(&mut r)?)),
             reader::READER_HOLD => Self::ReaderHold(Box::new(ReaderHold::read(&mut r)?)),
             DEFERRAL => Self::Deferral(Box::new(Deferral::read(&mut r)?)),
@@ -413,7 +425,8 @@ impl PublicationQuery {
     pub fn validate(&self) -> Result<(), CodecError> {
         if let Some(reader) = &self.reader {
             reader.append(&mut Vec::new())?;
-            if self.history.is_some() || reader.subject.tenant != self.tenant
+            if self.history.is_some()
+                || reader.subject.tenant != self.tenant
                 || reader.subject.principal != self.principal
                 || reader.authorization_revision != self.authorization_revision
                 || reader.publication_revision != self.minimum_publication_revision

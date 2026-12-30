@@ -192,7 +192,7 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
         if (org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)) {
             var admission = MetaReadAdmission.require(state, tasks, request);
             var evidence = MetaIcebergReadEvidence.require(state);
-            if (!embedding.isEmpty() || evidence.quality().isPresent()
+            if (!embedding.isEmpty() || evidence.quality().isPresent() || evidence.index().isPresent()
                     || !CanonicalTaskAdmissionSeals.create(task).equals(seal)
                     || task.getExchangeInputsCount() == 0
                             && !Sha256Digests.sha256Hex(task.getSubstraitPlan().toByteArray())
@@ -245,6 +245,18 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                     ReadTaskWindow.Source.quality(evidence.split(), quality.purpose()));
         }
         var admission = MetaReadAdmission.require(state, tasks, request);
+        if(evidence.index().isPresent()) {
+            var index=evidence.index().orElseThrow();
+            index.requireSql(admission.sql());
+            var actual=org.pangrova.protocol.catalog.IcebergScalarTaskContract.inspect(task);
+            if(!actual.id().equals(index.id()) || actual.generation()!=index.generation()
+                    || !actual.field().equals(index.field()) || actual.value()!=index.value()) {
+                throw new SecurityException("Original scalar query, plan or artifact was replaced");
+            }
+            return new Selection(state.journalAcceptanceSha256(admission),
+                    ReadTaskApproval.indexedIceberg(target,evidence.input(),task,index.epoch()),
+                    ReadTaskWindow.Source.iceberg(evidence.split()));
+        }
         var count = COUNT.matcher(admission.sql());
         if (!count.matches() || !count.group(1).equalsIgnoreCase(evidence.split().getSourceId())) {
             throw new IllegalStateException("Lost the original Iceberg COUNT");

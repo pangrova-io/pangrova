@@ -305,7 +305,7 @@ pub fn slot_id(namespace: Hash, object: &str) -> Hash {
     d.update(object.as_bytes());
     d.finalize().into()
 }
-fn key(g: u64, kind: u8, suffix: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn key(g: u64, kind: u8, suffix: &[u8]) -> Result<Vec<u8>> {
     let mut k = generation_prefix(g)?;
     k.extend([TAG, 1]);
     framed(&mut k, SECURITY_SOURCE_PUBLICATION_SCOPE)?;

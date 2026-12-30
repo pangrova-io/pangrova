@@ -601,6 +601,21 @@ pub fn stage_query_journal(
         }
     };
     let Ok(next) = next else { deny!() };
+    // Only the first original accepted journal may install the exact scheduled refresh lease.
+    // Receipt replay returned above; later terminal and provider operations never claim a new occurrence.
+    let materialization_claim = if matches!(cmd.intent, QueryJournalIntent::Commit { terminal: false, .. })
+        && matches!(old.as_ref().map(|(_, record)| record), Some(QueryJournalRecord::Pending(_)))
+    {
+        if let Some(admission) = admission.as_ref() {
+            if let meta_protocol::source::query::QueryOrigin::ScheduledMaterialization(run) = admission.origin {
+                let Some(horizon) = initial_expiry else { deny!() };
+                let Some(claim) = selected.claim_scheduled_materialization(
+                    run, &admission.owner, &expected, cmd.observed_at, horizon, revision,
+                )? else { deny!() };
+                Some(claim)
+            } else { None }
+        } else { None }
+    } else { None };
     let next_index = QueryJournalIdempotency::for_record(&next, max).map_err(err)?;
     let new_key =
         journal::query_idempotency_key(g, &next_index.principal, next_index.idempotency_key_sha256)
@@ -713,6 +728,9 @@ pub fn stage_query_journal(
         b
     };
     selected.compare(batch)?;
+    if let Some((key, value)) = materialization_claim {
+        batch.put(Family::State, &key, &value).map_err(err)?;
+    }
     batch.put(Family::State, &key, &primary).map_err(err)?;
     batch
         .put(Family::Auxiliary, &index_key, &index_bytes)
@@ -2089,6 +2107,7 @@ pub(crate) fn permits_coordinator_work(
                 admission.origin,
                 meta_protocol::source::query::QueryOrigin::ScheduledQuality { .. }
                     | meta_protocol::source::query::QueryOrigin::ScheduledCdc(_)
+                    | meta_protocol::source::query::QueryOrigin::ScheduledMaterialization(_)
             ))
     {
         return Ok(false);
@@ -2116,6 +2135,12 @@ pub(crate) fn permits_coordinator_work(
         else {
             return Ok(false);
         };
+        horizon = horizon.min(until);
+    }
+    if let meta_protocol::source::query::QueryOrigin::ScheduledMaterialization(run) = admission.origin {
+        let Some(until) = selected.scheduled_materialization_until(
+            run, &admission.owner, Some(original), command.observed_at,
+        )? else { return Ok(false) };
         horizon = horizon.min(until);
     }
     if selected.exhausted

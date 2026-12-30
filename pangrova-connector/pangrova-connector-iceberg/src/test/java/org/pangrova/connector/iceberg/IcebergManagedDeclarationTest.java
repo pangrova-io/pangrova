@@ -304,6 +304,122 @@ class IcebergManagedDeclarationTest {
     }
 
     @Test
+    void scalarBuildTraversesEveryOriginalManifestAndDataFileExactlyOnce() throws Exception {
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+        try (var catalog = new InMemoryCatalog()) {
+            catalog.initialize("lake", Map.of("warehouse", "s3://bucket/lake"));
+            catalog.createNamespace(Namespace.of("sales"));
+            var table =
+                    (BaseTable)
+                            catalog.createTable(
+                                    TableIdentifier.of("sales", "orders"),
+                                    schema,
+                                    PartitionSpec.unpartitioned(),
+                                    Map.of(
+                                            "format-version",
+                                            "2",
+                                            "commit.manifest-merge.enabled",
+                                            "false"));
+            var a = appendStatisticsFile(table, "one", -1, 4);
+            var b = appendStatisticsFile(table, "two", 17, 24, 29);
+            var snap = table.currentSnapshot();
+            var current = table.operations().current();
+            var metadata = read(table, current.metadataFileLocation());
+            var binding =
+                    decoder.bind(
+                            TABLE,
+                            UUID.fromString(current.uuid()),
+                            table.location(),
+                            snap.snapshotId(),
+                            FIELDS,
+                            metadata);
+            var selected =
+                    new SelectedTableRead(
+                            "tenant-a",
+                            "lake-owner",
+                            1,
+                            CATALOG.deployment(),
+                            new QualifiedTableName("lake", "sales", "orders"),
+                            binding.schemaIdentity().orElseThrow().tableIdentity(),
+                            3,
+                            snap.snapshotId(),
+                            Sha256Digests.sha256Hex("selected-head"),
+                            metadata.receipt());
+            var list = read(table, snap.manifestListLocation());
+            var manifests = new java.util.ArrayList<MetadataObject>();
+            for (var manifest : snap.allManifests(table.io()))
+                manifests.add(read(table, manifest.path()));
+            var first = read(table, a.location());
+            var second = read(table, b.location());
+            var sdk = (org.pangrova.connector.api.metadata.ManagedScalarInput) decoder;
+            var files =
+                    sdk.selectScalarFiles(
+                            CATALOG,
+                            selected,
+                            binding,
+                            metadata,
+                            list,
+                            manifests,
+                            List.of(second.receipt(), first.receipt()));
+            assertThat(files).hasSize(2);
+            assertThat(files.stream().map(f -> f.file().path()).toList())
+                    .containsExactlyInAnyOrder(a.location(), b.location());
+            assertThat(files.stream().mapToLong(f -> f.file().rowCount()).sum()).isEqualTo(5);
+            for (var f : files) {
+                var original = f.file().path().equals(a.location()) ? first : second;
+                var wrong = f.file().path().equals(a.location()) ? second : first;
+                assertThatThrownBy(() -> f.open(wrong.bytes(), List.of("id")))
+                        .isInstanceOf(IllegalArgumentException.class);
+                try (var rows = f.open(original.bytes(), List.of("id"))) {
+                    var actual = new java.util.ArrayList<Long>();
+                    while (rows.hasNext()) actual.add((Long) rows.next().get(0));
+                    assertThat(actual)
+                            .isEqualTo(
+                                    f.file().path().equals(a.location())
+                                            ? List.of(-1L, 4L)
+                                            : List.of(17L, 24L, 29L));
+                }
+            }
+            assertThatThrownBy(
+                            () ->
+                                    sdk.selectScalarFiles(
+                                            CATALOG,
+                                            selected,
+                                            binding,
+                                            metadata,
+                                            list,
+                                            manifests,
+                                            List.of(first.receipt())))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(
+                            () ->
+                                    sdk.selectScalarFiles(
+                                            CATALOG,
+                                            selected,
+                                            binding,
+                                            metadata,
+                                            list,
+                                            manifests,
+                                            List.of(first.receipt(), first.receipt())))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(
+                            () ->
+                                    sdk.selectScalarFiles(
+                                            CATALOG,
+                                            selected,
+                                            binding,
+                                            metadata,
+                                            list,
+                                            manifests.subList(1, manifests.size()),
+                                            List.of(first.receipt(), second.receipt())))
+                    .isInstanceOfAny(
+                            IllegalArgumentException.class,
+                            java.io.IOException.class,
+                            org.apache.iceberg.exceptions.RuntimeIOException.class);
+        }
+    }
+
+    @Test
     void bindsOneCompleteParquetSplitAndRejectsMembershipSubstitution() throws Exception {
         var original = original();
         var selected = decoder.bind(TABLE, original.uuid(), original.root(), original.snapshot(), FIELDS,

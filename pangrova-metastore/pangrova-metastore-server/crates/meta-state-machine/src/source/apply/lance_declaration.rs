@@ -178,7 +178,25 @@ pub fn read_lance_blob_acceptance(
     {
         return Ok(None);
     }
+    // Preserve the rule-free source contract. This selection is metadata, never a signed object-read grant.
+    if !selected.lance_rules_absent(s)? {
+        return Ok(None);
+    }
+    let mut authorized_origin = None;
     let fingerprint = match &request.original {
+        BlobOriginal::AcceptedVersion => {
+            let key = lance::retention::Origin::key_for(generation, s.table_uuid().map_err(err)?,
+                request.version).map_err(err)?;
+            let Some((revision, SourceCell::BlobRetentionOrigin(origin))) =
+                selected.table_cell::<SourceCell>(key)? else { return Ok(None); };
+            if origin.accepted_revision != revision || origin.accepted_at > now || origin.version != request.version
+                || origin.table != s.table_uuid().map_err(err)? || revision > applied.index {
+                return Ok(None);
+            }
+            let fingerprint = origin.fingerprint;
+            authorized_origin = Some(origin);
+            fingerprint
+        }
         BlobOriginal::Fingerprint(value) => *value,
         BlobOriginal::Execution(id) => {
             let Some(SourceCell::Journal(row)) = selected.source(
@@ -230,8 +248,24 @@ pub fn read_lance_blob_acceptance(
     {
         return Ok(None);
     }
+    let retention = if let Some(origin) = authorized_origin {
+        if !origin.matches(&r).map_err(err)? { return Ok(None); }
+        if let Some(parent) = origin.parent_fingerprint {
+            let Some(SourceCell::Reservation(previous)) = selected.source(
+                published::original_reservation_key(generation, &parent).map_err(err)?)? else { return Ok(None); };
+            if previous.state != WriteState::Accepted || previous.fingerprint != parent
+                || previous.source != r.source || previous.candidate.version != r.base_version
+                || root.parent_pack_sha256 != Some(previous.candidate.extent_pack.content_sha256) {
+                return Ok(None);
+            }
+        }
+        if selected.exhausted { return Ok(None); }
+        Some(lance::BlobOrigin { origin, pack: root.extent_pack.clone(), parent_pack: root.parent_pack_sha256,
+            index: root.pack_index_sha256, index_bytes: root.pack_index_bytes })
+    } else { None };
     Ok(Some(lance::BlobAcceptance {
         valid_through,
+        retention,
         fingerprint,
         execution_id: r.execution_id,
         rows: root.rows,

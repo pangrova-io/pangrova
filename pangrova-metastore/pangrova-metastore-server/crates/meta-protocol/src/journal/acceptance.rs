@@ -7,7 +7,7 @@ mod custody;
 pub use custody::{QueryWriteDraft, WriteCustody, WriteFrame, WriteReferences};
 mod write;
 use crate::{
-    command::{framed, read_frame, InstantValue, MetaScopeRoute},
+    command::{InstantValue, MetaScopeRoute, framed, read_frame},
     index::Hash,
     journal::provider::QueryJournalProviderPolicy,
     object::transfer::{OriginalTransferCuts, OriginalTransferPhase},
@@ -449,6 +449,7 @@ impl QueryJournalDraft {
             || self.request_fingerprint != admission.scoped_request_fingerprint
             || matches!(admission.origin, QueryOrigin::ScheduledCdc(run) if run.key(&self.subject.tenant) != self.idempotency_key_sha256)
             || matches!(admission.origin, QueryOrigin::ScheduledRun(run) if run.key(&self.subject.tenant) != self.idempotency_key_sha256)
+            || matches!(admission.origin, QueryOrigin::ScheduledMaterialization(run) if run.key() != self.idempotency_key_sha256)
             || (!matches!(admission.origin, QueryOrigin::Session { .. })
                 && self.assignment_statement_sha256.is_some())
             || self.timestamp_ms < event_millis(admission.admitted_at)?
@@ -2525,97 +2526,111 @@ mod tests {
                 1024,
             )
         };
-        assert!(check(
-            &a,
-            &index,
-            &q,
-            owner,
-            &current,
-            [1; 16],
-            7,
-            b"query",
-            at(15)
-        )
-        .is_ok());
-        assert!(check(
-            &a,
-            &index,
-            &q,
-            owner,
-            &current,
-            [1; 16],
-            8,
-            b"query",
-            at(15)
-        )
-        .is_err());
-        assert!(check(
-            &a,
-            &index,
-            &q,
-            owner,
-            &current,
-            [1; 16],
-            7,
-            b"other",
-            at(15)
-        )
-        .is_err());
-        assert!(require_accepted_session_assignment(
-            &a,
-            &index,
-            &q,
-            owner,
-            &current,
-            &route,
-            [1; 16],
-            7,
-            b"query",
-            &SqlProperty::Catalog("changed".into()),
-            &q.owner,
-            at(15),
-            1024
-        )
-        .is_err());
+        assert!(
+            check(
+                &a,
+                &index,
+                &q,
+                owner,
+                &current,
+                [1; 16],
+                7,
+                b"query",
+                at(15)
+            )
+            .is_ok()
+        );
+        assert!(
+            check(
+                &a,
+                &index,
+                &q,
+                owner,
+                &current,
+                [1; 16],
+                8,
+                b"query",
+                at(15)
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &a,
+                &index,
+                &q,
+                owner,
+                &current,
+                [1; 16],
+                7,
+                b"other",
+                at(15)
+            )
+            .is_err()
+        );
+        assert!(
+            require_accepted_session_assignment(
+                &a,
+                &index,
+                &q,
+                owner,
+                &current,
+                &route,
+                [1; 16],
+                7,
+                b"query",
+                &SqlProperty::Catalog("changed".into()),
+                &q.owner,
+                at(15),
+                1024
+            )
+            .is_err()
+        );
         let mut unrelated = a.clone();
         unrelated.assignment_statement_sha256 = None;
         let unrelated_index = QueryJournalIdempotency::for_acceptance(&unrelated, 1024).unwrap();
-        assert!(check(
-            &unrelated,
-            &unrelated_index,
-            &q,
-            owner,
-            &current,
-            [1; 16],
-            7,
-            b"query",
-            at(15)
-        )
-        .is_err());
-        assert!(check(
-            &a,
-            &index,
-            &q,
-            owner,
-            &current,
-            [1; 16],
-            7,
-            b"query",
-            at(100)
-        )
-        .is_err());
-        assert!(check(
-            &a,
-            &index,
-            &q,
-            owner,
-            &current,
-            [1; 16],
-            7,
-            b"query",
-            at(90)
-        )
-        .is_err());
+        assert!(
+            check(
+                &unrelated,
+                &unrelated_index,
+                &q,
+                owner,
+                &current,
+                [1; 16],
+                7,
+                b"query",
+                at(15)
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &a,
+                &index,
+                &q,
+                owner,
+                &current,
+                [1; 16],
+                7,
+                b"query",
+                at(100)
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &a,
+                &index,
+                &q,
+                owner,
+                &current,
+                [1; 16],
+                7,
+                b"query",
+                at(90)
+            )
+            .is_err()
+        );
         let mut stale = anchor.clone();
         stale.anchor.fencing_token = 6;
         let stale = CurrentDdlOwner {
@@ -2626,33 +2641,37 @@ mod tests {
         assert!(check(&a, &index, &q, owner, &stale, [1; 16], 7, b"query", at(15)).is_err());
         let mut missing = index.clone();
         missing.acceptance_sha256 = [10; 32];
-        assert!(check(
-            &a,
-            &missing,
-            &q,
-            owner,
-            &current,
-            [1; 16],
-            7,
-            b"query",
-            at(15)
-        )
-        .is_err());
+        assert!(
+            check(
+                &a,
+                &missing,
+                &q,
+                owner,
+                &current,
+                [1; 16],
+                7,
+                b"query",
+                at(15)
+            )
+            .is_err()
+        );
         let mut other = a.clone();
         other.accepted.timestamp_ms = 16_000;
         let other_index = QueryJournalIdempotency::for_acceptance(&other, 1024).unwrap();
-        assert!(check(
-            &other,
-            &other_index,
-            &q,
-            owner,
-            &current,
-            [1; 16],
-            7,
-            b"query",
-            at(15)
-        )
-        .is_err());
+        assert!(
+            check(
+                &other,
+                &other_index,
+                &q,
+                owner,
+                &current,
+                [1; 16],
+                7,
+                b"query",
+                at(15)
+            )
+            .is_err()
+        );
     }
     #[test]
     fn exact_initial_pair_reserves_mandatory_terminal_growth_before_admission() {
@@ -2694,10 +2713,12 @@ mod tests {
             (13, admitted)
         );
         assert_eq!(admitted.journal_records, 2);
-        assert!(admitted
-            .replace_journal_pair(None, Some(first))
-            .unwrap()
-            .is_none());
+        assert!(
+            admitted
+                .replace_journal_pair(None, Some(first))
+                .unwrap()
+                .is_none()
+        );
         let small = ExecutionOwnerBudget {
             max_journal_bytes: capacity - 1,
             ..b
@@ -2752,22 +2773,26 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(full.journal_reserved_bytes, first.reserved());
-        assert!(full
-            .replace_journal_pair(None, Some(first))
-            .unwrap()
-            .is_none());
-        assert!(full
-            .replace_occupancy(0, 128, true, true)
-            .unwrap()
-            .is_none());
-        assert!(full
-            .replace_window_occupancy(0, 128, false, true)
-            .unwrap()
-            .is_none());
-        assert!(full
-            .apply_task_window_change(0, 512, 1, 1, 1, 0)
-            .unwrap()
-            .is_none());
+        assert!(
+            full.replace_journal_pair(None, Some(first))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            full.replace_occupancy(0, 128, true, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            full.replace_window_occupancy(0, 128, false, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            full.apply_task_window_change(0, 512, 1, 1, 1, 0)
+                .unwrap()
+                .is_none()
+        );
         let excess = ExecutionOwnerBudget {
             released_task_records: 15,
             ..full
@@ -2979,23 +3004,27 @@ mod tests {
             size_bytes: target.size_bytes,
             content_sha256: target.content_sha256,
         };
-        assert!(pending
-            .acknowledge(false, &actor, [1; 32], observed.clone(), 4096, log(3))
-            .is_err());
-        assert!(pending
-            .start(
-                false,
-                &start_op,
-                actor.clone(),
-                &policy,
-                Some(&q),
-                &current,
-                &route,
-                at(15),
-                at(91),
-                log(2)
-            )
-            .is_err());
+        assert!(
+            pending
+                .acknowledge(false, &actor, [1; 32], observed.clone(), 4096, log(3))
+                .is_err()
+        );
+        assert!(
+            pending
+                .start(
+                    false,
+                    &start_op,
+                    actor.clone(),
+                    &policy,
+                    Some(&q),
+                    &current,
+                    &route,
+                    at(15),
+                    at(91),
+                    log(2)
+                )
+                .is_err()
+        );
         let started = pending
             .start(
                 false,
@@ -3019,35 +3048,41 @@ mod tests {
         );
         assert!(started.require_at(log(1)).is_err());
         assert!(started.require_at(log(2)).is_ok());
-        assert!(started
-            .require_at(PersistedLogId {
-                term: 2,
-                node_id: 9,
-                index: 2
-            })
-            .is_err());
-        assert!(started
-            .require_at(PersistedLogId {
-                term: 2,
-                node_id: 9,
-                index: 3
-            })
-            .is_ok());
+        assert!(
+            started
+                .require_at(PersistedLogId {
+                    term: 2,
+                    node_id: 9,
+                    index: 2
+                })
+                .is_err()
+        );
+        assert!(
+            started
+                .require_at(PersistedLogId {
+                    term: 2,
+                    node_id: 9,
+                    index: 3
+                })
+                .is_ok()
+        );
         assert_eq!(started.future_receipt_count(), 8);
-        assert!(started
-            .start(
-                false,
-                &start_op,
-                actor.clone(),
-                &policy,
-                Some(&q),
-                &current,
-                &route,
-                at(15),
-                at(20),
-                log(2)
-            )
-            .is_err());
+        assert!(
+            started
+                .start(
+                    false,
+                    &start_op,
+                    actor.clone(),
+                    &policy,
+                    Some(&q),
+                    &current,
+                    &route,
+                    at(15),
+                    at(20),
+                    log(2)
+                )
+                .is_err()
+        );
         let QueryJournalRecord::Pending(started_record) = &started else {
             panic!()
         };
@@ -3058,19 +3093,22 @@ mod tests {
             certificate_sha256: [23; 32],
             enrollment_revision: 3,
         };
-        assert!(started
-            .acknowledge(false, &wrong, start_sha256, observed.clone(), 4096, log(3))
-            .is_err());
+        assert!(
+            started
+                .acknowledge(false, &wrong, start_sha256, observed.clone(), 4096, log(3))
+                .is_err()
+        );
         let ack = started
             .acknowledge(false, &actor, start_sha256, observed.clone(), 4096, log(3))
             .unwrap();
         assert_eq!(ack.future_receipt_count(), 7);
         assert!(ack.accepted().is_none());
-        assert!(ack
-            .commit(&policy, &q, &current, &route, at(15), log(5))
-            .is_err());
-        assert!(ack
-            .verify(
+        assert!(
+            ack.commit(&policy, &q, &current, &route, at(15), log(5))
+                .is_err()
+        );
+        assert!(
+            ack.verify(
                 false,
                 start_sha256,
                 &observed,
@@ -3083,9 +3121,10 @@ mod tests {
                 actor.clone(),
                 log(4)
             )
-            .is_err());
-        assert!(ack
-            .verify(
+            .is_err()
+        );
+        assert!(
+            ack.verify(
                 false,
                 start_sha256,
                 &observed,
@@ -3098,7 +3137,8 @@ mod tests {
                 actor.clone(),
                 log(4)
             )
-            .is_err());
+            .is_err()
+        );
         let verified = ack
             .verify(
                 false,
@@ -3257,21 +3297,23 @@ mod tests {
             anchor: &anchor,
             execution_route: &route,
         };
-        assert!(require_accepted_session_assignment(
-            &a,
-            &index,
-            &q,
-            &a.original_owner,
-            &current,
-            &route,
-            [1; 16],
-            7,
-            b"query",
-            &SqlProperty::Catalog("lake".into()),
-            &q.owner,
-            at(30),
-            1024
-        )
-        .is_err());
+        assert!(
+            require_accepted_session_assignment(
+                &a,
+                &index,
+                &q,
+                &a.original_owner,
+                &current,
+                &route,
+                [1; 16],
+                7,
+                b"query",
+                &SqlProperty::Catalog("lake".into()),
+                &q.owner,
+                at(30),
+                1024
+            )
+            .is_err()
+        );
     }
 }

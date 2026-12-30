@@ -218,7 +218,7 @@ pub(super) async fn read(
                     metadata_uri: read.value.reader_location.as_ref().map(|(_, uri)| uri.clone()),
                 })),
             };
-            if response.encoded_len() > SEMANTIC_RESPONSE_BYTES {
+            if prost::Message::encoded_len(&response) > SEMANTIC_RESPONSE_BYTES {
                 return Err(ReadFailure::Unavailable);
             }
             return Ok(response);

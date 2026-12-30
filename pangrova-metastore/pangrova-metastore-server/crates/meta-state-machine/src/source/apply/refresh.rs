@@ -5,12 +5,12 @@ use super::*;
 use meta_protocol::{
     command::InstantValue,
     managed::iceberg::{
-        table_key, IcebergWritePermit, ManagedIcebergCatalogIntent, ManagedIcebergCatalogOutcome,
+        IcebergWritePermit, ManagedIcebergCatalogIntent, ManagedIcebergCatalogOutcome, table_key,
     },
     object::ImmutableObjectRef,
     source::materialization::{
-        capture_key, clock_key, refresh_key, ActiveGeneration, Attempt, Capture, Declaration,
-        MaterializationCell as Cell, Refresh, Seed, CANDIDATE_PREFIX, CANDIDATE_SCHEMA,
+        ActiveGeneration, Attempt, CANDIDATE_PREFIX, CANDIDATE_SCHEMA, Capture, Declaration,
+        MaterializationCell as Cell, Refresh, Seed, capture_key, clock_key, refresh_key,
     },
     storage::PersistedLogId,
 };
@@ -70,6 +70,23 @@ pub(super) fn authorize_seed(
     else {
         return Ok(None);
     };
+    let Some(admission) = selected.admission(query.as_bytes())? else {
+        return Ok(None);
+    };
+    if let meta_protocol::source::query::QueryOrigin::ScheduledMaterialization(run) =
+        admission.origin
+    {
+        let Some(current) = selected.scheduled_materialization(run, actor, Some(&r.owner), now)?
+        else {
+            return Ok(None);
+        };
+        if current.schedule.lease.is_none()
+            || current.declaration.identity != r.identity
+            || current.declaration.epoch.checked_add(1) != Some(r.epoch)
+        {
+            return Ok(None);
+        }
+    }
     let Some(owned) = load_acl(selected, &actor.tenant, &actor.principal)? else {
         return Ok(None);
     };
@@ -265,7 +282,7 @@ pub(super) fn prepare(
     row: &meta_protocol::managed::iceberg::ManagedIcebergTable,
     revision: u64,
 ) -> Result<Vec<Change>, PlanError> {
-    use meta_protocol::managed::iceberg::{namespace_key, ManagedIcebergNamespace};
+    use meta_protocol::managed::iceberg::{ManagedIcebergNamespace, namespace_key};
     let ns = ManagedIcebergNamespace {
         tenant: row.tenant.clone(),
         catalog: row.catalog.clone(),
@@ -504,6 +521,7 @@ pub(super) fn publish(
         return Err(PlanError::Denied);
     }
     let declaration = active(selected, &refresh.seed(), cmd.observed_at)?;
+    let schedule = super::materialization::schedule(selected, &declaration)?;
     let references = plan.references()?;
     let original = |raw: &[u8]| ImmutableObjectRef::decode(raw, 1024 * 1024).map_err(err);
     let mut next = declaration.clone();
@@ -536,6 +554,40 @@ pub(super) fn publish(
     };
     let revision = applied.index;
     let mut changes = Vec::new();
+    if let Some(schedule) = schedule {
+        let request = &capture.refresh.request;
+        let Some(admission) = selected.admission(request.owner.execution_id.as_bytes())? else {
+            return Err(PlanError::Denied);
+        };
+        let lease =
+            if let meta_protocol::source::query::QueryOrigin::ScheduledMaterialization(run) =
+                admission.origin
+            {
+                let Some(exact) = schedule.lease.as_ref() else {
+                    return Err(conflict());
+                };
+                if !crate::source::read::materialization_schedule::lease_matches(exact, run)
+                    || exact.execution_id != request.owner.execution_id
+                {
+                    return Err(PlanError::Denied);
+                }
+                Some(exact)
+            } else {
+                None
+            };
+        let next_schedule = schedule
+            .publication(
+                capture.declaration.epoch,
+                capture.refresh.generation(),
+                cmd.observed_at,
+                lease,
+            )
+            .map_err(|_| conflict())?;
+        if next_schedule.object_epoch != next.epoch {
+            return Err(conflict());
+        }
+        changes.push(put(Cell::Schedule(Box::new(next_schedule)), g, revision)?);
+    }
     super::materialization::defer_generation(
         selected,
         &capture.declaration,

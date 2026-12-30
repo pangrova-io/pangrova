@@ -391,6 +391,11 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                     "External Lance needs its exclusive Meta approval");
         }
+        if (org.pangrova.protocol.catalog.MaterializationReaderTaskContract.isCandidate(task)
+                != approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+            throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                    "Private published generation requires its original reader pin");
+        }
         if (org.pangrova.protocol.catalog.MaterializationTaskContract.isPrivateOutput(task)
                 != approval.startsWith(SubmitTaskRequest.MATERIALIZATION_PREFIX)) {
             throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
@@ -524,7 +529,17 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
             verifyWorkerExecutionIdentity(task.getAttempt());
             verifyAdmissionDeadline(task.getDeadlineEpochMs());
             proof = reads.verifyExternalLance(seal, approval);
-        } else if (approval.startsWith(SubmitTaskRequest.ICEBERG_READ_PREFIX)) {
+        } else if (approval.startsWith(SubmitTaskRequest.MATERIALIZATION_READER_PREFIX)) {
+            if (!(authority instanceof TaskAdmissionAuthority.MaterializationReader readers)
+                    || request.copySourceRead() != null) {
+                throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
+                        "Materialization readers require their independent Meta authority");
+            }
+            var seal = org.pangrova.protocol.catalog.MaterializationReaderTaskContract.require(task, approval);
+            verifyWorkerExecutionIdentity(task.getAttempt());
+            verifyAdmissionDeadline(task.getDeadlineEpochMs());
+            proof = readers.verifyMaterializationReader(seal, approval);
+        } else if (SubmitTaskRequest.isIcebergRead(approval)) {
             if (!(authority instanceof TaskAdmissionAuthority.Iceberg reads) || request.copySourceRead() != null) {
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                         "Iceberg approvals require an independent Meta authority");

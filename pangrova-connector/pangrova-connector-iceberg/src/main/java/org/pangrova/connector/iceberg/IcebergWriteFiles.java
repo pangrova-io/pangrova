@@ -88,6 +88,23 @@ final class IcebergWriteFiles {
                 operation == IcebergPublicationOperation.APPEND, rows);
     }
 
+    /** Stronger than URI/length: for a Worker-issued append each admitted revision must be the elected one. */
+    static void requireOriginalAppendReceipts(IcebergOriginalWriteIntent intent,
+            org.pangrova.protocol.catalog.CatalogWriteObjectReservation.Plan plan,
+            java.util.Map<String, org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt> admitted) {
+        if (intent.cdcSource() != null || !"INSERT".equals(intent.writeMode())
+                || intent.winners().stream().noneMatch(bytes -> bytes.size() >= Integer.BYTES
+                        && issued(bytes.substring(0, Integer.BYTES).toByteArray()))) return;
+        if (intent.winners().size() > IcebergCatalogPublication.MAX_MEMBERS
+                || intent.winners().stream().mapToLong(com.google.protobuf.ByteString::size).sum() > MAX_FRAGMENT_BYTES) {
+            throw new IllegalArgumentException("Iceberg winner fragments exceed bounds");
+        }
+        var winners = org.pangrova.protocol.catalog.IcebergAppendWinner.receipts(plan,
+                org.pangrova.protocol.catalog.IcebergIssuedWrite.originalOutputHandleSha256(intent.writeOutputBinding()),
+                intent.fragments());
+        org.pangrova.protocol.catalog.IcebergAppendWinner.requireOriginals(winners, admitted);
+    }
+
     static void requireEmptyAppend(IcebergOriginalWriteIntent intent, IcebergOutputTableHandle handle) {
         var operation = IcebergReservedWritePlan.requireExactOperation(handle);
         var fragments = intent.fragments();

@@ -16,6 +16,7 @@ use crate::{
 use sha2::{Digest, Sha256};
 
 pub mod namespace;
+pub mod retention;
 
 pub const TAG: u8 = 102;
 const MAX_DECLARATION: usize = 48 * 1024;
@@ -155,6 +156,7 @@ pub struct Observation {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BlobOriginal {
+    AcceptedVersion,
     Fingerprint(Hash),
     Execution(String),
 }
@@ -176,7 +178,18 @@ pub struct BlobAcceptance {
     pub dataset_uri: String,
     pub storage_scope_sha256: Hash,
     pub manifest: crate::object::ImmutableObjectRef,
+    pub retention: Option<BlobOrigin>,
     pub current_head: bool,
+}
+
+/// Only an exact-version retention request selects the original Native pack index.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlobOrigin {
+    pub origin: retention::Origin,
+    pub pack: crate::object::ImmutableObjectRef,
+    pub parent_pack: Option<Hash>,
+    pub index: Hash,
+    pub index_bytes: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

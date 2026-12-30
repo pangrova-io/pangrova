@@ -188,14 +188,32 @@ public final class LanceDeclarationClient {
 
     public record BlobAcceptance(String queryId, String commitFingerprint, long version, long rows, int fieldId,
                                  String uri, String storageScope, String manifestSha256, boolean currentHead,
-                                 ExactReceipt manifest) {}
+                                 ExactReceipt manifest, Optional<RetentionOrigin> retention) {}
+
+    /** Exact Raft acceptance time and Native pack pointer. This metadata cannot authorize provider I/O. */
+    public record RetentionOrigin(Instant acceptedAt, long acceptedRevision, Optional<String> parentFingerprint,
+            ExactReceipt pack, Optional<String> parentPackSha256, String indexSha256, long indexBytes) {}
 
     /** Resolve a single accepted original in its current catalog generation, without disclosing other publications. */
     public BlobAcceptance acceptedBlob(SourceCoordinatorActor actor, Name name, long version,
             Optional<String> execution, Optional<String> fingerprint, Instant deadline, MetaCallDeadline workflow) {
         if (version <= 0 || execution.isPresent() == fingerprint.isPresent()) throw invalid(ERROR);
+        return blob(actor, name, version, execution, fingerprint, false, deadline, workflow);
+    }
+
+    /** Resolve one accepted table version under its original writer and current catalog ACL. */
+    public BlobAcceptance retainedBlob(SourceCoordinatorActor actor, Name name, long version,
+            Instant deadline, MetaCallDeadline workflow) {
+        if (version <= 0) throw invalid(ERROR);
+        return blob(actor, name, version, Optional.empty(), Optional.empty(), true, deadline, workflow);
+    }
+
+    private BlobAcceptance blob(SourceCoordinatorActor actor, Name name, long version,
+            Optional<String> execution, Optional<String> fingerprint, boolean retained,
+            Instant deadline, MetaCallDeadline workflow) {
         var selected = request(actor, name, deadline).build();
         var call = ReadLanceBlobAcceptanceRequest.newBuilder().setSelection(selected).setVersion(version);
+        if (retained) call.setAcceptedVersion(true);
         execution.ifPresent(call::setExecutionId);
         fingerprint.ifPresent(value -> call.setFingerprint(ByteString.copyFrom(digestBytes(value))));
         var original = call.build();
@@ -227,8 +245,44 @@ public final class LanceDeclarationClient {
                 || row.getManifest().getSizeBytes() > 256L * 1024 * 1024
                 || !row.getManifest().getSha256().equals(row.getManifestSha256())) throw invalid(ERROR);
         var closed = manifest(row.getDatasetUri(), originalFingerprint, scope, row.getManifest());
+        if (row.hasRetentionOrigin() != retained) throw invalid(ERROR);
+        var origin = retained ? Optional.of(retention(row.getRetentionOrigin(), version, originalFingerprint,
+                row.getDatasetUri(), scope, observed, row.getApplied().getIndex())) : Optional.<RetentionOrigin>empty();
+        workflow.requireLive();
         return new BlobAcceptance(row.getExecutionId(), originalFingerprint, version, row.getRows(),
-                row.getBlobFieldId(), row.getDatasetUri(), scope, closed.sha256(), row.getCurrentHead(), closed);
+                row.getBlobFieldId(), row.getDatasetUri(), scope, closed.sha256(), row.getCurrentHead(), closed, origin);
+    }
+
+    private static RetentionOrigin retention(org.pangrova.protocol.meta.v1.LanceBlobRetentionOrigin proof,
+            long version, String fingerprint, String dataset, String scope, Instant observed, long applied) {
+        if (!proof.hasAcceptedAt() || proof.getAcceptedRevision() <= 0
+                || Long.compareUnsigned(proof.getAcceptedRevision(), applied) > 0 || !proof.hasExtentPack()) {
+            throw invalid(ERROR);
+        }
+        var accepted = MetaWireCodec.decodeInstant(proof.getAcceptedAt());
+        var pack = proof.getExtentPack();
+        long indexBytes = proof.getPackIndexBytes();
+        if (accepted.isAfter(observed) || indexBytes <= 0 || indexBytes > 64 * 1024
+                || pack.getSizeBytes() <= indexBytes || pack.getSizeBytes() > 1024 * 1024
+                || (version == 1) != proof.getParentFingerprint().isEmpty()
+                || proof.getParentFingerprint().isEmpty() != proof.getParentPackSha256().isEmpty()) throw invalid(ERROR);
+        var hex = HexFormat.of();
+        var packSha = hex.formatHex(SourceAuthorityChecks.copyDigest(pack.getSha256().toByteArray(), "Blob extent pack"));
+        var indexSha = hex.formatHex(SourceAuthorityChecks.copyDigest(proof.getPackIndexSha256().toByteArray(), "Blob extent index"));
+        var parent = optionalSha(proof.getParentFingerprint());
+        var parentPack = optionalSha(proof.getParentPackSha256());
+        if (parent.filter(fingerprint::equals).isPresent() || parentPack.filter(packSha::equals).isPresent()) throw invalid(ERROR);
+        String uri = dataset + "/_pangrova/blob-extents/" + fingerprint + "/" + packSha + ".bin";
+        var revision = new ExactObjectRevision(StorageObjectScope.requireRemoteProvider(uri), scope,
+                pack.getObjectKey(), pack.getVersionId(), pack.getSizeBytes());
+        if (!revision.matchesLocation(uri, pack.getSizeBytes())) throw invalid(ERROR);
+        return new RetentionOrigin(accepted, proof.getAcceptedRevision(), parent,
+                new ExactReceipt(uri, revision, packSha), parentPack, indexSha, indexBytes);
+    }
+
+    private static Optional<String> optionalSha(ByteString bytes) {
+        return bytes.isEmpty() ? Optional.empty() : Optional.of(HexFormat.of().formatHex(
+                SourceAuthorityChecks.copyDigest(bytes.toByteArray(), "original Blob ancestry")));
     }
 
     /** Only the admitted table, task owner, current ACL and original run may borrow physical members. */

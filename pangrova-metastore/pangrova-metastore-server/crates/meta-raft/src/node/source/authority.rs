@@ -807,6 +807,21 @@ impl RunningGroup {
             .await
     }
 
+    pub async fn read_ordinary_iceberg_append(
+        &self,
+        route: MetaScopeRoute,
+        query: meta_protocol::managed::iceberg::OrdinaryAppendPage,
+        certificate: [u8; 32],
+        deadline: ReadDeadline,
+        clock: Arc<dyn TrustedReadClock>,
+    ) -> Result<
+        authority::CoordinatorMetadataRead<meta_protocol::managed::iceberg::OrdinaryAppendObservation>,
+        ReadFailure,
+    > {
+        authority::read_ordinary_iceberg_append(&self.raft, route, query, certificate, deadline, clock)
+            .await
+    }
+
     pub async fn read_write_quality_rules(
         &self,
         route: MetaScopeRoute,

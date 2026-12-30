@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Reject missing, renamed, reused or torn generation links before activating a snapshot.
-use super::{err, SourceRelativeValue, SourceSnapshotContext};
+use super::{SourceRelativeValue, SourceSnapshotContext, err};
 use meta_protocol::source::materialization::{
-    capture_key, clock_key, refresh_key, seed_key, Attempt, Declaration, Deferral,
-    MaterializationCell as Cell, SeedSlot,
+    Attempt, Declaration, Deferral, MaterializationCell as Cell, SeedSlot, capture_key, clock_key,
+    refresh_key, seed_key,
 };
 use std::io;
 
@@ -98,7 +98,9 @@ impl SourceSnapshotContext<'_, '_> {
         match cell {
             Cell::Reader(row) => {
                 if row.intent.publication_revision >= revision {
-                    return Err(err("materialization reader precedes its original publication cut"));
+                    return Err(err(
+                        "materialization reader precedes its original publication cut",
+                    ));
                 }
                 if let Some(hold) = row.hold(revision).map_err(err)? {
                     if self.publication_row(hold.key(self.generation).map_err(err)?)?
@@ -110,7 +112,9 @@ impl SourceSnapshotContext<'_, '_> {
                     let (at, Cell::Capture(capture)) = self.publication_row(key)? else {
                         return Err(err("materialization reader lacks its original capture"));
                     };
-                    let meta_protocol::source::materialization::ReaderSelection::Pinned(expected) = &row.selection else {
+                    let meta_protocol::source::materialization::ReaderSelection::Pinned(expected) =
+                        &row.selection
+                    else {
                         return Err(err("materialization reader hold has no generation"));
                     };
                     let super::SourceCell::ManagedIcebergTable(table) =
@@ -119,18 +123,68 @@ impl SourceSnapshotContext<'_, '_> {
                         return Err(err("materialization reader physical table missing"));
                     };
                     let key = meta_protocol::source::publication::source_head_identity_key(
-                        self.generation, &table.table_identity(), &table.catalog_incarnation).map_err(err)?;
+                        self.generation,
+                        &table.table_identity(),
+                        &table.catalog_incarnation,
+                    )
+                    .map_err(err)?;
                     let super::SourceCell::IcebergHead(native) = self.source(key)? else {
                         return Err(err("materialization reader native head missing"));
                     };
                     let exact = meta_protocol::source::materialization::ReaderGeneration::select(
-                        &capture, &table, &native).map_err(err)?;
+                        &capture, &table, &native,
+                    )
+                    .map_err(err)?;
                     if at != expected.generation_revision
                         || capture.refresh.request.revision != row.intent.authorization_revision
                         || capture.declaration.identity.name != row.intent.logical
-                        || capture.declaration.identity.subject != row.intent.subject || &exact != expected.as_ref()
+                        || capture.declaration.identity.subject != row.intent.subject
+                        || &exact != expected.as_ref()
                     {
-                        return Err(err("materialization reader differs from its immutable capture"));
+                        return Err(err(
+                            "materialization reader differs from its immutable capture",
+                        ));
+                    }
+                }
+            }
+            Cell::Schedule(record) => {
+                use meta_protocol::source::materialization::{SchedulePhase, head_key};
+                let key = if record.phase == SchedulePhase::Retired {
+                    meta_protocol::source::materialization::retired_key(
+                        self.generation,
+                        &record.incarnation,
+                    )
+                    .map_err(err)?
+                } else {
+                    head_key(self.generation, &record.catalog_incarnation, &record.name)
+                        .map_err(err)?
+                };
+                let (at, declaration) = self.publication_row(key)?;
+                let row = match declaration {
+                    Cell::Retired(row) if record.phase == SchedulePhase::Retired => row,
+                    Cell::Declared(row) if record.phase != SchedulePhase::Retired => row,
+                    _ => return Err(err("materialization schedule declaration missing")),
+                };
+                if record.definition_revision > at
+                    || record.name != row.identity.name
+                    || record.catalog_incarnation != row.identity.catalog_incarnation
+                    || record.incarnation != row.identity.incarnation
+                    || record.object_epoch != row.epoch
+                    || record.generation != row.active.as_ref().map(|v| v.id)
+                    || record.last_success != row.active.as_ref().map(|v| v.published_at)
+                    || row
+                        .target_lag_override_ms
+                        .is_some_and(|lag| record.target_lag_ms != Some(lag))
+                    || record.phase != SchedulePhase::Retired
+                        && (record.phase == SchedulePhase::Suspended) != row.suspended
+                {
+                    return Err(err("materialization schedule differs from its declaration"));
+                }
+                if let Some(lease) = &record.lease {
+                    if lease.occurrence > self.clock {
+                        return Err(err(
+                            "materialization scheduled occurrence ahead of snapshot",
+                        ));
                     }
                 }
             }
@@ -140,7 +194,9 @@ impl SourceSnapshotContext<'_, '_> {
                     return Err(err("orphan materialization generation hold"));
                 };
                 if at != revision || row.hold(at).map_err(err)?.as_ref() != Some(hold.as_ref()) {
-                    return Err(err("materialization generation hold changed original owner"));
+                    return Err(err(
+                        "materialization generation hold changed original owner",
+                    ));
                 }
             }
             Cell::Clock(tenant) => {

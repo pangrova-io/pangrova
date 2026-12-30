@@ -3,6 +3,7 @@
 //! physical root. It is not an externally committed snapshot or I/O permit.
 pub use super::publication::source_head_prefix as table_prefix;
 pub mod publication;
+pub mod reader;
 use super::{
     acl::TableIdentity,
     publication::{native_name_index_key, source_head_identity_key, DdlExecutionOwner},

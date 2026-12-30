@@ -102,6 +102,14 @@ public interface IcebergOriginalSdkWriteFormat {
         throw new UnsupportedOperationException("Original Iceberg CDC SDK role is not installed");
     }
 
+    /** Adopt the original acknowledged Worker winners by independently reading their full exact versions.
+     * A filename, ETag, byte count or successful SDK metadata read is not sufficient. */
+    default void verifyElectedAppendObjects(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan, Map<String, CatalogObjectMembership.Receipt> elected,
+            Map<String, String> resolvedCatalog, Runnable requireCurrent) throws java.io.IOException {
+        throw new UnsupportedOperationException("Original Iceberg Worker adoption is not installed");
+    }
+
     /** Independently verify every explicit zero-row original APPEND receipt before its no-change decision. */
     default void verifyEmptyAppend(IcebergOriginalWriteIntent intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan plan) {

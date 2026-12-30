@@ -83,6 +83,16 @@ pub(super) fn authorized(
         };
         return Ok(Some((expires.min(until), Some(head))));
     }
+    if let Some(selection) = &approval.indexed {
+        return Ok(super::scalar::authorized(
+            selected,
+            &approval.principal,
+            selection,
+            input,
+            &actual,
+        )?
+        .then_some((expires, None)));
+    }
     if !insert {
         return Ok(input.admits(&actual).then_some((expires, None)));
     }

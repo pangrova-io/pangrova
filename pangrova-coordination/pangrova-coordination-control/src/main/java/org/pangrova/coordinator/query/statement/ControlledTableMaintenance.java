@@ -578,7 +578,8 @@ public final class ControlledTableMaintenance {
         }
         // The lease SPI is reentrant for a holder. Each attempt must have its own
         // holder, otherwise two requests on one coordinator both acquire it.
-        String attemptHolder = holderId + ":" + UUID.randomUUID();
+        UUID attemptId = UUID.randomUUID();
+        String attemptHolder = holderId + ":" + attemptId;
         Optional<LeaseEntry> acquired = lease.tryAcquire(leaseKey, attemptHolder, leaseTtl);
         if (acquired.isEmpty()) {
             TableMaintenanceRun skipped = policyService.beginRun(
@@ -609,7 +610,11 @@ public final class ControlledTableMaintenance {
                 connectorArguments.values().forEach((name, value) -> details.put("retention_" + name, value));
                 admission = Map.copyOf(details);
             }
-            run = policyService.beginRun(record, operation, mode, versionBefore, actor, admission);
+            // Meta verifies the durable Lance expiration attempt against this exact table lease.
+            // Allocating another run UUID here would reject the original before any provider access.
+            run = operation == MaintenanceOperation.EXPIRE_SNAPSHOTS && "LANCE".equals(record.format())
+                    ? policyService.admitRun(attemptId, record, operation, mode, versionBefore, actor, admission)
+                    : policyService.beginRun(record, operation, mode, versionBefore, actor, admission);
             List<TypedRow> rows;
             String versionAfter;
             boolean executionStarted = false;

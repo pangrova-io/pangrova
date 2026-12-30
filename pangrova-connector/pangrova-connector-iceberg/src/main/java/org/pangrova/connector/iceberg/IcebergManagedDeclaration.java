@@ -222,31 +222,99 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
 
     /** Scalar inventory and query split must be traversals of the identical SDK closure. */
     @Override
-    public org.pangrova.connector.api.metadata.ManagedScalarInput.Selected selectScalar(SourceCatalogDeclaration catalog,
-            SelectedTableRead selected, ConnectorReadSelection declaration, MetadataObject metadata,
-            MetadataObject list, MetadataObject manifest, MetadataReceipt data) throws IOException {
-        if (!(declaration.handle() instanceof Declaration bound) || !bound.receipt().equals(metadata.receipt())
-                || !bound.identity().equals(selected.identity()) || data.revision().sizeBytes() > MAX_FILE_BYTES) {
+    public org.pangrova.connector.api.metadata.ManagedScalarInput.Selected selectScalar(
+            SourceCatalogDeclaration catalog,
+            SelectedTableRead selected,
+            ConnectorReadSelection declaration,
+            MetadataObject metadata,
+            MetadataObject list,
+            MetadataObject manifest,
+            MetadataReceipt data)
+            throws IOException {
+        return selectScalarFiles(
+                        catalog,
+                        selected,
+                        declaration,
+                        metadata,
+                        list,
+                        List.of(manifest),
+                        List.of(data))
+                .get(0);
+    }
+
+    @Override
+    public List<org.pangrova.connector.api.metadata.ManagedScalarInput.Selected> selectScalarFiles(
+            SourceCatalogDeclaration catalog,
+            SelectedTableRead selected,
+            ConnectorReadSelection declaration,
+            MetadataObject metadata,
+            MetadataObject list,
+            List<MetadataObject> manifests,
+            List<MetadataReceipt> dataFiles)
+            throws IOException {
+        if (!(declaration.handle() instanceof Declaration bound)
+                || !bound.receipt().equals(metadata.receipt())
+                || !bound.identity().equals(selected.identity())
+                || dataFiles.stream().anyMatch(d -> d.revision().sizeBytes() > MAX_FILE_BYTES)) {
             throw new IllegalArgumentException("Missing bounded original managed scalar input");
         }
-        var original = original(UUID.fromString(bound.identity().formatTableUuid()), bound.identity().location(), metadata);
+        var original =
+                original(
+                        UUID.fromString(bound.identity().formatTableUuid()),
+                        bound.identity().location(),
+                        metadata);
         if (declaration.snapshotId().orElseThrow() != selected.snapshot()
-                || !sourceIdentity(original, metadata.receipt()).equals(declaration.sourceIdentity())
-                || !IcebergReadBinder.identity(original, null).equals(declaration.physicalOwner().orElseThrow().identity())) {
-            throw new IllegalArgumentException("Original scalar declaration or physical table was substituted");
+                || !sourceIdentity(original, metadata.receipt())
+                        .equals(declaration.sourceIdentity())
+                || !IcebergReadBinder.identity(original, null)
+                        .equals(declaration.physicalOwner().orElseThrow().identity())) {
+            throw new IllegalArgumentException(
+                    "Original scalar declaration or physical table was substituted");
         }
-        var inventory = plan(catalog, selected, metadata, list, manifest, data).file();
-        if (!inventory.path().equals(data.uri()) || !"parquet".equals(inventory.format())
+        requireSelected(catalog, selected, metadata, original);
+        var planned =
+                IcebergManagedSplit.planAll(
+                        catalog,
+                        new SchemaTableName(selected.name().schema(), selected.name().table()),
+                        original,
+                        metadata,
+                        list,
+                        manifests,
+                        dataFiles);
+        var byUri =
+                dataFiles.stream()
+                        .collect(java.util.stream.Collectors.toMap(MetadataReceipt::uri, d -> d));
+        return planned.stream()
+                .map(p -> scalarFile(original, p.file(), byUri.get(p.file().path())))
+                .toList();
+    }
+
+    private static org.pangrova.connector.api.metadata.ManagedScalarInput.Selected scalarFile(
+            TableMetadata original,
+            org.pangrova.connector.api.index.SnapshotDataFile inventory,
+            MetadataReceipt data) {
+        if (!inventory.path().equals(data.uri())
+                || !"parquet".equals(inventory.format())
                 || inventory.sizeBytes() != data.revision().sizeBytes()) {
-            throw new IllegalArgumentException("Managed scalar source must be one original complete Parquet file");
+            throw new IllegalArgumentException(
+                    "Managed scalar source must be one original complete Parquet file");
         }
         return new org.pangrova.connector.api.metadata.ManagedScalarInput.Selected() {
-            @Override public org.pangrova.connector.api.index.SnapshotDataFile file() { return inventory; }
-            @Override public org.pangrova.connector.api.index.ColumnValueReader.RowCursor open(
+            @Override
+            public org.pangrova.connector.api.index.SnapshotDataFile file() {
+                return inventory;
+            }
+
+            @Override
+            public org.pangrova.connector.api.index.ColumnValueReader.RowCursor open(
                     byte[] bytes, List<String> columns) throws IOException {
-                if (bytes.length != inventory.sizeBytes() || !Sha256Digests.matchesSha256(bytes, data.sha256())
-                        || columns.isEmpty() || columns.stream().anyMatch(name -> original.schema().findField(name) == null)) {
-                    throw new IllegalArgumentException("Physical scalar input differs from its original file or fields");
+                if (bytes.length != inventory.sizeBytes()
+                        || !Sha256Digests.matchesSha256(bytes, data.sha256())
+                        || columns.isEmpty()
+                        || columns.stream()
+                                .anyMatch(name -> original.schema().findField(name) == null)) {
+                    throw new IllegalArgumentException(
+                            "Physical scalar input differs from its original file or fields");
                 }
                 return org.pangrova.connector.iceberg.fs.IcebergColumnProjection.read(
                         new InMemoryInputFile(data.uri(), bytes), original.schema(), columns);
@@ -254,25 +322,46 @@ public final class IcebergManagedDeclaration implements ManagedIcebergDeclaratio
         };
     }
 
-    private static IcebergManagedSplit.Planned plan(SourceCatalogDeclaration catalog, SelectedTableRead selected,
-            MetadataObject metadata, MetadataObject manifestList, MetadataObject manifest,
-            MetadataReceipt data) throws IOException {
-        if (!selected.deployment().equals(catalog.deployment()) || !selected.metadata().equals(metadata.receipt())
-                || !catalog.allowedTenants().isEmpty() && !catalog.allowedTenants().contains(selected.tenant())) {
+    private static IcebergManagedSplit.Planned plan(
+            SourceCatalogDeclaration catalog,
+            SelectedTableRead selected,
+            MetadataObject metadata,
+            MetadataObject manifestList,
+            MetadataObject manifest,
+            MetadataReceipt data)
+            throws IOException {
+        var original =
+                IcebergPublicationMetadata.read(
+                        new InMemoryInputFile(selected.metadata().uri(), metadata.bytes()));
+        requireSelected(catalog, selected, metadata, original);
+        var name = new SchemaTableName(selected.name().schema(), selected.name().table());
+        return IcebergManagedSplit.plan(
+                catalog, name, original, metadata, manifestList, manifest, data);
+    }
+
+    private static void requireSelected(
+            SourceCatalogDeclaration catalog,
+            SelectedTableRead selected,
+            MetadataObject metadata,
+            TableMetadata original) {
+        if (!selected.deployment().equals(catalog.deployment())
+                || !selected.metadata().equals(metadata.receipt())
+                || !catalog.allowedTenants().isEmpty()
+                        && !catalog.allowedTenants().contains(selected.tenant())) {
             throw new IllegalArgumentException("Missing selected managed Iceberg declaration");
         }
-        var original = IcebergPublicationMetadata.read(
-                new InMemoryInputFile(selected.metadata().uri(), metadata.bytes()));
         var snapshot = original.currentSnapshot();
-        if (selected.name().table().contains("$") || selected.name().table().isBlank()
+        if (selected.name().table().contains("$")
+                || selected.name().table().isBlank()
                 || selected.name().schema().isBlank()
                 || !IcebergReadBinder.liveIdentity(original).equals(selected.identity())
-                || snapshot == null || snapshot.snapshotId() != selected.snapshot() || snapshot.schemaId() == null
+                || snapshot == null
+                || snapshot.snapshotId() != selected.snapshot()
+                || snapshot.schemaId() == null
                 || snapshot.schemaId() != original.currentSchemaId()) {
-            throw new IllegalArgumentException("Iceberg scan differs from the original table selection");
+            throw new IllegalArgumentException(
+                    "Iceberg scan differs from the original table selection");
         }
-        var name = new SchemaTableName(selected.name().schema(), selected.name().table());
-        return IcebergManagedSplit.plan(catalog, name, original, metadata, manifestList, manifest, data);
     }
 
     private static void requireHead(TableMetadata original, UUID tableUuid, String tableRoot, long snapshotId,

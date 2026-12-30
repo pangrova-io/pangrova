@@ -62,6 +62,7 @@ public final class IcebergPublicationProof {
         try {
             IcebergReservedWritePlan.verify(intent, declaration, plan, request.baseMetadataUri());
             IcebergReservedWritePlan.verify(intent, declaration, plan, request.metadataUri());
+            IcebergWriteFiles.requireOriginalAppendReceipts(intent, plan, admitted);
             handle = IcebergReservedWritePlan.verifiedHandle(intent, declaration, plan);
             operation = intent.cdcSource() == null
                     ? IcebergPublicationOperation.require(handle.writeMode(), plan.baseSnapshot()) : null;

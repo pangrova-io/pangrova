@@ -57,6 +57,7 @@ public final class IcebergWriteCandidate {
             handle = IcebergReservedWritePlan.verifiedHandle(intent, declaration, plan);
             operation = intent.cdcSource() == null
                     ? IcebergPublicationOperation.require(intent.writeMode(), plan.baseSnapshot()) : null;
+            IcebergWriteFiles.requireOriginalAppendReceipts(intent, plan, admitted);
             location = IcebergReservedWritePlan.location(declaration, plan.scope().tableRoot());
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, owner);
@@ -82,6 +83,13 @@ public final class IcebergWriteCandidate {
                 // A verified candidate is immutable; the publication verifier will reparse its complete closure.
                 io.freeze();
                 return request;
+            }
+            if (snapshot == -1 && operation == IcebergPublicationOperation.APPEND
+                    && admitted.keySet().stream().anyMatch(uri -> !uri.equals(baseUri)
+                        && uri.startsWith(plan.scope().tableRoot() + "/metadata/"))) {
+                // An earlier SDK call submitted a manifest, but never acknowledged the final metadata.
+                // A new SDK append would generate new manifest names and a new snapshot, not replay the original.
+                throw new IllegalStateException("Incomplete original first APPEND cannot be replanned");
             }
             if (cdc != null) {
                 IcebergCdcWriteFiles.commit(table, handle, cdc, intent.commitContext());
