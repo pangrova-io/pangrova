@@ -16,7 +16,11 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
+import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain;
+import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.MixedPublication;
 import org.pangrova.testing.integration.e2e.ai.GeneratedSqlPublicationAssertions;
 import org.pangrova.testing.integration.e2e.ai.SharedAiProvider;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -31,6 +35,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -141,7 +146,10 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
                     assertThat(provider.requestCount("/v1/embeddings")).isEqualTo(before);
                     if (oss != null) {
                         oss.requireOriginalNativeReads();
-                        requireExactS3TypedOutputs(processes, storage, full.manifest());
+                        var original = JsonMapperFactory.shared().readValue(directory.resolve("rows/published.json").toFile(),
+                                MixedPublication.class);
+                        assertThat(original.manifest()).isEqualTo(full.manifest());
+                        requireExactS3TypedOutputs(processes, storage, original, storage.sourceBucket(), false);
                         // A private observation cannot issue a public typed Dataset role.
                         assertThatThrownBy(() -> publish(processes, snapshots, query, 1))
                                 .hasMessageContaining("VECTOR requires");
@@ -273,32 +281,56 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
 
     private static void requireExactOssTypedOutput(IndependentLocalProcesses processes, String manifest,
             GeneratedValuesOssObjects target) throws Exception {
-        long rowsObserved = 0;
-        long objects = 0;
-        try (var connection = processes.metadataDataSource().getConnection(); var statement = connection.prepareStatement("""
-                SELECT o.opaque_uri,o.size_bytes,o.checksum_sha256,o.exact_revision_provider,
-                       o.exact_revision_key,o.exact_revision_version,o.s3_version_id,o.row_count
-                FROM training_dataset_lifecycle d JOIN artifact_build_outputs o USING(tenant_id,job_id)
-                WHERE d.tenant_id=? AND d.catalog_name=? AND d.dataset_name=? AND d.version=1
-                    AND d.manifest_sha256=? AND d.state='PUBLISHED' AND o.object_role='TABULAR_DATA'
-                """)) {
-            statement.setString(1, ProcessSecurityAuthority.TENANT);
-            statement.setString(2, TARGET);
-            statement.setString(3, PUBLIC);
-            statement.setString(4, manifest);
-            try (var rows = statement.executeQuery()) {
-                while (rows.next()) {
-                    assertThat(rows.getString(1)).startsWith(target.root() + "/v2/tenants/");
-                    assertThat(rows.getString(7)).isNull();
-                    target.readOriginalThenReplaceLatest(rows.getString(1), rows.getLong(2), rows.getString(3),
-                            rows.getString(4), rows.getString(5), rows.getString(6));
-                    rowsObserved += rows.getLong(8);
-                    objects++;
-                }
+        var selected = publicReceipt(processes, TARGET, PUBLIC, manifest);
+        for (var object : tabularOutputs(processes, selected, ExactObjectRevisionRef.Provider.PROVIDER_OSS)) {
+            var revision = object.getExactRevision();
+            assertThat(object.getOpaqueUri()).startsWith(target.root() + "/v2/tenants/");
+            assertThat(object.getS3VersionId()).isEmpty();
+            target.readOriginalThenReplaceLatest(object.getOpaqueUri(), object.getSizeBytes(), checksum(object),
+                    "OSS", revision.getObjectKey(), revision.getVersionId());
+        }
+    }
+
+    private static MixedPublication publicReceipt(IndependentLocalProcesses processes, String catalog, String dataset,
+            String manifest) throws Exception {
+        try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
+            var status = client.trainingDatasets().versionStatus(new DatasetVersionId(catalog, "default", dataset, 1));
+            assertThat(status.state()).isEqualTo(DatasetVersionState.PUBLISHED);
+            assertThat(status.manifestSha256()).isEqualTo(manifest);
+            return new MixedPublication(status.manifestSha256(), status.rowCount(), status.jobId(), status.generation());
+        }
+    }
+
+    private static List<ArtifactObject> tabularOutputs(IndependentLocalProcesses processes, MixedPublication original,
+            ExactObjectRevisionRef.Provider provider) throws Exception {
+        var authority = processes.stageAuthority();
+        var objects = new ArrayList<ArtifactObject>();
+        for (var page : authority.meta().generationReports(authority.coordinator(), original.job())) {
+            var work = IndependentMaterializedDatasetE2ETest.nativeReport(page, original.job()).getArtifactWork();
+            assertThat(work.getStagingGeneration()).isEqualTo(original.generation());
+            for (var object : work.getOutputsList()) {
+                if (!object.getObjectRole().equals("TABULAR_DATA")) continue;
+                assertThat(object.hasExactRevision()).isTrue();
+                var revision = object.getExactRevision();
+                assertThat(revision.getProvider()).isEqualTo(provider);
+                assertThat(revision.getScopeSha256().size()).isEqualTo(32);
+                assertThat(revision.hasSizeBytes()).isTrue();
+                assertThat(revision.getSizeBytes()).isEqualTo(object.getSizeBytes());
+                assertThat(revision.getVersionId()).isNotBlank().isNotEqualTo("null");
+                assertThat(checksum(object)).hasSize(64);
+                objects.add(object);
             }
         }
-        assertThat(objects).isPositive();
-        assertThat(rowsObserved).isEqualTo(TEXT.size());
+        assertThat(objects).isNotEmpty();
+        assertThat(objects).extracting(ArtifactObject::getExactRevision).doesNotHaveDuplicates();
+        assertThat(objects.stream().mapToLong(ArtifactObject::getRowCount).sum()).isEqualTo(original.rows());
+        assertThat(original.rows()).isEqualTo(TEXT.size());
+        return List.copyOf(objects);
+    }
+
+    private static String checksum(ArtifactObject object) {
+        assertThat(object.getChecksum().getAlgorithm()).isEqualTo(Checksum.Algorithm.ALGORITHM_SHA256);
+        return HexFormat.of().formatHex(object.getChecksum().getDigest().toByteArray());
     }
 
     private static void requireLocalPublishedArtifact(IndependentLocalProcesses processes, String manifest)
@@ -349,58 +381,39 @@ class IndependentTypedMaterializedDatasetE2ETest extends ContainerTestBase {
     }
 
     /** Independently verify the separate original S3 output receipts, not the OSS input provider. */
-    private static void requireExactS3TypedOutputs(IndependentLocalProcesses processes,
-            IndependentStageStorage storage, String manifest) throws Exception {
-        requireExactS3TypedOutputs(processes, storage, manifest, CATALOG, PRIVATE + "rows", storage.sourceBucket(),
-                false);
-    }
-
     static void requireExactS3TypedOutputs(IndependentLocalProcesses processes,
             IndependentStageStorage storage, String manifest, String catalog, String dataset, String bucket, boolean replaceLatest)
             throws Exception {
-        long count = 0;
-        long outputRows = 0;
-        try (var connection = processes.metadataDataSource().getConnection(); var statement = connection.prepareStatement("""
-                SELECT o.opaque_uri,o.s3_version_id,o.size_bytes,o.checksum_sha256,o.row_count
-                FROM training_dataset_lifecycle d JOIN artifact_build_outputs o USING(tenant_id,job_id)
-                WHERE d.tenant_id=? AND d.catalog_name=? AND d.dataset_name=? AND d.version=1
-                    AND d.manifest_sha256=? AND d.state='PUBLISHED' AND o.object_role='TABULAR_DATA'
-                """)) {
-            statement.setString(1, ProcessSecurityAuthority.TENANT);
-            statement.setString(2, catalog);
-            statement.setString(3, dataset);
-            statement.setString(4, manifest);
-            try (var rows = statement.executeQuery()) {
-                while (rows.next()) {
-                    var uri = java.net.URI.create(rows.getString(1));
-                    assertThat(uri.getScheme()).isEqualTo("s3");
-                    assertThat(uri.getHost()).isEqualTo(bucket);
-                    assertThat(uri.getPath()).startsWith("/warehouse/dataset-artifacts/");
-                    String version = rows.getString(2);
-                    assertThat(version).isNotBlank().isNotEqualTo("null");
-                    long size = rows.getLong(3);
-                    assertThat(size).isBetween(1L, 4L * 1024 * 1024);
-                    var actual = storage.objects().getObjectAsBytes(request -> request.bucket(uri.getHost())
-                            .key(uri.getPath().substring(1)).versionId(version));
-                    assertThat(actual.response().versionId()).isEqualTo(version);
-                    assertThat(actual.asByteArray()).hasSize(Math.toIntExact(size));
-                    assertThat(Sha256Digests.sha256Hex(actual.asByteArray())).isEqualTo(rows.getString(4));
-                    if (replaceLatest) {
-                        var replaced = storage.objects().putObject(request -> request.bucket(uri.getHost())
-                                .key(uri.getPath().substring(1)),
-                                software.amazon.awssdk.core.sync.RequestBody.fromBytes(new byte[]{1, 2}));
-                        assertThat(replaced.versionId()).isNotBlank().isNotEqualTo(version);
-                        var historical = storage.objects().getObjectAsBytes(request -> request.bucket(uri.getHost())
-                                .key(uri.getPath().substring(1)).versionId(version));
-                        assertThat(historical.asByteArray()).isEqualTo(actual.asByteArray());
-                    }
-                    outputRows += rows.getLong(5);
-                    count++;
-                }
+        requireExactS3TypedOutputs(processes, storage, publicReceipt(processes, catalog, dataset, manifest), bucket,
+                replaceLatest);
+    }
+
+    private static void requireExactS3TypedOutputs(IndependentLocalProcesses processes, IndependentStageStorage storage,
+            MixedPublication original, String bucket, boolean replaceLatest) throws Exception {
+        for (var object : tabularOutputs(processes, original, ExactObjectRevisionRef.Provider.PROVIDER_S3)) {
+            var revision = object.getExactRevision();
+            var uri = java.net.URI.create(object.getOpaqueUri());
+            assertThat(uri.getScheme()).isEqualTo("s3");
+            assertThat(uri.getHost()).isEqualTo(bucket);
+            assertThat(uri.getPath()).startsWith("/warehouse/dataset-artifacts/");
+            assertThat(uri.getPath().substring(1)).isEqualTo(revision.getObjectKey());
+            assertThat(object.getS3VersionId()).isEqualTo(revision.getVersionId());
+            long size = object.getSizeBytes();
+            assertThat(size).isBetween(1L, 4L * 1024 * 1024);
+            var actual = storage.objects().getObjectAsBytes(request -> request.bucket(bucket)
+                    .key(revision.getObjectKey()).versionId(revision.getVersionId()));
+            assertThat(actual.response().versionId()).isEqualTo(revision.getVersionId());
+            assertThat(actual.asByteArray()).hasSize(Math.toIntExact(size));
+            assertThat(Sha256Digests.sha256Hex(actual.asByteArray())).isEqualTo(checksum(object));
+            if (replaceLatest) {
+                var replaced = storage.objects().putObject(request -> request.bucket(bucket)
+                        .key(revision.getObjectKey()), software.amazon.awssdk.core.sync.RequestBody.fromBytes(new byte[]{1, 2}));
+                assertThat(replaced.versionId()).isNotBlank().isNotEqualTo(revision.getVersionId());
+                var historical = storage.objects().getObjectAsBytes(request -> request.bucket(bucket)
+                        .key(revision.getObjectKey()).versionId(revision.getVersionId()));
+                assertThat(historical.asByteArray()).isEqualTo(actual.asByteArray());
             }
         }
-        assertThat(count).isPositive();
-        assertThat(outputRows).isEqualTo(TEXT.size());
     }
 
     private static String verifyPublic(IndependentLocalProcesses processes, Map<Long, List<Integer>> expected,

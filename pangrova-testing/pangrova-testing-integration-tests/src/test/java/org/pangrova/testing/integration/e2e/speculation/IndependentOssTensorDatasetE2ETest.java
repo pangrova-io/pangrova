@@ -2,9 +2,6 @@ package org.pangrova.testing.integration.e2e.speculation;
 
 import com.aliyun.sdk.service.oss2.hash.CRC64;
 import com.aliyun.sdk.service.oss2.utils.Md5Utils;
-import org.apache.iceberg.catalog.Namespace;
-import org.apache.iceberg.inmemory.InMemoryFileIO;
-import org.apache.iceberg.jdbc.JdbcCatalog;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -12,8 +9,6 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergOriginalWriteReads;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
@@ -30,7 +25,6 @@ import java.util.Map;
 import java.util.OptionalLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /** Independent OSS-linked role qualification; a signed versioned wire fixture is not a cloud account. */
 @E2ETest
@@ -72,25 +66,17 @@ class IndependentOssTensorDatasetE2ETest extends ContainerTestBase {
                 processes.startCoordinatorAndFirstWorker();
                 if (paimon) processes.createSourceCatalog();
                 declareCatalog(processes, catalog, paimon, warehouse, wire.endpoint());
-                var db = processes.metadataDataSource();
                 var declared = processes.sourceDeclaration(catalog);
                 var key = new SourceTableKey(ProcessSecurityAuthority.TENANT,
                         new SchemaTableName(paimon ? "db" : "default", paimon ? "docs" : "reference_source"));
-                var paimonHeads = paimon ? new JdbcPaimonServingCatalog(db, declared.deployment()) : null;
-                var icebergHeads = paimon ? null : new JdbcIcebergOriginalWriteReads(db);
+                var paimonHeads = paimon ? processes.paimon(catalog) : null;
+                var authority = processes.stageAuthority();
                 if (paimon) {
                     var report = IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, root, catalog);
                     assertThat(wire.currentObjects()).isEmpty();
                     processes.enrollPaimonCompaction(catalog, report);
                 } else {
-                    try (var sdk = new JdbcCatalog(ignored -> new InMemoryFileIO(), null, true)) {
-                        sdk.initialize(catalog, declared.properties());
-                        sdk.createNamespace(Namespace.of("default"));
-                        assertThat(sdk.listTables(Namespace.of("default"))).isEmpty();
-                    }
-                    var refusal = assertThrows(IllegalStateException.class,
-                            () -> icebergHeads.parent(declared.deployment(), key, OptionalLong.empty()));
-                    assertThat(refusal.getMessage()).contains("No original accepted Iceberg");
+                    IndependentManagedIcebergOssE2ETest.requireEmptyNamespace(processes, catalog, "default");
                     assertThat(wire.currentObjects()).isEmpty();
                     var report = Files.writeString(root.resolve("iceberg-oss-empty.txt"),
                             declared.deployment() + " warehouse=" + warehouse
@@ -105,18 +91,36 @@ class IndependentOssTensorDatasetE2ETest extends ContainerTestBase {
                         + " (2, CAST(NULL AS VARBINARY), CAST(NULL AS VARBINARY), CAST(NULL AS ARRAY(INTEGER))),"
                         + " (3, X'41100000000000004100000040e00000', X'', ARRAY[4,1])", FLIGHT);
                 long version;
+                List<Original> originalsFromMeta;
+                java.util.UUID originalTable;
                 if (paimon) {
                     var old = paimonHeads.select(key, OptionalLong.empty()).orElseThrow().publication();
                     assertThat(old.root().scope().tableRoot()).startsWith(warehouse + "/");
                     version = old.snapshot();
+                    originalTable = old.root().tableUuid();
+                    originalsFromMeta = paimonHeads.original(old).members().stream()
+                            .filter(member -> member.uri().endsWith(".parquet"))
+                            .map(member -> original(member.uri(), member.version(), member.bytes(), member.sha256())).toList();
                 } else {
-                    var old = icebergHeads.parent(declared.deployment(), key, OptionalLong.empty()).parent();
-                    assertThat(old.identity().tableRoot()).startsWith(warehouse + "/");
-                    version = old.identity().snapshot();
+                    var old = authority.meta().iceberg(authority.coordinator(), catalog, "default", "reference_source");
+                    assertThat(old.deployment()).isEqualTo(declared.deployment());
+                    assertThat(old.root()).startsWith(warehouse + "/");
+                    version = old.snapshot();
+                    originalTable = old.table();
+                    originalsFromMeta = old.members().stream().filter(member -> member.uri().endsWith(".parquet"))
+                            .map(member -> original(member.uri(), member.revision().versionId(),
+                                    member.revision().sizeBytes(), member.sha256())).toList();
                 }
                 assertThat(version).isPositive();
-                var originals = wire.currentObjects().stream()
-                        .filter(o -> o.path().endsWith(".parquet")).toList();
+                assertThat(originalsFromMeta).isNotEmpty().doesNotHaveDuplicates();
+                var originals = originalsFromMeta.stream()
+                        .map(item -> new OssVersionedObjectFixture.CurrentObject(item.path(), item.version(), item.bytes()))
+                        .toList();
+                assertThat(wire.currentObjects()).containsAll(originals);
+                for (var item : originalsFromMeta) {
+                    assertThat(wire.historicalObject(item.path(), item.version()))
+                            .contains(new OssVersionedObjectFixture.StoredObject(item.bytes(), item.sha256()));
+                }
                 assertThat(originals).isNotEmpty().allSatisfy(object -> {
                     assertThat(object.path()).startsWith(warehouse.replace("oss://", "/") + "/");
                     assertThat(object.version()).startsWith("v");
@@ -124,9 +128,17 @@ class IndependentOssTensorDatasetE2ETest extends ContainerTestBase {
                 });
                 processes.command("INSERT INTO " + source
                         + " VALUES (4, X'3f8000003f8000003f8000003f800000', X'', ARRAY[2,2])", FLIGHT);
-                long latest = paimon ? paimonHeads.select(key, OptionalLong.empty()).orElseThrow()
-                        .publication().snapshot() : icebergHeads.parent(declared.deployment(), key,
-                        OptionalLong.empty()).parent().identity().snapshot();
+                long latest;
+                if (paimon) {
+                    var current = paimonHeads.select(key, OptionalLong.empty()).orElseThrow().publication();
+                    assertThat(current.root().tableUuid()).isEqualTo(originalTable);
+                    latest = current.snapshot();
+                } else {
+                    var current = authority.meta().iceberg(authority.coordinator(), catalog, "default", "reference_source");
+                    assertThat(current.deployment()).isEqualTo(declared.deployment());
+                    assertThat(current.table()).isEqualTo(originalTable);
+                    latest = current.snapshot();
+                }
                 assertThat(latest).isNotEqualTo(version);
                 try (var connection = processes.openJdbc(); var statement = connection.createStatement();
                         var rows = statement.executeQuery("SELECT COUNT(*) FROM " + source)) {
@@ -143,19 +155,19 @@ class IndependentOssTensorDatasetE2ETest extends ContainerTestBase {
         }
     }
 
+    private record Original(String path, String version, int bytes, String sha256) {}
+
+    private static Original original(String uri, String version, long bytes, String sha256) {
+        var object = java.net.URI.create(uri);
+        assertThat(object.getScheme()).isEqualTo("oss");
+        assertThat(object.getHost()).isEqualTo("fixture-bucket");
+        return new Original("/" + object.getHost() + object.getRawPath(), version, Math.toIntExact(bytes), sha256);
+    }
+
     private static void declareCatalog(IndependentLocalProcesses processes, String catalog, boolean paimon,
             String warehouse, String endpoint) throws Exception {
-        String configuration;
-        if (paimon) {
-            configuration = "'connector'='paimon','metastore'='pangrova',";
-        } else {
-            try (var db = processes.metadataDataSource().getConnection()) {
-                var uri = db.getMetaData().getURL().split("\\?", 2)[0].replace("'", "''");
-                configuration = "'connector'='iceberg','type'='jdbc','uri'='" + uri
-                        + "','jdbc.user'='pangrova','jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
-                        + "'jdbc.currentSchema'='" + db.getSchema() + "',";
-            }
-        }
+        String configuration = paimon ? "'connector'='paimon','metastore'='pangrova',"
+                : "'connector'='iceberg','type'='meta',";
         processes.command("CREATE CATALOG " + catalog + " WITH (" + configuration
                 + "'warehouse'='" + warehouse + "','native.storage.oss.endpoint'='" + endpoint + "',"
                 + "'native.storage.oss.region'='cn-hangzhou','native.storage.oss.path-style-access'='true',"
