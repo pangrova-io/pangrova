@@ -30,8 +30,10 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
+import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.MinioContainer;
 import org.pangrova.worker.function.NativeFunctionConfig;
@@ -507,7 +509,7 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         var keys = new java.util.HashSet<String>();
         assertThat(host.initial(key)).isPresent();
         for (long value : List.of(7L, 9L)) {
-            processes.command("INSERT INTO " + name + " VALUES (" + value + ")", FLIGHT);
+            var write = processes.command("INSERT INTO " + name + " VALUES (" + value + ")", FLIGHT);
             var publication = host.select(key, java.util.OptionalLong.empty()).orElseThrow().publication();
             var original = host.original(publication);
             if (!result.isEmpty()) {
@@ -518,10 +520,12 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 assertThat(original.request().original().parentRevision()).isEqualTo(prior.revision());
                 assertThat(original.request().original().parentSnapshot()).isEqualTo(prior.snapshot());
             }
-            var files = original.members().stream().map(member -> URI.create(member.uri()).getRawPath())
-                    .filter(path -> path.endsWith(".parquet")).filter(keys::add).toList();
+            var files = original.members().stream().filter(member -> URI.create(member.uri()).getRawPath()
+                    .endsWith(".parquet")).filter(member -> keys.add(member.uri())).toList();
             assertThat(files).hasSize(1);
-            result.add(new Published(host, publication, files.get(0).substring(1)));
+            var file = files.get(0);
+            requireWorkerReceipt(processes, write.queryId(), publication, file);
+            result.add(new Published(host, publication, URI.create(file.uri()).getRawPath().substring(1)));
         }
         for (var published : result) {
             var exact = published.publication();
@@ -532,6 +536,27 @@ public class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
         assertThat(result.get(0).sdkRows()).containsExactly(7L);
         assertThat(result.get(1).sdkRows()).containsExactly(7L, 9L);
         return List.copyOf(result);
+    }
+
+    /** An SDK row proves contents; only the actual assigned Worker's receipt proves who published the file. */
+    private static void requireWorkerReceipt(IndependentLocalProcesses processes, String queryId,
+            PaimonRetainedPublication publication, CatalogObjectMembership.Receipt expected) {
+        var originals = new java.util.HashSet<com.google.protobuf.ByteString>();
+        for (var delivery : processes.reports().deliveries()) {
+            var report = delivery.report();
+            if (!queryId.equals(report.queryId()) || report.writeResult() == null) continue;
+            for (var wire : report.writeResult().commitFragments()) {
+                if (!PaimonWorkerWriteReceipt.isEnvelope(wire)) continue;
+                var receipt = PaimonWorkerWriteReceipt.decode(wire);
+                if (!expected.uri().equals(receipt.object().uri())) continue;
+                assertThat(report.terminalEvidence()).isNotNull();
+                assertThat(receipt.seal().getAttempt()).isEqualTo(report.terminalEvidence().report().getAttempt());
+                assertThat(receipt.object().toMembershipReceipt(publication.root().scope())).isEqualTo(expected);
+                originals.add(com.google.protobuf.ByteString.copyFrom(wire));
+            }
+        }
+        // The transport may redeliver an identical terminal report, but never a second original.
+        assertThat(originals).as("acknowledged Worker receipt for %s", expected.uri()).hasSize(1);
     }
 
     private void verifyHistoricalDataset(boolean mixed) throws Exception {

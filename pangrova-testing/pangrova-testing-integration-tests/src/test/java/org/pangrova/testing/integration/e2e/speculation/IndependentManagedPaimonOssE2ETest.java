@@ -46,22 +46,55 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Managed original writes over HTTPS. The independent Paimon reader never borrows a query role. */
 @E2ETest
 @Tag("native-runtime-owner")
-class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
+public class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
     private static final SourceTableKey KEY = new SourceTableKey(
             ProcessSecurityAuthority.TENANT, new SchemaTableName("db", "docs"));
     private static final String WAREHOUSE = "oss://fixture-bucket/managed-paimon";
 
     @Test
     void signedManagedOssWritesReopenOriginalPaimonSnapshots(@TempDir Path root) throws Exception {
-        run(root, false);
+        run(root, false, false);
     }
 
     @Test
     void managedOssBtreeUsesExactAppendFilesAndReleasesItsOriginalPin(@TempDir Path root) throws Exception {
-        run(root, true);
+        run(root, true, false);
     }
 
-    private static void run(Path root, boolean scalar) throws Exception {
+    /** Standalone qualification uses the same two independent packaged roles as the SQL client. */
+    public static void qualifyScoped(Path coordinatorRoot, java.util.Optional<Path> requestedWorker, Path scratch)
+            throws Exception {
+        var roles = LocalRuntimeArtifacts.fromRequiredProperties();
+        var coordinator = roles.coordinatorPlugins().orElseThrow().toRealPath();
+        var worker = roles.workerPlugins().orElseThrow().toRealPath();
+        assertThat(coordinator).isEqualTo(coordinatorRoot.toRealPath()).isNotEqualTo(worker);
+        if (requestedWorker.isPresent()) assertThat(worker).isEqualTo(requestedWorker.get().toRealPath());
+        verifyPrivateSdk(roles.coordinatorClasspath(), coordinator);
+        verifyPrivateSdk(roles.workerClasspath(), worker);
+        run(scratch, false, true);
+    }
+
+    private static void verifyPrivateSdk(String roleClasspath, Path plugins) throws Exception {
+        String sdk = "org/apache/paimon/catalog/CatalogFactory.class";
+        String connector = "org/pangrova/connector/paimon/PaimonConnectorFactory.class";
+        for (String entry : roleClasspath.split(java.util.regex.Pattern.quote(java.io.File.pathSeparator))) {
+            try (var archive = new java.util.zip.ZipFile(entry)) {
+                assertThat(archive.getEntry(sdk)).as("host SDK in %s", entry).isNull();
+                assertThat(archive.getEntry(connector)).as("host connector in %s", entry).isNull();
+            }
+        }
+        var origins = new ArrayList<Path>();
+        try (var paths = Files.list(plugins.resolve("paimon"))) {
+            for (var module : paths.filter(path -> path.toString().endsWith(".jar")).toList()) {
+                try (var archive = new java.util.zip.ZipFile(module.toFile())) {
+                    if (archive.getEntry(sdk) != null) origins.add(module.toRealPath());
+                }
+            }
+        }
+        assertThat(origins).containsExactly(plugins.resolve("paimon/paimon-core-2.1.1.jar").toRealPath());
+    }
+
+    private static void run(Path root, boolean scalar, boolean restart) throws Exception {
         try (var ca = new TestTlsAuthority(root);
                 var wire = OssVersionedObjectFixture.nativeOrdinary(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("managed-paimon", "localhost", false)), bytes -> {
@@ -82,7 +115,7 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
                 processes.startCoordinatorAndFirstWorker();
                 var location = declareCatalog(processes, wire.endpoint(), scalar);
                 if (scalar) verifyIndex(processes, wire, stores, root, location);
-                else exercise(processes, wire, stores, root, location);
+                else exercise(processes, wire, stores, root, location, restart);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Managed OSS Paimon diagnostics at "
                         + processes.retainDiagnostics()));
@@ -219,7 +252,7 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
     }
 
     private static void exercise(IndependentLocalProcesses processes, OssVersionedObjectFixture wire,
-            OssObjectStoreAccessorProvider stores, Path root, ObjectLocation location) throws Exception {
+            OssObjectStoreAccessorProvider stores, Path root, ObjectLocation location, boolean restart) throws Exception {
         var serving = processes.paimon("lake");
         var refused = IndependentPaimonCompactionE2ETest.unqualifiedCreate(processes, root, "lake");
         try (var connection = processes.openJdbc(); var sql = connection.createStatement();
@@ -246,6 +279,16 @@ class IndependentManagedPaimonOssE2ETest extends ContainerTestBase {
                     Snapshot.CommitKind.APPEND, "1:11", "2:22");
             assertThat(initialFiles).hasSize(1);
             data = initialFiles.get(0);
+        }
+        if (restart) {
+            var previous = processes.coordinatorPid();
+            processes.restartStageCoordinatorKeepingWorkers(() -> {});
+            assertThat(processes.coordinatorPid()).isNotEqualTo(previous);
+            assertThat(serving.select(KEY, OptionalLong.of(first.snapshot())).orElseThrow().publication())
+                    .isEqualTo(first);
+            verifyOriginal(serving, wire, stores, root, location, first, Snapshot.CommitKind.APPEND, "1:11", "2:22");
+        }
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             sql.execute("INSERT INTO lake.db.docs VALUES (1,33),(3,44)");
             latest = serving.select(KEY, OptionalLong.empty()).orElseThrow().publication();
         }

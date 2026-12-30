@@ -171,49 +171,37 @@ It checks that the host still supplies both the FILE and object-store services
 for S3 and OSS. Worker and Standalone also require the local filesystem.
 These checks use service discovery and configuration without contacting a bucket.
 
-The separate test executable
-`org.pangrova.testing.integration.catalog.PaimonScopedServiceQualification`
-extends this qualification to the authoritative catalog's actual private
-format-service callbacks. Launch it in the candidate Coordinator role with
-the original bundled Paimon provider artifact removed, the compiled
-integration-test support on the host classpath, and the complete independently
-resolved Paimon plugin runtime directory (including the official
-`paimon-core` and its `paimon-codegen-loader` dependency of the pinned release).
-The qualification requires the original official core to load from that
-private directory, not from the host or a substitute assembly.
-
-For a disposable local PostgreSQL endpoint, configure
-`PANGROVA_TEST_PG_URL`, `PANGROVA_TEST_PG_USER`, and
-`PANGROVA_TEST_PG_PASSWORD`. The qualification creates and migrates a new
-isolated test schema. Without an endpoint it uses the existing Testcontainers
-PostgreSQL fixture. Never provide production database or cloud credentials.
+The standalone `org.pangrova.testing.integration.catalog.PaimonScopedServiceQualification`
+exercises the installed Coordinator and Worker against an independent Rust MetaServer.
+It requires JDK 17, the normal independent-process object-store/test fixtures, and a
+same-source staged release with the Native, role/plugin and Meta interop artifacts.
+The driver checks the manifest and rejects both a bundled Paimon implementation on a
+role's classpath and an SDK whose CatalogFactory does not come uniquely from the
+private `paimon-core-2.1.1.jar`. The optional third argument must match the Worker
+plugin root in the staged release; omitting it does not substitute an in-process Worker.
 
 ```sh
 java --add-opens=java.base/java.nio=ALL-UNNAMED \
-  -cp "$QUALIFIED_COORDINATOR_TEST_CLASSPATH" \
+  -Dpangrova.e2e.local.isolated-connector-candidate=true \
+  -Dpangrova.e2e.dataset.test-source="$SOURCE_COMMIT" \
+  -Dpangrova.e2e.local.lib-dir="$RELEASE_LIB" \
+  -Dpangrova.e2e.local.native-lib="$NATIVE_LIBRARY" \
+  -Dpangrova.e2e.local.jar-manifest="$JAR_MANIFEST" \
+  -Dpangrova.meta.server.bin="$META_SERVER_BINARY" \
+  -Dpangrova.meta.fixture.classpath="$META_CLIENT_JAVA_ARGFILE" \
+  -cp "$QUALIFIED_INTEGRATION_TEST_CLASSPATH" \
   org.pangrova.testing.integration.catalog.PaimonScopedServiceQualification \
-  "$QUALIFIED_PLUGIN_ROOT" /tmp/pangrova-new-qualification-directory
+  "$RELEASE_LIB/coordinator/plugins" /tmp/pangrova-new-qualification-directory \
+  "$RELEASE_LIB/worker/plugins"
 ```
 
-The test uses a real official OSS client against the isolated versioned TLS
-fixture, the actual PostgreSQL journal/registration transactions and two
-independent plugin inventories. It creates a table and publishes an append,
-reopens the original retained data, closes the loader, restores the persisted
-publication with a new loader, publishes a second append, and proves both
-historical and current values and retained file metadata. The narrow shared
-contract includes the public `PaimonAcceptedRequestKind` enum used in the
-retained request signature; the Paimon implementation and its SDK stay
-private. This probe checks SDK publication independently of Native execution.
-
-To qualify the original issued Worker append adapter in the same controlled
-local test JVM, supply the installed Worker plugin root as the third argument.
-Use a **separate fresh disposable PostgreSQL database** for this invocation;
-the original two-argument qualification remains independent. Neither host
-classpath may contain the Paimon implementation or its SDK. This exercises
-the existing durable task issuance, real catalog deployment endpoint, scoped
-Worker and Coordinator loaders, JVM Arrow batches, SDK-written object receipts,
-two original append publications and historical replay. It does not execute
-the full Native engine or change the ordinary Worker admission.
+The directory argument must not already exist. Use only isolated fixtures, never
+production credentials. SQL creates the managed table and appends two generations
+through actual Worker processes. Between appends the Coordinator restarts and must
+reopen the first accepted publication. After the object at the first data key is
+replaced, the independent SDK must still read the original rows by immutable OSS
+version. The driver also checks the compaction output and its original receipts.
+Passing this local scenario is not cross-host or production qualification.
 
 `ConnectorQueryAuthority` owns operation admission and drain evidence without
 depending on metadata. `.api.metadata.ConnectorMetadataScope` adds retained metadata
