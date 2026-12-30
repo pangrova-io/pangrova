@@ -508,22 +508,25 @@ fn archive_probe(
     b: &mut Vec<u8>,
 ) -> Result<(), CodecError> {
     let w = &j.write;
-    let ManagedFormatJournalPhase::Staging {
-        window, fold: None, ..
-    } = &j.phase
-    else {
-        return Err(CodecError::Inconsistent);
+    let checkpoint = match &j.phase {
+        ManagedFormatJournalPhase::Staging { window, fold: None, .. } if window.active.is_empty() => &window.checkpoint,
+        ManagedFormatJournalPhase::Prepared(p) if !observer => {
+            // Never offer a new reserve/start after Prepared, even when an archive row is absent.
+            selected.ok_or(CodecError::Inconsistent)?.require_preparation(p)?;
+            &p.verified_slots
+        }
+        _ => return Err(CodecError::Inconsistent),
     };
     let seal = j
         .window_witness
         .as_ref()
         .and_then(|v| v.latest.as_ref())
         .ok_or(CodecError::Inconsistent)?;
-    if !window.active.is_empty() || window.checkpoint.original_verified_count == 0 {
+    if checkpoint.original_verified_count == 0 {
         return Err(CodecError::Inconsistent);
     }
-    seal.require(w, &window.checkpoint)?;
-    let h = window.checkpoint.commitment(w)?;
+    seal.require(w, checkpoint)?;
+    let h = checkpoint.commitment(w)?;
     let stable = w.identity.stable_identity(w.format)?;
     let object_key = w
         .proof_namespace
@@ -565,6 +568,19 @@ fn archive_probe(
         actor,
     )
 }
+#[cfg(test)]
+pub(super) fn verify_prepared_archive(
+    journal: &ManagedFormatJournal, archive: &IcebergMembershipArchive,
+    writer: &NativeSlotActor, observer: &NativeSlotActor, target: &ImmutableObjectTarget,
+) {
+    // Prepared may be re-opened only for the exact already verified proof. No reserve is offered.
+    assert!(archive_probe(false,None,journal,None,writer,&mut vec![]).is_err());
+    assert!(archive_probe(false,None,journal,Some(archive),writer,&mut vec![]).is_ok());
+    assert!(archive_probe(false,Some(target),journal,Some(archive),writer,&mut vec![]).is_ok());
+    assert!(archive_probe(true,Some(target),journal,Some(archive),observer,&mut vec![]).is_err());
+    let mut changed=target.clone(); changed.content_sha256[0]^=1;
+    assert!(archive_probe(false,Some(&changed),journal,Some(archive),writer,&mut vec![]).is_err());
+}
 /// No SDK effect address, proof-store target or external object listing is exposed here.
 /// The cursor order is the ORIGINAL per-write primary index order, not lexical UUID order.
 fn inventory(
@@ -592,9 +608,15 @@ fn inventory(
         .map_err(|_| CodecError::Inconsistent)?
         .path())
     };
+    let restored;
     let win = match &j.phase {
         ManagedFormatJournalPhase::PendingNeverDispatched => None,
         ManagedFormatJournalPhase::Staging { window, .. } => Some(window),
+        ManagedFormatJournalPhase::Prepared(p) => {
+            let last = j.window_witness.as_ref().and_then(|v| v.latest.as_ref()).ok_or(CodecError::Inconsistent)?;
+            restored = last.reopened(w, &p.verified_slots)?;
+            Some(&restored)
+        }
         _ => return Err(CodecError::Inconsistent),
     };
     let mut prior = None;

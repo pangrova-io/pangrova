@@ -581,6 +581,44 @@ final class MetaQueryJournalPublisher {
         return frames;
     }
 
+    /** No provider I/O or grant follows from a missing phase. Same accepted subject, owner and cut only. */
+    record NativeReplay(org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase phase,
+            Optional<QueryJournalWrite.Originals> committed) {}
+
+    NativeReplay nativeReplay(WriteQualityRules.Original original, Instant deadline, MetaCallDeadline workflow) throws IOException {
+        var issuer=authorities.issuer();var provider=authorities.providerJournal();
+        authorities.requireExistingExecution().accept(workflow);
+        var actor=provider.currentProviderActor(deadline,workflow);
+        var read=authorities.issuerJournal().readQueryHistory(issuer,
+                new SourceIssuerIntentCodec.Owner(original.scope().tenant(),original.scope().principal()),original.owner().anchor().executionId(),
+                issuer.currentIssuerActor(deadline,workflow),provider,actor,deadline,workflow);
+        if(!(read instanceof VerifiedAcceptance accepted)||!accepted.record().owner().equals(historicalOwner(original.owner()))
+                ||!accepted.record().accepted().acceptanceSha256().equals(original.acceptanceSha256())) {
+            throw new IOException("Original accepted query and actor are unavailable; do not start another write");
+        }
+        var progress=accepted.originalWriteProgress(workflow).orElseThrow(()->new IOException("No original write custody phase"));
+        var phase=progress.getPhase();
+        if(phase!=org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.NO_MANAGED_INTENT
+                &&!java.util.HexFormat.of().formatHex(progress.getOriginalCommitFingerprint().toByteArray()).equals(original.commitFingerprint())) {
+            throw new SecurityException("Native recovery selected a different write");
+        }
+        if(phase!=org.pangrova.protocol.meta.v1.QueryJournalWriteProgress.Phase.SOURCE_COMMITTED){
+            if(accepted.record().terminal().isPresent())throw new IOException("Terminal query has no confirmed native source commit");
+            return new NativeReplay(phase,Optional.empty());
+        }
+        var frames=provider.redeemAcceptedFrame(accepted,actor,deadline,workflow);
+        if(!(frames instanceof QueryJournalAuthorityClient.VerifiedAcceptedFrame selected))throw new IOException("Cannot reopen committed frames");
+        var verified=verifiedWrite(selected,workflow,()->{authorities.requireExistingExecution().accept(workflow);provider.requireProviderActor(actor,workflow);});
+        if(verified.isEmpty())throw new IOException("Committed native write is missing its original redo and proposal");
+        var evidence=selected.committedWriteOriginals(workflow).orElseThrow();
+        var head=evidence.receipt().committedSourceHead();
+        if(head.sourceKind()!=org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_MANAGED_ICEBERG
+                ||!head.table().equals(original.scope().tableUuid())||head.expectedRevision()!=original.expectedHeadRevision()
+                ||head.committedRevision()!=Math.addExact(original.expectedHeadRevision(),1)
+                ||!evidence.receipt().commitFingerprint().equals(original.commitFingerprint()))throw new SecurityException("Wrong native source commit");
+        return new NativeReplay(phase,Optional.of(evidence));
+    }
+
     /** A committed CAS can precede its query terminal. Verify both originals before confirming it. */
     Optional<QueryJournalWrite> resolveWrite(WriteQualityRules.Original original, Instant deadline,
             MetaCallDeadline workflow) throws IOException {

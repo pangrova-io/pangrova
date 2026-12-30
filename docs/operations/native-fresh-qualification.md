@@ -28,6 +28,15 @@ and deadline for resolution; do not create a new reservation to retry an unknown
 outcome. Installing the policy still does not publish any table or make an SDK
 write test pass.
 
+For the native S3 proof writer/reader and independently provisioned observer
+data routes, set `route-mode: aws-regional` **inside each selected storage
+prefix**, declare the actual AWS region and 12-digit expected bucket owner,
+and omit `endpoint`. This selects the native AWS SDK route; an explicit endpoint
+(including a local S3-compatible endpoint), anonymous credentials or an assumed
+bucket policy is not evidence of a qualified AWS allocation. The current policy,
+original versions and independent role checks still apply. Other private Meta
+roles retain their existing explicit HTTPS endpoint requirement.
+
 ## Request and role inputs
 
 The input is a strict JSON object (maximum 16 KiB, no extra/repeated fields):

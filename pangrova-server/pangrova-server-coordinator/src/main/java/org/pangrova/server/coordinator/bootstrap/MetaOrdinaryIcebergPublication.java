@@ -93,7 +93,9 @@ final class MetaOrdinaryIcebergPublication {
             return Optional.empty();
         }
         checkOwner.run();
-        var request = format.prepare(intent, declaration, authority, base, before, resolvedCatalog, drafts, spoolLimit);
+        var recovered = completedOriginal(base, source, before);
+        var request = recovered != null ? recovered
+                : format.prepare(intent, declaration, authority, base, before, resolvedCatalog, drafts, spoolLimit);
         if (!base.equals(request.baseMetadataUri())) throw new SecurityException("First APPEND changed its base");
         var closed = originals(format, declaration, resolvedCatalog, authority, checkOwner, source);
         checkOwner.run();
@@ -146,10 +148,12 @@ final class MetaOrdinaryIcebergPublication {
         for(var winner:elected.entrySet()){
             if(original.putIfAbsent(winner.getKey(),winner.getValue())!=null)throw new SecurityException("Private SDK winner replaced an original");
         }
-        var before=originals(format,declaration,resolvedCatalog,authority,checkOwner,original);
-        var request=format.preparePrivateMaterialization(intent,declaration,authority,base,before,resolvedCatalog,drafts,spoolLimit);
+        var before=originals(format,declaration,resolvedCatalog,authority,checkOwner,original,true);
+        var recovered=completedOriginal(base,original,before);
+        var request=recovered!=null?recovered
+                :format.preparePrivateMaterialization(intent,declaration,authority,base,before,resolvedCatalog,drafts,spoolLimit);
         if(!base.equals(request.baseMetadataUri()))throw new SecurityException("Private SDK candidate changed original empty declaration");
-        var closed=originals(format,declaration,resolvedCatalog,authority,checkOwner,original);
+        var closed=originals(format,declaration,resolvedCatalog,authority,checkOwner,original,true);
         checkOwner.run();
         var proof=format.verifyPrivateMaterialization(intent,declaration,plan,request,closed,resolvedCatalog);
         var members=new HashMap<String,Receipt>();
@@ -169,13 +173,42 @@ final class MetaOrdinaryIcebergPublication {
         return new IcebergCatalogPublication.Retained(plan,request.metadataUri(),proof.snapshotId(),proof.sequence(),proof.membershipDigest(),members);
     }
 
+    /** Pure read of the original write roster. Inherited metadata or Worker output is not an SDK submission. */
+    static IcebergCatalogPublication.Request completedOriginal(String base, Map<String, Receipt> input,
+            Map<String, Receipt> roster) {
+        if (!roster.entrySet().containsAll(input.entrySet())) {
+            throw new SecurityException("Recovered inventory changed the original source");
+        }
+        if (input.size() == roster.size()) return null;
+        String finalMetadata = null;
+        for (String uri : roster.keySet()) {
+            if (input.containsKey(uri) || !(uri.endsWith(".metadata.json") || uri.endsWith(".metadata.json.gz"))) continue;
+            if (finalMetadata != null) throw new SecurityException("Original SDK invocation has multiple final metadata files");
+            finalMetadata = uri;
+        }
+        if (finalMetadata == null) {
+            throw new IllegalStateException("Original SDK metadata is incomplete; do not issue a second append");
+        }
+        return new IcebergCatalogPublication.Request(base, finalMetadata);
+    }
+
     /** Only the original SDK metadata slot page, not a bucket listing or the current object version. */
     private static Map<String, Receipt> originals(IcebergOriginalSdkWriteFormat format,
             SourceCatalogDeclaration declaration, Map<String, String> resolvedCatalog,
             CatalogWriteObjectReservation.Authority authority, Runnable checkOwner, Map<String, Receipt> source)
             throws IOException {
+        return originals(format,declaration,resolvedCatalog,authority,checkOwner,source,false);
+    }
+
+    private static Map<String, Receipt> originals(IcebergOriginalSdkWriteFormat format,
+            SourceCatalogDeclaration declaration, Map<String, String> resolvedCatalog,
+            CatalogWriteObjectReservation.Authority authority, Runnable checkOwner, Map<String, Receipt> source,
+            boolean authenticatedOriginalOrder) throws IOException {
         var members = new HashMap<>(source);
         var plan = authority.plan();
+        // NativeSlotWindow validates its own primary authenticated path order,
+        // with opaque UUID cursors. It is not a UUID-sorted SQL inventory.
+        var seenNativeSlots=new java.util.HashSet<UUID>();
         UUID after = null;
         while (true) {
             checkOwner.run();
@@ -186,7 +219,9 @@ final class MetaOrdinaryIcebergPublication {
             }
             for (var row : page) {
                 var slot = row.slot();
-                if (!plan.equals(slot.plan()) || after != null && after.toString().compareTo(slot.id().toString()) >= 0
+                if (!plan.equals(slot.plan()) || (authenticatedOriginalOrder
+                        ?!seenNativeSlots.add(slot.id())||slot.id().equals(after)
+                        :after!=null&&after.toString().compareTo(slot.id().toString())>=0)
                         || !slot.uri().startsWith(plan.scope().tableRoot() + "/metadata/")) {
                     throw new SecurityException("Foreign or unordered Iceberg metadata slot");
                 }

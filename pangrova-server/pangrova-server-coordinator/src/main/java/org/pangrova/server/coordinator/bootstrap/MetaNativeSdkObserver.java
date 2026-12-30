@@ -71,7 +71,7 @@ final class MetaNativeSdkObserver {
             MetaNativeOriginalSlots.Store proof,MetaCallDeadline flow,Runnable current)throws IOException{
         var select=new IcebergMembershipStream.SnapshotArchive(scope,stable,fp,snapshot,membership,count,nsp,archive.revision(),archive.contentSha256());
         // Same bound as the existing authorized official SDK parent-materialization path.
-        var in=new ByteArrayInputStream(bytes(proof,archive,64L*1024*1024,flow,current));
+        var in=new ByteArrayInputStream(bytes(proof,archive,IcebergMembershipStream.MAX_SDK_ARCHIVE_BYTES,flow,current));
         return IcebergMembershipStream.original(select,archive.revision(),sequence,in,current);
     }
     private static byte[] bytes(MetaNativeOriginalSlots.Store route,TransferObject exact,long max,MetaCallDeadline flow,Runnable current)throws IOException{

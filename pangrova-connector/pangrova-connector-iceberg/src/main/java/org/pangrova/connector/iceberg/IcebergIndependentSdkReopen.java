@@ -33,7 +33,8 @@ final class IcebergIndependentSdkReopen {
         IcebergAppendWinner.requireOriginals(winners,input.selected());
         try(var io=new IcebergReopenFileIO(input,reader,current)){
             var base=IcebergPublicationMetadata.read(io,input.base().uri());var next=IcebergPublicationMetadata.read(io,input.next().uri());
-            if(base.lastSequenceNumber()!=input.baseSequence()||next.currentSnapshot()==null)throw denied();
+            if(base.lastSequenceNumber()!=input.baseSequence()||next.currentSnapshot()==null
+                ||!IcebergWriteCandidate.candidateUri(plan,base).equals(input.next().uri()))throw denied();
             IcebergPublicationProof.requireDeclaration(handle,base);IcebergPublicationProof.requireDeclaration(handle,next);
             IcebergPublicationProof.requireSnapshotParent(plan,new IcebergCatalogPublication.Request(input.base().uri(),input.next().uri()),base,next,DataOperations.APPEND);
             IcebergPublicationProof.requireUnchangedHistory(base,next);

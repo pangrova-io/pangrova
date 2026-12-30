@@ -31,7 +31,8 @@ public final class MetaPrivateObjectRouteSettings {
 
     /** Parse only the explicitly selected role namespace into the original canonical ObjectLocation. */
     public static ObjectLocation read(PangrovaConfiguration config, Purpose purpose) {
-        return read(config, Objects.requireNonNull(purpose).prefix);
+        Objects.requireNonNull(purpose);
+        return read(config, purpose.prefix, purpose == Purpose.NATIVE_PROOF_READER || purpose == Purpose.NATIVE_PROOF_WRITER);
     }
 
     /** Only a declared bounded captured alias selects this explicit private route, never request URI data. */
@@ -39,7 +40,7 @@ public final class MetaPrivateObjectRouteSettings {
         if (alias == null || !alias.matches("[a-z0-9][a-z0-9-]{0,62}")) {
             throw new IllegalArgumentException("Invalid captured backup route alias");
         }
-        return read(config, "meta.backup-provider.captured." + alias + ".storage.");
+        return read(config, "meta.backup-provider.captured." + alias + ".storage.", false);
     }
 
     /** One explicitly provisioned S3 data root for the independent fresh-origin observer.
@@ -48,10 +49,10 @@ public final class MetaPrivateObjectRouteSettings {
         if (alias == null || !alias.matches("[a-z0-9][a-z0-9-]{0,31}")) {
             throw new IllegalArgumentException("Invalid independent native observer alias");
         }
-        return read(config, "meta.native-fresh-observer.data." + alias + ".storage.");
+        return read(config, "meta.native-fresh-observer.data." + alias + ".storage.", true);
     }
 
-    private static ObjectLocation read(PangrovaConfiguration config, String prefix) {
+    private static ObjectLocation read(PangrovaConfiguration config, String prefix, boolean nativeRoute) {
         StorageType type = StorageType.valueOf(required(config, prefix + "provider"));
         if (type != StorageType.S3 && type != StorageType.OSS) {
             throw new IllegalArgumentException("Private Meta object route requires exact versioned S3 or OSS");
@@ -77,9 +78,21 @@ public final class MetaPrivateObjectRouteSettings {
         if (type == StorageType.S3) {
             options.put("expected-bucket-owner", required(config, prefix + "expected-owner"));
         }
-        String endpoint = required(config, prefix + "endpoint");
-        if (!"https".equals(URI.create(endpoint).getScheme())) {
-            throw new IllegalArgumentException("Private Meta object route endpoint requires HTTPS");
+        String mode = optional(config, prefix + "route-mode");
+        String endpoint;
+        if (mode == null) {
+            endpoint = required(config, prefix + "endpoint");
+            if (!"https".equals(URI.create(endpoint).getScheme())) {
+                throw new IllegalArgumentException("Private Meta object route endpoint requires HTTPS");
+            }
+        } else {
+            if (!nativeRoute || type != StorageType.S3 || !mode.equals("aws-regional")
+                    || optional(config, prefix + "endpoint") != null
+                    || !options.get("expected-bucket-owner").matches("[0-9]{12}")) {
+                throw new IllegalArgumentException("Native AWS regional route requires S3, exact owner, and no endpoint override");
+            }
+            // S3ClientRoutes checks the effective SDK URL/region and rejects implicit overrides.
+            endpoint = "";
         }
         return ObjectLocation.forRoot(required(config, prefix + "scope-name"), type,
                 required(config, prefix + "root-uri"), endpoint, required(config, prefix + "region"),

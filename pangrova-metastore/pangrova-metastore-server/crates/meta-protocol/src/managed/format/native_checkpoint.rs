@@ -139,6 +139,15 @@ impl CheckpointSeal {
         w: &ManagedFormatWrite,
         expected: &NativeSlotCheckpoint,
     ) -> Result<(), CodecError> {
+        self.reopened(w, expected).map(|_| ())
+    }
+
+    /// Reconstruct ONLY the immutable original roster; this does not allocate a write slot.
+    pub(super) fn reopened(
+        &self,
+        w: &ManagedFormatWrite,
+        expected: &NativeSlotCheckpoint,
+    ) -> Result<NativeSlotWindow, CodecError> {
         let [source] = self.source.active.as_slice() else {
             return Err(CodecError::Inconsistent);
         };
@@ -146,10 +155,11 @@ impl CheckpointSeal {
         let f = NativeSlotFold::begin(w, &self.source, self.begun)?;
         let f = replay_one(w, &self.source, f, &self.first)?;
         let f = replay_one(w, &self.source, f, &self.second)?;
-        if f.complete(w, &self.source, self.completed)?.checkpoint != *expected {
+        let original = f.complete(w, &self.source, self.completed)?;
+        if original.checkpoint != *expected || !original.active.is_empty() {
             return Err(CodecError::Inconsistent);
         }
-        Ok(())
+        Ok(original)
     }
 }
 impl FoldWitness {

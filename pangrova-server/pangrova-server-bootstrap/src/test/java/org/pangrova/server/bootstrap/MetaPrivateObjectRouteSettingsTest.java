@@ -67,6 +67,30 @@ class MetaPrivateObjectRouteSettingsTest {
         assertNotEquals(frames.revisionScopeSha256(), journal.revisionScopeSha256());
     }
 
+    @Test
+    void nativeAwsRegionalRoutesAreExplicitAndNeverReinterpretAnEndpointOverride() {
+        String nativeProof = "meta.native-proof-reader.storage.";
+        var config = new HashMap<>(route(nativeProof, "S3", "s3://bucket/native"));
+        config.put(nativeProof + "route-mode", "aws-regional");
+        config.put(nativeProof + "region", "us-east-1");
+        var proof = MetaPrivateObjectRouteSettings.Purpose.NATIVE_PROOF_READER;
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(config), proof));
+        config.remove(nativeProof + "endpoint");
+        var official = MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(config), proof);
+        assertEquals("", official.profile().endpoint());
+        assertEquals("us-east-1", official.profile().region());
+        assertEquals("123456789012", official.profile().expectedBucketOwner());
+        config.put(nativeProof + "expected-owner", "not-an-aws-account");
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(config), proof));
+        config.put(nativeProof + "provider", "OSS");
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(config), proof));
+        var unrelated = new HashMap<>(route(BACKUP, "S3", "s3://bucket/backup"));
+        unrelated.remove(BACKUP + "endpoint");
+        unrelated.put(BACKUP + "route-mode", "aws-regional");
+        assertThrows(IllegalArgumentException.class, () -> MetaPrivateObjectRouteSettings.read(PangrovaConfiguration.fromYaml(unrelated),
+                MetaPrivateObjectRouteSettings.Purpose.BACKUP_PROVIDER));
+    }
+
     private static Map<String, String> route(String prefix, String provider, String root) {
         return Map.ofEntries(Map.entry(prefix + "provider", provider),
                 Map.entry(prefix + "scope-name", "fixture-private-route"),

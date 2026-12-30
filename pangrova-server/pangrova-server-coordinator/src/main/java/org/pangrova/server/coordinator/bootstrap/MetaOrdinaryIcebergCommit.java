@@ -33,6 +33,24 @@ record MetaOrdinaryIcebergCommit(
         return "MetaOrdinaryIcebergCommit[private original writer]";
     }
 
+    OrdinaryIcebergAppendClient.NativeOriginal originalRedo(org.pangrova.metastore.client.WriteQualityRules.Original original,
+            CoordinatorMetaCatalogAuthority.Access access) throws IOException {
+        var parent=MetaManagedInsert.ordinaryParent(approval);var input=MetaManagedInsert.ordinaryFirstInput(approval);
+        if(!parent.identity().tableUuid().equals(original.scope().tableUuid())
+                ||!parent.identity().tableRoot().equals(input.table().location()))throw new SecurityException("Changed original native parent");
+        var owner=new OrdinaryIcebergAppendClient.Owner(original,input.snapshot().writePolicy().orElseThrow(),input.snapshot().headSha256(),
+                parent.identity().tableRoot(),parent.metadata().uri(),new TransferObject(input.metadata(),input.metadataSha256()));
+        access.workflow().limit(input.expiresAt());access.requireLive();
+        return access.runtime().icebergAppends().nativeOriginal(owner,access.deadline(),access.workflow());
+    }
+
+    CommittedWrite reportedCommit(WriteCommitEntry entry) {
+        var original=IcebergOriginalWriteIntent.of(entry.catalogName(),entry.tableName(),entry.writeMode(),entry.commitContext(),entry.fragments());
+        try(var service=factory.acquireService(descriptor.provider(),IcebergOriginalSdkWriteFormat.class).orElseThrow()){
+            return service.call(format->format.committedWrite(original));
+        }
+    }
+
     CommittedWrite commit(WriteCommitEntry entry, MetaWriteJournal.Selected journal) {
         var permit = journal.permit();
         var write = permit.original();

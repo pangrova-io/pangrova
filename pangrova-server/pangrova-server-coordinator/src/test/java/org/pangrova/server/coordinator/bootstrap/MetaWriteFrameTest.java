@@ -36,6 +36,26 @@ class MetaWriteFrameTest {
     }
 
     @Test
+    void reopeningRequiresTheOriginalRedoEventLengthDigestAndFullWriteFrame() throws IOException {
+        var entry=original();
+        var exact=event(entry,3);
+        var raw=MetaWriteFrame.redo(exact,entry);
+        var revision=new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
+                "33".repeat(32),"journal/original-redo","original-version",raw.length);
+        var ref=new org.pangrova.metastore.client.TransferObject(revision,org.pangrova.common.crypto.Sha256Digests.sha256Hex(raw));
+        MetaWriteFrame.requireRecordedRedo(exact,MetaWriteFrame.readRedo(exact,raw),ref);
+        var changed=new WriteFields(exact.owner(),UUID.randomUUID(),exact.acceptanceSha256(),exact.commitFingerprint(),Optional.empty());
+        assertThatThrownBy(()->MetaWriteFrame.requireRecordedRedo(changed,entry,ref)).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(()->MetaWriteFrame.requireRecordedRedo(exact,entry,new org.pangrova.metastore.client.TransferObject(
+                revision,"44".repeat(32)))).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(()->MetaWriteFrame.requireRecordedRedo(exact,entry,new org.pangrova.metastore.client.TransferObject(
+                new org.pangrova.common.file.ExactObjectRevision(revision.provider(),revision.scopeSha256(),revision.objectKey(),
+                        revision.versionId(),raw.length+1),ref.contentSha256()))).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(()->MetaWriteFrame.requireRecordedRedo(exact,entry.withState(WriteCommitState.PENDING,2),ref))
+                .isInstanceOf(SecurityException.class);
+    }
+
+    @Test
     void replacementGrantAlteredFragmentAndTruncationAreNotOriginals() {
         var entry = original();
         var event = event(entry, 3);

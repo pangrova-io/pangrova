@@ -25,6 +25,8 @@ import java.util.TreeMap;
 /** Complete stream of the SDK-selected exact revisions; no implicit membership grant and no provider fallback. */
 @Internal
 public final class IcebergMembershipStream {
+    /** Maximum archive admitted for full independent SDK semantic re-open, not a general streaming limit. */
+    public static final long MAX_SDK_ARCHIVE_BYTES = 64L * 1024 * 1024;
     private static final int MAGIC = 0x50494d31; // PIM1, big endian
     private static final int MAX_TEXT = 8192;
     private IcebergMembershipStream() {}
@@ -155,7 +157,7 @@ public final class IcebergMembershipStream {
     /** Materialize only a bounded original SDK parent roster, after (not during) its independent full-stream proof. */
     public static java.util.Map<String,CatalogObjectMembership.Receipt> original(SnapshotArchive expected,
             ExactObjectRevision opened,long sequence,InputStream source,Runnable requireCurrent) throws IOException {
-        if(sequence<=0 || expected.count()>IcebergCatalogPublication.MAX_MEMBERS || opened.sizeBytes()>64L*1024*1024)
+        if(sequence<=0 || expected.count()>IcebergCatalogPublication.MAX_MEMBERS || opened.sizeBytes()>MAX_SDK_ARCHIVE_BYTES)
             throw new IOException("Original SDK parent exceeds bounded commit enrollment");
         var members=new java.util.LinkedHashMap<String,CatalogObjectMembership.Receipt>();
         verify(expected.proofObject(),expected.objectSha256(),h->expected.matches(h) && h.sequence()==sequence,

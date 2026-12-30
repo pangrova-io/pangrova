@@ -149,10 +149,24 @@ record MetaPrivateMaterializationNativeProducer(MetaManagedInsert.RefreshSelecte
         }
     }
 
-    PrivateMaterializationNativeClient.Original admit(MetaWriteJournal.Selected selected,WriteCommitEntry entry)
-            throws java.io.IOException {
-        var access=current.get();approval.requireCurrent();
-        var original=selected.permit().original();
+    CommittedWrite reportedCommit(WriteCommitEntry entry, org.pangrova.metastore.client.WriteQualityRules.Original original) {
+        var parent=approval.parent();var scope=original.scope();var d=descriptor.sourceDeclaration();
+        if(!parent.identity().tableUuid().equals(scope.tableUuid())||!entry.catalogName().equals(d.deployment().catalog())
+              ||!scope.catalogIncarnation().equals(d.deployment().incarnation())||original.catalogRevision()!=d.deployment().revision()
+              ||!entry.queryId().equals(original.owner().anchor().executionId())||!original.owner().equals(refresh.owner())
+              ||!refresh.acceptanceSha256().equals(original.acceptanceSha256())||entry.baseSnapshotId()!=-1)throw new SecurityException("Foreign private receipt");
+        var plan=new CatalogWriteObjectReservation.Plan(entry.queryId(),entry.commitFingerprint(),d.deployment(),entry.tenantId(),scope.schema(),scope.table(),
+              scope.tableUuid(),scope.tableUuid(),entry.baseSnapshotId(),parent.metadata().revision().provider(),
+              new CatalogObjectMembership.Scope(parent.metadata().revision().scopeSha256(),parent.identity().tableRoot()));
+        var intent=IcebergOriginalWriteIntent.of(entry.catalogName(),entry.tableName(),entry.writeMode(),entry.commitContext(),entry.fragments());
+        try(var service=factory.acquireService(descriptor.provider(),IcebergOriginalSdkWriteFormat.class).orElseThrow()){
+            return service.call(format->format.committedPrivateMaterialization(intent,d,plan));
+        }
+    }
+
+    PrivateMaterializationNativeClient.Original originalRedo(org.pangrova.metastore.client.WriteQualityRules.Original original,
+            WriteCommitEntry entry, CoordinatorMetaCatalogAuthority.Access access)throws java.io.IOException {
+        approval.requireCurrent();access.requireLive();
         if (!original.owner().equals(refresh.owner()) || !original.acceptanceSha256().equals(refresh.acceptanceSha256())
                 || original.scope().authorizationRevision()!=refresh.scope().authorizationRevision()
                 || !entry.queryId().equals(refresh.owner().anchor().executionId()) || !approval.receipt().equals(entry.authorizationReceipt())
@@ -175,8 +189,12 @@ record MetaPrivateMaterializationNativeProducer(MetaManagedInsert.RefreshSelecte
         var query=new PrivateMaterializationNativeClient.Query(refresh,fingerprint,
                 ManagedInsertAuthority.authorizationSha256(entry.authorizationReceipt()),HexFormat.of().formatHex(fragments.digest()),
                 Sha256Digests.sha256Hex(entry.writeOutputBinding()));
-        var runtime=access.runtime();
-        var proof=runtime.privateMaterializationNative().original(query,access.deadline(),access.workflow());
+        return access.runtime().privateMaterializationNative().original(query,access.deadline(),access.workflow());
+    }
+
+    PrivateMaterializationNativeClient.Original admit(MetaWriteJournal.Selected selected,WriteCommitEntry entry)
+            throws java.io.IOException {
+        var access=current.get();var runtime=access.runtime();var proof=originalRedo(selected.permit().original(),entry,access);
         selected.requirePrivateMaterializationRedo(this,entry,proof);
         var write=proof.write();var action=proof.pending();
         var writes=runtime.sourcePublicationAuthority();

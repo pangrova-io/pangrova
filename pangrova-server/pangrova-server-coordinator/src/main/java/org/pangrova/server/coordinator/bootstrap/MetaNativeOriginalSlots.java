@@ -302,7 +302,7 @@ final class MetaNativeOriginalSlots {
         var file=java.nio.file.Files.createTempFile(root,"iceberg-original-members-",".pim1",
              java.nio.file.attribute.PosixFilePermissions.asFileAttribute(java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
         try{
-            long max=Math.min(64L*1024*1024*1024,spoolLimit);
+            long max=Math.min(IcebergMembershipStream.MAX_SDK_ARCHIVE_BYTES,spoolLimit);
             var sum=Sha256Digests.sha256();IcebergMembershipStream.Header header;
             try(var raw=java.nio.file.Files.newOutputStream(file,java.nio.file.StandardOpenOption.TRUNCATE_EXISTING);
                 var digest=new java.security.DigestOutputStream(raw,sum);

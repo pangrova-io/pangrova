@@ -61,13 +61,61 @@ final class MetaWriteJournal implements ManagedWriteJournal {
             throw new SecurityException("Generated INSERT authorization changed");
         }
         var stream = evidence(entry);
+        if(authorization.ordinary().isPresent() || authorization.privateNative().isPresent()){
+            if(cohort.isPresent()||stream.isPresent())throw new SecurityException("Unexpected native write cohort");
+            return recordNative(authorization,entry);
+        }
         var event = event(original, Optional.empty());
         var bytes = MetaWriteFrame.redo(event, entry, cohort);
         journal.publishWrite(event, bytes);
-        var acceptedRedo=authorization.ordinary().map(unused->Boolean.TRUE).or(()->authorization.privateNative().map(unused->Boolean.TRUE)).map(unused->new AcceptedRedo(event.eventId(),bytes.length,
-                org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes)));
         authorization.paimon().ifPresent(readback -> readback.verify(entry));
-        return new Selected(authorization, stream, entry,acceptedRedo);
+        return new Selected(authorization, stream, entry,Optional.empty());
+    }
+
+    private Selected recordNative(MetaWriteQualityGate.Authorization authorization,WriteCommitEntry entry) {
+        var ordinary=authorization.ordinary();var priv=authorization.privateNative();
+        var access=ordinary.isPresent()?ordinary.orElseThrow().current().get():priv.orElseThrow().current().get();
+        var original=authorization.permit().original();
+        access.requireLive();
+        try {
+            var selected=journal.nativeReplay(original,access.deadline(),access.workflow());
+            var result=switch(selected.phase()){
+                case NO_MANAGED_INTENT -> {
+                    // Positive empty custody is necessary, not sufficient: the original write gate and
+                    // the source-specific admission/CAS continue to check the elected owner and current ACL.
+                    var fresh=event(original,Optional.empty());
+                    var bytes=MetaWriteFrame.redo(fresh,entry,Optional.empty());
+                    journal.publishWrite(fresh,bytes,access.deadline(),access.workflow());
+                    yield new Selected(authorization,Optional.empty(),entry,Optional.of(new AcceptedRedo(fresh.eventId(),bytes.length,
+                          org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes))));
+                }
+                case REDO_CUSTODY_COMMITTED -> {
+                    final UUID id;final org.pangrova.metastore.client.TransferObject ref;
+                    if(ordinary.isPresent()){
+                        var o=ordinary.orElseThrow().originalRedo(original,access);id=o.event();ref=o.redo();
+                    } else {
+                        var o=priv.orElseThrow().originalRedo(original,entry,access);id=o.event();ref=o.redo();
+                    }
+                    yield new Selected(authorization,Optional.empty(),entry,Optional.of(reopen(original,entry,id,ref)));
+                }
+                case SOURCE_COMMITTED -> {
+                    var receipt=selected.committed().orElseThrow();
+                    var exact=reopen(original,entry,receipt.redo().eventId(),receipt.redo().reference());
+                    var historical=new Selected(authorization,Optional.empty(),entry,Optional.of(exact));
+                    historical.previouslyCommitted=true;
+                    yield historical;
+                }
+                default -> throw new java.io.IOException("Original REDO/proposal is in flight or unresolved; refusing a new submission");
+            };
+            access.requireLive(); return result;
+        }catch(java.io.IOException failure){throw new java.io.UncheckedIOException("Cannot resolve original native write",failure);}
+    }
+
+    private static AcceptedRedo reopen(org.pangrova.metastore.client.WriteQualityRules.Original owner,WriteCommitEntry entry,
+            UUID id,org.pangrova.metastore.client.TransferObject reference) {
+        var event=new WriteFields(owner.owner(),id,owner.acceptanceSha256(),owner.commitFingerprint(),Optional.empty());
+        MetaWriteFrame.requireRecordedRedo(event,entry,reference);
+        return new AcceptedRedo(id,reference.revision().sizeBytes(),reference.contentSha256());
     }
 
     static Optional<ManagedIcebergCatalogIntentCodec.StreamCommit> evidence(WriteCommitEntry entry) {
@@ -99,6 +147,7 @@ final class MetaWriteJournal implements ManagedWriteJournal {
         private final AtomicBoolean originalStarted = new AtomicBoolean();
         private final AtomicBoolean entered = new AtomicBoolean();
         private volatile boolean committed;
+        private boolean previouslyCommitted;
 
         private final Optional<ManagedIcebergCatalogIntentCodec.StreamCommit> stream;
 
@@ -172,6 +221,24 @@ final class MetaWriteJournal implements ManagedWriteJournal {
             if (!originalStarted.compareAndSet(false, true) || entry.cdcSource() != null || entry.copyFile() != null
                     || !approval.receipt().equals(entry.authorizationReceipt())) {
                 throw new SecurityException("Original managed publication changed or already started");
+            }
+            if(previouslyCommitted){
+                if(redo!=entry || acceptedRedo.isEmpty())throw new SecurityException("Different historical native entry");
+                var access=authorization.ordinary().isPresent()?authorization.ordinary().orElseThrow().current().get():authorization.privateNative().orElseThrow().current().get();
+                access.requireLive();
+                try {
+                    var exact=journal.nativeReplay(permit().original(),access.deadline(),access.workflow()).committed().orElseThrow();
+                    if(!acceptedRedo.orElseThrow().equals(reopen(permit().original(),entry,exact.redo().eventId(),exact.redo().reference())))
+                        throw new SecurityException("Original source commit changed before return");
+                }catch(java.io.IOException failure){throw new java.io.UncheckedIOException("Original confirmed source unavailable",failure);}
+                final CommittedWrite result;
+                if(authorization.ordinary().isPresent() && authorization.ordinary().orElseThrow().approval()==approval) {
+                    result=authorization.ordinary().orElseThrow().reportedCommit(entry);
+                } else if(authorization.privateNative().isPresent() && authorization.privateNative().orElseThrow().approval()==approval) {
+                    result=authorization.privateNative().orElseThrow().reportedCommit(entry,permit().original());
+                } else throw new SecurityException("Different historical native source owner");
+                committed=true;
+                return result;
             }
             if (approval.ordinaryIcebergAppend()) {
                 var ordinary = authorization.ordinary().orElseThrow();

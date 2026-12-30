@@ -328,7 +328,7 @@ pub(super) fn check_two_votes(
     w: &NativeSlotActor,
     r: &NativeSlotActor,
     tick: u64,
-) {
+) -> ManagedFormatJournal {
     use crate::command::InstantValue;
     use crate::managed::slots::NativeSlotPhase;
     use crate::object::ImmutableObjectTarget;
@@ -461,5 +461,10 @@ pub(super) fn check_two_votes(
     a.require_journal(&prepared).unwrap();
     let cell = SourceCell::ManagedFormatJournal(Box::new(prepared));
     let bytes = cell.encode(at(6).index).unwrap();
-    assert_eq!(SourceCell::decode(&bytes).unwrap().1, cell);
+    let restored=SourceCell::decode(&bytes).unwrap().1;
+    assert_eq!(restored,cell);
+    let SourceCell::ManagedFormatJournal(confirmed)=restored else { panic!() };
+    let key=a.slot.plan.target.clone();
+    super::native_probe::verify_prepared_archive(&confirmed,&a,w,r,&key);
+    *confirmed
 }

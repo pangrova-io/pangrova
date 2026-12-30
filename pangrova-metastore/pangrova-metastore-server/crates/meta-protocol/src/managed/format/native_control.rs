@@ -1179,7 +1179,8 @@ pub(super) fn check_first_original(
             .unwrap();
     assert_eq!(recovered.plan.reservation, sdk_id);
     recovered.require_verified(&journal.write).unwrap();
-    super::iceberg_prepare::check_two_votes(&journal,base,&wr,&obs,tick);
+    let confirmed = super::iceberg_prepare::check_two_votes(&journal,base,&wr,&obs,tick);
+    super::native_probe::verify_inventory(&confirmed, &custody, &wr, &obs, &mut provider, &recovered);
     super::native_probe::verify_inventory(&journal, &custody, &wr, &obs, &mut provider, &recovered);
     let mut bytes = vec![];
     journal.append(&mut bytes).unwrap();

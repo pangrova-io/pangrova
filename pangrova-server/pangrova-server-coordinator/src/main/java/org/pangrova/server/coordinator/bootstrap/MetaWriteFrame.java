@@ -77,6 +77,16 @@ final class MetaWriteFrame {
         });
     }
 
+    /** The typed source selected this real immutable REDO. Matching only the fingerprint is insufficient. */
+    static void requireRecordedRedo(WriteFields event, WriteCommitEntry entry,
+            org.pangrova.metastore.client.TransferObject ref) {
+        var encoded=redo(event,entry,Optional.empty());
+        if(encoded.length!=ref.revision().sizeBytes()
+                ||!org.pangrova.common.crypto.Sha256Digests.matchesSha256(encoded,ref.contentSha256())) {
+            throw new SecurityException("Current elected REDO does not match the original custodied frame");
+        }
+    }
+
     static WriteCommitEntry readRedo(WriteFields event, byte[] content) throws IOException {
         return readFrame(event, content).entry();
     }
