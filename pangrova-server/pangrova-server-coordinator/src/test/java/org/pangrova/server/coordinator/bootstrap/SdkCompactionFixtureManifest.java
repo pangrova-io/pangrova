@@ -53,13 +53,24 @@ public enum SdkCompactionFixtureManifest {
             String tenant, Map<SdkCompactionFixtureManifest, CatalogExecutionBinding> bindings,
             List<Peer> workers, boolean fixedMow,
             org.pangrova.protocol.catalog.PaimonRetainedPublication.Root lookup) throws IOException {
+        return write(root, port, coordinator, ca, tenant, bindings, workers, fixedMow, lookup, false);
+    }
+
+    /** Only the explicit two-page Paimon sequence scenario narrows the signed groups-per-page budget. */
+    public static Path write(Path root, int port, TestTlsAuthority.Identity coordinator, Path ca,
+            String tenant, Map<SdkCompactionFixtureManifest, CatalogExecutionBinding> bindings,
+            List<Peer> workers, boolean fixedMow,
+            org.pangrova.protocol.catalog.PaimonRetainedPublication.Root lookup, boolean paimonSequence) throws IOException {
+        if (paimonSequence && (bindings.size() != 1 || !bindings.containsKey(PAIMON) || fixedMow || lookup != null)) {
+            throw new IllegalArgumentException("Two-page sequence qualification requires one ordinary Paimon deployment");
+        }
         var listener = new StaticCompactionTransport.Listener("127.0.0.1", port,
                 coordinator.certificateChain().toString(), coordinator.privateKey().toString(), ca.toString(),
                 16, 4, 16, 2000);
         // The single Iceberg fleet must yield between groups, even on a tiny real table.
         boolean paged = bindings.size() == 1 && bindings.containsKey(ICEBERG);
         int files = bindings.containsKey(ICEBERG) ? 8 : 2;
-        var budget = new CompactionPlan.Budget(paged ? 1 : 8, 65536, paged ? 5 : files,
+        var budget = new CompactionPlan.Budget(paged ? 1 : paimonSequence ? 2 : 8, 65536, paged ? 5 : files,
                 16 * MIB, WORKING_SET, 8, 16 * MIB);
         var run = new StaticCompactionTransport.Run(bindings.size(), 120_000, budget,
                 90_000, paged ? 1 : 4, 8, 10_000, 50);
