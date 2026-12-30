@@ -32,7 +32,6 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(IndexBuildCoordinator.class);
 
     private final IndexBuildContext context;
-    private final boolean durableScalar;
     private final IndexBuildMetrics metrics;
     private final IndexFileBuilder fileBuilder;
     private final ExecutorService executor;
@@ -62,7 +61,6 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             throw new IllegalArgumentException("ctx must not be null");
         }
         this.context = context;
-        this.durableScalar = artifactIntents != null && context.snapshotPinProvider() instanceof ScalarSnapshotPinLifecycle;
         this.metrics = metrics;
         fileBuilder = context.canBuild() ? new IndexFileBuilder(context, artifactIntents) : null;
         ownsExecutor = context.buildExecutor() == null;
@@ -111,8 +109,9 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     public CompletableFuture<IndexBuildResult> submitPublication(
             IndexDescriptor descriptor, List<DataFileInfo> files, FileSystemAccessor storage, ColumnValueReader reader,
             PhysicalSourceOwner physicalOwner, ScalarBuildPublication publication) {
-        if (!durableScalar || descriptor.indexType().requiresNativeArtifact()) {
-            throw new IllegalStateException("Scalar publication requires durable input pins and artifact intents");
+        if (descriptor.indexType().requiresNativeArtifact() || descriptor.buildSnapshotId() == null
+                || descriptor.buildSnapshotId().isBlank() || !files.isEmpty() && !context.canBuild()) {
+            throw new IllegalStateException("Expected an exact scalar source and its physical build services");
         }
         return submitBuildTask(descriptor, files, storage, reader, Optional.of(physicalOwner), null,
                 Optional.of(publication));
@@ -425,7 +424,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
         try {
             if (attempt.stopped()) {
                 result = IndexBuildResult.cancelled();
-            } else if (!isGenerationCurrent(descriptor)) {
+            } else if (attempt.publication == null && !isGenerationCurrent(descriptor)) {
                 LOG.info(
                         "event=index_build_stale_generation indexId={} generation={}",
                         descriptor.indexId(),
@@ -434,12 +433,15 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             } else {
                 pinOwner = snapshotPinOwner(attempt);
                 if (pinOwner != null) {
-                    pinBuildSnapshot(attempt, pinOwner);
+                    if (attempt.publication != null) attempt.publication.pin(pinOwner);
+                    else pinBuildSnapshot(attempt, pinOwner);
                     pinned = true;
                 }
                 result = buildFiles(attempt, readDrain);
                 if (attempt.publication != null && result.isFullySuccessful()) {
                     if (!readDrain.proven()) throw new IllegalStateException("Index source did not drain");
+                    attempt.drainAttempted = true;
+                    attempt.publication.drain();
                     if (attempt.beginPublication()) {
                         attempt.publication.publish(List.copyOf(attempt.mappings));
                     } else {
@@ -483,6 +485,13 @@ public final class IndexBuildCoordinator implements AutoCloseable {
 
     private void finishSnapshotPinAttempt(BuildAttempt attempt, SnapshotPinOwner owner,
             boolean pinned, IndexFileBuilder.ReadDrain readDrain, IndexBuildResult result, Throwable failure) {
+        if (attempt.publication != null) {
+            if (pinned && !attempt.drainAttempted && readDrain.proven()) {
+                attempt.drainAttempted = true;
+                attempt.publication.drain();
+            }
+            return;
+        }
         if (owner == null) {
             return;
         }
@@ -559,8 +568,11 @@ public final class IndexBuildCoordinator implements AutoCloseable {
         try {
             mapping = fileBuilder.build(
                     request.descriptor(), attempt.attemptId, tally.succeeded, file, request.fileSystemAccessor(),
-                    request.reader(), attempt::stopped, readDrain);
+                    request.reader(), attempt::stopped, readDrain, attempt.publication);
         } catch (Exception exception) {
+            if (attempt.publication != null) {
+                throw new IllegalStateException("Original scalar output was not confirmed", exception);
+            }
             tally.failed++;
             LOG.warn(
                     "event=index_build_file_failed indexId={} file={} error={}",
@@ -634,7 +646,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
 
     private SnapshotPinOwner snapshotPinOwner(BuildAttempt attempt) {
         IndexDescriptor descriptor = attempt.request.descriptor();
-        return context.snapshotPinProvider() == null || descriptor.buildSnapshotId() == null
+        return (context.snapshotPinProvider() == null && attempt.publication == null) || descriptor.buildSnapshotId() == null
                 || descriptor.buildSnapshotId().isEmpty() ? null : new SnapshotPinOwner(
                 descriptor.indexId(), descriptor.generation(), attempt.attemptId.toString());
     }
@@ -720,6 +732,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
         private boolean cancelled;
         private boolean terminalChosen;
         private boolean publishing;
+        private boolean drainAttempted;
         private boolean capacityReserved;
 
         private BuildAttempt(BuildRequest request) {

@@ -662,6 +662,8 @@ pub enum SourceCell {
     Paimon(Box<crate::source::paimon::PaimonCell>),
     SecurityAudit(Box<crate::source::security_audit::AuditCell>),
     IndexBuild(Box<crate::source::indexing::build::Build>),
+    IndexArtifact(Box<crate::source::indexing::custody::Artifact>),
+    IndexPin(Box<crate::source::indexing::pin::Pin>),
     IndexHistory(Box<crate::source::indexing::publication::Published>),
     IndexHead(crate::source::indexing::publication::Head),
     Generation(Box<crate::source::generation::Cell>),
@@ -968,6 +970,8 @@ impl SourceCell {
                 p.push(57);
                 v.append(&mut p)?;
             }
+            Self::IndexPin(v) => { p.push(97); v.append(&mut p)?; }
+            Self::IndexArtifact(v) => { p.push(96); v.append(&mut p)?; }
             Self::IndexBuild(v) => {
                 p.push(74);
                 v.append(&mut p)?;
@@ -1112,6 +1116,8 @@ impl SourceCell {
             29 => Self::SecurityAudit(Box::new(crate::source::security_audit::AuditCell::read(
                 &mut r,
             )?)),
+            97 => Self::IndexPin(Box::new(crate::source::indexing::pin::Pin::read(&mut r)?)),
+            96 => Self::IndexArtifact(Box::new(crate::source::indexing::custody::Artifact::read(&mut r)?)),
             74 => Self::IndexBuild(Box::new(crate::source::indexing::build::Build::read(&mut r)?)),
             90 => Self::IndexHistory(Box::new(crate::source::indexing::publication::Published::read(&mut r)?)),
             91 => Self::IndexHead(crate::source::indexing::publication::Head::read(&mut r)?),
@@ -1415,6 +1421,8 @@ impl SourceCell {
             Self::SnapshotRegistration(v) => v.key(generation),
             Self::SecurityAudit(v) => v.key(generation),
             Self::IndexBuild(v) => v.id.key(generation),
+            Self::IndexArtifact(v) => v.key(generation),
+            Self::IndexPin(v) => v.key(generation),
             Self::IndexHistory(v) => v.key(generation),
             Self::IndexHead(v) => v.key(generation),
             Self::Generation(v) => v.key(generation),

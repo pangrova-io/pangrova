@@ -43,7 +43,7 @@ import java.util.stream.Stream;
 
 /** SQL access to the directory of declarations for one managed table incarnation. */
 record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDeploymentProjection projection,
-        SecretResolver secrets, java.util.function.Supplier<Optional<IndexingBootstrap>> builders) {
+        SecretResolver secrets, java.util.function.Supplier<Optional<MetaScalarBuildService>> builders) {
     void register(MetadataExecutionFactory factory) {
         factory.registerTask(CreateIndexStatement.class, this::create);
         factory.registerTask(ShowIndexesStatement.class, this::show);
@@ -95,7 +95,7 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
             Definition definition, Source source) {
         if (IndexType.fromStableId(definition.type()).requiresNativeArtifact()) return;
         var buildersHere = builders.get();
-        if (buildersHere.isEmpty()) return;
+        if (buildersHere.isEmpty() || !source.wholeReadable()) return;
         var access = selected.access();
         var view = selected.client().read(selected.directory().scope(), access.deadline(), access.workflow());
         if (view instanceof IndexAuthorityClient.Refused refusal) throw rejected(refusal.reason());
@@ -107,10 +107,10 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
                         new CatalogBackendException("Index generation superseded before build"));
         if (row.activeRevision().isPresent()) return;
         var installed = buildersHere.orElseThrow();
-        var scoped = installed.getAccessorResolver().forSession(SessionContextConverter.toConnectorSession(
-                context.session(), selected.table().catalog(), selected.table().schema()));
+        var scoped = installed.accessors(SessionContextConverter.toConnectorSession(
+                context.session(), selected.table().catalog(), selected.table().schema()), selected.catalog());
         var snapshot = new Selection(access, selected.catalog(), selected.table(), selected.client(), current);
-        new MetaScalarBuild(access.runtime(), installed.getBuildCoordinator()).submit(snapshot.descriptor(row),
+        new MetaScalarBuild(access.runtime(), installed.builder(), installed.root()).submit(snapshot.descriptor(row),
                 current, source.selection(), scoped, access.deadline(), access.workflow());
     }
 
@@ -225,6 +225,17 @@ record MetaIndexDeclarations(CoordinatorMetaCatalogAuthority catalogs, MetaCatal
     private record Source(IcebergInputReader.Input input, ConnectorReadSelection selection) {
         ConnectorTableMetadata metadata() { return selection.declaration().requireExactDeclaration(); }
 
+
+        boolean wholeReadable() {
+            if (input.columns().isEmpty() || input.rowFilter().isPresent()
+                    || input.columns().size() != metadata().typedColumns().size()) return false;
+            try {
+                requireColumns(metadata().typedColumns().stream().map(field -> field.name()).toList());
+                return true;
+            } catch (AccessDeniedException denied) {
+                return false;
+            }
+        }
 
         void requireColumns(List<String> columns) {
             for (String column : columns) {

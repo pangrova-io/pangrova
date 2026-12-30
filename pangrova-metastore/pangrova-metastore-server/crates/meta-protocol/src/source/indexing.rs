@@ -12,6 +12,8 @@ use crate::{
     storage::{CodecError, Cursor},
 };
 pub mod build;
+pub mod custody;
+pub mod pin;
 pub mod publication;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;

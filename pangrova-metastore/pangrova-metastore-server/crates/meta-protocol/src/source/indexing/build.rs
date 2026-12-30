@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Scalar work ownership is local to one issued (index UUID, generation).
 //! Losing a heartbeat cannot drop a replacement or authorize publication.
+use super::custody::{Slot, MAX_OBJECTS};
+use super::publication::Mapping;
 use super::*;
 use crate::root::directory::RootActorRole;
 
@@ -72,6 +74,9 @@ impl Owner {
 pub struct Claim {
     pub owner: Owner,
     pub heartbeat: InstantValue,
+    pub reserved: u32,
+    pub sealed: u32,
+    pub last_object: Option<[u8; 16]>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Build {
@@ -132,6 +137,16 @@ impl Build {
             c.owner.append(p)?;
             c.heartbeat.validate()?;
             c.heartbeat.append(p);
+            if c.reserved > 0 || c.sealed > 0 {
+                if c.sealed > c.reserved || c.reserved > MAX_OBJECTS {
+                    return Err(CodecError::Bounds);
+                }
+                p.extend(c.reserved.to_be_bytes());
+                p.extend(c.sealed.to_be_bytes());
+                p.extend(c.last_object.ok_or(CodecError::Inconsistent)?);
+            } else if c.last_object.is_some() {
+                return Err(CodecError::Inconsistent);
+            }
         }
         Ok(())
     }
@@ -144,21 +159,38 @@ impl Build {
             definition: Definition::read(r)?,
             claim: match r.u8()? {
                 0 => None,
-                1 => Some(Claim {
-                    owner: Owner::read(r)?,
-                    heartbeat: InstantValue::read(r)?,
-                }),
+                1 => {
+                    let owner = Owner::read(r)?;
+                    let heartbeat = InstantValue::read(r)?;
+                    let (reserved, sealed, last_object) = if r.rest.is_empty() {
+                        (0, 0, None)
+                    } else {
+                        (r.u32()?, r.u32()?, Some(bytes(r)?))
+                    };
+                    Some(Claim {
+                        owner,
+                        heartbeat,
+                        reserved,
+                        sealed,
+                        last_object,
+                    })
+                }
                 _ => return Err(CodecError::Kind),
             },
         })
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
     Acquire,
     Heartbeat,
     Release,
     Inspect,
+    Reserve(Slot),
+    Seal(Mapping),
+    ReservePin(super::pin::Source),
+    HoldPin,
+    DrainPin,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Intent {
@@ -188,25 +220,46 @@ impl Intent {
             Action::Heartbeat => 2,
             Action::Release => 3,
             Action::Inspect => 4,
+            Action::Reserve(_) => 5,
+            Action::Seal(_) => 6,
+            Action::ReservePin(_) => 7,
+            Action::HoldPin => 8,
+            Action::DrainPin => 9,
         });
         if self.nonce == [0; 16] {
             return Err(CodecError::Bounds);
         }
         p.extend(self.nonce);
+        match &self.action {
+            Action::Reserve(slot) => slot.append(p)?,
+            Action::Seal(mapping) => mapping.append(p)?,
+            Action::ReservePin(source) => source.append(p)?,
+            _ => (),
+        }
         Ok(())
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self> {
+        let id = Id::read(r)?;
+        let owner = Owner::read(r)?;
+        let action = r.u8()?;
+        let nonce = bytes(r)?;
+        let action = match action {
+            1 => Action::Acquire,
+            2 => Action::Heartbeat,
+            3 => Action::Release,
+            4 => Action::Inspect,
+            5 => Action::Reserve(Slot::read(r)?),
+            6 => Action::Seal(Mapping::read(r)?),
+            7 => Action::ReservePin(super::pin::Source::read(r)?),
+            8 => Action::HoldPin,
+            9 => Action::DrainPin,
+            _ => return Err(CodecError::Kind),
+        };
         Ok(Self {
-            id: Id::read(r)?,
-            owner: Owner::read(r)?,
-            action: match r.u8()? {
-                1 => Action::Acquire,
-                2 => Action::Heartbeat,
-                3 => Action::Release,
-                4 => Action::Inspect,
-                _ => return Err(CodecError::Kind),
-            },
-            nonce: bytes(r)?,
+            id,
+            owner,
+            action,
+            nonce,
         })
     }
 }

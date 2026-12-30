@@ -30,13 +30,17 @@ pub fn history_key(g: u64, id: &Generation) -> Result<Vec<u8>> {
     p.extend(id.generation.to_be_bytes());
     Ok(p)
 }
+pub fn matches_physical(physical: &[u8;32], revision: u64, table: &crate::managed::iceberg::ManagedIcebergTable) -> bool {
+    let original = format!("{}\0{}\0EMPTY", uuid(&table.table_uuid), table.location);
+    *physical == physical_hash(original.as_bytes()) && revision == table.head_revision
+}
 fn physical_hash(value: &[u8]) -> Hash {
     Sha256::digest(value).into()
 }
-fn hex(value: &[u8]) -> String {
+pub(super) fn hex(value: &[u8]) -> String {
     value.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn uuid(id: &Id) -> String {
+pub(super) fn uuid(id: &Id) -> String {
     let s = hex(id);
     format!(
         "{}-{}-{}-{}-{}",
@@ -77,7 +81,7 @@ pub struct Mapping {
     pub sequence: u64,
 }
 impl Mapping {
-    fn append(&self, p: &mut Vec<u8>) -> Result<()> {
+    pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
         field(p, &self.data, 8192)?;
         field(p, &self.artifact, 8192)?;
         // Only local scalar files are admitted without an exact object version and custody proof.
@@ -101,7 +105,7 @@ impl Mapping {
         p.extend(self.sequence.to_be_bytes());
         Ok(())
     }
-    fn read(r: &mut Cursor<'_>) -> Result<Self> {
+    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self> {
         Ok(Self {
             data: text(r, 8192)?,
             artifact: text(r, 8192)?,
@@ -153,9 +157,7 @@ impl Intent {
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     }
     pub fn matches_table(&self, table: &crate::managed::iceberg::ManagedIcebergTable) -> bool {
-        let original = format!("{}\0{}\0EMPTY", uuid(&table.table_uuid), table.location);
-        self.physical == crate::source::indexing::publication::physical_hash(original.as_bytes())
-            && self.snapshot.head_revision == table.head_revision
+        matches_physical(&self.physical, self.snapshot.head_revision, table)
     }
     fn transcript(&self) -> Result<Hash> {
         let mut d = Sha256::new();

@@ -62,17 +62,47 @@ pub(in crate::source) fn authorize(
     {
         return Ok(None);
     }
+    let Some(expires) = authorized_source(
+        selected,
+        &b,
+        i.authorization_revision,
+        i.catalog_revision,
+        &i.physical,
+        until,
+        now,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok((!selected.exhausted).then_some((
+        SourceAuthorization {
+            expires_at: Some(expires),
+        },
+        b,
+    )))
+}
+
+pub(super) fn authorized_source(
+    selected: &mut Selected<'_, '_>,
+    b: &Build,
+    authorization: u64,
+    catalog: u64,
+    physical: &[u8; 32],
+    until: InstantValue,
+    now: InstantValue,
+) -> io::Result<Option<InstantValue>> {
+    let t = &b.target;
     let request = IcebergInputRequest {
         tenant: t.tenant.clone(),
         principal: b.principal.clone(),
-        authorization_revision: i.authorization_revision,
+        authorization_revision: authorization,
         catalog: t.catalog.clone(),
         catalog_incarnation: t.catalog_incarnation.clone(),
-        catalog_revision: i.catalog_revision,
+        catalog_revision: catalog,
         schema: t.schema.clone(),
         table: t.table.clone(),
         table_uuid: Some(t.table_uuid),
-        snapshot: Some(i.snapshot.clone()),
+        snapshot: Some(b.definition.snapshot.clone()),
         purpose: IcebergReadPurpose::Select,
     };
     if request.validate().is_err() {
@@ -83,10 +113,20 @@ pub(in crate::source) fn authorize(
     else {
         return Ok(None);
     };
-    if input.snapshot != i.snapshot
-        || !i.matches_table(&input.table)
+    if input.snapshot != b.definition.snapshot
+        || !indexing::publication::matches_physical(
+            physical,
+            b.definition.snapshot.head_revision,
+            &input.table,
+        )
         || input.table.column_tags.requires_mask()
         || input.policy.row_filter.is_some()
+        || input.policy.columns.is_empty()
+        || input
+            .policy
+            .columns
+            .iter()
+            .any(|c| !c.readable || c.mask.is_some())
         || b.definition.columns.iter().any(|name| {
             !input
                 .policy
@@ -97,12 +137,7 @@ pub(in crate::source) fn authorize(
     {
         return Ok(None);
     }
-    Ok((!selected.exhausted).then_some((
-        SourceAuthorization {
-            expires_at: Some(until.min(input.valid_through)),
-        },
-        b,
-    )))
+    Ok((!selected.exhausted).then_some(until.min(input.valid_through)))
 }
 
 impl Transition<'_> {
@@ -130,6 +165,44 @@ impl Transition<'_> {
                 .is_some_and(|c| c.owner == i.owner && c.heartbeat <= cmd.observed_at)
         {
             return Err(conflict());
+        }
+        let pin_key = indexing::pin::key(g, &i.id, &i.owner).map_err(err)?;
+        let Some(SourceCell::IndexPin(pin)) = selected.source(pin_key)? else {
+            return Err(conflict());
+        };
+        if pin.id != i.id
+            || pin.owner != i.owner
+            || pin.phase != indexing::pin::Phase::Drained
+            || pin.source.authorization_revision != i.authorization_revision
+            || pin.source.catalog_revision != i.catalog_revision
+            || pin.source.directory_revision != i.directory_revision
+            || pin.source.physical != i.physical
+            || pin
+                .source
+                .logical
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                != i.source
+        {
+            return Err(conflict());
+        }
+        let claim = build.claim.as_ref().ok_or_else(conflict)?;
+        if claim.reserved != claim.sealed || claim.sealed as usize != i.files.len() {
+            return Err(conflict());
+        }
+        let mut sequences = std::collections::BTreeSet::new();
+        for file in &i.files {
+            if file.sequence >= u64::from(claim.sealed) || !sequences.insert(file.sequence) {
+                return Err(conflict());
+            }
+            let key = indexing::custody::key(g, &i.id, &i.owner, file.sequence).map_err(err)?;
+            let Some(SourceCell::IndexArtifact(row)) = selected.source(key)? else {
+                return Err(conflict());
+            };
+            if row.id != i.id || row.owner != i.owner || row.sealed.as_ref() != Some(file) {
+                return Err(conflict());
+            }
         }
         let revision = self.applied.index;
         let published = Published {

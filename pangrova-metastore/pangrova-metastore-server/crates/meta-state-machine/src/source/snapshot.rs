@@ -2013,6 +2013,27 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                     return Err(err("foreign or out-of-order index publication"));
                 }
             }
+            SourceRelativeValue::Source(SourceCell::IndexPin(row)) => {
+                let key = row.id.key(self.generation).map_err(err)?;
+                let SourceCell::IndexBuild(build) = self.source(key)? else {
+                    return Err(err("missing original scalar pin build"));
+                };
+                if build.id != row.id { return Err(err("foreign scalar snapshot pin")); }
+            }
+            SourceRelativeValue::Source(SourceCell::IndexArtifact(row)) => {
+                let key = row.id.key(self.generation).map_err(err)?;
+                let SourceCell::IndexBuild(build) = self.source(key)? else {
+                    return Err(err("missing scalar artifact build"));
+                };
+                let pin_key = meta_protocol::source::indexing::pin::key(self.generation, &row.id, &row.owner).map_err(err)?;
+                let SourceCell::IndexPin(pin) = self.source(pin_key)? else { return Err(err("missing scalar source pin")); };
+                if pin.phase == meta_protocol::source::indexing::pin::Phase::Reserved || pin.owner != row.owner
+                    || pin.id != row.id { return Err(err("unconfirmed scalar artifact source pin")); }
+                if build.id != row.id || !row.slot.in_attempt(&build, &row.owner)
+                    || row.sealed.as_ref().is_some_and(|m| m.snapshot != build.definition.snapshot.snapshot_id.to_string()) {
+                    return Err(err("foreign scalar artifact reservation"));
+                }
+            }
             SourceRelativeValue::Source(SourceCell::IndexBuild(build)) => {
                 let key = meta_protocol::source::indexing::key(self.generation, &build.target).map_err(err)?;
                 let SourceCell::Index(directory) = self.source(key)? else {
@@ -2020,6 +2041,23 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 };
                 if !build.matches(&directory) {
                     return Err(err("index build disagrees with declaration"));
+                }
+                if let Some(claim) = &build.claim {
+                    let mut last = None;
+                    for sequence in 0..claim.reserved {
+                        let key = meta_protocol::source::indexing::custody::key(self.generation, &build.id,
+                            &claim.owner, u64::from(sequence)).map_err(err)?;
+                        let SourceCell::IndexArtifact(row) = self.source(key)? else {
+                            return Err(err("missing original scalar write"));
+                        };
+                        let object = row.slot.object_id();
+                        if row.id != build.id || row.owner != claim.owner || row.slot.sequence != u64::from(sequence)
+                            || row.sealed.is_some() != (sequence < claim.sealed) || last.is_some_and(|p| object <= p) {
+                            return Err(err("inconsistent scalar custody chain"));
+                        }
+                        last = Some(object);
+                    }
+                    if last != claim.last_object { return Err(err("wrong last scalar object")); }
                 }
                 if build.id.generation > 0 {
                     let previous = meta_protocol::source::indexing::build::Id {

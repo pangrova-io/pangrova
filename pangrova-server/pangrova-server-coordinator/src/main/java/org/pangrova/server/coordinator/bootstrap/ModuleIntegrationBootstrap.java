@@ -77,6 +77,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
 
     // Indexing
     private IndexingBootstrap indexingBootstrap;
+    private MetaScalarBuildService metaScalar;
     private IndexQueryBootstrap indexQueryBootstrap;
 
     private MetaStreamDiscovery streamDiscovery;
@@ -276,6 +277,15 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     CircuitBreakerPolicy getCircuitBreakerPolicy() { return resilienceRegistry; }
     ResilienceRegistry getResilienceRegistry() { return resilienceRegistry; }
     org.pangrova.server.coordinator.recovery.RecoveryPlaybook getRecoveryPlaybook() { return recoveryPlaybook; }
+    void startMetaScalar(CoordinatorBootstrapConfig config, org.pangrova.metadata.catalog.registry.CatalogRegistry handles,
+            org.pangrova.server.coordinator.bootstrap.catalog.MetaCatalogDeploymentProjection projection,
+            org.pangrova.observability.api.metrics.MetricsProvider metrics) {
+        if (metaScalar != null) throw new IllegalStateException("Scalar build service already installed");
+        metaScalar = MetaScalarBuildService.open(config, handles, projection, metrics);
+    }
+
+    MetaScalarBuildService getMetaScalar() { return metaScalar; }
+
     IndexingBootstrap getIndexingBootstrap() { return indexingBootstrap; }
     IndexQueryBootstrap getIndexQueryBootstrap() { return indexQueryBootstrap; }
     synchronized org.pangrova.persistence.coordination.api.lease.DistributedLease tableMaintenanceLease() {
@@ -367,7 +377,9 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     private void closeIndexing() {
-        closeModule(indexingBootstrap, "indexing");
+        ResourceCloser.closeAll(null, () -> closeModule(metaScalar, "meta_scalar"),
+                () -> closeModule(indexingBootstrap, "indexing"));
+        metaScalar = null;
         indexingBootstrap = null;
     }
 

@@ -34,6 +34,15 @@ public record IndexPublication(Content content, long revision, Instant at, boole
             }
             digest(checksum);
         }
+        void append(DataOutputStream out) throws IOException {
+            text(out, data(), 8192);
+            text(out, artifact(), 8192);
+            out.writeLong(rows());
+            out.writeLong(size());
+            out.write(digest(checksum()));
+            text(out, snapshot(), 1024);
+            out.writeLong(sequence());
+        }
     }
 
     private static byte[] digest(String value) {
@@ -76,13 +85,7 @@ public record IndexPublication(Content content, long revision, Instant at, boole
             out.write(digest(manifest));
             out.writeShort(files.size());
             for (var file : files) {
-                text(out, file.data(), 8192);
-                text(out, file.artifact(), 8192);
-                out.writeLong(file.rows());
-                out.writeLong(file.size());
-                out.write(digest(file.checksum()));
-                text(out, file.snapshot(), 1024);
-                out.writeLong(file.sequence());
+                file.append(out);
                 if (out.size() > MAX) throw invalid("Index publication exceeds its limit");
             }
         }

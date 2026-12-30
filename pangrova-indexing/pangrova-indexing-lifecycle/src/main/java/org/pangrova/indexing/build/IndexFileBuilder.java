@@ -40,6 +40,12 @@ final class IndexFileBuilder {
             BooleanSupplier cancelled,
             ReadDrain readDrain)
             throws IOException {
+        return build(descriptor, attemptId, sequenceNum, file, fileSystemAccessor, reader, cancelled, readDrain, null);
+    }
+
+    BuildFileMapping build(IndexDescriptor descriptor, UUID attemptId, long sequenceNum, DataFileInfo file,
+            FileSystemAccessor fileSystemAccessor, ColumnValueReader reader, BooleanSupplier cancelled,
+            ReadDrain readDrain, ScalarBuildPublication.Attempt owner) throws IOException {
         requireActive(cancelled);
         IndexStrategyProvider provider = context.engineRegistry().getProvider(descriptor.indexType());
         CountingRows rows = null;
@@ -47,6 +53,7 @@ final class IndexFileBuilder {
         IndexData data;
         Throwable failure = null;
         boolean drained = false;
+        if (owner != null) owner.heartbeat();
         readDrain.begin();
         try {
             acquired = Objects.requireNonNull(
@@ -56,7 +63,7 @@ final class IndexFileBuilder {
                 try {
                     requireActive(cancelled);
                     data = provider.build(rows, descriptor.properties());
-                    if (context.snapshotPinProvider() instanceof ScalarSnapshotPinLifecycle) {
+                    if (owner != null || context.snapshotPinProvider() instanceof ScalarSnapshotPinLifecycle) {
                         rows.requireExhausted();
                         if (rows.count() != file.rowCount()) {
                             throw new IllegalStateException("Scalar source row count differs from its manifest: "
@@ -87,15 +94,14 @@ final class IndexFileBuilder {
         String indexFilePath = layout.indexFilePath(descriptor, attemptId, file.filePath());
         var artifact = new ScalarArtifactIntent(descriptor.indexId(), descriptor.generation(),
                 attemptId.toString(), file.filePath(), indexFilePath);
-        if (artifactIntents != null) {
+        if (owner != null) {
+            owner.reserve(file.filePath(), indexFilePath, sequenceNum);
+        } else if (artifactIntents != null) {
             artifactIntents.beginScalarArtifactWrite(artifact);
         }
         // A failed or uncertain storage close deliberately leaves WRITING evidence.
         var written = context.storageManager().writeIndex(fileSystemAccessor, indexFilePath, prepared);
-        if (artifactIntents != null) {
-            artifactIntents.markScalarArtifactDrained(artifact);
-        }
-        return new BuildFileMapping(
+        var mapping = new BuildFileMapping(
                 attemptId,
                 sequenceNum,
                 descriptor.indexId(),
@@ -104,6 +110,12 @@ final class IndexFileBuilder {
                 rows.count(),
                 written.sizeBytes(),
                 written.checksum());
+        if (owner != null) {
+            owner.seal(mapping);
+        } else if (artifactIntents != null) {
+            artifactIntents.markScalarArtifactDrained(artifact);
+        }
+        return mapping;
     }
 
     private static boolean positiveDrain(ColumnValueReader.RowCursor cursor, CountingRows rows, Throwable primary) {

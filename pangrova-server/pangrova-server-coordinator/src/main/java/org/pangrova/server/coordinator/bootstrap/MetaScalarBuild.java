@@ -23,29 +23,70 @@ import java.util.Optional;
 import java.util.UUID;
 
 /** Build against the statement's exact input and publish before releasing the same physical writer's claim. */
-record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator builder) {
+record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator builder, String outputRoot) {
     private static final Logger LOG = LoggerFactory.getLogger(MetaScalarBuild.class);
     private static final Duration CLEANUP_BUDGET = Duration.ofSeconds(5);
 
     void submit(IndexDescriptor index, IndexAuthorityClient.Directory directory, ConnectorReadSelection selected,
             ConnectorAccessorResolver accessors, Instant deadline, MetaCallDeadline budget) {
-        var source = ScalarSelectedSource.capture(index, accessors, selected);
-        var files = accessors.selectedScalarFiles(index.catalogName(), selected);
-        // A local artifact must not become READY if an unrelated orphan collector can still delete it.
-        // The current Meta publication command fences source and claim, not pre-write artifact custody.
-        if (!files.isEmpty()) {
-            LOG.info("event=meta_scalar_build_requires_artifact_custody index={} generation={}",
+        // A declaration handle by itself is not permission to open a connector's live table.
+        // Never turn a successfully committed CREATE into a retry because a physical role is absent.
+        if (accessors.validateSelectedSourceOwner(index.catalogName(), selected).isEmpty()) {
+            LOG.info("event=meta_scalar_original_source_unavailable index={} generation={}",
                     index.indexId(), index.generation());
             return;
         }
+        var source = ScalarSelectedSource.capture(index, accessors, selected);
+        var inventory = accessors.selectedScalarFiles(index.catalogName(), selected);
+        if (inventory.size() > 2048) throw new IllegalArgumentException("Too many original scalar inputs");
+        var ordered = new java.util.TreeMap<String, org.pangrova.indexing.build.DataFileInfo>();
+        for (var file : inventory) {
+            String name = org.pangrova.indexing.storage.IndexStorageLayout.sha256Prefix(file.filePath());
+            if (ordered.putIfAbsent(name, file) != null) {
+                throw new IllegalStateException("Selected scalar source files map to the same output");
+            }
+        }
+        var files = List.copyOf(ordered.values());
+        // A local receipt does not identify a provider generation/version, and cannot protect remote objects.
+        var storage = files.isEmpty() ? null : accessors.resolve(index.catalogName()) instanceof
+                org.pangrova.connector.api.index.LocalScalarOutput original ? original.createOnlyLocal(outputRoot).orElse(null) : null;
+        if (!files.isEmpty() && storage == null) {
+            LOG.info("event=meta_scalar_build_requires_provider_custody index={} generation={}",
+                    index.indexId(), index.generation());
+            return;
+        }
+        var reader = files.isEmpty() ? null : accessors.resolveColumnValueReader(index.catalogName(), selected, files);
         var claims = new MetaIndexBuildClaims(runtime);
-        var result = builder.submitPublication(index, files, null, null, source.physicalOwner(), attempt -> {
+        var result = builder.submitPublication(index, files, storage, reader, source.physicalOwner(), attempt -> {
             var session = claims.select(deadline, budget);
             var receipt = session.apply(index.indexId(), index.generation(), attempt.toString(),
                     IndexBuildClient.Action.ACQUIRE, deadline, budget);
             if (!receipt.accepted()) return Optional.empty();
             return Optional.of(new ScalarBuildPublication.Attempt() {
                 private IndexBuildClient.Result owned = receipt;
+
+                @Override
+                public void pin(org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+                    if (!owner.indexId().equals(index.indexId()) || owner.generation() != index.generation()
+                            || !owner.attemptId().equals(attempt.toString())) {
+                        throw new IllegalStateException("Wrong physical source hold owner");
+                    }
+                    var provider = Optional.ofNullable(accessors.resolveSnapshotPinProvider()).orElseThrow(() ->
+                            new IllegalStateException("No selected incarnation-fenced scalar snapshot provider"));
+                    var id = UUID.fromString(index.indexId());
+                    acceptOutput(session.client().reservePin(session.enrollment(), id, index.generation(), attempt,
+                            selected.sourceIdentity(), source.physicalOwner().identity(), directory, deadline, budget));
+                    provider.pinScalarSnapshot(index.catalogName(), index.schemaName(), index.tableName(),
+                            index.buildSnapshotId(), owner, source.physicalOwner());
+                    acceptOutput(session.client().confirmPin(session.enrollment(), id, index.generation(), attempt,
+                            deadline, budget));
+                }
+
+                @Override
+                public void drain() {
+                    acceptOutput(session.client().drainPin(session.enrollment(), UUID.fromString(index.indexId()),
+                            index.generation(), attempt, deadline, budget));
+                }
 
                 @Override
                 public void heartbeat() {
@@ -55,6 +96,31 @@ record MetaScalarBuild(CoordinatorMetaRuntime runtime, IndexBuildCoordinator bui
                         throw new IllegalStateException("Index build lost its original ownership");
                     }
                     owned = renewed;
+                }
+
+                private void acceptOutput(IndexBuildClient.Result receipt) {
+                    if (!receipt.accepted() || receipt.heartbeat().isEmpty() || receipt.revision() <= owned.revision()) {
+                        throw new IllegalStateException("Original scalar output custody unconfirmed");
+                    }
+                    owned = receipt;
+                }
+
+                @Override
+                public void reserve(String data, String path, long sequence) {
+                    acceptOutput(session.client().reserve(session.enrollment(), UUID.fromString(index.indexId()),
+                            index.generation(), attempt, sequence, data, path, deadline, budget));
+                }
+
+                @Override
+                public void seal(BuildFileMapping value) {
+                    if (!value.attemptId().equals(attempt) || !value.indexId().equals(index.indexId())) {
+                        throw new IllegalStateException("Wrong original scalar writer");
+                    }
+                    var mapping = new org.pangrova.metastore.client.IndexPublication.Mapping(value.dataFilePath(),
+                            value.indexFilePath(), value.rowCount(), value.indexSizeBytes(), value.checksum(),
+                            index.buildSnapshotId(), value.sequenceNum());
+                    acceptOutput(session.client().seal(session.enrollment(), UUID.fromString(index.indexId()),
+                            index.generation(), attempt, mapping, deadline, budget));
                 }
 
                 @Override

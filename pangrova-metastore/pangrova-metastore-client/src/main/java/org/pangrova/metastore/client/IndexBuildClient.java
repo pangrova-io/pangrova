@@ -51,6 +51,52 @@ public final class IndexBuildClient {
 
     public Result apply(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, String owner,
             Action action, Instant deadline, MetaCallDeadline budget) {
+        return mutate(enrollment, index, generation, owner, action.code, new byte[0], deadline, budget);
+    }
+
+    /** Reserve the original destination, never a retry or a replacement writer's output. */
+    public Result reserve(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, UUID attempt,
+            long sequence, String data, String path, Instant deadline, MetaCallDeadline budget) {
+        if (sequence < 0 || sequence >= 2048) throw invalid("Invalid scalar artifact sequence");
+        var payload = encode(out -> {
+            text(out, data, 8192);
+            text(out, path, 8192);
+            out.writeLong(sequence);
+        });
+        return mutate(enrollment, index, generation, attempt.toString(), 5, payload, deadline, budget);
+    }
+
+    /** Seal only the same reserved write after its actual output stream closed successfully. */
+    public Result seal(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, UUID attempt,
+            IndexPublication.Mapping mapping, Instant deadline, MetaCallDeadline budget) {
+        return mutate(enrollment, index, generation, attempt.toString(), 6, encode(mapping::append), deadline, budget);
+    }
+
+    public Result reservePin(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, UUID attempt,
+            String logical, String physical, IndexAuthorityClient.Directory directory, Instant deadline,
+            MetaCallDeadline budget) {
+        var bytes = encode(out -> {
+            out.write(SourceCatalogIntentCodec.digestBytes(logical));
+            out.write(SourceCatalogIntentCodec.digestBytes(physical));
+            out.writeLong(directory.scope().authorizationRevision());
+            out.writeLong(directory.scope().catalogRevision());
+            out.writeLong(directory.revision());
+        });
+        return mutate(enrollment, index, generation, attempt.toString(), 7, bytes, deadline, budget);
+    }
+
+    public Result confirmPin(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, UUID attempt,
+            Instant deadline, MetaCallDeadline budget) {
+        return mutate(enrollment, index, generation, attempt.toString(), 8, new byte[0], deadline, budget);
+    }
+
+    public Result drainPin(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, UUID attempt,
+            Instant deadline, MetaCallDeadline budget) {
+        return mutate(enrollment, index, generation, attempt.toString(), 9, new byte[0], deadline, budget);
+    }
+
+    private Result mutate(CurrentCoordinatorEnrollment enrollment, UUID index, int generation, String owner,
+            int action, byte[] payload, Instant deadline, MetaCallDeadline budget) {
         if (!enrollment.hasIdentity() || !enrollment.getCertificateSha256().equals(certificate)
                 || enrollment.getEnrollmentRevision() <= 0 || generation < 0 || index.equals(new UUID(0, 0))) {
             throw invalid("Invalid index build authority");
@@ -65,9 +111,10 @@ public final class IndexBuildClient {
             out.write(certificate.toByteArray());
             out.writeLong(enrollment.getEnrollmentRevision());
             text(out, owner, 512);
-            out.writeByte(action.code);
+            out.writeByte(action);
             out.writeLong(nonce.getMostSignificantBits());
             out.writeLong(nonce.getLeastSignificantBits());
+            out.write(payload);
         });
         var operation = ByteString.copyFrom(hash(ascii("PANGROVA-INDEX-BUILD-V1\0"), body));
         var command = SourcePublicationIntentCodec.command(
@@ -78,7 +125,7 @@ public final class IndexBuildClient {
         SourceAuthorityChecks.requireReceipt(request, receipt);
         var result = receipt.getIndexBuild();
         if (!operation.equals(result.getOperationSha256())
-                || result.hasHeartbeat() != (result.getAccepted() && action != Action.RELEASE)) {
+                || result.hasHeartbeat() != (result.getAccepted() && action != Action.RELEASE.code)) {
             throw invalid("Index build receipt differs from the original operation");
         }
         return new Result(result.getAccepted(), result.hasHeartbeat()

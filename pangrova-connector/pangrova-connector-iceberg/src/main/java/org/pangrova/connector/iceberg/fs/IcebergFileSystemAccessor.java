@@ -20,11 +20,17 @@ import java.util.ArrayList;
  * <p>Provides byte-level I/O for index file storage using the same
  * file system backend as the Iceberg catalog (HDFS, S3, local FS).</p>
  */
-public final class IcebergFileSystemAccessor implements FileSystemAccessor {
+public final class IcebergFileSystemAccessor implements FileSystemAccessor, org.pangrova.connector.api.index.LocalScalarOutput {
 
     private final FileIO fileIO;
+    private final java.nio.file.Path createOnlyRoot;
 
     public IcebergFileSystemAccessor(FileIO fileIO) {
+        this(fileIO, null);
+    }
+
+    private IcebergFileSystemAccessor(FileIO fileIO, java.nio.file.Path createOnlyRoot) {
+        this.createOnlyRoot = createOnlyRoot;
         if (fileIO == null) {
             throw new IllegalArgumentException("fileIO must not be null");
         }
@@ -32,36 +38,76 @@ public final class IcebergFileSystemAccessor implements FileSystemAccessor {
     }
 
     @Override
+    public java.util.Optional<FileSystemAccessor> createOnlyLocal(String originalRoot) {
+        if (!(fileIO instanceof HadoopFileIO hadoop) || originalRoot == null || !originalRoot.startsWith("/")
+                || originalRoot.contains("//") || originalRoot.contains("\\")) return java.util.Optional.empty();
+        var root = java.nio.file.Path.of(originalRoot);
+        if (!root.isAbsolute() || !root.equals(root.normalize()) || root.getNameCount() == 0) {
+            return java.util.Optional.empty();
+        }
+        try {
+            // An absolute scheme-less Hadoop path may otherwise resolve to HDFS.
+            if (!"file".equals(org.apache.hadoop.fs.FileSystem.getDefaultUri(hadoop.getConf()).getScheme())) {
+                return java.util.Optional.empty();
+            }
+            var original = new Path(originalRoot).getFileSystem(hadoop.getConf());
+            if (!(original instanceof org.apache.hadoop.fs.LocalFileSystem)
+                    || !"file".equals(original.getUri().getScheme())) return java.util.Optional.empty();
+            requireNoLinks(root);
+            return java.util.Optional.of(new IcebergFileSystemAccessor(fileIO, root));
+        } catch (IOException unavailable) {
+            return java.util.Optional.empty();
+        }
+    }
+
+    private static void requireNoLinks(java.nio.file.Path file) throws IOException {
+        for (var node = file; node != null; node = node.getParent()) {
+            if (java.nio.file.Files.isSymbolicLink(node)) throw new IOException("Scalar output contains a symbolic link");
+        }
+    }
+
+    private String checked(String path) throws IOException {
+        if (createOnlyRoot == null) return path;
+        var file = java.nio.file.Path.of(path);
+        if (!file.isAbsolute() || !file.equals(file.normalize()) || file.equals(createOnlyRoot)
+                || !file.startsWith(createOnlyRoot)) throw new IOException("Output outside the admitted scalar root");
+        requireNoLinks(file);
+        return file.toUri().toASCIIString();
+    }
+
+    @Override
     public InputStream openInputStream(String path) throws IOException {
-        InputFile inputFile = fileIO.newInputFile(path);
+        InputFile inputFile = fileIO.newInputFile(checked(path));
         return inputFile.newStream();
     }
 
     @Override
     public OutputStream openOutputStream(String path) throws IOException {
-        OutputFile outputFile = fileIO.newOutputFile(path);
-        return outputFile.createOrOverwrite();
+        OutputFile outputFile = fileIO.newOutputFile(checked(path));
+        return createOnlyRoot == null ? outputFile.createOrOverwrite() : outputFile.create();
     }
 
     @Override
     public void deleteFile(String path) throws IOException {
+        if (createOnlyRoot != null) throw new IOException("Scalar writer cannot reclaim artifacts");
         fileIO.deleteFile(path);
     }
 
     @Override
     public boolean exists(String path) throws IOException {
-        InputFile inputFile = fileIO.newInputFile(path);
+        InputFile inputFile = fileIO.newInputFile(checked(path));
         return inputFile.exists();
     }
 
     @Override
     public long fileSize(String path) throws IOException {
-        InputFile inputFile = fileIO.newInputFile(path);
+        InputFile inputFile = fileIO.newInputFile(checked(path));
         return inputFile.getLength();
     }
 
     @Override
     public List<String> listFiles(String directoryPath) throws IOException {
+        if (createOnlyRoot != null) throw new IOException("Scalar writer cannot inventory other artifacts");
         Path directory = new Path(directoryPath);
         List<String> files = new ArrayList<>();
         if (fileIO instanceof HadoopFileIO hadoop) {

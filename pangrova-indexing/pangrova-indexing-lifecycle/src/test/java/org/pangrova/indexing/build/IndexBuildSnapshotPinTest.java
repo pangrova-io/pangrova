@@ -161,6 +161,11 @@ class IndexBuildSnapshotPinTest {
                     new PhysicalSourceOwner("a".repeat(64)), id -> {
                         events.add("acquire");
                         return java.util.Optional.of(new ScalarBuildPublication.Attempt() {
+                            public void pin(SnapshotPinOwner owner) {
+                                provider.pinScalarSnapshot("cat","sch","tbl","42",owner,TEST_PHYSICAL_OWNER);
+                                events.add("pin");
+                            }
+                            public void drain() { events.add("drain"); }
                             public void heartbeat() { throw new AssertionError("No data files"); }
                             public void publish(List<BuildFileMapping> files) {
                                 assertThat(files).isEmpty();
@@ -174,7 +179,55 @@ class IndexBuildSnapshotPinTest {
             if (rejectPublication) assertThatThrownBy(result::join).hasRootCauseMessage("stale claim");
             else assertThat(result.join().isFullySuccessful()).isTrue();
         }
-        assertThat(events).containsExactly("acquire", "publish", "release");
+        assertThat(events).containsExactly("acquire", "pin", "drain", "publish", "release");
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void originalReservationPrecedesPhysicalOutputAndSealPrecedesPublication(boolean loseSeal) {
+        var events = new java.util.ArrayList<String>();
+        var closed = new AtomicInteger();
+        var engine = new BloomFilterStrategyProvider();
+        var resources = new IndexBuildContext(new IndexingConfig(storage.toString(), true, null, null),
+                new IndexEngineRegistry(List.of(engine)), new IndexStorageManager(),
+                new IndexSerializer(TypeSerializerRegistry.builder()
+                        .register(IndexType.BLOOM_FILTER, new BloomFilterSerializer()).build(), true));
+        try (var builder = new IndexBuildCoordinator(resources, null)) {
+            var result = builder.submitPublication(descriptor("42"), List.of(new DataFileInfo("first", 2, 10, "test")),
+                    new LocalFileSystemAccessor(), scenarioReader(DrainScenario.COMPLETE,
+                            new AtomicReference<>(builder), closed), TEST_PHYSICAL_OWNER, attempt ->
+                            java.util.Optional.of(new ScalarBuildPublication.Attempt() {
+                                public void pin(SnapshotPinOwner owner) { events.add("pin"); }
+                                public void heartbeat() {}
+                                public void drain() { events.add("drain"); }
+                                public void reserve(String data, String artifact, long sequence) {
+                                    assertThat(data).isEqualTo("first");
+                                    assertThat(sequence).isZero();
+                                    assertThat(Path.of(artifact)).doesNotExist();
+                                    events.add("reserved");
+                                }
+                                public void seal(BuildFileMapping mapping) {
+                                    assertThat(mapping.attemptId()).isEqualTo(attempt);
+                                    assertThat(closed.get()).isOne();
+                                    try {
+                                        byte[] bytes = java.nio.file.Files.readAllBytes(Path.of(mapping.indexFilePath()));
+                                        assertThat(mapping.checksum()).isEqualTo(org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes));
+                                        assertThat(mapping.indexSizeBytes()).isEqualTo(bytes.length);
+                                    } catch (IOException failure) { throw new AssertionError(failure); }
+                                    events.add("seal");
+                                    if (loseSeal) throw new IllegalStateException("uncertain seal");
+                                }
+                                public void publish(List<BuildFileMapping> files) {
+                                    assertThat(files).hasSize(1);
+                                    events.add("publish");
+                                }
+                                public void release() { events.add("release"); }
+                            }));
+            if (loseSeal) assertThatThrownBy(result::join).hasRootCauseMessage("uncertain seal");
+            else assertThat(result.join().isFullySuccessful()).isTrue();
+        }
+        if (loseSeal) assertThat(events).containsExactly("pin", "reserved", "seal", "drain", "release");
+        else assertThat(events).containsExactly("pin", "reserved", "seal", "drain", "publish", "release");
     }
 
     enum DrainScenario {

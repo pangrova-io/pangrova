@@ -89,7 +89,8 @@ public final class IndexStorageLayout {
         return component;
     }
 
-    static String sha256Prefix(String input) {
+    /** Stable physical object order. Distinct inputs with the same ID cannot be written in one attempt. */
+    public static String sha256Prefix(String input) {
         return Sha256Digests.sha256Hex(input)
                 .substring(0, HASH_PREFIX_LENGTH);
     }

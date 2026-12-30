@@ -17,7 +17,8 @@ pub(in crate::source) fn authorize(
     now: InstantValue,
 ) -> io::Result<Option<(SourceAuthorization, Box<Build>)>> {
     let owner = &i.owner;
-    let purpose = if i.action == Action::Release {
+    let closing = matches!(&i.action, Action::Release | Action::DrainPin);
+    let purpose = if closing {
         CoordinatorPurpose::ExistingExecutionRead
     } else {
         CoordinatorPurpose::NewQuery
@@ -42,7 +43,8 @@ pub(in crate::source) fn authorize(
     if build.id != i.id {
         return Err(err("wrong scalar index build"));
     }
-    if i.action != Action::Release {
+    let mut valid_through = until;
+    if !closing {
         let key = indexing::key(selected.generation, &build.target).map_err(err)?;
         let Some(SourceCell::Index(directory)) = selected.source(key)? else {
             return Ok(None);
@@ -67,21 +69,71 @@ pub(in crate::source) fn authorize(
         if current.root_sha256 != build.root {
             return Ok(None);
         }
+        let pin = match &i.action {
+            Action::ReservePin(source) => Some(source.clone()),
+            Action::HoldPin | Action::Reserve(_) | Action::Seal(_) | Action::Heartbeat => {
+                let key = indexing::pin::key(selected.generation, &i.id, &i.owner).map_err(err)?;
+                match selected.source(key)? {
+                    Some(SourceCell::IndexPin(pin)) if pin.id == i.id && pin.owner == i.owner => {
+                        let phase = if i.action == Action::HoldPin {
+                            indexing::pin::Phase::Reserved
+                        } else {
+                            indexing::pin::Phase::Held
+                        };
+                        if pin.phase != phase {
+                            return Ok(None);
+                        }
+                        Some(pin.source)
+                    }
+                    None if i.action == Action::Heartbeat => None,
+                    _ => return Ok(None),
+                }
+            }
+            _ => None,
+        };
+        if let Some(source) = pin {
+            if directory.revision != source.directory_revision
+                || current.catalog_revision != source.catalog_revision
+                || !directory.rows.iter().any(|r| {
+                    !r.identity.dropped
+                        && r.identity.index_id == i.id.index
+                        && r.identity.generation == i.id.generation
+                })
+            {
+                return Ok(None);
+            }
+            let Some(expires) = super::index_publication::authorized_source(
+                selected,
+                &build,
+                source.authorization_revision,
+                source.catalog_revision,
+                &source.physical,
+                until,
+                now,
+            )?
+            else {
+                return Ok(None);
+            };
+            valid_through = expires;
+        }
     }
     Ok((!selected.exhausted).then_some((
         SourceAuthorization {
-            expires_at: Some(until),
+            expires_at: Some(valid_through),
         },
         build,
     )))
 }
 
 fn change(build: &mut Build, i: &Intent, now: InstantValue) -> bool {
-    match (&mut build.claim, i.action) {
+    match (&mut build.claim, &i.action) {
         (None, Action::Acquire) => {
             build.claim = Some(Claim {
                 owner: i.owner.clone(),
                 heartbeat: now,
+                reserved: 0,
+                sealed: 0,
+                last_object: None,
             })
         }
         (Some(claim), Action::Heartbeat) if claim.owner == i.owner => {
@@ -92,6 +144,123 @@ fn change(build: &mut Build, i: &Intent, now: InstantValue) -> bool {
         _ => return false,
     }
     true
+}
+
+// The per-file reservation and the counters on the original claim advance in one Raft command.
+fn artifact(
+    selected: &mut Selected<'_, '_>,
+    build: &mut Build,
+    i: &Intent,
+    revision: u64,
+    now: InstantValue,
+) -> Result<Option<Change>, PlanError> {
+    use meta_protocol::source::indexing::custody::{self, Artifact, Slot};
+    let slot = match &i.action {
+        Action::Reserve(slot) => slot.clone(),
+        Action::Seal(mapping) => Slot::of(mapping),
+        _ => return Ok(None),
+    };
+    if !slot.in_attempt(build, &i.owner) {
+        return Ok(None);
+    }
+    let Some(claim) = &mut build.claim else {
+        return Ok(None);
+    };
+    if claim.owner != i.owner {
+        return Ok(None);
+    }
+    let key = custody::key(selected.generation, &i.id, &i.owner, slot.sequence).map_err(err)?;
+    let existing = selected.source(key.clone())?;
+    if selected.exhausted {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+    }
+    let row = match (&i.action, existing) {
+        (Action::Reserve(_), None)
+            if u64::from(claim.reserved) == slot.sequence
+                && claim
+                    .last_object
+                    .is_none_or(|prior| slot.object_id() > prior) =>
+        {
+            claim.reserved += 1;
+            claim.last_object = Some(slot.object_id());
+            Artifact {
+                id: i.id.clone(),
+                owner: i.owner.clone(),
+                slot,
+                sealed: None,
+            }
+        }
+        (Action::Seal(mapping), Some(SourceCell::IndexArtifact(mut a)))
+            if u64::from(claim.sealed) == slot.sequence
+                && claim.sealed < claim.reserved
+                && a.id == i.id
+                && a.owner == i.owner
+                && a.slot == slot
+                && a.sealed.is_none()
+                && mapping.snapshot == build.definition.snapshot.snapshot_id.to_string() =>
+        {
+            claim.sealed += 1;
+            a.sealed = Some(mapping.clone());
+            *a
+        }
+        _ => return Ok(None),
+    };
+    claim.heartbeat = claim.heartbeat.max(now);
+    Ok(Some(Change::Put(
+        key,
+        SourceCell::IndexArtifact(Box::new(row))
+            .encode(revision)
+            .map_err(err)?,
+    )))
+}
+
+fn pin(
+    selected: &mut Selected<'_, '_>,
+    build: &mut Build,
+    i: &Intent,
+    revision: u64,
+    now: InstantValue,
+) -> Result<Option<Change>, PlanError> {
+    use indexing::pin::{Phase, Pin};
+    let Some(claim) = &mut build.claim else {
+        return Ok(None);
+    };
+    if claim.owner != i.owner {
+        return Ok(None);
+    }
+    let key = indexing::pin::key(selected.generation, &i.id, &i.owner).map_err(err)?;
+    let existing = selected.source(key.clone())?;
+    if selected.exhausted {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+    }
+    let row = match (&i.action, existing) {
+        (Action::ReservePin(source), None) if claim.reserved == 0 => Pin {
+            id: i.id.clone(),
+            owner: i.owner.clone(),
+            source: source.clone(),
+            phase: Phase::Reserved,
+        },
+        (Action::HoldPin, Some(SourceCell::IndexPin(mut row)))
+            if row.id == i.id && row.owner == i.owner && row.phase == Phase::Reserved =>
+        {
+            row.phase = Phase::Held;
+            *row
+        }
+        (Action::DrainPin, Some(SourceCell::IndexPin(mut row)))
+            if row.id == i.id && row.owner == i.owner && row.phase == Phase::Held =>
+        {
+            row.phase = Phase::Drained;
+            *row
+        }
+        _ => return Ok(None),
+    };
+    claim.heartbeat = claim.heartbeat.max(now);
+    Ok(Some(Change::Put(
+        key,
+        SourceCell::IndexPin(Box::new(row))
+            .encode(revision)
+            .map_err(err)?,
+    )))
 }
 
 impl Transition<'_> {
@@ -108,8 +277,27 @@ impl Transition<'_> {
             return Ok(replay);
         }
         let revision = self.applied.index;
-        let accepted = change(&mut build, i, cmd.observed_at);
         let mut changes = Vec::new();
+        let accepted = match &i.action {
+            Action::Reserve(_)
+            | Action::Seal(_)
+            | Action::ReservePin(_)
+            | Action::HoldPin
+            | Action::DrainPin => {
+                let write = if matches!(&i.action, Action::Reserve(_) | Action::Seal(_)) {
+                    artifact(selected, &mut build, i, revision, cmd.observed_at)?
+                } else {
+                    pin(selected, &mut build, i, revision, cmd.observed_at)?
+                };
+                if let Some(output) = write {
+                    changes.push(output);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => change(&mut build, i, cmd.observed_at),
+        };
         let mut heartbeat = None;
         if accepted {
             heartbeat = build.claim.as_ref().map(|c| c.heartbeat);
