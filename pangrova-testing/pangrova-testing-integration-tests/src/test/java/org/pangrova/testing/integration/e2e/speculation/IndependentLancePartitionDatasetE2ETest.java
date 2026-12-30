@@ -86,7 +86,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 createLanceTable(processes, endpoint);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)", FLIGHT);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (4, 40, 400), (5, 50, 500), (6, -1, 600)", FLIGHT);
-                long snapshot = acceptedVersion(processes.metadataDataSource());
+                long snapshot = acceptedVersion(processes);
                 assertThat(snapshot).isPositive();
                 processes.command("INSERT INTO " + SOURCE + " VALUES (99, 990, 9900)", FLIGHT);
                 observeReads.set(true);
@@ -195,7 +195,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.command("INSERT INTO " + SOURCE + " VALUES (3, 30, 100), (9, 90, 100)", FLIGHT);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (5, 50, 100), (10, 100, 100)", FLIGHT);
                 var db = processes.metadataDataSource();
-                long source = acceptedVersion(db);
+                long source = acceptedVersion(processes);
                 var scores = Map.of(1L, 10L, 8L, 80L, 3L, 30L, 9L, 90L, 5L, 50L, 10L, 100L);
                 var original = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, source, s3, oracle, false, scores, 5);
                 assertThat(btreeFragmentCount(oracle, source)).isEqualTo(3);
@@ -204,7 +204,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                         + " (id) USING BTREE WITH ('storage'='format','snapshot'='" + source + "')";
                 assertThat(processes.query(ddl, FLIGHT).output()).contains("by_id", "PUBLISHED");
                 long selected = source + 1;
-                assertThat(acceptedVersion(db)).isEqualTo(selected);
+                assertThat(acceptedVersion(processes)).isEqualTo(selected);
                 var indexed = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, selected, s3, oracle, 3, scores, 5);
                 assertThat(indexed.contents()).isEqualTo(original.contents());
                 var report = oracle.resolve("btree-" + selected + ".log");
@@ -213,7 +213,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     var successor = compactIndexedBtree(processes, indexed.manifest(), selected, oracle);
                     assertThat(segments).doesNotContain(successor.segment());
                     long rewritten = selected + 1;
-                    assertThat(acceptedVersion(db)).isEqualTo(rewritten);
+                    assertThat(acceptedVersion(processes)).isEqualTo(rewritten);
                     var current = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, rewritten, s3, oracle,
                             1, scores, 5);
                     assertThat(current.rows()).isEqualTo(indexed.rows());
@@ -229,7 +229,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     processes.restartWithScalarReader(oracle.resolve("btree-" + rewritten + ".log"));
                     verifyBtreeQueries(processes, reader, peer, db, rewritten, Optional.of(successor), 5, scores);
                     assertThat(processes.reports().forwardingFailures()).isEmpty();
-                    assertThat(acceptedVersion(db)).isEqualTo(rewritten);
+                    assertThat(acceptedVersion(processes)).isEqualTo(rewritten);
                     return;
                 }
                 observe.set(true);
@@ -251,7 +251,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 }
                 requireThreeSegmentQueries(reader, peer, db, selected, clients, owner, segments, ordinary);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
-                assertThat(acceptedVersion(db)).isEqualTo(selected);
+                assertThat(acceptedVersion(processes)).isEqualTo(selected);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Three-segment B-tree diagnostics retained at "
                         + processes.retainDiagnostics()));
@@ -292,7 +292,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.command("INSERT INTO " + SOURCE + " VALUES (5, 50, 100), (10, 100, 100)", FLIGHT);
                 var db = processes.metadataDataSource();
                 var scores = Map.of(1L, 10L, 8L, 80L, 3L, 30L, 9L, 90L, 5L, 50L, 10L, 100L);
-                long source = acceptedVersion(db);
+                long source = acceptedVersion(processes);
                 var original = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, source, s3, oracle, false, scores, 5);
                 processes.restartWithThreeSegmentScalarIndexPair(original.manifest());
                 publishBtree(processes, source);
@@ -330,7 +330,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     }
                 }
                 long changed = indexed + 1;
-                assertThat(acceptedVersion(db)).isEqualTo(changed);
+                assertThat(acceptedVersion(processes)).isEqualTo(changed);
                 verifyBtreeInvalidation(db, indexed, physical);
                 var moved = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, changed, s3, oracle, false, expected, 5);
                 for (long id : scores.keySet()) {
@@ -347,7 +347,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 assertThat(processes.query("ALTER INDEX by_id ON " + SOURCE + " REBUILD "
                         + "WITH ('storage'='format','snapshot'='" + changed + "')", FLIGHT).output())
                         .contains("by_id", "PUBLISHED");
-                verifyBtreePublication(db, changed);
+                verifyBtreePublication(processes, db, changed);
                 var rebuilt = PublishedLanceSchemaOracle.observeBtree(db, CATALOG, changed + 1, s3, oracle, true,
                         expected, 5);
                 assertThat(rebuilt.contents()).isEqualTo(moved.contents());
@@ -374,7 +374,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
             AcceptedBtreeRemap successor) throws Exception {
         processes.command("COMPACT " + SOURCE, FLIGHT);
         var database = processes.metadataDataSource();
-        assertThat(acceptedVersion(database)).isEqualTo(indexed);
+        assertThat(acceptedVersion(processes)).isEqualTo(indexed);
         try (var connection = database.getConnection(); var statement = connection.prepareStatement("""
                 SELECT r.details->>'lance_no_rewrite_plan', r.version_before, r.version_after,
                        ordinary_remapped_btree_parent(p),
@@ -549,7 +549,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 createLanceTable(processes, endpoint);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 100), (2, 22, 100)", FLIGHT);
                 var db = processes.metadataDataSource();
-                long first = acceptedVersion(db);
+                long first = acceptedVersion(processes);
                 var origin = Map.of(1L, 10L, 2L, 22L);
                 var updated = Map.of(11L, 110L, 12L, 122L);
                 var merged = Map.of(11L, 211L, 12L, 212L, 13L, 213L);
@@ -558,7 +558,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 publishBtree(processes, first);
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                     sql.execute("UPDATE " + SOURCE + " SET id = id + 10, score = score + 100");
-                    assertThat(acceptedVersion(db)).isEqualTo(first + 2);
+                    assertThat(acceptedVersion(processes)).isEqualTo(first + 2);
                     try (var rows = sql.executeQuery("SELECT score FROM " + SOURCE + " WHERE id = 2")) {
                         assertThat(rows.next()).isFalse();
                     }
@@ -573,7 +573,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     for (var invalid : List.of(rebuild, rebuild.replace("by_id", "other") + options,
                             rebuild + " WITH ('storage'='format','snapshot'='" + (first + 1) + "')")) {
                         assertThatThrownBy(() -> sql.execute(invalid)).isInstanceOf(java.sql.SQLException.class);
-                        assertThat(acceptedVersion(db)).isEqualTo(invalidated);
+                        assertThat(acceptedVersion(processes)).isEqualTo(invalidated);
                     }
                     try (var result = sql.executeQuery(rebuild + options)) {
                         assertThat(result.next()).isTrue();
@@ -583,11 +583,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                         assertThat(result.getLong("published_snapshot")).isEqualTo(first + 3);
                         assertThat(result.next()).isFalse();
                     }
-                    verifyBtreePublication(db, invalidated);
+                    verifyBtreePublication(processes, db, invalidated);
                     assertThatThrownBy(() -> sql.execute(rebuild
                             + " WITH ('storage'='format','snapshot'='" + (first + 3) + "')"))
                             .isInstanceOf(java.sql.SQLException.class);
-                    assertThat(acceptedVersion(db)).isEqualTo(first + 3);
+                    assertThat(acceptedVersion(processes)).isEqualTo(first + 3);
                     String changes = CATALOG + ".default.changes";
                     processes.command("CREATE TABLE " + changes + " (id BIGINT, score BIGINT, payload BIGINT)", FLIGHT);
                     processes.command("INSERT INTO " + changes
@@ -595,7 +595,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     sql.execute("MERGE INTO " + SOURCE + " t USING " + changes + " s ON t.id = s.id "
                             + "WHEN MATCHED THEN UPDATE SET score = s.score "
                             + "WHEN NOT MATCHED THEN INSERT (id, score, payload) VALUES (s.id, s.score, s.payload)");
-                    assertThat(acceptedVersion(db)).isEqualTo(first + 4);
+                    assertThat(acceptedVersion(processes)).isEqualTo(first + 4);
                     verifyBtreeInvalidation(db, first + 3);
                     var upsert = PublishedLanceSchemaOracle.observeBtree(
                             db, CATALOG, first + 4, s3, oracle, false, merged, 13);
@@ -630,11 +630,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         var ddl = "CREATE INDEX by_id ON " + SOURCE
                 + " (id) USING BTREE WITH ('storage'='format','snapshot'='" + source + "')";
         assertThat(processes.query(ddl, FLIGHT).output()).contains("by_id", "PUBLISHED");
-        verifyBtreePublication(processes.metadataDataSource(), source);
+        verifyBtreePublication(processes, processes.metadataDataSource(), source);
     }
 
-    private static void verifyBtreePublication(DataSource db, long source) throws Exception {
-        assertThat(acceptedVersion(db)).isEqualTo(source + 1);
+    private static void verifyBtreePublication(IndependentLocalProcesses processes, DataSource db, long source) throws Exception {
+        assertThat(acceptedVersion(processes)).isEqualTo(source + 1);
         try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
                 SELECT p.published_version, ordinary_direct_btree_parent(p)
                 FROM managed_source_publications p
@@ -743,7 +743,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     processes.command("INSERT INTO " + SOURCE + " VALUES (3, 30, 100), (4, 40, 100)", FLIGHT);
                 }
                 var db = processes.metadataDataSource();
-                long before = acceptedVersion(db);
+                long before = acceptedVersion(processes);
                 var expectedScores = compact ? Map.of(1L, 10L, 2L, 22L, 3L, 30L, 4L, 40L)
                         : Map.of(1L, 10L, 2L, 22L);
                 // The compaction probe is from the original second fragment, not a coincidentally unmoved row.
@@ -756,7 +756,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 var result = processes.query(ddl, FLIGHT);
                 assertThat(result.output()).contains("by_id", "PUBLISHED");
                 long selected = before + 1;
-                assertThat(acceptedVersion(db)).isEqualTo(selected);
+                assertThat(acceptedVersion(processes)).isEqualTo(selected);
                 var indexed = PublishedLanceSchemaOracle.observeBtree(
                         db, CATALOG, selected, s3, oracle, true, expectedScores, probeId);
                 assertThat(indexed.rows()).isEqualTo(original.rows());
@@ -766,7 +766,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     assertThat(originalFragments).isGreaterThan(1);
                     remappedSegment = Optional.of(compactIndexedBtree(processes, indexed.manifest(), selected, oracle));
                     selected++;
-                    assertThat(acceptedVersion(db)).isEqualTo(selected);
+                    assertThat(acceptedVersion(processes)).isEqualTo(selected);
                     var rewritten = PublishedLanceSchemaOracle.observeBtree(
                             db, CATALOG, selected, s3, oracle, true, expectedScores, probeId);
                     assertThat(rewritten.rows()).isEqualTo(indexed.rows());
@@ -783,7 +783,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 }
                 observe.set(true);
                 processes.restartWithScalarReader(oracle.resolve("btree-" + selected + ".log"));
-                assertThat(acceptedVersion(db)).isEqualTo(selected);
+                assertThat(acceptedVersion(processes)).isEqualTo(selected);
                 verifyBtreeQueries(processes, reader, peer, db, selected, remappedSegment, probeId, expectedScores);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
@@ -944,7 +944,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 }
                 processes.command("INSERT INTO " + SOURCE + " VALUES " + values, FLIGHT);
                 var db = processes.metadataDataSource();
-                long before = acceptedVersion(db);
+                long before = acceptedVersion(processes);
                 var original = PublishedLanceSchemaOracle.verifySearch(db, CATALOG, before, s3, oracle,
                         dimensions, false);
                 processes.restartWithSearchIndexPair(original, dimensions);
@@ -952,7 +952,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 String ddl = "CREATE INDEX by_field ON " + SOURCE + " (" + field + ") USING " + type
                         + " WITH ('storage'='format','snapshot'='" + before + "')";
                 assertThat(processes.query(ddl, FLIGHT).output()).contains("by_field", "PUBLISHED");
-                assertThat(acceptedVersion(db)).isEqualTo(before + 1);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 1);
                 PublishedLanceSchemaOracle.verifySearch(db, CATALOG, before + 1, s3, oracle, dimensions, true);
                 var report = oracle.resolve("search-" + (before + 1) + ".log");
                 var scores = java.nio.file.Files.readAllLines(report).stream()
@@ -1021,13 +1021,13 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.command("INSERT INTO " + SOURCE
                         + " VALUES (1, -2147483647), (2, CAST(NULL AS INTEGER)), (3, 2147483647)", FLIGHT);
                 var db = processes.metadataDataSource();
-                long original = acceptedVersion(db);
+                long original = acceptedVersion(processes);
                 assertThat(original).isPositive();
                 processes.command("ALTER TABLE " + SOURCE + " ALTER COLUMN score TYPE BIGINT", FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(original + 1);
+                assertThat(acceptedVersion(processes)).isEqualTo(original + 1);
                 processes.enrollOrdinaryWorkers();
                 processes.command("INSERT INTO " + SOURCE + " VALUES (4, 4294967297)", FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(original + 2);
+                assertThat(acceptedVersion(processes)).isEqualTo(original + 2);
                 try (var s3 = client(endpoint)) {
                     PublishedLanceSchemaOracle.verifyWidening(db, CATALOG, original, s3, oracle);
                 }
@@ -1083,19 +1083,19 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, score BIGINT, payload INTEGER)", FLIGHT);
                 processes.command("ALTER TABLE " + SOURCE + " ALTER COLUMN payload TYPE BIGINT", FLIGHT);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 4294967297)", FLIGHT);
-                long before = acceptedVersion(processes.metadataDataSource());
+                long before = acceptedVersion(processes);
                 assertThat(before).isPositive();
                 processes.command("ALTER TABLE " + SOURCE + " RENAME COLUMN score TO points", FLIGHT);
-                assertThat(acceptedVersion(processes.metadataDataSource())).isEqualTo(before + 1);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 1);
                 processes.command("ALTER TABLE " + SOURCE + " DROP COLUMN payload", FLIGHT);
-                assertThat(acceptedVersion(processes.metadataDataSource())).isEqualTo(before + 2);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 2);
                 processes.command("ALTER TABLE " + SOURCE + " ADD COLUMN quality BIGINT", FLIGHT);
-                assertThat(acceptedVersion(processes.metadataDataSource())).isEqualTo(before + 3);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 3);
                 // Re-enrollment replaces the Coordinator JVM while retaining the same admitted Workers.
                 processes.enrollOrdinaryWorkers();
-                assertThat(acceptedVersion(processes.metadataDataSource())).isEqualTo(before + 3);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 3);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (2, 22, 202)", FLIGHT);
-                assertThat(acceptedVersion(processes.metadataDataSource())).isEqualTo(before + 4);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 4);
                 try (var s3 = client(endpoint)) {
                     PublishedLanceSchemaOracle.verify(processes.metadataDataSource(), CATALOG, before, s3, oracle);
                 }
@@ -1158,7 +1158,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.command(insert + "CAST(101 AS BIGINT), ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))",
                         FLIGHT);
                 var first = extentFixtureSnapshot(db, 1);
-                assertThat(acceptedVersion(db)).isOne();
+                assertThat(acceptedVersion(processes)).isOne();
                 assertThat(org.pangrova.coordinator.metadata.LanceBlobExtentQualification.cohort(first))
                         .isEqualTo(cohort);
                 try (var s3 = client(endpoint)) {
@@ -1171,7 +1171,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     processes.command(insert + "CAST(205 AS BIGINT), ROW(data => X'"
                             + java.util.HexFormat.of().formatHex(media) + "', uri => CAST(NULL AS VARCHAR))", FLIGHT);
                     var next = extentFixtureSnapshot(db, 2);
-                    assertThat(acceptedVersion(db)).isEqualTo(2);
+                    assertThat(acceptedVersion(processes)).isEqualTo(2);
                     assertThat(org.pangrova.coordinator.metadata.LanceBlobExtentQualification.cohort(next))
                             .isEqualTo(cohort);
                     requireExtentFixtureRowCount(db, next.membershipId(), first.membershipId(), 2, true);
@@ -1352,7 +1352,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     requireExtentIndependentObservation(db, first.membershipId());
                     verifyExtentFixtureSuccessors(processes, db, s3, first, insert);
                 }
-                assertThat(acceptedVersion(db)).isEqualTo(4);
+                assertThat(acceptedVersion(processes)).isEqualTo(4);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
@@ -1492,7 +1492,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     var dataset = publishExtentFixtureDataset(processes, evidence, historical);
                     processes.command(insert + "CAST(303 AS BIGINT), ROW(data => X'43fd02', uri => CAST(NULL AS VARCHAR))",
                             FLIGHT);
-                    assertThat(acceptedVersion(db)).isEqualTo(3);
+                    assertThat(acceptedVersion(processes)).isEqualTo(3);
                     requireExtentDatasetWindows(processes, evidence, historical, dataset, media);
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
@@ -1730,23 +1730,23 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 var insert = "INSERT INTO " + SOURCE + " SELECT ";
                 var media = "ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))";
                 processes.command(insert + "CAST(101 AS BIGINT), " + media, FLIGHT);
-                assertThat(acceptedVersion(db)).isOne();
+                assertThat(acceptedVersion(processes)).isOne();
                 requireDirectGenesisFixture(db, extentFixtureSnapshot(db, 1).membershipId());
                 processes.command(insert + "CAST(205 AS BIGINT), ROW(data => X'', uri => CAST(NULL AS VARCHAR))",
                         FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(2);
+                assertThat(acceptedVersion(processes)).isEqualTo(2);
                 processes.command(insert + "CAST(303 AS BIGINT), CASE WHEN 1=1 THEN NULL ELSE " + media + " END",
                         FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(3);
+                assertThat(acceptedVersion(processes)).isEqualTo(3);
                 var packed = "41ff00".repeat(32 * 1024);
                 processes.command(insert + "CAST(404 AS BIGINT), ROW(data => X'" + packed
                         + "', uri => CAST(NULL AS VARCHAR))", FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(4);
+                assertThat(acceptedVersion(processes)).isEqualTo(4);
                 for (var uri : List.of("CAST(NULL AS VARCHAR)", "CAST('unbound' AS VARCHAR)")) {
                     var rejected = processes.executeSql(insert + "CAST(409 AS BIGINT), "
                             + "ROW(data => CAST(NULL AS VARBINARY), uri => " + uri + ")", FLIGHT);
                     assertThat(rejected.exitCode()).isNotZero();
-                    assertThat(acceptedVersion(db)).isEqualTo(4);
+                    assertThat(acceptedVersion(processes)).isEqualTo(4);
                 }
                 PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 4);
                 requireKeys(processes, "", 101L, 205L, 303L, 404L);
@@ -1812,7 +1812,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.enrollOrdinaryWorkers();
                 createLanceTable(processes, endpoint);
                 var db = processes.metadataDataSource();
-                assertThat(acceptedVersion(db)).isZero();
+                assertThat(acceptedVersion(processes)).isZero();
                 String left = CATALOG + ".default.first_changes";
                 String right = CATALOG + ".default.next_changes";
                 for (var input : List.of(left, right)) {
@@ -1825,7 +1825,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                             + " UNION ALL SELECT * FROM " + right + ") s ON t.id = s.id "
                             + "WHEN NOT MATCHED THEN INSERT (id, score, payload) VALUES (s.id, s.score, s.payload)");
                 }
-                assertThat(acceptedVersion(db)).isOne();
+                assertThat(acceptedVersion(processes)).isOne();
                 requireKeys(processes, "", 1L, 2L);
                 try (var s3 = client(endpoint)) {
                     assertThat(PublishedLanceSchemaOracle.mergeRows(db, CATALOG, 1, s3, oracle))
@@ -1863,12 +1863,12 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.command("INSERT INTO " + SOURCE
                         + " SELECT id, id * 10 AS score, id * 100 AS payload FROM " + changes + " WHERE id <= 2", FLIGHT);
                 var db = processes.metadataDataSource();
-                long before = acceptedVersion(db);
+                long before = acceptedVersion(processes);
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                     sql.execute("MERGE INTO " + SOURCE + " t USING " + changes + " s ON t.id = s.id "
                             + "WHEN NOT MATCHED THEN INSERT (id, score, payload) VALUES (s.id, s.score, s.payload)");
                 }
-                assertThat(acceptedVersion(db)).isEqualTo(before + 1);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 1);
                 requireKeys(processes, "", 1L, 2L, 3L);
                 requireKeys(processes, " FOR VERSION AS OF " + before, 1L, 2L);
                 try (var s3 = client(endpoint)) {
@@ -1904,30 +1904,30 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 createLanceTable(processes, endpoint);
                 var db = processes.metadataDataSource();
                 processes.command("INSERT INTO " + SOURCE + " VALUES (10, 1, 100), (20, 2, 200), (30, 3, 300)", FLIGHT);
-                long before = acceptedVersion(db);
+                long before = acceptedVersion(processes);
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                     sql.execute("UPDATE " + SOURCE + " SET score = score + 10 WHERE id = 20");
-                    assertThat(acceptedVersion(db)).isEqualTo(before + 1);
+                    assertThat(acceptedVersion(processes)).isEqualTo(before + 1);
                     String changes = CATALOG + ".default.changes";
                     processes.command("CREATE TABLE " + changes + " (id BIGINT, score BIGINT, payload BIGINT)", FLIGHT);
                     processes.command("INSERT INTO " + changes + " VALUES (20, 22, 222), (40, 44, 444)", FLIGHT);
                     sql.execute("MERGE INTO " + SOURCE + " t USING " + changes + " s ON t.id = s.id "
                             + "WHEN MATCHED THEN UPDATE SET score = s.score, payload = s.payload "
                             + "WHEN NOT MATCHED THEN INSERT (id, score, payload) VALUES (s.id, s.score, s.payload)");
-                    assertThat(acceptedVersion(db)).isEqualTo(before + 2);
+                    assertThat(acceptedVersion(processes)).isEqualTo(before + 2);
                     sql.execute("MERGE INTO " + SOURCE + " t USING " + changes + " s ON t.id = s.id "
                             + "WHEN MATCHED THEN UPDATE SET score = t.score + s.score");
-                    assertThat(acceptedVersion(db)).isEqualTo(before + 3);
+                    assertThat(acceptedVersion(processes)).isEqualTo(before + 3);
                     processes.command("DELETE FROM " + SOURCE + " WHERE id = 10", FLIGHT);
-                    assertThat(acceptedVersion(db)).isEqualTo(before + 4);
+                    assertThat(acceptedVersion(processes)).isEqualTo(before + 4);
                     sql.execute("UPDATE " + SOURCE + " SET score = score + 6 WHERE id = 30");
-                    assertThat(acceptedVersion(db)).isEqualTo(before + 5);
+                    assertThat(acceptedVersion(processes)).isEqualTo(before + 5);
                     processes.command("INSERT INTO " + SOURCE + " VALUES (50, 5, 500)", FLIGHT);
-                    assertThat(acceptedVersion(db)).isEqualTo(before + 6);
+                    assertThat(acceptedVersion(processes)).isEqualTo(before + 6);
                     sql.execute("MERGE INTO " + SOURCE + " t USING (SELECT id + 100 AS id, score, payload FROM "
                             + changes + ") s ON t.id = s.id WHEN MATCHED THEN UPDATE SET score = s.score "
                             + "WHEN NOT MATCHED THEN INSERT (id, score, payload) VALUES (s.id, s.score, s.payload)");
-                    assertThat(acceptedVersion(db)).isEqualTo(before + 7);
+                    assertThat(acceptedVersion(processes)).isEqualTo(before + 7);
                 }
                 requireKeys(processes, "", 20L, 30L, 40L, 50L, 120L, 140L);
                 requireKeys(processes, " FOR VERSION AS OF " + (before + 3), 10L, 20L, 30L, 40L);
@@ -1962,16 +1962,16 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 createLanceTable(processes, endpoint);
                 var db = processes.metadataDataSource();
                 processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 100)", FLIGHT);
-                long first = acceptedVersion(db);
+                long first = acceptedVersion(processes);
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                     sql.execute("UPDATE " + SOURCE + " SET score = 777 WHERE id = 999");
-                    assertThat(acceptedVersion(db)).isEqualTo(first + 1);
+                    assertThat(acceptedVersion(processes)).isEqualTo(first + 1);
                     requireKeys(processes, "", 1L);
                     processes.command("DELETE FROM " + SOURCE + " WHERE id = 1", FLIGHT);
-                    assertThat(acceptedVersion(db)).isEqualTo(first + 2);
+                    assertThat(acceptedVersion(processes)).isEqualTo(first + 2);
                     requireKeys(processes, "");
                     sql.execute("UPDATE " + SOURCE + " SET score = 777");
-                    assertThat(acceptedVersion(db)).isEqualTo(first + 3);
+                    assertThat(acceptedVersion(processes)).isEqualTo(first + 3);
                     requireKeys(processes, "");
                     String changes = CATALOG + ".default.changes";
                     processes.command("CREATE TABLE " + changes + " (id BIGINT, score BIGINT, payload BIGINT)", FLIGHT);
@@ -1981,14 +1981,14 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                             + "WHEN NOT MATCHED THEN INSERT (payload, id, score) VALUES (s.payload, s.id, s.score)";
                     sql.execute(merge + "(SELECT score, payload, id FROM "
                             + "(SELECT id + 10 AS id, payload, score FROM " + changes + ") q)" + actions);
-                    assertThat(acceptedVersion(db)).isEqualTo(first + 4);
+                    assertThat(acceptedVersion(processes)).isEqualTo(first + 4);
                     requireKeys(processes, "", 11L, 12L);
                     processes.command("INSERT INTO " + changes + " VALUES (11, 555, 1), (11, 777, 2)", FLIGHT);
                     var rejected = processes.executeSql(merge + changes + actions, FLIGHT);
                     assertThat(rejected.exitCode()).isNotZero();
                     assertThat(rejected.errors()).containsAnyOf("duplicate or unordered stable mutation ID",
                             "MERGE target row matched more than one source row");
-                    assertThat(acceptedVersion(db)).isEqualTo(first + 4);
+                    assertThat(acceptedVersion(processes)).isEqualTo(first + 4);
                     requireKeys(processes, "", 11L, 12L);
                 }
                 try (var s3 = client(endpoint)) {
@@ -2034,11 +2034,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                     processes.command("INSERT INTO " + SOURCE + " VALUES (" + key + ", " + (key * 10)
                             + ", " + (key * 100) + ")", FLIGHT);
                 }
-                long first = acceptedVersion(db);
+                long first = acceptedVersion(processes);
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                     sql.execute("UPDATE " + SOURCE + " SET score = 777 WHERE id = 44");
                     processes.command("DELETE FROM " + SOURCE + " WHERE id = 7", FLIGHT);
-                    assertThat(acceptedVersion(db)).isEqualTo(first + 2);
+                    assertThat(acceptedVersion(processes)).isEqualTo(first + 2);
                     Map<Long, Long> original;
                     try (var s3 = client(endpoint)) {
                         original = PublishedLanceSchemaOracle.mergeRows(db, CATALOG, first, s3, oracle);
@@ -2159,30 +2159,30 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.command("INSERT INTO " + SOURCE
                         + " VALUES (101, 10, 1), (205, 20, 2), (303, 20, 3), (409, 40, 4)", FLIGHT);
                 var db = processes.metadataDataSource();
-                long before = acceptedVersion(db);
+                long before = acceptedVersion(processes);
                 processes.command("DELETE FROM " + SOURCE + " WHERE score = 20", FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(before + 1);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 1);
                 requireKeys(processes, "", 101L, 409L);
                 processes.command("DELETE FROM " + SOURCE + " WHERE score = 20", FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(before + 1);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 1);
                 processes.command("DELETE FROM " + SOURCE + " WHERE id = 101", FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(before + 2);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 2);
                 requireKeys(processes, "", 409L);
                 processes.command("DELETE FROM " + SOURCE, FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(before + 3);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 3);
                 requireKeys(processes, "");
                 requireKeys(processes, " FOR VERSION AS OF " + before, 101L, 205L, 303L, 409L);
                 requireKeys(processes, " FOR VERSION AS OF " + (before + 1), 101L, 409L);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (551, 50, 5), (602, 60, 6)", FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(before + 4);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 4);
                 requireKeys(processes, "", 551L, 602L);
                 processes.command("DELETE FROM " + SOURCE + " WHERE id = 602", FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(before + 5);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 5);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (703, 70, 7)", FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(before + 6);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 6);
                 requireKeys(processes, "", 551L, 703L);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (804, 80, 8)", FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(before + 7);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 7);
                 requireKeys(processes, "", 551L, 703L, 804L);
                 requireKeys(processes, " FOR VERSION AS OF " + (before + 3));
                 requireKeys(processes, " FOR VERSION AS OF " + (before + 5), 551L);
@@ -2190,12 +2190,12 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 assertThat(rejected.exitCode()).isNotZero();
                 assertThat(processes.coordinatorLog())
                         .contains("A whole-table write cannot preserve stable row identity");
-                assertThat(acceptedVersion(db)).isEqualTo(before + 7);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 7);
                 processes.command("INSERT OVERWRITE " + SOURCE + " VALUES (101, 90, 9)", FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(before + 8);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 8);
                 requireKeys(processes, "", 101L);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (1001, 100, 10)", FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(before + 9);
+                assertThat(acceptedVersion(processes)).isEqualTo(before + 9);
                 requireKeys(processes, "", 101L, 1001L);
                 requireKeys(processes, " FOR VERSION AS OF " + (before + 7), 551L, 703L, 804L);
                 requireKeys(processes, " FOR VERSION AS OF " + before, 101L, 205L, 303L, 409L);
@@ -2259,11 +2259,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         String copy = insert + "CAST(505 AS BIGINT), BLOB_SLICE('payload', ";
         for (String invalid : List.of("3, 3, 17, 98275)", "4, 3, 98303, 2)", "4, 2, 0, 1)")) {
             assertThat(processes.executeSql(copy + invalid, FLIGHT).exitCode()).isNotZero();
-            assertThat(acceptedVersion(db)).isEqualTo(4);
+            assertThat(acceptedVersion(processes)).isEqualTo(4);
         }
         PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 4);
         processes.command(copy + "4, 3, 17, 98275)", FLIGHT);
-        assertThat(acceptedVersion(db)).isEqualTo(5);
+        assertThat(acceptedVersion(processes)).isEqualTo(5);
         assertThat(processes.executeSql(copy + "4, 3, 17, 98275)", FLIGHT).exitCode()).isNotZero();
         PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 5);
         requireKeys(processes, "", 101L, 205L, 303L, 404L, 505L);
@@ -2287,7 +2287,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         }
         PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 5);
         processes.command(copy + "5, 3)", FLIGHT);
-        assertThat(acceptedVersion(db)).isEqualTo(6);
+        assertThat(acceptedVersion(processes)).isEqualTo(6);
         assertThat(processes.executeSql(copy + "5, 3)", FLIGHT).exitCode()).isNotZero();
         PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 6);
         requireKeys(processes, "", 101L, 205L, 303L, 404L, 505L, 606L);
@@ -2308,11 +2308,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
             String insert) throws Exception {
         String range = insert + "CAST(707 AS BIGINT), BLOB_SLICE('payload', 6, 0, 1, 2)";
         processes.command(range, FLIGHT);
-        assertThat(acceptedVersion(db)).isEqualTo(7);
+        assertThat(acceptedVersion(processes)).isEqualTo(7);
         assertThat(processes.executeSql(range, FLIGHT).exitCode()).isNotZero();
         PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 7);
         processes.command(insert + "CAST(808 AS BIGINT), BLOB_SLICE('payload', 7, 0)", FLIGHT);
-        assertThat(acceptedVersion(db)).isEqualTo(8);
+        assertThat(acceptedVersion(processes)).isEqualTo(8);
         PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 8);
         requireKeys(processes, " FOR VERSION AS OF 6", 101L, 205L, 303L, 404L, 505L, 606L);
         requireKeys(processes, "", 101L, 205L, 303L, 404L, 505L, 606L, 707L, 808L);
@@ -2338,11 +2338,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         // A fresh version under the same S3 key must never enter the descriptor or its observation.
         PublishedLanceSchemaOracle.shadowOriginalBlob(db, CATALOG, s3);
         processes.command(prefix + "8, 3, 23, 70001, 'external')", FLIGHT);
-        assertThat(acceptedVersion(db)).isEqualTo(9);
+        assertThat(acceptedVersion(processes)).isEqualTo(9);
         assertThat(processes.executeSql(prefix + "9, 8, 0, 2, 'external')", FLIGHT).exitCode()).isNotZero();
         PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 9);
         processes.command(insert + "CAST(1010 AS BIGINT), BLOB_SLICE('payload', 9, 0)", FLIGHT);
-        assertThat(acceptedVersion(db)).isEqualTo(10);
+        assertThat(acceptedVersion(processes)).isEqualTo(10);
         requireKeys(processes, "", 101L, 205L, 303L, 404L, 505L, 606L, 707L, 808L, 909L, 1010L);
         try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
             var client = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
@@ -2468,11 +2468,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.command(insert + "(1, ROW(city => 'Tokyo', score => 4), ARRAY[11, 12]),"
                         + "(2, ROW(city => '" + sibling + "', score => 1), ARRAY[21, 22])", FLIGHT);
                 var db = processes.metadataDataSource();
-                long first = acceptedVersion(db);
+                long first = acceptedVersion(processes);
                 assertThat(first).isPositive();
                 processes.command(insert + "(3, ROW(city => 'Paris', score => 7),"
                         + " ARRAY[31, CAST(NULL AS INT)])", FLIGHT);
-                assertThat(acceptedVersion(db)).isEqualTo(first + 1);
+                assertThat(acceptedVersion(processes)).isEqualTo(first + 1);
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                     String projection = "SELECT r.nums[2], r.payload.city, r.id, r.nums[1] FROM " + SOURCE;
                     String filter = " AS r WHERE r.payload.score >= 4 ORDER BY r.id";
@@ -2634,19 +2634,13 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, score BIGINT, payload BIGINT)", FLIGHT);
     }
 
-    private static long acceptedVersion(DataSource db) throws Exception {
-        try (var c = db.getConnection(); var query = c.prepareStatement("""
-                SELECT visible_version FROM managed_source_heads
-                WHERE catalog_name=? AND schema_name='default' AND table_name='records'
-                """)) {
-            query.setString(1, CATALOG);
-            try (var rows = query.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                long snapshot = rows.getLong(1);
-                assertThat(rows.next()).isFalse();
-                return snapshot;
-            }
-        }
+    private static long acceptedVersion(IndependentLocalProcesses processes) throws Exception {
+        var authority = processes.stageAuthority();
+        var deployment = processes.sourceDeclaration(CATALOG).deployment();
+        var head = authority.meta().destination(authority.coordinator(), CATALOG, "records");
+        assertThat(head.catalogIncarnationId()).isEqualTo(deployment.incarnation());
+        assertThat(head.catalogRevision()).isEqualTo(deployment.revision());
+        return head.version();
     }
 
     private static void publish(IndependentLocalProcesses processes, long snapshot) throws Exception {

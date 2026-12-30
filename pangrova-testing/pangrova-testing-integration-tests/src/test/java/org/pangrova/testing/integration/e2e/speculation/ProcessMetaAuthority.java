@@ -303,6 +303,33 @@ final class ProcessMetaAuthority implements AutoCloseable {
         return originalRegistration(coordinator, catalog, schema, table).map(MetaExternalReadFixture::evidence);
     }
 
+    /** Current catalog pointer only; unlike operation 26 this is not an original object receipt. */
+    record IcebergCatalogPointer(SourceCatalogDeployment deployment, java.util.UUID table, String root,
+            String metadataUri, long headRevision) {}
+
+    synchronized IcebergCatalogPointer icebergCatalogPointer(String coordinator, String catalog, String schema,
+            String table) throws IOException {
+        commands.write(27);
+        commands.writeUTF(coordinator);
+        commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT);
+        commands.writeUTF(catalog);
+        commands.writeUTF(schema);
+        commands.writeUTF(table);
+        commands.flush();
+        response();
+        var deployment = new SourceCatalogDeployment(catalog, replies.readUTF(), replies.readLong());
+        var uuid = java.util.UUID.fromString(replies.readUTF());
+        String root = replies.readUTF();
+        String metadata = replies.readUTF();
+        long revision = replies.readLong();
+        var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(root);
+        org.pangrova.common.file.StorageObjectScope.object(provider.name().toLowerCase(java.util.Locale.ROOT),
+                root + "/metadata", metadata);
+        if (uuid.equals(new java.util.UUID(0, 0)) || revision <= 0) throw new IOException("Invalid Iceberg head");
+        return new IcebergCatalogPointer(deployment, uuid, root, metadata, revision);
+    }
+
     record IcebergHead(org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
             java.util.UUID table, long snapshot, long revision, String digest, String root,
             ExactReceipt metadata, List<ExactReceipt> members) {}

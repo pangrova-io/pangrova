@@ -9,12 +9,8 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
-import org.pangrova.connector.api.metadata.SourceTableKey;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
-import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.testing.integration.catalog.LanceOssTensorSdkObservation;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
@@ -26,7 +22,6 @@ import org.pangrova.worker.function.NativeFunctionConfig;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -84,17 +79,10 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
                         + " (id BIGINT, tensor VARBINARY, empty_tensor VARBINARY, tensor_shape ARRAY(INTEGER))",
                         FLIGHT);
                 var db = processes.metadataDataSource();
-                var deployment = processes.sourceDeclaration("dataset_lance").deployment();
-                var authority = new JdbcManagedSourceCatalog(db, deployment, ignored -> { throw new AssertionError(); },
-                        new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
-                        new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(),
-                        new org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority(
-                                new org.pangrova.metadata.security.MetadataTableControlPolicyProjections()));
-                var key = new SourceTableKey(ProcessSecurityAuthority.TENANT,
-                        new SchemaTableName("default", "reference_source"));
-                var emptyPublication = empty ? authority.snapshot(authority.load(key).orElseThrow()) : null;
+                var emptyPublication = empty ? source(processes) : null;
                 if (empty) {
-                    assertThat(emptyPublication.table().rows()).isZero();
+                    assertThat(emptyPublication.rows()).isZero();
+                    assertThat(emptyPublication.members()).isEmpty();
                 }
                 processes.command("INSERT INTO " + SOURCE
                         + " VALUES (1, X'000000003f800000c020000040500000', X'', ARRAY[1,4]),"
@@ -102,11 +90,10 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
                         FLIGHT);
                 processes.command("INSERT INTO " + SOURCE
                         + " VALUES (3, X'41100000000000004100000040e00000', X'', ARRAY[4,1])", FLIGHT);
-                var old = authority.snapshot(authority.load(key).orElseThrow());
-                assertThat(old.table().rows()).isEqualTo(3);
+                var old = source(processes);
+                assertThat(old.rows()).isEqualTo(3);
                 var accepted = old.reference();
-                var members = new ArrayList<ExactReceipt>();
-                authority.visitAcceptedExactMembers(accepted, members::add);
+                var members = old.members();
                 var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.OSS,
                         accepted.datasetUri(), wire.endpoint(), "cn-hangzhou",
                         Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
@@ -116,14 +103,15 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
                 LanceOssTensorSdkObservation.Reports reports;
                 try (var provider = new OssObjectStoreAccessorProvider(credentials, TestHttpsEndpoint.trustContext(
                         ca.root()))) {
-                    reports = LanceOssTensorSdkObservation.observe(authority, accepted, members, location,
+                    reports = LanceOssTensorSdkObservation.observe(accepted, old.manifest(), members, location,
                             provider.accessor(location.profile()), root);
                 }
                 processes.command("INSERT INTO " + SOURCE
                         + " VALUES (4, X'3f8000003f8000003f8000003f800000', X'', ARRAY[2,2])", FLIGHT);
-                var current = authority.snapshot(authority.load(key).orElseThrow());
+                var current = source(processes);
+                assertThat(current.table()).isEqualTo(old.table());
                 assertThat(current.reference().version()).isGreaterThan(accepted.version());
-                assertThat(current.table().rows()).isEqualTo(4);
+                assertThat(current.rows()).isEqualTo(4);
                 var sql = create(empty ? emptyPublication.reference().version() : accepted.version());
                 var refused = processes.executeSql(sql, FLIGHT);
                 assertThat(refused.exitCode()).isNotZero();
@@ -169,7 +157,7 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
                 assertThat(api.request("DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode())
                         .isEqualTo(204);
                 org.awaitility.Awaitility.await("original tensor read drains").atMost(Duration.ofSeconds(60))
-                        .untilAsserted(() -> verifyReadDrained(db, readId));
+                        .untilAsserted(() -> verifyReadDrained(processes, readId));
                 var nativeReads = wire.requests().stream()
                         .filter(request -> "NATIVE_OSS_PRESIGNED".equals(request.authorization())
                                 && "GET".equals(request.method()) && request.path().endsWith(".lance")).toList();
@@ -238,16 +226,7 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
         assertThat(api.request("DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode())
                 .isEqualTo(204);
         org.awaitility.Awaitility.await("empty tensor read drains").atMost(Duration.ofSeconds(60))
-                .untilAsserted(() -> {
-                    try (var connection = db.getConnection(); var statement = connection.prepareStatement(
-                            "SELECT state FROM training_dataset_read_leases WHERE read_id=?")) {
-                        statement.setString(1, readId);
-                        try (var rows = statement.executeQuery()) {
-                            assertThat(rows.next()).isTrue();
-                            assertThat(rows.getString(1)).isEqualTo("DRAINED");
-                        }
-                    }
-                });
+                .untilAsserted(() -> verifyReadDrained(processes, readId));
         processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);
         wire.clearRequests();
         assertThat(api.request("POST", API + "/open-snapshot", original).statusCode()).isEqualTo(409);
@@ -269,15 +248,13 @@ class IndependentOssLanceTensorDatasetE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyReadDrained(javax.sql.DataSource db, String readId) throws Exception {
-        try (var connection = db.getConnection(); var statement = connection.prepareStatement(
-                "SELECT state FROM training_dataset_read_leases WHERE read_id=?")) {
-            statement.setString(1, readId);
-            try (var rows = statement.executeQuery()) {
-                assertThat(rows.next()).isTrue();
-                assertThat(rows.getString(1)).isEqualTo("DRAINED");
-            }
-        }
+    private static ProcessMetaAuthority.OriginalLance source(IndependentLocalProcesses processes)
+            throws java.io.IOException {
+        return processes.lance("dataset_lance", "default", "reference_source");
+    }
+
+    private static void verifyReadDrained(IndependentLocalProcesses processes, String readId) throws Exception {
+        assertThat(processes.datasetEvidence(DATASET, 1, SOURCE, readId).drained()).isTrue();
     }
 
     private static String create(long version) throws Exception {
