@@ -105,7 +105,7 @@ public final class SqlSessionResource {
                 instanceof ForegroundAuthenticationProof proof)) {
             throw new AuthenticationRequiredException("Catalog changes require foreground authentication");
         }
-        var user = authentication.reserveCatalogQuery(proof, queryId);
+        var user = authentication.reserveCatalogQuery(proof, queryId, tenantId);
         var active = tenants.resolve(user);
         var claim = user.attributes().get("tenant_id");
         if (!user.equals(context.getProperty(AuthenticationFilter.USER_IDENTITY_PROPERTY))
@@ -123,6 +123,8 @@ public final class SqlSessionResource {
         }
         try (SessionClose close = () -> active.close.accept(session.selection().sessionId())) {
             active.requireCurrent();
+            authentication.bindCatalogSession(proof, queryId,
+                    new ForegroundAuthenticationProof.ForegroundSessionRevision(session.selection().sessionId(), 0));
             submit.accept(session.selection());
         }
     }

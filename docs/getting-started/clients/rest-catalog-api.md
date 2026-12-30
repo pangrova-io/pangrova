@@ -149,7 +149,9 @@ that extends beyond the active tenant cannot create a catalog. The declaration
 is immutable. A grant alone cannot cross this boundary.
 
 Catalog creation, property updates and removal use a short-lived SQL session
-for the original authenticated user. The Coordinator checks the current tenant
+for the original authenticated user. The authentication proof is bound to one
+query, its tenant and revision zero of that exact session. Substituting another
+session, even at revision zero, fails. The Coordinator checks the current tenant
 and catalog permissions, submits the command through the query journal and
 closes the session after the operation. An unconfirmed result requires checking
 the current catalog before issuing another command.

@@ -178,6 +178,8 @@ public class AuthenticationManager implements AutoCloseable {
         private ForegroundQueryAdmission admission;
         private ForegroundSqlSessionRequest sessionRequest;
         private String catalogQueryId;
+        private String catalogTenant;
+        private ForegroundSessionRevision catalogSession;
 
         private IssuedForegroundProof(AuthenticationManager issuer, UserIdentity identity) {
             this.issuer = issuer;
@@ -193,7 +195,7 @@ public class AuthenticationManager implements AutoCloseable {
         public synchronized void bindRequest(ForegroundQueryRequest binding) {
             if (issuer.closed.get() || request != null || sessionRequest != null
                     || catalogQueryId != null && (!catalogQueryId.equals(binding.queryId())
-                    || binding.selection().isEmpty() || binding.selection().orElseThrow().revision() != 0)
+                    || catalogSession == null || !catalogSession.equals(binding.selection().orElse(null)))
                     || !identity.principal().equals(binding.principal())) {
                 throw new SecurityException("Foreground request cannot be bound");
             }
@@ -203,6 +205,7 @@ public class AuthenticationManager implements AutoCloseable {
         @Override
         public synchronized void bindAdmission(ForegroundQueryAdmission binding) {
             if (issuer.closed.get() || admission != null || sessionRequest != null
+                    || catalogTenant != null && !catalogTenant.equals(binding.tenant())
                     || !binding.request().equals(request)) {
                 throw new SecurityException("Foreground admission cannot be bound");
             }
@@ -257,18 +260,36 @@ public class AuthenticationManager implements AutoCloseable {
     }
 
     /** Allocate the request's temporary SQL session before binding the resulting revision to one query. */
-    public UserIdentity reserveCatalogQuery(ForegroundAuthenticationProof proof, String queryId) {
+    public UserIdentity reserveCatalogQuery(ForegroundAuthenticationProof proof, String queryId, String tenant) {
+        if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("Missing catalog tenant");
         if (queryId == null || queryId.isBlank()) throw new IllegalArgumentException("Missing catalog query");
         if (closed.get() || !(proof instanceof IssuedForegroundProof issued) || issued.issuer != this) {
             throw new SecurityException("Missing original foreground authentication");
         }
         synchronized (issued) {
-            if (issued.catalogQueryId != null || issued.request != null
+            if (closed.get() || issued.catalogQueryId != null || issued.request != null
                     || issued.admission != null || issued.sessionRequest != null) {
                 throw new SecurityException("Foreground proof has already been consumed");
             }
             issued.catalogQueryId = queryId;
+            issued.catalogTenant = tenant;
             return issued.identity();
+        }
+    }
+
+    /** Pin the authority's fresh session before handing its selection to query submission. */
+    public void bindCatalogSession(ForegroundAuthenticationProof proof, String queryId,
+            ForegroundAuthenticationProof.ForegroundSessionRevision selection) {
+        if (!(proof instanceof IssuedForegroundProof issued) || issued.issuer != this) {
+            throw new SecurityException("Missing original foreground authentication");
+        }
+        synchronized (issued) {
+            if (closed.get() || selection == null || selection.revision() != 0
+                    || issued.catalogQueryId == null || !issued.catalogQueryId.equals(queryId)
+                    || issued.catalogSession != null) {
+                throw new SecurityException("Unexpected catalog SQL session");
+            }
+            issued.catalogSession = selection;
         }
     }
 

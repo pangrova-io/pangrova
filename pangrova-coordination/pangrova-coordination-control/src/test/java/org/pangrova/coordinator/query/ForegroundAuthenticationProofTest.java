@@ -77,6 +77,43 @@ class ForegroundAuthenticationProofTest {
     }
 
     @Test
+    void catalogMutationPinsOneIssuedSessionAndOneTenant() throws Exception {
+        try (var issuer = new SignedOidcIssuer();
+                var actual = manager(issuer);
+                var another = manager(issuer)) {
+            var authenticated = actual.authenticateForeground(request(issuer.token("pangrova", true)));
+            var proof = authenticated.proof().orElseThrow();
+            var session = new ForegroundSessionRevision(UUID.randomUUID(), 0);
+            var original = new ForegroundQueryRequest("ddl", "alice", Optional.of(session), "a".repeat(64));
+            assertThatThrownBy(() -> another.reserveCatalogQuery(proof, "ddl", "tenant"))
+                    .isInstanceOf(SecurityException.class);
+            assertThat(actual.reserveCatalogQuery(proof, "ddl", "tenant"))
+                    .isEqualTo(authenticated.result().userIdentity());
+            assertThatThrownBy(() -> actual.reserveCatalogQuery(proof, "ddl", "tenant"))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> proof.bindRequest(original)).isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> another.bindCatalogSession(proof, "ddl", session))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> actual.bindCatalogSession(proof, "other", session))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> actual.bindCatalogSession(proof, "ddl",
+                    new ForegroundSessionRevision(session.sessionId(), 1))).isInstanceOf(SecurityException.class);
+            actual.bindCatalogSession(proof, "ddl", session);
+            var other = new ForegroundSessionRevision(UUID.randomUUID(), 0);
+            assertThatThrownBy(() -> actual.bindCatalogSession(proof, "ddl", other))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> proof.bindRequest(new ForegroundQueryRequest(
+                    "ddl", "alice", Optional.of(other), original.rawSha256()))).isInstanceOf(SecurityException.class);
+            proof.bindRequest(original);
+            assertThatThrownBy(() -> proof.bindAdmission(new ForegroundQueryAdmission(
+                    original, "other", "b".repeat(64)))).isInstanceOf(SecurityException.class);
+            var accepted = new ForegroundQueryAdmission(original, "tenant", "b".repeat(64));
+            proof.bindAdmission(accepted);
+            assertThat(actual.requireIssuedForegroundProof(proof, accepted)).isEqualTo(proof.identity());
+        }
+    }
+
+    @Test
     void ordinaryQueryAndSqlSessionCannotExchangeProofsForTheSameQueryId() throws Exception {
         try (var issuer = new SignedOidcIssuer();
                 var actual = manager(issuer);
