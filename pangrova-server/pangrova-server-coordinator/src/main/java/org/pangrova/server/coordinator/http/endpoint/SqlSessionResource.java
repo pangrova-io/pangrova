@@ -98,6 +98,40 @@ public final class SqlSessionResource {
         this.authentication = Objects.requireNonNull(authentication, "original authentication issuer");
     }
 
+    /** A REST catalog mutation owns its short-lived session, including cleanup on rejection. */
+    void withCatalogSession(ContainerRequestContext context, String tenantId, String queryId,
+            Consumer<SqlSessionState.Selection> submit) {
+        if (!(context.getProperty(AuthenticationFilter.FOREGROUND_PROOF_PROPERTY)
+                instanceof ForegroundAuthenticationProof proof)) {
+            throw new AuthenticationRequiredException("Catalog changes require foreground authentication");
+        }
+        var user = authentication.reserveCatalogQuery(proof, queryId);
+        var active = tenants.resolve(user);
+        var claim = user.attributes().get("tenant_id");
+        if (!user.equals(context.getProperty(AuthenticationFilter.USER_IDENTITY_PROPERTY))
+                || !user.principal().equals(active.owner.principal()) || !tenantId.equals(active.owner.tenantId())
+                || claim != null && !claim.equals(tenantId)) {
+            throw new AuthorizationDeniedException("Catalog session identity changed");
+        }
+        active.requireCurrent();
+        var request = new SqlSessionState.Open(Sha256Digests.sha256Hex(UUID.randomUUID().toString()),
+                java.util.Map.of(), java.time.Duration.ofMinutes(2).toMillis());
+        var session = active.open.apply(request);
+        if (!active.owner.equals(session.owner()) || session.selection().revision() != 0
+                || !session.properties().isEmpty()) {
+            throw new AuthorizationDeniedException("Unexpected catalog session admission");
+        }
+        try (SessionClose close = () -> active.close.accept(session.selection().sessionId())) {
+            active.requireCurrent();
+            submit.accept(session.selection());
+        }
+    }
+
+    @FunctionalInterface
+    private interface SessionClose extends AutoCloseable {
+        @Override void close();
+    }
+
     /** Uses a client key and returns the immutable revision-zero receipt, not the latest head. */
     @POST
     public Response open(InputStream body, @HeaderParam("Idempotency-Key") List<String> keys,

@@ -78,7 +78,16 @@ public final class CatalogRestResource {
     private final CatalogRestOperations operations;
     private final ActiveTenantResolver tenants;
 
-    public CatalogRestResource(CatalogRestOperations operations, ActiveTenantResolver tenants) {
+    @FunctionalInterface
+    public interface CatalogSubmission {
+        void submit(ContainerRequestContext context, String tenant, String ddl);
+    }
+
+    private final CatalogSubmission submission;
+
+    public CatalogRestResource(CatalogRestOperations operations, ActiveTenantResolver tenants,
+            CatalogSubmission submission) {
+        this.submission = checkNotNull(submission, "catalog submission must not be null");
         this.operations = checkNotNull(operations, "operations must not be null");
         this.tenants = checkNotNull(tenants, "tenants must not be null");
     }
@@ -120,7 +129,7 @@ public final class CatalogRestResource {
             throw new AuthenticationRequiredException("REST catalog requires an authenticated principal");
         }
         String tenant = tenants.requireActiveTenant(user);
-        return new CatalogRestOperations.Actor(user, tenant);
+        return new CatalogRestOperations.Actor(user, tenant, ddl -> submission.submit(context, tenant, ddl));
     }
 
     // ─── Configuration ───────────────────────────────────────────────────────────

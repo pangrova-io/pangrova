@@ -255,7 +255,6 @@ public final class CoordinatorHttpServer {
         config.register(new CoordinatorTaskResource(deps.receiver(), custody));
         registerIfPresent(config, deps.healthCheckEndpoint(), CoordinatorHealthResource::new);
         registerIfPresent(config, deps.cdcHandler(), StreamingResource::new);
-        registerCatalogRestResources(config, deps);
         if (deps.copySourceReadResource() != null) {
             if (deps.authenticationManager() == null || deps.internalAuthSecret() == null
                     || deps.internalAuthSecret().isBlank()) {
@@ -284,7 +283,8 @@ public final class CoordinatorHttpServer {
             registerIfPresent(config, deps.governance().measurements(), resource -> resource);
         }
         registerIfPresent(config, deps.lanceSnapshotResource(), resource -> resource);
-        registerQueryResources(config, deps, statusWaits, ownerEndpoint, queryPeers);
+        var queries = registerQueryResources(config, deps, statusWaits, ownerEndpoint, queryPeers);
+        registerCatalogRestResources(config, deps, queries);
     }
 
     private static void registerStageResources(ResourceConfig config, CoordinatorHttpServerContext deps) {
@@ -312,7 +312,7 @@ public final class CoordinatorHttpServer {
         config.register(deps.sqlSessionResource());
     }
 
-    private static void registerQueryResources(ResourceConfig config, CoordinatorHttpServerContext deps,
+    private static QueryResource registerQueryResources(ResourceConfig config, CoordinatorHttpServerContext deps,
             QueryStatusWaits statusWaits, Supplier<QueryOwnerEndpoint> ownerEndpoint, QueryPeerRouting queryPeers) {
         if (deps.queryManager() != null) {
             var queries = new QueryResource(deps.queryManager(), deps.profilerEndpoint(), deps.queryProfileService(),
@@ -332,16 +332,24 @@ public final class CoordinatorHttpServer {
                     }
                 }, jakarta.ws.rs.container.DynamicFeature.class);
             }
+            return queries;
         }
+        return null;
     }
 
-    private static void registerCatalogRestResources(ResourceConfig config, CoordinatorHttpServerContext deps) {
+    private static void registerCatalogRestResources(ResourceConfig config, CoordinatorHttpServerContext deps,
+            QueryResource queries) {
         config.register(new OAuth2TokenResource());
         if (deps.catalogDeployments() == null || deps.authenticationManager() == null) return;
         if (deps.catalogDeployments() instanceof org.pangrova.metadata.api.resolution.MetadataService metadata
                 && deps.tenantResolver() != null && deps.accessControl() != null) {
             var operations = new CatalogRestOperations(metadata, deps.accessControl());
-            config.register(new CatalogRestResource(operations, deps.tenantResolver()));
+            config.register(new CatalogRestResource(operations, deps.tenantResolver(), (context, tenant, ddl) -> {
+                if (queries == null || deps.sqlSessionResource() == null) {
+                    throw new IllegalStateException("Catalog DDL requires foreground SQL session admission");
+                }
+                queries.submitCatalogDdl(context, deps.sqlSessionResource(), tenant, ddl);
+            }));
         }
         if (deps.internalAuthSecret() != null && !deps.internalAuthSecret().isBlank()) {
             config.register(new CatalogDeploymentResource(deps.catalogDeployments()));

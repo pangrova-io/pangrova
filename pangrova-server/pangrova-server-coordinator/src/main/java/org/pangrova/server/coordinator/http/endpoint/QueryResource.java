@@ -91,16 +91,28 @@ public final class QueryResource {
     @Path("/submit")
     public void submitQuery(SubmitQueryRequest request, @Context ContainerRequestContext requestContext,
             @Suspended AsyncResponse response) {
+        var identity = extractUserIdentity(requestContext);
+        var submission = submit(request, requestContext,
+                requestContext == null ? null : requestContext.getHeaderString("Idempotency-Key"),
+                UUID.randomUUID().toString());
+        submission.thenApply(result -> QueryResponseMapper.submission(
+                        bindReceiptEndpoint(result, identity.principal())))
+                .whenComplete((result, failure) -> {
+                    if (failure == null) response.resume(Response.ok(result).build());
+                    else response.resume(unwrap(failure));
+                });
+    }
+
+    private java.util.concurrent.CompletionStage<QuerySubmissionResult> submit(SubmitQueryRequest request,
+            ContainerRequestContext requestContext, String key, String queryId) {
         validateSubmitRequest(request);
         UserIdentity identity = extractUserIdentity(requestContext);
         if (identity == null || identity.principal() == null || identity.principal().isBlank()) {
             throw new AuthenticationRequiredException("Query submission requires a principal");
         }
-        String key = requestContext.getHeaderString("Idempotency-Key");
         var sqlSession = request.sqlSession() == null ? null
                 : new SqlSessionState.Selection(request.sqlSession().uuid(), request.sqlSession().revision());
         if (sqlSession != null) SqlSessionIdempotencyKeys.requireValid(key);
-        String queryId = UUID.randomUUID().toString();
         QueryOwnerEndpoint localOwner = ownerEndpoint.get();
         if (queryPeers != null) {
             localOwner = queryPeers.issue(localOwner, queryId, identity.principal());
@@ -115,17 +127,43 @@ public final class QueryResource {
                 new QuerySession.SourceSelection(java.util.Map.of(), java.util.Map.of(), java.util.Map.of()),
                 java.util.Map.of(), false, java.util.OptionalLong.empty(),
                 java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
-        var submission = sqlSession == null
+        return sqlSession == null
                 ? queryManager.submitAuthenticatedQueryAsync(queryId, request.query(), session, acceptance,
                         foregroundProof(requestContext, queryId, acceptance, null))
                 : queryManager.submitSessionQueryAsync(queryId, request.query(), session, acceptance, sqlSession,
                         foregroundProof(requestContext, queryId, acceptance, sqlSession));
-        submission.thenApply(result -> QueryResponseMapper.submission(
-                        bindReceiptEndpoint(result, identity.principal())))
-                .whenComplete((result, failure) -> {
-                    if (failure == null) response.resume(Response.ok(result).build());
-                    else response.resume(unwrap(failure));
-                });
+    }
+
+    /** Use the same admission, query owner, journal and dispatch as an explicit SQL session. */
+    public void submitCatalogDdl(ContainerRequestContext context, SqlSessionResource sessions,
+            String tenant, String sql) {
+        var id = UUID.randomUUID().toString();
+        sessions.withCatalogSession(context, tenant, id, selection -> {
+            var selected = new org.pangrova.common.client.query.SqlSessionSelection(
+                    selection.sessionId(), selection.revision());
+            var request = new SubmitQueryRequest(sql, java.util.Map.of(), selected);
+            var access = caller(context).select(queryManager);
+            var completed = submit(request, context, UUID.randomUUID().toString(), id).thenCompose(receipt -> {
+                if (!id.equals(receipt.queryId())) throw new SecurityException("Catalog query identity changed");
+                var owner = queryManager.getStateMachine(id);
+                if (owner == null || !access.permits(owner) || !tenant.equals(owner.getTenantId())) {
+                    throw new SecurityException("Catalog execution is not available to this tenant");
+                }
+                return owner.terminalStateReady();
+            });
+            try {
+                var result = completed.toCompletableFuture().get(60, java.util.concurrent.TimeUnit.SECONDS);
+                access.requireCurrent();
+                if (result != QueryState.FINISHED) {
+                    throw new IllegalStateException("Catalog DDL did not commit");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted while resolving catalog DDL", interrupted);
+            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException unknown) {
+                throw new IllegalStateException("Catalog DDL outcome unconfirmed for " + id, unknown);
+            }
+        });
     }
 
     /** A replay receipt keeps the original query id, so its peer ticket must bind that id too. */

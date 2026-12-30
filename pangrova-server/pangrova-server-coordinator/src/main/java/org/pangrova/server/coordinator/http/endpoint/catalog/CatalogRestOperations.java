@@ -8,8 +8,6 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.metadata.api.enums.CatalogState;
-import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.api.exception.CatalogNotFoundException;
 import org.pangrova.metadata.api.exception.MetadataException;
 import org.pangrova.metadata.api.exception.TableNotFoundException;
@@ -90,9 +88,10 @@ public final class CatalogRestOperations {
     }
 
     /** The authenticated caller and the tenant its catalog visibility is resolved against. */
-    public record Actor(UserIdentity user, String tenantId) {
+    public record Actor(UserIdentity user, String tenantId, java.util.function.Consumer<String> submit) {
         public Actor {
             checkNotNull(user, "user must not be null");
+            checkNotNull(submit, "catalog submission must not be null");
             checkNotNull(tenantId, "tenantId must not be null");
         }
     }
@@ -179,17 +178,19 @@ public final class CatalogRestOperations {
                         "Creating a catalog namespace requires an explicit 'connector' provider property");
             }
             Set<String> allowedTenants = declaredTenantPolicy(catalog, declared);
-            metadataService.createCatalog(session(actor, catalog, null), new CatalogDescriptor(
-                    catalog, CatalogType.CONNECTOR, provider, CatalogState.ACTIVE,
-                    withoutTenantPolicy(declared), "", allowedTenants));
-            var registered = metadataService.getCatalogDescriptor(catalog);
-            if (registered.isEmpty()) {
+            if (!allowedTenants.equals(Set.of(actor.tenantId()))) {
+                throw new AccessDeniedException("Creation requires exactly the active tenant");
+            }
+            actor.submit().accept(CatalogDdl.create(catalog, withoutTenantPolicy(declared)));
+            var registered = visibleCatalog(actor, catalog);
+            if (registered.isEmpty() || !registered.get().allowedTenants().equals(allowedTenants)
+                    || !provider.equalsIgnoreCase(registered.get().provider())) {
                 throw new MetadataException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
                         "Catalog registration could not be confirmed: " + catalog);
             }
             LOG.info("event=rest_catalog_created catalog={} provider={} tenants={}", catalog, provider,
                     allowedTenants.isEmpty() ? "all" : allowedTenants.size());
-            return new CreateNamespaceResponse(namespace, registered.get().properties());
+            return new CreateNamespaceResponse(namespace, CatalogDdl.visible(registered.get().properties()));
         }
         String catalog = namespace.get(0);
         String schema = namespace.get(1);
@@ -212,7 +213,7 @@ public final class CatalogRestOperations {
         NamespaceRef ref = namespace(namespace);
         if (ref.catalogLevel()) {
             return visibleCatalog(actor, ref.catalog())
-                    .map(descriptor -> new GetNamespaceResponse(ref.levels(), descriptor.properties()))
+                    .map(descriptor -> new GetNamespaceResponse(ref.levels(), CatalogDdl.visible(descriptor.properties())))
                     .orElse(null);
         }
         requireCatalogAccess(actor, ref.catalog());
@@ -252,7 +253,8 @@ public final class CatalogRestOperations {
         requireCatalogAccess(actor, ref.catalog());
         accessControl.checkCanDropCatalog(actor.user(), ref.catalog());
         try {
-            metadataService.dropCatalog(session(actor, ref.catalog(), null), ref.catalog(), true);
+            if (visibleCatalog(actor, ref.catalog()).isEmpty()) return false;
+            actor.submit().accept(CatalogDdl.drop(ref.catalog()));
             LOG.info("event=rest_catalog_dropped catalog={}", ref.catalog());
             return true;
         } catch (CatalogNotFoundException absent) {
@@ -283,14 +285,10 @@ public final class CatalogRestOperations {
         }
         accessControl.checkCanAlterCatalog(actor.user(), ref.catalog());
         rejectTenantPolicyMutation(ref.catalog(), updates, removals);
-        if (metadataService.getCatalogDescriptor(ref.catalog()).isEmpty()) {
-            return null;
-        }
-        var mutation = metadataService.alterCatalogProperties(session(actor, ref.catalog(), null), ref.catalog(),
+        var prior = visibleCatalog(actor, ref.catalog());
+        if (prior.isEmpty()) return null;
+        return CatalogDdl.alter(actor.submit(), prior.orElseThrow(),
                 updates == null ? Map.of() : updates, removals == null ? List.of() : removals);
-        LOG.info("event=rest_catalog_properties_updated catalog={} updated={} removed={} missing={}",
-                ref.catalog(), mutation.updated().size(), mutation.removed().size(), mutation.missing().size());
-        return new UpdatePropertiesResponse(mutation.updated(), mutation.removed(), mutation.missing());
     }
 
     // ─── Table Operations ────────────────────────────────────────────────────────

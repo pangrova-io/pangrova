@@ -177,6 +177,7 @@ public class AuthenticationManager implements AutoCloseable {
         private ForegroundQueryRequest request;
         private ForegroundQueryAdmission admission;
         private ForegroundSqlSessionRequest sessionRequest;
+        private String catalogQueryId;
 
         private IssuedForegroundProof(AuthenticationManager issuer, UserIdentity identity) {
             this.issuer = issuer;
@@ -191,6 +192,8 @@ public class AuthenticationManager implements AutoCloseable {
         @Override
         public synchronized void bindRequest(ForegroundQueryRequest binding) {
             if (issuer.closed.get() || request != null || sessionRequest != null
+                    || catalogQueryId != null && (!catalogQueryId.equals(binding.queryId())
+                    || binding.selection().isEmpty() || binding.selection().orElseThrow().revision() != 0)
                     || !identity.principal().equals(binding.principal())) {
                 throw new SecurityException("Foreground request cannot be bound");
             }
@@ -208,7 +211,7 @@ public class AuthenticationManager implements AutoCloseable {
 
         @Override
         public synchronized void bindSessionRequest(ForegroundSqlSessionRequest binding) {
-            if (issuer.closed.get() || request != null || admission != null || sessionRequest != null
+            if (issuer.closed.get() || catalogQueryId != null || request != null || admission != null || sessionRequest != null
                     || !identity.principal().equals(binding.principal())) {
                 throw new SecurityException("Foreground SQL session request cannot be bound");
             }
@@ -251,6 +254,22 @@ public class AuthenticationManager implements AutoCloseable {
         }
         return new ForegroundResult(AuthenticationResult.failure("No authenticator supports this request"),
                 Optional.empty());
+    }
+
+    /** Allocate the request's temporary SQL session before binding the resulting revision to one query. */
+    public UserIdentity reserveCatalogQuery(ForegroundAuthenticationProof proof, String queryId) {
+        if (queryId == null || queryId.isBlank()) throw new IllegalArgumentException("Missing catalog query");
+        if (closed.get() || !(proof instanceof IssuedForegroundProof issued) || issued.issuer != this) {
+            throw new SecurityException("Missing original foreground authentication");
+        }
+        synchronized (issued) {
+            if (issued.catalogQueryId != null || issued.request != null
+                    || issued.admission != null || issued.sessionRequest != null) {
+                throw new SecurityException("Foreground proof has already been consumed");
+            }
+            issued.catalogQueryId = queryId;
+            return issued.identity();
+        }
     }
 
     /** Reject public identity records, forged proof implementations and proofs from another issuer. */
