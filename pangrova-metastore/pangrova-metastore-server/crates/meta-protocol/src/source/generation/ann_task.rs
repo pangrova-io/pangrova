@@ -18,12 +18,13 @@ pub struct Task {
     pub query: [u8; 32],
     pub hold: [u8; 32],
     pub rank: u16,
+    pub text:Option<super::text_task::Corpus>,
 }
 impl Task {
     pub fn valid(&self) -> bool {
         self.index != [0; 16]
             && self.generation <= i32::MAX as u32
-            && self.rank < 4096
+            && self.rank < 4096 && self.text.as_ref().is_none_or(|c|c.valid(self.rank))
             && ![
                 self.plan,
                 self.split,
@@ -42,7 +43,7 @@ impl Task {
         let Ok(r) = TaskReport::decode(raw) else {
             return false;
         };
-        if !self.valid()
+        if self.text.is_some() || !self.valid()
             || r.state != 4
             || r.report_origin != 1
             || r.execution_drain_state != 1
@@ -161,6 +162,7 @@ mod tests {
             ..Default::default()
         };
         let a = Task {
+            text:None,
             index: [1; 16],
             generation: 3,
             plan: [2; 32],

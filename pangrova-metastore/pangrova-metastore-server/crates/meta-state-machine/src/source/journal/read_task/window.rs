@@ -11,6 +11,7 @@ mod paimon_writers;
 
 pub(super) enum Issued {
     NativeAnn(u64),
+    NativeText(u64),
     Projected(u64),
     TableFree(u64),
     RemoteShuffle(u64, [u8; 8]),
@@ -66,6 +67,7 @@ impl Issued {
             return Self::Quality(revision, q.stage);
         }
         if approval.projected.is_some(){return Self::Projected(revision)}
+        if approval.native_ann.as_ref().is_some_and(|a|a.text.is_some()) {return Self::NativeText(revision);}
         if approval.native_ann.is_some() { return Self::NativeAnn(revision); }
         if let Some(read) = &approval.paimon_read {
             if read.members.len() > 1 { return Self::PaimonRoster(revision); }
@@ -100,6 +102,7 @@ impl Issued {
             Self::ProtectedLance(r) => (r,b"protected-lance-read-output/v1"),
             Self::ExternalLance(r) => (r, b"external-lance-read-output/v1"),
             Self::Projected(r) => (r,b"iceberg-projected-roster/v1"),
+            Self::NativeText(r)=>(r,b"native-text-read-output/v1"),
             Self::NativeAnn(r) => (r, b"native-ann-read-output/v1"),
             Self::Iceberg(r) => (r, b"iceberg-read-output/v1"),
             Self::Quality(r, stage) => (r, stage.window()),

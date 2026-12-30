@@ -618,6 +618,7 @@ public final class ReadTaskApproval {
         if (selection.startsWith(SubmitTaskRequest.EMBEDDING_PREFIX)) return "pangrova.embedding-task.v1";
         if (selection.isEmpty()) return "pangrova.table-free-task.v1";
         if (selection.startsWith(SubmitTaskRequest.PROJECTION_PREFIX)) return "pangrova.iceberg-projected-source-read-task.v1";
+        if (selection.startsWith(SubmitTaskRequest.NATIVE_TEXT_PREFIX)) return "pangrova.iceberg-native-text-read-task.v1";
         if (selection.startsWith(SubmitTaskRequest.NATIVE_ANN_PREFIX)) return "pangrova.iceberg-native-ann-read-task.v1";
         if (selection.startsWith(SubmitTaskRequest.ICEBERG_SCALAR_PREFIX)) return "pangrova.iceberg-scalar-read-task.v1";
         if (selection.startsWith(SubmitTaskRequest.REMOTE_SHUFFLE_PREFIX)) return "pangrova.remote-shuffle-task.v1";

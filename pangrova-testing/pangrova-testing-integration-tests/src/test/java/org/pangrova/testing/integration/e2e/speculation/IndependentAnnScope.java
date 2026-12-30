@@ -57,7 +57,7 @@ public final class IndependentAnnScope {
     /** Enables periodic maintenance before the first Coordinator process starts. */
     public static void run(Scenario scenario, boolean refresh) throws Exception {
         var target = new AtomicReference<URI>();
-        try (var storage = new IndependentStageStorage();
+        try (var storage = IndependentStageStorage.nativeIndex();
                 var proxy = new ProcessWorkerHttpRelay(() -> Objects.requireNonNull(target.get()));
                 var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             try {
@@ -68,7 +68,7 @@ public final class IndependentAnnScope {
                 processes.allowCatalog("index_store", "default");
                 processes.configureNativeIndex(storage, refresh);
                 processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog();
+                NativeIndexFixture.createSourceCatalog(processes, storage);
                 scenario.verify(new IndependentAnnScope(storage, processes, proxy));
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
                 assertThat(proxy.forwardingFailures()).isEmpty();

@@ -70,6 +70,7 @@ pub(super) fn authorize(
     if grant.digest().map_err(err)? != lease.grant {
         return Ok(None);
     }
+    if input.artifact_type=="TEXT_INDEX" && !text_dependencies(selected,&binding,&input,lease.position,lease.grant)? {return Ok(None)}
     Ok(Some((
         SourceAuthorization {
             expires_at: Some(valid),
@@ -80,6 +81,24 @@ pub(super) fn authorize(
     )))
 }
 
+// Every downstream lease, issue and renewal re-selects the same committed
+// immutable predecessor leases, receipts and complete BM25 output roles.
+fn text_dependencies(selected:&mut Selected<'_,'_>,binding:&Binding,input:&Submission,rank:u16,grant:[u8;32])->io::Result<bool>{
+    use meta_protocol::source::{generation::evidence::evidence_key,indexing::native::bm25::Graph};
+    let Some(graph)=Graph::parse(input)else{return Ok(false)};
+    let Some(parents)=graph.dependencies(rank)else{return Ok(false)};
+    let g=selected.generation;let mut ids=std::collections::BTreeSet::new();
+    for n in parents {
+        let Some(SourceCell::Generation(l))=selected.source(lease_key(g,&binding.tenant,&binding.job,*n).map_err(err)?)?else{return Ok(false)};
+        let Some(SourceCell::Generation(e))=selected.source(evidence_key(g,&binding.tenant,&binding.job,*n).map_err(err)?)?else{return Ok(false)};
+        let (Record::Leased(lease),Record::Evidence(w))=(&l.record,&e.record)else{return Ok(false)};
+        if l.binding!=*binding||e.binding!=*binding||lease.grant!=grant||w.verify(lease,input).is_err(){return Ok(false)}
+        let Some(outputs)=graph.outputs(input,*n,w)else{return Ok(false)};
+        let shards:Vec<_>=outputs.iter().filter(|o|o.object_role=="BM25_STATS_SHARD"&&o.scope==2).collect();
+        if shards.len()!=1||!ids.insert(shards[0].opaque_uri.clone()){return Ok(false)}
+    }
+    Ok(!selected.exhausted)
+}
 pub(super) fn plan(
     selected: &mut Selected<'_, '_>,
     request: &Request,

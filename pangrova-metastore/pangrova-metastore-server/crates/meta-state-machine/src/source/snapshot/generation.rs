@@ -249,7 +249,7 @@ impl SourceSnapshotContext<'_, '_> {
                 || b.tenant!=r.subject.tenant || !index.matches(&input).map_err(err)? || index.declaration.target!=r.table
                 || index.declaration.index_id!=r.index || index.declaration.generation!=r.generation || index.roster!=r.roster
                 || index.declaration.catalog_revision!=r.catalog_revision || index.protected_until<h.at
-                || !index.declaration.definition.as_ref().is_some_and(|d|d.kind==11 && d.snapshot==r.snapshot && d.columns.as_slice()==[r.column.as_str()]) {
+                || !index.declaration.definition.as_ref().is_some_and(|d|d.kind==(if r.text_reader {2}else{11}) && input.artifact_type==(if r.text_reader {"TEXT_INDEX"}else{"VECTOR_INDEX"}) && d.snapshot==r.snapshot && d.columns.as_slice()==[r.column.as_str()]) {
                 return Err(err("foreign Native index source/publication pair"));
             }
             let (ar,a)=AnchorState::decode(&self.raw(&authoritative_anchor_key(g,&o.execution_id).map_err(err)?)?).map_err(err)?;

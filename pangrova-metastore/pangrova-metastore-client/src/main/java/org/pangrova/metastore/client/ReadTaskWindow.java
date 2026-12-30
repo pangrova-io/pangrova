@@ -163,6 +163,7 @@ public final class ReadTaskWindow {
         }
 
         /** Keep the admitted source for the terminal Native report, including its original split ID. */
+        public static Source nativeText(DataSplit split){return managed(split,"native-text-read-output/v1");}
         public static Source nativeAnn(DataSplit split) { return managed(split, "native-ann-read-output/v1"); }
 
         public static Source iceberg(DataSplit split) {

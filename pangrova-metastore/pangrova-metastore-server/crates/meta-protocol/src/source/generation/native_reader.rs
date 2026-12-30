@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A physical ANN reader is not the generation writer, a generated-column reader or a retention job.
+pub mod text;
 use super::*;
 use crate::managed::iceberg::{IcebergSnapshot, ManagedTableTarget};
 use crate::source::session::SqlOwner;
@@ -12,6 +13,7 @@ const MAX_SQL: usize = 16384;
 /// Other SQL can use the ordinary planner, not this admission.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Request {
+    pub text_reader: bool,
     pub owner: DdlExecutionOwner,
     pub subject: SqlOwner,
     pub acceptance: Hash,
@@ -27,6 +29,7 @@ pub struct Request {
 }
 impl Request {
     pub fn task_shape(&self) -> Result<Hash> {
+        if self.text_reader {return Ok(text::parse(&self.sql,&self.table,&self.column)?.seal());}
         let (metric, k, vector) = exact_topk(&self.sql, &self.table, &self.column)?;
         let mut out = b"PANGROVA-ANN-ORIGINAL-QUERY-V1\0".to_vec();
         out.push(metric);
@@ -41,6 +44,7 @@ impl Request {
         sha256(&v)
     }
     pub fn shape(&self) -> Result<(u8, u16)> {
+        if self.text_reader {let s=text::parse(&self.sql,&self.table,&self.column)?;return Ok((if s.vector_column.is_some(){4}else{3},s.k));}
         parse_topk(&self.sql, &self.table, &self.column)
     }
     pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
@@ -76,7 +80,11 @@ impl Request {
         framed(p, self.sql.as_bytes())
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self> {
+        Self::read_for(r,false)
+    }
+    pub(super) fn read_for(r:&mut Cursor<'_>,text_reader:bool)->Result<Self>{
         Ok(Self {
+            text_reader,
             owner: DdlExecutionOwner::read(r)?,
             subject: SqlOwner::read(r)?,
             acceptance: digest(r)?,
@@ -102,12 +110,12 @@ impl Request {
     }
     pub fn key(&self, g: u64, reverse: bool) -> Result<Vec<u8>> {
         if !reverse {
-            let mut p = prefix_by_execution(g, &self.owner.execution_id)?;
+            let mut p = execution_prefix(g, &self.owner.execution_id,self.text_reader)?;
             p.extend(self.index);
             p.extend(self.generation.to_be_bytes());
             return Ok(p);
         }
-        let mut p = prefix_by_index(g, &self.subject.tenant, &self.index, self.generation)?;
+        let mut p = index_prefix(g, &self.subject.tenant, &self.index, self.generation,self.text_reader)?;
         text(&mut p, &self.owner.execution_id)?;
         Ok(p)
     }
@@ -119,12 +127,18 @@ fn prefix_kind(g: u64, kind: u8) -> Result<Vec<u8>> {
     Ok(p)
 }
 pub fn prefix_by_execution(g: u64, q: &str) -> Result<Vec<u8>> {
-    let mut p = prefix_kind(g, 6)?;
+    execution_prefix(g,q,false)
+}
+pub fn execution_prefix(g:u64,q:&str,text_read:bool)->Result<Vec<u8>>{
+    let mut p=prefix_kind(g,if text_read{10}else{6})?;
     text(&mut p, q)?;
     Ok(p)
 }
 pub fn prefix_by_index(g: u64, t: &str, i: &[u8; 16], n: u32) -> Result<Vec<u8>> {
-    let mut p = prefix_kind(g, 7)?;
+    index_prefix(g,t,i,n,false)
+}
+pub fn index_prefix(g:u64,t:&str,i:&[u8;16],n:u32,text_read:bool)->Result<Vec<u8>>{
+    let mut p=prefix_kind(g,if text_read{11}else{7})?;
     text(&mut p, t)?;
     p.extend(i);
     p.extend(n.to_be_bytes());
@@ -159,8 +173,11 @@ impl Hold {
         Ok(())
     }
     pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self> {
+        Self::read_for(r,false)
+    }
+    pub(super) fn read_for(r:&mut Cursor<'_>,text:bool)->Result<Self>{
         Ok(Self {
-            request: Request::read(r)?,
+            request: Request::read_for(r,text)?,
             issued: r.u64()?,
             published: r.u64()?,
             native_manifest: digest(r)?,
@@ -201,8 +218,11 @@ impl Selection {
         Ok(p)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_for(bytes,false)
+    }
+    pub fn decode_for(bytes:&[u8],text:bool)->Result<Self>{
         let mut r = Cursor::new(bytes);
-        let request = Request::read(&mut r)?;
+        let request = Request::read_for(&mut r,text)?;
         let mode = r.u8()?;
         let rank = match mode {
             0 | 2 => None,

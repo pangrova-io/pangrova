@@ -120,12 +120,17 @@ fn observed(
         return Ok(None);
     };
     let (metric, _) = r.shape().map_err(err)?;
+    if r.text_reader {
+        let shape=model::text::parse(&r.sql,&r.table,&r.column).map_err(err)?;
+        if !policy.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&shape.projected_id)) ||
+           shape.vector_column.as_ref().is_some_and(|name|!policy.columns.iter().any(|c|c.name.eq_ignore_ascii_case(name))) {return Ok(None);}
+    }
     if dir.root_sha256 != root.root_sha256
         || dir.target != *t
-        || row.definition.kind != 11
+        || row.definition.kind != if r.text_reader {2}else{11}
         || row.definition.columns.as_slice() != [r.column.as_str()]
         || row.definition.snapshot != r.snapshot
-        || !row.definition.properties.iter().any(|(k, v)| {
+        || !r.text_reader && !row.definition.properties.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("metric")
                 && v.eq_ignore_ascii_case(if metric == 1 { "L2" } else { "COSINE" })
         })
@@ -158,7 +163,7 @@ fn observed(
         return Ok(None);
     };
     let job = Submission::decode(&bytes).map_err(err)?;
-    if !b.matches(&job).map_err(err)? || job.artifact_type != "VECTOR_INDEX" {
+    if !b.matches(&job).map_err(err)? || job.artifact_type != if r.text_reader {"TEXT_INDEX"}else{"VECTOR_INDEX"} {
         return Ok(None);
     }
     let Some((rev, SourceCell::Generation(done))) = s.table_cell::<SourceCell>(
@@ -229,7 +234,7 @@ pub(super) fn acquire(
         }
         return Ok(Vec::new());
     }
-    let prefix = model::prefix_by_execution(s.generation, &r.owner.execution_id).map_err(err)?;
+    let prefix = model::execution_prefix(s.generation,&r.owner.execution_id,r.text_reader).map_err(err)?;
     let mut count = 0;
     if !s.table_range::<SourceCell>(&prefix, model::MAX_READS, |_, p| {
         count += p.rows.len();
@@ -262,7 +267,8 @@ pub(in crate::source) fn select(
     // No output, bytes, mutation or generation identity is returned by optional discovery.
     if q.probe {
         return Ok((!s.exhausted).then_some(gen::Observation {
-            native_index_reader: Some(vec![u8::from(current.is_some())]),
+            native_index_reader: (!r.text_reader).then(||vec![u8::from(current.is_some())]),
+            native_text_reader: r.text_reader.then(||vec![u8::from(current.is_some())]),
             ..Default::default()
         }));
     }
@@ -295,7 +301,7 @@ pub(in crate::source) fn select(
             ..Default::default()
         }
     };
-    result.native_index_reader = Some(h.canonical().map_err(err)?);
+    if r.text_reader {result.native_text_reader=Some(h.canonical().map_err(err)?);}else{result.native_index_reader=Some(h.canonical().map_err(err)?);}
     Ok(Some(result))
 }
 
@@ -305,8 +311,15 @@ pub(in crate::source) fn retire(
     applied: meta_protocol::storage::PersistedLogId,
     original: &meta_protocol::command::AnchorReceipt,
 ) -> io::Result<(Vec<(Vec<u8>, Vec<u8>)>, Vec<Request>)> {
+    let (mut rows,mut requests)=retire_purpose(view,g,applied,original,false)?;
+    let (text_rows,text_requests)=retire_purpose(view,g,applied,original,true)?;
+    rows.extend(text_rows);requests.extend(text_requests);
+    Ok((rows,requests))
+}
+fn retire_purpose(view:&ReadView<'_>,g:u64,applied:meta_protocol::storage::PersistedLogId,original:&meta_protocol::command::AnchorReceipt,text:bool)
+   ->io::Result<(Vec<(Vec<u8>, Vec<u8>)>,Vec<Request>)>{
     use meta_storage::{ScanStart, StateFamily};
-    let prefix = model::prefix_by_execution(g, &original.execution_id).map_err(err)?;
+    let prefix = model::execution_prefix(g,&original.execution_id,text).map_err(err)?;
     let end = meta_protocol::state::prefix_upper_bound(&prefix).map_err(err)?;
     let mut cursor = view
         .state_cursor(
@@ -337,7 +350,7 @@ pub(in crate::source) fn retire(
                 return Err(err("wrong native index primary index"));
             };
             let r = &hold.request;
-            if r.key(g, false).map_err(err)? != record.key
+            if r.text_reader!=text || r.key(g, false).map_err(err)? != record.key
                 || at > applied.index
                 || r.owner.execution_id != original.execution_id
                 || r.owner.owner_id != original.owner_id

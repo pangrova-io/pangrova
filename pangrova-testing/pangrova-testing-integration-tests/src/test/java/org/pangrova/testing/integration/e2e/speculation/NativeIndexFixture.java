@@ -164,21 +164,38 @@ final class NativeIndexFixture {
 
     private static NativeIndexDeploymentInputs.OutputSettings createCatalog(
             IndependentLocalProcesses processes, IndependentStageStorage storage) throws Exception {
-        var keys = storage.credentials().resolveCredentials();
         String endpoint = storage.sourceProfile().endpoint();
         String bucket = "s3://" + storage.sourceBucket();
-        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-            sql.execute("CREATE CATALOG index_store WITH ('connector'='iceberg','type'='jdbc',"
-                    + "'uri'='" + processes.hostJdbcUrl().replace("'", "''") + "','jdbc.user'='pangrova',"
-                    + "'jdbc.password'='pangrova_test','jdbc.schema-version'='V1',"
-                    + "'warehouse'='" + bucket + "/warehouse','native.storage.s3.endpoint'='" + endpoint + "',"
-                    + "'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
-                    + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'='" + keys.accessKeyId()
-                    + "','native.storage.s3.secret-key'='" + keys.secretAccessKey() + "')");
-        }
+        declareManagedCatalog(processes, storage, "index_store", "warehouse");
         return new NativeIndexDeploymentInputs.OutputSettings(ProcessSecurityAuthority.TENANT,
                 bucket + "/" + PREFIX, StorageType.S3, endpoint, "us-east-1", Map.of("path-style-access", "true"),
                 processes.catalogBinding("index_store").toByteArray(), MAX_BYTES, MAX_BYTES);
+    }
+
+    /** These originals require a real writeable table and a separate output root; neither is a JDBC catalog. */
+    static void createSourceCatalog(IndependentLocalProcesses processes, IndependentStageStorage storage) throws Exception {
+        declareManagedCatalog(processes, storage, "spec_catalog", "native-index-source");
+        processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", org.pangrova.common.client.enums.ResultProtocol.GRPC_TLS);
+    }
+
+    private static void declareManagedCatalog(IndependentLocalProcesses processes, IndependentStageStorage storage,
+            String catalog, String root) throws Exception {
+        if (!java.util.Set.of("spec_catalog", "index_store").contains(catalog)) throw new IllegalArgumentException("Not an index fixture catalog");
+        var keys = storage.credentials().resolveCredentials();
+        var endpoint = URI.create(storage.sourceProfile().endpoint());
+        if (!"https".equalsIgnoreCase(endpoint.getScheme())) throw new IllegalStateException("Expected original TLS object store");
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            sql.execute("CREATE CATALOG " + catalog + " WITH ('connector'='iceberg','type'='meta',"
+                    + "'warehouse'=" + literal("s3://" + ("spec_catalog".equals(catalog)?storage.managedBucket():storage.sourceBucket()) + "/" + root)
+                    + ",'native.storage.s3.endpoint'=" + literal(endpoint.toString())
+                    + ",'native.storage.s3.region'='us-east-1','native.storage.s3.path-style-access'='true',"
+                    + "'native.storage.s3.tls-enabled'='true','native.storage.s3.access-key'=" + literal(keys.accessKeyId())
+                    + ",'native.storage.s3.secret-key'=" + literal(keys.secretAccessKey()) + ")");
+        }
+    }
+
+    private static String literal(String value) {
+        return "'" + value.replace("'", "''") + "'";
     }
 
     Roles sign(Path root, LocalRuntimeArtifacts artifacts, String id, byte[] inventory) throws Exception {

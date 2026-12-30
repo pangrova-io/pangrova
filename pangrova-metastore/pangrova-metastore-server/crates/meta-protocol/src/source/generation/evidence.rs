@@ -181,6 +181,15 @@ pub fn verify_reports(
     publication: &Publication,
     mut select: impl FnMut(u16) -> std::io::Result<Option<Evidence>>,
 ) -> std::io::Result<bool> {
+    // This dedicated path checks every actual Native receipt, physical version
+    // and the complete independently reproducible index manifest. Never use
+    // the ordinary export transcript alone to publish an index.
+    if input.execution_kind=="BUILD" && input.artifact_type=="TEXT_INDEX" {
+        return crate::source::indexing::native::bm25::verify(input,publication,select);
+    }
+    if input.execution_kind == "BUILD" && input.artifact_type == "VECTOR_INDEX" {
+        return crate::source::indexing::native::vector::verify(input, publication, select);
+    }
     // A single-stage native generated-values build has a fixed report per source page,
     // like an export. Other builds and multi-stage graphs have a different publication owner.
     if !matches!(

@@ -52,7 +52,7 @@ final class MetaNativeIndexReads implements QueryDispatcher.PhysicalIndexLookup,
         var catalog=a.catalog(names[0]).orElseThrow(MetaNativeIndexReads::denied);
         var scope=new IndexAuthorityClient.Scope(tenant,principal,a.revision(),names[0],catalog.incarnationId(),catalog.revision(),names[1],names[2]);
         if(!(active.indexAuthority().read(scope,e,wf) instanceof IndexAuthorityClient.Directory directory))throw denied();
-        if(directory.rows().stream().noneMatch(r->r.definition().type()==11))return Optional.empty();
+        if(directory.rows().stream().noneMatch(r->r.definition().type()==11||r.definition().type()==2))return Optional.empty();
         var target=new IcebergInputReader.Target(tenant,principal,a.revision(),names[0],catalog.incarnationId(),catalog.revision(),names[1],names[2]);
         if(!(active.managedIcebergCatalogAuthority().inputs().read(target,Optional.of(directory.tableUuid()),Optional.empty(),Optional.empty(),e,wf)
                 instanceof IcebergInputReader.Input input))throw denied();
@@ -72,6 +72,9 @@ final class MetaNativeIndexReads implements QueryDispatcher.PhysicalIndexLookup,
         try {for(String n:numbers)if(n.trim().length()>32||!Float.isFinite(Float.parseFloat(n.trim())))return false;}catch(NumberFormatException invalid){return false;}
         return true;
     }
+    static boolean fits(int type,String sql,String fqn,String column){
+        return type==11?supported(sql,fqn,column):type==2&&MetaNativeTextQuery.accepts(sql,fqn,column);
+    }
     private static IndexDescriptor descriptor(Bound b, IndexAuthorityClient.Row row,boolean ready){
         var scope=b.directory().scope();var d=row.definition();String snapshot=Long.toString(d.snapshot().snapshotId());
         return new IndexDescriptor(row.id().toString(),d.name(),scope.catalog(),scope.schema(),scope.table(),d.columns(),
@@ -80,16 +83,18 @@ final class MetaNativeIndexReads implements QueryDispatcher.PhysicalIndexLookup,
     }
     private Optional<NativeIndexWindow> verify(Bound b,IndexAuthorityClient.Row row,boolean acquire) throws IOException {
         var s=b.directory().scope();var a=b.access();var d=row.definition();
-        if(d.type()!=11||d.columns().size()!=1||!d.snapshot().equals(b.input().snapshot())
-                ||!supported(b.sql(),String.join(".",s.catalog(),s.schema(),s.table()),d.columns().get(0)))return Optional.empty();
+        if(d.columns().size()!=1||!d.snapshot().equals(b.input().snapshot())
+                ||!fits(d.type(),b.sql(),String.join(".",s.catalog(),s.schema(),s.table()),d.columns().get(0)))return Optional.empty();
         var request=new NativeIndexReader.Request(b.owner(),b.acceptance(),s,b.directory().tableUuid(),new IndexAuthorityClient.Generation(row.id(),row.generation()),
-                d.snapshot(),b.input().signedRosterSha256().orElseThrow(),d.columns().get(0),b.sql());
+                d.snapshot(),b.input().signedRosterSha256().orElseThrow(),d.columns().get(0),b.sql(),d.type()==2);
         var jobs=a.runtime().generationJobs();var end=a.deadline();var wf=a.workflow();
         if(!jobs.nativeIndexPublished(request,end,wf)){a.requireLive();return Optional.empty();}
         var held=acquire?jobs.retainNativeIndex(request,end,wf):jobs.heldNativeIndex(request,end,wf);
         var original=MetaGenerationJobs.restore(held.original());
         var v=MetaNativeIndexEvidence.replayHeld(held,rank->Optional.of(jobs.nativeIndexReceipt(held,rank,end,wf)));
-        var window=new NativeIndexWindow(v.manifest(),original.dispatch(),v.splits(),v.outputs());
+        // Work shards authenticate the complete graph but are never public index objects.
+        var members=v.outputs().stream().filter(o->o.scope()!=org.pangrova.generation.api.enums.GenerationOutputScope.WORK_UNIT).toList();
+        var window=new NativeIndexWindow(v.manifest(),original.dispatch(),v.splits(),members);
         var storage=window.originalBinding().getOriginalIndexStorage();
         org.pangrova.server.bootstrap.NativeIndexDeploymentInputs.requireOriginalJobId(reader.geometry().root(),s.tenant(),held.original().artifact(),
                 held.original().generation(),storage.getRootUri());
@@ -107,11 +112,11 @@ final class MetaNativeIndexReads implements QueryDispatcher.PhysicalIndexLookup,
     }
     @Override public List<IndexDescriptor> candidates(String query,String tenant,String principal,String table,String column,List<SplitSourceDescriptor> sources,Map<String,Long> snapshots){
         try{
-            String sql=originalSql.apply(query);if(sql==null||sql.length()>16384||!supported(sql,table,column))return List.of();
+            String sql=originalSql.apply(query);if(sql==null||sql.length()>16384||!supported(sql,table,column)&&!MetaNativeTextQuery.accepts(sql,table,column))return List.of();
             var b=bind(query,tenant,principal,table,Optional.empty());if(b.isEmpty())return List.of();var selected=b.orElseThrow();
             var entries=new java.util.ArrayList<IndexDescriptor>();
             for(var row:selected.directory().rows()){
-                if(row.definition().type()!=11||!row.definition().columns().equals(List.of(column)))continue;
+                if(!row.definition().columns().equals(List.of(column))||!fits(row.definition().type(),sql,table,column))continue;
                 var planned=descriptor(selected,row,false);
                 if(IndexAwareSplitFetcher.originalPhysicalIndex(planned,sources,snapshots)&&verify(selected,row,true).isPresent())entries.add(descriptor(selected,row,true));
             }

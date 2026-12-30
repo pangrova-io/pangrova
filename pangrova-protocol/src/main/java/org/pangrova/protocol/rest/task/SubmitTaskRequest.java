@@ -36,12 +36,13 @@ public final class SubmitTaskRequest {
     public static final ByteString EXTERNAL_LANCE_READ_PREFIX =
             ByteString.copyFrom(new byte[] {(byte) 0xff, 'L', 'X', 'R'});
     public static final ByteString PROJECTION_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'P', 'R'});
+    public static final ByteString NATIVE_TEXT_PREFIX = ByteString.copyFrom(new byte[]{(byte)255,'I','T','X'});
     public static final ByteString NATIVE_ANN_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'A', 'N'});
     public static final ByteString ICEBERG_SCALAR_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'S', 'C'});
 
     /** Two disjoint signed purposes use the existing managed Iceberg read transport. */
     public static boolean isIcebergRead(ByteString approval) {
-        return approval.startsWith(PROJECTION_PREFIX) || approval.startsWith(ICEBERG_READ_PREFIX) || approval.startsWith(ICEBERG_SCALAR_PREFIX) || approval.startsWith(NATIVE_ANN_PREFIX);
+        return approval.startsWith(PROJECTION_PREFIX) || approval.startsWith(ICEBERG_READ_PREFIX) || approval.startsWith(ICEBERG_SCALAR_PREFIX) || approval.startsWith(NATIVE_ANN_PREFIX) || approval.startsWith(NATIVE_TEXT_PREFIX);
     }
 
     public static final ByteString ICEBERG_READ_PREFIX = ByteString.copyFrom(new byte[] {(byte) 0xff, 'I', 'C', 'E'});
@@ -117,6 +118,7 @@ public final class SubmitTaskRequest {
         }
         approval = exclusive(approval, envelope.getIcebergReadApproval(),
                 envelope.getIcebergReadApproval().startsWith(PROJECTION_PREFIX) ? PROJECTION_PREFIX
+                        : envelope.getIcebergReadApproval().startsWith(NATIVE_TEXT_PREFIX) ? NATIVE_TEXT_PREFIX
                         : envelope.getIcebergReadApproval().startsWith(NATIVE_ANN_PREFIX) ? NATIVE_ANN_PREFIX
                         : envelope.getIcebergReadApproval().startsWith(ICEBERG_SCALAR_PREFIX) ? ICEBERG_SCALAR_PREFIX : ICEBERG_READ_PREFIX);
         approval = exclusive(approval, envelope.getQualityReadApproval(), QUALITY_READ_PREFIX);

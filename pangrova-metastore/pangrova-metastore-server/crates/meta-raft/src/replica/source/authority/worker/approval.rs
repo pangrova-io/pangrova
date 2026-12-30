@@ -21,6 +21,7 @@ impl SignedReadTaskApproval {
     const ICEBERG: &[u8] = b"\xffICE";
 
     const PROJECTED: &[u8]=b"\xffIPR";
+    const NATIVE_TEXT:&[u8]=b"\xffITX";
     const NATIVE_ANN: &[u8] = b"\xffIAN";
     const INDEXED: &[u8] = b"\xffISC";
 
@@ -103,7 +104,7 @@ impl SignedReadTaskApproval {
     }
 
     pub fn is_iceberg(&self) -> bool {
-        self.raw.starts_with(Self::PROJECTED) || self.raw.starts_with(Self::ICEBERG) || self.raw.starts_with(Self::INDEXED) || self.raw.starts_with(Self::NATIVE_ANN)
+        self.raw.starts_with(Self::PROJECTED) || self.raw.starts_with(Self::ICEBERG) || self.raw.starts_with(Self::INDEXED) || self.raw.starts_with(Self::NATIVE_ANN) || self.raw.starts_with(Self::NATIVE_TEXT)
     }
 
     pub(super) fn verify(
@@ -325,14 +326,17 @@ impl SignedReadTaskApproval {
                     number(&mut input)?,digest(&mut input)?)),_=>return None};
             projected=Some(ReadTaskApproval::projected_selection(&reader,spatial,value,sql,index)?);
             (Some(Box::new(reader)),None)
-        } else if self.raw.starts_with(Self::NATIVE_ANN) {
-            input=input.strip_prefix(Self::NATIVE_ANN)?;
+        } else if self.raw.starts_with(Self::NATIVE_ANN) || self.raw.starts_with(Self::NATIVE_TEXT) {
+            let is_text=self.raw.starts_with(Self::NATIVE_TEXT);
+            input=input.strip_prefix(if is_text{Self::NATIVE_TEXT}else{Self::NATIVE_ANN})?;
             let a=meta_protocol::source::generation::ann_task::Task{
                 index:input.split_off(..16)?.try_into().ok()?,
                 generation:u32::from_be_bytes(input.split_off(..4)?.try_into().ok()?),
                 plan:digest(&mut input)?,split:digest(&mut input)?,source:digest(&mut input)?,
                 outputs:digest(&mut input)?,manifest:digest(&mut input)?,query:digest(&mut input)?,hold:digest(&mut input)?,
                 rank:u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?),
+                text:if is_text {Some(meta_protocol::source::generation::text_task::Corpus{
+                    rank:u16::from_be_bytes(input.split_off(..2)?.try_into().ok()?),object:digest(&mut input)?,column:text(&mut input)?})}else{None},
             };
             if !a.valid(){return None}
             native_ann=Some(a);
@@ -407,6 +411,8 @@ impl SignedReadTaskApproval {
             b"pangrova.external-lance-read-task.v1\0".to_vec()
         } else if projected.is_some(){
             b"pangrova.iceberg-projected-source-read-task.v1\0".to_vec()
+        } else if native_ann.as_ref().is_some_and(|a|a.text.is_some()) {
+            b"pangrova.iceberg-native-text-read-task.v1\0".to_vec()
         } else if native_ann.is_some() {
             b"pangrova.iceberg-native-ann-read-task.v1\0".to_vec()
         } else if indexed.is_some() {

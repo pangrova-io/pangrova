@@ -68,7 +68,7 @@ record MetaNativeAnnStage(
                         .equals(bound.schemaIdentity().orElseThrow().tableIdentity()))
             return Optional.empty();
         if (bound.schemaIdentity().orElseThrow().fields().stream()
-                .noneMatch(f -> MetaNativeIndexReads.supported(sql, table, f.name())))
+                .noneMatch(f -> MetaNativeIndexReads.supported(sql, table, f.name()) || MetaNativeTextQuery.accepts(sql,table,f.name())))
             return Optional.empty();
         var access = services.catalogs().read(selected.tenant(), selected.principal());
         var checked = MetaTableReadAuthorization.load(selected, access, Optional.empty());
@@ -91,13 +91,13 @@ record MetaNativeAnnStage(
                 dir.rows().stream()
                         .filter(
                                 row ->
-                                        row.definition().type() == 11
+                                        (row.definition().type() == 11 || row.definition().type()==2)
                                                 && row.definition()
                                                         .snapshot()
                                                         .equals(input.snapshot())
                                                 && row.definition().columns().size() == 1
-                                                && MetaNativeIndexReads.supported(
-                                                        sql,
+                                                && MetaNativeIndexReads.fits(
+                                                        row.definition().type(),sql,
                                                         table,
                                                         row.definition().columns().get(0)))
                         .toList();

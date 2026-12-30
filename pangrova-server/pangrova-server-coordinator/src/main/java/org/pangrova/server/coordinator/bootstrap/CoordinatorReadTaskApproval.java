@@ -253,6 +253,13 @@ record CoordinatorReadTaskApproval(CoordinatorTaskTracker tasks, NativeWriteComm
                     stage.index().flatMap(org.pangrova.metastore.client.IndexAuthorityClient.Row::activeRevision).orElse(0L)),
                     ReadTaskWindow.Source.projected(task));
         }
+        if (org.pangrova.protocol.catalog.NativeTextTaskEvidence.candidate(task)) {
+            if (managedInsert(task) || !embedding.isEmpty() || org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)
+                    || !(state.requireSelectedReadPlan() instanceof MetaNativeAnnStage.Evidence evidence)
+                    || !CanonicalTaskAdmissionSeals.create(task).equals(seal)) throw new SecurityException("Text read lacks its original held SELECT");
+            var event=MetaReadAdmission.require(state,tasks,request);var commitment=state.journalAcceptanceSha256(event);
+            return new Selection(commitment,MetaNativeTextApproval.select(evidence,task,event,commitment),ReadTaskWindow.Source.nativeText(task.getSplits(0)));
+        }
         if (org.pangrova.protocol.catalog.NativeAnnTaskEvidence.candidate(task)) {
             if (managedInsert(task) || !embedding.isEmpty() || org.pangrova.protocol.catalog.RemoteShuffleAdmission.remote(task)
                     || !(state.requireSelectedReadPlan() instanceof MetaNativeAnnStage.Evidence evidence)

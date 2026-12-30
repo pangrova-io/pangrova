@@ -37,6 +37,7 @@ final class MetaNativeIndexReceipts {
                 || completed.isEmpty()
                 || job.expectedPages() != completed.size()
                 || original.pages().size() != completed.size()) throw invalid();
+        if ("TEXT_INDEX".equals(job.artifactType())) return MetaTextIndexReceipts.prepare(original,completed,at);
         var format = BuiltInGenerationOutputFormats.require(job.formatId(), job.artifactType());
         // Current engine's recovered cohort contains source-map ranks only. A shard is never
         // the global/final corpus object. Do not promote partial BM25 or multi-stage outputs.
@@ -99,6 +100,10 @@ final class MetaNativeIndexReceipts {
             }
         }
         if (output.isEmpty() || !seenPages.equals(pages.keySet())) throw invalid();
+        return manifest(job,output,rows,bytes,at);
+    }
+
+    static GenerationManifest manifest(org.pangrova.generation.api.job.GenerationJob job,List<GenerationOutput> output,long rows,long bytes,Instant at){
         var identity =
                 new NativeIndexManifestDigest.Identity(
                         job.tenantId(),

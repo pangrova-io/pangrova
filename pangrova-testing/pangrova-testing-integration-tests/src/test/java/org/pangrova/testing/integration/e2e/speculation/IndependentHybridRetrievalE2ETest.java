@@ -25,13 +25,14 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
 
     @Test
     void matchAndDistanceRankTheSameSnapshot() throws Exception {
-        try (var storage = new IndependentStageStorage();
-                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+        try (var storage = IndependentStageStorage.nativeIndex();
+                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT);
+                var witness=new ProcessNativeTextWitness(processes)) {
             try {
                 processes.allowCatalog("index_store", "default");
                 processes.configureNativeIndex(storage);
                 processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog();
+                NativeIndexFixture.createSourceCatalog(processes, storage);
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                     sql.execute("CREATE TABLE " + SOURCE + " (id BIGINT, content VARCHAR, embedding VECTOR(2))");
                     sql.execute("INSERT INTO " + SOURCE + " VALUES (1, 'distributed', CAST(ARRAY[1.0,2.0] AS ARRAY(FLOAT))),"
@@ -40,14 +41,9 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
                 processes.enrollNativeIndex(NativeIndexFixture.qualifyRetirement(storage, processes));
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                     sql.execute("CREATE INDEX docs_text ON " + SOURCE + " (content) USING INVERTED");
-                    await("published text index").atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
-                        try (var db = processes.metadataDataSource().getConnection();
-                                var query = db.createStatement();
-                                var state = query.executeQuery("SELECT state, stale_reason FROM index_descriptors WHERE index_name='docs_text'")) {
-                            assertThat(state.next()).isTrue();
-                            assertThat(state.getString(1)).as("Index failure %s", state.getString(2)).isEqualTo("READY");
-                        }
-                    });
+                    var first=awaitPublication(processes,"docs_text",-1,1);
+                    assertThat(first.manifest()).isNotBlank();
+                    long selected=System.nanoTime();
                     try (var rows = sql.executeQuery("SELECT id, L2_DISTANCE(embedding, ARRAY[1.0,2.0]) AS distance FROM "
                             + SOURCE + " WHERE MATCH(content, 'distributed') ORDER BY L2_DISTANCE(embedding, ARRAY[1.0,2.0]) LIMIT 1")) {
                         assertThat(rows.next()).isTrue();
@@ -57,8 +53,9 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
                         assertThat(rows.getDouble(2)).isCloseTo(2.0 / 61, org.assertj.core.data.Offset.offset(1e-10));
                         assertThat(rows.next()).isFalse();
                     }
+                    witness.require(selected,true);
+                    var outputs = retainReplacements(processes, storage);
                     var db = processes.metadataDataSource();
-                    var outputs = retainReplacements(db, storage);
                     sql.execute("DROP INDEX docs_text ON " + SOURCE);
                     await("original native index publication physically retired").atMost(Duration.ofMinutes(6))
                             .pollInterval(Duration.ofSeconds(2)).until(() -> sealed(db, outputs));
@@ -74,13 +71,14 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
 
     @Test
     void appendedDocumentsJoinPublishedBaseWithGlobalBm25AndHybridRanks() throws Exception {
-        try (var storage = new IndependentStageStorage();
-                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+        try (var storage = IndependentStageStorage.nativeIndex();
+                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT);
+                var witness=new ProcessNativeTextWitness(processes)) {
             try {
                 processes.allowCatalog("index_store", "default");
                 processes.configureNativeIndex(storage, true);
                 processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog();
+                NativeIndexFixture.createSourceCatalog(processes, storage);
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                     sql.execute("CREATE TABLE " + SOURCE + " (id BIGINT, content VARCHAR, embedding VECTOR(2))");
                     sql.execute("INSERT INTO " + SOURCE + " VALUES "
@@ -90,20 +88,19 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
                 processes.enrollNativeIndex(NativeIndexFixture.qualify(storage, processes));
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
                     sql.execute("CREATE INDEX docs_forward ON " + SOURCE + " (content) USING INVERTED");
-                    var db = processes.metadataDataSource();
-                    var base = awaitPublication(db, -1, 1);
-                    verifyBm25(sql, 2, 2);
+                    var base = awaitPublication(processes, "docs_forward", -1, 1);
+                    long selected=System.nanoTime();verifyBm25(sql, 2, 2);witness.require(selected,false);
                     sql.execute("INSERT INTO " + SOURCE + " VALUES "
                             + "(3, 'distributed distributed distributed', CAST(ARRAY[1.0,2.0] AS ARRAY(FLOAT))),"
                             + "(1, 'distributed storage system', CAST(ARRAY[3.0,2.0] AS ARRAY(FLOAT)))");
-                    var current = awaitPublication(db, base.generation(), 2);
+                    var current = awaitPublication(processes, "docs_forward", base.generation(), 2);
                     assertThat(current.index()).isEqualTo(base.index());
                     assertThat(current.snapshot()).isNotEqualTo(base.snapshot());
                     assertThat(current.manifest()).isNotEqualTo(base.manifest());
                     assertThat(current.corpus()).isNotEqualTo(base.corpus());
                     assertThat(current.sources()).containsAll(base.sources());
-                    verifyBm25(sql, 4, 3, 2, 1);
-                    verifyHybrid(sql);
+                    selected=System.nanoTime();verifyBm25(sql, 4, 3, 2, 1);witness.require(selected,false);
+                    selected=System.nanoTime();verifyHybrid(sql);witness.require(selected,true);
                     sql.execute("DROP INDEX docs_forward ON " + SOURCE);
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
@@ -146,51 +143,45 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
     private record Publication(String index, long generation, String snapshot, String manifest,
                                String corpus, List<String> sources) {}
 
-    private static Publication awaitPublication(DataSource db, long previous, int segments) {
-        return await("forward text publication after " + previous).atMost(Duration.ofSeconds(165))
-                .pollInterval(Duration.ofSeconds(1))
-                .until(() -> publication(db, previous, segments), java.util.Objects::nonNull);
-    }
-
-    private static Publication publication(DataSource db, long previous, int segments) throws SQLException {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT d.index_id,d.generation,j.source_snapshot,j.manifest_sha256,j.published_object_count,
-                       o.object_role,o.source_object_id,o.checksum_sha256,o.exact_revision_version
-                FROM index_descriptors d JOIN artifact_build_jobs j
-                  ON j.tenant_id=d.tenant_id AND j.artifact_id=d.index_id AND j.staging_generation=d.generation::text
-                JOIN artifact_build_outputs o ON o.tenant_id=j.tenant_id AND o.job_id=j.job_id
-                WHERE d.tenant_id=? AND d.index_name='docs_forward' AND d.state='READY' AND d.generation>?
-                  AND j.state='PUBLISHED' AND j.artifact_type='TEXT_INDEX' AND o.object_scope<>'WORK_UNIT'
-                """)) {
-            query.setString(1, ProcessSecurityAuthority.TENANT);
-            query.setLong(2, previous);
-            try (var rows = query.executeQuery()) {
-                if (!rows.next()) return null;
-                var index = rows.getString("index_id");
-                long generation = rows.getLong("generation");
-                var snapshot = rows.getString("source_snapshot");
-                var manifest = rows.getString("manifest_sha256");
-                var postings = new ArrayList<String>();
-                var locators = new ArrayList<String>();
-                var corpus = new ArrayList<String>();
-                do {
-                    assertThat(rows.getString("manifest_sha256")).isNotBlank().isEqualTo(manifest);
-                    assertThat(rows.getLong("published_object_count")).isEqualTo(2L * segments + 1);
-                    assertThat(rows.getString("exact_revision_version")).isNotBlank().isNotEqualTo("null");
-                    var source = rows.getString("source_object_id");
-                    switch (rows.getString("object_role")) {
-                        case "BM25_POSTINGS" -> postings.add(source);
-                        case "ROW_LOCATORS" -> locators.add(source);
-                        case "BM25_CORPUS_STATS" -> corpus.add(rows.getString("checksum_sha256"));
-                        default -> throw new AssertionError("Unexpected published text role");
+    private static Publication awaitPublication(IndependentLocalProcesses processes,String name,long previous,int segments) {
+        return await("complete Native text publication after " + previous).atMost(Duration.ofSeconds(165))
+                .pollInterval(Duration.ofSeconds(1)).until(()->{
+                    var issuer=processes.stageAuthority();
+                    var cut=issuer.meta().nativeIndex(issuer.coordinator(),SOURCE,name);
+                    var proof=org.pangrova.server.coordinator.bootstrap.MetaNativeIndexFixture.verify(cut);
+                    var desc=proof.descriptor();
+                    if(desc.generation()<=previous||proof.manifest().isEmpty())return null;
+                    var manifest=proof.manifest().orElseThrow();
+                    assertThat(desc.state()).isEqualTo(org.pangrova.indexing.api.enums.IndexState.READY);
+                    assertThat(manifest.tenantId()).isEqualTo(ProcessSecurityAuthority.TENANT);
+                    assertThat(manifest.sourceId()).isEqualTo(SOURCE);
+                    assertThat(manifest.artifactType()).isEqualTo("TEXT_INDEX");
+                    assertThat(manifest.artifactId()).isEqualTo(desc.indexId());
+                    assertThat(manifest.generation()).isEqualTo(Integer.toString(desc.generation()));
+                    assertThat(manifest.sourceSnapshot()).isEqualTo(desc.buildSnapshotId());
+                    var postings=new ArrayList<String>();var locators=new ArrayList<String>();var corpus=new ArrayList<String>();
+                    long bytes=0;
+                    for(var output:proof.outputs()){
+                        var revision=output.exactRevision().orElseThrow();
+                        assertThat(revision.matchesLocation(output.opaqueUri(),output.sizeBytes())).isTrue();
+                        assertThat(revision.provider()).isEqualTo(org.pangrova.common.enums.StorageType.S3);
+                        if(output.scope()==org.pangrova.generation.api.enums.GenerationOutputScope.WORK_UNIT){
+                            assertThat(output.objectRole()).isEqualTo("BM25_STATS_SHARD");continue;
+                        }
+                        bytes=Math.addExact(bytes,output.sizeBytes());
+                        switch(output.objectRole()){
+                            case "BM25_POSTINGS" -> {assertThat(output.scope().name()).isEqualTo("SOURCE_OBJECT");postings.add(output.sourceObjectId());}
+                            case "ROW_LOCATORS" -> {assertThat(output.scope().name()).isEqualTo("SOURCE_OBJECT");locators.add(output.sourceObjectId());}
+                            case "BM25_CORPUS_STATS" -> {assertThat(output.scope().name()).isEqualTo("GENERATION");corpus.add(output.checksumSha256());}
+                            default -> throw new AssertionError("Unexpected published text role: "+output.objectRole());
+                        }
                     }
-                } while (rows.next());
-                assertThat(postings).hasSize(segments).doesNotHaveDuplicates()
-                        .containsExactlyInAnyOrderElementsOf(locators);
-                assertThat(corpus).hasSize(1);
-                return new Publication(index, generation, snapshot, manifest, corpus.get(0), List.copyOf(postings));
-            }
-        }
+                    assertThat(postings).hasSize(segments).doesNotHaveDuplicates().containsExactlyInAnyOrderElementsOf(locators);
+                    assertThat(postings).containsExactlyInAnyOrderElementsOf(proof.splits().keySet());
+                    assertThat(corpus).hasSize(1);assertThat(manifest.objectCount()).isEqualTo(2L*segments+1);
+                    assertThat(manifest.totalBytes()).isEqualTo(bytes);
+                    return new Publication(desc.indexId(),desc.generation(),manifest.sourceSnapshot(),manifest.manifestSha256(),corpus.get(0),List.copyOf(postings));
+                },java.util.Objects::nonNull);
     }
 
     private record Output(String tenant, String job, String manifest, String key, String version, String successor) {
@@ -208,57 +199,37 @@ class IndependentHybridRetrievalE2ETest extends ContainerTestBase {
         }
     }
 
-    private static List<Output> retainReplacements(DataSource db, IndependentStageStorage storage) throws SQLException {
-        var result = new ArrayList<Output>();
-        try (var connection = db.getConnection(); var sql = connection.createStatement();
-             var rows = sql.executeQuery("""
-                     SELECT j.tenant_id,j.job_id,j.manifest_sha256,j.published_object_count,j.published_total_bytes,
-                            o.exact_revision_key,o.exact_revision_version,o.checksum_sha256,o.size_bytes,
-                            o.object_scope,o.object_role
-                     FROM index_descriptors d JOIN artifact_build_jobs j
-                       ON j.tenant_id=d.tenant_id AND j.artifact_id=d.index_id
-                           AND j.staging_generation=d.generation::text
-                     JOIN artifact_build_outputs o ON o.job_id=j.job_id AND o.tenant_id=j.tenant_id
-                     WHERE d.index_name='docs_text' AND d.state='READY' AND j.state='PUBLISHED'
-                       AND j.artifact_type='TEXT_INDEX' AND o.exact_revision_provider='S3'
-                       AND j.native_index_reclaimed_at IS NULL AND o.native_index_reclaimed_at IS NULL
-                     """)) {
-            long count = 0;
-            long total = 0;
-            long publishedBytes = 0;
-            var publishedRoles = new ArrayList<String>();
-            var intermediateRoles = new ArrayList<String>();
-            var client = storage.objects();
-            var bucket = storage.sourceBucket();
-            while (rows.next()) {
-                count = rows.getLong("published_object_count");
-                total = rows.getLong("published_total_bytes");
-                var role = rows.getString("object_role");
-                if ("WORK_UNIT".equals(rows.getString("object_scope"))) {
-                    intermediateRoles.add(role);
-                } else {
-                    publishedBytes = Math.addExact(publishedBytes, rows.getLong("size_bytes"));
-                    publishedRoles.add(role);
-                }
-                String key = rows.getString("exact_revision_key");
-                String version = rows.getString("exact_revision_version");
-                assertThat(key).startsWith(NativeIndexFixture.PREFIX + "/");
-                var bytes = client.getObjectAsBytes(r -> r.bucket(bucket).key(key).versionId(version));
-                assertThat(bytes.response().versionId()).isEqualTo(version);
-                assertThat(bytes.response().contentLength()).isEqualTo(rows.getLong("size_bytes"));
-                assertThat(Sha256Digests.sha256Hex(bytes.asByteArray())).isEqualTo(rows.getString("checksum_sha256"));
-                var next = client.putObject(r -> r.bucket(bucket).key(key), RequestBody.fromString("independent successor"));
-                assertThat(next.versionId()).isNotBlank().isNotIn("null", version);
-                result.add(new Output(rows.getString("tenant_id"), rows.getString("job_id"),
-                        rows.getString("manifest_sha256"), key, version, next.versionId()));
-            }
-            assertThat(publishedRoles).containsExactlyInAnyOrder("BM25_CORPUS_STATS", "BM25_POSTINGS", "ROW_LOCATORS")
-                    .hasSize(Math.toIntExact(count));
-            assertThat(publishedBytes).isEqualTo(total);
-            assertThat(intermediateRoles).containsExactly("BM25_STATS_SHARD");
-            assertThat(result).hasSize(publishedRoles.size() + intermediateRoles.size());
-            assertThat(result).extracting(Output::key).doesNotHaveDuplicates();
+    /** Obtain all original outputs, including private build shards, from the original signed
+     * DDL and complete Native receipt cohort. The replacement PUT is then independently
+     * observed on the versioned source bucket and is not a retirement proof. */
+    private static List<Output> retainReplacements(IndependentLocalProcesses processes,IndependentStageStorage storage)throws Exception {
+        var issuer=processes.stageAuthority();
+        var cut=issuer.meta().nativeIndex(issuer.coordinator(),SOURCE,"docs_text");
+        var proof=org.pangrova.server.coordinator.bootstrap.MetaNativeIndexFixture.verify(cut);
+        var m=proof.manifest().orElseThrow();var original=cut.original().orElseThrow();
+        assertThat(m.tenantId()).isEqualTo(ProcessSecurityAuthority.TENANT);
+        assertThat(m.jobId()).isEqualTo(original.job());assertThat(m.artifactId()).isEqualTo(proof.descriptor().indexId());
+        assertThat(m.artifactType()).isEqualTo("TEXT_INDEX");assertThat(m.sourceId()).isEqualTo(SOURCE);
+        assertThat(m.manifestSha256()).isEqualTo(cut.header().publication().orElseThrow().publication().manifest());
+        var result=new ArrayList<Output>();long publishedBytes=0;
+        var publishedRoles=new ArrayList<String>();var intermediateRoles=new ArrayList<String>();
+        var client=storage.objects();String bucket=storage.sourceBucket();
+        for(var o:proof.outputs()){
+            var rev=o.exactRevision().orElseThrow();assertThat(rev.provider()).isEqualTo(org.pangrova.common.enums.StorageType.S3);
+            String key=rev.objectKey(), version=rev.versionId();
+            assertThat(key).startsWith(NativeIndexFixture.PREFIX+"/");assertThat(o.opaqueUri()).isEqualTo("s3://"+bucket+"/"+key);
+            if(o.scope()==org.pangrova.generation.api.enums.GenerationOutputScope.WORK_UNIT)intermediateRoles.add(o.objectRole());
+            else {publishedBytes=Math.addExact(publishedBytes,o.sizeBytes());publishedRoles.add(o.objectRole());}
+            var bytes=client.getObjectAsBytes(r->r.bucket(bucket).key(key).versionId(version));
+            assertThat(bytes.response().versionId()).isEqualTo(version);
+            assertThat(bytes.response().contentLength()).isEqualTo(o.sizeBytes());assertThat(Sha256Digests.sha256Hex(bytes.asByteArray())).isEqualTo(o.checksumSha256());
+            var next=client.putObject(r->r.bucket(bucket).key(key),RequestBody.fromString("independent successor"));
+            assertThat(next.versionId()).isNotBlank().isNotIn("null",version);
+            result.add(new Output(m.tenantId(),m.jobId(),m.manifestSha256(),key,version,next.versionId()));
         }
+        assertThat(publishedRoles).containsExactlyInAnyOrder("BM25_CORPUS_STATS","BM25_POSTINGS","ROW_LOCATORS").hasSize(Math.toIntExact(m.objectCount()));
+        assertThat(publishedBytes).isEqualTo(m.totalBytes());assertThat(intermediateRoles).containsExactly("BM25_STATS_SHARD");
+        assertThat(result).hasSize(publishedRoles.size()+intermediateRoles.size());assertThat(result).extracting(Output::key).doesNotHaveDuplicates();
         return List.copyOf(result);
     }
 

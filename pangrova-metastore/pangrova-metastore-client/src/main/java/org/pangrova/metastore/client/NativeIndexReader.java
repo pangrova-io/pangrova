@@ -21,7 +21,10 @@ public final class NativeIndexReader {
     private NativeIndexReader() {}
     public record Request(DdlOwner owner, String acceptance, IndexAuthorityClient.Scope scope, UUID tableId,
             IndexAuthorityClient.Generation index, IcebergInputReader.Snapshot snapshot, String sourceRoster,
-            String column,String originalSql) {
+            String column,String originalSql,boolean textReader) {
+        public Request(DdlOwner owner,String acceptance,IndexAuthorityClient.Scope scope,UUID table,
+                IndexAuthorityClient.Generation index,IcebergInputReader.Snapshot snapshot,String roster,
+                String column,String originalSql){this(owner,acceptance,scope,table,index,snapshot,roster,column,originalSql,false);}
         public Request {
             Objects.requireNonNull(owner);Objects.requireNonNull(scope);Objects.requireNonNull(index);
             Objects.requireNonNull(snapshot);Objects.requireNonNull(column);Objects.requireNonNull(originalSql);
@@ -58,7 +61,7 @@ public final class NativeIndexReader {
             String manifest=hash(in),reports=hash(in);long seconds=in.readLong();int nanos=in.readInt();
             if(issued<=0||published<=issued||published>=at||nanos<0||nanos>=1_000_000_000||in.read()!=-1
                     ||!s.tenant().equals(r.scope().tenant()) || !s.artifact().equals(r.index().index().toString())
-                    ||!s.generation().equals(Integer.toString(r.index().generation())) || !s.artifactType().equals("VECTOR_INDEX"))throw invalid();
+                    ||!s.generation().equals(Integer.toString(r.index().generation())) || !s.artifactType().equals(r.textReader()?"TEXT_INDEX":"VECTOR_INDEX"))throw invalid();
             return new Held(r,s,issued,new GenerationClient.Publication(manifest,reports,Instant.ofEpochSecond(seconds,nanos),published),bytes);
         }
     }

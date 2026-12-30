@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Original signed Index DDL and its Native Generation job commit together.
 //! This is a binding, not a second queue, an output or a READY declaration.
+pub mod vector;
+pub mod bm25;
 use super::*;
 use crate::source::generation::Submission;
 
@@ -35,6 +37,7 @@ impl Launch {
         ));
         if s.execution_kind != "BUILD"
             || s.artifact_type != kind
+            || kind=="TEXT_INDEX" && bm25::Graph::parse(s).is_none()
             || s.tenant != i.target.tenant
             || s.principal != i.principal
             || s.artifact != name

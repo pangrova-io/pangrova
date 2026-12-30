@@ -67,7 +67,7 @@ public final class PublishedGenerationBindingResolver {
             Map<String,GenerationSplit> splits,List<GenerationOutput> outputs) {
         public NativeIndexWindow {
             splits=Map.copyOf(splits);outputs=List.copyOf(outputs);
-            if (!GenerationOutputTypeIds.VECTOR_INDEX.equals(manifest.artifactType()) || splits.isEmpty()
+            if (!isIndex(manifest.artifactType()) || splits.isEmpty()
                     || manifest.dependencySet().nativeSourceIdentity(manifest.sourceId(),manifest.sourceSnapshot()).isEmpty()
                     || manifest.dependencySet().nativeGeneratedVectorIdentity(manifest.sourceId(),manifest.sourceSnapshot()).isPresent()
                     || !manifest.jobId().equals(dispatch.jobId()) || !manifest.tenantId().equals(dispatch.tenantId())
@@ -90,7 +90,7 @@ public final class PublishedGenerationBindingResolver {
     }
     public Optional<ResolvedTemplate> resolvePhysicalIndex(GenerationResolutionIntent intent,List<DataSplit> splits,Optional<LiveRead> reader){
         if(foreground==null)return resolveTemplate(intent,splits);
-        if(nativeIndexes==null||reader.isEmpty()||!GenerationOutputTypeIds.VECTOR_INDEX.equals(intent.artifactType()))return Optional.empty();
+        if(nativeIndexes==null||reader.isEmpty()||!isIndex(intent.artifactType()))return Optional.empty();
         var original=nativeIndexes.open(intent.tenantId(),reader.orElseThrow(),intent.sourceId(),intent.sourceSnapshot(),intent.artifactId(),intent.generation());
         if(original.isEmpty())return Optional.empty();
         var v=original.orElseThrow();PublishedGenerationBindingValidator.validateManifest(intent,v.manifest());
@@ -379,7 +379,7 @@ public final class PublishedGenerationBindingResolver {
             for(var op:bindings)for(var artifact:op.getArtifactsList()){
                 if(isGenerated(artifact.getArtifactType()))continue;
                 var owner=live.orElseThrow();
-                if(!owner.anchor().executionId().equals(executionId)||!GenerationOutputTypeIds.VECTOR_INDEX.equals(artifact.getArtifactType()))throw Overlay.invalidOverlay();
+                if(!owner.anchor().executionId().equals(executionId)||!isIndex(artifact.getArtifactType()))throw Overlay.invalidOverlay();
                 var read=publicationRead(artifact);
                 var v=nativeIndexes.open(tenantId,owner,read.sourceId(),read.sourceSnapshot(),read.artifactId(),read.generation()).orElseThrow();
                 if(!v.template().binding().equals(artifact))throw Overlay.invalidOverlay();

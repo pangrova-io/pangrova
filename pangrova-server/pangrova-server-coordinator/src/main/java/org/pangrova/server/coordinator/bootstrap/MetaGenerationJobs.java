@@ -88,8 +88,9 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         int rank = work.nextPage().orElseThrow();
         String pageId = work.initial().get(rank).id();
         var page = original.pages().stream().filter(p -> p.pageId().equals(pageId)).findFirst().orElseThrow();
-        if (!page.dependencyPageIds().isEmpty()) {
-            throw new IllegalStateException("A dependent generation page requires an accepted predecessor");
+        if (!page.dependencyPageIds().isEmpty() && MetaGenerationReceipts.textDependencies(client,work,original,page,deadline,workflow).isEmpty()) {
+            // A missing original Native precursor means not yet ready, not a failed job.
+            return Optional.empty();
         }
         var owner = MetaQueryOwner.from(active).requireOwner(anchor, execution, deadline);
         Instant expiry = expiry(anchor, duration, now);
@@ -354,7 +355,7 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
         var dispatch = original.dispatch();
         if (work.cancelled().isPresent() || work.publication().isPresent() || !lease.expiresAt().isAfter(now)
                 || !dispatch.stageGraph().exchanges().isEmpty() || lease.attemptId() != 0
-                || !lease.dependencyPageIds().isEmpty() || !page.dependencyPageIds().isEmpty()
+                || !lease.dependencyPageIds().equals(page.dependencyPageIds())
                 || page.stageId() != lease.stageId() || page.partitionId() != lease.partitionId()
                 || page.kind() != lease.kind() || page.pageOrdinal() != lease.pageOrdinal()
                 || !page.splits().equals(lease.splits())) {
@@ -370,9 +371,11 @@ final class MetaGenerationJobs implements GenerationPublicationRecovery, Generat
                         org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PublishedInput>of()
                 : Objects.requireNonNull(datasetDispatch, "No original Dataset publication authority configured")
                         .prepare(active, original, lease, deadline, workflow);
+        var dependencies=page.dependencyPageIds().isEmpty()?List.<GenerationOutput>of():MetaGenerationReceipts.textDependencies(active.generationJobs(),work,original,page,deadline,workflow)
+                .orElseThrow(()->new IllegalStateException("Text index predecessor no longer selects its exact output"));
         var authority = new Current(dispatch, lease.executionAnchor(), grant.roles());
         return prepare.apply(new org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore
-                .PreparedPartition(authority, original.job(), lease, publications, List.of(), List.of()));
+                .PreparedPartition(authority, original.job(), lease, publications, dependencies, List.of()));
     }
 
     private static Instant expiry(ExecutionAnchor anchor, Duration duration, Instant now) {

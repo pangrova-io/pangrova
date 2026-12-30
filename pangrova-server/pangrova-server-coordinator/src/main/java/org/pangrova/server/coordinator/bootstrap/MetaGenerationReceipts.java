@@ -103,6 +103,34 @@ final class MetaGenerationReceipts {
         return receipts.stream().map(MetaTabularManifest.Completed::receipt).toList();
     }
 
+    /** A ready reducer has exactly one immutable, already-COMMITTED statistics shard for every frozen predecessor. */
+    static Optional<List<GenerationOutput>> textDependencies(GenerationClient client,GenerationClient.Work work,
+            MetaGenerationJobs.Original original,GenerationPage page,Instant deadline,MetaCallDeadline workflow) {
+        if (!"TEXT_INDEX".equals(original.job().artifactType()) || !"pangrova.bm25.segment".equals(original.job().formatId())
+                || !original.job().jobId().startsWith("index-build:tenant-")
+                || !(page.kind()==org.pangrova.generation.api.enums.GenerationPageKind.GENERATION_FINALIZE
+                    ||page.kind()==org.pangrova.generation.api.enums.GenerationPageKind.DEPENDENCY_REDUCE)
+                || page.dependencyPageIds().isEmpty() || page.dependencyPageIds().size()>64 || !page.splits().isEmpty()) {
+            throw new IllegalStateException("No original text dependency grant");
+        }
+        var ranks=work.initial();var result=new ArrayList<GenerationOutput>();
+        var keys=new java.util.HashSet<String>();
+        for(var id:page.dependencyPageIds()) {
+            int n=MetaGenerationJobs.position(work,id);var parent=ranks.get(n);
+            if(parent.stage()>=page.stageId())throw new IllegalStateException("Not an earlier text stage");
+            var done=client.completion(work,n,deadline,workflow);
+            if(done.isEmpty())return Optional.empty();
+            var one=replay(List.of(parent),original,false,ignored->done);
+            if(one.size()!=1)throw new IllegalStateException("Expected an original Native predecessor completion");
+            var shards=one.get(0).receipt().outputs().stream().filter(v->"BM25_STATS_SHARD".equals(v.objectRole())
+                    &&v.scope()==org.pangrova.generation.api.enums.GenerationOutputScope.WORK_UNIT).toList();
+            if(shards.size()!=1||!shards.get(0).sourceObjectId().equals(id)||shards.get(0).exactRevision().isEmpty()
+                    ||!keys.add(shards.get(0).opaqueUri()))throw new IllegalStateException("Mismatch in original BM25 predecessor roster");
+            result.add(shards.get(0));
+        }
+        return Optional.of(List.copyOf(result));
+    }
+
     private static List<MetaTabularManifest.Completed> replay(GenerationClient client, GenerationClient.Work work,
             MetaGenerationJobs.Original original, Instant deadline, MetaCallDeadline workflow) {
         return replay(work.initial(),original,work.cancelled().isPresent() || work.failed().isPresent(),rank->client.completion(work,rank,deadline,workflow));
@@ -182,7 +210,11 @@ final class MetaGenerationReceipts {
                         owner.getFencingToken()));
         var graph = original.dispatch().stageGraph();
         var stage = graph.requireStage(page.stageId());
-        if (!stage.publicationOutput()) throw new IllegalArgumentException("Page is not a publication output");
+        boolean textReduction = "TEXT_INDEX".equals(job.artifactType()) && "pangrova.bm25.segment".equals(job.formatId())
+                && original.job().jobId().startsWith("index-build:tenant-")
+                && page.kind()==org.pangrova.generation.api.enums.GenerationPageKind.DEPENDENCY_REDUCE
+                && !page.dependencyPageIds().isEmpty() && page.dependencyPageIds().size()<=64;
+        if (!stage.publicationOutput() && !textReduction) throw new IllegalArgumentException("Page is not a publication output");
         var selected = TabularOutputCohortContract.fromFrozenStage(stage, job.artifactId(), job.stagingGeneration(),
                 job.sourceId(), job.sourceSnapshot());
         byte[] bytes = raw.toByteArray();

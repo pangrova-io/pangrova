@@ -575,7 +575,9 @@ public class TaskManager implements AutoCloseable, LanceMaintenanceTaskPort {
                 throw new TaskAdmissionAuthorityException(TaskAdmissionAuthorityReason.DENIED,
                         "Iceberg approvals require an independent Meta authority");
             }
-            var seal = approval.startsWith(SubmitTaskRequest.NATIVE_ANN_PREFIX)
+            var seal = approval.startsWith(SubmitTaskRequest.NATIVE_TEXT_PREFIX)
+                    ? org.pangrova.protocol.catalog.NativeTextTaskEvidence.require(task,approval)
+                    : approval.startsWith(SubmitTaskRequest.NATIVE_ANN_PREFIX)
                     ? org.pangrova.protocol.catalog.NativeAnnTaskEvidence.require(task, approval)
                     : IcebergReadTaskContract.require(task, approval);
             verifyWorkerExecutionIdentity(task.getAttempt());

@@ -9,6 +9,7 @@ pub mod multipart;
 pub mod planning;
 pub mod reader;
 pub mod native_reader;
+pub mod text_task;
 pub mod ann_task;
 pub mod dataset;
 use crate::{
@@ -152,7 +153,7 @@ pub struct Submission {
 impl Submission {
     /// Only original append-scoped BUILD and the ordinary tabular EXPORT can recover from final Native receipts.
     pub fn recoverable_publication(&self)->bool {
-        self.execution_kind=="BUILD" && self.artifact_type=="VECTOR_INDEX" && self.idempotency.starts_with("index-build:tenant-")
+        self.execution_kind=="BUILD" && matches!(self.artifact_type.as_str(), "VECTOR_INDEX"|"TEXT_INDEX") && self.idempotency.starts_with("index-build:tenant-")
             || self.execution_kind=="EXPORT" || self.execution_kind=="BUILD" && self.artifact_type=="GENERATED_COLUMN_VALUES"
             && self.idempotency.starts_with(append::PREFIX)
     }
@@ -383,7 +384,7 @@ impl Cell {
             }
             Record::Dataset(reverse,h)=>{p.push(if *reverse {23}else{22});h.append(p)?;}
             Record::Planning(v) => {p.push(15);v.append(p)?;}
-            Record::NativeIndexReader(reverse,h)=>{p.push(if *reverse{21}else{20});h.append(p)?;}
+            Record::NativeIndexReader(reverse,h)=>{p.push(match (h.request.text_reader,*reverse){(true,true)=>27,(true,false)=>26,(false,true)=>21,(false,false)=>20});h.append(p)?;}
             Record::Reader(reverse,v) => {
                 let tag = match (v.grant_shape.is_some(), *reverse) { (false,false)=>16, (false,true)=>17, (true,false)=>18, (true,true)=>19 };
                 p.push(tag);
@@ -470,6 +471,7 @@ impl Cell {
                 claimed: r.u16()?,
                 total: r.u16()?,
             },
+            k @ (26|27)=>Record::NativeIndexReader(k==27,Box::new(native_reader::Hold::read_for(r,true)?)),
             k @ (20|21)=>Record::NativeIndexReader(k==21,Box::new(native_reader::Hold::read(r)?)),
             k @ (22|23)=>Record::Dataset(k==23,Box::new(dataset::Hold::read(r)?)),
             k @ (16|17|18|19) => {
@@ -711,6 +713,7 @@ pub struct Observation {
     pub generated_publication:Option<Vec<u8>>,
     pub dataset_publication:Option<Vec<u8>>,
     pub native_index_reader:Option<Vec<u8>>,
+    pub native_text_reader:Option<Vec<u8>>,
     pub generated_hold: Option<Vec<u8>>,
     pub original: Option<Vec<u8>>,
     pub grant: Option<([u8; 32], Vec<String>)>,

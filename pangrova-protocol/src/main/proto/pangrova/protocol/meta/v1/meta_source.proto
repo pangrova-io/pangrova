@@ -2558,6 +2558,7 @@ message ReadGenerationRequest {
     bytes generated_reader = 9;
     bytes dataset_reader = 10;
     bytes native_index_reader = 11;
+    bytes native_text_reader = 12; // Original MATCH/BM25 read, never an ANN authority.
   }
 }
 message GenerationCandidate {
@@ -2594,6 +2595,7 @@ message GenerationObservation {
   optional bytes generated_publication = 15;
   optional bytes dataset_publication = 16;
   bytes native_index_reader = 17;
+  bytes native_text_reader = 20; // Original held inverted index and complete published corpus.
   GenerationReportedProgress reported_progress = 18;
   GenerationFailedPage failed_page = 19; // Terminal original failed page, distinct from Native completion/cancel.
 }

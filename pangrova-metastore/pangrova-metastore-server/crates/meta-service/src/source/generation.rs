@@ -17,6 +17,7 @@ pub(super) async fn read(
     use meta_protocol::source::generation::Position;
     use wire::read_generation_request::Selector;
     let query = match required(request.selector.clone(), "generation selection")? {
+        Selector::NativeTextReader(bytes)=>Query::NativeIndexReader(Box::new(meta_protocol::source::generation::native_reader::Selection::decode_for(&bytes,true).map_err(|_|invalid("invalid original text index reader"))?)),
         Selector::NativeIndexReader(bytes)=>Query::NativeIndexReader(Box::new(meta_protocol::source::generation::native_reader::Selection::decode(&bytes).map_err(|_|invalid("invalid Native index reader"))?)),
         Selector::DatasetReader(bytes)=>Query::Dataset(Box::new(meta_protocol::source::generation::dataset::Selection::decode(&bytes).map_err(|_|invalid("invalid retained Dataset source"))?)),
         Selector::GeneratedReader(bytes) => Query::Reader(Box::new(meta_protocol::source::generation::reader::Selection::decode(&bytes)
@@ -119,6 +120,7 @@ pub(super) async fn read(
             generated_publication: v.value.generated_publication,
             dataset_publication: v.value.dataset_publication,
             native_index_reader:v.value.native_index_reader.unwrap_or_default(),
+            native_text_reader:v.value.native_text_reader.unwrap_or_default(),
             failed_page:v.value.failed.map(|(f,reason,at)| wire::GenerationFailedPage{rank:u32::from(f.position),
                 lease_fence:f.fence,reason_sha256:reason.to_vec(),failed_at:Some(wire_time(at)),reported_count:u32::from(f.reported)}),
             reported_progress: v.value.reported.map(|(completed_pages, expected_pages, revision, at)| wire::GenerationReportedProgress {

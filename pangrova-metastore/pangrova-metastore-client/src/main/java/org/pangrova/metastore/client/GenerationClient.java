@@ -143,15 +143,15 @@ public final class GenerationClient {
 
     public boolean nativeIndexPublished(NativeIndexReader.Request request,Instant end,MetaCallDeadline workflow) {
         var probe=ByteString.copyFrom(encode(out->{out.write(request.body());out.writeByte(2);}));
-        var page=read(ReadGenerationRequest.newBuilder().setNativeIndexReader(probe),end,workflow);
-        if(page.hasOriginal()||page.hasCompletion()||page.hasGrant()||page.getNativeIndexReader().size()!=1||page.hasNext()||page.hasNextPage()||page.getCandidatesCount()!=0)
+        var page=read(indexSelector(request,probe),end,workflow);
+        if(page.hasOriginal()||page.hasCompletion()||page.hasGrant()||indexHolding(request,page).size()!=1||page.hasNext()||page.hasNextPage()||page.getCandidatesCount()!=0)
             throw invalid("Foreign Native index discovery");
-        return switch(page.getNativeIndexReader().byteAt(0)){case 0->false;case 1->true;default->throw invalid("Unrecognized Native index state");};
+        return switch(indexHolding(request,page).byteAt(0)){case 0->false;case 1->true;default->throw invalid("Unrecognized Native index state");};
     }
     /** An original foreground SQL reader, not the builder or a generated-column overlay. */
     public NativeIndexReader.Held retainNativeIndex(NativeIndexReader.Request request,Instant end,MetaCallDeadline workflow) throws IOException {
         if (!certificate.equals(ByteString.copyFrom(digestBytes(request.owner().coordinatorCertificate())))) throw invalid("Foreign index reader certificate");
-        long at=mutate(encode(out->{out.writeByte(12);out.write(request.body());}),end,workflow);
+        long at=mutate(encode(out->{out.writeByte(request.textReader()?13:12);out.write(request.body());}),end,workflow);
         return heldNativeIndex(request,at,end,workflow);
     }
     /** A physical dispatch may only reopen already committed holds. It is never a new issuer. */
@@ -160,21 +160,27 @@ public final class GenerationClient {
     }
     private NativeIndexReader.Held heldNativeIndex(NativeIndexReader.Request request,long at,Instant end,MetaCallDeadline workflow) throws IOException {
         if (!certificate.equals(ByteString.copyFrom(digestBytes(request.owner().coordinatorCertificate())))) throw invalid("Foreign index reader certificate");
-        var page=read(ReadGenerationRequest.newBuilder().setNativeIndexReader(request.selection(-1)),end,workflow);
-        if (page.getNativeIndexReader().isEmpty()||!page.hasOriginal()||page.hasCompletion()||page.hasGrant()||page.hasNext()||page.hasNextPage()
+        var page=read(indexSelector(request,request.selection(-1)),end,workflow);
+        if (indexHolding(request,page).isEmpty()||!page.hasOriginal()||page.hasCompletion()||page.hasGrant()||page.hasNext()||page.hasNextPage()
                 || page.getCandidatesCount()!=0||page.getApplied().getIndex()<at) throw invalid("Original index retention is unavailable");
-        return NativeIndexReader.decode(request,Submission.decode(page.getOriginal().toByteArray()),page.getNativeIndexReader(),page.getApplied().getIndex());
+        return NativeIndexReader.decode(request,Submission.decode(page.getOriginal().toByteArray()),indexHolding(request,page),page.getApplied().getIndex());
     }
 
     /** Exactly one originally registered and completed rank, under the same frozen SELECT and pair of pins. */
     public Completion nativeIndexReceipt(NativeIndexReader.Held held,int rank,Instant end,MetaCallDeadline workflow) {
         if (rank<0||rank>=Work.firstStage(held.original()).size()) throw invalid("Foreign Native index rank");
-        var page=read(ReadGenerationRequest.newBuilder().setNativeIndexReader(held.request().selection(rank)),end,workflow);
-        if(page.hasOriginal()||!page.hasCompletion()||!held.originalHolding().equals(page.getNativeIndexReader())
+        var page=read(indexSelector(held.request(),held.request().selection(rank)),end,workflow);
+        if(page.hasOriginal()||!page.hasCompletion()||!held.originalHolding().equals(indexHolding(held.request(),page))
                 ||page.hasNext()||page.hasNextPage()||page.getCandidatesCount()!=0) throw invalid("Foreign Native index rank evidence");
         return completion(page).orElseThrow();
     }
 
+    private static ReadGenerationRequest.Builder indexSelector(NativeIndexReader.Request r,ByteString bytes){
+        var b=ReadGenerationRequest.newBuilder();return r.textReader()?b.setNativeTextReader(bytes):b.setNativeIndexReader(bytes);
+    }
+    private static ByteString indexHolding(NativeIndexReader.Request r,GenerationObservation page){
+        return r.textReader()?page.getNativeTextReader():page.getNativeIndexReader();
+    }
     /** Atomic source and output retention under this SELECT's actual accepted owner. */
     public GeneratedOverlayReader.Held retainOverlay(GeneratedOverlayReader.Request r, Instant end,
             MetaCallDeadline wf) throws IOException {
@@ -450,6 +456,11 @@ public final class GenerationClient {
         }
 
         public static List<Page> firstStage(Submission original) {
+            if ("TEXT_INDEX".equals(original.artifactType()) && "BUILD".equals(original.executionKind())
+                    && original.job().startsWith("index-build:tenant-") && original.idempotency().startsWith(original.job()+":snapshot:")) {
+                // The signed source-row binding and exact parent barriers are verified in Meta on every page transition.
+                return original.pages().stream().sorted(Comparator.comparingInt(Page::ordinal)).toList();
+            }
             int first = original.pages().stream().mapToInt(Page::stage).min().orElse(-1);
             return original.pages().stream().filter(page -> page.stage() == first)
                     .sorted(Comparator.comparingInt(Page::ordinal)).toList();
@@ -695,9 +706,10 @@ public final class GenerationClient {
                 || page.hasMultipart() && !request.hasMultipart()
                 || page.hasGeneratedPublication() && !request.hasGeneratedReader()
                 || !page.getNativeIndexReader().isEmpty() && !request.hasNativeIndexReader()
+                || !page.getNativeTextReader().isEmpty() && !request.hasNativeTextReader()
                 || page.hasDatasetPublication() && !request.hasDatasetReader()
                 || page.hasCompletion() && !request.hasCompletion() && !request.hasGeneratedReader()
-                        && !request.hasNativeIndexReader() && !request.hasDatasetReader()
+                        && !request.hasNativeIndexReader() && !request.hasNativeTextReader() && !request.hasDatasetReader()
                 || page.hasPublication() && (!(request.hasIdentity() || request.hasAppendTarget()) || !page.hasOriginal())
                 || !request.equals(page.getSelection()) || !page.hasApplied() || !page.hasObservedAt()
                 || !page.hasObservationExpiresAt()) {

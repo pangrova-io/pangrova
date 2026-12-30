@@ -67,6 +67,24 @@ final class IndependentStageStorage implements AutoCloseable {
         return new IndependentStageStorage(true, false, false);
     }
 
+    /** The original source is retained; the distinct index-output bucket must still permit exact-version GC. */
+    static IndependentStageStorage nativeIndex() throws Exception {
+        var storage=new IndependentStageStorage(false,false,true);
+        try {
+            var store=storage.objects();
+            store.putObjectLockConfiguration(r->r.bucket(storage.managedBucket()).objectLockConfiguration(c->c
+                    .objectLockEnabled(software.amazon.awssdk.services.s3.model.ObjectLockEnabled.ENABLED)
+                    .rule(rule->rule.defaultRetention(v->v.mode(software.amazon.awssdk.services.s3.model.ObjectLockRetentionMode.COMPLIANCE).days(1)))));
+            var installed=store.getObjectLockConfiguration(r->r.bucket(storage.managedBucket())).objectLockConfiguration();
+            if(installed.rule().defaultRetention().mode()!=software.amazon.awssdk.services.s3.model.ObjectLockRetentionMode.COMPLIANCE
+                    ||installed.rule().defaultRetention().days()!=1 || storage.managedBucket().equals(storage.sourceBucket()))
+                throw new IllegalStateException("Original Native index source not independently protected");
+            return storage;
+        } catch(Exception|Error failure) {
+            try {storage.close();}catch(Exception cleanup){failure.addSuppressed(cleanup);}throw failure;
+        }
+    }
+
     static IndependentStageStorage retainedMedia() throws Exception {
         return new IndependentStageStorage(false, true, false);
     }

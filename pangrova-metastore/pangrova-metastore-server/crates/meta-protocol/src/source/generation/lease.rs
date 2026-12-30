@@ -183,7 +183,7 @@ impl Intent {
                 v.append(p)?;
                 m.append(p)
             }
-            Self::NativeIndexReader(v)=>{p.push(12);v.append(p)}
+            Self::NativeIndexReader(v)=>{p.push(if v.text_reader{13}else{12});v.append(p)}
             Self::GeneratedReader(v)=>{p.push(11);v.append(p)}
             Self::PrepareAppend(v) => {
                 p.push(10);
@@ -209,6 +209,7 @@ impl Intent {
     }
     pub(crate) fn read(r: &mut Cursor<'_>) -> Result<Self> {
         let v = match r.u8()? {
+            13 => Self::NativeIndexReader(Box::new(super::native_reader::Request::read_for(r,true)?)),
             12 => Self::NativeIndexReader(Box::new(super::native_reader::Request::read(r)?)),
             11 => Self::GeneratedReader(Box::new(super::reader::Request::read(r)?)),
             10 => Self::PrepareAppend(Box::new(super::planning::Prepare::read(r)?)),
@@ -252,6 +253,9 @@ pub fn lease_key(g: u64, tenant: &str, job: &str, position: u16) -> Result<Vec<u
 impl Submission {
     /// Only the source stage has no upstream barrier to validate.
     pub fn initial_pages(&self) -> Vec<&Page> {
+        if self.execution_kind=="BUILD" && self.artifact_type=="TEXT_INDEX" {
+            return crate::source::indexing::native::bm25::Graph::parse(self).map_or_else(Vec::new,|g|g.pages);
+        }
         let mut pages = self.pages.iter().collect::<Vec<_>>();
         pages.sort_by_key(|p| (p.stage, p.ordinal));
         if let Some(first) = pages.first() {
