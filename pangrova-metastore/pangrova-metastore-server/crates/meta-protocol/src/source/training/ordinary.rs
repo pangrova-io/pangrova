@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Original ordinary Iceberg source held by a Dataset version, not a generated reader or a write admission.
+pub mod admission;
 use super::{hash, prefix, require_hash, string, text, CodecError, Cursor, Hash, Key};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -86,5 +87,28 @@ mod tests {
         let primary=receipt.key(1,false).unwrap();let held=receipt.key(1,true).unwrap();assert_ne!(primary,held);
         receipt.dataset.version=2;assert_ne!(receipt.key(1,false).unwrap(),primary);assert_ne!(receipt.key(1,true).unwrap(),held);
         receipt.original.snapshot=0;assert!(receipt.append(&mut Vec::new()).is_err());
+    }
+}
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct Read {
+    pub dataset:Key, pub hold:Hash, pub lease:Hash, pub manifest:Hash, pub execution:String, pub acceptance:Hash,
+}
+impl Read {
+    pub fn validate(&self)->Result<(),CodecError>{
+        self.dataset.key(1)?;
+        if [&self.dataset.tenant,&self.dataset.catalog,&self.dataset.schema,&self.dataset.dataset]
+            .iter().any(|s|s.trim()!=s.as_str()){return Err(CodecError::Inconsistent)}
+        if crate::state::execution_owner_scope(&self.execution)?!=crate::root::directory::EXECUTION_OWNER_SCOPE{
+            return Err(CodecError::Inconsistent)
+        }
+        for v in [&self.hold,&self.lease,&self.manifest,&self.acceptance]{require_hash(v)?;}
+        Ok(())
+    }
+    pub fn request(&self)->Result<Hash,CodecError>{
+        self.validate()?;
+        let mut wire=b"DSR1".to_vec();
+        self.dataset.append(&mut wire)?;wire.extend(self.manifest);
+        Ok(meta_common::digest::sha256(&wire))
     }
 }

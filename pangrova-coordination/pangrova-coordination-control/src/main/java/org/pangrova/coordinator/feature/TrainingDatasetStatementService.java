@@ -3299,6 +3299,26 @@ public final class TrainingDatasetStatementService {
         }
     }
 
+    record SnapshotEnrollment(Version version, Optional<DatasetDerivedMediaAuthority> ancestry) {}
+
+    /** Obtain the one real ordinary SDK hold and original published authority, not a compiled data plan.
+     * Source membership and statement dispatch remain unavailable until the actual read has been prepared. */
+    Optional<SnapshotEnrollment> ordinarySnapshotEnrollment(Key key, QuerySession caller, String manifest) {
+        var logical = requireOwner(key, caller);
+        var version = requireVersion(key);
+        var members = authorizePublicSources(version, logical, caller);
+        if (members.size() != 1 || members.get(0).hold().ordinaryIceberg() == null) return Optional.empty();
+        if (version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || version.state() != TrainingDatasetState.PUBLISHED || !version.definition().retentionUntil().isAfter(clock.instant())
+                || version.readManifestSha256().filter(value -> Sha256Digests.equalSha256(value, manifest)).isEmpty()
+                || !ConnectorFormat.ICEBERG.formatName().equals(members.get(0).hold().source().format())) {
+            throw invalid("The original ordinary Dataset is not published and retained");
+        }
+        DatasetRetainedSourceAuthority.requireSinglePinned(version, members);
+        return Optional.of(new SnapshotEnrollment(version,
+                lifecycle.originalSnapshotAncestry(key, caller.userIdentity(), manifest, clock.instant())));
+    }
+
     SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256) {
         var logical = requireOwner(key, caller);
         var version = requireVersion(key);

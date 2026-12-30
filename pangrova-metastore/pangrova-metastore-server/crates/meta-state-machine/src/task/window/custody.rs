@@ -37,6 +37,7 @@ pub(super) fn finish(
             output_manifest,
             report_sha256,
             original_materialization_report,
+            original_paimon_mutation_report,
         } => {
             let sole_original_attempt=slot.attempts.len()==1;
             let Some(attempt) = select(&mut slot.attempts, *attempt_number, *attempt_id) else {
@@ -73,6 +74,15 @@ pub(super) fn finish(
                 let Some(original)=output_manifest else {return Ok(Err(Reject::Conflict))};
                 let Ok(digest)=meta_protocol::source::materialization::dependency_completion_fragment(report,original,root,
                     &slot.task_id,slot.roster_entry_sha256,dispatch,*attempt_id) else {return Ok(Err(Reject::Conflict))};
+                Some(digest)
+            } else if let Some(report)=original_paimon_mutation_report{
+                if slot.sink!=meta_protocol::task::window::TaskWindowSinkContract::ExternalWrites
+                    || slot.slot_index!=0 || !sole_original_attempt{return Ok(Err(Reject::Conflict));}
+                let Ok(Some(binding))=meta_protocol::source::paimon::mutation::Binding::parse(&root.identity.window_id)
+                    else{return Ok(Err(Reject::Conflict));};
+                let Some(original)=output_manifest else{return Ok(Err(Reject::Conflict));};
+                let Ok(digest)=binding.terminal(report,original,root,&slot.task_id,slot.roster_entry_sha256,
+                    dispatch,*attempt_id) else{return Ok(Err(Reject::Conflict));};
                 Some(digest)
             } else {None};
             let terminal = Terminal {

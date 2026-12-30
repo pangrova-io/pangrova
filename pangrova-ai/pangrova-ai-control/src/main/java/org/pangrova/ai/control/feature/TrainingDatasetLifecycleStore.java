@@ -683,6 +683,13 @@ public interface TrainingDatasetLifecycleStore extends TrainingDatasetDefinition
         throw new UnsupportedOperationException("Derived media authority is unavailable");
     }
 
+    /** Recover the original published witness before opening the same ordinary Dataset's read lease.
+     * This consults current authority and never grants a source scan or an endpoint. */
+    default Optional<DatasetDerivedMediaAuthority> originalSnapshotAncestry(Key key,
+            org.pangrova.security.api.identity.UserIdentity subject, String manifestSha256, Instant now) {
+        throw new UnsupportedOperationException("Ordinary Dataset read enrollment is unavailable");
+    }
+
     /** Recheck the exact complete ancestry of the original authenticated reader. */
     default void requireCurrentPublishedDerivedMediaAuthority(Key key,
             org.pangrova.security.api.identity.UserIdentity subject, DatasetDerivedMediaAuthority expected,

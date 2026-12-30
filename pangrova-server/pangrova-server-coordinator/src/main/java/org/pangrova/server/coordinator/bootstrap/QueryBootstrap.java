@@ -814,7 +814,9 @@ final class QueryBootstrap {
         taskTracker.addQueryRetirementListener(materializationReaderOwners::retire);
         SqlCompiler compiler = compilerFactory.buildSqlCompiler(source, metaCatalogProjection,
                 new MetaIcebergPlanningRead(metaCatalogProjection, secretResolver,
-                        Optional.of(materializationReaderOwners::emptyPlanning)), materializationReaderOwners::planning);
+                        Optional.of(materializationReaderOwners::emptyPlanning), Optional.of(new MetaOrdinaryDatasetSnapshots(
+                                id -> queryManager == null ? null : queryManager.getStateMachine(id)))),
+                materializationReaderOwners::planning);
         taskScheduler = QueryPlacementFactory.createShared(config.query().placementProvider());
         embeddingModelRegistry = config.embeddingEnabled() ? new MetaEmbeddingRegistry(metaRuntime) : null;
         auditEmitter = runtimeFactory.createAuditEmitter(new MetaSecurityAudit(metaRuntime));

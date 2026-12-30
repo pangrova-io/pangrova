@@ -56,6 +56,7 @@ pub enum TaskWindowAction {
         output_manifest: Option<ImmutableObjectRef>,
         report_sha256: [u8; 32],
         original_materialization_report: Option<Vec<u8>>,
+        original_paimon_mutation_report: Option<Vec<u8>>,
     },
     Cancel {
         owner_fence: TaskWindowOwnerFence,
@@ -90,6 +91,7 @@ impl TaskWindowAction {
                 worker: Some(_), ..
             } => 8,
             Self::Dispatch { .. } => 3,
+            Self::Complete { original_paimon_mutation_report: Some(_), .. } => 10,
             Self::Complete { original_materialization_report: Some(_), .. } => 9,
             Self::Complete { .. } => 4,
             Self::Cancel { .. } => 5,
@@ -215,10 +217,20 @@ impl TaskWindowAction {
                 output_manifest,
                 report_sha256,
                 original_materialization_report,
+                original_paimon_mutation_report,
                 drain_state,
                 ..
             } => {
                 let dependency=crate::source::materialization::original_materialization_window(&identity.window_id)?;
+                let mutation=crate::source::paimon::mutation::Binding::parse(&identity.window_id)?;
+                match (mutation,original_paimon_mutation_report){
+                    (Some(binding),Some(raw)) if *outcome==TaskWindowOutcome::Finished && *drain_state==TaskWindowDrainState::Drained
+                        && identity.attempt_number==1 && *slot_index==0 && *attempt_number==1 && *winning_attempt_number==Some(1)=>{
+                        binding.report(raw,output_manifest.as_ref().ok_or(CodecError::Inconsistent)?)?;
+                    }
+                    (None,None)=>(),
+                    _=>return Err(CodecError::Inconsistent),
+                }
                 match (dependency, original_materialization_report) {
                     (Some(expected),Some(report)) if *outcome==TaskWindowOutcome::Finished
                         && *drain_state==TaskWindowDrainState::Drained

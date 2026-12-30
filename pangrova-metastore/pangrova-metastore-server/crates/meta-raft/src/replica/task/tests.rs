@@ -452,6 +452,7 @@ fn complete_action(
         output_manifest: output,
         report_sha256: report,
         original_materialization_report: None,
+        original_paimon_mutation_report: None,
     }
 }
 fn interval(start: u32, end: u32) -> Vec<TaskWindowInterval> {
@@ -1148,6 +1149,7 @@ async fn no_release_before_drain_cancel_binding_and_cancel_window() {
             output_manifest: Some(manifest("task-window/output-b")),
             report_sha256: [55; 32],
             original_materialization_report: None,
+        original_paimon_mutation_report: None,
         },
         11,
         100,

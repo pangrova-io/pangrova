@@ -206,6 +206,11 @@ pub fn dependency_report(
 }
 pub fn original_materialization_report(raw:&[u8],original:&crate::object::ImmutableObjectRef,expected_sources:usize)
     ->Result<(meta_capability::original_v2::pangrova::protocol::v2::TaskAttemptId,Hash),CodecError>{
+    original_native_report(raw,original,expected_sources)
+}
+/// Pure immutable TaskReport/coverage/SDK digest check. The caller must select its own typed purpose.
+pub fn original_native_report(raw:&[u8],original:&crate::object::ImmutableObjectRef,expected_sources:usize)
+    ->Result<(meta_capability::original_v2::pangrova::protocol::v2::TaskAttemptId,Hash),CodecError>{
     use meta_capability::original_v2::pangrova::protocol::v2::TaskReport;
     use prost::Message;
     if expected_sources>2{return Err(CodecError::Bounds)}
@@ -250,8 +255,16 @@ pub fn dependency_completion_fragment(
     root:&crate::task::window::TaskWindowRoot, task:&str, entry:Hash,
     dispatch:&crate::task::window::TaskWindowDispatch, attempt_id:[u8;16],
 )->Result<Hash,CodecError>{
-    use prost::Message;
     let Some(expected_sources)=original_materialization_window(&root.identity.window_id)? else{return Err(CodecError::Inconsistent)};
+    original_native_dispatch(raw,original,root,task,entry,dispatch,attempt_id,expected_sources)
+}
+/// Common persisted-worker/owner/attempt authentication, not a new read or write capability.
+pub fn original_native_dispatch(
+    raw:&[u8], original:&crate::object::ImmutableObjectRef,
+    root:&crate::task::window::TaskWindowRoot, task:&str, entry:Hash,
+    dispatch:&crate::task::window::TaskWindowDispatch, attempt_id:[u8;16], expected_sources:usize,
+)->Result<Hash,CodecError>{
+    use prost::Message;
     if dispatch.worker.is_none()
         || dispatch.plan_roster_sha256!=root.roster.plan_roster_sha256
         || dispatch.worker_incarnation_sha256!=root.roster.participant_set_sha256

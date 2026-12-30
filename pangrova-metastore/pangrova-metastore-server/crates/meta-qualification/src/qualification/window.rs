@@ -184,6 +184,7 @@ pub(super) fn live_complete_action(
         output_manifest: output,
         report_sha256: report,
         original_materialization_report: None,
+        original_paimon_mutation_report: None,
     }
 }
 
@@ -266,6 +267,7 @@ fn live_window_action(action: &TaskWindowAction) -> wire::task_window_mutation_r
             output_manifest,
             report_sha256,
             original_materialization_report,
+            original_paimon_mutation_report,
         } => A::Complete(wire::TaskWindowCompleteAction {
             owner_fence: Some(wire_window_owner_fence(owner_fence)),
             slot_index: Some(*slot_index),
@@ -284,6 +286,7 @@ fn live_window_action(action: &TaskWindowAction) -> wire::task_window_mutation_r
                 .map(|manifest| manifest_ref_canonical_bytes(manifest).unwrap())
                 .unwrap_or_default(),
             report_sha256: report_sha256.to_vec(),
+            original_paimon_mutation_report: original_paimon_mutation_report.clone().unwrap_or_default(),
             original_materialization_report: original_materialization_report.clone().unwrap_or_default(),
         }),
         TaskWindowAction::Cancel {

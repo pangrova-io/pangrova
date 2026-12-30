@@ -1261,6 +1261,20 @@ final class MetaDatasetLifecycle extends MetaTrainingDatasets implements Trainin
         DatasetDerivedSources.published(edit, subject, Objects.requireNonNull(edit.ledger().derived), now);
     }
 
+    @Override public Optional<DatasetDerivedMediaAuthority> originalSnapshotAncestry(Key key, UserIdentity subject,
+            String manifestSha256, Instant now) {
+        var edit = edit(key);
+        require(edit.before().row().principal().equals(subject.principal())
+                && edit.ledger().phase == Phase.SNAPSHOT && edit.current().pinState() == TrainingDatasetPinState.PINNED
+                && edit.definition().retentionUntil().isAfter(now) && edit.ledger().snapshot != null
+                && manifestSha256.equals(edit.ledger().snapshot.manifestSha256()));
+        DatasetDerivedSources.requireAuthority(edit, edit.before().lineageAvailable());
+        var witness = Optional.ofNullable(edit.ledger().derived);
+        witness.ifPresent(value -> DatasetDerivedSources.published(edit,
+                DatasetDerivedMediaAuthority.subjectSha256(subject), value, now));
+        return witness;
+    }
+
     @Override public void requireCurrentPublishedDerivedMediaAuthority(Key key, UserIdentity subject,
             DatasetDerivedMediaAuthority expected, Instant now) {
         var edit = edit(key);

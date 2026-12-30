@@ -22,7 +22,7 @@ import java.util.stream.Collectors;
 
 /** Binds a declaration from one current Meta cut and the original versioned bytes, never from the latest URI. */
 record MetaIcebergPlanningRead(MetaCatalogDeploymentProjection projection, SecretResolver secrets,
-        Optional<EmptyPlanning> emptyPlanning) implements MetaPlanningCatalog.Read {
+        Optional<EmptyPlanning> emptyPlanning, Optional<MetaOrdinaryDatasetSnapshots> datasetSnapshots) implements MetaPlanningCatalog.Read {
     @FunctionalInterface
     interface EmptyPlanning {
         Optional<Selection> select(ConnectorSession session, QualifiedTableName table, CatalogSnapshot catalog,
@@ -30,7 +30,11 @@ record MetaIcebergPlanningRead(MetaCatalogDeploymentProjection projection, Secre
     }
 
     MetaIcebergPlanningRead(MetaCatalogDeploymentProjection projection, SecretResolver secrets) {
-        this(projection,secrets,Optional.empty());
+        this(projection,secrets,Optional.empty(), Optional.empty());
+    }
+    MetaIcebergPlanningRead(MetaCatalogDeploymentProjection projection, SecretResolver secrets,
+            Optional<EmptyPlanning> emptyPlanning) {
+        this(projection, secrets, emptyPlanning, Optional.empty());
     }
 
     @Override
@@ -38,8 +42,12 @@ record MetaIcebergPlanningRead(MetaCatalogDeploymentProjection projection, Secre
             OptionalLong snapshot, CatalogSnapshot catalog, CoordinatorMetaCatalogAuthority.Access access) {
         var target = new IcebergInputReader.Target(access.tenant(), session.getUser(), access.revision(),
                 catalog.name(), catalog.incarnationId(), catalog.revision(), table.schema(), table.table());
-        var selected = access.runtime().managedIcebergCatalogAuthority().inputs().read(target, Optional.empty(),
-                Optional.empty(), Optional.empty(), access.deadline(), access.workflow());
+        var pinned = snapshot.isPresent() && datasetSnapshots.isPresent()
+                ? datasetSnapshots.orElseThrow().select(session, table, snapshot.getAsLong(), target, access)
+                : Optional.<MetaOrdinaryDatasetSnapshots.Selected>empty();
+        var selected = pinned.isPresent() ? pinned.orElseThrow().input()
+                : access.runtime().managedIcebergCatalogAuthority().inputs().read(target, Optional.empty(),
+                        Optional.empty(), Optional.empty(), access.deadline(), access.workflow());
         if (selected instanceof IcebergInputReader.Unavailable && snapshot.isEmpty() && emptyPlanning.isPresent()) {
             var empty=emptyPlanning.orElseThrow().select(session,table,catalog,access);
             if (empty.isPresent()) return empty;
@@ -54,7 +62,8 @@ record MetaIcebergPlanningRead(MetaCatalogDeploymentProjection projection, Secre
         var deployment = new SourceCatalogDeployment(catalog.name(), catalog.incarnationId(), catalog.revision());
         var proof = new SelectedTableRead(access.tenant(), session.getUser(), access.revision(), deployment, table,
                 declaration.schemaIdentity().orElseThrow().tableIdentity(), input.snapshot().headRevision(),
-                input.snapshot().snapshotId(), input.snapshot().headSha256(), selectedDeclaration.original().receipt());
+                input.snapshot().snapshotId(), input.snapshot().headSha256(), selectedDeclaration.original().receipt(),
+                pinned.map(MetaOrdinaryDatasetSnapshots.Selected::pin));
         return Optional.of(new Selection(declaration, proof));
     }
 

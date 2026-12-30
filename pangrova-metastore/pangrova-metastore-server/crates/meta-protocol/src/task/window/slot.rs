@@ -64,8 +64,9 @@ impl TaskWindowSlot {
             }
             if attempt.state == TaskWindowAttemptState::Completed {
                 let terminal = attempt.terminal.as_ref().ok_or(CodecError::Inconsistent)?;
-                let dependency=crate::source::materialization::original_materialization_window(&self.identity.window_id)?.is_some();
-                if terminal.native_fragment_sha256.is_some() != (dependency && terminal.outcome==TaskWindowOutcome::Finished) {
+                let typed=crate::source::materialization::original_materialization_window(&self.identity.window_id)?.is_some()
+                    || crate::source::paimon::mutation::Binding::parse(&self.identity.window_id)?.is_some();
+                if terminal.native_fragment_sha256.is_some() != (typed && terminal.outcome==TaskWindowOutcome::Finished) {
                     return Err(CodecError::Inconsistent)
                 }
                 terminal.coverage.validate(MAX_TASK_WINDOW_SLOTS)?;

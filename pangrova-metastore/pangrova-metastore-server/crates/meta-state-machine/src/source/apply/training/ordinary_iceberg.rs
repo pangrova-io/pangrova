@@ -5,7 +5,8 @@ use crate::source::iceberg;
 use meta_protocol::managed::{format::{IcebergHead,ManagedFormat},iceberg::{OrdinaryFirstHistory,OrdinaryPositiveHistory}};
 use meta_protocol::source::{catalog::{catalog_current_key,CatalogCell},training::ordinary::Receipt};
 
-pub(in crate::source) struct Cut { pub receipt:Receipt, pub head:IcebergHead }
+pub(in crate::source) struct Cut { pub receipt:Receipt, pub head:IcebergHead,
+    pub table:meta_protocol::managed::iceberg::ManagedIcebergTable, pub policy:meta_protocol::source::acl::IcebergReadPolicy }
 
 pub(in crate::source) fn selected(s:&mut Selected<'_, '_>,row:&Row,h:&training::Hold,principal:&str)->io::Result<Option<Cut>>{
     let Some(r)=&h.ordinary else{return Ok(None)};
@@ -61,7 +62,7 @@ pub(in crate::source) fn selected(s:&mut Selected<'_, '_>,row:&Row,h:&training::
     let membership=a.membership.commitment(&head.identity,ManagedFormat::Iceberg,a.fingerprint).map_err(err)?;
     let receipt=Receipt{dataset:row.id.clone(),source:h.source.clone(),original:(**r).clone(),identity:h.identity,
         accepted_revision:at.index,execution:j.write.owner.execution_id.clone(),commit:a.fingerprint,membership,journal:j.commitment().map_err(err)?};
-    Ok(Some(Cut{receipt,head}))
+    Ok(Some(Cut{receipt,head,table:t,policy}))
 }
 
 pub(in crate::source) fn held(s:&mut Selected<'_, '_>,r:&Receipt)->io::Result<bool>{
@@ -95,4 +96,63 @@ pub(super) fn release(s:&mut Selected<'_, '_>,changes:&mut Vec<Change>,row:&Row,
         changes.extend(s.plan_row(Some(&Reservation(Cell::OrdinaryIcebergHold(r))),None,revision)?.ok_or(PlanError::Denied)?);
     }
     Ok(())
+}
+
+use meta_protocol::managed::iceberg::{IcebergInput,IcebergInputProvenance,IcebergInputRequest,IcebergSnapshot};
+use meta_protocol::source::training::ordinary::{self,Read};
+use crate::source::read::IcebergInputContext;
+/// Physical roster of the original historical snapshot strictly for the currently preparing/active authenticated Dataset read.
+pub(in crate::source) fn dataset_input(s:&mut Selected<'_, '_>,scope:&Read,q:&IcebergInputRequest,
+        ctx:&IcebergInputContext<'_>,through:InstantValue)->io::Result<Option<IcebergInput>>{
+    if scope.validate().is_err() || scope.dataset.tenant!=q.tenant{return Ok(None)}
+    let Some((_,row))=lookup(s,&scope.dataset)? else{return Ok(None)};
+    if row.control.stage!=1 || row.principal!=q.principal || row.intent.is_empty() || row.expires<=ctx.now
+       || row.holds.len()!=1 || row.holds.iter().any(|h|h.phase!=3){return Ok(None)}
+    let [h]=row.holds.as_slice() else{return Ok(None)};
+    if h.source!=format!("{}.{}.{}",q.catalog,q.schema,q.table)||h.identity!=scope.hold{return Ok(None)}
+    let leases:Vec<_>=row.control.reads.iter().filter(|l|l.id==scope.execution&&l.identity==scope.lease).collect();
+    let [lease]=leases.as_slice() else{return Ok(None)};
+    let Some(projection)=ordinary::admission::exact_columns(&row,lease,scope,q.authorization_revision) else{return Ok(None)};
+    if projection.verify_inline_edges {
+        let Some(release)=row.control.publication.as_ref() else{return Ok(None)};
+        if !(1..=2).contains(&release.inputs.len()){return Ok(None)}
+        for edge in &release.inputs {
+            let Some((_,original))=lookup(s,&edge.key)? else{return Ok(None)};
+            let Some(source)=original.control.publication.as_ref() else{return Ok(None)};
+            if original.id==row.id||original.id.tenant!=row.id.tenant||original.expires<=ctx.now
+                || source.release!=edge.release||!ordinary::admission::inline_original(&original){return Ok(None)}
+        }
+    }
+    let columns=projection.columns;
+    if !super::read_authorized(s,&row,lease,ctx.now)? {return Ok(None)}
+    let owner=published::DdlExecutionOwner{execution_id:scope.execution.clone(),owner_id:lease.owner.clone(),
+        owner_incarnation:lease.incarnation.clone(),fence:i64::try_from(lease.fence).map_err(err)?,
+        coordinator_certificate_sha256:ctx.transport.certificate_sha256,coordinator_enrollment_revision:ctx.transport.enrollment_revision};
+    let Some(anchor)=s.ddl_owner(&owner,ctx.source_route,ctx.now)? else{return Ok(None)};
+    let Some((_,admission,frozen))=crate::source::read::live_freeze(s,ctx.source_route,scope.execution.as_bytes(),ctx.now)? else{return Ok(None)};
+    if !matches!(admission.origin,meta_protocol::source::query::QueryOrigin::Ordinary)||admission.owner.tenant!=q.tenant
+        ||admission.owner.principal!=q.principal||admission.raw_request_fingerprint!=scope.request().map_err(err)?
+        ||anchor.anchor.query_tenant.as_deref()!=Some(q.tenant.as_str())
+        ||crate::source::publication::require_freeze_outcome(&admission,&frozen).is_err()
+        ||!journal::permits_ddl_statement(s,&owner,scope.acceptance,&admission,ctx.now,ctx.provider)? {return Ok(None)}
+    let Some(cut)=selected(s,&row,h,&q.principal)? else{return Ok(None)};
+    let held_source=&cut.receipt.original;
+    if !held(s,&cut.receipt)?|| q.authorization_revision!=cut.policy.authorization_revision
+        ||q.table_uuid!=Some(held_source.table)||q.catalog_incarnation!=held_source.incarnation||q.catalog_revision!=held_source.catalog_revision
+        || q.snapshot.as_ref()!=Some(&IcebergSnapshot{head_revision:held_source.head_revision,snapshot_id:held_source.snapshot,head_sha256:held_source.head}){return Ok(None)}
+    // This full-source Native projection is intentionally narrower than generic Dataset SQL. No unused columns are granted.
+    if columns.len()!=cut.policy.columns.len()||!columns.iter().zip(&cut.policy.columns).all(|(a,b)|a==&b.name){return Ok(None)}
+    let valid=through.min(row.expires).min(lease.expires).min(anchor.member_expires_at).min(anchor.anchor.anchor.expires_at).min(admission.expires_at);
+    if valid<=ctx.now||s.exhausted{return Ok(None)}
+    let head=&cut.head;
+    let mut table=cut.table;
+    let mut policy=cut.policy;
+    table.head_revision=held_source.head_revision;
+    table.metadata_location=head.identity.object_uri(&head.metadata,meta_protocol::managed::format::MAX_NATIVE_METADATA_BYTES).map_err(err)?;
+    table.previous_metadata_location=head.previous_metadata.as_ref().map(|r|head.identity.object_uri(r,meta_protocol::managed::format::MAX_NATIVE_METADATA_BYTES)).transpose().map_err(err)?;
+    policy.head_revision=held_source.head_revision;policy.metadata=head.metadata.clone();policy.metadata_location=table.metadata_location.clone();policy.snapshot_id=held_source.snapshot;
+    let snapshot=IcebergSnapshot{head_revision:held_source.head_revision,snapshot_id:held_source.snapshot,head_sha256:held_source.head};
+    snapshot.require_head(&table,head).map_err(err)?;
+    let provenance=IcebergInputProvenance::selected_native(head,true).map_err(err)?;
+    Ok(Some(IcebergInput{table,snapshot,policy,provenance,valid_through:valid}))
 }

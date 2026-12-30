@@ -184,6 +184,7 @@ pub(super) fn mutation(
             winning_attempt_number: action.winning_attempt_number,
             output_manifest: optional_manifest(action.canonical_output_manifest_ref)?,
             report_sha256: hash(action.report_sha256, "task window report SHA")?,
+            original_paimon_mutation_report: (!action.original_paimon_mutation_report.is_empty()).then_some(action.original_paimon_mutation_report),
             original_materialization_report: (!action.original_materialization_report.is_empty()).then_some(action.original_materialization_report),
         },
         A::Cancel(action) => TaskWindowAction::Cancel {

@@ -40,6 +40,17 @@ fn decode(request: wire::ReadIcebergInputRequest) -> Result<IcebergInputRequest,
                 }).collect(),
             }
         }
+        Purpose::DatasetSnapshot(r) => {
+            use meta_protocol::source::training::{Key,ordinary::Read};
+            let d=required(r.dataset,"original Dataset version")?;
+            IcebergReadPurpose::DatasetSnapshot(Box::new(Read{
+                dataset:Key{tenant:d.tenant,catalog:d.catalog,schema:d.schema,dataset:d.name,version:d.version},
+                hold:r.source_hold_sha256.try_into().map_err(|_|invalid("Dataset source hold"))?,
+                lease:r.read_lease_identity_sha256.try_into().map_err(|_|invalid("Dataset lease"))?,
+                manifest:r.dataset_manifest_sha256.try_into().map_err(|_|invalid("Dataset version manifest"))?,
+                execution:r.original_read_id,acceptance:r.acceptance_sha256.try_into().map_err(|_|invalid("Dataset foreground acceptance"))?,
+            }))
+        }
         Purpose::Quality(q) => IcebergReadPurpose::Quality {
             parent: DdlExecutionOwner {
                 execution_id: q.parent_execution_id,

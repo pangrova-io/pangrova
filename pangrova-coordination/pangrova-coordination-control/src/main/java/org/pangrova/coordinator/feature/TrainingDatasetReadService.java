@@ -649,7 +649,7 @@ public final class TrainingDatasetReadService {
                         throw new SecurityException("Changed authenticated Dataset snapshot");
                     }
                     return authenticatedSnapshot.submit(id, session, issued.request(), issued.proof(), callback);
-                });
+                }, true);
     }
 
     /** Identity of this endpoint, not of Blob, an ordinary SQL statement or an arbitrary manifest. */
@@ -1687,15 +1687,20 @@ public final class TrainingDatasetReadService {
     private <T> CompletionStage<T> openRetainedSnapshot(Key key,String manifestSha256,QuerySession caller,String label,
             Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind,RetainedReadDispatch dispatch,
             BiFunction<OpenedSnapshot,ReadRequest,T> receipt,Optional<String> selectedField) {
-        return openRetainedSnapshot(key,manifestSha256,caller,label,bind,dispatch,receipt,selectedField,submitRead);
+        return openRetainedSnapshot(key,manifestSha256,caller,label,bind,dispatch,receipt,selectedField,submitRead,false);
     }
     private <T> CompletionStage<T> openRetainedSnapshot(Key key,String manifestSha256,QuerySession caller,String label,
             Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind,RetainedReadDispatch dispatch,
             BiFunction<OpenedSnapshot,ReadRequest,T> receipt,Optional<String> selectedField,ReadSubmitter original) {
+        return openRetainedSnapshot(key,manifestSha256,caller,label,bind,dispatch,receipt,selectedField,original,false);
+    }
+    private <T> CompletionStage<T> openRetainedSnapshot(Key key,String manifestSha256,QuerySession caller,String label,
+            Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind,RetainedReadDispatch dispatch,
+            BiFunction<OpenedSnapshot,ReadRequest,T> receipt,Optional<String> selectedField,ReadSubmitter original, boolean ordinarySnapshot) {
         requireSnapshotIdentity(key, manifestSha256, caller);
         String readId = UUID.randomUUID().toString();
         return original.submit(readId, label, caller.withQueryId(readId),
-                (state, session) -> dispatchRetainedSnapshot(key, manifestSha256, state, session, bind, dispatch,selectedField))
+                (state, session) -> dispatchRetainedSnapshot(key, manifestSha256, state, session, bind, dispatch,selectedField, ordinarySnapshot))
                 .thenApply(result -> {
                     if (!readId.equals(result.queryId()) || result.resultDisposition() != ResultDisposition.STREAM
                             || result.resultEndpoint() == null || result.state() == QueryState.FAILED
@@ -1732,25 +1737,31 @@ public final class TrainingDatasetReadService {
 
     private CompletionStage<QueryDispatchOutcome> dispatchRetainedSnapshot(Key key, String manifestSha256,
             QueryStateMachine state, QuerySession session,
-            Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind, RetainedReadDispatch dispatch, Optional<String> selectedField) {
+            Function<QuerySession, TrainingDatasetStatementService.SnapshotRead> bind, RetainedReadDispatch dispatch, Optional<String> selectedField, boolean ordinarySnapshot) {
         var operation = enterReadOperation.apply(session.queryId());
         try {
             var anchor = state.journalGrant();
             if (anchor == null || !state.hasJournalOwnership() || !anchor.executionId().equals(session.queryId())) {
                 throw new IllegalStateException("Dataset snapshot read requires an admitted query owner");
             }
-            var read = bind.apply(session);
-            var ancestry = statements.currentDerivedReadAuthority(read, session, () -> {
+            Runnable owner = () -> {
                 if (!state.hasJournalOwnership() || state.isTerminal()
-                        || session.queryAuthority().map(owner -> owner.isClosed()).orElse(true)) {
+                        || session.queryAuthority().map(lifetime -> lifetime.isClosed()).orElse(true)) {
                     throw new IllegalStateException("Derived snapshot read lost its original query owner");
                 }
-            });
+            };
+            owner.run();
+            var enrollment = ordinarySnapshot ? statements.ordinarySnapshotEnrollment(key, session, manifestSha256)
+                    : Optional.<TrainingDatasetStatementService.SnapshotEnrollment>empty();
+            var before = enrollment.isPresent() ? null : bind.apply(session);
+            var version = enrollment.isPresent() ? enrollment.orElseThrow().version() : before.version();
+            var intent = enrollment.isPresent() ? version.intent().orElseThrow() : before.intent();
+            var ancestry = enrollment.isPresent() ? enrollment.orElseThrow().ancestry()
+                    : statements.currentDerivedReadAuthority(before, session, owner);
             Instant now = clock.instant();
             Instant expires = Instant.ofEpochMilli(Math.min(now.plus(timeout).toEpochMilli(),
-                    Math.min(anchor.expiresAt().toEpochMilli(),
-                            read.version().definition().retentionUntil().toEpochMilli())));
-            var columns=read.version().definition().columns();
+                    Math.min(anchor.expiresAt().toEpochMilli(), version.definition().retentionUntil().toEpochMilli())));
+            var columns=version.definition().columns();
             if(selectedField.isPresent()){
                 if(!columns.contains(selectedField.orElseThrow()))throw new SecurityException("Field is outside the original Dataset projection");
                 columns=List.of(selectedField.orElseThrow());
@@ -1765,12 +1776,19 @@ public final class TrainingDatasetReadService {
             }
             if (state.isTerminal()) throw new IllegalStateException("Dataset snapshot read was cancelled");
             var lease = ancestry.isPresent()
-                    ? statements.prepareDerivedReadLease(request, read.intent(), session.userIdentity(),
+                    ? statements.prepareDerivedReadLease(request, intent, session.userIdentity(),
                             ancestry.orElseThrow(), now)
-                    : statements.prepareReadLease(request, read.intent(), now);
+                    : statements.prepareReadLease(request, intent, now);
             if (lease.state() != TrainingDatasetReadState.PREPARING || !lease.request().equals(request)) {
                 throw new IllegalStateException("Dataset snapshot read preparation differs from exact query owner");
             }
+            owner.run();
+            var read = before != null ? before : bind.apply(session);
+            if (enrollment.isPresent() && (!version.equals(read.version()) || !intent.equals(read.intent())
+                    || !ancestry.equals(statements.currentDerivedReadAuthority(read, session, owner)))) {
+                throw new SecurityException("The original Dataset publication changed after read enrollment");
+            }
+            owner.run();
             // Both SQL and the private one-member Native page share the exact retained read lease.
             return dispatch.dispatch(state, read, request)
                     .whenComplete((result, failure) -> ResourceCloser.closeAll(failure, operation::close));

@@ -3,6 +3,7 @@
 //! physical root. It is not an externally committed snapshot or I/O permit.
 pub use super::publication::source_head_prefix as table_prefix;
 pub mod logical_reader;
+pub mod mutation;
 pub mod publication;
 pub mod reader;
 use super::{

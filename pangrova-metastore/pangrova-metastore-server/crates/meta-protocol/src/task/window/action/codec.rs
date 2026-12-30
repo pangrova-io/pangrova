@@ -90,6 +90,7 @@ impl TaskWindowAction {
                 output_manifest,
                 report_sha256,
                 original_materialization_report,
+                original_paimon_mutation_report,
             } => {
                 owner_fence.append(p)?;
                 p.extend(slot_index.to_be_bytes());
@@ -113,6 +114,7 @@ impl TaskWindowAction {
                 write_manifest_optional(p, output_manifest.as_ref())?;
                 p.extend(report_sha256);
                 if let Some(report)=original_materialization_report {framed(p,report)?;}
+                if let Some(report)=original_paimon_mutation_report {framed(p,report)?;}
             }
             Self::Cancel {
                 owner_fence,
@@ -206,7 +208,7 @@ impl TaskWindowAction {
                     .then(|| crate::worker::WorkerEndpoint::read(r))
                     .transpose()?,
             },
-            4 | 9 => {
+            4 | 9 | 10 => {
                 let slot_index = r.u32()?;
                 let attempt_number = r.u32()?;
                 let attempt_id = read_attempt_id(r)?;
@@ -243,6 +245,7 @@ impl TaskWindowAction {
                     winning_attempt_number,
                     output_manifest,
                     report_sha256,
+                    original_paimon_mutation_report:(tag==10).then(||crate::command::read_frame(r,crate::source::paimon::mutation::MAX_REPORT)).transpose()?,
                     original_materialization_report:(tag==9).then(||crate::command::read_frame(r,crate::source::materialization::MAX_DEPENDENCY_REPORT_BYTES)).transpose()?,
                 }
             }

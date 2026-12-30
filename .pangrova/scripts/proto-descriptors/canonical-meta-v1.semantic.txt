@@ -3938,10 +3938,28 @@ file {
     field { name: "write" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergMetadataSelection" oneof_index: 0 json_name: "write" }
     field { name: "materialization_reader" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.MaterializationReaderSelection" oneof_index: 0 json_name: "materializationReader" }
     field { name: "empty_declaration" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergEmptyDeclarationSelection" oneof_index: 0 json_name: "emptyDeclaration" }
+    field { name: "dataset_snapshot" number: 18 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergDatasetSnapshotSelection" oneof_index: 0 json_name: "datasetSnapshot" }
     oneof_decl { name: "purpose" }
     oneof_decl { name: "_authorization_revision" }
     oneof_decl { name: "_catalog_revision" }
     oneof_decl { name: "_table_uuid" }
+  }
+  message_type {
+    name: "IcebergDatasetVersion"
+    field { name: "tenant" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tenant" }
+    field { name: "catalog" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "catalog" }
+    field { name: "schema" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "schema" }
+    field { name: "name" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
+    field { name: "version" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+  }
+  message_type {
+    name: "IcebergDatasetSnapshotSelection"
+    field { name: "dataset" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.IcebergDatasetVersion" json_name: "dataset" }
+    field { name: "source_hold_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sourceHoldSha256" }
+    field { name: "read_lease_identity_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "readLeaseIdentitySha256" }
+    field { name: "dataset_manifest_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "datasetManifestSha256" }
+    field { name: "original_read_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "originalReadId" }
+    field { name: "acceptance_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "acceptanceSha256" }
   }
   message_type {
     name: "IcebergEmptyDeclarationSelection"
@@ -7270,6 +7288,7 @@ file {
     field { name: "canonical_output_manifest_ref" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalOutputManifestRef" }
     field { name: "report_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "reportSha256" }
     field { name: "original_materialization_report" number: 12 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalMaterializationReport" }
+    field { name: "original_paimon_mutation_report" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "originalPaimonMutationReport" }
     oneof_decl { name: "_slot_index" }
     oneof_decl { name: "_attempt_number" }
     oneof_decl { name: "_winning_attempt_number" }

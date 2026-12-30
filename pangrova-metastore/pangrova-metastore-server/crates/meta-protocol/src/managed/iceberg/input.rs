@@ -26,6 +26,7 @@ pub struct IcebergInputRequest {
 pub enum IcebergReadPurpose {
     Select,
     Write,
+    DatasetSnapshot(Box<crate::source::training::ordinary::Read>),
     /// An original foreground materialization may select exact no-snapshot schema.
     /// This does not authorize any positive scan or native membership.
     EmptyDeclaration {
@@ -94,6 +95,12 @@ impl IcebergInputRequest {
             || super::VisibleNames::reserved_table(&self.table)
         {
             return Err(CodecError::Inconsistent);
+        }
+        if let IcebergReadPurpose::DatasetSnapshot(r) = &self.purpose {
+            r.validate()?;
+            if r.dataset.tenant!=self.tenant || self.table_uuid.is_none() || self.snapshot.is_none() {
+                return Err(CodecError::Inconsistent);
+            }
         }
         revision(self.authorization_revision)?;
         revision(self.catalog_revision)?;

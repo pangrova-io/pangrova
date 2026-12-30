@@ -48,6 +48,10 @@ pub fn read_iceberg_input(
     else {
         return Ok(None);
     };
+    if let IcebergReadPurpose::DatasetSnapshot(r)=&request.purpose {
+        let result=crate::source::apply::training::ordinary_iceberg::dataset_input(&mut selected,r,request,context,through)?;
+        return retained_native_route(&mut selected, context, result);
+    }
     if let IcebergReadPurpose::MaterializationReader { intent, pin_revision, columns } = &request.purpose {
         if intent.owner.coordinator_certificate_sha256 != context.transport.certificate_sha256
             || intent.owner.coordinator_enrollment_revision != context.transport.enrollment_revision

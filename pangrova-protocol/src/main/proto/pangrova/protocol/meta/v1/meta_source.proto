@@ -1225,10 +1225,28 @@ message ReadIcebergInputRequest {
     MaterializationReaderSelection materialization_reader = 16;
     // A true original empty table declaration, not snapshot zero and not a scan grant.
     IcebergEmptyDeclarationSelection empty_declaration = 17;
+    // Exact original Dataset owner and immutable ordinary SDK source, never a writer or ordinary HTTP read grant.
+    IcebergDatasetSnapshotSelection dataset_snapshot = 18;
   }
 }
 
 // Exact private materialization reader identity and full output roster.
+message IcebergDatasetVersion {
+  string tenant = 1;
+  string catalog = 2;
+  string schema = 3;
+  string name = 4;
+  uint64 version = 5;
+}
+message IcebergDatasetSnapshotSelection {
+  IcebergDatasetVersion dataset = 1;
+  bytes source_hold_sha256 = 2;
+  bytes read_lease_identity_sha256 = 3;
+  bytes dataset_manifest_sha256 = 4;
+  string original_read_id = 5;
+  bytes acceptance_sha256 = 6;
+}
+
 message IcebergEmptyDeclarationSelection {
   string execution_id = 1;
   string owner_id = 2;

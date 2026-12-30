@@ -63,7 +63,7 @@ fn key(a:&DatasetKey,b:&Key)->bool {
 }
 
 // Dataset reads currently issue millisecond UTC Java Instant strings; reject any other representation.
-fn utc_millis(v:&str)->Option<InstantValue>{
+pub(in crate::source) fn utc_millis(v:&str)->Option<InstantValue>{
     let s=v.as_bytes();
     if !matches!(s.len(),20|24) || s[4]!=b'-' || s[7]!=b'-' || s[10]!=b'T' || s[13]!=b':' ||
         s[16]!=b':' || s.last()!=Some(&b'Z') {return None;}

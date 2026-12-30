@@ -196,6 +196,41 @@ public final class IcebergInputReader {
         return read(target, uuid, snapshot, Optional.empty(), deadline, workflow, true);
     }
 
+    /** Exact published Dataset source held by this authenticated public snapshot read. No mutation policy is returned. */
+    public Result readDatasetSnapshot(Target target, UUID uuid, Snapshot snapshot, TrainingDatasetClient.Key dataset,
+            ByteString sourceIdentity, ByteString leaseIdentity, ByteString originalManifest, String execution,
+            ByteString acceptance, List<String> columns, Instant deadline, MetaCallDeadline workflow) {
+        if (!dataset.tenant().equals(target.tenant()) || uuid.equals(new UUID(0, 0)) || snapshot.snapshotId() <= 0
+                || snapshot.headRevision() < 2 || snapshot.writePolicy().isPresent() || columns.isEmpty()
+                || columns.size() > 256 || java.util.Set.copyOf(columns).size() != columns.size()) throw invalid("Missing original Dataset scope");
+        for (var id : List.of(sourceIdentity, leaseIdentity, originalManifest, acceptance)) {
+            SourceAuthorityChecks.requireNonzeroDigest(id.toByteArray(), "Original Dataset source");
+        }
+        AnchorIdentity.requireOrdinaryExecution(execution);
+        var scope = org.pangrova.protocol.meta.v1.IcebergDatasetSnapshotSelection.newBuilder()
+                .setDataset(org.pangrova.protocol.meta.v1.IcebergDatasetVersion.newBuilder().setTenant(dataset.tenant())
+                        .setCatalog(dataset.catalog()).setSchema(dataset.schema()).setName(dataset.dataset()).setVersion(dataset.version()))
+                .setSourceHoldSha256(sourceIdentity).setReadLeaseIdentitySha256(leaseIdentity).setDatasetManifestSha256(originalManifest)
+                .setOriginalReadId(execution).setAcceptanceSha256(acceptance);
+        var request = ReadIcebergInputRequest.newBuilder().setRoute(route).setTenant(target.tenant()).setPrincipal(target.principal())
+                .setAuthorizationRevision(target.authorizationRevision()).setCatalog(target.catalog()).setCatalogIncarnation(target.incarnation())
+                .setCatalogRevision(target.catalogRevision()).setSchema(target.schema()).setTable(target.table())
+                .setTableUuid(ByteString.copyFrom(ByteBuffer.allocate(16).putLong(uuid.getMostSignificantBits()).putLong(uuid.getLeastSignificantBits()).array()))
+                .setSnapshot(snapshot.wire()).setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setDatasetSnapshot(scope).build();
+        workflow.limit(deadline);
+        var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadIcebergInputMethod(), ReadIcebergInputResponse.parser(), RESPONSE_LIMIT);
+        var reply = MetaClient.unary(channel, method, request, REQUEST_LIMIT, workflow);
+        if (reply.hasUnavailable()) return new Unavailable(SourceAuthorityChecks.requireReason(reply.getUnavailable()));
+        var result = decode(request, reply.getObservation(), deadline);
+        if (result.nativeEvidence().isEmpty() || result.membershipSha256().isEmpty() || result.signedRosterSha256().isPresent()
+                || result.snapshot().writePolicy().isPresent() || result.rowFilter().isPresent() || !result.members().isEmpty()
+                || !columns.equals(result.columns().stream().map(Column::name).toList())
+                || result.columns().stream().anyMatch(c -> !c.readable() || c.requiresMask())) {
+            throw invalid("Dataset lost its verified historical source, immutable inventory or full field selection");
+        }
+        return result;
+    }
+
     /** The private namespace is available only under this independently confirmed reader pin. */
     public Result readMaterialization(Target target, UUID tableUuid, Snapshot snapshot,
             MaterializationReaderClient.Request owner, long pinRevision, Map<Integer, String> fields,

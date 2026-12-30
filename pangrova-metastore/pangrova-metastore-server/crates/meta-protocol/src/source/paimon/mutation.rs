@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Canonical original current DELETE purpose. A public append, standalone historical reader or
+//! generic FINISHED window can never provide a mutation precondition.
+use super::*;
+use crate::{
+    managed::iceberg::ManagedPaimonSchemaRead,
+    object::ImmutableObjectRef,
+    task::window::{TaskWindowDispatch, TaskWindowRoot},
+};
+
+pub const WINDOW: &[u8] = b"paimon-current-mutation/v1/";
+pub const MAX_REPORT: usize = 6144;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Binding {
+    pub target: Hash,
+    pub source: Hash,
+    pub seed: Hash,
+    pub groups: u8,
+}
+
+impl Binding {
+    pub fn parse(id: &[u8]) -> Result<Option<Self>, CodecError> {
+        let Some(bytes) = id.strip_prefix(WINDOW) else {
+            return Ok(None);
+        };
+        if bytes.len() != 97 || !(1..=16).contains(&bytes[96]) {
+            return Err(CodecError::Bounds);
+        }
+        let target: Hash = bytes[..32].try_into().map_err(|_| CodecError::Bounds)?;
+        let source: Hash = bytes[32..64].try_into().map_err(|_| CodecError::Bounds)?;
+        let seed: Hash = bytes[64..96].try_into().map_err(|_| CodecError::Bounds)?;
+        require_hash(&seed)?;
+        require_hash(&target)?;
+        require_hash(&source)?;
+        Ok(Some(Self {
+            target,
+            source,
+            seed,
+            groups: bytes[96],
+        }))
+    }
+
+    pub fn suffix(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(97);
+        out.extend(self.target);
+        out.extend(self.source);
+        out.extend(self.seed);
+        out.push(self.groups);
+        out
+    }
+
+    pub fn signed(
+        writer: &PaimonAppendTarget,
+        reader: &PaimonReadTarget,
+        tenant: &str,
+        principal: &str,
+        acceptance: Hash,
+    ) -> Result<Self, CodecError> {
+        let groups = reader
+            .logical_groups
+            .as_ref()
+            .ok_or(CodecError::Inconsistent)?
+            .len();
+        let target = target(
+            [
+                tenant,
+                principal,
+                &writer.catalog,
+                &writer.incarnation,
+                &writer.schema,
+                &writer.table,
+            ],
+            writer.authorization_revision,
+            writer.catalog_revision,
+            writer.uuid,
+            writer.schema_id,
+            writer.reference_revision,
+            writer.declaration_sha256,
+            writer.schema_sha256,
+            reader.head_revision,
+            reader.snapshot,
+            reader.request_sha256,
+            acceptance,
+        )?;
+        let source = source(
+            &format!("{}.{}.{}", writer.catalog, writer.schema, writer.table),
+            &reader.snapshot.to_string(),
+        )?;
+        if !(1..=16).contains(&groups) {
+            return Err(CodecError::Bounds);
+        }
+        Ok(Self {
+            target,
+            source,
+            seed: writer.schema_sha256,
+            groups: groups as u8,
+        })
+    }
+
+    pub fn matches_parent(
+        &self,
+        row: &ManagedPaimonSchemaRead,
+        tenant: &str,
+        principal: &str,
+        acceptance: Hash,
+    ) -> Result<bool, CodecError> {
+        let Some(head) = &row.publication else {
+            return Ok(false);
+        };
+        let d = &row.declaration;
+        let t = &d.table;
+        Ok(self.seed == row.schema_sha256
+            && self.target
+                == target(
+                    [
+                        tenant,
+                        principal,
+                        &t.catalog,
+                        &d.incarnation,
+                        &t.schema,
+                        &t.table,
+                    ],
+                    row.authorization_revision,
+                    d.catalog_revision,
+                    d.uuid,
+                    row.schema_id,
+                    row.current_reference(),
+                    row.declaration_sha256,
+                    row.schema_sha256,
+                    head.applied,
+                    head.snapshot,
+                    head.request_sha256,
+                    acceptance,
+                )?
+            && self.source
+                == source(
+                    &format!("{}.{}.{}", t.catalog, t.schema, t.table),
+                    &head.snapshot.to_string(),
+                )?)
+    }
+
+    pub fn report(&self, raw: &[u8], object: &ImmutableObjectRef) -> Result<Hash, CodecError> {
+        Ok(self.proof(raw, object)?.2)
+    }
+
+    fn proof<'a>(
+        &self,
+        raw: &'a [u8],
+        object: &ImmutableObjectRef,
+    ) -> Result<(&'a [u8], Hash, Hash), CodecError> {
+        use prost::Message;
+        if raw.len() > MAX_REPORT {
+            return Err(CodecError::Bounds);
+        }
+        let mut input = raw;
+        let report = frame16(&mut input)?;
+        let receipt = frame16(&mut input)?;
+        if !input.is_empty() {
+            return Err(CodecError::NonCanonical);
+        }
+        let (attempt, sha) =
+            crate::source::materialization::original_native_report(report, object, 1)?;
+        let original =
+            meta_capability::original_v2::pangrova::protocol::v2::TaskReport::decode(report)
+                .map_err(|_| CodecError::NonCanonical)?;
+        let coverage = original.coverage.as_ref().ok_or(CodecError::Inconsistent)?;
+        let [s] = coverage.source_snapshots.as_slice() else {
+            return Err(CodecError::Inconsistent);
+        };
+        if attempt.stage_id != 0
+            || attempt.partition_id != 0
+            || coverage.expected_work_units != u64::from(self.groups)
+            || s.expected_work_units != u64::from(self.groups)
+            || self.source != source(&s.source_id, &s.snapshot_id)?
+            || sha != <Hash>::from(Sha256::digest(receipt))
+        {
+            return Err(CodecError::Inconsistent);
+        }
+        let request = receipt::require(receipt, &attempt, self.seed)?;
+        Ok((report, request, sha))
+    }
+
+    pub fn terminal(
+        &self,
+        raw: &[u8],
+        object: &ImmutableObjectRef,
+        root: &TaskWindowRoot,
+        task: &str,
+        entry: Hash,
+        dispatch: &TaskWindowDispatch,
+        id: [u8; 16],
+    ) -> Result<Hash, CodecError> {
+        let (report, request, _) = self.proof(raw, object)?;
+        if dispatch.request_checksum != request {
+            return Err(CodecError::Inconsistent);
+        }
+        crate::source::materialization::original_native_dispatch(
+            report, object, root, task, entry, dispatch, id, 1,
+        )
+    }
+}
+
+fn source(name: &str, snapshot: &str) -> Result<Hash, CodecError> {
+    let mut out = b"PANGROVA-META-PAIMON-DELETE-COVERAGE-V1\0".to_vec();
+    framed(&mut out, name.as_bytes())?;
+    framed(&mut out, snapshot.as_bytes())?;
+    Ok(Sha256::digest(out).into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn target(
+    names: [&str; 6],
+    acl: u64,
+    catalog: u64,
+    uuid: [u8; 16],
+    schema: u64,
+    reference: PaimonReferenceRevision,
+    declaration: Hash,
+    seed: Hash,
+    head: u64,
+    snapshot: u64,
+    request: Hash,
+    acceptance: Hash,
+) -> Result<Hash, CodecError> {
+    if acl == 0
+        || catalog == 0
+        || head == 0
+        || snapshot == 0
+        || uuid == [0; 16]
+        || reference.sequence()?.is_none()
+    {
+        return Err(CodecError::Inconsistent);
+    }
+    for hash in [&declaration, &seed, &request, &acceptance] {
+        require_hash(hash)?;
+    }
+    let mut out = b"PANGROVA-META-PAIMON-CURRENT-DELETE-WINDOW-V1\0".to_vec();
+    for name in names {
+        crate::command::text(name)?;
+        framed(&mut out, name.as_bytes())?;
+    }
+    out.extend(acl.to_be_bytes());
+    out.extend(catalog.to_be_bytes());
+    out.extend(uuid);
+    out.extend(schema.to_be_bytes());
+    out.extend(reference.0);
+    out.extend(declaration);
+    out.extend(seed);
+    out.extend(head.to_be_bytes());
+    out.extend(snapshot.to_be_bytes());
+    out.extend(request);
+    out.extend(acceptance);
+    Ok(Sha256::digest(out).into())
+}
+
+mod receipt;
+#[cfg(test)]
+mod tests;
+
+fn frame16<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], CodecError> {
+    let size = u16::from_be_bytes(
+        input
+            .get(..2)
+            .ok_or(CodecError::Truncated)?
+            .try_into()
+            .map_err(|_| CodecError::Bounds)?,
+    ) as usize;
+    *input = &input[2..];
+    let frame = input.get(..size).ok_or(CodecError::Truncated)?;
+    if frame.is_empty() {
+        return Err(CodecError::Bounds);
+    }
+    *input = &input[size..];
+    Ok(frame)
+}
+
+/// No new native snapshot: the full exact zero-output PPD1 previously elected by the stored
+/// original worker must appear unchanged, under its original positive parent.
+pub fn empty(bytes: &[u8], parent: [u8; 16], digest: Hash) -> bool {
+    let Some(raw) = bytes
+        .strip_prefix(b"PDZ1")
+        .and_then(|b| b.strip_prefix(parent.as_slice()))
+    else {
+        return false;
+    };
+    <Hash>::from(Sha256::digest(raw)) == digest && receipt::empty(raw)
+}

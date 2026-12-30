@@ -162,9 +162,16 @@ final class MetaTableReadAuthorization implements AccessControl.ReadAuthorizatio
         var target = new IcebergInputReader.Target(read.tenant(), read.principal(), read.authorizationRevision(),
                 key.catalog(), deployment.incarnation(), deployment.revision(), key.schema(), key.table());
         var snapshot = new IcebergInputReader.Snapshot(read.headRevision(), read.snapshot(), read.headSha256());
-        var result = access.runtime().managedIcebergCatalogAuthority().inputs().read(target,
-                Optional.of(UUID.fromString(read.identity().formatTableUuid())), Optional.of(snapshot),
-                child, access.deadline(), access.workflow());
+        var client = access.runtime().managedIcebergCatalogAuthority().inputs();
+        var uuid = UUID.fromString(read.identity().formatTableUuid());
+        IcebergInputReader.Result result;
+        if (read.queryPin().orElse(null) instanceof MetaOrdinaryDatasetSnapshots.Pin pin) {
+            if (child.isPresent()) throw denied(); // A Dataset lease is never a Quality-child grant.
+            result = client.readDatasetSnapshot(target, uuid, snapshot, pin.dataset(), pin.source(), pin.lease(),
+                    pin.manifest(), pin.queryId(), pin.acceptance(), pin.columns(), access.deadline(), access.workflow());
+        } else {
+            result = client.read(target, Optional.of(uuid), Optional.of(snapshot), child, access.deadline(), access.workflow());
+        }
         if (!(result instanceof Input input)) throw denied();
         var policy = Policy.require(read, input);
         access.requireLive();
