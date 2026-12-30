@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.metadata.ExternalIcebergReadClosure;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.filesystem.api.object.ObjectLocation;

@@ -1,11 +1,9 @@
-package org.pangrova.server.coordinator.bootstrap;
+package org.pangrova.connector.api.metadata;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -17,17 +15,17 @@ import java.util.Locale;
 import java.util.UUID;
 
 /** V161 read-only representation. Encoding is not observation, a signature, or read authorization. */
-final class ExternalIcebergReadClosure {
+public final class ExternalIcebergReadClosure {
     static final String PROFILE = "external-iceberg-exact-read-closure-v1";
     static final int MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
     static final int MAX_OBJECTS = 1024;
 
     private ExternalIcebergReadClosure() {}
 
-    record Identity(SourceCatalogDeployment deployment, String tenant, String schema, String table,
+    public record Identity(SourceCatalogDeployment deployment, String tenant, String schema, String table,
             String registrationId, String root, UUID tableUuid, long snapshot, long sequence,
             String metadataUri, String schemaSha256, String scopeSha256) {
-        Identity {
+        public Identity {
             if (deployment == null || tableUuid == null || snapshot <= 0 || sequence <= 0
                     || !Sha256Digests.isSha256Hex(schemaSha256) || !Sha256Digests.isSha256Hex(scopeSha256)
                     || List.of(tenant, schema, table, registrationId).stream().anyMatch(String::isBlank)) {
@@ -38,8 +36,8 @@ final class ExternalIcebergReadClosure {
         }
     }
 
-    record Body(String profile, Identity identity, List<MetadataReceipt> members) {
-        Body {
+    public record Body(String profile, Identity identity, List<MetadataReceipt> members) {
+        public Body {
             if (!PROFILE.equals(profile) || identity == null || members == null
                     || members.isEmpty() || members.size() > MAX_OBJECTS) {
                 throw new IllegalArgumentException("Invalid bounded external Iceberg read closure");
@@ -65,7 +63,7 @@ final class ExternalIcebergReadClosure {
     private record Payload(Body body, String digest) {}
 
     /** Caller must pass only SDK-observed and independently read back host receipts. */
-    static byte[] encode(Identity identity, List<MetadataReceipt> observedMembers) throws IOException {
+    public static byte[] encode(Identity identity, List<MetadataReceipt> observedMembers) throws IOException {
         var body = new Body(PROFILE, identity, observedMembers);
         var mapper = JsonMapperFactory.shared();
         var bytes = mapper.writeValueAsBytes(new Payload(body, Sha256Digests.sha256Hex(
@@ -75,7 +73,7 @@ final class ExternalIcebergReadClosure {
     }
 
     /** Verified bytes from the signed report owner, not from an HTTP or SQL parameter. */
-    static final class SignedInventory {
+    public static final class SignedInventory {
         private final Body body;
         private final byte[] encoded;
 
@@ -84,23 +82,11 @@ final class ExternalIcebergReadClosure {
             this.encoded = encoded;
         }
 
-        Body body() { return body; }
-        byte[] encoded() { return encoded.clone(); }
-
-        void requireIntent(ExternalMetadataObservation.Intent intent, SourceCatalogDeployment deployment) {
-            var id = body.identity();
-            var key = intent.key();
-            if (!"iceberg".equals(intent.formatProvider()) || !deployment.equals(id.deployment())
-                    || !key.tenant().equals(id.tenant()) || !key.table().schema().equals(id.schema())
-                    || !key.table().table().equals(id.table()) || !intent.registrationId().equals(id.registrationId())
-                    || !intent.metadataUri().equals(id.metadataUri()) || intent.version() != id.snapshot()
-                    || !Sha256Digests.equalSha256(intent.location().revisionScopeSha256(), id.scopeSha256())) {
-                throw new IllegalArgumentException("External Iceberg inventory differs from its authorized intent");
-            }
-        }
+        public Body body() { return body; }
+        public byte[] encoded() { return encoded.clone(); }
     }
 
-    static SignedInventory authenticate(byte[] document, String signedDocumentSha256) throws IOException {
+    public static SignedInventory authenticate(byte[] document, String signedDocumentSha256) throws IOException {
         requireSize(document);
         byte[] original = document.clone();
         if (!Sha256Digests.equalSha256(signedDocumentSha256, Sha256Digests.sha256Hex(original))) {
@@ -110,7 +96,7 @@ final class ExternalIcebergReadClosure {
     }
 
     /** Decode only against the original owner; old OBSERVED metadata is not this profile. */
-    static Body decode(ExternalSourceRegistration stored, SourceCatalogDeployment deployment) throws IOException {
+    public static Body decode(ExternalSourceRegistration stored, SourceCatalogDeployment deployment) throws IOException {
         byte[] bytes = stored.payload();
         requireSize(bytes);
         var body = decodeBody(bytes);

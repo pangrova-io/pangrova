@@ -894,6 +894,11 @@ Compaction and snapshot history require separate roles.
 
 ## External Iceberg reads on OSS
 
+The connector API defines the inventory format in `ExternalIcebergReadClosure`.
+The Coordinator checks the signed inventory against the authorized registration,
+including the deployment, tenant, table, snapshot and storage scope. Encoding
+an inventory alone grants no access to its objects.
+
 For a registered Iceberg v2 Parquet snapshot with mixed position and equality
 deletes, configure all three release proofs before issuing a SQL `SELECT`.
 

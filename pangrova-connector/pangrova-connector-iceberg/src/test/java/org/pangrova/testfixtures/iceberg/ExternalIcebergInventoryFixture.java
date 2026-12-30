@@ -1,5 +1,6 @@
-package org.pangrova.persistence.catalog.postgresql.source;
+package org.pangrova.testfixtures.iceberg;
 
+import org.pangrova.connector.api.metadata.ExternalIcebergReadClosure;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.Observation;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.Selection;
@@ -10,7 +11,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.UUID;
 
-/** Test-jar only: packages the already measured full roster, without signing or registering it. */
+/** Connector tests: packages the already measured full roster, without signing or registering it. */
 public final class ExternalIcebergInventoryFixture {
     private ExternalIcebergInventoryFixture() {}
 

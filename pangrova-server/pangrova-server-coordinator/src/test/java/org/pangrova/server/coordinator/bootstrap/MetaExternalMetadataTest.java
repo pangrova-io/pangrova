@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadClosure;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;

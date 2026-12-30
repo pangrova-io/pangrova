@@ -619,7 +619,6 @@ artifacts:
       pangrova-filesystem-s3: compile
       pangrova-generation-codec: compile
       pangrova-indexing-api: compile
-      pangrova-metastore-catalog-postgresql: test
       pangrova-metastore-file-api: test
       pangrova-protocol: compile
       pangrova-testing-kit: test
@@ -645,7 +644,6 @@ artifacts:
         - pangrova-filesystem-s3
         - pangrova-generation-codec
         - pangrova-indexing-api
-        - pangrova-metastore-catalog-postgresql
         - pangrova-metastore-file-api
         - pangrova-protocol
         - pangrova-testing-kit

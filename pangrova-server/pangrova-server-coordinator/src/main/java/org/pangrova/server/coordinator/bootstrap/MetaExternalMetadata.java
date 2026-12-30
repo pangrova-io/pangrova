@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadClosure;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;

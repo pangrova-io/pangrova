@@ -20,7 +20,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.persistence.catalog.postgresql.source.ExternalIcebergInventoryFixture;
+import org.pangrova.testfixtures.iceberg.ExternalIcebergInventoryFixture;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalTableMetadata;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.ConnectorServiceContracts;

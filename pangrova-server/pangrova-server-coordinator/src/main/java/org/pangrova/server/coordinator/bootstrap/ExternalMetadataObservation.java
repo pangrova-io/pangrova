@@ -4,6 +4,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.metadata.ExternalIcebergReadClosure;
 import org.pangrova.connector.api.metadata.ExternalIcebergReadSnapshot;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
@@ -119,9 +120,16 @@ record ExternalMetadataObservation(SourceCatalogDeployment deployment,
     public ExternalSourceRegistration observeAndRegisterReadClosure(Intent intent, ExternalTableMetadataFormat format,
             Owner owner, byte[] protectedDocument, String verifiedDocumentSha256) throws IOException {
         var inventory = ExternalIcebergReadClosure.authenticate(protectedDocument, verifiedDocumentSha256);
-        inventory.requireIntent(intent, deployment);
         var body = inventory.body();
         var id = body.identity();
+        var key = intent.key();
+        if (!"iceberg".equals(intent.formatProvider()) || !deployment.equals(id.deployment())
+                || !key.tenant().equals(id.tenant()) || !key.table().schema().equals(id.schema())
+                || !key.table().table().equals(id.table()) || !intent.registrationId().equals(id.registrationId())
+                || !intent.metadataUri().equals(id.metadataUri()) || intent.version() != id.snapshot()
+                || !Sha256Digests.equalSha256(intent.location().revisionScopeSha256(), id.scopeSha256())) {
+            throw new IllegalArgumentException("External Iceberg inventory differs from its authorized intent");
+        }
         var roster = body.members().stream().collect(Collectors.toUnmodifiableMap(
                 ExternalTableMetadataFormat.MetadataReceipt::uri, Function.identity()));
         var primary = Objects.requireNonNull(roster.get(id.metadataUri()));
