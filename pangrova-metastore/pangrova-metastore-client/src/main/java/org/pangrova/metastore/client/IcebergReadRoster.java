@@ -52,7 +52,8 @@ final class IcebergReadRoster {
         var revision = metadata.revision();
         String key = revision.objectKey();
         int directory = key.lastIndexOf(METADATA_DIRECTORY);
-        if (revision.provider() != StorageType.S3 || directory <= 0) throw invalid();
+        if ((revision.provider() != StorageType.S3 && revision.provider() != StorageType.OSS)
+                || directory <= 0) throw invalid();
         return key.substring(0, directory + 1);
     }
 

@@ -3,7 +3,6 @@ package org.pangrova.protocol.catalog;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -38,12 +37,15 @@ public final class IcebergWriteTaskContract {
     public record Head(String tableLocation, String metadataLocation, int formatVersion,
             ExactObjectRevision metadata, String metadataSha256) {
         public Head {
-            if (metadata.provider() != StorageType.S3 || formatVersion < 1 || formatVersion > 3
+            var provider = StorageObjectScope.requireRemoteProvider(tableLocation);
+            if (metadata.provider() != provider || formatVersion < 1 || formatVersion > 3
                     || !Sha256Digests.isSha256Hex(metadataSha256) || metadata.sizeBytes() <= 0
-                    || !metadataLocation.startsWith(tableLocation + "/metadata/")) {
+                    || !metadataLocation.startsWith(tableLocation + "/metadata/")
+                    || !metadata.matchesLocation(metadataLocation, metadata.sizeBytes())) {
                 throw denied();
             }
-            StorageObjectScope.object("s3", tableLocation, metadataLocation);
+            StorageObjectScope.object(provider.name().toLowerCase(java.util.Locale.ROOT),
+                    tableLocation, metadataLocation);
         }
     }
 

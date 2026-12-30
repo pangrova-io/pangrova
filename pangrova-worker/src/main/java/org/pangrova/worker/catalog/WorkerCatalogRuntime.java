@@ -538,8 +538,20 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                     || raw.containsKey("catalog-impl")) {
                 throw new SecurityException("Managed INSERT requires an explicit Meta Iceberg catalog");
             }
-            org.pangrova.protocol.catalog.CatalogStorageRoutingContract.requireS3Routing(raw);
-            org.pangrova.common.file.StorageObjectScope.object("s3", raw.get("warehouse"), head.tableLocation());
+            var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(head.tableLocation());
+            if (head.metadata().provider() != provider) {
+                throw new SecurityException("Managed write metadata differs from its original provider");
+            }
+            if (provider == org.pangrova.common.enums.StorageType.S3) {
+                org.pangrova.protocol.catalog.CatalogStorageRoutingContract.requireS3Routing(raw);
+            } else {
+                if (request.hasCdcIngest() || materialization.isPresent()) {
+                    throw new SecurityException("Private and CDC write storage requires its own qualification");
+                }
+                org.pangrova.protocol.catalog.CatalogStorageRoutingContract.ordinaryOssWriteOptions(raw);
+            }
+            org.pangrova.common.file.StorageObjectScope.object(provider.name().toLowerCase(java.util.Locale.ROOT),
+                    raw.get("warehouse"), head.tableLocation());
         });
         try {
             var deployment = lease.declaration();

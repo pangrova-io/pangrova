@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat.MetadataReceipt;
@@ -49,7 +48,7 @@ record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCata
                 .filter(MetaCatalogDeploymentProjection::managedIceberg).orElseThrow(MetaIcebergStageSplits::denied);
         var originals = MetaIcebergOriginals.open(descriptor.properties(), secrets, access, input);
         var data = members.get(ReadMemberKind.DATA);
-        originals.route().requireRevisionPath(StorageType.S3, data.revision());
+        MetaIcebergOriginals.requireReceipt(originals.directory(), originals.route(), data);
         var closure = originals.read(List.of(selected.metadata(), members.get(ReadMemberKind.MANIFEST_LIST),
                 members.get(ReadMemberKind.MANIFEST)));
         try {
@@ -72,13 +71,16 @@ record MetaIcebergStageSplits(CoordinatorMetaCatalogAuthority catalogs, MetaCata
             throw denied();
         }
         var root = input.table().location();
-        String bucket = StorageObjectScope.canonical("s3", root).getAuthority();
+        var provider = StorageObjectScope.requireRemoteProvider(root);
+        String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
+        String bucket = StorageObjectScope.canonical(scheme, root).getRawAuthority();
+        if (input.metadata().provider() != provider) throw denied();
         var members = new EnumMap<ReadMemberKind, MetadataReceipt>(ReadMemberKind.class);
         for (var member : input.members()) {
             var revision = member.object().revision();
-            if (member.kind() == ReadMemberKind.DELETE || revision.provider() != StorageType.S3
+            if (member.kind() == ReadMemberKind.DELETE || revision.provider() != provider
                     || !revision.scopeSha256().equals(input.metadata().scopeSha256())) throw denied();
-            String uri = StorageObjectScope.object("s3", root, "s3://" + bucket + "/" + revision.objectKey());
+            String uri = StorageObjectScope.object(scheme, root, scheme + "://" + bucket + "/" + revision.objectKey());
             var receipt = new MetadataReceipt(uri, revision, member.object().contentSha256());
             if (members.put(member.kind(), receipt) != null) throw denied();
         }

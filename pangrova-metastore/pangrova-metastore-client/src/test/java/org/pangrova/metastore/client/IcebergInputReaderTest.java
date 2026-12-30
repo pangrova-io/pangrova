@@ -63,7 +63,11 @@ class IcebergInputReaderTest {
     }
 
     private static TransferObject object(String key, String version) {
-        return new TransferObject(new ExactObjectRevision(StorageType.S3, FILE.scopeSha256(), key, version, 250),
+        return object(StorageType.S3, key, version);
+    }
+
+    private static TransferObject object(StorageType provider, String key, String version) {
+        return new TransferObject(new ExactObjectRevision(provider, FILE.scopeSha256(), key, version, 250),
                 "ab".repeat(32));
     }
 
@@ -170,6 +174,41 @@ class IcebergInputReaderTest {
                 value.clone().setSignedRosterSha256(DIGEST).build(), deadline));
         value.getSnapshotBuilder().setSnapshotId(0);
         assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(write, value.build(), deadline));
+    }
+
+    @Test
+    void generatedOssWriteRequiresTheSameProviderBucketAndMetadataKey() {
+        var write = request.toBuilder().setWrite(IcebergMetadataSelection.getDefaultInstance()).build();
+        var key = "orders/metadata/initial.metadata.json";
+        var value = observation().setSelection(write).setGeneratedWriteSha256(DIGEST)
+                .setTableLocation("oss://bucket/orders").setMetadataLocation("oss://bucket/" + key)
+                .setCanonicalMetadataRef(reference(object(StorageType.OSS, key, "v1")))
+                .clearPreviousMetadataLocation();
+        value.getSnapshotBuilder().clearSnapshotId().setHeadRevision(1);
+        value.getColumnsBuilder(1).setReadable(true);
+        var parent = IcebergInputReader.decode(write, value.build(), deadline);
+        assertEquals(StorageType.OSS, parent.metadata().provider());
+        assertEquals(-1, parent.snapshot().snapshotId());
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(write,
+                value.clone().setCanonicalMetadataRef(reference(object(StorageType.S3, key, "v1"))).build(), deadline));
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(write,
+                value.clone().setMetadataLocation("oss://sibling/" + key).build(), deadline));
+        assertThrows(StatusRuntimeException.class, () -> IcebergInputReader.decode(write,
+                value.clone().setMetadataLocation("oss://bucket/orders/metadata/other.json").build(), deadline));
+    }
+
+    @Test
+    void signedOssRosterCannotImportAnS3MemberWithTheSameKeyAndScopeString() {
+        String key = "orders/metadata/v2.json";
+        var primary = object(StorageType.OSS, key, "initial");
+        var list = new ReadMember(ReadMemberKind.MANIFEST_LIST, object(StorageType.OSS, "orders/metadata/a.avro", "l"));
+        var manifest = new ReadMember(ReadMemberKind.MANIFEST, object(StorageType.OSS, "orders/metadata/b.avro", "m"));
+        var data = new ReadMember(ReadMemberKind.DATA, object(StorageType.OSS, "orders/data/a.parquet", "d"));
+        var snapshot = new ReadSnapshot(3, "oss://bucket/" + key, 21, primary, List.of(data, list, manifest));
+        assertEquals(StorageType.OSS, snapshot.members().get(0).object().revision().provider());
+        var substituted = new ReadMember(ReadMemberKind.DATA, object(StorageType.S3, "orders/data/a.parquet", "d"));
+        assertThrows(IllegalArgumentException.class, () -> new ReadSnapshot(3, "oss://bucket/" + key,
+                21, primary, List.of(substituted, list, manifest)));
     }
 
     @Test

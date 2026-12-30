@@ -26,6 +26,30 @@ class IcebergWriteTaskContractTest {
     private static final UUID TABLE = UUID.fromString("13000000-0000-4000-8000-000000000001");
 
     @Test
+    void originalWriteHeadBindsExactProviderAndMetadataObject() {
+        var scope = "a".repeat(64);
+        var digest = "b".repeat(64);
+        for (var provider : List.of(org.pangrova.common.enums.StorageType.S3,
+                org.pangrova.common.enums.StorageType.OSS)) {
+            String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
+            String root = scheme + "://bucket/warehouse/table";
+            String metadata = root + "/metadata/original.json";
+            var revision = new org.pangrova.common.file.ExactObjectRevision(provider, scope,
+                    "warehouse/table/metadata/original.json", "original-version", 32);
+            assertThat(new IcebergWriteTaskContract.Head(root, metadata, 2, revision, digest).metadata())
+                    .isEqualTo(revision);
+            assertThatThrownBy(() -> new IcebergWriteTaskContract.Head(root, root + "/metadata/other.json",
+                    2, revision, digest)).isInstanceOf(IllegalArgumentException.class);
+            var foreign = provider == org.pangrova.common.enums.StorageType.S3
+                    ? org.pangrova.common.enums.StorageType.OSS : org.pangrova.common.enums.StorageType.S3;
+            var foreignRevision = new org.pangrova.common.file.ExactObjectRevision(foreign, scope,
+                    revision.objectKey(), revision.versionId(), revision.sizeBytes());
+            assertThatThrownBy(() -> new IcebergWriteTaskContract.Head(root, metadata, 2, foreignRevision, digest))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void preservesWritePurposeAndExactNetworkSeal() throws Exception {
         var task = task(33);
         var approval = approval(task);

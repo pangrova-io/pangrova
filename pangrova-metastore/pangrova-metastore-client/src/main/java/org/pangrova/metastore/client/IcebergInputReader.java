@@ -254,11 +254,13 @@ public final class IcebergInputReader {
 
     private static void requireGeneratedFields(IcebergInputObservation value, ExactObjectRevision revision,
             List<Column> fields) {
-        if (value.getFormatVersion() != 2
+        var root = value.getTableLocation();
+        var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(root);
+        var uri = org.pangrova.common.file.StorageObjectScope.object(provider.name().toLowerCase(java.util.Locale.ROOT),
+                root + "/metadata", value.getMetadataLocation());
+        if (value.getFormatVersion() != 2 || provider != revision.provider()
                 || fields.stream().anyMatch(field -> !field.readable() || field.requiresMask())
-                || !value.getMetadataLocation().startsWith(value.getTableLocation() + "/metadata/")
-                || !org.pangrova.common.file.StorageObjectScope.canonical("s3", value.getMetadataLocation())
-                        .getRawPath().equals("/" + revision.objectKey())) {
+                || !revision.matchesLocation(uri, revision.sizeBytes())) {
             throw invalid("Invalid generated INSERT policy or metadata");
         }
     }
