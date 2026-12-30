@@ -76,6 +76,36 @@ impl SourceSnapshotContext<'_, '_> {
                         return Err(err("managed Iceberg index differs from primary"));
                     }
                 }
+                // A live ordinary SQL table is not established by a catalog pointer alone.
+                // Verify its latest retained native receipt in both directions; each
+                // positive receipt independently verifies the preceding immutable link.
+                if t.head_revision >= 2 && t.generated.is_none() {
+                    use meta_protocol::managed::iceberg::{IcebergSnapshot, OrdinaryFirstHistory, OrdinaryPositiveHistory};
+                    let first = self.optional_related(OrdinaryFirstHistory::table_key(g, t).map_err(err)?)?;
+                    if let Some(first) = first {
+                        let SourceRelativeValue::Source(SourceCell::OrdinaryIcebergFirstHistory(first)) = first else {
+                            return Err(err("ordinary Iceberg history has the wrong record type"));
+                        };
+                        let (digest, at) = if t.head_revision == 2 {
+                            (first.accepted_head_sha256, first.accepted_at)
+                        } else {
+                            let key = OrdinaryPositiveHistory::table_key(g, t, t.head_revision).map_err(err)?;
+                            let SourceCell::OrdinaryIcebergPositiveHistory(latest) = self.source(key)? else {
+                                return Err(err("positive Iceberg head lacks its own immutable receipt"));
+                            };
+                            (latest.accepted_head_sha256, latest.accepted_at)
+                        };
+                        let key = meta_protocol::source::publication::source_head_identity_key(
+                            g, &t.table_identity(), &t.catalog_incarnation).map_err(err)?;
+                        let SourceCell::IcebergHead(head) = self.iceberg_record(key, at.index)? else {
+                            return Err(err("ordinary Iceberg head lacks its SDK original"));
+                        };
+                        let native = head.accepted.as_ref().ok_or_else(|| err("ordinary Iceberg head is not accepted"))?;
+                        let selected = IcebergSnapshot { head_revision: t.head_revision,
+                            snapshot_id: native.snapshot_id, head_sha256: digest };
+                        selected.require_head(t, &head).map_err(err)?;
+                    }
+                }
                 if let Some(generated) = &t.generated {
                     for binding in &generated.models {
                         let key =

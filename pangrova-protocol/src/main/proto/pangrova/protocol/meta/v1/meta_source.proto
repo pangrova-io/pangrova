@@ -1244,6 +1244,17 @@ message IcebergReadMember {
   bytes canonical_ref = 2;
 }
 
+// Current write-only selection of an already committed ordinary SDK/PIM1 parent.
+// The positive native head, exact metadata object and current SQL subject are carried by the same observation.
+message OrdinaryIcebergPositiveParent {
+  bytes write_policy_sha256 = 1;
+  bytes accepted_membership_sha256 = 2;
+  bytes accepted_fingerprint_sha256 = 3;
+  uint64 sequence_number = 4;
+  // Bounded reference to the immutable PIM1 original for this exact write parent; never a scan credential.
+  bytes canonical_native_membership_evidence = 5;
+}
+
 message IcebergInputObservation {
   ReadRoute route = 1;
   RaftLogId applied = 2;
@@ -1262,6 +1273,7 @@ message IcebergInputObservation {
     // Original signed ordinary first-append policy, not a scan grant.
     bytes ordinary_write_sha256 = 21;
     bytes empty_declaration_sha256 = 23;
+    OrdinaryIcebergPositiveParent ordinary_positive_parent = 24;
   }
   string table_location = 13;
   string metadata_location = 14;

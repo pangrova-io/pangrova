@@ -49,7 +49,7 @@ public final class OrdinaryIcebergAppendClient extends SourceObjectTransfer<Ordi
     public record Owner(WriteQualityRules.Original write, String policy, String parentSha256, String tableRoot,
             String baseUri, TransferObject base) {
         public Owner {
-            if (write.expectedHeadRevision()!=1 || !base.revision().matchesLocation(baseUri,base.revision().sizeBytes())
+            if ((write.expectedHeadRevision()<1 || write.expectedHeadRevision()==Long.MAX_VALUE) || !base.revision().matchesLocation(baseUri,base.revision().sizeBytes())
                     || policy.equals("00".repeat(32)) || parentSha256.equals("00".repeat(32))) throw invalid("Not an original ordinary Iceberg parent");
             digestBytes(policy); digestBytes(parentSha256);
             StorageObjectScope.object(base.revision().provider().name().toLowerCase(Locale.ROOT), tableRoot+"/metadata",baseUri);
@@ -121,11 +121,11 @@ public final class OrdinaryIcebergAppendClient extends SourceObjectTransfer<Ordi
     /** Re-read only the private native preparation already verified under the same current SQL journal holder. */
     public String prepared(Owner owner, String nextUri, TransferObject metadata, long sdkSnapshot, long sdkSequence,
             String sdkMembershipSha256, Instant deadline, MetaCallDeadline workflow) {
-        if (sdkSnapshot < 1 || sdkSequence != 1 || owner.baseUri().equals(nextUri)
+        if (sdkSnapshot < 1 || sdkSequence != owner.write().expectedHeadRevision() || owner.baseUri().equals(nextUri)
                 || metadata.revision().provider() != owner.base().revision().provider()
                 || !owner.base().revision().scopeSha256().equals(metadata.revision().scopeSha256())
                 || !metadata.revision().matchesLocation(nextUri,metadata.revision().sizeBytes())) {
-            throw invalid("Changed first native preparation");
+            throw invalid("Changed original native preparation");
         }
         byte[] query=SourceCatalogIntentCodec.encode(out -> {
             out.writeByte(1);out.write(owner.body());text(out,nextUri,4096);metadata.encodeTo(out);

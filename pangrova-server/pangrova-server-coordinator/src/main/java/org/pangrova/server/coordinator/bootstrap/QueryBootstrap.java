@@ -782,7 +782,7 @@ final class QueryBootstrap {
                 icebergWriteDeployment, paimonWriteDeployment, () -> queryDispatcher.workerSelector(),
                 () -> java.util.Objects.requireNonNull(stageImports, "No Stage authority").writeAdmission(),
                 () -> java.util.Objects.requireNonNull(blobGenesis, "No Meta Blob GENESIS authority").get(),
-                paimonPrivateCreation);
+                paimonPrivateCreation, nativeProofReader);
         writeCommitTracker = new NativeWriteCommitTracker(managedInserts);
         initializeQueryAuthorities(runtimeFactory, processIdentity);
         moduleBootstrap.startGovernance(config, () -> LineageBackendConfiguration.createEmitter(metaRuntime));

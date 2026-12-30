@@ -152,9 +152,24 @@ public final class IcebergMembershipStream {
                 opened, uri, source, requireCurrent);
     }
 
+    /** Materialize only a bounded original SDK parent roster, after (not during) its independent full-stream proof. */
+    public static java.util.Map<String,CatalogObjectMembership.Receipt> original(SnapshotArchive expected,
+            ExactObjectRevision opened,long sequence,InputStream source,Runnable requireCurrent) throws IOException {
+        if(sequence<=0 || expected.count()>IcebergCatalogPublication.MAX_MEMBERS || opened.sizeBytes()>64L*1024*1024)
+            throw new IOException("Original SDK parent exceeds bounded commit enrollment");
+        var members=new java.util.LinkedHashMap<String,CatalogObjectMembership.Receipt>();
+        verify(expected.proofObject(),expected.objectSha256(),h->expected.matches(h) && h.sequence()==sequence,
+                opened,null,source,requireCurrent,members);
+        return java.util.Map.copyOf(members);
+    }
     private static Optional<CatalogObjectMembership.Receipt> find(ExactObjectRevision expectedRevision,
             String expectedSha, java.util.function.Predicate<Header> expectedHeader, ExactObjectRevision opened,
             String uri, InputStream source, Runnable requireCurrent) throws IOException {
+        return verify(expectedRevision,expectedSha,expectedHeader,opened,uri,source,requireCurrent,null);
+    }
+    private static Optional<CatalogObjectMembership.Receipt> verify(ExactObjectRevision expectedRevision,
+            String expectedSha, java.util.function.Predicate<Header> expectedHeader, ExactObjectRevision opened,
+            String uri, InputStream source, Runnable requireCurrent,java.util.Map<String,CatalogObjectMembership.Receipt> all) throws IOException {
         if (!expectedRevision.equals(opened)) throw new SecurityException("Incorrect native proof version or route");
         var hash=Sha256Digests.sha256();
         var limit=new Bounded(source,opened.sizeBytes());var in=new DataInputStream(new DigestInputStream(limit,hash));
@@ -169,7 +184,8 @@ public final class IcebergMembershipStream {
                 if ((n++&255)==0) requireCurrent.run();
                 try {
                     var r=new CatalogObjectMembership.Receipt(h.scope().namespaceId(),text(in),text(in),in.readLong(),sha(in));
-                    if(uri.equals(r.uri()))found=r;return r;
+                    if(all!=null && all.putIfAbsent(r.uri(),r)!=null) throw new IOException("Duplicate original SDK parent member");
+                    if(uri!=null && uri.equals(r.uri()))found=r;return r;
                 } catch(IOException malformed){throw new UncheckedIOException(malformed);}
             }
         };

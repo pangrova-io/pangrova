@@ -161,6 +161,7 @@ pub struct IcebergInput {
 /// An explicitly signed metadata object conveys no native file membership.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IcebergInputProvenance {
+    OrdinaryPositiveWrite { policy:[u8;32], membership:[u8;32], fingerprint:[u8;32], sequence:u64, canonical:Vec<u8> },
     SignedMetadata,
     GeneratedWrite([u8; 32]),
     OrdinaryFirstWrite([u8;32]),

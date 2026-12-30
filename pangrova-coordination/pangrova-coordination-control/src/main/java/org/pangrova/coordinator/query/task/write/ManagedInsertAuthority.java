@@ -125,7 +125,7 @@ public interface ManagedInsertAuthority {
     /** A live binding to the exact table, catalog, writer, declaration and source revision. */
     interface Approval {
         /** Only the original signed, no-snapshot Iceberg seed may enter the ordinary first APPEND branch. */
-        default boolean ordinaryFirstIceberg() { return false; }
+        default boolean ordinaryIcebergAppend() { return false; }
         /** The only non-foreground statement binding allowed for a private refresh writer. */
         default Optional<org.pangrova.query.api.session.StatementAuthorityBinding> maintenanceStatementAuthority() {
             return Optional.empty();

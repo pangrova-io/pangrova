@@ -652,7 +652,8 @@ fn plan_inner(selected:&mut Selected<'_,'_>,intent:&ManagedIcebergCatalogIntent,
             }
             // Never erase a captured empty SDK root through a pointer-only or
             // unrelated write. Its first successor requires its own original parent proof.
-            if existing.ordinary.is_some() {
+            if existing.ordinary.is_some() || (existing.head_revision>=2 && existing.generated.is_none()
+                    && selected.source(meta_protocol::managed::iceberg::OrdinaryFirstHistory::table_key(g,&existing).map_err(err)?)?.is_some()) {
                 let Some(context)=&first else{return Ok(PlanDecision::Conflict)};
                 return first::plan(selected,context,intent,&existing,&namespace_record);
             }

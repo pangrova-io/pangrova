@@ -178,11 +178,11 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
 
     private static Selected requireOrdinaryFirst(Approval approval) {
         if (!(approval instanceof Selected selected) || selected.lease().generated.isPresent()
-                || selected.snapshotId() != -1) {
+                || !selected.current().snapshot().ordinaryWrite()) {
             throw new SecurityException("Missing original ordinary first-append approval");
         }
         var current = selected.requireCurrent();
-        if (!current.current().snapshot().ordinaryFirstWrite()) {
+        if (!current.current().snapshot().ordinaryWrite()) {
             throw new SecurityException("Ordinary first-append authority changed");
         }
         return current;
@@ -190,7 +190,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
 
     static Optional<MetaOrdinaryIcebergCommit> ordinaryCommit(Approval approval,
             java.util.function.Supplier<CoordinatorMetaCatalogAuthority.Access> current) {
-        if (!approval.ordinaryFirstIceberg()) return Optional.empty();
+        if (!approval.ordinaryIcebergAppend()) return Optional.empty();
         return Optional.of(requireOrdinaryFirst(approval).lease().ordinaryCommit(approval,current));
     }
 
@@ -200,6 +200,16 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
 
     static Input ordinaryFirstInput(Approval approval) {
         return requireOrdinaryFirst(approval).current();
+    }
+
+    static org.pangrova.metastore.client.IcebergNativeMembershipEvidence positiveEvidence(Input input,
+            org.pangrova.metastore.client.IcebergInputReader.PositiveParent parent) {
+        try {var original= org.pangrova.metastore.client.IcebergNativeMembershipEvidence.fromAuthorizedSnapshot(
+                parent.canonicalEvidence(),com.google.protobuf.ByteString.copyFrom(java.util.HexFormat.of().parseHex(parent.membership())),
+                parent.sourceScope(),input.table().location(),input.metadata(),input.snapshot().snapshotId());
+            if(!parent.fingerprint().equals(original.originalFingerprint()))throw new SecurityException("Changed original PIM1 owner");
+            return original;}
+        catch(java.io.IOException e){throw new SecurityException("Invalid selected positive SDK parent",e);}
     }
 
     static MetaIcebergOriginals requireStaging(Approval approval, String execution, String tableUuid) {
@@ -307,7 +317,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
                 || input.columns().stream().anyMatch(column -> !column.readable() || column.requiresMask())) {
             throw new SecurityException("Managed INSERT requires the exact unrestricted input");
         }
-        if (input.snapshot().ordinaryFirstWrite()) {
+        if (input.snapshot().ordinaryWrite()) {
             var role=privateRole.orElseThrow(() -> new SecurityException("First APPEND requires the original qualified Iceberg writer"));
             role.requireQualified(descriptor,access.tenant());
             role.requireDrafts();
@@ -331,7 +341,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             sequence = decoder.snapshotSequence(selection);
             properties = selection.declaration().requireExactDeclaration().properties();
         }
-        var generated = input.snapshot().writePolicy().filter(ignored -> !input.snapshot().ordinaryFirstWrite()).map(ignored ->
+        var generated = input.snapshot().writePolicy().filter(ignored -> !input.snapshot().ordinaryWrite()).map(ignored ->
                 MetaGeneratedWrite.bind(properties, access, connector.getUser(), parent, name, input));
         return openConnector(access, descriptor, (handle, factory) -> new Lease(requireForeground(admission), name, target,
                 input, sequence, generated, handle, handle.getMetadata(connector), factory));
@@ -474,7 +484,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
                     org.pangrova.security.secret.resolution.SecretTemplates.resolve(secrets,v,target.tenant())));
             org.pangrova.protocol.catalog.CatalogStorageRoutingContract.validateResolved(
                     descriptor.provider(),descriptor.properties(),resolved);
-            return new MetaOrdinaryIcebergCommit(approval,descriptor,factory,role,java.util.Map.copyOf(resolved),current);
+            return new MetaOrdinaryIcebergCommit(approval,descriptor,factory,role,java.util.Map.copyOf(resolved),current,nativeProofReader);
         }
         private final Input input;
         private final long sequence;
@@ -661,7 +671,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
     }
 
     private record Selected(Lease lease, WriteAuthorizationReceipt receipt, Input current) implements Authorized {
-        @Override public boolean ordinaryFirstIceberg() { return lease.generated.isEmpty() && current.snapshot().ordinaryFirstWrite(); }
+        @Override public boolean ordinaryIcebergAppend() { return lease.generated.isEmpty() && current.snapshot().ordinaryWrite(); }
         @Override public long snapshotId() { return lease.input.snapshot().snapshotId(); }
         @Override public String tableUuid() { return lease.input.uuid().toString(); }
 
@@ -669,7 +679,7 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             var input = current;
             var identity = new IcebergOriginalWriteParent.Identity(input.uuid(), input.table().location(),
                     input.table().metadataLocation(), input.snapshot().snapshotId(), lease.sequence,
-                    input.writeProof().orElseThrow());
+                    input.snapshot().positiveParent().map(v -> positiveEvidence(input,v).originalMembershipDigest()).orElseGet(()->input.writeProof().orElseThrow()));
             var metadata = new CatalogObjectMembership.ExactReceipt(identity.metadataUri(),
                     input.metadata(), input.metadataSha256());
             return new IcebergOriginalWriteParent(identity, metadata);

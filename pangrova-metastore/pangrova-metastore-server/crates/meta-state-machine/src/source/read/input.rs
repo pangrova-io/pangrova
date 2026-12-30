@@ -233,6 +233,15 @@ fn select_impl(
             valid_through,
         }));
     }
+    if insert && table.head_revision>=2 && table.generated.is_none()
+        && selected.source(meta_protocol::managed::iceberg::OrdinaryFirstHistory::table_key(selected.generation,&table).map_err(err)?)?.is_some() {
+        let Some(p)=selected.ordinary_positive_parent(&table,&owned,&request.principal,request.authorization_revision)? else {return Ok(None)};
+        if p.head.identity.require_catalog_projection(ManagedFormat::Iceberg,&catalog).is_err(){return Ok(None);}
+        let snapshot=IcebergSnapshot{head_revision:p.head.head_revision,snapshot_id:p.policy.snapshot_id,head_sha256:p.head.commitment().map_err(err)?};
+        if request.snapshot.as_ref().is_some_and(|wanted|wanted!=&snapshot){return Ok(None);}
+        let provenance=p.provenance();
+        return Ok(Some(IcebergInput{table,snapshot,provenance,policy:p.policy,valid_through}));
+    }
     let Some(policy) = selected.table_read_policy(
         &table,
         &owned,

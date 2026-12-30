@@ -2486,6 +2486,22 @@ impl<'a, 'b> SourceSnapshotContext<'a, 'b> {
                 plan.verify(self.provider,marker.operator_signer_sha256,&policy,&who.root_route,&who.source_route).map_err(err)?;
                 origin.verify_signatures(plan,policy.maximum_records,self.provider,marker.operator_signer_sha256,policy.native_release_signer_sha256).map_err(err)?;
             }
+            SourceRelativeValue::Source(SourceCell::OrdinaryIcebergPositiveHistory(h)) => {
+                use meta_protocol::managed::iceberg::{OrdinaryFirstHistory,OrdinaryPositiveHistory};
+                let g=self.generation;
+                let SourceCell::OrdinaryIcebergAppendSlot(s)=self.source(h.slot.key(g).map_err(err)?)? else{return Err(err("positive APPEND missing immutable slot"));};
+                let SourceCell::ManagedFormatJournal(j)=self.source(meta_protocol::source::publication::original_journal_key(g,&h.slot.owner.write.owner.execution_id).map_err(err)?)? else{return Err(err("positive APPEND missing journal"));};
+                if h.accepted_at.index!=record.revision || !h.accepted_at.at_or_before(self.applied_log){return Err(err("positive APPEND acceptance cut changed"));}
+                h.project(&j,&s).map_err(err)?;
+                let (sha,at)=if h.before.head_revision==2{
+                    let SourceCell::OrdinaryIcebergFirstHistory(old)=self.source(OrdinaryFirstHistory::table_key(g,&h.before).map_err(err)?)? else{return Err(err("positive APPEND first parent absent"));};
+                    (old.accepted_head_sha256,old.accepted_at)
+                }else{
+                    let SourceCell::OrdinaryIcebergPositiveHistory(old)=self.source(OrdinaryPositiveHistory::table_key(g,&h.before,h.before.head_revision).map_err(err)?)? else{return Err(err("positive APPEND predecessor absent"));};
+                    (old.accepted_head_sha256,old.accepted_at)
+                };
+                if sha!=h.native.commitment().map_err(err)? || at.index>=h.accepted_at.index || !at.at_or_before(h.accepted_at){return Err(err("positive APPEND predecessor differs"));}
+            }
             SourceRelativeValue::Source(SourceCell::OrdinaryIcebergFirstHistory(h)) => {
                 let SourceCell::OrdinaryIcebergAppendSlot(s)=self.source(h.next_slot.key(self.generation).map_err(err)?)?
                     else{return Err(err("first Iceberg snapshot missing original SDK metadata slot"))};

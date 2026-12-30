@@ -3960,6 +3960,14 @@ file {
     }
   }
   message_type {
+    name: "OrdinaryIcebergPositiveParent"
+    field { name: "write_policy_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "writePolicySha256" }
+    field { name: "accepted_membership_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "acceptedMembershipSha256" }
+    field { name: "accepted_fingerprint_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "acceptedFingerprintSha256" }
+    field { name: "sequence_number" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sequenceNumber" }
+    field { name: "canonical_native_membership_evidence" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "canonicalNativeMembershipEvidence" }
+  }
+  message_type {
     name: "IcebergInputObservation"
     field { name: "route" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.ReadRoute" json_name: "route" }
     field { name: "applied" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.RaftLogId" json_name: "applied" }
@@ -3974,6 +3982,7 @@ file {
     field { name: "generated_write_sha256" number: 20 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "generatedWriteSha256" }
     field { name: "ordinary_write_sha256" number: 21 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "ordinaryWriteSha256" }
     field { name: "empty_declaration_sha256" number: 23 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "emptyDeclarationSha256" }
+    field { name: "ordinary_positive_parent" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.OrdinaryIcebergPositiveParent" oneof_index: 0 json_name: "ordinaryPositiveParent" }
     field { name: "table_location" number: 13 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tableLocation" }
     field { name: "metadata_location" number: 14 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "metadataLocation" }
     field { name: "previous_metadata_location" number: 15 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 1 json_name: "previousMetadataLocation" proto3_optional: true }

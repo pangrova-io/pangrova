@@ -42,16 +42,27 @@ public record IcebergMembershipArchiveReader(
             Runnable requireSameOriginalAuthorization,
             MetaCallDeadline workflow)
             throws IOException {
+        String t=evidence.tableRoot();
+        if(!StorageObjectScope.object(URI.create(t).getScheme(),t,selectedUri).equals(selectedUri))throw denied();
+        return read(evidence,requireSameOriginalAuthorization,workflow,
+                stream -> evidence.find(selectedUri,evidence.exactRevision(),stream,workflow::requireLive));
+    }
+
+    /** A separately authorized original write parent, not an object list or a general read grant. */
+    public java.util.Map<String,Receipt> original(IcebergNativeMembershipEvidence evidence,long sequence,
+            Runnable requireSameOriginalAuthorization,MetaCallDeadline workflow) throws IOException {
+        return read(evidence,requireSameOriginalAuthorization,workflow,
+                stream -> evidence.original(sequence,evidence.exactRevision(),stream,requireSameOriginalAuthorization));
+    }
+
+    @FunctionalInterface private interface Read<T> { T verified(InputStream stream) throws IOException; }
+    private <T> T read(IcebergNativeMembershipEvidence evidence,Runnable requireSameOriginalAuthorization,
+            MetaCallDeadline workflow,Read<T> decode) throws IOException {
         requireSameOriginalAuthorization.run();
         workflow.requireLive();
-        var ns = evidence.namespace();
-        var type = StorageObjectScope.requireRemoteProvider(ns.rootUri());
-        var directory = URI.create(ns.rootUri());
-        var table = evidence.tableRoot();
-        var target = StorageObjectScope.object(URI.create(table).getScheme(), table, selectedUri);
-        var revision = evidence.exactRevision();
-        if (!target.equals(selectedUri)
-                || proofReader.storageType() != type
+        var ns=evidence.namespace();var type=StorageObjectScope.requireRemoteProvider(ns.rootUri());
+        var directory=URI.create(ns.rootUri());var revision=evidence.exactRevision();
+        if (proofReader.storageType() != type
                 || proofRoot.profile().type() != type
                 || !directory.getHost().equalsIgnoreCase(proofRoot.profile().bucket())
                 || !directory.getPath().substring(1).equals(proofRoot.baseKey())
@@ -67,7 +78,7 @@ public record IcebergMembershipArchiveReader(
                 || stat.size() != revision.sizeBytes()
                 || !revision.versionId().equals(stat.immutableVersionId())) throw denied();
         try (var stream = new VersionStream(accessor, proofRoot, revision, workflow)) {
-            var verified = evidence.find(selectedUri, revision, stream, workflow::requireLive);
+            var verified = decode.verified(stream);
             // A missing exact member is not trusted until the same complete original archive
             // verifies.
             requireSameOriginalAuthorization.run();

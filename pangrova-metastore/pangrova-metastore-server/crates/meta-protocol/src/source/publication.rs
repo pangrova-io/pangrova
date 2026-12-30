@@ -626,6 +626,7 @@ pub enum SourceCell {
     NativeOriginInspection(Box<crate::managed::origin::observation::NativeOriginInspection>),
     OrdinaryIcebergAppendSlot(Box<crate::managed::iceberg::OrdinaryAppendSlot>),
     OrdinaryIcebergAppendClaim(Box<crate::managed::iceberg::OrdinaryAppendObject>),
+    OrdinaryIcebergPositiveHistory(Box<crate::managed::iceberg::OrdinaryPositiveHistory>),
     OrdinaryIcebergFirstHistory(Box<crate::managed::iceberg::OrdinaryFirstHistory>),
     ManagedIcebergTable(Box<crate::managed::iceberg::ManagedIcebergTable>),
     IcebergUuid(Box<crate::managed::iceberg::IcebergIdentity>),
@@ -725,6 +726,7 @@ impl SourceCell {
             | Self::NativeOriginInspection(_)
             | Self::OrdinaryIcebergAppendSlot(_)
             | Self::OrdinaryIcebergAppendClaim(_)
+            | Self::OrdinaryIcebergPositiveHistory(_)
             | Self::OrdinaryIcebergFirstHistory(_)
             | Self::ManagedIcebergTable(_) => crate::managed::format::MANAGED_SOURCE_FEATURES,
             _ => FEATURE_SOURCE_PUBLICATION,
@@ -827,6 +829,7 @@ impl SourceCell {
             Self::IcebergMembershipArchive(v) => { p.push(123); v.append(&mut p, revision)?; }
             Self::OrdinaryIcebergAppendSlot(v) => { p.push(103); v.append(&mut p, revision)?; }
             Self::OrdinaryIcebergAppendClaim(v) => { p.push(104); v.append(&mut p)?; }
+            Self::OrdinaryIcebergPositiveHistory(v) => { p.push(128); v.append(&mut p,revision)?; }
             Self::OrdinaryIcebergFirstHistory(v) => { p.push(105); v.append(&mut p,revision)?; }
             Self::ManagedIcebergTable(v) => {
                 p.push(20);
@@ -1102,6 +1105,7 @@ impl SourceCell {
             121 => Self::NativeOriginInspection(Box::new(crate::managed::origin::observation::NativeOriginInspection::read(&mut r)?)),
             103 => Self::OrdinaryIcebergAppendSlot(Box::new(crate::managed::iceberg::OrdinaryAppendSlot::read(&mut r)?)),
             104 => Self::OrdinaryIcebergAppendClaim(Box::new(crate::managed::iceberg::OrdinaryAppendObject::read(&mut r)?)),
+            128 => Self::OrdinaryIcebergPositiveHistory(read_large_native_owner(&mut r,crate::managed::iceberg::OrdinaryPositiveHistory::read)?),
             105 => Self::OrdinaryIcebergFirstHistory(read_large_native_owner(&mut r,crate::managed::iceberg::OrdinaryFirstHistory::read)?),
             20 => Self::ManagedIcebergTable(Box::new(
                 crate::managed::iceberg::ManagedIcebergTable::read(&mut r)?,
@@ -1423,6 +1427,7 @@ impl SourceCell {
             Self::NativeOriginInspection(_) => native_origin_inspection_key(generation),
             Self::OrdinaryIcebergAppendSlot(v) => v.slot.key(generation),
             Self::OrdinaryIcebergAppendClaim(v) => v.claim_key(generation),
+            Self::OrdinaryIcebergPositiveHistory(v) => v.key(generation),
             Self::OrdinaryIcebergFirstHistory(v) => v.key(generation),
             Self::ManagedIcebergTable(v) => crate::managed::iceberg::table_key(
                 generation,

@@ -27,7 +27,7 @@ record MetaOrdinaryIcebergCommit(
         PluginConnectorHandleFactory factory,
         IcebergOriginalSdkWriteDeployment deployment,
         Map<String, String> resolvedCatalog,
-        Supplier<CoordinatorMetaCatalogAuthority.Access> current) {
+        Supplier<CoordinatorMetaCatalogAuthority.Access> current,Optional<MetaIcebergNativeMembership> proofReader) {
     @Override
     public String toString() {
         return "MetaOrdinaryIcebergCommit[private original writer]";
@@ -44,8 +44,8 @@ record MetaOrdinaryIcebergCommit(
         var workflow = access.workflow();
         workflow.limit(input.expiresAt());
         if (!approval.receipt().equals(entry.authorizationReceipt())
-                || !parent.initial()
-                || entry.baseSnapshotId() != -1
+                || parent.initial() != input.snapshot().ordinaryFirstWrite()
+                || entry.baseSnapshotId()!=input.snapshot().snapshotId() || parent.identity().snapshot()!=entry.baseSnapshotId()
                 || !input.uuid().equals(scope.tableUuid())
                 || !input.table().location().equals(parent.identity().tableRoot())
                 || !entry.queryId().equals(write.owner().anchor().executionId())
@@ -57,8 +57,9 @@ record MetaOrdinaryIcebergCommit(
                 || !entry.writeMode().equals("INSERT")
                 || entry.cdcSource() != null
                 || entry.copyFile() != null
-                || !input.snapshot().ordinaryFirstWrite()
-                || write.expectedHeadRevision() != 1) {
+                || !input.snapshot().ordinaryWrite()
+                || write.expectedHeadRevision()!=input.snapshot().headRevision()
+                || !parent.initial() && parent.identity().sequence()!=input.snapshot().positiveParent().orElseThrow().sequence()) {
             throw new SecurityException("Original foreground first APPEND was replaced");
         }
         var declaration = descriptor.sourceDeclaration();
@@ -74,7 +75,7 @@ record MetaOrdinaryIcebergCommit(
                         scope.table(),
                         scope.tableUuid(),
                         input.uuid(),
-                        -1,
+                        entry.baseSnapshotId(),
                         input.metadata().provider(),
                         new CatalogObjectMembership.Scope(
                                 input.metadata().scopeSha256(), input.table().location()));
@@ -117,8 +118,14 @@ record MetaOrdinaryIcebergCommit(
             return service.call(
                     format -> {
                         try {
+                            Map<String,CatalogObjectMembership.Receipt> prior=Map.of();
+                            if(input.snapshot().positiveParent().isPresent()){
+                                var positive=input.snapshot().positiveParent().orElseThrow();
+                                prior=proofReader.orElseThrow(()->new SecurityException("No original PIM1 proof provider"))
+                                        .archive().original(MetaManagedInsert.positiveEvidence(input,positive),positive.sequence(),live,workflow);
+                            }
                             var retained =
-                                    MetaOrdinaryIcebergPublication.prepareFirst(
+                                    MetaOrdinaryIcebergPublication.prepare(
                                                     format,
                                                     declaration,
                                                     authority,
@@ -127,7 +134,7 @@ record MetaOrdinaryIcebergCommit(
                                                     resolvedCatalog,
                                                     drafts,
                                                     deployment.spoolLimit(),
-                                                    live)
+                                                    live,prior)
                                             .orElseThrow(
                                                     () ->
                                                             new IllegalStateException(
@@ -169,7 +176,7 @@ record MetaOrdinaryIcebergCommit(
                                             scope.schema(),
                                             scope.table(),
                                             scope.tableUuid(),
-                                            1,
+                                            write.expectedHeadRevision(),
                                             parent.metadata().uri(),
                                             2,
                                             retained.metadataUri(),
@@ -192,7 +199,7 @@ record MetaOrdinaryIcebergCommit(
                             if (result
                                     instanceof
                                     ManagedIcebergCatalogAuthorityClient.Committed committed) {
-                                if (committed.receipt().headRevision() != 2
+                                if (committed.receipt().headRevision() != Math.addExact(write.expectedHeadRevision(),1)
                                         || !retained.metadataUri()
                                                 .equals(committed.receipt().metadataLocation()))
                                     throw new SecurityException(
@@ -210,7 +217,7 @@ record MetaOrdinaryIcebergCommit(
                                                 != org.pangrova.connector.api.metadata
                                                         .ManagedTableCatalogAuthority.Outcome
                                                         .APPLIED
-                                        || receipt.headRevision() != 2
+                                        || receipt.headRevision() != Math.addExact(write.expectedHeadRevision(),1)
                                         || !retained.metadataUri()
                                                 .equals(receipt.metadataLocation()))
                                     throw new IllegalStateException(

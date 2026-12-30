@@ -58,14 +58,12 @@ pub(super) fn plan(
     let Some(acl) = load_acl(s, &before.tenant, &intent.principal)? else {
         return Ok(PlanDecision::Conflict);
     };
-    let Some((_, active)) = s.ordinary_first_write(
-        before,
-        &acl,
-        &intent.principal,
-        permit.authorization_revision,
-    )?
-    else {
-        return Ok(PlanDecision::Conflict);
+    let (active,prior)=if before.ordinary.is_some(){
+        let Some((_,active))=s.ordinary_first_write(before,&acl,&intent.principal,permit.authorization_revision)? else{return Ok(PlanDecision::Conflict)};
+        (active,None)
+    }else{
+        let Some(p)=s.ordinary_positive_parent(before,&acl,&intent.principal,permit.authorization_revision)? else{return Ok(PlanDecision::Conflict)};
+        (p.proof,Some(p.head))
     };
     let execution = &permit.owner.execution_id;
     let Some(query) = s.admission(execution.as_bytes())? else {
@@ -107,18 +105,9 @@ pub(super) fn plan(
     let owner = meta_protocol::managed::iceberg::OrdinaryAppendOwner {
         write: permit.selection(intent).map_err(err)?,
         policy: active,
-        parent: meta_protocol::managed::iceberg::IcebergSnapshot::ordinary_first_write(
-            before, active,
-        )
-        .map_err(err)?
-        .head_sha256,
-        base_uri: before.metadata_location.clone(),
-        base: before
-            .ordinary
-            .as_ref()
-            .ok_or_else(|| err("missing CREATE anchor"))?
-            .metadata
-            .clone(),
+        parent:match &prior{Some(h)=>h.commitment().map_err(err)?,None=>meta_protocol::managed::iceberg::IcebergSnapshot::ordinary_first_write(before,active).map_err(err)?.head_sha256},
+        base_uri:before.metadata_location.clone(),
+        base:match &prior{Some(h)=>h.metadata.clone(),None=>before.ordinary.as_ref().ok_or_else(||err("missing CREATE anchor"))?.metadata.clone()},
         table_root: before.location.clone(),
     };
     let mut key = owner.slot_prefix(g).map_err(err)?;
@@ -138,9 +127,10 @@ pub(super) fn plan(
     {
         return Ok(PlanDecision::Conflict);
     }
-    let Ok(prepared) = OrdinaryFirstCommit::from_prepared(
+    let Ok(prepared) = OrdinaryFirstCommit::from_parent(
         before,
         &catalog,
+        prior.as_deref(),
         active,
         &policy,
         &custody,
@@ -155,34 +145,31 @@ pub(super) fn plan(
     ) else {
         return Ok(PlanDecision::Conflict);
     };
-    let h = OrdinaryFirstHistory {
-        empty: before.clone(),
-        next_slot: slot.slot.clone(),
-        accepted_head_sha256: prepared.head.commitment().map_err(err)?,
-        accepted_at: cmd.applied,
+    let accepted_head_sha256=prepared.head.commitment().map_err(err)?;
+    let history=match &prior{
+        None=>{let h=OrdinaryFirstHistory{empty:before.clone(),next_slot:slot.slot.clone(),accepted_head_sha256,accepted_at:cmd.applied};
+            h.require_accepted(&prepared.journal,&slot).map_err(err)?;SourceCell::OrdinaryIcebergFirstHistory(Box::new(h))},
+        Some(head)=>{let h=meta_protocol::managed::iceberg::OrdinaryPositiveHistory{before:before.clone(),native:(**head).clone(),
+            slot:slot.slot.clone(),accepted_head_sha256,accepted_at:cmd.applied};
+            if h.project(&prepared.journal,&slot).map_err(err)?!=prepared.head{return Ok(PlanDecision::Conflict);}
+            SourceCell::OrdinaryIcebergPositiveHistory(Box::new(h))}
     };
-    h.require_accepted(&prepared.journal, &slot).map_err(err)?;
     let Some(mut changes) = s.plan_row(Some(before), Some(&prepared.table), cmd.applied.index)?
     else {
         return Ok(PlanDecision::Conflict);
     };
-    let mut cells = vec![SourceCell::OrdinaryIcebergFirstHistory(Box::new(h))];
-    for index in
-        NativeNameIndex::for_head(&prepared.head.identity, ManagedFormat::Iceberg).map_err(err)?
-    {
-        cells.push(SourceCell::NativeNameIndex(index));
+    let history_key=history.key(g).map_err(err)?;
+    if s.get(history_key.clone())?.is_some(){return Ok(PlanDecision::Conflict);}
+    changes.push(Change::Put(history_key,history.encode(cmd.applied.index).map_err(err)?));
+    for index in NativeNameIndex::for_head(&prepared.head.identity,ManagedFormat::Iceberg).map_err(err)? {
+        let cell=SourceCell::NativeNameIndex(index);let k=cell.key(g).map_err(err)?;
+        let found=s.source(k.clone())?;
+        if prior.is_some(){if found!=Some(cell){return Ok(PlanDecision::Conflict);}}
+        else{if found.is_some(){return Ok(PlanDecision::Conflict);}changes.push(Change::Put(k,cell.encode(cmd.applied.index).map_err(err)?));}
     }
-    cells.push(SourceCell::IcebergHead(Box::new(prepared.head)));
-    for cell in cells {
-        let key = cell.key(g).map_err(err)?;
-        if s.get(key.clone())?.is_some() || s.exhausted {
-            return Ok(PlanDecision::Conflict);
-        }
-        changes.push(Change::Put(
-            key,
-            cell.encode(cmd.applied.index).map_err(err)?,
-        ));
-    }
+    let cell=SourceCell::IcebergHead(Box::new(prepared.head));let k=cell.key(g).map_err(err)?;
+    if s.source(k.clone())?!=prior.map(SourceCell::IcebergHead) || s.exhausted{return Ok(PlanDecision::Conflict);}
+    changes.push(Change::Put(k,cell.encode(cmd.applied.index).map_err(err)?));
     let cell = SourceCell::ManagedFormatJournal(Box::new(prepared.journal));
     if cell.key(g).map_err(err)? != journal_key {
         return Err(err("first Iceberg journal identity changed"));

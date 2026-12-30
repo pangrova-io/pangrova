@@ -54,6 +54,9 @@ impl IcebergTaskSelection {
     pub fn matches_write_target(&self, input: &IcebergInput) -> bool {
         let write=match input.provenance{
             IcebergInputProvenance::GeneratedWrite(proof)=>Some((proof,input.table.generated.is_some())),
+            IcebergInputProvenance::OrdinaryPositiveWrite{policy,membership,fingerprint,sequence,..} =>
+                Some((policy,input.snapshot.snapshot_id>0 && sequence.checked_add(1)==Some(input.snapshot.head_revision)
+                    && input.snapshot.head_revision==input.table.head_revision && membership!=[0;32] && fingerprint!=[0;32])),
             IcebergInputProvenance::OrdinaryFirstWrite(proof)=>Some((proof,super::IcebergSnapshot::ordinary_first_write(&input.table,proof).as_ref()==Ok(&input.snapshot))),
             _=>None,
         };

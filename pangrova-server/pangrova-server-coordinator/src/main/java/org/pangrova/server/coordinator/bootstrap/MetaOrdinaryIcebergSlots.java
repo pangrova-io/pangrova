@@ -31,7 +31,7 @@ record MetaOrdinaryIcebergSlots(CatalogWriteObjectReservation.Plan plan, Ordinar
                 || !s.tenant().equals(plan.tenant()) || !s.catalog().equals(plan.deployment().catalog())
                 || !s.catalogIncarnation().equals(plan.deployment().incarnation()) || w.catalogRevision()!=plan.deployment().revision()
                 || !s.schema().equals(plan.schema()) || !s.table().equals(plan.table()) || !s.tableUuid().equals(plan.tableUuid())
-                || plan.baseSnapshot()!=-1 || !owner.tableRoot().equals(plan.scope().tableRoot())
+                || (plan.baseSnapshot()==-1)!=(owner.write().expectedHeadRevision()==1) || plan.baseSnapshot()==0 || plan.baseSnapshot() < -1 || !owner.tableRoot().equals(plan.scope().tableRoot())
                 || owner.base().revision().provider()!=plan.provider() || !owner.base().revision().scopeSha256().equals(plan.scope().namespaceId())) {
             throw new SecurityException("Original SDK slot authority does not match the foreground writer");
         }

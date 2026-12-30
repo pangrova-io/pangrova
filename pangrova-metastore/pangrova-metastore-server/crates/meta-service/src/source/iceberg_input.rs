@@ -182,6 +182,10 @@ pub(super) async fn read(
                 signed_roster_sha256,
                 members,
                 provenance: Some(match value.provenance {
+                    IcebergInputProvenance::OrdinaryPositiveWrite {policy,membership,fingerprint,sequence,canonical} =>
+                        Provenance::OrdinaryPositiveParent(wire::OrdinaryIcebergPositiveParent {
+                            write_policy_sha256:policy.to_vec(),accepted_membership_sha256:membership.to_vec(),
+                            accepted_fingerprint_sha256:fingerprint.to_vec(),sequence_number:sequence,canonical_native_membership_evidence:canonical}),
                     IcebergInputProvenance::OrdinaryFirstWrite(digest)=>Provenance::OrdinaryWriteSha256(digest.to_vec()),
                     IcebergInputProvenance::EmptyDeclaration(digest)=>Provenance::EmptyDeclarationSha256(digest.to_vec()),
                     IcebergInputProvenance::GeneratedWrite(digest) => {

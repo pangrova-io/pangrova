@@ -48,7 +48,7 @@ impl OrdinaryAppendOwner {
         self.write
             .owner
             .require_query(self.write.owner.execution_id.as_bytes())?;
-        if self.write.expected_head_revision != 1
+        if !(1..i64::MAX as u64).contains(&self.write.expected_head_revision)
             || self.policy == [0; 32]
             || self.parent == [0; 32]
             || self.base.scope_sha256 == [0; 32]
@@ -75,6 +75,7 @@ impl OrdinaryAppendOwner {
     pub fn matches(&self, current: &ManagedIcebergTable, active_policy: Hash) -> bool {
         let target = &self.write.scope.target;
         self.validate().is_ok()
+            && self.write.expected_head_revision == 1
             && active_policy == self.policy
             && current.tenant == target.tenant
             && current.catalog == target.catalog
@@ -446,7 +447,7 @@ impl OrdinaryAppendPreparation {
         let (kind, host, key) = canonical_root(&self.next_uri)?;
         if self.snapshot == 0
             || self.snapshot > i64::MAX as u64
-            || self.sequence != 1
+            || self.sequence != self.owner.write.expected_head_revision
             || self.membership == [0; 32]
             || self.next_uri == self.owner.base_uri
             || kind != provider
@@ -556,6 +557,10 @@ mod preparation_tests {
         assert_eq!(OrdinaryAppendPreparation::decode(&bytes).unwrap(), new);
         let mut other = new.clone();
         other.sequence = 2;
+        assert!(other.encode().is_err());
+        other.owner.write.expected_head_revision = 2;
+        assert_eq!(OrdinaryAppendPreparation::decode(&other.encode().unwrap()).unwrap(),other);
+        other.sequence = 1;
         assert!(other.encode().is_err());
         let mut other = new.clone();
         other.next_uri = "oss://other/table/metadata/v2".into();

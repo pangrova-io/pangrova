@@ -139,7 +139,7 @@ final class MetaWriteJournal implements ManagedWriteJournal {
                     || !approval.receipt().equals(entry.authorizationReceipt())) {
                 throw new SecurityException("Original managed publication changed or already started");
             }
-            if (approval.ordinaryFirstIceberg()) {
+            if (approval.ordinaryIcebergAppend()) {
                 var ordinary = authorization.ordinary().orElseThrow();
                 if (ordinary.approval() != approval) throw new SecurityException("Ordinary first-append allocation changed");
                 return ordinary.commit(entry, this);

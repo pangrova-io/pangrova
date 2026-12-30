@@ -73,6 +73,9 @@ public final class IcebergNativeMembershipEvidence {
         return slots;
     }
 
+    public String originalMembershipDigest() {return root.semanticRootSha256();}
+    public String originalFingerprint() {return root.acceptedSourceSha256();}
+
     public long originalMemberCount() {
         return root.memberCount();
     }
@@ -215,9 +218,17 @@ public final class IcebergNativeMembershipEvidence {
     public Optional<CatalogObjectMembership.Receipt> find(
             String uri, ExactObjectRevision opened, InputStream original, Runnable current)
             throws IOException {
+        return IcebergMembershipStream.find(selected(),opened,uri,original,current);
+    }
+
+    public java.util.Map<String,CatalogObjectMembership.Receipt> original(long sequence, ExactObjectRevision opened,
+            InputStream stream, Runnable current) throws IOException {
+        return IcebergMembershipStream.original(selected(),opened,sequence,stream,current);
+    }
+
+    private IcebergMembershipStream.SnapshotArchive selected(){
         var owner = (ImmutableRootRef.ManagedFormatOwner) root.owner();
-        var selected =
-                new IcebergMembershipStream.SnapshotArchive(
+        return new IcebergMembershipStream.SnapshotArchive(
                         scope,
                         owner.stableTableSha256(),
                         root.acceptedSourceSha256(),
@@ -227,7 +238,7 @@ public final class IcebergNativeMembershipEvidence {
                         namespace,
                         exactRevision(),
                         originalObjectSha256());
-        return IcebergMembershipStream.find(selected, opened, uri, original, current);
+
     }
 
     private static byte[] frame(DataInputStream in, int maximum) throws IOException {

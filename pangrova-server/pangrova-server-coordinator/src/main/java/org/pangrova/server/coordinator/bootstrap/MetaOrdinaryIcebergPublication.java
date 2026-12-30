@@ -32,9 +32,20 @@ final class MetaOrdinaryIcebergPublication {
             CatalogWriteObjectReservation.Authority authority, IcebergOriginalWriteParent parent,
             IcebergOriginalWriteIntent intent, Map<String, String> resolvedCatalog, Path drafts, long spoolLimit,
             Runnable checkOwner) throws IOException {
+        return prepare(format,declaration,authority,parent,intent,resolvedCatalog,drafts,spoolLimit,checkOwner,Map.of());
+    }
+
+    static Optional<IcebergCatalogPublication.Retained> prepare(
+            IcebergOriginalSdkWriteFormat format, SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Authority authority, IcebergOriginalWriteParent parent,
+            IcebergOriginalWriteIntent intent, Map<String, String> resolvedCatalog, Path drafts, long spoolLimit,
+            Runnable checkOwner,Map<String,Receipt> previous) throws IOException {
         checkOwner.run();
         var plan = authority.plan();
-        if (!parent.initial() || parent.identity().sequence() != 0 || plan.baseSnapshot() != -1
+        if (plan.baseSnapshot()!=parent.identity().snapshot() || parent.initial()!=previous.isEmpty()
+                || parent.initial() && parent.identity().sequence()!=0
+                || !parent.initial() && (parent.identity().sequence()<1 || parent.identity().sequence()==Long.MAX_VALUE
+                        || !parent.metadata().toMembershipReceipt(plan.scope()).equals(previous.get(parent.metadata().uri())))
                 || !plan.tableUuid().equals(parent.identity().tableUuid())
                 || !plan.scope().tableRoot().equals(parent.identity().tableRoot())
                 || !plan.deployment().equals(declaration.deployment()) || intent.copyFile() != null
@@ -56,9 +67,11 @@ final class MetaOrdinaryIcebergPublication {
         }
         // The Worker report proves election. It cannot stand in for the independent original Parquet readback.
         format.verifyElectedAppendObjects(intent, declaration, plan, elected, resolvedCatalog, checkOwner);
-        var source = new HashMap<>(elected);
-        if (source.putIfAbsent(base, parent.metadata().toMembershipReceipt(plan.scope())) != null) {
-            throw new SecurityException("Worker data replaced empty Iceberg metadata");
+        var source = new HashMap<String,Receipt>(previous);
+        if (parent.initial()) source.put(base,parent.metadata().toMembershipReceipt(plan.scope()));
+        if ((long)elected.size()+source.size()>IcebergCatalogPublication.MAX_MEMBERS) throw new SecurityException("Original append cohort exceeds contract");
+        for(var member:elected.entrySet()){
+            if(source.putIfAbsent(member.getKey(),member.getValue())!=null) throw new SecurityException("Worker APPEND replaced a pre-existing immutable member");
         }
         var before = originals(format, declaration, resolvedCatalog, authority, checkOwner, source);
         if (elected.isEmpty()) {
@@ -83,7 +96,7 @@ final class MetaOrdinaryIcebergPublication {
             ordered.add(exact);
         }
         var seal = CatalogObjectMembership.verify(plan.scope(), proof.selected().iterator(), ordered.iterator());
-        if (proof.sequence() != 1 || !members.containsKey(request.metadataUri()) || members.containsKey(base)
+        if (proof.sequence() != Math.addExact(parent.identity().sequence(),1) || proof.snapshotId()==parent.identity().snapshot() || !members.containsKey(request.metadataUri()) || members.containsKey(base)
                 || !members.keySet().containsAll(elected.keySet())
                 || !Sha256Digests.equalSha256(seal.digest(plan.scope()), proof.membershipDigest())) {
             throw new SecurityException("SDK first snapshot differs from original committed membership");

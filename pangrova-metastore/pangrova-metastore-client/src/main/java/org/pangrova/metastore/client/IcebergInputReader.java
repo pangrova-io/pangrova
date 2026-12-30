@@ -65,8 +65,21 @@ public final class IcebergInputReader {
     }
 
     /** A verified no-snapshot declaration or write parent has no positive snapshot on the wire. */
+    public record PositiveParent(String membership,String fingerprint,long sequence,
+            com.google.protobuf.ByteString canonicalEvidence,com.google.protobuf.ByteString sourceScope) {
+        public PositiveParent {
+            digestBytes(membership);digestBytes(fingerprint);
+            if(sequence<1 || sequence==Long.MAX_VALUE || membership.equals("0".repeat(64)) || fingerprint.equals("0".repeat(64))
+                    || canonicalEvidence.isEmpty() || canonicalEvidence.size()>32*1024 || sourceScope.isEmpty() || sourceScope.size()>org.pangrova.metastore.api.ImmutableRootRef.MAX_SCOPE_BYTES)throw invalid("invalid ordinary positive parent");
+        }
+    }
     public record Snapshot(long headRevision, long snapshotId, String headSha256, Optional<String> writePolicy,
-            boolean ordinaryFirstWrite, Optional<String> emptyDeclarationProof) {
+            boolean ordinaryFirstWrite, Optional<String> emptyDeclarationProof, Optional<PositiveParent> positiveParent) {
+        public Snapshot(long headRevision,long snapshotId,String headSha256,Optional<String> writePolicy,
+                boolean ordinaryFirstWrite,Optional<String> emptyDeclarationProof) {
+            this(headRevision,snapshotId,headSha256,writePolicy,ordinaryFirstWrite,emptyDeclarationProof,Optional.empty());
+        }
+        public boolean ordinaryWrite(){return ordinaryFirstWrite || positiveParent.isPresent();}
         public Snapshot(long headRevision, long snapshotId, String headSha256, Optional<String> writePolicy,
                 boolean ordinaryFirstWrite) {
             this(headRevision,snapshotId,headSha256,writePolicy,ordinaryFirstWrite,Optional.empty());
@@ -81,6 +94,8 @@ public final class IcebergInputReader {
             digestBytes(headSha256);
             writePolicy.ifPresent(SourceCatalogIntentCodec::digestBytes);
             emptyDeclarationProof.ifPresent(SourceCatalogIntentCodec::digestBytes);
+            if (positiveParent.isPresent() && (headRevision<=1 || snapshotId<=0 || ordinaryFirstWrite || emptyDeclarationProof.isPresent()
+                    || writePolicy.isEmpty() || positiveParent.orElseThrow().sequence()+1!=headRevision)) throw invalid("mixed ordinary parent");
             if (headRevision <= 0 || snapshotId <= 0 && (snapshotId != -1
                             || writePolicy.isEmpty() && emptyDeclarationProof.isEmpty())
                     || emptyDeclarationProof.isPresent() && (snapshotId != -1 || headRevision != 1
@@ -337,6 +352,13 @@ public final class IcebergInputReader {
                     value.getFormatVersion(), snapshot.headRevision());
             var membership = snapshot.writePolicy().isPresent() || snapshot.emptyDeclarationProof().isPresent()
                     ? Optional.<String>empty() : membership(value, metadata.contentSha256());
+            if(snapshot.positiveParent().isPresent()){
+                var previous=snapshot.positiveParent().orElseThrow();
+                var original=IcebergNativeMembershipEvidence.fromAuthorizedSnapshot(previous.canonicalEvidence(),
+                        value.getOrdinaryPositiveParent().getAcceptedMembershipSha256(),previous.sourceScope(),value.getTableLocation(),
+                        metadata.revision(),snapshot.snapshotId());
+                if(!previous.fingerprint().equals(original.originalFingerprint()))throw invalid("Changed original ordinary write parent");
+            }
             var members = IcebergReadRoster.decode(value, uuid,
                     new TransferObject(metadata.revision(), metadata.contentSha256()));
             var roster = members.isEmpty() ? Optional.<String>empty() : Optional.of(hex(value.getSignedRosterSha256()));
@@ -360,7 +382,11 @@ public final class IcebergInputReader {
     private static Snapshot snapshot(ReadIcebergInputRequest request, IcebergInputObservation value) {
         var header = value.getSnapshot();
         boolean ordinary = value.hasOrdinaryWriteSha256();
-        var policy = ordinary ? Optional.of(hex(value.getOrdinaryWriteSha256()))
+        var positive=value.hasOrdinaryPositiveParent() ? Optional.of(new PositiveParent(
+                hex(value.getOrdinaryPositiveParent().getAcceptedMembershipSha256()),
+                hex(value.getOrdinaryPositiveParent().getAcceptedFingerprintSha256()),
+                value.getOrdinaryPositiveParent().getSequenceNumber(),value.getOrdinaryPositiveParent().getCanonicalNativeMembershipEvidence(),request.getRoute().getScopeId())):Optional.<PositiveParent>empty();
+        var policy = positive.isPresent() ? Optional.of(hex(value.getOrdinaryPositiveParent().getWritePolicySha256())) : ordinary ? Optional.of(hex(value.getOrdinaryWriteSha256()))
                 : value.hasGeneratedWriteSha256() ? Optional.of(hex(value.getGeneratedWriteSha256()))
                 : Optional.<String>empty();
         if (policy.isPresent() && (!request.hasWrite() || value.hasRowFilter()
@@ -380,7 +406,7 @@ public final class IcebergInputReader {
             throw invalid("Incomplete no-snapshot declaration evidence");
         }
         return new Snapshot(header.getHeadRevision(), header.hasSnapshotId() ? header.getSnapshotId() : -1,
-                hex(header.getHeadSha256()), policy, ordinary,empty);
+                hex(header.getHeadSha256()), policy, ordinary,empty,positive);
     }
 
     private static void requireWriteOnlyFields(IcebergInputObservation value, ExactObjectRevision revision,

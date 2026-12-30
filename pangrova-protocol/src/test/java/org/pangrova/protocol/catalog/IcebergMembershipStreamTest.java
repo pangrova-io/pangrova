@@ -45,6 +45,13 @@ class IcebergMembershipStreamTest {
                     h.membershipSha256(), h.count(), ns, rev, bodySha);
             assertThat(IcebergMembershipStream.find(pinned, rev, a.uri(),
                     new ByteArrayInputStream(bytes.toByteArray()), () -> {})).contains(a);
+            assertThat(IcebergMembershipStream.original(pinned,rev,h.sequence(),new ByteArrayInputStream(bytes.toByteArray()),()->{}))
+                    .containsExactlyInAnyOrderEntriesOf(Map.of(a.uri(),a,b.uri(),b));
+            assertThatThrownBy(()->IcebergMembershipStream.original(pinned,rev,h.sequence()+1,new ByteArrayInputStream(bytes.toByteArray()),()->{}))
+                    .isInstanceOf(SecurityException.class);
+            byte[] damaged=bytes.toByteArray();damaged[damaged.length-1]^=1;
+            assertThatThrownBy(()->IcebergMembershipStream.original(pinned,rev,h.sequence(),new ByteArrayInputStream(damaged),()->{}))
+                    .isInstanceOf(IOException.class);
             var another = new IcebergMembershipStream.SnapshotArchive(scope, stable, fp, h.snapshot() + 1,
                     h.membershipSha256(), h.count(), ns, rev, bodySha);
             assertThatThrownBy(() -> IcebergMembershipStream.find(another, rev, a.uri(),

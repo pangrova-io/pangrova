@@ -94,11 +94,7 @@ pub(in crate::source) fn authorize(
         schema: t.schema.clone(),
         table: t.table.clone(),
         table_uuid: Some(t.table_uuid),
-        snapshot: Some(IcebergSnapshot {
-            head_revision: 1,
-            snapshot_id: 0,
-            head_sha256: owner.parent,
-        }),
+        snapshot:(q.expected_head_revision==1).then_some(IcebergSnapshot{head_revision:1,snapshot_id:0,head_sha256:owner.parent}),
         purpose: IcebergReadPurpose::Write,
     };
     let Some(input) =
@@ -106,12 +102,16 @@ pub(in crate::source) fn authorize(
     else {
         return Ok(None);
     };
-    if input.provenance != IcebergInputProvenance::OrdinaryFirstWrite(owner.policy)
-        || !owner.matches(&input.table, owner.policy)
-        || selected.exhausted
-    {
-        return Ok(None);
-    }
+    let valid=match input.provenance {
+        IcebergInputProvenance::OrdinaryFirstWrite(policy)=>policy==owner.policy && owner.matches(&input.table,policy),
+        IcebergInputProvenance::OrdinaryPositiveWrite{policy,..} if policy==owner.policy =>{
+            let key=meta_protocol::source::publication::source_head_identity_key(selected.generation,&input.table.table_identity(),&input.table.catalog_incarnation).map_err(err)?;
+            matches!(selected.source(key)?,Some(SourceCell::IcebergHead(head)) if
+                meta_protocol::managed::iceberg::require_positive_owner(&input.table,&head,owner,policy).is_ok())
+        }
+        _=>false,
+    };
+    if !valid || selected.exhausted{return Ok(None);}
     Ok(Some(SourceAuthorization {
         expires_at: Some(lease.min(input.valid_through)),
     }))
@@ -394,6 +394,24 @@ pub fn read_ordinary_iceberg_preparation(
         return Ok(None);
     };
     let write = &page.owner.write;
+    // A positive request is tied to the exact already accepted parent, not merely
+    // to the existence of some predecessor in the producer's new preparation.
+    let parent_fingerprint = if write.expected_head_revision == 1 {
+        None
+    } else {
+        let parent_key = published::source_head_identity_key(
+            g, &w.identity.table, &w.identity.deployment_incarnation).map_err(err)?;
+        let Some(SourceCell::IcebergHead(head)) = selected.source(parent_key)? else { return Ok(None); };
+        if head.identity != w.identity || head.head_revision != write.expected_head_revision
+            || head.metadata != page.owner.base || head.commitment().map_err(err)? != page.owner.parent {
+            return Ok(None);
+        }
+        let Some(prior) = &head.accepted else { return Ok(None); };
+        if prior.snapshot_id == accepted.snapshot_id || prior.sequence_number.checked_add(1) != Some(accepted.sequence_number) {
+            return Ok(None);
+        }
+        Some(prior.fingerprint)
+    };
     if !verified_archive(&mut selected, &journal, &policy)?
         || prep.prepared_at.index != rev
         || !prep.prepared_at.at_or_before(applied)
@@ -420,11 +438,11 @@ pub fn read_ordinary_iceberg_preparation(
         || accepted.fingerprint != w.fingerprint
         || accepted.snapshot_id != page.snapshot
         || accepted.sequence_number != page.sequence
-        || accepted.parent_fingerprint.is_some()
+        || accepted.parent_fingerprint != parent_fingerprint
         || accepted.membership.root.semantic_root_sha256 != page.membership
         || base != &page.owner.base
         || next != &page.metadata
-        || w.base_head_revision != 1
+        || w.base_head_revision != write.expected_head_revision
     {
         return Ok(None);
     }

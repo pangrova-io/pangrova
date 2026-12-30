@@ -12,7 +12,7 @@ mod input;
 pub use input::*;
 mod namespace;
 mod ordinary;
-pub use ordinary::{OrdinaryFirstHistory, OrdinaryFirstCommit, OrdinaryAppendPreparation, OrdinaryAppendPage, OrdinaryAppendObservation, OrdinaryAppendObject, OrdinaryAppendOwner, OrdinaryAppendSlot, OrdinaryAppendTransfer, OrdinaryCreateSeed, OrdinaryInitial, OrdinarySeedClaim, OrdinarySeedIntent, OrdinarySeedSlot};
+pub use ordinary::{OrdinaryPositiveHistory,require_positive_owner,OrdinaryFirstHistory, OrdinaryFirstCommit, OrdinaryAppendPreparation, OrdinaryAppendPage, OrdinaryAppendObservation, OrdinaryAppendObject, OrdinaryAppendOwner, OrdinaryAppendSlot, OrdinaryAppendTransfer, OrdinaryCreateSeed, OrdinaryInitial, OrdinarySeedClaim, OrdinarySeedIntent, OrdinarySeedSlot};
 mod permit;
 pub use permit::{GeneratedAppend, IcebergDdlPermit, IcebergWritePermit};
 mod table;

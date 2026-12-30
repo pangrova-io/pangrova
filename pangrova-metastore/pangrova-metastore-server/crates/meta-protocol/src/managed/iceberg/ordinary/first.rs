@@ -50,6 +50,27 @@ impl OrdinaryFirstCommit {
         intent: Hash,
         at: PersistedLogId,
     ) -> Result<Self, CodecError> {
+        Self::from_parent(table,catalog,None,active_write_policy,native_policy,custody,query,subject,
+                metadata_slot,journal,expected_next_uri,operation,intent,at)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parent(
+        table: &ManagedIcebergTable,
+        catalog: &CatalogDescriptor,
+        previous: Option<&IcebergHead>,
+        active_write_policy: Hash,
+        native_policy: &SignedNativeProofPolicy,
+        custody: &NativeNameCustody,
+        query: &OriginalQueryAdmission,
+        subject: &SourceSubjectAttestation,
+        metadata_slot: &OrdinaryAppendSlot,
+        journal: &ManagedFormatJournal,
+        expected_next_uri: &str,
+        operation: &[u8],
+        intent: Hash,
+        at: PersistedLogId,
+    ) -> Result<Self, CodecError> {
         let deny = CodecError::Inconsistent;
         let original = &metadata_slot.slot.owner;
         let w = &journal.write;
@@ -59,18 +80,29 @@ impl OrdinaryFirstCommit {
         let FrameTransferPhase::Verified { revision: next, .. } = &metadata_slot.phase else {
             return Err(deny);
         };
-        let seed = table.ordinary.as_ref().ok_or(CodecError::Inconsistent)?;
-        let empty = IcebergSnapshot::ordinary_first_write(table, active_write_policy)?;
+        let (base, previous) = match previous {
+            None => {
+                let seed = table.ordinary.as_ref().ok_or(deny)?;
+                let empty = IcebergSnapshot::ordinary_first_write(table, active_write_policy)?;
+                if !original.matches(table, active_write_policy) || original.parent != empty.head_sha256 {
+                    return Err(deny);
+                }
+                (IcebergHead { identity:w.identity.clone(), head_revision:1, metadata:seed.metadata.clone(),
+                    previous_metadata:None, declaration_sha256:w.declaration_sha256, accepted:None }, None)
+            }
+            Some(prior) => {
+                super::positive::require_owner(table, prior, original, active_write_policy)?;
+                (prior.clone(), Some(prior.accepted.as_ref().ok_or(deny)?))
+            }
+        };
         // The first write belongs to the original statement and actual enrolled
         // parties. An unrelated reader, background publisher, or later head is not interchangeable.
-        if !original.matches(table, active_write_policy)
-            || original.parent != empty.head_sha256
-            || w.format != ManagedFormat::Iceberg
+        if w.format != ManagedFormat::Iceberg
             || w.identity.table != table.table_identity()
             || w.identity.table_uuid != table.table_uuid
             || w.identity.table_root != table.location
-            || w.identity.storage_namespace_sha256 != seed.metadata.scope_sha256
-            || w.base_head_revision != 1
+            || w.identity.storage_namespace_sha256 != base.metadata.scope_sha256
+            || w.base_head_revision != base.head_revision
             || w.owner != original.write.owner
             || w.principal != original.write.scope.principal
             || w.fingerprint != original.write.commit_fingerprint
@@ -111,14 +143,11 @@ impl OrdinaryFirstCommit {
         custody.commitment()?;
         journal.commitment()?;
         metadata_slot.append(&mut Vec::new(), metadata_slot.last().index)?;
-        let base = ManagedFormatHead::Iceberg(IcebergHead {
-            identity: w.identity.clone(),
-            head_revision: 1,
-            metadata: seed.metadata.clone(),
-            previous_metadata: None,
-            declaration_sha256: w.declaration_sha256,
-            accepted: None,
-        });
+        let next_revision = base.head_revision.checked_add(1).ok_or(deny)?;
+        let next_sequence = previous.map_or(Ok(1), |a| a.sequence_number.checked_add(1).ok_or(deny))?;
+        let previous_fingerprint = previous.map(|a| a.fingerprint);
+        let base_metadata = base.metadata.clone();
+        let base = ManagedFormatHead::Iceberg(base);
         let published = p.publish(w, &base, None)?;
         p.require_published_head(w, &published, None)?;
         let ManagedFormatHead::Iceberg(head) = published else {
@@ -126,23 +155,23 @@ impl OrdinaryFirstCommit {
         };
         let accepted = head.accepted.as_ref().ok_or(CodecError::Inconsistent)?;
         if head.metadata != *next
-            || head.previous_metadata.as_ref() != Some(&seed.metadata)
-            || accepted.sequence_number != 1
+            || head.previous_metadata.as_ref() != Some(&base_metadata)
+            || accepted.sequence_number != next_sequence
             || accepted.snapshot_id == 0
-            || accepted.parent_fingerprint.is_some()
+            || accepted.parent_fingerprint != previous_fingerprint
             || head.identity.object_uri(next, MAX_NATIVE_METADATA_BYTES)? != expected_next_uri
-            || head.head_revision != 2
+            || head.head_revision != next_revision
         {
             return Err(deny);
         }
         let proof = IcebergSnapshot {
-            head_revision: 2,
+            head_revision: next_revision,
             snapshot_id: accepted.snapshot_id,
             head_sha256: head.commitment()?,
         };
         let destination = ManagedIcebergTable {
             ordinary: None,
-            head_revision: 2,
+            head_revision: next_revision,
             metadata_location: expected_next_uri.into(),
             previous_metadata_location: Some(table.metadata_location.clone()),
             ..table.clone()
@@ -208,17 +237,14 @@ impl OrdinaryFirstHistory {
     }
     pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
         self.append(&mut Vec::new(), self.accepted_at.index)?;
-        let mut key = super::super::catalog::source_prefix(g, 11)?;
-        // Bindings may later be renamed; recovery must address the original
-        // tenant, deployment incarnation and UUID, not the current SQL name.
-        for s in [
-            &self.empty.tenant,
-            &self.empty.catalog,
-            &self.empty.catalog_incarnation,
-        ] {
-            crate::command::framed(&mut key, s.as_bytes())?;
+        Self::table_key(g,&self.empty)
+    }
+    pub fn table_key(g:u64, table:&ManagedIcebergTable)->Result<Vec<u8>,CodecError>{
+        let mut key=super::super::catalog::source_prefix(g,11)?;
+        for name in [&table.tenant,&table.catalog,&table.catalog_incarnation] {
+            crate::command::framed(&mut key,name.as_bytes())?;
         }
-        key.extend(self.empty.table_uuid);
+        key.extend(table.table_uuid);
         Ok(key)
     }
     pub fn require_accepted(
