@@ -124,6 +124,7 @@ message WorkerExecutionAuthorityObservation {
   bytes remote_shuffle_approval_sha256 = 27;
   bytes iceberg_cdc_approval_sha256 = 28;
   bytes paimon_read_approval_sha256 = 29;
+  bytes materialization_reader_approval_sha256 = 30;
 }
 
 message ReadWorkerExecutionAuthorityResponse {

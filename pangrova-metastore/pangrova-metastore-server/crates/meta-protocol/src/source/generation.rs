@@ -6,6 +6,7 @@ pub mod control;
 pub mod evidence;
 pub mod lease;
 pub mod multipart;
+pub mod planning;
 use crate::{
     command::{framed, read_frame},
     root::directory::SECURITY_SOURCE_PUBLICATION_SCOPE,
@@ -303,6 +304,7 @@ pub enum Record {
     Multipart(u16, multipart::Entry),
     Reported(evidence::Reported),
     AppendPin(append::Pin),
+    Planning(Box<planning::Planned>),
     Execution,
     Part(u16, Vec<u8>),
     Idempotency(String),
@@ -322,6 +324,7 @@ impl Cell {
     pub fn key(&self, g: u64) -> Result<Vec<u8>> {
         let a = &self.binding;
         Ok(match &self.record {
+            Record::Planning(v) => v.key(g)?,
             Record::AppendPin(_) => append::Pin::key(g, &a.tenant, &a.job)?,
             Record::Reported(r) => evidence::Reported::key(g, a, r.created)?,
             Record::Progress { .. } => lease::progress_key(g, &a.tenant, &a.job)?,
@@ -362,6 +365,7 @@ impl Cell {
                 p.extend(claimed.to_be_bytes());
                 p.extend(total.to_be_bytes());
             }
+            Record::Planning(v) => {p.push(15);v.append(p)?;}
             Record::AppendPin(pin) => {
                 p.push(14);
                 p.extend(pin.canonical()?);
@@ -440,6 +444,7 @@ impl Cell {
                 claimed: r.u16()?,
                 total: r.u16()?,
             },
+            15 => Record::Planning(Box::new(planning::Planned::read(r)?)),
             14 => Record::AppendPin(append::Pin::read(r)?),
             13 => Record::Reported(evidence::Reported::read(r)?),
             12 => Record::Multipart(r.u16()?, multipart::Entry::read(r)?),

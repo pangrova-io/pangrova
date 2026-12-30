@@ -51,10 +51,15 @@ impl GeneratedWork {
         }))
     }
 
-    pub fn prefix(generation: u64, tenant: &str) -> Result<Vec<u8>, CodecError> {
+    pub fn all_prefix(generation: u64) -> Result<Vec<u8>, CodecError> {
         let mut key = generation_prefix(generation)?;
         key.extend([GENERATED_WORK_TAG, 1]);
         framed(&mut key, SECURITY_SOURCE_PUBLICATION_SCOPE)?;
+        Ok(key)
+    }
+
+    pub fn prefix(generation: u64, tenant: &str) -> Result<Vec<u8>, CodecError> {
+        let mut key = Self::all_prefix(generation)?;
         append_name(&mut key, tenant)?;
         Ok(key)
     }

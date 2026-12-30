@@ -225,6 +225,8 @@ enum SourceIntentKind {
   SOURCE_INTENT_KIND_INDEX_PUBLICATION = 95;
   SOURCE_INTENT_KIND_MATERIALIZATION_READER = 96;
   SOURCE_INTENT_KIND_ICEBERG_CREATE_SEED = 97;
+  SOURCE_INTENT_KIND_ORDINARY_ICEBERG_APPEND = 98;
+  SOURCE_INTENT_KIND_PAIMON_READER = 99;
   SOURCE_INTENT_KIND_GENERATION = 78;
   SOURCE_INTENT_KIND_COMPACTION_PAGE = 70;
   SOURCE_INTENT_KIND_TABLE_MAINTENANCE = 71;
@@ -287,6 +289,8 @@ message SourceAuthorityMutationRequest {
     IntentEnvelope index_publication = 75;
     IntentEnvelope materialization_reader = 76;
     IntentEnvelope iceberg_create_seed = 77;
+    IntentEnvelope ordinary_iceberg_append = 78;
+    IntentEnvelope paimon_reader = 79;
     IntentEnvelope generation = 59;
     IntentEnvelope compaction_page = 51;
     IntentEnvelope table_maintenance = 52;
@@ -646,6 +650,8 @@ message SourceAuthorityMutationReceipt {
     bytes index_publication_sha256 = 77;
     bytes materialization_reader_sha256 = 78;
     bytes iceberg_create_seed_sha256 = 79;
+    bytes ordinary_iceberg_append_sha256 = 80;
+    bytes paimon_reader_sha256 = 81;
     bytes generation_sha256 = 61;
     bytes compaction_page_sha256 = 53;
     bytes table_maintenance_sha256 = 54;
@@ -673,6 +679,7 @@ message SourceAuthorityEntered {
     LANCE_ORDINARY_SLOT = 10;
     TRAINING_DATASET = 16;
     ICEBERG_CREATE_SEED = 17;
+    ORDINARY_ICEBERG_APPEND = 18;
     PAIMON_PUBLICATION = 15;
     GENERATED_PUBLICATION = 12;
     STREAM = 7;
@@ -1183,10 +1190,18 @@ message ReadManagedIcebergCatalogRequest {
     ManagedIcebergVisibleNamespaces visible_namespaces = 11;
     ManagedIcebergVisibleTables visible_tables = 12;
     ManagedPaimonSchemaQuery paimon_schema = 13;
+    // Bounded private canonical slot page for the exact live journal owner.
+    bytes ordinary_iceberg_append = 14;
   }
 }
 
 // Scoped projection only. No file access or publication privilege follows.
+message ManagedPaimonQueryReader {
+  bytes canonical_intent = 1;
+  uint64 pin_revision = 2;
+  bytes pin_sha256 = 3;
+}
+
 message ManagedPaimonSchemaQuery {
   string namespace = 1;
   string table = 2;
@@ -1197,6 +1212,8 @@ message ManagedPaimonSchemaQuery {
   bool for_read = 6;
   // Exact Dataset source version. Requires for_read and the current table/role grant.
   uint64 retained_snapshot = 7;
+  // Canonical exact original foreground read pin; never a generic historical grant.
+  ManagedPaimonQueryReader query_reader = 8;
 }
 
 // Each continuation pins its original table, authorization and published reference.
@@ -1309,6 +1326,8 @@ message ManagedIcebergCatalogObservation {
   ManagedIcebergNamespaceNames visible_namespaces = 11;
   ManagedIcebergTableNames visible_tables = 12;
   ManagedPaimonSchemaObservation paimon_schema = 13;
+  // Original request commitment and exact immutable slot replies.
+  optional bytes ordinary_iceberg_append = 14;
 }
 
 message ReadManagedIcebergCatalogResponse {
@@ -1431,6 +1450,8 @@ message StageImportChild {
   optional uint64 inspected_table_version = 11;
   // Positive evidence from the current fenced parent; absence is not proof of no dispatch.
   bool native_dispatch_authorized = 12;
+  // Exact verified Native JOIN output at the original accepted child, not a planned digest.
+  bytes observed_native_projection_sha256 = 13;
 }
 
 message StageImportCopyProgress {
@@ -2630,6 +2651,10 @@ message ReadLanceOrdinarySlotResponse {
   }
 }
 // Exclusive cursor by stable table UUID and head revision, or an exact original query.
+// Only the current maintenance holder may discover bounded source tenants for original generated work.
+message GeneratedTenantSelection {
+  optional bytes after = 1;
+}
 message ReadGeneratedWorkRequest {
   ReadRoute route = 1;
   CoordinatorProcessFence holder = 2;
@@ -2638,6 +2663,7 @@ message ReadGeneratedWorkRequest {
   optional bytes after = 5;
   optional string query = 6;
   AnchorInstant absolute_deadline = 7;
+  optional GeneratedTenantSelection active_tenants = 8;
 }
 message GeneratedPublication {
   // 1 reserved, 2 transfer entered, 3 acknowledged, 4 verified, 5 published.
@@ -2677,6 +2703,8 @@ message GeneratedWorkPage {
   uint64 authorization_revision = 5;
   repeated GeneratedWorkEntry entries = 6;
   optional bytes next = 7;
+  repeated string active_tenants = 8;
+  optional bytes next_tenants = 9;
 }
 message ReadGeneratedWorkResponse {
   oneof result {
@@ -2749,8 +2777,19 @@ message ReadLanceBlobAcceptanceRequest {
   oneof original {
     bytes fingerprint = 2;
     string execution_id = 3;
+    // Select a version only through its original accepted retention index.
+    bool accepted_version = 5;
   }
   uint64 version = 4;
+}
+message LanceBlobRetentionOrigin {
+  AnchorInstant accepted_at = 1;
+  uint64 accepted_revision = 2;
+  bytes parent_fingerprint = 3;
+  LanceClosedDataFile extent_pack = 4;
+  bytes parent_pack_sha256 = 5;
+  bytes pack_index_sha256 = 6;
+  uint64 pack_index_bytes = 7;
 }
 message LanceBlobAcceptance {
   ReadLanceBlobAcceptanceRequest original = 1;
@@ -2767,6 +2806,7 @@ message LanceBlobAcceptance {
   AnchorInstant observation_expires_at = 12;
   // The exact accepted immutable manifest, never the current head.
   LanceClosedDataFile manifest = 13;
+  LanceBlobRetentionOrigin retention_origin = 14;
 }
 message ReadLanceBlobAcceptanceResponse {
   oneof result {

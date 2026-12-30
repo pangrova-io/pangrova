@@ -572,6 +572,51 @@ final class MetaQueryJournalPublisher {
         });
     }
 
+    /** Recover a specific generated INSERT from both immutable frames and its matching historical source CAS. */
+    org.pangrova.persistence.query.api.commit.WriteCommitEntry generatedWrite(
+            org.pangrova.metastore.client.GeneratedWorkReader reader,
+            org.pangrova.metastore.client.GeneratedWorkReader.Scope scope, String query,
+            Instant deadline, MetaCallDeadline workflow) throws IOException {
+        var work = reader.original(scope, query, deadline, workflow);
+        var issuer = authorities.issuer();
+        var provider = authorities.providerJournal();
+        authorities.requireExistingExecution().accept(workflow);
+        var actor = provider.currentProviderActor(deadline, workflow);
+        var subject = new SourceIssuerIntentCodec.Owner(work.tenant(), work.principal());
+        var selection = authorities.issuerJournal().readQueryHistory(issuer, subject, query,
+                issuer.currentIssuerActor(deadline, workflow), provider, actor, deadline, workflow);
+        if (!(selection instanceof VerifiedAcceptance accepted) || !query.equals(accepted.record().owner().queryId())
+                || accepted.committedWrite(workflow).isEmpty()) throw new IOException("Original generated write absent");
+        var redeemed = provider.redeemAcceptedFrame(accepted, actor, deadline, workflow);
+        if (!(redeemed instanceof QueryJournalAuthorityClient.VerifiedAcceptedFrame frames)) {
+            throw new IOException("Original generated write frames unavailable");
+        }
+        var originals = frames.committedWriteOriginals(workflow).orElseThrow();
+        var source = originals.receipt().committedSourceHead();
+        if (source.sourceKind() != org.pangrova.protocol.meta.v1.SourceIntentKind.SOURCE_INTENT_KIND_MANAGED_ICEBERG
+                || !source.table().equals(work.source().uuid()) || source.committedRevision() != work.source().head()
+                || !originals.receipt().commitFingerprint().equals(work.fingerprint())) {
+            throw new IOException("Generated source differs from the committed original");
+        }
+        Runnable current = () -> {
+            authorities.requireExistingExecution().accept(workflow);
+            provider.requireProviderActor(actor, workflow);
+        };
+        var redo = transfer.readWrite(frames, originals.redo(), workflow, current);
+        var proposal = transfer.readWrite(frames, originals.proposal(), workflow, current);
+        MetaWriteFrame.requireOriginals(frames.record(), originals, redo, proposal);
+        var owner = frames.record().owner();
+        var entry = MetaWriteFrame.readRedo(originals.redo().canonicalEvent().toByteArray(), redo,
+                work.fingerprint(), query, owner.coordinatorId(), owner.coordinatorIncarnation(), owner.originalFence()).entry();
+        if (!"INSERT".equals(entry.writeMode()) || !work.declaration().equals(
+                entry.authorizationReceipt().declaration().generatedColumnsSha256())
+                || !work.equals(reader.original(scope, query, deadline, workflow))) throw new IOException("Generated source changed");
+        frames.requireLive(workflow);
+        current.run();
+        // The timestamp remains the original write timestamp; COMMITTED comes only from the selected verified CAS.
+        return entry.withState(org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED, entry.timestampMs());
+    }
+
     private Optional<QueryJournalWrite> verifiedWrite(QueryJournalAuthorityClient.VerifiedAcceptedFrame frames,
             MetaCallDeadline workflow, Runnable current) throws IOException {
         var write = frames.committedWriteOriginals(workflow);

@@ -137,6 +137,10 @@ public final class SelectedMetaScope {
         return client.icebergSeeds(route);
     }
 
+    public OrdinaryIcebergAppendClient icebergAppends() {
+        return client.icebergAppends(route);
+    }
+
     public MaterializationDefinitionClient materializationDefinitions() {
         return client.materializationDefinitions(route);
     }

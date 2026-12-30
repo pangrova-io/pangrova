@@ -13,7 +13,6 @@ import java.util.UUID;
 
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.digestBytes;
 import static org.pangrova.metastore.client.SourceCatalogIntentCodec.encode;
-import static org.pangrova.metastore.client.SourceCatalogIntentCodec.text;
 
 /** Observation of an exact original Native snapshot owner. INTENDED is never permission to dispatch. */
 @Internal
@@ -32,9 +31,9 @@ public record GeneratedSourceHold(Phase phase, String query, String proposal, St
         return encode(out -> {
             out.writeByte(1);
             out.writeByte(phase.ordinal() + 1);
-            text(out, query, 128);
+            SourceCatalogIntentCodec.text(out, query, 128);
             out.write(digestBytes(proposal));
-            text(out, target, 1024);
+            SourceCatalogIntentCodec.text(out, target, 1024);
             out.writeLong(table.getMostSignificantBits());
             out.writeLong(table.getLeastSignificantBits());
             out.writeLong(snapshot);

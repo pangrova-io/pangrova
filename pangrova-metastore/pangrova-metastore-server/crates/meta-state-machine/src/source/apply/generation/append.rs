@@ -6,6 +6,58 @@ use meta_protocol::source::generation::{
     Record,
 };
 
+pub(super) fn prepare(
+    selected: &mut Selected<'_, '_>,
+    x: &meta_protocol::source::generation::planning::Prepare,
+    revision: u64,
+) -> Result<Vec<Change>, PlanError> {
+    let link = journal::write::committed(selected, &x.origin.query)?.ok_or(PlanError::Denied)?;
+    let work = link
+        .generated_work()
+        .map_err(err)?
+        .ok_or(PlanError::Denied)?;
+    let planned = x
+        .planned(link.generated_original().map_err(err)?, &work)
+        .map_err(|_| PlanError::Denied)?;
+    let next = planned.cell().map_err(err)?;
+    // Crash after job admission but before its response: only the same still-held physical generation is replayable.
+    let adopted = Pin::key(selected.generation, &x.tenant, &planned.job).map_err(err)?;
+    if let Some((_, SourceCell::Generation(c))) = selected.table_cell::<SourceCell>(adopted)? {
+        let mut wanted = planned.pin.clone();
+        wanted.phase = 2;
+        if matches!(&c.record,Record::AppendPin(actual) if actual==&wanted) {
+            return Ok(Vec::new());
+        }
+        return Err(PlanError::Denied);
+    }
+    let current =
+        selected.table_cell::<SourceCell>(planned.key(selected.generation).map_err(err)?)?;
+    let previous = if let Some((_, SourceCell::Generation(c))) = current {
+        let Record::Planning(before) = &c.record else {
+            return Err(PlanError::Denied);
+        };
+        let mut original = planned.clone();
+        original.pin.phase = before.pin.phase;
+        if original != **before || c.binding != next.binding {
+            return Err(PlanError::Denied);
+        }
+        if before.pin.phase >= planned.pin.phase {
+            return Ok(Vec::new());
+        }
+        Some(Original(vec![*c]))
+    } else {
+        if planned.pin.phase != 1 {
+            return Err(PlanError::Denied);
+        }
+        None
+    };
+    let changes = selected.plan_row(previous.as_ref(), Some(&Original(vec![next])), revision)?;
+    if selected.exhausted {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+    }
+    changes.ok_or(PlanError::Rejected(SourceAuthorityRejection::Conflict))
+}
+
 pub(super) fn seed(
     selected: &mut Selected<'_, '_>,
     b: &Build,
@@ -16,14 +68,32 @@ pub(super) fn seed(
         .generated_work()
         .map_err(err)?
         .ok_or(PlanError::Denied)?;
-    let pin = Pin::for_build(b, link.generated_original().map_err(err)?, &work).map_err(err)?;
+    let mut pin = Pin::for_build(b, link.generated_original().map_err(err)?, &work).map_err(err)?;
+    pin.phase = 2;
+    let planned = meta_protocol::source::generation::planning::Planned {
+        work: work.clone(),
+        pin: pin.clone(),
+        job: b.submission.job.clone(),
+    };
+    let Some((_, SourceCell::Generation(held))) =
+        selected.table_cell::<SourceCell>(planned.key(selected.generation).map_err(err)?)?
+    else {
+        return Err(PlanError::Denied);
+    };
+    if *held != planned.cell().map_err(err)? {
+        return Err(PlanError::Denied);
+    }
     let mut cells = b.submission.records().map_err(err)?;
     let original = cells.first().ok_or(PlanError::Denied)?.binding.clone();
     cells.push(Cell {
         binding: original,
         record: Record::AppendPin(pin),
     });
-    let result = selected.plan_row(None, Some(&Original(cells)), revision)?;
+    let result = selected.plan_row(
+        Some(&Original(vec![*held])),
+        Some(&Original(cells)),
+        revision,
+    )?;
     if selected.exhausted {
         return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
     }
@@ -88,6 +158,7 @@ pub(super) fn authorize_advance(
 pub(super) fn advance(
     selected: &mut Selected<'_, '_>,
     x: &Advance,
+    now: InstantValue,
     revision: u64,
 ) -> Result<Vec<Change>, PlanError> {
     let g = selected.generation;
@@ -102,29 +173,80 @@ pub(super) fn advance(
         return Err(PlanError::Denied);
     }
     if x.previous.phase == 2 {
-        // Only an already-sealed cohort may release a physical hold. An undecided or merely
-        // cancelled job is not proof all issued Native reads have drained.
-        let Some(link) = journal::write::committed(selected, &x.previous.origin.query)? else {
+        use meta_protocol::source::generation::{control, evidence, lease};
+        // An active published generation is still a reader/Dataset source. Only a terminal cancellation
+        // without a publication may release its tag, and an expired lease alone does not prove a native drain.
+        if selected
+            .source(evidence::publication_key(g, &x.tenant, &x.job).map_err(err)?)?
+            .is_some()
+        {
             return Err(PlanError::Denied);
-        };
-        let work = link
-            .generated_work()
-            .map_err(err)?
-            .ok_or(PlanError::Denied)?;
-        let Some(SourceCell::GeneratedPublication(sealed)) =
-            selected.source(meta_protocol::source::generated::key(g, &work).map_err(err)?)?
+        }
+        let Some(SourceCell::Generation(cancelled)) =
+            selected.source(control::key(g, &x.tenant, &x.job).map_err(err)?)?
         else {
             return Err(PlanError::Denied);
         };
-        if sealed.work != work || sealed.published.is_none() {
+        let Record::Control(status) = &cancelled.record else {
+            return Err(PlanError::Denied);
+        };
+        let cutoff = InstantValue {
+            epoch_second: status
+                .at
+                .epoch_second
+                .checked_add(3600)
+                .ok_or(PlanError::Denied)?,
+            nano: status.at.nano,
+        };
+        if cancelled.binding != c.binding || status.after.is_some() || now < cutoff {
             return Err(PlanError::Denied);
         }
-        let key =
-            meta_protocol::source::generation::evidence::publication_key(g, &x.tenant, &x.job)
-                .map_err(err)?;
-        if !matches!(selected.source(key)?,Some(SourceCell::Generation(row)) if row.binding==c.binding && matches!(row.record,Record::Published(_)))
-        {
-            return Err(PlanError::Denied);
+        let bytes = crate::source::generation::original(selected, &x.tenant, &x.job)?
+            .ok_or(PlanError::Denied)?;
+        let input = c.binding.decode(&bytes).map_err(err)?;
+        let progress = selected.source(lease::progress_key(g, &x.tenant, &x.job).map_err(err)?)?;
+        let claimed = match progress {
+            None => 0,
+            Some(SourceCell::Generation(p)) if p.binding == c.binding => match p.record {
+                Record::Progress { claimed, total }
+                    if usize::from(total) == input.initial_pages().len() =>
+                {
+                    claimed
+                }
+                _ => return Err(PlanError::Denied),
+            },
+            _ => return Err(PlanError::Denied),
+        };
+        for ordinal in 0..claimed {
+            // All authorized dispatches first append their issuance. A claimed but unissued page cannot have a worker.
+            if let Some(row) = selected
+                .source(evidence::evidence_key(g, &x.tenant, &x.job, ordinal).map_err(err)?)?
+            {
+                let SourceCell::Generation(proof) = row else {
+                    return Err(PlanError::Denied);
+                };
+                let Record::Evidence(e) = proof.record else {
+                    return Err(PlanError::Denied);
+                };
+                let Some(SourceCell::Generation(lock)) = selected
+                    .source(lease::lease_key(g, &x.tenant, &x.job, ordinal).map_err(err)?)?
+                else {
+                    return Err(PlanError::Denied);
+                };
+                let Record::Leased(l) = lock.record else {
+                    return Err(PlanError::Denied);
+                };
+                if lock.binding != c.binding
+                    || proof.binding != c.binding
+                    || e.completed.is_none()
+                    || e.verify(&l, &input).is_err()
+                {
+                    return Err(PlanError::Denied);
+                }
+            }
+        }
+        if selected.exhausted {
+            return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
         }
     }
     let mut next = x.previous.clone();

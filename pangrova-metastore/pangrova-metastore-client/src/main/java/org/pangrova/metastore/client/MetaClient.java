@@ -247,6 +247,12 @@ public final class MetaClient implements AutoCloseable {
                 java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
     }
 
+    OrdinaryIcebergAppendClient icebergAppends(MetaRoute route) {
+        requireRoute(route);
+        return new OrdinaryIcebergAppendClient(selected.channel(), route,
+                java.util.HexFormat.of().formatHex(selected.localLeafSha256().toByteArray()));
+    }
+
     MaterializationDefinitionClient materializationDefinitions(MetaRoute route) {
         requireRoute(route);
         return new MaterializationDefinitionClient(selected.channel(), route,

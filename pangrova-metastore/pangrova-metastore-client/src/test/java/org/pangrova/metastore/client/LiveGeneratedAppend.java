@@ -85,6 +85,22 @@ record LiveGeneratedAppend(MetaRoute registry, MetaRoute source, MetaRoute execu
                 body.writeUTF(result.manifest());
                 body.writeUTF(result.reports());
                 body.writeUTF(job.generation());
+                body.writeUTF(job.artifact());
+                var dispatch = CanonicalJsonMapper.readTree(job.dispatch().toStringUtf8());
+                var graph = dispatch.required("graph").binaryValue();
+                if (!Sha256Digests.sha256Hex(graph).equals(dispatch.required("graphSha256").textValue())) throw invalid();
+                var models = CanonicalJsonMapper.readTree(new String(graph, java.nio.charset.StandardCharsets.UTF_8))
+                        .required("modelSnapshots");
+                if (!models.isArray() || models.isEmpty() || models.size() > 256) throw invalid();
+                body.writeInt(models.size());
+                var names = new java.util.HashSet<String>();
+                for (var model : models) {
+                    var name = model.required("logicalName").textValue();
+                    var signature = model.required("signature").textValue();
+                    if (name.isBlank() || !names.add(name) || !Sha256Digests.isSha256Hex(signature)) throw invalid();
+                    body.writeUTF(name);
+                    body.writeUTF(signature);
+                }
                 var document = CanonicalJsonMapper.readTree(job.document().toStringUtf8());
                 body.writeUTF(document.required("stagingUri").textValue());
                 body.writeUTF(document.required("sourceId").textValue());

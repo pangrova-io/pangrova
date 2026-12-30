@@ -391,6 +391,26 @@ fn generated_append_slot_is_cross_language_and_cannot_be_borrowed_by_generic_bui
     intent.append(&mut bytes).unwrap();
     assert_eq!(bytes[0], 8);
     assert_eq!(Intent::read(&mut Cursor::new(&bytes)).unwrap(), intent);
+    let mut request = planning::Prepare {
+        principal: build.principal.clone(),
+        origin: build.origin.clone(),
+        definitions: build.definitions.clone(),
+        tenant: build.submission.tenant.clone(),
+        generation: [8; 32],
+        phase: 1,
+    };
+    for phase in [1, 2] {
+        request.phase = phase;
+        let intent = Intent::PrepareAppend(Box::new(request.clone()));
+        let mut canonical = vec![];
+        intent.append(&mut canonical).unwrap();
+        assert_eq!(canonical[0], 10);
+        assert_eq!(Intent::read(&mut Cursor::new(&canonical)).unwrap(), intent);
+    }
+    request.phase = 3;
+    assert!(Intent::PrepareAppend(Box::new(request))
+        .append(&mut vec![])
+        .is_err());
     let mut bad = build;
     bad.submission.idempotency = "ordinary-ddl".into();
     assert!(Intent::GeneratedAppend(Box::new(bad))
@@ -447,4 +467,54 @@ fn generated_roster_tracks_each_declared_target_not_the_number_of_models() {
     let duplicate = changed.encode_to_vec();
     head.declaration = sha256(&duplicate);
     assert!(append::roster(&duplicate, &head).is_err());
+}
+
+#[test]
+fn preplanning_tag_binds_the_exact_original_and_is_not_a_runnable_job() {
+    let origin = append::Origin {
+        query: "original-insert".into(),
+        proposal: [7; 32],
+        target: "embedding".into(),
+    };
+    let work = crate::managed::iceberg::GeneratedWork {
+        tenant: "tenant".into(),
+        table_uuid: [1; 16],
+        head_revision: 2,
+        owner: DdlExecutionOwner {
+            execution_id: origin.query.clone(),
+            owner_id: "c".into(),
+            owner_incarnation: "i".into(),
+            fence: 4,
+            coordinator_certificate_sha256: [2; 32],
+            coordinator_enrollment_revision: 3,
+        },
+        proposal_sha256: origin.proposal,
+    };
+    let mut draft = planning::Planned {
+        pin: append::Pin {
+            phase: 1,
+            origin,
+            table: work.table_uuid,
+            snapshot: 3,
+            metadata: [5; 32],
+            owner: [6; 32],
+        },
+        work,
+        job: "real-build".into(),
+    };
+    let intended = draft.cell().unwrap();
+    draft.pin.phase = 2;
+    let held = draft.cell().unwrap();
+    assert_eq!(intended.binding, held.binding);
+    assert_ne!(intended.record, held.record);
+    assert_eq!(intended.key(1).unwrap(), held.key(1).unwrap());
+    assert_ne!(
+        held.key(1).unwrap(),
+        row_key(1, "tenant", "real-build", 0).unwrap()
+    );
+    let mut bytes = vec![];
+    held.append(&mut bytes).unwrap();
+    assert_eq!(Cell::read(&mut Cursor::new(&bytes)).unwrap(), held);
+    draft.pin.origin.proposal = [8; 32];
+    assert!(draft.cell().is_err());
 }

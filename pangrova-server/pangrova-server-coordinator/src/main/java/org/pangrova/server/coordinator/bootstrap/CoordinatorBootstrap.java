@@ -607,7 +607,14 @@ public final class CoordinatorBootstrap {
             }
         }
         http.start();
-        if (maintenance) startMaintenanceLeadership();
+        if (maintenance) {
+            startMaintenanceLeadership();
+            if (meta.sourceFrames() != null && metaSourceFrameAccessor != null) {
+                query.startMetaGeneratedMaintenance(
+                        () -> new MetaSourceObjects(meta.sourceFrames(), metaSourceFrameAccessor),
+                        maintenanceLeaderElection);
+            }
+        }
     }
 
     private LanceRecordedCompactionDeployment.HostedCatalogs lanceCompactionCatalogs() {

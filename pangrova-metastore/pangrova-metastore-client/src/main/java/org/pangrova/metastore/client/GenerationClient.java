@@ -93,6 +93,12 @@ public final class GenerationClient {
         mutate(admission.request(submission, certificate), deadline, workflow);
     }
 
+    /** A real provider hold must be reserved and confirmed before the first source split enumeration. */
+    public void prepareGeneratedHold(GeneratedAppendAdmission authority, String generation, boolean confirmed,
+            Instant deadline, MetaCallDeadline workflow) {
+        mutate(authority.prepare(generation, confirmed, certificate), deadline, workflow);
+    }
+
     public void advanceGeneratedHold(GeneratedAppendAdmission authority, Work work, Instant deadline,
             MetaCallDeadline workflow) {
         var pin = work.generatedHold().orElseThrow();

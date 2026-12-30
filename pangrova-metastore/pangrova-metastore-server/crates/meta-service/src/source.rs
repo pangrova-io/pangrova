@@ -15,6 +15,7 @@ mod event_slot;
 mod event_posting;
 mod file;
 mod generated;
+mod generated_cursors;
 mod iceberg_input;
 mod indexing;
 mod lance_ordinary_slot;
@@ -41,6 +42,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tonic::{Request, Response, Status};
 
 pub struct SourceAuthorityService {
+    generated_cursors: generated_cursors::Cursors,
     root: Arc<RunningGroup>,
     clock: Arc<dyn TrustedReadClock>,
     admission: Arc<Semaphore>,
@@ -50,11 +52,13 @@ impl SourceAuthorityService {
         root: Arc<RunningGroup>,
         clock: Arc<dyn TrustedReadClock>,
         maximum_concurrent: usize,
+        cursor: Arc<crate::transport::ReadCursorSeal>,
     ) -> std::io::Result<Self> {
         if maximum_concurrent == 0 || maximum_concurrent > 64 {
             return Err(std::io::Error::other("invalid source authority admission"));
         }
         Ok(Self {
+            generated_cursors: generated_cursors::Cursors::new(cursor, maximum_concurrent),
             root,
             clock,
             admission: Arc::new(Semaphore::new(maximum_concurrent)),

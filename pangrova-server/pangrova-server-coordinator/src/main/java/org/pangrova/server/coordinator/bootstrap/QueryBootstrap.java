@@ -653,6 +653,7 @@ final class QueryBootstrap {
     private final java.util.Optional<PublicationServices> publications;
     private SelfIntelligenceBootstrap selfIntelligence;
     private volatile java.util.concurrent.ScheduledFuture<?> artifactPoll;
+    private MetaGeneratedMaintenanceLoop metaGeneratedMaintenance;
     private static final long TRAINING_PUBLICATION_POLL_SECONDS = 60;
     private volatile java.util.concurrent.ScheduledFuture<?> trainingPublicationPoll;
     private volatile TrainingDatasetRetentionPoll trainingRetentionPoll;
@@ -909,7 +910,12 @@ final class QueryBootstrap {
     private void wireExecutionContext(SqlCompiler compiler,
             IndexAwareSplitFetcher indexedReads, CatalogRegistry catalog) {
         var materializationFactory = materializationFactory();
-        generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog, this::writeCommitJournal);
+        // A Meta-owned ASYNC append is discovered from its original committed journal.
+        // The older installed synchronous/backfill service keeps its own explicit qualification,
+        // and must never concurrently own the same generated publication.
+        if (metaRuntime == null || generation != null) {
+            generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog, this::writeCommitJournal);
+        }
         var generatedValueReads = materializationFactory.createGeneratedValueReads(
                 this::validateArtifactSnapshot, catalog);
         var publishedReads = generation == null ? null
@@ -1019,6 +1025,7 @@ final class QueryBootstrap {
         if (stageImports != null) stageImports.close();
         if (trainingReadPoll != null) trainingReadPoll.cancel(false);
         if (artifactPoll != null) artifactPoll.cancel(false);
+        if (metaGeneratedMaintenance != null) metaGeneratedMaintenance.close();
         if (trainingPublicationPoll != null) trainingPublicationPoll.cancel(false);
         if (trainingRetentionPoll != null) trainingRetentionPoll.close();
         if (selfIntelligence != null) selfIntelligence.stopScheduling();
@@ -1077,6 +1084,30 @@ final class QueryBootstrap {
     }
 
     /** Starts coordination-dependent background work after the shared authority has started. */
+    void startMetaGeneratedMaintenance(java.util.function.Supplier<MetaSourceObjects> objects,
+            org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection election) {
+        if (!config.role().isMaintenance() || metaRuntime == null || generation != null
+                || metadataBootstrap == null || queryDispatcher == null || artifactBuildDispatcher == null) {
+            return;
+        }
+        if (metaGeneratedMaintenance != null) throw new IllegalStateException("Generated maintenance already started");
+        var catalogs = metadataBootstrap.catalogRegistry();
+        var builds = new MetaGeneratedBuilds(() -> metaRuntime, catalogs);
+        var compiler = new org.pangrova.coordinator.ai.embedding.GeneratedAppendCompiler(builds,
+                new org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner(catalogs),
+                queryDispatcher.workerSelector(), config.baseIndexPath(), catalogs,
+                new OtelExecutionTraceContextFactory());
+        if (generatedValuesOutput != null) compiler.installVersionedOutput(generatedValuesOutput.enrollment());
+        if (icebergOssGeneratedSource != null) compiler.installIcebergOssGeneratedSource(icebergOssGeneratedSource,
+                config.trainingDatasetSourceReadBytesPerTask());
+        compiler.bindSourceCompiler(org.pangrova.coordinator.ai.embedding.GeneratedSourceCompiler.fromDispatcher(
+                () -> queryDispatcher));
+        var maintenance = new MetaGeneratedMaintenance(() -> metaRuntime, originalPublisher(), catalogs,
+                compiler, builds, new MetaGeneratedOutputs(() -> metaRuntime, objects));
+        metaGeneratedMaintenance = new MetaGeneratedMaintenanceLoop(maintenance, election);
+        metaGeneratedMaintenance.start();
+    }
+
     void startCoordinationLoops() {
         var service = java.util.Objects.requireNonNull(coordinationService, "Query coordination authority");
         if (recoveredTaskDrains != null) recoveredTaskDrains.start(schedulerExecutor());

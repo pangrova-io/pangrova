@@ -104,6 +104,23 @@ impl SourceSnapshotContext<'_, '_> {
     pub(super) fn check_generation(&mut self, revision: u64, row: &Cell) -> io::Result<()> {
         let b = &row.binding;
         let g = self.generation;
+        if let Record::Planning(planned) = &row.record {
+            let original = self
+                .optional_record(planned.work.key(g).map_err(err)?)?
+                .ok_or_else(|| err("missing original pre-plan append"))?;
+            if original.revision >= revision
+                || !matches!(&original.value,SourceRelativeValue::Source(SourceCell::GeneratedWork(work)) if **work==planned.work)
+                || &planned.cell().map_err(err)? != row
+                || self
+                    .optional_record(row_key(g, &b.tenant, &b.job, 0).map_err(err)?)?
+                    .is_some()
+            {
+                return Err(err(
+                    "orphan or already adopted generated planning reservation",
+                ));
+            }
+            return Ok(());
+        }
         let marker = match &row.record {
             Record::Multipart(p, entry) => return self.check_multipart(revision, b, *p, entry),
             Record::Leased(l) => {
@@ -140,7 +157,7 @@ impl SourceSnapshotContext<'_, '_> {
             let SourceRelativeValue::Source(SourceCell::Generation(c)) = &original.value else {
                 return Err(err("wrong generation header"));
             };
-            let seeded = matches!(&row.record,Record::AppendPin(pin) if pin.phase==1);
+            let seeded = matches!(&row.record,Record::AppendPin(pin) if pin.phase<=2 && original.revision==revision);
             if (if seeded {
                 original.revision != revision
             } else {
@@ -184,7 +201,8 @@ impl SourceSnapshotContext<'_, '_> {
             if c.binding != *b
                 || pin.origin.slot().map_err(err)? != input.idempotency
                 || (pin.phase == 1 && entry.revision != origin)
-                || (pin.phase > 1 && entry.revision <= origin)
+                || (pin.phase == 2 && entry.revision < origin)
+                || (pin.phase > 2 && entry.revision <= origin)
             {
                 return Err(err(
                     "generated source hold differs from original submission",
@@ -193,6 +211,9 @@ impl SourceSnapshotContext<'_, '_> {
             if matches!(&row.record, Record::AppendPin(_)) {
                 return Ok(());
             }
+        }
+        if matches!(&row.record, Record::AppendPin(_)) {
+            return Err(err("foreign hold on ordinary generation"));
         }
         use meta_protocol::source::generation::evidence::{evidence_key, Reported};
         if let Record::Reported(r) = &row.record {

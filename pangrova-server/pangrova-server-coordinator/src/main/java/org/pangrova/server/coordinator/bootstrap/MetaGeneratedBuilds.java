@@ -3,7 +3,6 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.coordinator.ai.embedding.GeneratedValueRetainedSource;
 import org.pangrova.coordinator.generation.source.GeneratedValueSourceEvidence;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.task.ConnectorMetadataCompilation;
@@ -12,6 +11,10 @@ import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metastore.client.GeneratedAppendAdmission;
 import org.pangrova.metastore.client.GeneratedSourceHold;
 import org.pangrova.metastore.client.GeneratedWorkReader;
+import org.pangrova.metastore.client.GenerationClient;
+import org.pangrova.coordinator.ai.embedding.GeneratedValueRetainedSource;
+import org.pangrova.generation.api.job.GenerationSubmissionAuthority;
+import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin;
 import org.pangrova.metastore.client.MetaCallDeadline;
 import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildSubmission;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
@@ -26,13 +29,87 @@ import java.util.Objects;
 import java.util.function.Supplier;
 
 /** An original generated INSERT can schedule Native work only after its exact provider snapshot hold exists. */
-final class MetaGeneratedBuilds {
+final class MetaGeneratedBuilds implements org.pangrova.coordinator.ai.embedding.GeneratedAppendCompiler.Authority {
     private final Supplier<CoordinatorMetaRuntime> runtime;
     private final CatalogRegistry catalogs;
 
     MetaGeneratedBuilds(Supplier<CoordinatorMetaRuntime> runtime, CatalogRegistry catalogs) {
         this.runtime = Objects.requireNonNull(runtime);
         this.catalogs = Objects.requireNonNull(catalogs);
+    }
+
+    private static final java.time.Duration BUDGET = java.time.Duration.ofSeconds(30);
+
+    GeneratedWorkReader.Scope scope(String tenant, Instant end, MetaCallDeadline workflow) {
+        var term = term(end, workflow);
+        return new GeneratedWorkReader.Scope(term.getHolder(), term.getEpoch(), tenant);
+    }
+
+    org.pangrova.protocol.meta.v1.LeadershipTerm term(Instant end, MetaCallDeadline workflow) {
+        var active = runtime.get();
+        active.requireConfirmedReady(workflow);
+        var current = active.executionOwner(256).readLeadershipTerm(
+                org.pangrova.protocol.meta.v1.LeadershipPurpose.MAINTENANCE_CONTROL, end);
+        if (!current.hasObservation() || !current.getObservation().hasTerm()) throw invalid();
+        var term = current.getObservation().getTerm();
+        if (term.getReleased() || !active.currentProcessFence().equals(term.getHolder())) throw invalid();
+        workflow.requireLive();
+        return term;
+    }
+
+    @Override
+    public void hold(WriteCommitEntry write, GeneratedColumnSet definitions,
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildDescriptor descriptor,
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin.Reservation pin,
+            Runnable acquire, Runnable validate) {
+        var end = MetaCallDeadline.absoluteAfter(BUDGET);
+        var workflow = MetaCallDeadline.start(end, BUDGET);
+        var scope = scope(write.tenantId(), end, workflow);
+        var active = runtime.get();
+        try {
+            var work = active.generatedPublication().work().original(scope, write.queryId(), end, workflow);
+            var head = work.source();
+            var source = pin.source();
+            if (write.state() != WriteCommitState.COMMITTED || !source.queryId().equals(work.query())
+                    || !work.fingerprint().equals(write.commitFingerprint()) || !work.fingerprint().equals(source.commitFingerprint())
+                    || !pin.tenantId().equals(work.tenant()) || !pin.authority().principal().equals(work.principal())
+                    || !write.principal().equals(work.principal()) || !head.uuid().toString().equals(source.tableUuid())
+                    || !pin.sourceSnapshot().equals(Long.toString(head.snapshot())) || !pin.generation().equals(descriptor.targetGeneration())
+                    || !pin.artifactId().equals(descriptor.artifactId()) || !head.catalog().equals(descriptor.catalogName())
+                    || !head.schema().equals(descriptor.schemaName()) || !head.table().equals(descriptor.tableName())
+                    || !java.util.Arrays.equals(write.authorizationReceipt().authorizationScope(),
+                          DeferredAuthorizationScopeCodec.encode(pin.authority().authorizationScope()))
+                    || !work.declaration().equals(Sha256Digests.sha256Hex(definitions.toByteArray()))
+                    || definitions.getDefinitionsList().stream().noneMatch(d -> d.getTargetColumn().equals(descriptor.targetColumn())
+                            && Sha256Digests.sha256Hex(d.toByteArray()).equals(descriptor.definitionSha256()))) throw invalid();
+            var authority = new GeneratedAppendAdmission(active.sourceActor(end), scope.holder(), scope.epoch(),
+                    work, definitions, descriptor.targetColumn());
+            var jobs = active.generationJobs();
+            jobs.prepareGeneratedHold(authority, pin.generation(), false, end, workflow);
+            active.requireConfirmedReady(workflow);
+            acquire.run();
+            validate.run();
+            active.requireConfirmedReady(workflow);
+            jobs.prepareGeneratedHold(authority, pin.generation(), true, end, workflow);
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException("Cannot retain the original generated append", e);
+        }
+    }
+
+    @Override
+    public void submit(WriteCommitEntry write, GeneratedColumnSet definitions, ConnectorSession session,
+            java.util.List<GeneratedValueBuildSubmission> builds) {
+        if (builds.size() != definitions.getDefinitionsCount()) throw invalid();
+        for (int i = 0; i < builds.size(); i++) {
+            if (!builds.get(i).descriptor().targetColumn().equals(definitions.getDefinitions(i).getTargetColumn())) throw invalid();
+            var end = MetaCallDeadline.absoluteAfter(BUDGET);
+            var wf = MetaCallDeadline.start(end, BUDGET);
+            try {
+                submit(scope(write.tenantId(), end, wf), write, definitions, builds.get(i), session, end, wf);
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException("Cannot commit original generated build", e);
+            }
+        }
     }
 
     /** The retained provider validates the same pin on replay; dispatch never sees a mere INTENDED grant. */
@@ -84,27 +161,75 @@ final class MetaGeneratedBuilds {
         if (!hold.owner().equals(pin.ownerDigest()) || !hold.table().equals(head.uuid())
                 || hold.snapshot() != head.snapshot() || !hold.metadata().equals(head.metadataSha256())
                 || !hold.query().equals(work.query()) || !hold.proposal().equals(work.proposal()) || !hold.target().equals(target)
-                || hold.phase() != GeneratedSourceHold.Phase.INTENDED && hold.phase() != GeneratedSourceHold.Phase.PINNED) throw invalid();
+                || hold.phase() != GeneratedSourceHold.Phase.PINNED) throw invalid();
         active.requireConfirmedReady(workflow);
         var deployment = RetainedCatalogDeployment.open(catalogs, table.catalog(), work.tenant())
                 .requireExpected(source.catalogDeploymentSha256());
         try (var compilation = new ConnectorMetadataCompilation()) {
             compilation.execute(session, scoped -> {
                 var metadata = deployment.queryCatalog(scoped).metadata();
-                if (hold.phase() == GeneratedSourceHold.Phase.INTENDED) {
-                    GeneratedValueRetainedSource.acquire(table, scoped, metadata, pin, deployment);
-                } else {
-                    GeneratedValueSourceEvidence.validate(table, scoped, metadata, pin, deployment);
-                }
+                GeneratedValueSourceEvidence.validate(table, scoped, metadata, pin, deployment);
                 return null;
             });
         }
-        if (hold.phase() == GeneratedSourceHold.Phase.INTENDED) client.advanceGeneratedHold(transfer, stored, deadline, workflow);
         var after = client.work(work.tenant(), job.jobId(), deadline, workflow).orElseThrow();
         var confirmed = after.generatedHold().orElseThrow();
         if (!Arrays.equals(after.original().canonical(), original.canonical())
                 || confirmed.phase() != GeneratedSourceHold.Phase.PINNED || !confirmed.owner().equals(hold.owner())) throw invalid();
         return job.jobId();
+    }
+
+    /** Only the drained cancellation may own cleanup. An active publication always keeps its real source. */
+    void releaseCancelled(GeneratedWorkReader.Scope scope, GeneratedWorkReader.Work work,
+            GeneratedValueSnapshotPin.Source source, GeneratedColumnSet definitions, String target,
+            GenerationClient.Work observed, Instant end, MetaCallDeadline wf) throws IOException {
+        if (observed.publication().isPresent() || work.publication().isPresent()) throw invalid();
+        var hold = observed.generatedHold().orElseThrow();
+        var stopped = observed.cancelled().orElseThrow();
+        if (hold.phase() == GeneratedSourceHold.Phase.RELEASED) return;
+        // The authoritative grace period and each issued Native attempt's drain are enforced by the state machine.
+        if (Instant.now().isBefore(stopped.plus(java.time.Duration.ofHours(1)))) return;
+        var active = runtime.get();
+        var client = active.generationJobs();
+        var original = MetaGenerationJobs.restore(observed.original());
+        var job = original.job();
+        var dispatch = original.dispatch();
+        var head = work.source();
+        var pin = new GeneratedValueSnapshotPin.Reservation(work.tenant(), job.artifactId(),
+                job.stagingGeneration(), job.sourceId(), job.sourceSnapshot(), source,
+                new GenerationSubmissionAuthority(work.tenant(), dispatch.principal(), dispatch.authorizationScope()),
+                job.createdAt());
+        if (!scope.tenant().equals(work.tenant()) || !work.tenant().equals(job.tenantId())
+                || !work.principal().equals(dispatch.principal()) || !work.query().equals(source.queryId())
+                || !work.fingerprint().equals(source.commitFingerprint())
+                || !source.tableUuid().equals(head.uuid().toString()) || !hold.table().equals(head.uuid())
+                || hold.snapshot() != head.snapshot() || !pin.sourceSnapshot().equals(Long.toString(head.snapshot()))
+                || !pin.ownerDigest().equals(hold.owner()) || !hold.metadata().equals(head.metadataSha256())
+                || !work.query().equals(hold.query()) || !work.proposal().equals(hold.proposal())
+                || !target.equals(hold.target()) || !job.sourceId().equals(
+                        new QualifiedTableName(head.catalog(), head.schema(), head.table()).toString())
+                || job.dependencySet().nativeSourceIdentity(job.sourceId(), job.sourceSnapshot())
+                        .filter(source.proof()::equals).isEmpty()
+                || !scope.equals(scope(work.tenant(), end, wf))) throw invalid();
+        var authority = new GeneratedAppendAdmission(active.sourceActor(end), scope.holder(), scope.epoch(),
+                work, definitions, target);
+        if (hold.phase() == GeneratedSourceHold.Phase.PINNED) {
+            client.advanceGeneratedHold(authority, observed, end, wf);
+            observed = client.generatedTarget(work, target, end, wf).orElseThrow();
+            hold = observed.generatedHold().orElseThrow();
+        }
+        if (hold.phase() == GeneratedSourceHold.Phase.RELEASED) return;
+        if (hold.phase() != GeneratedSourceHold.Phase.RELEASING || !pin.ownerDigest().equals(hold.owner())
+                || observed.publication().isPresent() || observed.cancelled().filter(stopped::equals).isEmpty()
+                || !scope.equals(scope(work.tenant(), end, wf))
+                || !active.generatedPublication().work().original(scope, work.query(), end, wf).equals(work)) throw invalid();
+        // The connector checks the exact table identity and owner and confirms its physical retirement;
+        // repeating the same guarded operation after a crash cannot remove another generation's tag.
+        GeneratedValueRetainedSource.release(pin, catalogs);
+        if (!scope.equals(scope(work.tenant(), end, wf))) throw invalid();
+        client.advanceGeneratedHold(authority, observed, end, wf);
+        var after = client.generatedTarget(work, target, end, wf).orElseThrow().generatedHold().orElseThrow();
+        if (!after.owner().equals(pin.ownerDigest()) || after.phase() != GeneratedSourceHold.Phase.RELEASED) throw invalid();
     }
 
     private static GenerationJob withSlot(GenerationJob j, String slot, Instant born) {

@@ -92,6 +92,13 @@ public final class GeneratedWorkReader {
 
     private MetadataPage<Work, ByteString> read(ReadGeneratedWorkRequest request, Instant deadline,
             MetaCallDeadline workflow) throws IOException {
+        var selected = checkedPage(request, deadline, workflow);
+        return decode(selected.page(), selected.expires());
+    }
+
+    private record Checked(GeneratedWorkPage page, Instant expires) {}
+
+    private Checked checkedPage(ReadGeneratedWorkRequest request, Instant deadline, MetaCallDeadline workflow) throws IOException {
         workflow.limit(deadline);
         var reply = MetaClient.unary(channel, READ, request, MAX_RESPONSE, workflow);
         if (reply.hasUnavailable()) {
@@ -104,13 +111,40 @@ public final class GeneratedWorkReader {
                 page.getApplied(), page.getObservedAt(), deadline);
         var expires = ReadObservationChecks.requireExpiry(observed, page.getObservationExpiresAt(), deadline, INVALID);
         workflow.limit(expires);
-        return decode(page, expires);
+        return new Checked(page, expires);
+    }
+
+    /** Names only pending, currently authorized original generated work; this is not a tenant directory. */
+    public MetadataPage<String, ByteString> activeTenants(CoordinatorProcessFence holder, long epoch,
+            Optional<ByteString> after, Instant deadline, MetaCallDeadline workflow) throws IOException {
+        CoordinatorMembershipIntentCodec.requireFence(holder);
+        if (epoch <= 0) throw invalid(INVALID);
+        var scan = org.pangrova.protocol.meta.v1.GeneratedTenantSelection.newBuilder();
+        after.ifPresent(value -> scan.setAfter(tenantCursor(value)));
+        var request = ReadGeneratedWorkRequest.newBuilder().setRoute(route).setHolder(holder).setEpoch(epoch)
+                .setAbsoluteDeadline(MetaWireCodec.encodeInstant(deadline)).setActiveTenants(scan).build();
+        var selected = checkedPage(request, deadline, workflow);
+        var page = selected.page();
+        if (page.getEntriesCount() != 0 || page.hasNext() || page.getActiveTenantsCount() > PAGE
+                || page.getAuthorizationRevision() <= 0) throw invalid(INVALID);
+        var names = new java.util.LinkedHashSet<String>();
+        for (String name : page.getActiveTenantsList()) {
+            if (name.isBlank() || name.length() > 1024 || !names.add(name)) throw invalid(INVALID);
+        }
+        return new MetadataPage<>(java.util.List.copyOf(names), page.hasNextTenants()
+                ? Optional.of(tenantCursor(page.getNextTenants())) : Optional.empty(), selected.expires());
+    }
+
+    private static ByteString tenantCursor(ByteString value) {
+        if (value.size() != 32 || value.equals(ByteString.copyFrom(new byte[32]))) throw invalid(INVALID);
+        return value;
     }
 
     static MetadataPage<Work, ByteString> decode(GeneratedWorkPage page, Instant expires) {
         var request = page.getSelection();
         var order = ByteString.unsignedLexicographicalComparator();
-        if (page.getEntriesCount() > PAGE || page.getAuthorizationRevision() <= 0 || request.getTenant().isBlank()
+        if (page.getActiveTenantsCount() != 0 || page.hasNextTenants() || page.getSelection().hasActiveTenants()
+                || page.getEntriesCount() > PAGE || page.getAuthorizationRevision() <= 0 || request.getTenant().isBlank()
                 || request.hasQuery() && (request.hasAfter() || page.hasNext() || page.getEntriesCount() != 1)) {
             throw invalid(INVALID);
         }

@@ -40,6 +40,29 @@ public record GeneratedAppendAdmission(SourceCoordinatorActor actor, Coordinator
         return PREFIX + HexFormat.of().formatHex(hash(DOMAIN, body));
     }
 
+    byte[] prepare(String generation, boolean held, ByteString certificate) {
+        if (!certificate.equals(ByteString.copyFrom(actor.certificateSha256()))) {
+            throw new IllegalArgumentException("Wrong generated source owner");
+        }
+        var canonical = definitions.toByteArray();
+        return encode(out -> {
+            out.writeByte(10);
+            out.write(actor.certificateSha256());
+            out.writeLong(actor.enrollmentRevision());
+            CoordinatorMembershipIntentCodec.fence(out, holder);
+            out.writeLong(term);
+            out.writeLong(original.revision());
+            text(out, original.query(), 128);
+            out.write(digestBytes(original.proposal()));
+            text(out, target, 1024);
+            out.writeInt(canonical.length);
+            out.write(canonical);
+            text(out, original.tenant(), 1024);
+            out.write(digestBytes(generation));
+            out.writeByte(held ? 2 : 1);
+        });
+    }
+
     byte[] request(GenerationClient.Submission submitted, ByteString certificate) {
         if (!certificate.equals(ByteString.copyFrom(actor.certificateSha256()))
                 || !submitted.tenant().equals(original.tenant()) || !submitted.principal().equals(original.principal())

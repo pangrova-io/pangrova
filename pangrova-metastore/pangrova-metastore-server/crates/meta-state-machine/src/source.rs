@@ -39,6 +39,7 @@ pub use apply::lance_ordinary_slot::read_lance_ordinary_slot;
 pub use apply::lance_namespace::read_lance_namespace;
 pub use apply::lance_declaration::{read_lance_blob_acceptance, read_lance_declaration};
 pub use apply::training::read_training_dataset;
+pub use apply::iceberg_append::read_ordinary_iceberg_append;
 pub use apply::feature::read_feature_catalog;
 pub use apply::stage_import::work::read_stage_work;
 pub use bootstrap::page::SourceImportView;
@@ -799,6 +800,8 @@ pub(crate) fn stage_source_authority(
     if mutation.entered_now {
         if matches!(cmd.intent, SourceIntent::IcebergCreateSeed(_)) {
             Ok(TypedResponse::IcebergCreateSeedEntered {receipt: mutation.receipt})
+        } else if matches!(cmd.intent, SourceIntent::OrdinaryIcebergAppend(_)) {
+            Ok(TypedResponse::OrdinaryIcebergAppendEntered {receipt: mutation.receipt})
         } else if matches!(cmd.intent, SourceIntent::QualityResult(_)) {
             Ok(TypedResponse::QualityResultEntered {
                 receipt: mutation.receipt,

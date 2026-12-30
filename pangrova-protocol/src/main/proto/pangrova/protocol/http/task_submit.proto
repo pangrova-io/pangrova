@@ -41,6 +41,8 @@ message TaskSubmission {
   bytes remote_shuffle_approval = 13;
   bytes iceberg_cdc_approval = 14;
   bytes paimon_read_approval = 15;
+  // Detached proof for the exact pinned materialization reader only.
+  bytes materialization_reader_approval = 16;
 }
 
 message CopyTaskSubmission {

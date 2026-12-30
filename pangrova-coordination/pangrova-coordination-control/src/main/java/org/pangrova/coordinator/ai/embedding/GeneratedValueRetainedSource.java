@@ -17,7 +17,7 @@ import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 public final class GeneratedValueRetainedSource {
     private GeneratedValueRetainedSource() {}
 
-    static GeneratedValueSnapshotPin.Source source(WriteCommitEntry write, RetainedCatalogDeployment deployment,
+    public static GeneratedValueSnapshotPin.Source source(WriteCommitEntry write, RetainedCatalogDeployment deployment,
             Selection selection) {
         var table = selection.evidence().schema().tableIdentity();
         var owner = selection.evidence().owner().identity();
@@ -38,7 +38,7 @@ public final class GeneratedValueRetainedSource {
     }
 
     /** Releases exactly the independently claimed terminal generation's real connector owner. */
-    static void release(GeneratedValueSnapshotPin.Reservation request,
+    public static void release(GeneratedValueSnapshotPin.Reservation request,
             org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs) {
         var tables = request.authority().authorizationScope().permissions().stream()
                 .filter(permission -> permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT

@@ -309,16 +309,54 @@ mod tests;
 
 /// The maintenance reader traverses one tenant's stable UUID/head index.
 /// Exact queries are used for recovery without scanning through other work.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TenantPosition {
+    pub tenant: String,
+    pub table: [u8; 16],
+    pub head: u64,
+}
+impl TenantPosition {
+    pub fn key(&self, g: u64) -> Result<Vec<u8>, CodecError> {
+        if self.table == [0; 16] || !(2..=i64::MAX as u64).contains(&self.head) {
+            return Err(CodecError::Bounds);
+        }
+        let mut key = GeneratedWork::prefix(g, &self.tenant)?;
+        key.extend(self.table);
+        key.extend(self.head.to_be_bytes());
+        Ok(key)
+    }
+}
+#[derive(Clone, Debug)]
+pub struct TenantScan {
+    pub after: Option<(u64, TenantPosition)>,
+}
 pub struct Query {
     pub holder: CoordinatorFence,
     pub term: i64,
     pub tenant: String,
     pub after: Option<[u8; 24]>,
     pub query: Option<String>,
+    pub tenants: Option<TenantScan>,
 }
 
 impl Query {
     pub fn validate(&self) -> Result<(), CodecError> {
+        if let Some(scan) = &self.tenants {
+            if self.term <= 0
+                || !self.tenant.is_empty()
+                || self.query.is_some()
+                || self.after.is_some()
+            {
+                return Err(CodecError::Inconsistent);
+            }
+            if let Some((rev, pos)) = &scan.after {
+                if *rev == 0 {
+                    return Err(CodecError::Bounds);
+                }
+                pos.key(1)?;
+            }
+            return Ok(());
+        }
         GeneratedWork::prefix(1, &self.tenant)?;
         if self.term <= 0
             || self.tenant.trim().is_empty()
@@ -361,4 +399,6 @@ pub struct Page {
     pub revision: u64,
     pub rows: Vec<Selection>,
     pub next: Option<[u8; 24]>,
+    pub tenants: Vec<String>,
+    pub next_tenants: Option<TenantPosition>,
 }

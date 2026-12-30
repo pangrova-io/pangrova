@@ -25,7 +25,7 @@ pub struct Principal {
 }
 
 impl Principal {
-    fn append(&self, p: &mut Vec<u8>) -> Result<()> {
+    pub(super) fn append(&self, p: &mut Vec<u8>) -> Result<()> {
         if self.certificate == [0; 32]
             || self.term <= 0
             || [self.enrollment, self.revision]
@@ -41,7 +41,7 @@ impl Principal {
         p.extend(self.revision.to_be_bytes());
         Ok(())
     }
-    fn read(r: &mut Cursor<'_>) -> Result<Self> {
+    pub(super) fn read(r: &mut Cursor<'_>) -> Result<Self> {
         Ok(Self {
             certificate: digest(r)?,
             enrollment: r.u64()?,
@@ -405,12 +405,18 @@ pub fn verify_report(bytes: &[u8], pin: &Pin, generation: &str, source: &str) ->
             o.scope == ArtifactObjectScope::SourceObject as i32
                 && o.size_bytes > 0
                 && !o.object_id.trim().is_empty()
-                && o.checksum.as_ref().is_some_and(|c| c.digest.len() == 32)
-                && (!(o.opaque_uri.starts_with("s3://") || o.opaque_uri.starts_with("oss://"))
-                    || o.exact_revision.as_ref().is_some_and(|r| {
-                        !r.version_id.trim().is_empty()
-                            && r.version_id != "null"
-                            && r.size_bytes == Some(o.size_bytes)
-                    }))
+                && o.checksum.as_ref().is_some_and(|c| c.algorithm==meta_capability::original_v2::pangrova::protocol::v2::checksum::Algorithm::Sha256 as i32 && c.digest.len()==32)
+                && match o.opaque_uri.split_once("://") {
+                    Some((scheme @ ("s3" | "oss"), path))=> {
+                        use meta_capability::original_v2::pangrova::protocol::v2::exact_object_revision_ref::Provider;
+                        path.split_once('/').is_some_and(|(bucket,key)| !bucket.is_empty()&&!key.is_empty()&&o.exact_revision.as_ref().is_some_and(|r|
+                            r.object_key==key && r.scope_sha256.len()==32 && r.scope_sha256.iter().any(|b|*b!=0) &&
+                            !r.version_id.trim().is_empty() && r.version_id!="null" && r.size_bytes==Some(o.size_bytes) &&
+                            (scheme=="s3" && r.provider==Provider::S3 as i32 && r.version_id==o.s3_version_id ||
+                             scheme=="oss" && r.provider==Provider::Oss as i32 && o.s3_version_id.is_empty())))
+                    },
+                    None | Some(("file",_))=>!o.opaque_uri.trim().is_empty()&&o.exact_revision.is_none()&&o.s3_version_id.is_empty(),
+                    _=>false,
+                }
         })
 }

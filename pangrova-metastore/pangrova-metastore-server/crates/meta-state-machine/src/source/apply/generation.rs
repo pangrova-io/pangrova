@@ -110,6 +110,23 @@ pub(in crate::source) fn authorize(
 ) -> io::Result<Option<SourceAuthorization>> {
     let intent = match intent {
         Intent::Control(request) => return control::authorize(selected, request, route, now),
+        Intent::PrepareAppend(x) => {
+            let Some((access, work, link)) = super::generated::authorize_original(
+                selected,
+                &x.principal,
+                &x.origin.query,
+                x.origin.proposal,
+                route,
+                now,
+            )?
+            else {
+                return Ok(None);
+            };
+            return Ok(x
+                .planned(link.generated_original().map_err(err)?, &work)
+                .ok()
+                .map(|_| access));
+        }
         Intent::AppendHold(x) => return append::authorize_advance(selected, x, route, now),
         Intent::GeneratedAppend(build) => {
             let Some((access, work, link)) = super::generated::authorize_original(
@@ -173,7 +190,8 @@ impl Transition<'_> {
     ) -> Result<Mutation, PlanError> {
         let cmd = self.cmd;
         let page = match intent {
-            Intent::AppendHold(_)
+            Intent::PrepareAppend(_)
+            | Intent::AppendHold(_)
             | Intent::GeneratedAppend(_)
             | Intent::Start(_)
             | Intent::Control(_) => {
@@ -199,7 +217,8 @@ impl Transition<'_> {
                 control::plan(selected, request, cmd.observed_at, revision)?
             }
             (Intent::GeneratedAppend(build), None) => append::seed(selected, build, revision)?,
-            (Intent::AppendHold(x), None) => append::advance(selected, x, revision)?,
+            (Intent::PrepareAppend(x), None) => append::prepare(selected, x, revision)?,
+            (Intent::AppendHold(x), None) => append::advance(selected, x, cmd.observed_at, revision)?,
             (Intent::Start(start), None) => create(selected, &start.submission, revision)?,
             (
                 Intent::Issue(request, _)

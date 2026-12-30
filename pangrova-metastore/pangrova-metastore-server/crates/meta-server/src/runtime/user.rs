@@ -289,7 +289,7 @@ impl RunningHost {
         let journal = meta_service::query::QueryJournalService::new(
             root.clone(),
             clock.clone(),
-            seal,
+            seal.clone(),
             Arc::new(Semaphore::new(cfg.admission.query_journal_requests)),
         );
         let shuffle = meta_service::execution::ShuffleService::new(&service);
@@ -316,6 +316,7 @@ impl RunningHost {
             root.clone(),
             clock.clone(),
             cfg.admission.source_requests,
+            seal,
         )?;
         let bootstrap = meta_service::source::SourceBootstrapService::new(
             root.clone(),

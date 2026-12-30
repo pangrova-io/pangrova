@@ -78,9 +78,36 @@ pub(super) async fn read(
         request.absolute_deadline,
         "generated work deadline",
     )?)?;
+    let holder = crate::registry::fence(required(request.holder.clone(), "maintenance process")?)?;
+    let term = required(request.epoch, "maintenance term")?;
+    let scope = super::generated_cursors::Scope(certificate, target.clone(), holder.clone(), term);
+    let prior = request
+        .active_tenants
+        .as_ref()
+        .and_then(|v| v.after.clone());
+    let tenant_point = if let Some(t) = &prior {
+        if t.len() != 32 {
+            return Err(invalid("invalid generated tenant continuation"));
+        }
+        match service.generated_cursors.resolve(t, &scope) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                return Ok(Response::new(wire::ReadGeneratedWorkResponse {
+                    result: Some(R::Unavailable(failure(e))),
+                }))
+            }
+        }
+    } else {
+        None
+    };
     let query = Query {
-        holder: crate::registry::fence(required(request.holder.clone(), "maintenance process")?)?,
-        term: required(request.epoch, "maintenance term")?,
+        holder,
+        term,
+        tenants: request.active_tenants.as_ref().map(|_| {
+            meta_protocol::source::generated::TenantScan {
+                after: tenant_point,
+            }
+        }),
         tenant: request.tenant.clone(),
         query: request.query.clone(),
         after: request
@@ -104,7 +131,19 @@ pub(super) async fn read(
             .root
             .read_generated_work(target, query, certificate, d, service.clock.clone())
             .await?;
+        v.publication.check(service.clock.as_ref())?;
+        let next_tenants = v
+            .value
+            .next_tenants
+            .map(|point| {
+                service
+                    .generated_cursors
+                    .save(scope, v.value.revision, point, prior.as_deref())
+            })
+            .transpose()?;
         let page = wire::GeneratedWorkPage {
+            active_tenants: v.value.tenants,
+            next_tenants,
             selection: Some(request),
             applied: Some(wire_log(v.applied)),
             observed_at: Some(wire_time(v.observed)),

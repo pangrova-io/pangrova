@@ -36,6 +36,7 @@ import org.pangrova.protocol.catalog.IcebergIssuedWrite;
 import org.pangrova.protocol.catalog.IcebergOriginalWriteParent;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt;
 import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
 import org.pangrova.protocol.catalog.IcebergWriteTaskContract;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -153,6 +154,26 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
             throw new SecurityException("Missing the exact generated INSERT approval");
         }
         return Optional.of(selected.lease()::append);
+    }
+
+    private static Selected requireOrdinaryFirst(Approval approval) {
+        if (!(approval instanceof Selected selected) || selected.lease().generated.isPresent()
+                || selected.snapshotId() != -1) {
+            throw new SecurityException("Missing original ordinary first-append approval");
+        }
+        var current = selected.requireCurrent();
+        if (!current.current().snapshot().ordinaryFirstWrite()) {
+            throw new SecurityException("Ordinary first-append authority changed");
+        }
+        return current;
+    }
+
+    static IcebergOriginalWriteParent ordinaryParent(Approval approval) {
+        return requireOrdinaryFirst(approval).parent();
+    }
+
+    static Input ordinaryFirstInput(Approval approval) {
+        return requireOrdinaryFirst(approval).current();
     }
 
     static MetaIcebergOriginals requireStaging(Approval approval, String execution, String tableUuid) {
@@ -522,6 +543,12 @@ record MetaManagedInsert(CoordinatorMetaCatalogAuthority catalogs, MetaCatalogDe
 
         @Override default void requireIssuedReceipt(TaskRequest request, byte[] bytes) {
             var allocation = allocation(request);
+            if (IcebergEmptyAppendReceipt.isEnvelope(bytes)) {
+                var empty = IcebergEmptyAppendReceipt.decode(bytes);
+                empty.requireOperation(IcebergPublicationOperation.APPEND);
+                empty.requireAllocation(allocation);
+                return;
+            }
             var evidence = IcebergWorkerWriteReceipt.decode(bytes);
             evidence.requireOperation(IcebergPublicationOperation.APPEND);
             evidence.requireAllocation(allocation);
