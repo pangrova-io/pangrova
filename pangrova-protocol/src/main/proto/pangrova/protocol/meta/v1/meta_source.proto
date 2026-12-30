@@ -3094,6 +3094,35 @@ message ReadLanceDeclarationRequest {
   LanceBlobReaderSelection original_blob_reader = 21;
   // Metadata-only. Requires the exact physical deployment and current SELECT + ALTER.
   bool original_blob_custody_counts = 22;
+  // Counts only, for one authorized immutable source and exact current Raft head.
+  LanceBlobVersionAuditQuery original_blob_version_audit = 23;
+}
+message LanceBlobVersionAuditQuery {
+  uint64 expected_head_version = 1;
+  bytes expected_head_fingerprint = 2;
+  ReleasedInput released_input = 3;
+  message ReleasedInput {
+    uint64 parent_version = 1;
+    string original_child_execution = 2;
+    uint64 acquisition_acl_revision = 3;
+  }
+}
+message LanceBlobVersionAudit {
+  uint64 selected_head_version = 1;
+  uint64 retained_media_pins = 2;
+  repeated Version versions = 3;
+  bytes request_sha256 = 4;
+  ReleasedInput released_input = 5;
+  message ReleasedInput {
+    uint64 acquired_revision = 1;
+    uint64 retired_anchor_revision = 2;
+    uint64 terminal_timestamp_ms = 3; // Actual terminal event time, not a synthesized release time.
+  }
+  message Version {
+    uint64 source_version = 1;
+    uint64 row_count = 2;
+    uint64 verified_media = 3;
+  }
 }
 message LanceBlobReaderSelection {
   string execution_id = 1;
@@ -3203,6 +3232,7 @@ message LanceDeclarationObservation {
   LanceBlobDeclarationHead blob_head = 21;
   optional bytes protected_policy = 22; // Exact verified original policy under the selected SQL acceptance.
   OriginalTaskFrameReference original_extent_receipt_frame = 23; // Only the original verified receipt frame selected by append.
+  LanceBlobVersionAudit original_blob_version_audit = 25;
   LanceBlobCustodyCounts blob_custody_counts = 24; // Exclusive business projection: no object receipts or declaration.
 }
 message LanceBlobCustodyCounts {

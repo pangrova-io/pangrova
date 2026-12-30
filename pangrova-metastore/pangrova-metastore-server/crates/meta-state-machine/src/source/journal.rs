@@ -1209,6 +1209,27 @@ pub(in crate::source) fn accepted_foreground_original(selected: &mut Selected<'_
     Ok(Some((accepted.original_owner.clone(), accepted.accepted.acceptance_sha256)))
 }
 
+/// Exact original successful foreground acceptance, authenticated terminal event and completed retirement.
+pub(in crate::source) fn retired_foreground_reader_owner(s:&mut Selected<'_, '_>,query:&str,principal:&str,
+    tenant:&str,now:meta_protocol::command::InstantValue)
+    -> io::Result<Option<(published::DdlExecutionOwner,[u8;32],u64,u64)>> {
+    let max=meta_protocol::journal::provider::MAX_JOURNAL_EVENT_BYTES;
+    let Some((primary,record))=selected_record(s,query,max)? else{return Ok(None);};
+    let Some(accepted)=record.accepted() else{return Ok(None);};
+    let Some(end)=&accepted.terminal else{return Ok(None);};
+    if accepted.original_owner.execution_id!=query || accepted.subject.principal!=principal || accepted.subject.tenant!=tenant
+        || accepted.assignment_statement_sha256.is_some() || end.state!=meta_protocol::journal::acceptance::TerminalQueryState::Finished
+        || end.timestamp_ms==0 {return Ok(None);}
+    let index=QueryJournalIdempotency::for_record(&record,max).map_err(err)?;
+    if selected_index(s,&index.principal,index.idempotency_key_sha256)?!=Some((primary,index))
+        || selected_retirement(s,accepted,primary,now)?!=Some(true) {return Ok(None);}
+    let owner=&accepted.original_owner;
+    let Some((retired,anchor))=s.execution_anchor(query,|a|a.owner_id==owner.owner_id
+        && a.owner_incarnation==owner.owner_incarnation && a.fencing_token==owner.fence)? else{return Ok(None);};
+    if !anchor.retired || s.exhausted{return Ok(None);}
+    Ok(Some((owner.clone(),accepted.accepted.acceptance_sha256,retired,end.timestamp_ms)))
+}
+
 fn selected_record(
     selected: &mut Selected<'_, '_>,
     query: &str,

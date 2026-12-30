@@ -533,7 +533,8 @@ final class ProcessMetaAuthority implements AutoCloseable {
         return java.util.Optional.of(MetaExternalReadFixture.receive(replies, bytes));
     }
 
-    record OriginalLanceHead(java.util.UUID table, long version, long rows, long revision) {}
+    record OriginalLanceHead(java.util.UUID table, long version, long rows, long revision,
+            SourceCatalogDeployment deployment, String physical, String uri, String blobFingerprint, long authorizationRevision) {}
 
     synchronized OriginalLanceHead originalLanceHead(String coordinator, String catalog, String schema, String table)
             throws IOException {
@@ -546,8 +547,8 @@ final class ProcessMetaAuthority implements AutoCloseable {
         commands.writeUTF(table);
         commands.flush();
         response();
-        var head = new OriginalLanceHead(UUID.fromString(replies.readUTF()),
-                replies.readLong(), replies.readLong(), replies.readLong());
+        var head = new OriginalLanceHead(java.util.UUID.fromString(replies.readUTF()), replies.readLong(), replies.readLong(), replies.readLong(),
+                new SourceCatalogDeployment(catalog,replies.readUTF(),replies.readLong()),replies.readUTF(),replies.readUTF(),replies.readUTF(),replies.readLong());
         if (head.version() < 0 || head.rows() < 0 || head.revision() <= 0
                 || head.version() == 0 && head.rows() != 0) throw new IOException("Invalid original Lance head");
         return head;
@@ -750,6 +751,42 @@ final class ProcessMetaAuthority implements AutoCloseable {
                 request,retirement,observation);
     }
 
+    record BlobAuditedVersion(long version,long rows,long verifiedMedia) {}
+    record OriginalReleasedInput(long acquired,long retired,long terminalMillis) {}
+    record BlobVersionAudit(long head,long retainedMediaPins,List<BlobAuditedVersion> versions,java.util.Optional<OriginalReleasedInput> release) {}
+    synchronized BlobVersionAudit blobVersionAudit(String coordinator, String schema, String table, OriginalLanceHead source)
+            throws IOException {
+        return blobVersionAudit(coordinator,schema,table,source,0,"",0);
+    }
+    synchronized BlobVersionAudit blobVersionAudit(String coordinator, String schema, String table, OriginalLanceHead source,
+            long parent,String execution,long originalAclRevision) throws IOException {
+        if (source.version()<1 || source.version()>64 || !source.blobFingerprint().matches("[0-9a-f]{64}")) {
+            throw new IOException("Expected the original accepted native Blob head");
+        }
+        commands.write(78); commands.writeUTF(coordinator); commands.writeUTF(ProcessSecurityAuthority.USER);
+        commands.writeUTF(ProcessSecurityAuthority.TENANT); commands.writeUTF(source.deployment().catalog());
+        commands.writeUTF(schema); commands.writeUTF(table); commands.writeUTF(source.deployment().incarnation());
+        commands.writeLong(source.deployment().revision()); commands.writeUTF(source.table().toString()); commands.writeUTF(source.physical());
+        commands.writeUTF(source.uri()); commands.writeLong(source.version()); commands.writeUTF(source.blobFingerprint());
+        commands.writeBoolean(!execution.isEmpty());
+        if(!execution.isEmpty()){commands.writeLong(parent);commands.writeUTF(execution);commands.writeLong(originalAclRevision);}
+        commands.flush(); response();
+        long version=replies.readLong(), pins=replies.readLong(); int count=replies.readInt();
+        if (version!=source.version() || count!=version || pins<0) throw new IOException("Incomplete original Blob version audit");
+        var items=new java.util.ArrayList<BlobAuditedVersion>();
+        for(int i=0;i<count;i++){
+            var item=new BlobAuditedVersion(replies.readLong(),replies.readLong(),replies.readLong());
+            if(item.version()!=i+1L || item.rows()<0 || item.verifiedMedia()<0) throw new IOException("Invalid exact version counts");
+            items.add(item);
+        }
+        boolean hasRelease=replies.readBoolean();
+        if(hasRelease==execution.isEmpty()) throw new IOException("Original release selection changed");
+        var release=hasRelease?java.util.Optional.of(new OriginalReleasedInput(replies.readLong(),replies.readLong(),replies.readLong()))
+                :java.util.Optional.<OriginalReleasedInput>empty();
+        if(release.filter(r->r.acquired()<=0 || r.acquired()>=r.retired() || r.terminalMillis()<=0).isPresent())
+            throw new IOException("Invalid original retirement");
+        return new BlobVersionAudit(version,pins,List.copyOf(items),release);
+    }
 
     record BlobCustodyCounts(long declaredRevision, long allocated, long accepted) {}
 

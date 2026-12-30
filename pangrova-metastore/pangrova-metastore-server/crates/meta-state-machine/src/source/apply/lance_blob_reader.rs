@@ -374,7 +374,7 @@ pub(in crate::source) fn read(
         );
     }
     Ok(Some(lance::Observation {
-        custody_counts: None, protected_policy: None,
+        blob_audit:None, custody_counts: None, protected_policy: None,
         positive_blob: Some(origin),
         data: Vec::new(),
         head: held,

@@ -861,23 +861,39 @@ final class RustMetaServerWorkerRegistryWatchInteropTest {
                                 RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,
                                 identity.getCoordinatorId(), identity.getIncarnation(), null, coordScopes),
                                 "enroll-dedicated-host", deadline(10)));
-                if (participants instanceof LiveQueryHostScenario.Fleet<T> processes) {
+                if (participants instanceof LiveQueryHostScenario.Fleet<T> enrolledFleet) {
                     var config = catalogProvider.orElseThrow();
-                    processes.authority().serve((name, sequence, asWorker) -> {
+                    enrolledFleet.authority().lanceRules((name,original,mask,fields)->{
+                        if(!"lance_physical".equals(name.catalog()) || !"default".equals(name.schema()) || !"records".equals(name.table())
+                                || original.version()<=0 || (mask ? original.parent().isEmpty() : original.blobParent().isEmpty())) {
+                            throw new IllegalArgumentException("Not the original F27 managed source");
+                        }
+                        var src=new SourcePublicationIntentCodec.SourceIdentity(name.tenant(),name.catalog(),name.schema(),name.table(),original.physicalId(),
+                                original.uri(),name.catalogIncarnation(),original.generation(),name.catalogRevision(),original.storageScope());
+                        var policy=new LanceProtectedRead.Specification(org.pangrova.metastore.client.codec.MetaWireCodec.encodeRoute(sourceRoute),src,
+                                HexFormat.of().formatHex(original.schema().toByteArray()),Sha256Digests.sha256Hex(original.document().toByteArray()),
+                                HexFormat.of().formatHex(adminLeaf),HexFormat.of().formatHex(operatorPub),original.version(),original.blobParent().isPresent(),
+                                mask?original.parent().orElseThrow().fingerprint():original.blobParent().orElseThrow().fingerprint(),
+                                mask?original.parent().orElseThrow().manifest().sha256():original.blobParent().orElseThrow().manifest().sha256(),name.authorizationRevision(),adminRev,
+                                fields,new LanceProtectedRead.BigintOperand(fields.stream().filter(f->f.name().equals("id")).findFirst().orElseThrow().id(),"id",mask?44:101),mask?Optional.of(new LanceProtectedRead.BigintOperand(fields.stream().filter(f->f.name().equals("score")).findFirst().orElseThrow().id(),"score",0)):Optional.empty());
+                        var signed=new LanceProtectedRead.Signed(policy,ByteString.copyFrom(sign(operatorKeys.getPrivate(),policy.signingBody())));
+                        var until=deadline(10);return adminFinal.sourcePublicationAuthority(sourceRoute).lanceDeclarations().installProtected(signed,until,call(until));
+                    });
+                    enrolledFleet.authority().serve((name, sequence, asWorker) -> {
                         String suffix = "fleet-" + sequence;
                         var certificate = authority.issueForMappedEndpoint(suffix, "localhost", loopback);
                         var leaf = HexFormat.of().parseHex(leafSha256Hex(certificate.certificateChain()));
                         var clientConfig = new MetaClientConfig("localhost", userPort, "localhost", CLUSTER, GROUP,
                                 authority.root(), certificate.certificateChain(), certificate.privateKey(), userLeafHex);
                         if (asWorker) {
-                            processes.authority().worker(name, new LiveQueryHostScenario.WorkerDeployment(
+                            enrolledFleet.authority().worker(name, new LiveQueryHostScenario.WorkerDeployment(
                                     work, rootRoute, workerRoute, clientConfig, HexFormat.of().formatHex(leaf),
                                     ByteString.copyFrom(inventory), id -> enroll(enrolled, actor(leaf,
                                             RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_WORKER,
                                             name, id.getIncarnationId(), id.getAdmissionDomainId(),
                                             List.of(WORKER_SCOPE)), suffix, deadline(10))));
                         } else {
-                            processes.authority().coordinator(name, new LiveQueryHostScenario.Deployment(
+                            enrolledFleet.authority().coordinator(name, new LiveQueryHostScenario.Deployment(
                                     work, rootRoute, clientConfig, issuerId, journalId, Optional.of(config),
                                     Optional.empty(), Optional.empty(), id -> enroll(enrolled, actor(leaf,
                                             RootEnrollmentRole.ROOT_ENROLLMENT_ROLE_COORDINATOR,

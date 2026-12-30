@@ -467,6 +467,14 @@ fn archived_sql_receipt(
     }
     Ok(SqlReceiptLookup::Found(receipt))
 }
+/// A retained canonical acquisition receipt only. Missing/archived-without-proof cannot prove a release.
+pub(in crate::source) fn retained_lance_reader_receipt(selected:&mut Selected<'_, '_>,target:&MetaScopeRoute,operation:&[u8])
+    -> io::Result<Option<SourceAuthorityReceipt>> {
+    Ok(match original_sql_receipt(selected,target,operation,None)? {
+        SqlReceiptLookup::Found(r) if matches!(r.outcome,SourceOutcome::LanceBlobReader(_))=>Some(r),
+        _=>None,
+    })
+}
 fn original_sql_receipt(
     selected: &mut Selected<'_, '_>,
     target: &MetaScopeRoute,

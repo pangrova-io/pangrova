@@ -178,7 +178,7 @@ pub(in crate::source) fn exact(
                 return Ok(None);
             }
             return Ok(Some(Observation {
-                custody_counts: None, protected_policy: None,
+                blob_audit:None, custody_counts: None, protected_policy: None,
                 positive_blob: Some(owner),
                 data: Vec::new(),
                 valid_through: expires,

@@ -204,13 +204,30 @@ fn selection(
         Some(Box::new(Selection{execution:a.execution_id.clone(),acceptance:h(&a.original_acceptance_sha256)?,
             pin:h(&a.pin_sha256)?,version:a.retained_version,field:a.field_id,exact}))
     }else{None};
-    if request.original_blob_custody_counts && (schema_only || maintenance.is_some() || selection_id(request)? == [0;16]
+    let audit = request.original_blob_version_audit.as_ref().map(|q| {
+        let hash: [u8;32] = q.expected_head_fingerprint.as_slice().try_into()
+            .map_err(|_| invalid("invalid Lance audit fingerprint"))?;
+        if hash == [0;32] || !(1..=64).contains(&q.expected_head_version) || request.original_blob_custody_counts {
+            return Err(invalid("invalid exclusive Lance version audit"));
+        }
+        let release=q.released_input.as_ref().map(|r| {
+            if r.parent_version==0 || r.parent_version>=q.expected_head_version
+                || meta_protocol::state::execution_owner_scope(&r.original_child_execution).is_err()
+                || r.acquisition_acl_revision==0 || r.acquisition_acl_revision>request.authorization_revision {
+                return Err(invalid("expected the exact previously authorized input"));
+            }
+            Ok(meta_protocol::source::lance::ReleasedMediaInput{parent:r.parent_version,execution:r.original_child_execution.clone(),
+                acquisition_acl:r.acquisition_acl_revision})
+        }).transpose()?;
+        Ok(meta_protocol::source::lance::BlobAuditRequest{version:q.expected_head_version,fingerprint:hash,release})
+    }).transpose()?;
+    if (request.original_blob_custody_counts || audit.is_some()) && (schema_only || maintenance.is_some() || selection_id(request)? == [0;16]
         || reader.is_some() || append.is_some() || request.dataset_original.is_some() || request.protected_selection.is_some()
         || request.original_version!=0 || !request.original_fingerprint.is_empty()) {
         return Err(invalid("custody counts require an exclusive exact physical selection"));
     }
     let query = Query {
-        custody_counts:request.original_blob_custody_counts, reader,append,
+        blob_audit:audit, custody_counts:request.original_blob_custody_counts, reader,append,
         original: original_members(request)?,
         dataset: dataset_original(request)?,
         protected: request.protected_selection.as_ref().map(|v| {
@@ -259,7 +276,7 @@ pub(super) async fn namespace(
         4 => Purpose::CreateTable,
         _ => return Err(invalid("unknown Lance namespace purpose")),
     };
-    if original.protected_selection.is_some() { return Err(invalid("protected SQL is not a namespace authority")); }
+    if original.protected_selection.is_some() || original.original_blob_version_audit.is_some() { return Err(invalid("protected SQL is not a namespace authority")); }
     let (target, absolute, selected) = selection(original, None, change != Purpose::DropTable)?;
     if !selected.by_name() { return Err(invalid("expected a Lance name lookup")); }
     let result = async {
@@ -297,7 +314,7 @@ pub(super) async fn accepted(
     use meta_protocol::source::lance::{BlobOriginal, BlobQuery};
 
     let selected = request.selection.as_ref().ok_or_else(|| invalid("missing Lance selection"))?;
-    if selected.original_blob_custody_counts || selected.protected_selection.is_some() { return Err(invalid("Not a Blob acceptance authority")); }
+    if selected.original_blob_version_audit.is_some() || selected.original_blob_custody_counts || selected.protected_selection.is_some() { return Err(invalid("Not a Blob acceptance authority")); }
     let (target, absolute, query) = selection(selected, None, false)?;
     if query.append.is_some() || !query.by_name() || (request.version == 0) != matches!(request.original, Some(Original::AcceptedCurrent(true))) || request.version > i64::MAX as u64 {
         return Err(invalid("invalid Lance Blob acceptance selection"));
@@ -408,6 +425,24 @@ pub(super) async fn read(
             .root
             .read_lance_declaration(target, query, worker, certificate, d, service.clock.clone())
             .await?;
+        if request.original_blob_version_audit.is_some() {
+            use prost::Message;
+            use sha2::{Digest,Sha256};
+            let audit=v.value.blob_audit.ok_or(ReadFailure::Unavailable)?;
+            if v.value.custody_counts.is_some() {return Err(ReadFailure::Unavailable);}
+            let versions=audit.versions.into_iter().map(|(source_version,row_count,verified_media)|
+                wire::lance_blob_version_audit::Version{source_version,row_count,verified_media}).collect();
+            let observation=wire::LanceDeclarationObservation{applied:Some(wire_log(v.applied)),
+                observed_at:Some(wire_time(v.observed)),observation_expires_at:Some(wire_time(v.expires_at)),
+                original_blob_version_audit:Some(wire::LanceBlobVersionAudit{selected_head_version:audit.head,
+                    released_input:audit.release.map(|[acquired_revision,retired_anchor_revision,terminal_timestamp_ms]|
+                        wire::lance_blob_version_audit::ReleasedInput{acquired_revision,retired_anchor_revision,terminal_timestamp_ms}),
+                    retained_media_pins:audit.retained_pins,versions,request_sha256:Sha256::digest(request.encode_to_vec()).to_vec()}),
+                ..Default::default()};
+            v.publication.check(service.clock.as_ref())?;
+            return Ok(R::Observation(observation));
+        }
+        if v.value.blob_audit.is_some(){return Err(ReadFailure::Unavailable);}
         if request.original_blob_custody_counts {
             let [declared_revision,allocated,accepted]=v.value.custody_counts.ok_or(ReadFailure::Unavailable)?;
             let observation=wire::LanceDeclarationObservation{selection:Some(request),applied:Some(wire_log(v.applied)),
@@ -475,7 +510,7 @@ pub(super) async fn read(
                 sha256: file.content_sha256.to_vec(),
             }).collect(),
             original_extent_receipt_frame:frame,
-            blob_custody_counts:None, protected_policy:v.value.protected_policy,
+            original_blob_version_audit:None, blob_custody_counts:None, protected_policy:v.value.protected_policy,
             blob_head,
             manifest,
             commit_fingerprint,

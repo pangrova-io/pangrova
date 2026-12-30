@@ -73,11 +73,14 @@ impl OriginalStageMember {
         &self,
         a: &OriginalPublicationAllocation,
     ) -> Result<ImmutableObjectTarget, CodecError> {
+        self.target_for_source(&a.source)
+    }
+    fn target_for_source(&self, source:&source::SourceIdentity) -> Result<ImmutableObjectTarget, CodecError> {
         nonzero(&self.sha256)?;
         let object = ImmutableObjectTarget {
-            provider: a.source.provider(),
-            scope_sha256: a.source.exact_storage_scope_sha256,
-            object_key: a.source.source_object_key(&self.relative_path)?,
+            provider: source.provider(),
+            scope_sha256: source.exact_storage_scope_sha256,
+            object_key: source.source_object_key(&self.relative_path)?,
             size_bytes: i64::try_from(self.bytes).map_err(|_| CodecError::Bounds)?,
             content_sha256: self.sha256,
         };
@@ -407,6 +410,11 @@ pub fn verified_prefix_digest(
     initial: &VerifiedInitial,
     slots: &[OriginalStageSlot],
 ) -> Result<Hash, CodecError> {
+    verified_original_prefix(&a.source, a.fingerprint, initial, slots)
+}
+/// The accepted reservation retains exact source and original fingerprint even after allocation is consumed.
+pub fn verified_original_prefix(source:&source::SourceIdentity, fingerprint:Hash, initial:&VerifiedInitial,
+    slots:&[OriginalStageSlot]) -> Result<Hash,CodecError> {
     if slots.len() != usize::from(initial.count) || slots.len() < 3 {
         return Err(CodecError::Inconsistent);
     }
@@ -422,9 +430,9 @@ pub fn verified_prefix_digest(
     h.update(initial.original_response_sha256);
     h.update(u32_len(slots.len())?);
     for (ordinal, slot) in slots.iter().enumerate() {
-        if slot.fingerprint != a.fingerprint
+        if slot.fingerprint != fingerprint
             || slot.ordinal as usize != ordinal
-            || slot.target != slot.member.target(a)?
+            || slot.target != slot.member.target_for_source(source)?
         {
             return Err(CodecError::Inconsistent);
         }

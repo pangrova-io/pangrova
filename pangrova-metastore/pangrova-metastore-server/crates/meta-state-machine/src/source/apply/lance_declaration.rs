@@ -2,6 +2,8 @@
 //! A declared table, its physical root and its ordered name must be reserved
 //! together. The published head starts empty. No manifest is synthesized.
 mod dataset;
+mod physical_audit;
+mod released_input;
 pub(in crate::source) mod dataset_blob;
 pub(in crate::source) mod append;
 mod dataset_export;
@@ -345,7 +347,7 @@ pub fn read_lance_declaration(
     {
         return Ok(None);
     }
-    if q.custody_counts && (q.by_name() || q.table_uuid == [0;16] || q.reader.is_some()
+    if (q.custody_counts || q.blob_audit.is_some()) && (q.custody_counts && q.blob_audit.is_some() || q.by_name() || q.table_uuid == [0;16] || q.reader.is_some()
         || q.maintenance.is_some() || q.protected.is_some() || q.append.is_some() || q.original.is_some()
         || q.dataset.is_some()) { return Ok(None); }
     if let Some(who)=&q.reader{return super::lance_blob_reader::read(&mut selected,q,who,target,valid_through,now,provider,transport);}
@@ -376,7 +378,7 @@ pub fn read_lance_declaration(
             return Ok(None);
         };
         expires.min(valid_through)
-    } else if q.custody_counts {
+    } else if q.custody_counts || q.blob_audit.is_some() {
         if ["SELECT","ALTER"].iter().any(|p| acl.require_scope_privilege(&q.principal,&q.table.tenant,
             &q.table.catalog,Some(&q.table.schema),Some(&q.table.table),p).is_err()) { return Ok(None); }
         valid_through
@@ -439,7 +441,7 @@ pub fn read_lance_declaration(
     {
         return Ok(None);
     }
-    if q.custody_counts {
+    if q.custody_counts || q.blob_audit.is_some() {
         use lance::retention::Coverage;
         // The counter must have been created with this exact physical declaration. Absence is unknown.
         let Some((born, SourceCell::LanceDeclaration(row))) = selected.table_cell::<SourceCell>(
@@ -452,7 +454,13 @@ pub fn read_lance_declaration(
             || c.table!=id || c.declaration!=declaration.declaration_sha256 || c.declared_revision!=born
             || head.ordinary.is_some() || c.accepted!=head.version || c.allocated<c.accepted
             || head.version==0 && head!=declaration.initial() {return Ok(None);}
-        return Ok(Some(Observation{custody_counts:Some([born,c.allocated,c.accepted]),protected_policy:None,
+        if let Some(request)=&q.blob_audit {
+            if c.allocated!=c.accepted {return Ok(None);}
+            let Some(audit)=physical_audit::select(&mut selected,&head,&declaration,request,&q.principal,target,now)? else {return Ok(None);};
+            return Ok(Some(Observation{blob_audit:Some(audit),custody_counts:None,protected_policy:None,positive_blob:None,
+                data:Vec::new(),head,declaration,valid_through}));
+        }
+        return Ok(Some(Observation{blob_audit:None,custody_counts:Some([born,c.allocated,c.accepted]),protected_policy:None,
             positive_blob:None,data:Vec::new(),head,declaration,valid_through}));
     }
     let restricted=selected.acl(AclIdentity::LanceProtectedRead(q.table.clone(),q.catalog_incarnation.clone()))?;
@@ -498,7 +506,7 @@ pub fn read_lance_declaration(
         let sealed=policy.canonical().map_err(err)?;
         evidence.extend(u16::try_from(sealed.len()).map_err(err)?.to_be_bytes());evidence.extend(sealed);
         evidence.extend(fingerprint);evidence.extend(native_manifest);
-        return Ok(Some(Observation{custody_counts: None, protected_policy:Some(evidence),positive_blob:None,data:Vec::new(),head:selected_head,
+        return Ok(Some(Observation{blob_audit:None, custody_counts: None, protected_policy:Some(evidence),positive_blob:None,data:Vec::new(),head:selected_head,
             declaration,valid_through:valid_through.min(admitted.expires_at).min(lease.member_expires_at).min(lease.anchor.anchor.expires_at)}));
     }
     if q.protected.is_some() || restricted.is_some() {return Ok(None);}
@@ -585,7 +593,7 @@ pub fn read_lance_declaration(
         Vec::new()
     };
     Ok(Some(Observation {
-        custody_counts: None, protected_policy:None,
+        blob_audit:None, custody_counts: None, protected_policy:None,
         positive_blob,
         data,
         valid_through,

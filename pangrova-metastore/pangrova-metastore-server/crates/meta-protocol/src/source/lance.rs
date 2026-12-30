@@ -150,7 +150,14 @@ pub struct AppendOriginal {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AppendExact { Ancestor(Hash), Member {path:String,role:u8,version:u64,creator:Hash,proof:Vec<u8>} }
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlobAuditRequest {
+    pub version:u64, pub fingerprint:Hash, pub release:Option<ReleasedMediaInput>,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReleasedMediaInput { pub parent:u64, pub execution:String, pub acquisition_acl:u64 }
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Query {
+    pub blob_audit: Option<BlobAuditRequest>,
     pub custody_counts: bool,
     pub append:Option<Box<AppendOriginal>>,
     pub reader:Option<Box<reader::Selection>>,
@@ -183,7 +190,14 @@ pub struct PositiveBlobHead {
     pub execution:String,
     pub origin:retention::Origin,
 }
+pub struct BlobVersionAudit {
+    pub release: Option<[u64;3]>,
+    pub head: u64,
+    pub retained_pins: u64,
+    pub versions: Vec<(u64, u64, u64)>,
+}
 pub struct Observation {
+    pub blob_audit: Option<BlobVersionAudit>,
     pub custody_counts: Option<[u64;3]>,
     /// Only policy and schema are observable; the service withholds raw object receipts.
     pub protected_policy: Option<Vec<u8>>,

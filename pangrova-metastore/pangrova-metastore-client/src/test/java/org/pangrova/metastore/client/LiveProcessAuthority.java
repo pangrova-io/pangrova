@@ -1,5 +1,7 @@
 package org.pangrova.metastore.client;
 
+import org.pangrova.metastore.client.codec.MetaWireCodec;
+
 import org.pangrova.metastore.api.MetaRoute;
 import org.pangrova.metastore.client.LiveFileAuthority.Grant;
 import org.pangrova.metastore.client.SourceBootstrapCodec.Row;
@@ -194,7 +196,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                 case 68 -> history(false, true);
                 case 31 -> securityEvents();
                 case 32 -> shuffle();
-                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 71, 67, 74, 77 -> files(command);
+                case 20, 21, 22, 23, 24, 25, 26, 27, 62, 63, 71, 67, 74, 77, 78 -> files(command);
                 default -> throw new IOException("Unexpected process command");
             }
             replies.flush();
@@ -385,7 +387,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     replies.writeUTF(input.table().metadataLocation());
                     icebergObject(new TransferObject(input.metadata(), input.metadataSha256()));
                     replies.writeInt(input.members().size());
-                    for (var member : input.members()) icebergObject(member.object());
+                    for (var exactMember : input.members()) icebergObject(exactMember.object());
                     return;
                 }
                 if (command == 25) {
@@ -432,7 +434,7 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     replies.writeUTF(origin.indexSha256()); replies.writeLong(origin.indexBytes());
                     return;
                 }
-                if (command == 77) {
+                if (command == 77 || command == 78) {
                     var deployment = requests.readUTF();
                     long revision = requests.readLong();
                     var uuid = java.util.UUID.fromString(requests.readUTF());
@@ -440,6 +442,26 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     var uri = requests.readUTF();
                     if (!catalog.incarnation().equals(deployment) || catalog.revision()!=revision) {
                         throw new IOException("Original Blob deployment changed");
+                    }
+                    if (command == 78) {
+                        long headVersion=requests.readLong(); String fingerprint=requests.readUTF();
+                        var r=requests.readBoolean()?Optional.of(new LanceDeclarationClient.ReleaseQuery(
+                                requests.readLong(),requests.readUTF(),requests.readLong())):Optional.<LanceDeclarationClient.ReleaseQuery>empty();
+                        var audit = declarations.blobVersionAudit(actor,target,uuid,physical,uri,
+                                headVersion,fingerprint,r,end,workflow);
+                        current.requireLive(); workflow.requireLive();
+                        replies.writeLong(audit.headVersion()); replies.writeLong(audit.retainedMediaPins());
+                        replies.writeInt(audit.versions().size());
+                        for (var item : audit.versions()) {
+                            replies.writeLong(item.version()); replies.writeLong(item.rows()); replies.writeLong(item.verifiedMedia());
+                        }
+                        replies.writeBoolean(audit.release().isPresent());
+                        if (audit.release().isPresent()) {
+                            var released=audit.release().orElseThrow();
+                            replies.writeLong(released.acquiredRevision()); replies.writeLong(released.retiredAnchorRevision());
+                            replies.writeLong(released.terminalTimestampMillis());
+                        }
+                        return;
                     }
                     var counts = declarations.blobCustodyCounts(actor,target,uuid,physical,uri,end,workflow);
                     current.requireLive();
@@ -499,6 +521,10 @@ public final class LiveProcessAuthority implements LiveQueryHostScenario.Catalog
                     replies.writeLong(head.version());
                     replies.writeLong(head.rows());
                     replies.writeLong(head.revision());
+                    replies.writeUTF(catalog.incarnation()); replies.writeLong(catalog.revision());
+                    replies.writeUTF(head.physicalId()); replies.writeUTF(head.uri());
+                    replies.writeUTF(head.blobParent().map(LanceDeclarationClient.BlobParent::fingerprint).orElse(""));
+                    replies.writeLong(current.observation().authorizationRevision());
                     return;
                 }
                 var snapshot = command == 23 ? declarations.originalMembers(actor, target, head, end, workflow) : null;

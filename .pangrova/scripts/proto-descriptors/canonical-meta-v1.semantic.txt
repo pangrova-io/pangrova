@@ -5876,6 +5876,39 @@ file {
     field { name: "original_append" number: 20 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobAppendOriginal" json_name: "originalAppend" }
     field { name: "original_blob_reader" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobReaderSelection" json_name: "originalBlobReader" }
     field { name: "original_blob_custody_counts" number: 22 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "originalBlobCustodyCounts" }
+    field { name: "original_blob_version_audit" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobVersionAuditQuery" json_name: "originalBlobVersionAudit" }
+  }
+  message_type {
+    name: "LanceBlobVersionAuditQuery"
+    field { name: "expected_head_version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "expectedHeadVersion" }
+    field { name: "expected_head_fingerprint" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "expectedHeadFingerprint" }
+    field { name: "released_input" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobVersionAuditQuery.ReleasedInput" json_name: "releasedInput" }
+    nested_type {
+      name: "ReleasedInput"
+      field { name: "parent_version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "parentVersion" }
+      field { name: "original_child_execution" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "originalChildExecution" }
+      field { name: "acquisition_acl_revision" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "acquisitionAclRevision" }
+    }
+  }
+  message_type {
+    name: "LanceBlobVersionAudit"
+    field { name: "selected_head_version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "selectedHeadVersion" }
+    field { name: "retained_media_pins" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "retainedMediaPins" }
+    field { name: "versions" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobVersionAudit.Version" json_name: "versions" }
+    field { name: "request_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
+    field { name: "released_input" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobVersionAudit.ReleasedInput" json_name: "releasedInput" }
+    nested_type {
+      name: "ReleasedInput"
+      field { name: "acquired_revision" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "acquiredRevision" }
+      field { name: "retired_anchor_revision" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "retiredAnchorRevision" }
+      field { name: "terminal_timestamp_ms" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "terminalTimestampMs" }
+    }
+    nested_type {
+      name: "Version"
+      field { name: "source_version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sourceVersion" }
+      field { name: "row_count" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowCount" }
+      field { name: "verified_media" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "verifiedMedia" }
+    }
   }
   message_type {
     name: "LanceBlobReaderSelection"
@@ -5989,6 +6022,7 @@ file {
     field { name: "blob_head" number: 21 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobDeclarationHead" json_name: "blobHead" }
     field { name: "protected_policy" number: 22 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "protectedPolicy" proto3_optional: true }
     field { name: "original_extent_receipt_frame" number: 23 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.OriginalTaskFrameReference" json_name: "originalExtentReceiptFrame" }
+    field { name: "original_blob_version_audit" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobVersionAudit" json_name: "originalBlobVersionAudit" }
     field { name: "blob_custody_counts" number: 24 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.meta.v1.LanceBlobCustodyCounts" json_name: "blobCustodyCounts" }
     oneof_decl { name: "_protected_policy" }
   }

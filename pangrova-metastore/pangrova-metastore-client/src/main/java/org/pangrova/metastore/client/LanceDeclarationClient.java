@@ -162,7 +162,7 @@ public final class LanceDeclarationClient {
         workflow.limit(deadline);var response=MetaClient.unary(channel,method,original,MAX_FRAME,workflow);
         if(response.hasUnavailable())throw new IllegalStateException("Protected Lance selection refused "+SourceAuthorityChecks.requireReason(response.getUnavailable()));
         var row=response.getObservation();
-        if(!response.hasObservation() || !row.getSelection().equals(original) || !row.hasProtectedPolicy()
+        if(!response.hasObservation() || !row.getSelection().equals(original) || row.hasOriginalBlobVersionAudit() || !row.hasProtectedPolicy()
                 || row.getVersion()<=0 || version!=0 && row.getVersion()!=version || row.getHeadRevision()<=0 || row.getRowCount()!=0 || row.hasBlobHead() || !row.hasManifest()
                 || row.getDataFilesCount()!=0 || row.hasMaintenance() || !row.getCommitFingerprint().isEmpty() || !row.getHeadPayloadSha256().isEmpty()
                 || row.getTableUuid().size()!=16 || row.getDeclaration().isEmpty() || row.getDeclaration().size()>MAX_DOCUMENT)throw invalid(ERROR);
@@ -329,6 +329,68 @@ public final class LanceDeclarationClient {
         if (observed.version()!=version || b.field()!=i.field() || member.isPresent() &&
                 !digest(member.orElseThrow().getCreatedFingerprint()).equals(b.fingerprint())) throw invalid(ERROR);
         return member.isPresent()?withFrame(observed,response.getObservation()):new AppendRead(observed,Optional.empty());
+    }
+
+    public record AuditedVersion(long version, long rows, long verifiedMedia) {}
+    public record ReleaseQuery(long parentVersion,String childExecution,long acquisitionAclRevision) {}
+    public record ReleasedInput(long acquiredRevision,long retiredAnchorRevision,long terminalTimestampMillis) {}
+    public record BlobVersionAudit(long headVersion, long retainedMediaPins, java.util.List<AuditedVersion> versions,
+            java.util.Optional<ReleasedInput> release) {
+        public BlobVersionAudit { versions = java.util.List.copyOf(versions); }
+    }
+
+    /** A complete bounded census at one exact authorized Raft cut, never an object read or a pin grant. */
+    public BlobVersionAudit blobVersionAudit(SourceCoordinatorActor actor, Name name, UUID uuid, String physicalId,
+            String datasetUri, long version, String fingerprint, java.util.Optional<ReleaseQuery> released,
+            Instant deadline, MetaCallDeadline workflow) {
+        if (version < 1 || version > 64 || !fingerprint.matches("[0-9a-f]{64}")) throw invalid(ERROR);
+        var audit = org.pangrova.protocol.meta.v1.LanceBlobVersionAuditQuery.newBuilder()
+                .setExpectedHeadVersion(version).setExpectedHeadFingerprint(ByteString.copyFrom(HexFormat.of().parseHex(fingerprint)));
+        released.ifPresent(r -> {
+            if (r.parentVersion()<=0 || r.parentVersion()>=version || r.childExecution().isBlank()
+                    || r.acquisitionAclRevision()<=0 || r.acquisitionAclRevision()>name.authorizationRevision()) throw invalid(ERROR);
+            audit.setReleasedInput(org.pangrova.protocol.meta.v1.LanceBlobVersionAuditQuery.ReleasedInput.newBuilder()
+                    .setParentVersion(r.parentVersion()).setOriginalChildExecution(r.childExecution())
+                    .setAcquisitionAclRevision(r.acquisitionAclRevision()));
+        });
+        var request = request(actor,name,deadline).setTableUuid(id(uuid)).setPhysicalId(physicalId).setDatasetUri(datasetUri)
+                .setOriginalBlobVersionAudit(audit).build();
+        var method = MetaWireCodec.boundedResponse(SourceAuthorityServiceGrpc.getReadLanceDeclarationMethod(),
+                ReadLanceDeclarationResponse.parser(),MAX_FRAME);
+        workflow.limit(deadline);
+        var result = MetaClient.unary(channel,method,request,MAX_FRAME,workflow);
+        if (result.hasUnavailable()) throw new IllegalStateException("Original Blob version audit unavailable: "
+                + SourceAuthorityChecks.requireReason(result.getUnavailable()));
+        var row = result.getObservation();
+        if (!result.hasObservation() || !row.hasOriginalBlobVersionAudit()
+                || !row.toBuilder().clearApplied().clearObservedAt().clearObservationExpiresAt().clearOriginalBlobVersionAudit()
+                    .build().equals(LanceDeclarationObservation.getDefaultInstance())) throw invalid(ERROR);
+        var cut=ReadObservationChecks.requireObservation(route,row.getApplied(),row.getObservedAt(),deadline);
+        workflow.limit(ReadObservationChecks.requireExpiry(cut,row.getObservationExpiresAt(),deadline,ERROR));
+        var counts = row.getOriginalBlobVersionAudit();
+        if (!counts.getUnknownFields().asMap().isEmpty() || counts.getSelectedHeadVersion()!=version
+                || counts.getVersionsCount()!=version || counts.getRetainedMediaPins()<0
+                || counts.getRetainedMediaPins()>row.getApplied().getIndex()
+                || !counts.getRequestSha256().equals(ByteString.copyFrom(Sha256Digests.sha256().digest(request.toByteArray())))) {
+            throw invalid(ERROR);
+        }
+        var versions = new java.util.ArrayList<AuditedVersion>();
+        for (var original : counts.getVersionsList()) {
+            if (!original.getUnknownFields().asMap().isEmpty() || original.getSourceVersion()!=versions.size()+1L
+                    || original.getRowCount()<0 || original.getVerifiedMedia()<0 || original.getVerifiedMedia()>258) throw invalid(ERROR);
+            versions.add(new AuditedVersion(original.getSourceVersion(), original.getRowCount(), original.getVerifiedMedia()));
+        }
+        if (counts.hasReleasedInput()!=released.isPresent()) throw invalid(ERROR);
+        java.util.Optional<ReleasedInput> receipt=java.util.Optional.empty();
+        if (counts.hasReleasedInput()) {
+            var r=counts.getReleasedInput();
+            if (!r.getUnknownFields().asMap().isEmpty() || r.getAcquiredRevision()<=0
+                    || r.getAcquiredRevision()>=r.getRetiredAnchorRevision()
+                    || r.getRetiredAnchorRevision()>row.getApplied().getIndex()
+                    || r.getTerminalTimestampMs()<=0 || r.getTerminalTimestampMs()>cut.toEpochMilli()) throw invalid(ERROR);
+            receipt=java.util.Optional.of(new ReleasedInput(r.getAcquiredRevision(),r.getRetiredAnchorRevision(),r.getTerminalTimestampMs()));
+        }
+        return new BlobVersionAudit(version,counts.getRetainedMediaPins(),versions,receipt);
     }
 
     public record BlobCustodyCounts(long declaredRevision, long allocated, long accepted) {}
@@ -729,7 +791,7 @@ public final class LanceDeclarationClient {
                     + SourceAuthorityChecks.requireReason(response.getUnavailable()));
         }
         var row = response.getObservation();
-        if (!response.hasObservation() || !row.getSelection().equals(request) || row.hasBlobCustodyCounts() || row.hasProtectedPolicy()
+        if (!response.hasObservation() || !row.getSelection().equals(request) || row.hasBlobCustodyCounts() || row.hasOriginalBlobVersionAudit() || row.hasProtectedPolicy()
                 || row.hasOriginalExtentReceiptFrame() != (request.hasOriginalAppend() && request.getOriginalAppend().hasMember() || request.hasOriginalBlobReader() && request.getOriginalBlobReader().hasMember()
                     || request.hasDatasetOriginal() && request.getDatasetOriginal().hasOriginalBlobRead() && request.getDatasetOriginal().getOriginalBlobRead().hasMember())
                 || row.getDeclaration().isEmpty() || row.getDeclaration().size() > MAX_DOCUMENT

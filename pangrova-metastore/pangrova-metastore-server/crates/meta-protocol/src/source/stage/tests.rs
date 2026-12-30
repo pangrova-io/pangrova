@@ -282,6 +282,14 @@ fn run_stage(genesis: bool) {
     let mut verified = slots.iter().map(verify).collect::<Vec<_>>();
     assert!(verified_prefix_digest(&a, &header, &verified[..2]).is_err());
     let prefix = verified_prefix_digest(&a, &header, &verified).unwrap();
+    assert_eq!(verified_original_prefix(&a.source,a.fingerprint,&header,&verified).unwrap(),prefix);
+    assert!(verified_original_prefix(&a.source,[0;32],&header,&verified).is_err());
+    let mut foreign_source=a.source.clone();
+    foreign_source.exact_storage_scope_sha256=[101;32];
+    assert!(verified_original_prefix(&foreign_source,a.fingerprint,&header,&verified).is_err());
+    let mut swapped=verified.clone();swapped.swap(0,1);
+    assert!(verified_original_prefix(&a.source,a.fingerprint,&header,&swapped).is_err());
+
     let pack_sha = [27; 32];
     let pack = OriginalStageMember {
         role: MemberRole::ExtentPack,
