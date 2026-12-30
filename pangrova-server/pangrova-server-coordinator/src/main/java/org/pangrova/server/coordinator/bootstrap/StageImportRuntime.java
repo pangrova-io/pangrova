@@ -57,7 +57,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
-import static org.pangrova.persistence.file.api.importing.StageImportPublication.exactOwner;
+import static org.pangrova.persistence.file.api.importing.StageFrozenNativeOutputs.nativeOutputs;
 import static org.pangrova.persistence.file.api.importing.StageFrozenNativeInputs.nativeInputs;
 import static org.pangrova.persistence.file.api.importing.ExactStagePreparation.preparationOwner;
 
@@ -500,20 +500,20 @@ final class StageImportRuntime implements AutoCloseable {
             var claim = nativeInputs(imports).claimFrozenNativeWrite(manifest.importId(), manifest.sha256(),
                     qualified.claim(),
                     actor, anchor);
-            return writer.startFrozen(exactOwner(imports), manifest, qualified.input(), claim, actor,
+            return writer.startFrozen(nativeInputs(imports), manifest, qualified.input(), claim, actor,
                     qualified.permit(), true);
         }
-        if (exactOwner(imports).observeCommittedFrozenWrite(manifest.importId(), manifest.sha256(), actor,
+        if (nativeOutputs(imports).observeCommittedFrozenWrite(manifest.importId(), manifest.sha256(), actor,
                 anchor).isPresent()) {
             return StageImportChildObservation.ACCEPTED;
         }
-        var prepared = FrozenStageNativeInput.requireStarted(exactOwner(imports), manifest, actor, anchor, exactKeys);
+        var prepared = FrozenStageNativeInput.requireStarted(nativeInputs(imports), manifest, actor, anchor, exactKeys);
         var restored = qualifyNativeWriter(frozenNativeChild.orElseThrow(), prepared);
         var claim = existing.orElseThrow();
         if (!claim.equals(restored)) throw new IllegalStateException("Original frozen FILE Native writer changed");
         // After a crash between claim and submission, only the same query ID, SQL and durable
         // idempotency key may be submitted. Original journal or live evidence still prevents a second start.
-        return writer.startFrozen(exactOwner(imports), manifest, prepared, claim, actor,
+        return writer.startFrozen(nativeInputs(imports), manifest, prepared, claim, actor,
                 prepared.nativePermit(claim), true);
     }
 
@@ -522,22 +522,22 @@ final class StageImportRuntime implements AutoCloseable {
             ExecutionAnchor parent, boolean cancel) {
         var id = manifest.importId();
         var sha = manifest.sha256();
-        var accepted = exactOwner(imports).observeCommittedFrozenWrite(id, sha, actor, parent);
+        var accepted = nativeOutputs(imports).observeCommittedFrozenWrite(id, sha, actor, parent);
         if (accepted.isPresent()) {
             var publication = accepted.orElseThrow();
-            if (exactOwner(imports).publishFrozenWrite(id, sha, publication, actor, parent).published()
+            if (nativeOutputs(imports).publishFrozenWrite(id, sha, publication, actor, parent).published()
                     .filter(publication::equals).isEmpty()) {
                 throw new IllegalStateException("Original frozen Stage publication was not adopted");
             }
             return Optional.of(StageImportTerminal.PUBLISHED);
         }
         var claim = nativeInputs(imports).observeFrozenNativeClaim(id, sha, actor, parent);
-        if (claim.isEmpty() && (!cancel || !exactOwner(imports).frozenReadMayRelease(id, sha, actor, parent))) {
+        if (claim.isEmpty() && (!cancel || !nativeInputs(imports).frozenReadMayRelease(id, sha, actor, parent))) {
             // A cancelled parent without a writer is still waiting for the original FILE reader.
             // Reconcile its exit as pending; abort independently rechecks the durable evidence.
             return Optional.empty();
         }
-        var binding = exactOwner(imports).requireFrozenExactIntent(id, sha, actor, parent).write();
+        var binding = nativeInputs(imports).requireFrozenExactIntent(id, sha, actor, parent).write();
         var writer = requireFrozenWriter();
         if (claim.isEmpty() || writer.terminalFailure(manifest, binding)) {
             // The Stage store, not the in-memory observation, proves all receipts and retirement.

@@ -5,6 +5,7 @@ import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.FrozenStagePreparation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
@@ -16,6 +17,7 @@ import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.WritePreparationOutcome;
 
 import java.net.URI;
+import java.util.Optional;
 import java.util.UUID;
 
 /** One original elected Worker prepares the transaction and manifest. Its HTTP marker grants no publish rights. */
@@ -33,9 +35,23 @@ public final class OrdinaryPublicationDispatch {
     /** Bind the managed INSERT to its elected task, retained intent and original execution fence. */
     public static OrdinaryPublicationDispatch elected(WorkerInfo worker, SecurityContext security, WriteCommitEntry intent,
             ExecutionAnchor owner, long deadline, long controlEpoch, SourcePublicationReservation reservation) {
-        var request = target(WorkerNativeDatasetControl.prepareRequest(security, intent, owner, deadline,
-                controlEpoch, reservation), worker).setInvocationId(UUID.randomUUID().toString().replace("-", ""))
-                .build();
+        return elected(worker, security, intent, owner, deadline, controlEpoch, reservation, Optional.empty());
+    }
+
+    /** The typed Stage projection is part of the original Native request digest, before any network dispatch. */
+    public static OrdinaryPublicationDispatch elected(WorkerInfo worker, SecurityContext security, WriteCommitEntry intent,
+            ExecutionAnchor owner, long deadline, long controlEpoch, SourcePublicationReservation reservation,
+            Optional<FrozenStagePreparation> frozenStage) {
+        var draft = target(WorkerNativeDatasetControl.prepareRequest(security, intent, owner, deadline,
+                controlEpoch, reservation), worker).setInvocationId(UUID.randomUUID().toString().replace("-", ""));
+        frozenStage.ifPresent(stage -> {
+            if (!stage.workerId().equals(worker.workerId()) || !stage.worker().equals(worker.workerExecutionIdentity())
+                    || !stage.matchesInventory(worker.capabilityInventory()) || reservation.base().version() == 0) {
+                throw new SecurityException("Stage projection must target its original qualified append Worker");
+            }
+            draft.setFrozenStageProjection(stage.projection());
+        });
+        var request = draft.build();
         var binding = request.getOutputBinding().getLance();
         boolean creation = reservation.base().version() == 0;
         boolean operation = switch (binding.getOperation()) {
@@ -50,6 +66,7 @@ public final class OrdinaryPublicationDispatch {
             throw new SecurityException("Missing original Lance preparation winner");
         }
         var original = LanceOrdinaryPreparationRequest.from(request);
+        original.requireFrozenStage(frozenStage);
         original.requireOriginal(reservation, new LanceOrdinaryPreparationRequest.Intent(intent.queryId(),
                 intent.commitFingerprint(), intent.tenantId(), intent.principal(), intent.writeOutputBinding(),
                 intent.state() == WriteCommitState.PENDING && intent.publication() == null, intent.ownerId(),

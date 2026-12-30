@@ -26,7 +26,7 @@ import java.util.function.Function;
 import java.util.stream.Stream;
 import java.util.stream.Collectors;
 
-import static org.pangrova.persistence.file.api.importing.StageImportPublication.exactOwner;
+import static org.pangrova.persistence.file.api.importing.StageFrozenNativeInputs.nativeInputs;
 
 /** Re-derives the exact admitted kernel SQL and FILE rows from the sealed manifest and original parent authority. */
 public final class StageImportWriteAdmission {
@@ -106,10 +106,10 @@ public final class StageImportWriteAdmission {
                 || session.internalMaterializationExecution()) throw denied();
         if (submission.publicationMode() == StagePublicationMode.EXACT_VERSIONED) {
             var installed = frozen.orElseThrow(StageImportWriteAdmission::denied);
-            var prepared = FrozenStageNativeInput.requireStarted(exactOwner(imports), manifest, actor,
+            var prepared = FrozenStageNativeInput.requireStarted(nativeInputs(imports), manifest, actor,
                     permit.parentAnchor(),
                     installed.keys());
-            var claim = exactOwner(imports).observeFrozenNativeClaim(manifest.importId(), manifest.sha256(), actor,
+            var claim = nativeInputs(imports).observeFrozenNativeClaim(manifest.importId(), manifest.sha256(), actor,
                     permit.parentAnchor()).orElseThrow(StageImportWriteAdmission::denied);
             if (!claim.equals(installed.writer().apply(prepared))) throw denied();
             return requirePlan(manifest, permit, prepared.nativePermit(claim), prepared.binding(),

@@ -39,6 +39,31 @@ pub(super) fn child(
         {
             return Err(err("foreign ordinary Stage child"));
         }
+        if o.exact {
+            let claim = job
+                .progress
+                .native
+                .as_ref()
+                .ok_or_else(|| err("missing original exact Stage writer"))?;
+            claim.require_original(job).map_err(err)?;
+            let (expected, observed) = row
+                .original
+                .stage_projection
+                .ok_or_else(|| err("missing original exact Stage projection"))?;
+            let peer = claim.identity();
+            if claim.projection != expected
+                || row.original.worker != peer.worker_id
+                || row.original.domain != peer.admission_domain_id
+                || row.original.incarnation != peer.incarnation_id
+                || (row.published && observed != expected)
+            {
+                return Err(err(
+                    "Stage ordinary publication differs from its original native claim",
+                ));
+            }
+        } else if row.original.stage_projection.is_some() {
+            return Err(err("unexpected frozen FILE result"));
+        }
         let child = if row.published {
             // Recovery selects the original query proof, not the latest table
             // pointer. Publication and journal commit advance in one batch.
@@ -96,6 +121,11 @@ pub(super) fn child(
         return Err(err("unexpected Stage journal"));
     };
     let o = &job.original;
+    if o.exact && j.state != published::WriteState::Aborted {
+        return Err(err(
+            "non-ordinary evidence cannot publish exact FILE output",
+        ));
+    }
     if !life.started
         || j.execution_id != binding.child
         || j.principal != o.principal
@@ -276,6 +306,37 @@ pub(in crate::source::apply) fn require_parent(
     principal: &str,
     base: u64,
 ) -> Result<(), PlanError> {
+    require_parent_for(
+        selected, target, now, execution, source, principal, base, false, None,
+    )
+}
+
+pub(in crate::source::apply) fn require_ordinary_parent(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    now: InstantValue,
+    execution: &str,
+    source: &published::SourceIdentity,
+    principal: &str,
+    base: u64,
+    worker: Option<(&str, &str)>,
+) -> Result<(), PlanError> {
+    require_parent_for(
+        selected, target, now, execution, source, principal, base, true, worker,
+    )
+}
+
+fn require_parent_for(
+    selected: &mut Selected<'_, '_>,
+    target: &MetaScopeRoute,
+    now: InstantValue,
+    execution: &str,
+    source: &published::SourceIdentity,
+    principal: &str,
+    base: u64,
+    ordinary: bool,
+    worker: Option<(&str, &str)>,
+) -> Result<(), PlanError> {
     let Some(key) = import::possible_child(selected.generation, execution).map_err(err)? else {
         return Ok(());
     };
@@ -294,6 +355,20 @@ pub(in crate::source::apply) fn require_parent(
         .admission(execution.as_bytes())?
         .ok_or(PlanError::Denied)?;
     let o = &job.original;
+    if o.exact {
+        let claim = job.progress.native.as_ref().ok_or(PlanError::Denied)?;
+        claim
+            .require_original(&job)
+            .map_err(|_| PlanError::Denied)?;
+        let peer = claim.identity();
+        if !ordinary
+            || worker
+                .is_some_and(|(d, i)| d != peer.admission_domain_id || i != peer.incarnation_id)
+            || !super::native_worker(selected, claim, target, now)?
+        {
+            return Err(PlanError::Denied);
+        }
+    }
     if edge.child != execution
         || job.cancelled
         || job.progress.lifecycle.terminal()

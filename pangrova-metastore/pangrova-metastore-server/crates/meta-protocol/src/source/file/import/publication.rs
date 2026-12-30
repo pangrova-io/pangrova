@@ -120,7 +120,9 @@ impl Lifecycle {
         cancelled: bool,
     ) -> Result<(), CodecError> {
         if self == &Self::default()
-            || o.exact && (self.started || self.upload.is_some() || self.published.is_some())
+            || o.exact
+                && (self.upload.is_some()
+                    || (self.started || self.published.is_some()) && job.native.is_none())
             || job.sealed.is_none()
             || self.terminal() && (job.open.is_some() || self.pending().is_some())
             || self
@@ -216,10 +218,20 @@ impl ChildOwner {
         let b = life.binding.as_ref().ok_or(CodecError::Inconsistent)?;
         let sealed = job.progress.sealed.ok_or(CodecError::Inconsistent)?;
         let import_id = job.original.import_id;
-        if job.original.exact || !life.started || parent.execution_id != execution(&import_id) {
+        if !life.started || parent.execution_id != execution(&import_id) {
             return Err(CodecError::Inconsistent);
         }
-        let (manifest, _) = preparation::manifest(job, sealed, "GOVERNED_CONTENT", 0)?;
+        let mode = if job.original.exact {
+            job.progress
+                .native
+                .as_ref()
+                .ok_or(CodecError::Inconsistent)?
+                .require_original(job)?;
+            "EXACT_VERSIONED"
+        } else {
+            "GOVERNED_CONTENT"
+        };
+        let (manifest, _) = preparation::manifest(job, sealed, mode, 0)?;
         let original = format!(
             "stage-import-child-v1:{manifest}:{}:{}",
             encode_lower(&b.sql),

@@ -6,7 +6,7 @@ mod directory;
 mod exact;
 mod intake;
 mod publication;
-pub(super) use publication::require_parent;
+pub(super) use publication::{require_ordinary_parent, require_parent};
 pub mod work;
 use meta_protocol::{
     command::InstantValue,
@@ -105,7 +105,7 @@ fn writer_deadline(
     {
         return Ok(None);
     }
-    match require_parent(
+    match require_ordinary_parent(
         selected,
         route,
         now,
@@ -113,6 +113,7 @@ fn writer_deadline(
         &head.source,
         &scope.principal,
         head.version,
+        None,
     ) {
         Ok(()) if !selected.exhausted => Ok(Some(
             child
@@ -482,24 +483,7 @@ impl Transition<'_> {
                     changes.push(exact::freeze(selected, &after.1, f, applied_revision)?)
                 }
                 import::Action::Start => {
-                    let edge =
-                        import::ChildOwner::selected(&after.1, i.owner().ok_or(PlanError::Denied)?)
-                            .map_err(err)?;
-                    let key = edge.key(selected.generation).map_err(err)?;
-                    if selected.source(key.clone())?.is_some()
-                        || selected.admission(edge.child.as_bytes())?.is_some()
-                    {
-                        return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
-                    }
-                    if selected.exhausted {
-                        return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
-                    }
-                    changes.push(Change::Put(
-                        key,
-                        SourceCell::StageChild(Box::new(edge))
-                            .encode(applied_revision)
-                            .map_err(err)?,
-                    ));
+                    changes.push(child_edge(selected, &after.1, i, applied_revision)?);
                 }
                 import::Action::NativeClaim(claim) => {
                     if after
@@ -509,13 +493,17 @@ impl Transition<'_> {
                         .binding
                         .as_ref()
                         .is_none_or(|b| b.base != version)
-                        || publication::child(selected, &after.1, cmd.observed_at)?
-                            != Some(import::Child::Missing)
+                        || publication::child(
+                            selected,
+                            &before.as_ref().ok_or(PlanError::Denied)?.1,
+                            cmd.observed_at,
+                        )? != Some(import::Child::Missing)
                         || !native_worker(selected, claim, &cmd.route, cmd.observed_at)?
                         || exact::native_projection(selected, &after.1)? != claim.projection
                     {
                         return Err(PlanError::Denied);
                     }
+                    changes.push(child_edge(selected, &after.1, i, applied_revision)?);
                 }
                 import::Action::FrozenRead(_) => {
                     let read = after
@@ -679,6 +667,30 @@ fn copy_page(
     }
 }
 
+fn child_edge(
+    selected: &mut Selected<'_, '_>,
+    job: &Job,
+    i: &Intent,
+    applied_revision: u64,
+) -> Result<Change, PlanError> {
+    let edge =
+        import::ChildOwner::selected(job, i.owner().ok_or(PlanError::Denied)?).map_err(err)?;
+    let key = edge.key(selected.generation).map_err(err)?;
+    if selected.source(key.clone())?.is_some()
+        || selected.admission(edge.child.as_bytes())?.is_some()
+    {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
+    }
+    if selected.exhausted {
+        return Err(PlanError::Rejected(SourceAuthorityRejection::Capacity));
+    }
+    Ok(Change::Put(
+        key,
+        SourceCell::StageChild(Box::new(edge))
+            .encode(applied_revision)
+            .map_err(err)?,
+    ))
+}
 fn native_worker(
     s: &mut Selected<'_, '_>,
     claim: &import::NativeClaim,

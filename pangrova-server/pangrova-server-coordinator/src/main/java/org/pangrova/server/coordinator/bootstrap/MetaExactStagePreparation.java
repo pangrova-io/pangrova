@@ -15,7 +15,8 @@ import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.metastore.client.StageImportAuthorityClient.Phase;
 import org.pangrova.persistence.file.api.importing.StageImportStore.DisplacedVersion;
-import org.pangrova.persistence.file.api.importing.StageFrozenNativeInputs;
+import org.pangrova.persistence.file.api.importing.StageFrozenNativeOutputs;
+import org.pangrova.persistence.file.api.importing.StageImportStore.SnapshotPublication;
 import org.pangrova.persistence.file.api.importing.StageImportStore.FrozenNativeClaim;
 import org.pangrova.file.api.importing.StageImportAccess.FrozenReadIssue;
 import org.pangrova.persistence.file.api.importing.StageImportStore.FrozenReadObservation;
@@ -23,7 +24,6 @@ import org.pangrova.persistence.file.api.importing.StageImportJobStore.Job;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.SourcePage;
 import org.pangrova.persistence.file.api.importing.StageImportStore.FrozenExactIntent;
 import org.pangrova.persistence.file.api.importing.StageImportStore.PendingMultipart;
-import org.pangrova.persistence.file.api.importing.StageImportStore.SnapshotPublication;
 import org.pangrova.persistence.file.api.importing.StageImportStore.StageWriteIntent;
 import org.pangrova.persistence.file.api.importing.StageImportStore.State;
 import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
@@ -47,7 +47,7 @@ import static org.pangrova.server.coordinator.bootstrap.MetaStageReservation.cha
 
 /** Owns the private preparation release. A verified freeze grants neither a read issuance nor a child write. */
 record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation location,
-        ManagedFileCapabilityKeyring keys) implements MetaStageImportJobs.Delivery, StageFrozenNativeInputs {
+        ManagedFileCapabilityKeyring keys) implements MetaStageImportJobs.Delivery, StageFrozenNativeOutputs {
     private MetaStageImportIntents.Request owned(UUID id, String hash, UserIdentity actor, ExecutionAnchor anchor) {
         var row = requests.owned(id, anchor);
         var manifest = row.job().manifest().orElseThrow(MetaStageReservation::changed);
@@ -395,16 +395,47 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
     public FrozenNativeClaim claimFrozenNativeWrite(UUID id, String hash, FrozenNativeClaim claim,
             UserIdentity actor, ExecutionAnchor owner) {
         var row = owned(id, hash, actor, owner);
-        var intent = nativeInput(row, owner, false);
+        var previous = MetaStageNativePlacement.selected(row.stored().publication().child());
+        var alreadyStarted = row.job().childSubmissionStarted();
+        var intent = nativeInput(row, owner, alreadyStarted);
         var read = new MetaStageFrozenReadJournal(requests, row, owner).observation();
         if (!(read instanceof FrozenReadObservation.Joined joined) || !joined.issued().equals(claim.readIssuanceId())
                 || !joined.rowManifestSha256().equals(claim.rowManifestSha256())
                 || !intent.write().childExecutionId().equals(claim.childExecutionId())) throw changed();
-        var original = MetaStageNativePlacement.selected(row.stored().publication().child());
-        if (original.isPresent()) return original.filter(claim::equals).orElseThrow(MetaStageReservation::changed);
+        if (previous.isPresent() && !previous.orElseThrow().equals(claim)) throw changed();
+        if (alreadyStarted) return previous.orElseThrow(MetaStageReservation::changed);
         requests.publication(row, owner, Phase.NATIVE_CLAIM, MetaStageNativePlacement.encode(claim));
         return observeFrozenNativeClaim(id, hash, actor, owner).filter(claim::equals)
                 .orElseThrow(MetaStageReservation::changed);
+    }
+
+    @Override
+    public Optional<SnapshotPublication> observeCommittedFrozenWrite(UUID id, String hash, UserIdentity actor,
+            ExecutionAnchor owner) {
+        var row = owned(id, hash, actor, owner);
+        var child = row.stored().publication().child();
+        if (child == null) return Optional.empty();
+        if (!child.hasWriteState()) throw changed();
+        // Missing, pending and aborted are observed states; an unavailable Meta read has already thrown.
+        var receipt = MetaStageChildCommits.receipt(row);
+        if (receipt.isPresent() && (!child.getStarted() || MetaStageNativePlacement.selected(child).isEmpty())) {
+            throw changed();
+        }
+        return receipt;
+    }
+
+    @Override
+    public State publishFrozenWrite(UUID id, String hash, SnapshotPublication publication, UserIdentity actor,
+            ExecutionAnchor owner) {
+        var row = owned(id, hash, actor, owner);
+        var child = row.stored().publication().child();
+        if (child == null || !child.getStarted() || MetaStageNativePlacement.selected(child).isEmpty()
+                || MetaStageChildCommits.receipt(row).filter(publication::equals).isEmpty()) throw changed();
+        if (!child.getPublished()) requests.publication(row, owner, Phase.PUBLISH,
+                child.getCommitFingerprint().concat(child.getSnapshotManifestSha256()));
+        var result = read(id, hash, actor, owner);
+        if (result.published().filter(publication::equals).isEmpty()) throw changed();
+        return result;
     }
 
     @Override
@@ -421,7 +452,7 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
     @Override
     public State read(UUID id, String hash, UserIdentity actor, ExecutionAnchor anchor) {
         var row = owned(id, hash, actor, anchor);
-        if (row.stored().publication().child() != null) throw changed();
+        var child = row.stored().publication().child();
         var manifest = row.job().manifest().orElseThrow();
         var copies = new ArrayList<StageImportManifest.CopyReceipt>();
         for (int ordinal = 0; ordinal < manifest.sources().size(); ordinal++) {
@@ -430,7 +461,9 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
                     .ifPresent(slot -> copies.add(slot.original().content()));
         }
         return MetaStageResults.confirmed(new State(manifest, copies, List.of(), Set.of(),
-                Optional.empty(), Optional.empty(), row.stored().publication().stopped()), row.stored());
+                MetaStageChildCommits.binding(row), child != null && child.getPublished()
+                        ? Optional.of(MetaStageChildCommits.receipt(row).orElseThrow(MetaStageReservation::changed))
+                        : Optional.empty(), row.stored().publication().stopped()), row.stored());
     }
 
     @Override
@@ -459,7 +492,7 @@ record MetaExactStagePreparation(MetaStageImportIntents requests, ObjectLocation
     @Override
     public Job finish(Job sealed, StageImportTerminal terminal, ExecutionAnchor anchor) {
         var current = requests.owned(sealed.submission().importId(), anchor).job();
-        if (terminal != StageImportTerminal.ABORTED || current.terminal().orElseThrow() != terminal) throw changed();
+        if (current.terminal().orElseThrow() != terminal) throw changed();
         return current;
     }
 

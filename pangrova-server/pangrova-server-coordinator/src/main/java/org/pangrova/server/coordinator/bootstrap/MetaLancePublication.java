@@ -30,6 +30,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.Objects;
+import java.util.Optional;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.FrozenStagePreparation;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicReference;
@@ -67,18 +69,16 @@ final class MetaLancePublication implements OrdinaryFileCustodyExchange.Publicat
             MetaWriteJournal.Selected selected) {
         if (!selected.permit().equals(permit)) throw new SecurityException("Changed Lance write authorization");
         selected.requireCommit(intent.commitContext());
-        if (approval instanceof StageApproval stage && stage.permit().frozenNativeWriter().isPresent()) {
-            throw new SecurityException("Frozen Stage requires its original physical projection");
-        }
+        var frozen = frozenStage(approval, intent);
         var owner = permit.original().owner().anchor();
         var limit = MetaCallDeadline.absoluteAfter(BUDGET);
         var deadline = owner.expiresAt().isBefore(limit) ? owner.expiresAt() : limit;
         var workflow = MetaCallDeadline.start(deadline, BUDGET);
         var verified = MetaLanceWinners.require(runtime, approval, intent);
-        var worker = select(verified);
+        var worker = select(verified, frozen);
         var dispatch = OrdinaryPublicationDispatch.elected(worker, verified.security(), intent, owner,
-                deadline.toEpochMilli(), runtime.executionAuthorityEpoch(), verified.publication().reservation());
-        var original = new LanceOrdinaryPublicationInvocation(dispatch.invocation(), verified.publication());
+                deadline.toEpochMilli(), runtime.executionAuthorityEpoch(), verified.publication().reservation(), frozen);
+        var original = new LanceOrdinaryPublicationInvocation(dispatch.invocation(), verified.publication(), frozen);
         var descriptor = approval.catalog().getDescriptor();
         var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
                 descriptor.revision());
@@ -103,7 +103,36 @@ final class MetaLancePublication implements OrdinaryFileCustodyExchange.Publicat
         return pending.publish(selected);
     }
 
-    private WorkerInfo select(MetaLanceWinners.Verified verified) {
+    private Optional<FrozenStagePreparation> frozenStage(LanceApproval approval, WriteCommitEntry intent) {
+        if (!(approval instanceof StageApproval stage) || stage.permit().frozenNativeWriter().isEmpty()) {
+            return Optional.empty();
+        }
+        var permit = stage.permit();
+        var row = new MetaStageImportIntents(runtime).owned(permit.importId(), permit.parentAnchor());
+        var child = row.stored().publication().child();
+        var original = MetaStageNativePlacement.selected(child).orElseThrow(
+                () -> new SecurityException("Missing original Stage native writer"));
+        var manifest = row.job().manifest().orElseThrow();
+        var writer = permit.frozenNativeWriter().orElseThrow();
+        if (row.stored().cancelRequested() || row.stored().aborted() || row.job().terminal().isPresent()
+                || !child.getStarted() || !child.hasInspectedTableVersion()
+                || child.getInspectedTableVersion() != permit.baseVersion() || child.getBaseVersion() != permit.baseVersion()
+                || !manifest.sha256().equals(permit.manifestSha256()) || !manifest.tenantId().equals(intent.tenantId())
+                || !manifest.principal().equals(intent.principal()) || !original.childExecutionId().equals(intent.queryId())
+                || !original.rowManifestSha256().equals(permit.rowManifestSha256())
+                || !MetaStageChildCommits.hex(child.getSqlSha256()).equals(permit.sqlSha256())
+                || !row.job().submission().destination().target().fileColumn().equals(permit.fileColumn())
+                || !original.workerId().equals(writer.workerId()) || !original.workerInventorySha256().equals(writer.inventorySha256())
+                || !original.workerAdmissionDomainId().toString().equals(writer.admissionDomainId())
+                || !original.workerIncarnationId().toString().equals(writer.incarnationId())) {
+            throw new SecurityException("Native append differs from its original fenced Stage input");
+        }
+        return Optional.of(FrozenStagePreparation.fromPersisted(permit.fileColumn(), manifest.sources().size(),
+                original.physicalProjectionSha256(), writer.workerId(), writer.admissionDomainId(),
+                writer.incarnationId(), writer.inventorySha256()));
+    }
+
+    private WorkerInfo select(MetaLanceWinners.Verified verified, Optional<FrozenStagePreparation> frozen) {
         var attempts = verified.publication().winners().stream().map(winner -> winner.attempt()).toList();
         long epoch = runtime.executionAuthorityEpoch();
         if (attempts.stream().anyMatch(attempt -> attempt.getControlEpoch() != epoch)) {
@@ -118,6 +147,9 @@ final class MetaLancePublication implements OrdinaryFileCustodyExchange.Publicat
                 .filter(worker -> enrolled.peers().values().stream().anyMatch(peer ->
                         NativeDatasetControlBootstrap.matchesRegisteredPeer(peer, worker)))
                 .filter(workers::readyForPrivateControl)
+                .filter(worker -> frozen.isEmpty() || frozen.filter(stage -> stage.workerId().equals(worker.workerId())
+                        && stage.worker().equals(worker.workerExecutionIdentity())
+                        && stage.matchesInventory(worker.capabilityInventory())).isPresent())
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(() -> new IllegalStateException("No active original Lance writer"));
     }

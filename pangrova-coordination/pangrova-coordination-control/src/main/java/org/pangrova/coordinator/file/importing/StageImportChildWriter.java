@@ -7,6 +7,7 @@ import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.file.api.importing.StageFrozenNativeInputs;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.query.api.enums.QueryState;
@@ -74,7 +75,7 @@ public final class StageImportChildWriter implements StageImportJobService.Child
 
 
     /** Uses only the exact original claim and original normal durable query acceptance, not a separate SQL writer. */
-    public StageImportChildObservation startFrozen(StageImportStore imports, StageImportManifest manifest,
+    public StageImportChildObservation startFrozen(StageFrozenNativeInputs imports, StageImportManifest manifest,
             FrozenStageNativeInput.Prepared input, StageImportStore.FrozenNativeClaim claim, UserIdentity actor,
             StageImportWritePermit permit, boolean allowSubmission) {
         if (!permit.equals(input.nativePermit(claim)) || !manifest.importId().equals(permit.importId())
@@ -84,6 +85,8 @@ public final class StageImportChildWriter implements StageImportJobService.Child
                         permit.parentAnchor()).filter(claim::equals).isPresent()) {
             throw denied();
         }
+        if (!imports.requireStartedFrozenWrite(manifest.importId(), manifest.sha256(), actor, permit.parentAnchor())
+                .write().equals(input.binding())) throw denied();
         return submitOriginal(manifest, input.rows(), actor, permit, allowSubmission);
     }
 

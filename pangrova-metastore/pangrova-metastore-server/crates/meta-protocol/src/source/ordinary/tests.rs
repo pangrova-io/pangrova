@@ -223,12 +223,23 @@ fn original_publication_must_retain_transaction_then_manifest_through_recovery()
             rows: 10,
             transaction: [8; 32],
         }],
+        stage_projection: None,
         joined: [9; 32],
         transaction_bytes: 12,
         transaction_sha256: [10; 32],
         manifest_bytes: 15,
         manifest_sha256: [11; 32],
     };
+    // Ordinary bytes stay canonical. Only the Stage candidate may carry the real joined reader digest.
+    let mut stage = v.clone();
+    stage.version = 1;
+    stage.stage_projection = Some(([27; 32], [27; 32]));
+    let mut bytes = vec![];
+    stage.append(&mut bytes).unwrap();
+    assert_eq!(Publication::read(&mut Cursor::new(&bytes)).unwrap(), stage);
+    assert_eq!(stage.issued().stage_projection, Some(([27; 32], [0; 32])));
+    stage.stage_projection = Some(([27; 32], [28; 32]));
+    assert!(stage.append(&mut vec![]).is_err());
     let objects = [0, 1].map(|index| {
         let t = v.target(&source, index).unwrap();
         ImmutableObjectRef {

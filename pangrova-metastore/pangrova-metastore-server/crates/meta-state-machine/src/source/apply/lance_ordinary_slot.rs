@@ -4,8 +4,8 @@
 use super::*;
 mod finalize;
 mod membership;
-pub(super) use membership::accepted_members;
 pub(in crate::source) use finalize::retained_winners;
+pub(super) use membership::accepted_members;
 use meta_protocol::{
     command::InstantValue,
     source::ordinary::{self, Action, Command, Observation, Phase, Query, Slot},
@@ -127,7 +127,11 @@ pub(in crate::source) fn parent(
         .map_err(err)?
         .attempt
         .ok_or_else(|| err("missing ordinary attempt"))?;
-    match stage_import::require_parent(
+    let peer = attempt
+        .worker_execution_identity
+        .as_ref()
+        .ok_or_else(|| err("missing original ordinary worker"))?;
+    match stage_import::require_ordinary_parent(
         selected,
         route,
         now,
@@ -135,6 +139,7 @@ pub(in crate::source) fn parent(
         &plan.source,
         &plan.principal,
         plan.base_version,
+        Some((&peer.admission_domain_id, &peer.incarnation_id)),
     ) {
         Ok(()) => Ok(true),
         Err(PlanError::Storage(e)) => Err(e),

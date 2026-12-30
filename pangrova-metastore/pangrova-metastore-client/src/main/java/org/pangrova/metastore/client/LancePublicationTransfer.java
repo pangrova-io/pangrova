@@ -130,12 +130,23 @@ final class LancePublicationTransfer implements LanceOrdinaryFinalObjects.Sessio
         out.writeLong(publication.reservation().base().version());
         out.writeLong(publication.rows());
         out.write(digestBytes(nextPayloadSha256));
-        out.writeShort(winners.size());
+        var stage = original.frozenStage();
+        var observed = candidate == null ? com.google.protobuf.ByteString.EMPTY : candidate.observedStageProjection();
+        if (stage.isEmpty() && !observed.isEmpty() || stage.isPresent() && candidate != null
+                && !stage.orElseThrow().projection().getPhysicalProjectionSha256().equals(observed)) {
+            throw new SecurityException("Lance Native result does not match the original Stage projection");
+        }
+        out.writeShort(winners.size() | (stage.isPresent() ? 0x8000 : 0));
         for (int i = 0; i < winners.size(); i++) {
             var winner = publication.winners().get(i);
             out.write(digestBytes(winners.get(i)));
             out.writeLong(winner.rows());
             out.write(digestBytes(winner.transaction().sha256()));
+        }
+        if (stage.isPresent()) {
+            stage.orElseThrow().projection().getPhysicalProjectionSha256().writeTo(out);
+            if (candidate == null) out.write(new byte[32]);
+            else observed.writeTo(out);
         }
         if (candidate == null) {
             out.write(new byte[3 * 32 + 2 * Long.BYTES]);

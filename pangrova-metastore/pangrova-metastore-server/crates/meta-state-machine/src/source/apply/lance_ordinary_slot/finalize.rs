@@ -118,6 +118,11 @@ pub(super) fn winners(
             .ok_or(PlanError::Denied)?;
         elected_worker |=
             peer.admission_domain_id == v.domain && peer.incarnation_id == v.incarnation;
+        if v.stage_projection.is_some()
+            && (peer.admission_domain_id != v.domain || peer.incarnation_id != v.incarnation)
+        {
+            return Err(PlanError::Denied);
+        }
         let owner = identity.execution_owner.ok_or(PlanError::Denied)?;
         let key = (identity.stage_id, identity.partition_id);
         if previous.is_some_and(|k| k >= key)
@@ -194,6 +199,7 @@ fn binding(
     {
         return Err(PlanError::Denied);
     }
+    let mut requires_stage_projection = false;
     if let Some(key) = meta_protocol::source::file::import::possible_child(g, &q.owner.execution_id)
         .map_err(err)?
     {
@@ -205,7 +211,37 @@ fn binding(
             if rows != job.original.paths.len() as u64 {
                 return Err(PlanError::Denied);
             }
+            if job.original.exact {
+                requires_stage_projection = true;
+                let claim = job.progress.native.as_ref().ok_or(PlanError::Denied)?;
+                claim
+                    .require_original(&job)
+                    .map_err(|_| PlanError::Denied)?;
+                let (expected, observed) = v.stage_projection.ok_or(PlanError::Denied)?;
+                let identity = claim.identity();
+                if v.version == 0
+                    || claim.projection != expected
+                    || (v.joined != [0; 32] && observed != expected)
+                    || v.worker != identity.worker_id
+                    || v.domain != identity.admission_domain_id
+                    || v.incarnation != identity.incarnation_id
+                {
+                    return Err(PlanError::Denied);
+                }
+                let member = selected
+                    .registered_worker(&identity, now)?
+                    .ok_or(PlanError::Denied)?;
+                if !claim.matches_worker(&member.registration)
+                    || member.lifecycle != registry::WorkerLifecycle::Ready
+                    || member.expires_at <= now
+                {
+                    return Err(PlanError::Denied);
+                }
+            }
         }
+    }
+    if requires_stage_projection != v.stage_projection.is_some() || selected.exhausted {
+        return Err(PlanError::Denied);
     }
     Ok((head, rows))
 }
@@ -266,7 +302,10 @@ impl Transition<'_> {
                     h.rows = v.rows;
                     h.ordinary = Some(Box::new(next.root().map_err(err)?));
                     let version = ordinary::Version::accepted(&next).map_err(err)?;
-                    if selected.source(version.key(selected.generation).map_err(err)?)?.is_some() {
+                    if selected
+                        .source(version.key(selected.generation).map_err(err)?)?
+                        .is_some()
+                    {
                         return Err(PlanError::Rejected(SourceAuthorityRejection::Conflict));
                     }
                     cells.push(SourceCell::LanceVersion(version));

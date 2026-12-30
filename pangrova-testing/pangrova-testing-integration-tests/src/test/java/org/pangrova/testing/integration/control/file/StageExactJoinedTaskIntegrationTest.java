@@ -448,8 +448,10 @@ class StageExactJoinedTaskIntegrationTest {
         assertThat(natives.observeFrozenNativeClaim(id, hash, USER, owner)).contains(nativeClaim);
         assertThat(natives.claimFrozenNativeWrite(id, hash, nativeClaim, USER, owner)).isEqualTo(nativeClaim);
         assertThat(natives.frozenReadMayRelease(id, hash, USER, owner)).isFalse();
-        assertThatThrownBy(() -> natives.requireStartedFrozenWrite(id, hash, USER, owner))
-                .isInstanceOf(RuntimeException.class);
+        assertThat(natives.requireStartedFrozenWrite(id, hash, USER, owner).write()).isEqualTo(input.binding());
+        var outputs = org.pangrova.persistence.file.api.importing.StageFrozenNativeOutputs.nativeOutputs(
+                db.meta.exactRole(destination, keys).publication());
+        assertThat(outputs.observeCommittedFrozenWrite(id, hash, USER, owner)).isEmpty();
     }
 
 

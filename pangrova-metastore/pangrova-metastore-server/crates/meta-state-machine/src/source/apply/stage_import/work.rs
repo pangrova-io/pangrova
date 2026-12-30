@@ -83,12 +83,13 @@ pub(super) fn advance(job: &mut Job, action: &Action, now: InstantValue) -> Resu
             || p.open.is_some()
             || p.lifecycle.terminal()
             || p.lifecycle.started
-            || p.native.is_some()
+            || p.native.as_ref().is_some_and(|prior| prior != claim)
         {
             return Err(conflict());
         }
         claim.require_original(job).map_err(|_| conflict())?;
         job.progress.native = Some(claim.clone());
+        job.progress.lifecycle.started = true;
         return Ok(());
     }
     let p = &mut job.progress;
@@ -176,7 +177,7 @@ pub(super) fn advance(job: &mut Job, action: &Action, now: InstantValue) -> Resu
         }
         Action::Publish(a) if p.lifecycle.started => p.lifecycle.published = Some(a.clone()),
         Action::Stop
-            if (!job.original.exact || p.lifecycle.binding.is_none())
+            if (!job.original.exact || p.frozen_read.as_ref().is_none_or(|r| r.phase >= 3))
                 && p.sealed.is_some()
                 && p.open.is_none()
                 && p.lifecycle.pending().is_none()

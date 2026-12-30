@@ -18,7 +18,7 @@ import java.util.UUID;
 
 /** Durable Stage manifest, exact Worker copy admissions and accepted table-snapshot association. */
 @Experimental
-public interface StageImportStore extends StageFrozenNativeInputs {
+public interface StageImportStore extends StageFrozenNativeOutputs {
     /** Seals an immutable exact source manifest or reconciles the identical prior one. */
     State seal(StageImportManifest manifest, UserIdentity identity, ExecutionAnchor anchor);
     /** Reads only the exact manifest with renewed current authority. */
@@ -46,10 +46,6 @@ public interface StageImportStore extends StageFrozenNativeInputs {
     /** Holds the content identity before managed object publication. */
     StageImportManifest.CopyReceipt prepare(StageImportAccess.Request request, StageImportManifest.CopyReceipt receipt,
             UserIdentity identity, ExecutionAnchor anchor);
-    /** Observes a frozen child's exact durable commit, without publishing the Stage or releasing its FILE holds. */
-    Optional<SnapshotPublication> observeCommittedFrozenWrite(UUID id, String manifestSha256,
-            UserIdentity identity, ExecutionAnchor anchor);
-
     /** Current, exact, durable evidence; absence and uncertainty are deliberately different. */
     sealed interface FrozenReadObservation {
         record Absent() implements FrozenReadObservation {}
@@ -108,10 +104,6 @@ public interface StageImportStore extends StageFrozenNativeInputs {
     /** Associates exact accepted physical snapshot evidence and retains its content roots. */
     State publish(UUID id, String manifestSha256, SnapshotPublication publication,
             UserIdentity identity, ExecutionAnchor anchor);
-    /** Joins exact source publication and independently matched immutable FILE rows before releasing the child hold. */
-    State publishFrozenWrite(UUID id, String manifestSha256, SnapshotPublication publication,
-            UserIdentity identity, ExecutionAnchor anchor);
-
     /** Establishes an unpublished terminal barrier only after actual owner drain. */
     State abort(UUID id, String manifestSha256, UserIdentity identity, ExecutionAnchor anchor);
 

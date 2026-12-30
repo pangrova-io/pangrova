@@ -31,6 +31,8 @@ pub struct Publication {
     pub rows: u64,
     pub next_payload_sha256: Hash,
     pub winners: Vec<Winner>,
+    /// (durable expected, independently returned by the joined Native reader); both absent on ordinary writes.
+    pub stage_projection: Option<(Hash, Hash)>,
     pub joined: Hash,
     pub transaction_bytes: u64,
     pub transaction_sha256: Hash,
@@ -152,7 +154,12 @@ impl Publication {
         p.extend(self.rows.to_be_bytes());
         check(self.next_payload_sha256 != [0; 32])?;
         p.extend(self.next_payload_sha256);
-        p.extend((self.winners.len() as u16).to_be_bytes());
+        let marker = if self.stage_projection.is_some() {
+            0x8000
+        } else {
+            0
+        };
+        p.extend(((self.winners.len() as u16) | marker).to_be_bytes());
         let mut unique = std::collections::BTreeSet::new();
         for w in &self.winners {
             check(
@@ -164,6 +171,19 @@ impl Publication {
             p.extend(w.seal);
             p.extend(w.rows.to_be_bytes());
             p.extend(w.transaction);
+        }
+        if let Some((expected, observed)) = self.stage_projection {
+            check(
+                self.version > 0
+                    && expected != [0; 32]
+                    && if self.joined == [0; 32] {
+                        observed == [0; 32]
+                    } else {
+                        observed == expected
+                    },
+            )?;
+            p.extend(expected);
+            p.extend(observed);
         }
         check(if self.joined == [0; 32] {
             self.transaction_bytes == 0
@@ -226,7 +246,8 @@ impl Publication {
         let version = r.u64()?;
         let rows = r.u64()?;
         let next_payload_sha256 = hash(r)?;
-        let n = r.u16()?;
+        let encoded_count = r.u16()?;
+        let n = encoded_count & 0x7fff;
         check((1..=256).contains(&n))?;
         let mut winners = vec![];
         for _ in 0..n {
@@ -251,6 +272,11 @@ impl Publication {
             rows,
             next_payload_sha256,
             winners,
+            stage_projection: if encoded_count & 0x8000 != 0 {
+                Some((hash(r)?, hash(r)?))
+            } else {
+                None
+            },
             joined: hash(r)?,
             transaction_bytes: r.u64()?,
             transaction_sha256: hash(r)?,
@@ -262,6 +288,9 @@ impl Publication {
     }
     pub fn issued(&self) -> Self {
         Self {
+            stage_projection: self
+                .stage_projection
+                .map(|(expected, _)| (expected, [0; 32])),
             joined: [0; 32],
             transaction_bytes: 0,
             manifest_bytes: 0,
@@ -311,7 +340,11 @@ impl Version {
         let root = row.root()?;
         Ok(Self {
             table: row.source.table_uuid()?,
-            version: row.original.version.checked_add(1).ok_or(CodecError::Bounds)?,
+            version: row
+                .original
+                .version
+                .checked_add(1)
+                .ok_or(CodecError::Bounds)?,
             execution: root.execution,
         })
     }
