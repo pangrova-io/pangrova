@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.write.CommittedWrite;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.metastore.client.PaimonPublicationClient;
 import org.pangrova.metastore.client.SourcePublicationIntentCodec.EncodedIntent;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -37,6 +38,8 @@ import java.util.function.Consumer;
 /** One SDK invocation over one exact Meta parent and the elected Worker output. */
 final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, PaimonAppendAuthority.Reservations,
         PaimonAppendAuthority.Preparations, PaimonCatalogFormat.Publisher {
+    // Constructed by Readback before entering the installed SDK. Only its storage work belongs to the plugin.
+    private final ConnectorServiceLease.HostContext host = ConnectorServiceLease.captureHostContext();
     private final Plan plan;
     private final Optional<MetaPaimonParent> parent;
     private final Map<String, ExactObjectRevision> inherited = new HashMap<>();
@@ -65,9 +68,9 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
         parent.ifPresent(this::inherit);
         this.worker = worker.clone();
         this.client = client;
-        this.current = current;
+        this.current = host.callback(current);
         this.candidate = candidate;
-        this.confirm = confirm;
+        this.confirm = host.callback(confirm);
     }
 
     private void inherit(MetaPaimonParent source) {
@@ -98,7 +101,7 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
                 throw new SecurityException("Paimon zero-output parent changed");
             }
             entered = true;
-            client.completeEmpty(worker, candidate);
+            host.run(() -> client.completeEmpty(worker, candidate));
             confirm.run();
             return CommittedWrite.append(0);
         }
@@ -162,7 +165,7 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
         var version = receipt.revision();
         var slot = allocation(receipt.uri(), version.sizeBytes(), receipt.sha256());
         var member = slot.verified(version, receipt.sha256());
-        client.adopt(receipt);
+        host.run(() -> client.adopt(receipt));
         acknowledgements.put(slot, version);
         verified.put(slot.uri(), member);
         return slot;
@@ -179,20 +182,20 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
     @Override public synchronized PaimonStagedObject reserve(Plan requested, String uri, long bytes, String digest) {
         require(requested);
         var slot = allocation(uri, bytes, digest);
-        client.reserve(slot);
+        host.run(() -> client.reserve(slot));
         return slot;
     }
 
     @Override public synchronized void start(PaimonStagedObject slot) {
         require(slot);
         if (acknowledgements.containsKey(slot)) throw new SecurityException("Paimon object already acknowledged");
-        client.start(slot);
+        host.run(() -> client.start(slot));
     }
 
     @Override public synchronized void acknowledge(PaimonStagedObject slot, ExactObjectRevision revision) {
         require(slot);
         if (acknowledgements.containsKey(slot)) throw new SecurityException("Paimon ACK already recorded");
-        client.acknowledge(slot, revision);
+        host.run(() -> client.acknowledge(slot, revision));
         acknowledgements.put(slot, revision);
     }
 
@@ -206,7 +209,7 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
         var member = slot.verified(revision, digest);
         var prior = verified.get(slot.uri());
         if (prior == null) {
-            client.verify(slot, revision);
+            host.run(() -> client.verify(slot, revision));
             verified.put(slot.uri(), member);
         } else if (!member.equals(prior)) {
             throw new SecurityException("Paimon readback changed digest");
@@ -236,7 +239,7 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
             var prior = inherited.get(member.uri());
             return prior != null ? prior : observed(slots.get(member.uri()));
         }).toList();
-        client.retain(proposal);
+        host.run(() -> client.retain(proposal));
         prepared = proposal;
     }
 
@@ -255,7 +258,7 @@ final class MetaPaimonPublication implements PaimonAppendAuthority.Parent, Paimo
             throw new SecurityException("Paimon SDK callback differs from the retained original");
         }
         entered = true;
-        client.publish(prepared, members, candidate);
+        host.run(() -> client.publish(prepared, members, candidate));
         confirm.run();
         committed = append ? CommittedWrite.append(request.deltaRows()) : CommittedWrite.unproven();
         return true;

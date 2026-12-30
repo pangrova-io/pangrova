@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.metadata.api.catalog.CatalogMetadataAuthority.CatalogSnapshot;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.write.CommittedWrite;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.coordinator.query.task.write.ManagedInsertAuthority.Approval;
@@ -252,11 +253,11 @@ final class MetaPaimonInsert implements MetaManagedInsert.StatementLease {
             var resolved = new MetaPaimonTables(authority.catalogs(), authority.projection(), authority.secrets(),
                     authority.pluginDirectory()).resolved(target.select(access));
             var provider = target.descriptor().provider();
+            var checkpoint = ConnectorServiceLease.hostCallback(access.workflow()::requireLive);
             try (var service = lease.factory.acquireService(provider, PaimonCatalogFormat.class).orElseThrow()) {
                 service.call(format -> {
                     try {
-                        format.verifyIssuedAppend(issued, entry.fragments().get(0), resolved,
-                                access.workflow()::requireLive);
+                        format.verifyIssuedAppend(issued, entry.fragments().get(0), resolved, checkpoint);
                     } catch (java.io.IOException failure) {
                         throw new java.io.UncheckedIOException("Paimon elected original readback failed", failure);
                     }
